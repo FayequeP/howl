@@ -1,4 +1,6 @@
 pub mod contract;
+#[cfg(windows)]
+pub(crate) mod file;
 pub mod mic_check;
 pub mod setup;
 mod streaming;

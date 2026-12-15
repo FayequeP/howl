@@ -24,7 +24,10 @@ use windows::Win32::{
 use crate::commands::speech::is_dictation;
 
 use super::{
-    PhraseBiased, PushToTalk, SpeechDecoder, contract::VoiceInput, streaming::MAX_SECONDS,
+    PhraseBiased, PushToTalk, SpeechDecoder,
+    contract::VoiceInput,
+    file::{PcmReplay, read_pcm},
+    streaming::MAX_SECONDS,
 };
 pub use mic::{Microphone, probe_microphone, test_microphone_levels};
 pub use sherpa::Zipformer;
@@ -108,6 +111,17 @@ fn physical_space_action(holding: bool, console_press: bool) -> SpaceAction {
     space_action(holding, console_press, async_state)
 }
 
+pub(crate) fn transcribe_file<D: SpeechDecoder>(
+    path: &Path,
+    load_decoder: impl FnOnce() -> Result<D, Box<dyn Error>>,
+) -> Result<Option<String>, Box<dyn Error>> {
+    let pcm = read_pcm(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let decoder = load_decoder()?;
+    let mut voice = PushToTalk::new(PcmReplay::new(&pcm), decoder);
+    voice.press_to_talk()?;
+    Ok(voice.release_and_transcribe()?)
+}
+
 /// Listen for a single push-to-talk utterance in the foreground Windows console.
 /// The callback may plan speculatively; only the returned transcript is final.
 pub fn listen_once<D: SpeechDecoder>(
@@ -177,7 +191,9 @@ pub fn listen_once<D: SpeechDecoder>(
             if key.wVirtualKeyCode == VK_SPACE.0 {
                 match physical_space_action(deadline.is_some(), pressed) {
                     SpaceAction::Start => {
-                        voice.press_to_talk()?;
+                        voice.press_to_talk().map_err(|_| {
+                            "could not start push-to-talk; check the default microphone or use --voice-file with a recording"
+                        })?;
                         deadline = Some(Instant::now() + Duration::from_secs(MAX_SECONDS));
                     }
                     SpaceAction::Release => return Ok(voice.release_and_transcribe()?),
