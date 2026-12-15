@@ -34,6 +34,7 @@ through traits. Host-wide wiring lives in `src/main.rs`.
 | Module | Path | Responsibility and key interface |
 | --- | --- | --- |
 | Core | `src/core/` | Compose snapshot, command, safety, action, and verification via `Engine::run_step`. |
+| App | `src/app/` | Host CLI, interactive prompt, target drivers (`fixture`, `chrome`, `edge`, `cdp`, and `desktop` UIA seam), safety confirmation, skill recording/replay, overlay, OCR, and optional brain wiring. |
 | UI Automation | `src/uia/` | Bulk UIA snapshots, tree quality, versioned references, and event subscriptions via `UiReader` / `UiEvents`. |
 | OCR | `src/ocr/` | Recognize text in changed regions with Windows OCR via `OcrReader`. |
 | Actions | `src/actions/` | Route semantic actions through native patterns, then messages or a bounded foreground lease via `ActionExecutor`. |
@@ -48,9 +49,13 @@ through traits. Host-wide wiring lives in `src/main.rs`.
 | Benchmarks | `src/bench/`, `benchmarks/RESULTS.md` | Time and report verification, latency, and working set across five offline Windows task fixtures, with optional Freefall comparison. |
 | Distribution | `packaging/` | Own MSIX packaging and Store signing; no runtime interface. |
 
-The demo wires only the deterministic path. Skills, OCR, browser, voice and
-overlay adapters are not wired into the demo. On Windows, the standalone overlay
-example shows a click-through target outline and progress label for 60 seconds:
+The `zipline` binary wires commands, skills, safety confirmation, overlay hints,
+Windows OCR, browser CDP (`--target chrome|edge` or `--cdp`), optional Brain
+providers (disabled by default), and the `desktop` UIA target seam (ready for
+PR #5's `NativeUi`). Run `cargo run --locked` with no arguments for the
+interactive `zipline>` prompt, or `--target chrome --url <URL>` to drive a live
+browser session. On Windows, the standalone overlay example shows a
+click-through target outline and progress label for 60 seconds:
 
 ```sh
 cargo run --locked --example overlay -- 360 315 520 361
