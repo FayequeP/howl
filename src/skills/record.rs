@@ -1,7 +1,7 @@
 use super::{
     contract::{Anchor, SkillStep},
     postcondition,
-    replay::{classify_open, classify_press, stricter},
+    replay::{classify_control, classify_open, classify_press, is_undo, stricter},
     task::{
         AppRef, Place, Task, TaskOperation, TaskStep, Template, TitleMatch, WindowMatch,
         WindowView, is_parameter_name, parameter_key, process_stem,
@@ -10,7 +10,6 @@ use super::{
 };
 use crate::{
     actions::contract::{Action, Operation},
-    commands::named_impact,
     safety::contract::Impact,
     uia::contract::Snapshot,
 };
@@ -189,14 +188,10 @@ pub fn record_task(
                     skipped.push(format!("{label}: its control's name is not unique"));
                     continue;
                 };
-                let mut impact = stricter(entry.impact, named_impact(&element.name));
-                let types = matches!(
-                    action.operation,
-                    Operation::SetValue(_) | Operation::Append(_) | Operation::AppendSpoken(_)
+                let impact = stricter(
+                    entry.impact,
+                    classify_control(&element.name, &action.operation, Some(&entry.window)),
                 );
-                if entry.window.class.trim() == "#32770" && !types {
-                    impact = stricter(impact, named_impact(&entry.window.title));
-                }
                 let check = match postcondition(&before, &after) {
                     Some(SkillStep::CheckPresent(anchor)) => Some(anchor),
                     _ => None,
@@ -222,13 +217,13 @@ pub fn record_task(
             }
             Executed::SwitchTo(window) => Draft::SwitchTo(window),
             Executed::Press(chord) => {
-                if is_undo(&chord) {
-                    match drafts.pop() {
-                        Some(undone) => {
-                            skipped.push(format!("{}: it was undone", draft_label(&undone)))
-                        }
-                        None => skipped.push(format!("{label}: nothing before it to undo")),
-                    }
+                if is_undo(&chord)
+                    && drafts
+                        .last()
+                        .is_some_and(|last| undoes_edit(last, &entry.window, parameters))
+                {
+                    let undone = drafts.pop().expect("last draft exists");
+                    skipped.push(format!("{}: it was undone", draft_label(&undone)));
                     continue;
                 }
                 Draft::Press {
@@ -252,37 +247,9 @@ pub fn record_task(
                 timeout,
             },
         };
-        if let (
-            Draft::Control {
-                anchor, operation, ..
-            },
-            Some(Draft::Control {
-                anchor: previous,
-                operation: earlier,
-                ..
-            }),
-        ) = (&draft, drafts.last())
-            && anchor == previous
-        {
-            let corrected = matches!(
-                (earlier, operation),
-                (TaskOperation::Set(_), TaskOperation::Set(_))
-            );
-            let undone = matches!(
-                (earlier, operation),
-                (TaskOperation::Toggle, TaskOperation::Toggle)
-            );
-            if corrected || undone {
-                let earlier = drafts.pop().expect("last draft exists");
-                skipped.push(format!("{}: it was corrected", draft_label(&earlier)));
-                if undone {
-                    skipped.push(format!("{label}: it undid the toggle before it"));
-                    continue;
-                }
-            }
-        }
         drafts.push(draft);
     }
+    let drafts = drop_corrections(drafts, parameters, &mut skipped);
 
     let mut home: Option<Place> = None;
     let mut context: Option<WindowMatch> = None;
@@ -303,7 +270,10 @@ pub fn record_task(
                     operation,
                     impact,
                 });
-                steps.extend(check.map(TaskStep::Check));
+                steps.extend(check.map(|check| TaskStep::Check {
+                    role: check.role,
+                    name: Template::from_values(&check.name, parameters),
+                }));
             }
             Draft::Press {
                 chord,
@@ -395,9 +365,68 @@ fn app_stem(app: &AppRef) -> String {
     }
 }
 
-fn is_undo(chord: &str) -> bool {
-    let chord = chord.to_lowercase().replace(' ', "");
-    matches!(chord.as_str(), "ctrl+z" | "control+z")
+/// Whether Ctrl+Z pressed in \`window\` undoes \`last\`: only typing into a control of that
+/// same window is taken as undone. Any other undo is kept as a key press.
+fn undoes_edit(last: &Draft, window: &WindowView, parameters: &[(&str, &str)]) -> bool {
+    matches!(
+        last,
+        Draft::Control {
+            operation: TaskOperation::Set(_) | TaskOperation::Append(_) | TaskOperation::AppendSpoken(_),
+            window: edited,
+            ..
+        } if window_match(edited, parameters) == window_match(window, parameters)
+    )
+}
+
+/// A value typed again into the same control of the same window keeps only the last value,
+/// and two toggles of the same control in a row cancel out.
+fn drop_corrections(
+    drafts: Vec<Draft>,
+    parameters: &[(&str, &str)],
+    skipped: &mut Vec<String>,
+) -> Vec<Draft> {
+    let mut kept: Vec<Draft> = Vec::new();
+    for draft in drafts {
+        if let (
+            Draft::Control {
+                anchor,
+                operation,
+                window,
+                ..
+            },
+            Some(Draft::Control {
+                anchor: previous,
+                operation: earlier,
+                window: earlier_window,
+                ..
+            }),
+        ) = (&draft, kept.last())
+            && anchor == previous
+            && window_match(window, parameters) == window_match(earlier_window, parameters)
+        {
+            match (earlier, operation) {
+                (TaskOperation::Set(_), TaskOperation::Set(_)) => {
+                    let earlier = kept.pop().expect("last draft exists");
+                    skipped.push(format!("{}: it was corrected", draft_label(&earlier)));
+                }
+                (TaskOperation::Toggle, TaskOperation::Toggle) => {
+                    let earlier = kept.pop().expect("last draft exists");
+                    skipped.push(format!(
+                        "{}: the next toggle undid it",
+                        draft_label(&earlier)
+                    ));
+                    skipped.push(format!(
+                        "{}: it undid the toggle before it",
+                        draft_label(&draft)
+                    ));
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        kept.push(draft);
+    }
+    kept
 }
 
 fn entry_label(entry: &JournalEntry) -> String {

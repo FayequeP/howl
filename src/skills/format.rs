@@ -1,3 +1,4 @@
+use super::contract::Anchor;
 use super::{
     DecodeError, decode_anchor, decode_skills, encode_anchor, escape,
     task::{AppRef, Place, Task, TaskOperation, TaskStep, Template, TitleMatch, WindowMatch},
@@ -59,7 +60,13 @@ fn encode_step(step: &TaskStep) -> Vec<String> {
             fields.push(encode_anchor(anchor));
             fields.extend(encode_operation(operation));
         }
-        TaskStep::Check(anchor) => fields.extend(["check".into(), encode_anchor(anchor)]),
+        TaskStep::Check { role, name } => fields.extend([
+            "check".into(),
+            encode_anchor(&Anchor {
+                role: *role,
+                name: name.to_string(),
+            }),
+        ]),
         TaskStep::Open {
             app,
             window,
@@ -126,7 +133,10 @@ fn decode_v2(text: &str) -> Result<Vec<Task>, DecodeError> {
                 operation: decode_operation(operation).ok_or(error("unknown operation"))?,
                 impact: impact(level)?,
             },
-            ["check", role, name] => TaskStep::Check(anchor(role, name)?),
+            ["check", role, name] => TaskStep::Check {
+                role: anchor(role, "")?.role,
+                name: Template::parse(name).ok_or(error("invalid check name"))?,
+            },
             ["open", level, kind, app, ref rest @ ..] => TaskStep::Open {
                 app: decode_app(kind, app).ok_or(error("invalid app"))?,
                 window: window(rest)?,
