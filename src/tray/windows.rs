@@ -859,12 +859,13 @@ impl App {
                 return;
             }
             self.refresh_voice_status();
-            let paths = match &self.wizard.borrow().voice_status {
-                VoiceInstallStatus::Ready(paths) => paths.clone(),
-                _ => {
-                    self.open_wizard(Some(WizardStep::VoiceModel));
-                    return;
-                }
+            let ready_paths = match &self.wizard.borrow().voice_status {
+                VoiceInstallStatus::Ready(paths) => Some(paths.clone()),
+                _ => None,
+            };
+            let Some(paths) = ready_paths else {
+                self.open_wizard(Some(WizardStep::VoiceModel));
+                return;
             };
             let mic_status = probe_microphone();
             if !mic_status.is_ready() {
