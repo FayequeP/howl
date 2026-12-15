@@ -68,12 +68,8 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup update stable --no-self-update
       - run: rustup default stable
-      - name: Allow microphone access on the throwaway runner account
-        run: |
-          $consentKey = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone'
-          if ((Get-ItemProperty -LiteralPath $consentKey -Name Value -ErrorAction SilentlyContinue).Value -eq 'Deny') {
-            Set-ItemProperty -LiteralPath $consentKey -Name Value -Value Allow
-          }
+      - name: Allow microphone access on the throwaway runner
+        run: ./scripts/voice-harness/ci-allow-microphone.ps1
       - name: Probe audio loopback into Zipline's microphone
         run: ./scripts/voice-harness/probe.ps1
       - name: Report whether the voice job will run
@@ -119,12 +115,8 @@ jobs:
             choco install ffmpeg -y --no-progress
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-      - name: Allow microphone access on the throwaway runner account
-        run: |
-          $consentKey = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone'
-          if ((Get-ItemProperty -LiteralPath $consentKey -Name Value -ErrorAction SilentlyContinue).Value -eq 'Deny') {
-            Set-ItemProperty -LiteralPath $consentKey -Name Value -Value Allow
-          }
+      - name: Allow microphone access on the throwaway runner
+        run: ./scripts/voice-harness/ci-allow-microphone.ps1
       - name: Score playback through Zipline's default microphone
         run: ./scripts/voice-harness/run.ps1
       - name: Print the uploaded report summary
