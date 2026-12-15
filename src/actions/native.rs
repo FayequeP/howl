@@ -5,6 +5,7 @@ use super::{
 use crate::uia::native::Session;
 use std::{
     rc::Rc,
+    thread,
     time::{Duration, Instant},
 };
 use windows::{
@@ -31,6 +32,17 @@ impl NativeExecutor {
 
 impl ActionExecutor for NativeExecutor {
     fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError> {
+        self.execute_with(action, route, background)
+    }
+}
+
+impl NativeExecutor {
+    fn execute_with(
+        &self,
+        action: &Action,
+        route: Route,
+        dispatch: impl FnOnce(&IUIAutomationElement, &Operation) -> windows::core::Result<bool>,
+    ) -> Result<Receipt, ActionError> {
         let element = self
             .session
             .element(action.target)
@@ -52,7 +64,7 @@ impl ActionExecutor for NativeExecutor {
             return Err(ActionError::Unavailable);
         }
 
-        match background(&element, &action.operation) {
+        match dispatch(&element, &action.operation) {
             Ok(true) => {}
             Ok(false) if route == Route::ForegroundAllowed => {
                 self.foreground(&element, &action.operation)?
@@ -258,6 +270,9 @@ impl ForegroundLease {
             unsafe { SetForegroundWindow(window) }
                 .ok()
                 .map_err(action_error)?;
+            while unsafe { GetForegroundWindow() } != window && start.elapsed() < LEASE_DURATION {
+                thread::sleep(Duration::from_millis(5));
+            }
         }
         lease.check()?;
         Ok(lease)
@@ -346,3 +361,6 @@ fn key(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
         },
     }
 }
+
+#[cfg(test)]
+mod tests;
