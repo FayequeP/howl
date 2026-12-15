@@ -925,7 +925,10 @@ fn spoken_skill_replay_passes_parameters_and_does_not_guess() {
         &skills,
         "zipline-skills 1\nskill\tfill_form\nappend-param\tedit\tName\tfirst_name\n\
          skill\tquick_save\nact\tbutton\tSave\tinvoke\n\
-         skill\tquick-save\nact\tbutton\tSave\tinvoke\n",
+         skill\tquick-save\nact\tbutton\tSave\tinvoke\n\
+         skill\tsave\nact\tbutton\tSend\tinvoke\n\
+         skill\tsave_with_timestamp\nact\tbutton\tSave\tinvoke\n\
+         skill\tsave_with_details\nappend-param\tedit\tName\tnote_as_written\nappend-param\tedit\tName\tnote_with_context\n",
     )
     .unwrap();
     let snapshot = form_snapshot();
@@ -965,6 +968,29 @@ fn spoken_skill_replay_passes_parameters_and_does_not_guess() {
         [Action { operation: Operation::Append(value), .. }] if value == "Alex Smith"
     ));
     assert_eq!(io.stdout, ["Skill 'fill_form' completed."]);
+
+    actions.borrow_mut().clear();
+    assert_eq!(
+        session.run_spoken_request("Run skill save with timestamp", &mut io),
+        std::process::ExitCode::SUCCESS
+    );
+    assert_eq!(&io.stdout[1..], ["Skill 'save_with_timestamp' completed."]);
+    assert_eq!(actions.borrow().len(), 1);
+
+    actions.borrow_mut().clear();
+    assert_eq!(
+        session.run_spoken_request(
+            "Run skill save with details with note as written as Alex Smith with note with context as Casey",
+            &mut io,
+        ),
+        std::process::ExitCode::SUCCESS
+    );
+    assert!(matches!(
+        &actions.borrow()[..],
+        [Action { operation: Operation::Append(first), .. }, Action { operation: Operation::Append(second), .. }]
+            if first == "Alex Smith" && second == "Casey"
+    ));
+    assert_eq!(&io.stdout[2..], ["Skill 'save_with_details' completed."]);
 }
 
 #[test]
