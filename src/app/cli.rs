@@ -38,6 +38,10 @@ pub enum RunMode {
         width: u32,
         height: u32,
     },
+    Voice {
+        dll: PathBuf,
+        model: PathBuf,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -76,6 +80,7 @@ Zipline — local-first Windows desktop & browser assistant ($0 baseline, no GPU
 Usage:
   zipline [OPTIONS]                     Start interactive command prompt
   zipline [OPTIONS] <command...>        Run one command and exit
+  zipline [OPTIONS] --voice <dll> <dir> Listen once with offline Vosk voice input (Windows)
   zipline ocr <x> <y> <w> <h>           Read desktop text in a physical-pixel rectangle
 
 Target options:
@@ -134,6 +139,7 @@ where
     let mut allow_foreground = false;
     let mut brain_spec: Option<String> = None;
     let mut brain_addr: Option<SocketAddr> = None;
+    let mut voice: Option<(PathBuf, PathBuf)> = None;
     let mut positional: Vec<String> = Vec::new();
     let mut after_double_dash = false;
 
@@ -220,6 +226,15 @@ where
                     .map_err(|_| format!("invalid --brain-addr (expected HOST:PORT): {value}"))?;
                 brain_addr = Some(addr);
             }
+            "--voice" => {
+                if i + 2 >= items.len() {
+                    return Err("usage: zipline --voice <libvosk.dll> <model-directory>".into());
+                }
+                let dll = PathBuf::from(&items[i + 1]);
+                let model = PathBuf::from(&items[i + 2]);
+                i += 3;
+                voice = Some((dll, model));
+            }
             other if other.starts_with('-') && !is_negative_integer(other) => {
                 return Err(format!("unknown flag: {other} (use --help for usage)"));
             }
@@ -272,7 +287,12 @@ where
         }
     };
 
-    let mode = if positional.is_empty() {
+    let mode = if let Some((dll, model)) = voice {
+        if !positional.is_empty() {
+            return Err("cannot combine --voice with a text command".into());
+        }
+        RunMode::Voice { dll, model }
+    } else if positional.is_empty() {
         RunMode::Interactive
     } else if positional[0].eq_ignore_ascii_case("ocr") && positional.len() == 5 {
         let x = positional[1]
