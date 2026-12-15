@@ -15,6 +15,9 @@ use crate::{
 };
 use std::time::Duration;
 
+#[cfg(windows)]
+mod explorer;
+
 const NAV_TIMEOUT: Duration = Duration::from_secs(10);
 const NETWORK_QUIET: Duration = Duration::from_millis(100);
 
@@ -32,6 +35,10 @@ pub trait UiDriver {
     fn discard_pending(&mut self);
     fn next_event(&mut self, timeout: Duration) -> Option<UiEvent>;
     fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError>;
+
+    fn explorer_folder(&mut self) -> Option<std::path::PathBuf> {
+        None
+    }
 
     fn navigate(&mut self, _url: &str) -> Result<String, String> {
         Err("navigation is only supported on browser targets".into())
@@ -267,7 +274,11 @@ pub fn connect_desktop(pid: Option<u32>) -> Result<Box<dyn UiDriver>, String> {
         ),
     };
     let (reader, events, executor) = adapters;
-    Ok(Box::new(SplitDriver::new(label, reader, events, executor)))
+    let window = reader.window();
+    Ok(Box::new(explorer::Desktop {
+        inner: SplitDriver::new(label, reader, events, executor),
+        window,
+    }))
 }
 
 #[cfg(not(windows))]
