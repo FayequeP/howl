@@ -1,10 +1,11 @@
 pub mod contract;
+pub mod desktop;
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod native;
 #[cfg(windows)]
-pub use native::NativeExecutor;
+pub use native::{NativeDesktop, NativeExecutor};
 
 use crate::uia::{
     FixtureEventSink,
@@ -12,6 +13,16 @@ use crate::uia::{
 };
 use contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route};
 use unicode_general_category::{GeneralCategory, get_general_category};
+
+/// Carried in `dwExtraInfo` by every keyboard and mouse event the action layer synthesizes,
+/// so a low-level hook (`KBDLLHOOKSTRUCT` or `MSLLHOOKSTRUCT`) can tell it from the user's
+/// input. The value spells "ZIPL" and fits a 32-bit `usize`.
+pub const SYNTHETIC_INPUT_TAG: usize = 0x5A49_504C;
+
+/// True for an input event's `dwExtraInfo` that Zipline's action layer sent.
+pub fn is_synthetic_input(extra_info: usize) -> bool {
+    extra_info == SYNTHETIC_INPUT_TAG
+}
 
 pub(crate) fn spoken_append_needs_separator(text: &str) -> bool {
     text.starts_with(is_letter_or_digit)

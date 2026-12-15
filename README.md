@@ -27,6 +27,9 @@ saved multi-step skill.
 
 - No planner and no model in the loop. A request such as "fill this form"
   cannot be expressed.
+- Key presses and shortcuts, opening or switching apps and waiting for a
+  window exist only in the action layer (`DesktopExecutor` in
+  `src/actions/`). No command, tray or engine path uses them yet.
 - No typed input, no stop key and no way to record a task from any shipped
   binary. Skill replay and the Explorer file commands exist only in the
   `zipline.exe` voice CLI, not in the tray.
@@ -112,18 +115,27 @@ The live suite needs an unlocked, English-language Windows desktop with
 Google Chrome installed, left idle while it runs:
 
 ```sh
-cargo test --locked --test windows_tasks -- --ignored --test-threads=1 --nocapture
+cargo test --locked --test windows_tasks --test windows_desktop -- --ignored --test-threads=1 --nocapture
+cargo test --locked --lib actions::native::desktop:: -- --ignored --test-threads=1 --nocapture
 ```
 
 It is not the product path. It drives the engine directly with a safety gate
 that turns confirmations for unknown impact into approvals (other
 confirmations and blocks still apply), counts a step as done even when no confirming
-event arrived, and sends its own keystrokes for what Zipline cannot do. In
+event arrived, and sends its own keystrokes for what the grammar cannot express. In
 Notepad, Zipline types the text and the test sends the save shortcuts. In
 Chrome, Zipline fills and submits a local form. In Calculator on the hosted
 runner, the test types the sum and Zipline only reads the display. In
-Explorer, Zipline clicks one folder and the test creates the new folder. The
-job uploads `windows-tasks-log`, including on failure.
+Explorer, Zipline clicks one folder and the test creates the new folder.
+`windows_desktop` calls the window-level actions directly, with no grammar or
+safety gate: Zipline opens Notepad and returns its window, saves with Ctrl+S
+(the test reads the file), opens and escapes Save As, closes a window with
+Alt+F4, restores a minimized window, sends Ctrl+S to a Notepad behind another
+one and checks which got the dialog, refuses the desktop and taskbar as
+targets, and waits for windows that appear, close or never come. The same job
+runs the ignored `actions::native::desktop` unit tests, which check that a
+press is refused when the target cannot come to the front or loses it inside
+the lease. The job uploads `windows-tasks-log`, including on failure.
 
 ## Tray app
 
@@ -212,7 +224,7 @@ different features: `core::Engine` (tests and benchmarks only),
 | App | `src/app/` | Host the voice CLI: target drivers (`fixture`, `chrome`, `edge`, `cdp`, and native Windows `desktop` UIA), safety confirmation, skill replay, Explorer file commands, and optional brain wiring. Its script runner with `:record` and other colon commands is reachable only from tests. |
 | UI Automation | `src/uia/` | Bulk UIA snapshots, tree quality, versioned references, and event subscriptions via `UiReader` / `UiEvents`. An element is a reference, one of five roles and a name. |
 | OCR | `src/ocr/` | Read the text in a caller-supplied screen rectangle with Windows OCR via `OcrReader`. Used only by the `zipline ocr` subcommand; nothing detects changed regions or calls it as a fallback. |
-| Actions | `src/actions/` | Route semantic actions through native patterns, then messages or a bounded foreground lease via `ActionExecutor`. |
+| Actions | `src/actions/` | Route semantic actions through native patterns, then messages or a bounded foreground lease via `ActionExecutor`. Press keys and chords in a named window, open or switch apps, and wait for windows via `DesktopExecutor`; see its [README](src/actions/README.md). |
 | Verification | `src/verification/` | Match expected post-action events via `Verifier`; lack of evidence is `Unknown`. |
 | Browser | `src/browser/` | Adapt CDP for a separate Edge or Chrome automation profile via `BrowserDriver`. Voice CLI only. |
 | Commands | `src/commands/` | Resolve common commands (click, type into, append, set, clear, toggle, select, scroll, bare button words) against the accessible UI via `CommandResolver` (`Grammar`) and assign trusted impact; no model, and no guessing between ambiguous matches. |
