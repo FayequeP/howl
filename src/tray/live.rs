@@ -259,9 +259,11 @@ $clean = New-Object Windows.Forms.Button
 $clean.Text = 'Clean up'
 $clean.SetBounds(230, 144, 160, 30)
 $clean.Add_Click({
-    $answer = [Windows.Forms.MessageBox]::Show($form, 'These 3 files will be permanently deleted.', 'Clean up', 'OKCancel')
-    if ($answer -eq 'OK') { $clicks.cleaned++ }
-    & $report
+    $form.BeginInvoke([Action]{
+        $answer = [Windows.Forms.MessageBox]::Show($form, 'These 3 files will be permanently deleted.', 'Clean up', 'OKCancel')
+        if ($answer -eq 'OK') { $clicks.cleaned++ }
+        & $report
+    }) | Out-Null
 })
 $form.Controls.Add($clean)
 $form.Add_Shown($report)
@@ -569,8 +571,12 @@ $form.Add_Shown($report)
         assert_eq!(
             asked.outcome,
             StepOutcome::NeedsConfirmation(Impact::Delete),
-            "{}",
-            asked.message
+            "{} (dialogs of the form now: {:?})",
+            asked.message,
+            zipline::app::driver::window::dialogs_of(HWND(form.target.hwnd as *mut _))
+                .into_iter()
+                .map(|hwnd| window_title(HWND(hwnd as *mut _)))
+                .collect::<Vec<_>>()
         );
         assert!(asked.executed_any);
         assert_eq!(asked.dialog.as_deref(), Some("Clean up"));
