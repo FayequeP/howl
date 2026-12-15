@@ -126,7 +126,8 @@ To replay a saved skill, say “run skill quick save” for a skill named
 `quick_save`. Select the skill file with `--skills <PATH>` if needed. Say
 “run skill fill form with user as Alex” to supply a parameter; repeat
 “with <parameter> as <value>” for each value. Say the replay request on its
-own, and rephrase parameter values that contain the reserved word “with”.
+own. If it matches more than one skill or set of values, Zipline asks you
+to rephrase without running anything.
 
 ## CPU benchmark
 
