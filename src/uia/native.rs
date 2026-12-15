@@ -285,10 +285,9 @@ struct InvokeState {
     text: Option<Vec<u16>>,
 }
 
-/// Reads the names of a window's controls on whichever thread owns it.
+/// Reads the text of a window's controls on whichever thread owns it.
 struct TextReader {
     automation: IUIAutomation,
-    cache: IUIAutomationCacheRequest,
 }
 
 impl TextReader {
@@ -300,34 +299,42 @@ impl TextReader {
             timeouts.SetConnectionTimeout(500)?;
             timeouts.SetTransactionTimeout(500)?;
         }
-        let cache = unsafe { automation.CreateCacheRequest()? };
-        unsafe { cache.AddProperty(UIA_NamePropertyId)? };
-        Ok(Self { automation, cache })
+        Ok(Self { automation })
     }
 
     fn read(&self, window: HWND) -> Option<Vec<u16>> {
         let root = unsafe { self.automation.ElementFromHandle(window) }.ok()?;
-        window_text(&self.automation, &root, &self.cache)
+        window_text(&self.automation, &root)
     }
 }
 
-/// None when the window is too large or did not answer in full: half a reading must
-/// never look like a change.
-fn window_text(
-    automation: &IUIAutomation,
-    root: &IUIAutomationElement,
-    cache: &IUIAutomationCacheRequest,
-) -> Option<Vec<u16>> {
+/// The name of every control in the window, and the window text of each control that
+/// has its own window handle, because a label given an accessible name keeps its shown
+/// text out of its name. None when the window is too large or did not answer in full:
+/// half a reading must never look like a change.
+fn window_text(automation: &IUIAutomation, root: &IUIAutomationElement) -> Option<Vec<u16>> {
+    let cache = unsafe { automation.CreateCacheRequest() }.ok()?;
+    unsafe {
+        cache.AddProperty(UIA_NamePropertyId).ok()?;
+        cache.AddProperty(UIA_NativeWindowHandlePropertyId).ok()?;
+    }
     let condition = unsafe { automation.ControlViewCondition() }.ok()?;
-    let list = unsafe { root.FindAllBuildCache(TreeScope_Subtree, &condition, cache) }.ok()?;
+    let list = unsafe { root.FindAllBuildCache(TreeScope_Subtree, &condition, &cache) }.ok()?;
     let count = unsafe { list.Length() }.ok()?;
     if count > MAX_ELEMENTS {
         return None;
     }
     let mut text = Vec::new();
     for i in 0..count {
-        let name = unsafe { list.GetElement(i).ok()?.CachedName() }.ok()?;
-        text.extend_from_slice(&name);
+        let element = unsafe { list.GetElement(i) }.ok()?;
+        text.extend_from_slice(&unsafe { element.CachedName() }.ok()?);
+        text.push(0);
+        let handle = unsafe { element.CachedNativeWindowHandle() }.ok()?;
+        if !handle.is_invalid()
+            && let Some(shown) = window_caption(handle)
+        {
+            text.extend_from_slice(&shown);
+        }
         text.push(0);
     }
     Some(text)
@@ -571,7 +578,7 @@ impl Session {
         }
         let mut before = invoke_control_state(owner.1, element, || true)?;
         before.caption = window_caption(self.window);
-        before.text = window_text(&self.automation, &self.root, &self.cache);
+        before.text = window_text(&self.automation, &self.root);
         if window_owner(self.window) != Some(owner) {
             return None;
         }

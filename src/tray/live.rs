@@ -248,6 +248,7 @@ foreach ($button in @(@('Save', 'saved'), @('Delete draft', 'deleted'), @('Run a
 }
 $status = New-Object Windows.Forms.Label
 $status.Text = 'Not exported yet'
+$status.AccessibleName = 'Export status'
 $status.SetBounds(230, 68, 170, 24)
 $form.Controls.Add($status)
 $export = New-Object Windows.Forms.Button
