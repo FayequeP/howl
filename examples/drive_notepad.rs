@@ -2,6 +2,7 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::{
         env,
+        path::PathBuf,
         process::Command,
         thread,
         time::{Duration, Instant},
@@ -18,9 +19,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let text = env::args()
         .nth(1)
         .unwrap_or_else(|| "Zipline wrote this in Notepad using Windows UI Automation.".into());
-    let child = Command::new("notepad.exe").spawn()?;
+    let notepad = PathBuf::from(env::var_os("SystemRoot").ok_or("SystemRoot is not set")?)
+        .join("System32")
+        .join("notepad.exe");
+    let mut child = Command::new(notepad).spawn()?;
     let deadline = Instant::now() + Duration::from_secs(10);
     let (mut reader, mut events, mut executor) = loop {
+        if let Some(status) = child.try_wait()? {
+            return Err(format!("Notepad exited before opening an editor: {status}").into());
+        }
         match NativeUi::for_process(child.id()) {
             Ok(adapters) => break adapters,
             Err(error) if Instant::now() >= deadline => return Err(error.into()),

@@ -22,7 +22,7 @@ cargo test --workspace --locked
 On an interactive Windows desktop, try the native demo:
 
 ```sh
-cargo run --locked --example notepad
+cargo run --locked --example drive_notepad
 ```
 
 It opens a new Notepad process and attempts to write into its editor. It tries
