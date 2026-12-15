@@ -1,5 +1,15 @@
 # Offline voice input
 
+## Guided setup (recommended)
+
+Launch **Zipline Tray** (`cargo run --locked --bin zipline-tray -- --setup`, or
+automatically on first run after installing). Step 1 downloads the official
+CPU-only Vosk 0.3.45 Windows runtime and small English model into
+`%LOCALAPPDATA%\Zipline\voice`, verifies both SHA-256 checksums before
+unpacking, and lets you test your microphone and try your first spoken command.
+
+## Manual CLI setup
+
 On x64 Windows, extract the free [Vosk 0.3.45 Windows release](https://github.com/alphacep/vosk-api/releases/tag/v0.3.45)
 and the [small English model `vosk-model-small-en-us-0.15`](https://alphacephei.com/vosk/models).
 Keep the runtime DLLs together in their extracted directory and use only a
