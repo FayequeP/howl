@@ -27,6 +27,80 @@ const BARE_BUTTONS: &[&str] = &[
     "ok", "cancel", "save", "close", "apply", "next", "back", "finish", "done", "yes", "no",
     "retry", "skip", "continue", "submit", "send", "print", "undo", "redo", "refresh", "search",
 ];
+const GRAMMAR_WORDS: &[&str] = &[
+    "set",
+    "to",
+    "clear",
+    "toggle",
+    "select",
+    "scroll",
+    "up",
+    "down",
+    "in",
+    "into",
+    "on",
+    "line",
+    "lines",
+    "the",
+    "please",
+    "zipline",
+    "button",
+    "field",
+    "box",
+    "checkbox",
+    "check",
+    "tab",
+    "item",
+    "link",
+    "uh",
+    "um",
+    "erm",
+    "hey",
+    "okay",
+    "can",
+    "could",
+    "would",
+    "will",
+    "you",
+    "for",
+    "me",
+    "thanks",
+    "thank",
+    "launch",
+    "start",
+    "google",
+    "look",
+    "then",
+    "and",
+    "zero",
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "ten",
+    "eleven",
+    "twelve",
+    "thirteen",
+    "fourteen",
+    "fifteen",
+    "sixteen",
+    "seventeen",
+    "eighteen",
+    "nineteen",
+    "twenty",
+    "thirty",
+    "forty",
+    "fifty",
+    "sixty",
+    "seventy",
+    "eighty",
+    "ninety",
+];
 const DEFAULT_SCROLL_LINES: i32 = 3;
 const SENTENCE_END: [char; 3] = ['.', '!', '?'];
 
@@ -80,6 +154,29 @@ fn named_action(verb: &str) -> Option<(Operation, &'static [Role])> {
     }
 }
 
+/// Every word a command for `snapshot` can use: the grammar's own words and the words
+/// of each accessible name. Speech recognizers can be limited to these words.
+pub fn vocabulary(snapshot: &Snapshot) -> Vec<String> {
+    let names: Vec<String> = snapshot
+        .elements
+        .iter()
+        .map(|element| normalize_name(&element.name))
+        .collect();
+    let mut words: Vec<String> = [INVOKE_VERBS, TYPE_VERBS, BARE_BUTTONS, GRAMMAR_WORDS]
+        .concat()
+        .into_iter()
+        .map(str::to_owned)
+        .chain(names.iter().flat_map(|name| {
+            name.split(|c: char| !(c.is_alphanumeric() || "'".contains(c)))
+                .filter(|word| !word.is_empty())
+                .map(str::to_owned)
+        }))
+        .collect();
+    words.sort();
+    words.dedup();
+    words
+}
+
 /// Normalize an accessible name or a spoken target: case, whitespace, access-key `&`,
 /// and trailing `.`/`!`/`?`/`…`/`:` are ignored.
 pub fn normalize_name(name: &str) -> String {
@@ -104,9 +201,16 @@ pub fn same_name(a: &str, b: &str) -> bool {
     !a.is_empty() && a == b
 }
 
-/// Trusted impact for an operation on a named target. Text can only raise caution:
-/// an unrecognized name stays routine, and any risky keyword requires confirmation.
+/// Initial impact hint for a grammar match. Dispatch independently assesses the
+/// resolved action, including effects that cannot be inferred from its name.
 pub fn impact_for(name: &str, operation: &Operation) -> Impact {
+    if matches!(operation, Operation::SetValue(_) | Operation::Scroll { .. }) {
+        return Impact::Routine;
+    }
+    named_impact(name)
+}
+
+pub(crate) fn named_impact(name: &str) -> Impact {
     const RULES: &[(Impact, &[&str])] = &[
         (
             Impact::AdminOrUac,
@@ -118,7 +222,14 @@ pub fn impact_for(name: &str, operation: &Operation) -> Impact {
         ),
         (
             Impact::Install,
-            &["install", "uninstall", "setup", "update now", "restart now"],
+            &[
+                "install",
+                "uninstall",
+                "setup",
+                "set up",
+                "update now",
+                "restart now",
+            ],
         ),
         (
             Impact::Pay,
@@ -145,12 +256,21 @@ pub fn impact_for(name: &str, operation: &Operation) -> Impact {
                 "wipe",
                 "reset",
                 "overwrite",
+                "get rid of",
             ],
         ),
         (
             Impact::Send,
             &[
-                "send", "post", "publish", "share", "submit", "reply", "forward", "upload",
+                "send",
+                "post",
+                "publish",
+                "share",
+                "submit",
+                "reply",
+                "forward",
+                "upload",
+                "shoot it over",
             ],
         ),
         (
@@ -166,9 +286,6 @@ pub fn impact_for(name: &str, operation: &Operation) -> Impact {
             ],
         ),
     ];
-    if matches!(operation, Operation::SetValue(_) | Operation::Scroll { .. }) {
-        return Impact::Routine;
-    }
     let name = normalize_name(name);
     let words: Vec<&str> = name
         .split(|c: char| !c.is_alphanumeric())

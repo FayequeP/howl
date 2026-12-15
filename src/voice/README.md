@@ -73,7 +73,11 @@ please?”, and release **Space**. You don't need to say an exact command.
 Press **Esc** to cancel without submitting. Each run listens for one utterance,
 for at most 30 seconds. The Windows default microphone must be enabled and
 accessible to desktop apps. Audio stays in memory and transcription is
-offline. While you speak, changing hypotheses can start command resolution.
+offline. With Vosk, recognition prefers command words and the names on
+screen, so a short command such as “click delete” is not heard as a
+similar-sounding phrase; other speech, and text you dictate after “type,”
+“set” or “search,” uses open vocabulary. After you release **Space**, the app prints what it heard. While you speak, changing
+hypotheses can start command resolution.
 Only the final transcript can trigger actions through the app's safety and
 verification path. The examples use the simulated fixture; pass a supported
 `--target` to use voice with a live app instead.
@@ -133,3 +137,7 @@ For Zipformer, set `SHERPA_DLL` and `SHERPA_MODEL` to the paths above and
 `SHERPA_TEST_PCM` to raw 16 kHz mono signed 16-bit little-endian PCM of
 “open calculator” (tested with the Windows SAPI David voice). Run
 `cargo test --locked --test voice streams_zipformer_command_offline -- --ignored`.
+
+To check phrase biasing, record “click delete” in the same PCM format, set
+`VOSK_COMMAND_PCM` to it, and run
+`cargo test --locked --test voice vosk_hears_an_on_screen_command_with_phrase_bias -- --ignored`.
