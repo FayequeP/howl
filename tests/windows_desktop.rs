@@ -906,14 +906,14 @@ $form.Add_Shown({{ $form.Activate() }})
             .spawn()
             .expect("launch the password fixture"),
     );
-    let window = until("the password fixture", || {
-        windows_with_title(&title).into_iter().next()
-    });
     let mut desktop = NativeDesktop::new();
-    let target = WindowSelector::Query(WindowQuery {
+    let query = WindowQuery {
         title: Some(TitleMatch::Exact(title.clone())),
         process: None,
-    });
+    };
+    let shown = wait(&mut desktop, WaitCondition::Appears(query.clone()), STARTUP);
+    assert!(shown.met, "the password fixture is shown: {shown:?}");
+    let target = WindowSelector::Query(query);
     for chord in ["A", "Shift+A", "Ctrl+V", "Shift+Insert", "Space"] {
         let result = run(
             &mut desktop,
@@ -935,5 +935,4 @@ $form.Add_Shown({{ $form.Activate() }})
         },
     );
     assert!(tab.is_ok(), "{tab:?}");
-    let _ = window;
 }
