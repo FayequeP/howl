@@ -3,26 +3,30 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender, TryRecvError},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SPACE,
 };
 use zipline::{
     commands,
-    uia::contract::{Snapshot, TreeQuality},
+    core::contract::StepOutcome,
+    uia::contract::{Bounds, Snapshot, TreeQuality},
     voice::{contract::VoiceUnavailable, diag, windows::DesktopVoice},
 };
 
 use crate::{
     live::{self, TargetWindow},
-    push_to_talk::Event,
-    shell::{ConfirmationDetail, PendingClarification},
+    shell::{ConfirmationDetail, PendingClarification, Presenter, Preview, StepResult},
 };
+
+/// How long the outline and label stay up before a routine action runs.
+const PREVIEW_DWELL: Duration = Duration::from_millis(1_000);
+const STOP_POLL: Duration = Duration::from_millis(15);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum HoldMode {
@@ -30,30 +34,85 @@ pub(super) enum HoldMode {
     Button,
 }
 
+pub(super) enum Job {
+    /// Listen while the shortcut or button is held, then run what was heard.
+    Listen(HoldMode),
+    /// Run a typed instruction.
+    Typed(String),
+    /// Run the one action the user has just approved.
+    Approved(ConfirmationDetail),
+}
+
 pub(super) struct Request {
+    pub id: u64,
     pub target: Option<TargetWindow>,
     pub pending: Option<PendingClarification>,
-    pub hold_mode: HoldMode,
+    pub job: Job,
 }
 
 pub(super) struct Update {
-    pub event: Event,
-    pub detail: Option<String>,
+    /// The request this update belongs to.
+    pub id: u64,
+    pub kind: UpdateKind,
+}
+
+pub(super) enum UpdateKind {
+    CaptureStarted,
+    Released,
+    Preview(Preview),
+    Finished(Box<Finished>),
+}
+
+pub(super) struct Finished {
+    pub outcome: Option<StepOutcome>,
+    pub detail: String,
     pub clarification: Option<PendingClarification>,
     pub confirmation: Option<ConfirmationDetail>,
+    pub bounds: Option<Bounds>,
     pub target: Option<TargetWindow>,
+    /// Speech could not be captured at all, so typing is the way to give the instruction.
+    pub voice_unavailable: bool,
+}
+
+impl Finished {
+    fn without_action(target: Option<TargetWindow>, detail: impl Into<String>) -> Self {
+        Self {
+            outcome: None,
+            detail: detail.into(),
+            clarification: None,
+            confirmation: None,
+            bounds: None,
+            target,
+            voice_unavailable: false,
+        }
+    }
+
+    fn from_step(target: TargetWindow, result: StepResult) -> Self {
+        Self {
+            outcome: Some(result.outcome),
+            detail: result.message,
+            clarification: result.clarification,
+            confirmation: result.confirmation,
+            bounds: result.bounds,
+            target: Some(target),
+            voice_unavailable: false,
+        }
+    }
 }
 
 enum WorkerMessage {
-    Start(Request),
+    Start(Box<Request>),
     Unload(mpsc::SyncSender<()>),
 }
 
+/// The tray's one command thread. Spoken, typed and approved requests run here in turn,
+/// so two commands never drive a window at the same time.
 pub(super) struct Worker {
     start: Sender<WorkerMessage>,
     updates: Receiver<Update>,
     stopping: Arc<AtomicBool>,
     release_button: Arc<AtomicBool>,
+    stopped_through: Arc<AtomicU64>,
 }
 
 impl Worker {
@@ -62,26 +121,36 @@ impl Worker {
         let (sender, updates) = mpsc::channel();
         let stopping = Arc::new(AtomicBool::new(false));
         let release_button = Arc::new(AtomicBool::new(false));
+        let stopped_through = Arc::new(AtomicU64::new(0));
         let stop = stopping.clone();
         let release = release_button.clone();
+        let stopped = stopped_through.clone();
         thread::Builder::new()
             .name("zipline-tray-voice".into())
-            .spawn(move || work(requests, sender, &stop, &release))?;
+            .spawn(move || work(requests, sender, &stop, &release, &stopped))?;
         Ok(Self {
             start,
             updates,
             stopping,
             release_button,
+            stopped_through,
         })
     }
 
     pub fn start(&self, request: Request) -> bool {
         self.release_button.store(false, Ordering::Relaxed);
-        self.start.send(WorkerMessage::Start(request)).is_ok()
+        self.start
+            .send(WorkerMessage::Start(Box::new(request)))
+            .is_ok()
     }
 
     pub fn release_button(&self) {
         self.release_button.store(true, Ordering::Relaxed);
+    }
+
+    /// Stop the request with this id, and any earlier one, before its next action.
+    pub fn stop(&self, id: u64) {
+        self.stopped_through.fetch_max(id, Ordering::Relaxed);
     }
 
     pub fn unload(&self) {
@@ -104,6 +173,32 @@ impl Drop for Worker {
     }
 }
 
+/// Shows each action on the tray's overlay before it runs, and lets the stop key
+/// cancel it while it is only being shown. An approved action is shown for the same
+/// second: it is the last chance to stop it, and the window's text read before that
+/// second is what keeps a ticking clock from counting as the action's effect.
+struct LivePresenter<'a> {
+    show: &'a dyn Fn(Preview),
+    stopped: &'a dyn Fn() -> bool,
+}
+
+impl Presenter for LivePresenter<'_> {
+    fn about_to_act(&mut self, preview: &Preview) -> bool {
+        if (self.stopped)() {
+            return false;
+        }
+        (self.show)(preview.clone());
+        let shown = Instant::now();
+        while shown.elapsed() < PREVIEW_DWELL {
+            if (self.stopped)() {
+                return false;
+            }
+            thread::sleep(STOP_POLL);
+        }
+        !(self.stopped)()
+    }
+}
+
 fn voice_paths(
     local_app_data: Option<PathBuf>,
     dll: Option<PathBuf>,
@@ -121,6 +216,7 @@ const SETUP_UNAVAILABLE: &str =
     "Offline voice model not found. Install Vosk into %LOCALAPPDATA%\\Zipline\\voice.";
 const MICROPHONE_UNAVAILABLE: &str =
     "Could not capture speech. Check your microphone and try again.";
+const NO_TARGET: &str = "No active app window found. Click an app window and try again.";
 
 fn microphone_unavailable(error: &dyn std::error::Error) -> String {
     let detail = diag::last_error().unwrap_or_else(|| {
@@ -167,7 +263,7 @@ fn load() -> Result<DesktopVoice, String> {
     })
 }
 
-fn shortcut_held() -> bool {
+pub(super) fn shortcut_held() -> bool {
     [VK_CONTROL, VK_MENU, VK_SPACE]
         .into_iter()
         .all(|key| unsafe { GetAsyncKeyState(key.0.into()) }.is_negative())
@@ -178,9 +274,9 @@ fn work(
     updates: Sender<Update>,
     stopping: &AtomicBool,
     release_button: &AtomicBool,
+    stopped_through: &AtomicU64,
 ) {
     let mut voice = None;
-    let post = |update: Update| updates.send(update).is_ok();
     while let Ok(message) = requests.recv() {
         if stopping.load(Ordering::Relaxed) {
             break;
@@ -191,91 +287,103 @@ fn work(
                 let _ = done.send(());
                 continue;
             }
-            WorkerMessage::Start(request) => request,
+            WorkerMessage::Start(request) => *request,
         };
-        let target = request.target.clone();
-        let voice = match &mut voice {
-            Some(voice) => voice,
-            slot @ None => match load() {
-                Ok(voice) => slot.insert(voice),
-                Err(detail) => {
-                    if !post(Update {
-                        event: Event::Finished(None),
-                        detail: Some(detail),
-                        clarification: None,
-                        confirmation: None,
-                        target,
-                    }) {
-                        break;
-                    }
-                    continue;
+        let id = request.id;
+        let post = |kind| updates.send(Update { id, kind }).is_ok();
+        let stopped =
+            || stopping.load(Ordering::Relaxed) || stopped_through.load(Ordering::Relaxed) >= id;
+        let show = |preview| {
+            let _ = post(UpdateKind::Preview(preview));
+        };
+        let mut presenter = LivePresenter {
+            show: &show,
+            stopped: &stopped,
+        };
+        let target = request.target;
+        let finished = match request.job {
+            Job::Typed(text) => match target {
+                Some(target) => {
+                    let result = live::run_on_window(
+                        &target,
+                        &text,
+                        false,
+                        request.pending.as_ref(),
+                        &mut presenter,
+                    );
+                    Finished::from_step(target, result)
                 }
+                None => Finished::without_action(None, NO_TARGET),
             },
-        };
-        let pending = request.pending.clone();
-        let (outcome, detail, clarification, confirmation) = {
-            let held = || {
-                !stopping.load(Ordering::Relaxed)
-                    && match request.hold_mode {
-                        HoldMode::Hotkey => shortcut_held(),
-                        HoldMode::Button => !release_button.load(Ordering::Relaxed),
-                    }
-            };
-            match voice.listen_while_held(
-                held,
-                || {
-                    let _ = post(Update {
-                        event: Event::CaptureStarted,
-                        detail: None,
-                        clarification: None,
-                        confirmation: None,
-                        target: target.clone(),
-                    });
-                },
-                || {
-                    let _ = post(Update {
-                        event: Event::Released,
-                        detail: None,
-                        clarification: None,
-                        confirmation: None,
-                        target: target.clone(),
-                    });
-                },
-            ) {
-                Ok(Some(text)) if !stopping.load(Ordering::Relaxed) => {
-                    if let Some(target) = &target {
-                        let result = live::run_on_window(target, &text, true, pending.as_ref());
-                        (
-                            Some(result.outcome),
-                            result.message,
-                            result.clarification,
-                            result.confirmation,
-                        )
-                    } else {
-                        (
-                            None,
-                            "No active app window found. Click an app window and try again.".into(),
-                            None,
-                            None,
-                        )
-                    }
+            Job::Approved(confirmed) => match target {
+                Some(target) => {
+                    let result = live::run_approved(&target, &confirmed, &mut presenter);
+                    Finished::from_step(target, result)
                 }
-                Ok(_) => (
-                    None,
-                    "No speech captured. Hold Ctrl+Alt+Space until you finish speaking.".into(),
-                    None,
-                    None,
-                ),
-                Err(error) => (None, microphone_unavailable(error.as_ref()), None, None),
+                None => Finished::without_action(None, NO_TARGET),
+            },
+            Job::Listen(hold_mode) => {
+                let voice = match &mut voice {
+                    Some(voice) => voice,
+                    slot @ None => match load() {
+                        Ok(voice) => slot.insert(voice),
+                        Err(detail) => {
+                            if !post(UpdateKind::Finished(Box::new(Finished {
+                                voice_unavailable: true,
+                                ..Finished::without_action(target, detail)
+                            }))) {
+                                break;
+                            }
+                            continue;
+                        }
+                    },
+                };
+                let held = || {
+                    !stopped()
+                        && match hold_mode {
+                            HoldMode::Hotkey => shortcut_held(),
+                            HoldMode::Button => !release_button.load(Ordering::Relaxed),
+                        }
+                };
+                let heard = voice.listen_while_held(
+                    held,
+                    || {
+                        let _ = post(UpdateKind::CaptureStarted);
+                    },
+                    || {
+                        let _ = post(UpdateKind::Released);
+                    },
+                );
+                match heard {
+                    _ if stopped() => Finished {
+                        outcome: Some(StepOutcome::Stopped),
+                        ..Finished::without_action(target, "Stopped. Nothing was run.")
+                    },
+                    Ok(Some(text)) => match target {
+                        Some(target) => {
+                            let result = live::run_on_window(
+                                &target,
+                                &text,
+                                true,
+                                request.pending.as_ref(),
+                                &mut presenter,
+                            );
+                            Finished::from_step(target, result)
+                        }
+                        None => Finished::without_action(None, NO_TARGET),
+                    },
+                    Ok(None) => Finished::without_action(
+                        target,
+                        "No speech captured. Hold Ctrl+Alt+Space until you finish speaking.",
+                    ),
+                    Err(error) => Finished {
+                        voice_unavailable: true,
+                        ..Finished::without_action(target, microphone_unavailable(error.as_ref()))
+                    },
+                }
             }
         };
-        if !post(Update {
-            event: Event::Finished(outcome),
-            detail: Some(detail),
-            clarification,
-            confirmation,
-            target,
-        }) {
+        if !post(UpdateKind::Finished(Box::new(finished))) {
             break;
         }
     }
@@ -310,5 +418,31 @@ mod tests {
             Some((dll, model))
         );
         assert_eq!(voice_paths(None, None, None), None);
+    }
+
+    #[test]
+    fn an_approved_action_is_shown_for_the_full_second_and_can_still_be_stopped() {
+        let preview = Preview {
+            text: "Clicking \"Delete draft\"".into(),
+            bounds: None,
+            approved: true,
+        };
+        let show = |_| {};
+        let started = Instant::now();
+        let never = || false;
+        let mut presenter = LivePresenter {
+            show: &show,
+            stopped: &never,
+        };
+        assert!(presenter.about_to_act(&preview));
+        assert!(started.elapsed() >= PREVIEW_DWELL);
+
+        let started = Instant::now();
+        let after_a_moment = || started.elapsed() >= Duration::from_millis(200);
+        let mut presenter = LivePresenter {
+            show: &show,
+            stopped: &after_a_moment,
+        };
+        assert!(!presenter.about_to_act(&preview));
     }
 }

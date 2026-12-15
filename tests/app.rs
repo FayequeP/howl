@@ -405,7 +405,7 @@ fn live_actions_require_confirmation_regardless_of_spoken_wording_or_operation()
         ),
         ("Buy", Role::Button, "choose buy", Impact::Pay),
         ("Set it up", Role::Button, "tap set it up", Impact::Unknown),
-        ("Continue", Role::Button, "continue", Impact::Unknown),
+        ("Continue", Role::Button, "continue", Impact::Install),
         ("Ｓｅｎｄ", Role::Button, "click Ｓｅｎｄ", Impact::Unknown),
         ("Send", Role::Edit, "type draft into send", Impact::Send),
         ("Pay", Role::Checkbox, "toggle pay", Impact::Pay),
@@ -415,7 +415,7 @@ fn live_actions_require_confirmation_regardless_of_spoken_wording_or_operation()
             "scroll down in install",
             Impact::Install,
         ),
-        ("Done", Role::Other, "select done", Impact::Unknown),
+        ("Done", Role::Other, "select done", Impact::Install),
     ];
     let snapshot = Snapshot {
         version: 1,
@@ -547,7 +547,7 @@ fn provider_operations_use_the_resolved_label_and_reject_stale_targets() {
         (
             ElementRef { snapshot: 1, id: 3 },
             Operation::Invoke,
-            StepReport::NeedsConfirmation(Impact::Unknown),
+            StepReport::NeedsConfirmation(Impact::Send),
             Some("invoke 'Continue\\u{202e}'"),
         ),
         (

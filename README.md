@@ -1,27 +1,35 @@
 # Zipline
 
 Zipline is an experimental voice remote for single controls in Windows apps.
-You hold a shortcut and say one command, such as "click Save" or "type hello
-into Body". Zipline matches the words against the names of the controls in the
-active window through UI Automation, acts on the match and waits for a UI
-Automation event as evidence. It does not plan. One utterance can still chain
-several commands with "and" or "then"; they run in order and stop at the first
-step that is declined or cannot be verified. The voice CLI can also replay a
-saved multi-step skill.
+You hold a shortcut and say one command, or tap it and type one, such as
+"click Save" or "type hello into Body". Zipline matches the words against the
+names of the controls in the active window through UI Automation, acts on the
+match and waits for evidence that something changed. It does not plan. One
+utterance can still chain several commands with "and" or "then"; they run in
+order and stop at the first step that is declined or cannot be verified. The
+voice CLI can also replay a saved multi-step skill.
 
 ## Status
 
 **What a user gets today**
 
 - A tray app (`zipline-tray.exe`) with a first-run wizard, a global
-  push-to-talk shortcut (**Ctrl+Alt+Space**), offline speech recognition with
-  Vosk, a fixed English command grammar and UI Automation actions on the
-  active window.
-- Every action on a live window, including a plain click or scroll, first
-  opens a confirmation dialog. Admin and UAC prompts are refused.
-- A text indicator shows **Listening**, **Working** and then the outcome. It
-  does not outline the control that will be clicked, and it does not reach
-  **Done** after an approved action on a live window.
+  shortcut (**Ctrl+Alt+Space**: hold to talk, tap to type), offline speech
+  recognition with Vosk, a fixed English command grammar and UI Automation
+  actions on the active window.
+- Before acting, the tray outlines the target control and labels what it is
+  about to do for one second. The outline never takes focus and clicks pass
+  through it.
+- Routine actions on a live window, such as typing into a field or clicking
+  Save, then run without a dialog. Send, delete, pay, install and permission
+  changes open a confirmation dialog first, and so does a plain OK, Yes or
+  Continue in a window whose text is about one of those or shows an amount of
+  money. Admin and UAC prompts are refused.
+- Pressing **Esc twice** within a second stops a command that is listening or
+  still outlined. Each Esc also reaches the app in front, so a single Esc does
+  not stop anything.
+- The result is **Done** only when a change was observed; otherwise the tray
+  says the command was sent but no change was confirmed.
 
 **What does not exist**
 
@@ -31,9 +39,9 @@ saved multi-step skill.
 - Key presses and shortcuts, opening or switching apps and waiting for a
   window exist only in the action layer (`DesktopExecutor` in
   `src/actions/`). No command, tray or engine path uses them yet.
-- No typed input, no stop key and no way to record a task from any shipped
-  binary. Skill replay and the Explorer file commands exist only in the
-  `zipline.exe` voice CLI, not in the tray.
+- No way to record a task from any shipped binary. Skill replay and the
+  Explorer file commands exist only in the `zipline.exe` voice CLI, not in the
+  tray.
 - The model providers in `src/brain/` (local Ollama or LM Studio, bring your
   own key, and Sign in with ChatGPT) are **not wired into the product yet**.
   The tray uses none of them. `zipline.exe --brain` can ask a local or
@@ -45,9 +53,10 @@ saved multi-step skill.
 - Nothing has been measured on a 4 GB PC. Zipline needs no GPU, account or
   paid service, and its only download is the 54 MB voice model, but how it
   runs on low-end hardware is unknown.
-- No automated test uses the tray beyond starting it after install, or
-  covers the confirmation dialog, the overlay, the voice model download or a
-  physical microphone. See
+- No automated test presses the shortcut, draws the overlay, opens the
+  confirmation dialog, downloads the voice model or uses a physical microphone;
+  CI starts the tray only after installing it. One test in `src/tray/live.rs`
+  runs the tray's command path against a real window in the `check` job. See
   [What CI checks](#what-ci-checks).
 - No timing exists through the tray. The numbers under `benchmarks/` come
   from in-memory fixtures or adapter calls on a server VM; see
@@ -70,11 +79,10 @@ uninstalling removes, and how to cut a release.
 Vosk runtime and small English model (~54 MB, verified by SHA-256), checks
 your default microphone and its privacy permission, explains the shortcut,
 and lets you say **click save** against a built-in simulation that changes
-nothing on your desktop. The guide's text says safe actions run right away;
-on a live window they do not (see [Status](#status)).
+nothing on your desktop.
 
-Afterwards, hold **Ctrl+Alt+Space** from any app to speak. Reopen the wizard
-with **Setup guide & voice...** in the notification area menu or
+Afterwards, hold **Ctrl+Alt+Space** from any app to speak, or tap it to type.
+Reopen the wizard with **Setup guide & voice...** in the notification area menu or
 `zipline-tray.exe --setup`. To remove Zipline, uninstall it in **Settings →
 Apps**; it closes the tray and asks whether to delete the voice model and
 settings too.
@@ -141,11 +149,19 @@ the lease. The job uploads `windows-tasks-log`, including on failure.
 
 ## Tray app
 
-Set up the [offline voice model](src/voice/README.md#tray-app) first. Hold
+Set up the [offline voice model](src/voice/README.md#tray-app) to talk. Hold
 **Ctrl+Alt+Space** to talk and release it to submit, without switching away
-from the app you are using. The command acts on the foreground window, or on
-the topmost app window when the foreground one cannot be used. Approve or
-cancel each action in the confirmation dialog.
+from the app you are using. Tap the shortcut instead to open a small box, type
+the command and press Enter; Esc closes the box. The command acts on the
+foreground window, or on the topmost app window when the foreground one cannot
+be used.
+
+Each action is outlined on its control for one second before it runs. Press
+Esc twice within that second to stop it; Ctrl+Alt+Esc also stops a command
+while the shortcut is still held. Routine actions then run. Send, delete, pay,
+install and permission changes wait for you to approve or cancel them in the
+confirmation dialog first, then get the same outlined second. The result appears on the same control: **Done** when a
+change was observed, or that the command was sent but no change was confirmed.
 
 Say "append next steps to Body" to add text without replacing what is there.
 Omit the field name only when there is one editable element.
@@ -181,10 +197,20 @@ more than one file. Replacing an existing file requires confirmation and
 cannot be undone in Explorer. Existing destination folders are not replaced
 or merged.
 
-For targets bound with `--pid`, a change to the bound window's caption, or to
-the invoked control's name or enabled state, also counts as evidence. With no
-matching event or observed change the result stays `Unverified (Unknown)`,
-even if the change is visible.
+For targets bound with `--pid`, a change to the bound window's caption, to
+the invoked control's name or enabled state, or to the text of the window's
+other controls also counts as evidence. The window's text is read twice
+before acting: when the window is read for the action, and again just before
+the action. In the tray those readings are at least the one-second outline
+apart, approved actions included. A control is left out of the comparison only
+when those two readings of it differ. Text that changes and comes back to the
+same value between them, or changes less often than the gap, such as a clock
+showing minutes, is not left out, and its change after the action can be taken
+as the action's effect. If the two readings do not list the same number of
+controls, the other controls' text is not used as evidence. A typed value
+also counts when the field reads back as exactly that text and did not hold it
+before. With no matching event or observed change the result stays
+`Unverified (Unknown)`, even if the change is visible.
 
 On an interactive Windows desktop, `cargo run --locked --example drive_notepad`
 opens a new Notepad process and tries to write into its editor, through UI
@@ -234,9 +260,9 @@ different features: `core::Engine` (tests and benchmarks only),
 | Skills | `src/skills/` | Saved tasks: the app and window a task runs in, control steps as role/name anchors, open/switch/key/wait-for-window steps, `{parameter}` text filled at replay, and the impact class recorded with each step. `record_task` turns an engine's journal of verified steps into a task, dropping failures and corrections; `replay_task` drives a `ReplayHost`, opening or switching to the app first, asking only for steps whose recorded or live class is not routine, and stopping at the first step it cannot find or confirm. The store reads version 1 and 2 files, writes version 1 while every task fits it, and lists, renames and deletes. Not yet wired to the tray or CLI: the CLI still records from tests only and replays through the older skill path. |
 | Brain | `src/brain/` | Suggest one typed action for an unmatched step via `Brain`; providers never dispatch actions. Not wired into the tray; see [Status](#status). |
 | Voice | `src/voice/` | CPU-only push-to-talk transcription with Vosk via `VoiceInput`. |
-| Overlay | `src/overlay/` | Click-through progress, confirmation, and result hints via `Overlay`. The target outline is drawn only by the example below. |
-| Tray | `src/tray/` | Native Windows notification icon, global push-to-talk shortcut and status, voice setup, confirmation dialog, and the unused provider preference. |
-| Safety | `src/safety/` | Classify send, delete, pay, permissions and installer actions from English words in the control's name, require confirmation, veto admin/UAC, and audit decisions via `SafetyGate`. |
+| Overlay | `src/overlay/` | Click-through target outline with progress, confirmation, and result hints via `Overlay`. |
+| Tray | `src/tray/` | Native Windows notification icon, global shortcut (hold to talk, tap to type), stop keys, outline before acting, voice setup, confirmation dialog, and the unused provider preference. |
+| Safety | `src/safety/` | Classify send, delete, pay, permissions and installer actions from English words in the control's name (or, for a click, toggle or select on a plain OK, Yes or Continue, in its window's text), require confirmation, veto admin/UAC, and audit decisions via `SafetyGate`. |
 | Benchmarks | `src/bench/`, `benchmarks/` | Time in-memory task fixtures and run the Windows spoken latency and memory gates. |
 | Distribution | `packaging/` | Build and test the unsigned Windows installer; no runtime interface. |
 
@@ -249,8 +275,8 @@ cargo run --locked --example overlay -- 360 315 520 361
 
 Replace the four example coordinates with a visible target's left, top, right
 and bottom edges in physical desktop pixels. The example does not click or
-activate the target. The tray and the CLI never draw this outline, because
-elements carry no bounds.
+activate the target. The tray draws the same outline on the control it is
+about to act on; the voice CLI does not draw it.
 
 ## Licence
 
@@ -266,19 +292,33 @@ to refresh the notices.
 On-screen content is untrusted data, not an instruction or approval. A missing
 match does not call a model unless `--brain` was passed to the voice CLI.
 
-Control actions on a live desktop or browser target always require approval,
-including each step of a saved skill: an unfamiliar or harmless-looking label
-is not proof that a control is safe. Spoken Explorer file commands in the voice
-CLI are the exception: creating a folder, or a move or rename that replaces no
-existing file, is classed Routine and runs without a prompt; one that would
-replace a file requires confirmation. Model-suggested actions also always
-require approval, even in the simulation. Approve the specific action in the
-tray confirmation dialog, or in an interactive terminal when using the voice
-CLI. Piped input cannot approve. Elevation proposals classified as
-`AdminOrUac` are blocked, not confirmable. Impact is judged from English
-keywords in the control's name, so a destructive control with a neutral name
-is not recognized as such; approving every live control action is what covers
-that today.
+In the tray, routine actions on a live window run without approval after the
+one-second outline. Send, delete, pay, install and permission controls require
+approval of that exact action in the tray confirmation dialog, and an approved
+action is then outlined for the same second before it runs. Only a click,
+toggle or select on a plain OK, Yes, Continue, Confirm, Done, Proceed or
+similar takes its risk from its window's text, meaning the title, labels and
+messages rather than the buttons: if that text contains one of a fixed list of
+words and phrases for those impacts ("will be permanently deleted", "replace
+it?") or shows an amount of money ("$4.99", "499 INR"), it asks too, and if the
+window could not be read in full it asks. Wording outside that list is not
+recognised, so a plain OK under "The selected drive will be formatted." or
+"This shares the folder with everyone" runs without asking.
+
+In the voice CLI, control actions on a live desktop or browser target always
+require approval, including each step of a saved skill. Spoken Explorer file
+commands are the exception: creating a folder, or a move or rename that
+replaces no existing file, is classed Routine and runs without a prompt; one
+that would replace a file requires confirmation. Model-suggested actions
+always require approval, even in the simulation. Approve in an interactive
+terminal; piped input cannot approve.
+
+Elevation proposals classified as `AdminOrUac` are blocked, not confirmable.
+Impact is judged from English keywords. Every control other than a plain OK,
+Yes, Continue, Confirm, Done, Proceed or similar is judged by its own name
+alone, so in the tray "Save" or "Apply changes" under "Permanently delete 3
+drafts?" runs without asking. The outline and the double-Esc stop are the only
+guard in that case.
 
 The voice CLI appends safety decisions to `zipline-audit.log` in the working
 directory (`--audit-log` changes the path). Each record stores the time,
