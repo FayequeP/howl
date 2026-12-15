@@ -512,3 +512,305 @@ fn dispatch_reassesses_routine_proposals_against_the_live_target() {
         StepOutcome::ActionFailed(ActionError::StaleTarget),
     );
 }
+
+/// A window whose "Clean up" button opens a standard delete-confirmation dialog.
+mod dialog_window {
+    use super::*;
+    use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+    use zipline::core::contract::Scope;
+
+    pub type Calls = Rc<RefCell<Vec<String>>>;
+
+    pub struct CleanUpWindow {
+        pub in_dialog: bool,
+        /// The click lands but the executor times out waiting on the modal dialog.
+        pub invoke_times_out: bool,
+        opening: bool,
+        pending: VecDeque<UiEvent>,
+        pub calls: Calls,
+    }
+
+    impl CleanUpWindow {
+        pub fn new() -> Self {
+            Self {
+                in_dialog: false,
+                invoke_times_out: false,
+                opening: false,
+                pending: VecDeque::new(),
+                calls: Calls::default(),
+            }
+        }
+
+        fn call(&self, name: impl Into<String>) {
+            self.calls.borrow_mut().push(name.into());
+        }
+    }
+
+    pub fn element(snapshot: u64, id: u64, role: Role, name: &str) -> Element {
+        Element {
+            reference: ElementRef { snapshot, id },
+            role,
+            name: name.into(),
+        }
+    }
+
+    impl UiReader for CleanUpWindow {
+        fn snapshot(&mut self) -> Snapshot {
+            let elements = if self.in_dialog {
+                vec![
+                    element(
+                        2,
+                        1,
+                        Role::Other,
+                        "These 3 files will be permanently deleted.",
+                    ),
+                    element(2, 2, Role::Button, "OK"),
+                    element(2, 3, Role::Button, "Cancel"),
+                ]
+            } else {
+                vec![
+                    element(1, 1, Role::Button, "Clean up"),
+                    element(1, 2, Role::Button, "Save"),
+                ]
+            };
+            Snapshot {
+                version: if self.in_dialog { 2 } else { 1 },
+                quality: TreeQuality::Usable,
+                elements,
+            }
+        }
+    }
+
+    impl UiEvents for CleanUpWindow {
+        fn discard_pending(&mut self) {
+            self.call("discard_pending");
+            self.pending.clear();
+        }
+
+        fn next_event(&mut self, _timeout: Duration) -> Option<UiEvent> {
+            self.pending.pop_front()
+        }
+    }
+
+    impl Scope for CleanUpWindow {
+        fn execute(&mut self, action: &Action, _route: Route) -> Result<Receipt, ActionError> {
+            let current = self.snapshot();
+            if action.target.snapshot != current.version {
+                return Err(ActionError::StaleTarget);
+            }
+            let name = current
+                .elements
+                .iter()
+                .find(|element| element.reference == action.target)
+                .map(|element| element.name.clone())
+                .ok_or(ActionError::StaleTarget)?;
+            self.call(format!("execute {name}"));
+            self.opening = !self.in_dialog && name == "Clean up";
+            if self.invoke_times_out {
+                return Err(ActionError::Unavailable);
+            }
+            let expected = UiEvent {
+                source: action.target,
+                kind: ChangeKind::Invoked,
+            };
+            self.pending.push_back(expected);
+            Ok(Receipt { expected })
+        }
+
+        fn title(&mut self) -> Option<String> {
+            Some(if self.in_dialog { "Clean up" } else { "Files" }.into())
+        }
+
+        fn before_action(&mut self, _action: &Action, target: &Element) {
+            self.call(format!("before_action {}", target.name));
+        }
+
+        fn follow_dialog(&mut self) -> Option<String> {
+            self.call("follow_dialog");
+            if std::mem::take(&mut self.opening) {
+                self.in_dialog = true;
+                return Some("Clean up".into());
+            }
+            None
+        }
+    }
+}
+
+#[test]
+fn the_instruction_loop_follows_a_dialog_the_action_opened_and_checks_it() {
+    use dialog_window::CleanUpWindow;
+    use zipline::core::contract::{
+        InstructionLoop, NoOperator, Operator, Planned, Settings, Stage, Step,
+    };
+
+    #[derive(Default)]
+    struct Stages(Vec<Stage>);
+
+    impl Operator for Stages {
+        fn confirm(&mut self, _planned: &Planned<'_>) -> bool {
+            false
+        }
+
+        fn stage(&mut self, stage: Stage) {
+            self.0.push(stage);
+        }
+    }
+
+    let mut window = CleanUpWindow::new();
+    let mut stages = Stages::default();
+    let settings = Settings {
+        route: Route::BackgroundOnly,
+        confirm_live: false,
+        timeout: TIMEOUT,
+    };
+    let resolver = SpeechResolver::default();
+    let opened = InstructionLoop {
+        scope: &mut window,
+        safety: &FixedPolicy,
+        verifier: &mut EventVerifier,
+        operator: &mut stages,
+        settings,
+    }
+    .run(Step::command("click Clean up", &resolver));
+    assert_eq!(
+        opened.outcome,
+        StepOutcome::Completed(Verification::Verified)
+    );
+    assert_eq!(opened.dialog.as_deref(), Some("Clean up"));
+    assert_eq!(
+        stages.0,
+        [
+            Stage::Resolved,
+            Stage::Checked(Decision::Allow),
+            Stage::Outlined,
+            Stage::Acted,
+            Stage::DialogFollowed,
+            Stage::Verified(Verification::Verified),
+        ]
+    );
+    assert!(window.in_dialog, "the dialog is now the scope");
+
+    // The next step resolves inside the dialog, and its OK carries the dialog's Delete.
+    let ok = InstructionLoop {
+        scope: &mut window,
+        safety: &FixedPolicy,
+        verifier: &mut EventVerifier,
+        operator: &mut NoOperator,
+        settings,
+    }
+    .run(Step::command("click OK", &resolver));
+    assert_eq!(ok.outcome, StepOutcome::NeedsConfirmation(Impact::Delete));
+    assert_eq!(ok.target.map(|target| target.name).as_deref(), Some("OK"));
+    assert_eq!(
+        window.calls.borrow().as_slice(),
+        [
+            "before_action Clean up",
+            "discard_pending",
+            "execute Clean up",
+            "follow_dialog",
+        ]
+    );
+}
+
+#[test]
+fn a_step_resolved_by_its_caller_runs_the_same_loop() {
+    use dialog_window::{CleanUpWindow, element};
+    use zipline::core::contract::{InstructionLoop, NoOperator, Resolved, Settings, Step};
+
+    // The planner and replay hand the loop their own resolution; safety still applies.
+    let mut window = CleanUpWindow::new();
+    window.in_dialog = true;
+    let ok = element(2, 2, Role::Button, "OK");
+    let report = InstructionLoop {
+        scope: &mut window,
+        safety: &FixedPolicy,
+        verifier: &mut EventVerifier,
+        operator: &mut NoOperator,
+        settings: Settings {
+            route: Route::BackgroundOnly,
+            confirm_live: false,
+            timeout: TIMEOUT,
+        },
+    }
+    .run(Step::new(|_: &Snapshot| {
+        Resolved::Proposal(Proposal {
+            action: Action {
+                target: ok.reference,
+                operation: Operation::Invoke,
+            },
+            impact: Impact::Routine,
+        })
+    }));
+    assert_eq!(
+        report.outcome,
+        StepOutcome::NeedsConfirmation(Impact::Delete)
+    );
+    assert!(window.calls.borrow().is_empty(), "nothing ran");
+
+    let suggested = InstructionLoop {
+        scope: &mut window,
+        safety: &FixedPolicy,
+        verifier: &mut EventVerifier,
+        operator: &mut NoOperator,
+        settings: Settings {
+            route: Route::BackgroundOnly,
+            confirm_live: false,
+            timeout: TIMEOUT,
+        },
+    }
+    .run(Step::new(|_: &Snapshot| {
+        Resolved::Suggested(Action {
+            target: ElementRef { snapshot: 2, id: 3 },
+            operation: Operation::Invoke,
+        })
+    }));
+    assert_eq!(
+        suggested.outcome,
+        StepOutcome::NeedsConfirmation(Impact::Unknown),
+        "a model's suggestion always asks"
+    );
+}
+
+#[test]
+fn a_click_that_times_out_on_the_modal_dialog_it_opened_still_follows_it() {
+    use dialog_window::CleanUpWindow;
+    use zipline::core::contract::{InstructionLoop, NoOperator, Settings, Step};
+
+    let resolver = SpeechResolver::default();
+    let settings = Settings {
+        route: Route::BackgroundOnly,
+        confirm_live: false,
+        timeout: TIMEOUT,
+    };
+    let mut window = CleanUpWindow::new();
+    window.invoke_times_out = true;
+    let opened = InstructionLoop {
+        scope: &mut window,
+        safety: &FixedPolicy,
+        verifier: &mut EventVerifier,
+        operator: &mut NoOperator,
+        settings,
+    }
+    .run(Step::command("click Clean up", &resolver));
+    assert_eq!(
+        opened.outcome,
+        StepOutcome::Completed(Verification::Verified)
+    );
+    assert_eq!(opened.dialog.as_deref(), Some("Clean up"));
+    assert!(window.in_dialog);
+
+    // With no dialog to show for it, a failed action stays failed.
+    let failed = InstructionLoop {
+        scope: &mut window,
+        safety: &FixedPolicy,
+        verifier: &mut EventVerifier,
+        operator: &mut NoOperator,
+        settings,
+    }
+    .run(Step::command("click Cancel", &resolver));
+    assert_eq!(
+        failed.outcome,
+        StepOutcome::ActionFailed(ActionError::Unavailable)
+    );
+    assert_eq!(failed.dialog, None);
+}

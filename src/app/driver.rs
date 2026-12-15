@@ -17,6 +17,8 @@ use std::time::Duration;
 
 #[cfg(windows)]
 mod explorer;
+#[cfg(windows)]
+pub mod window;
 
 const NAV_TIMEOUT: Duration = Duration::from_secs(10);
 const NETWORK_QUIET: Duration = Duration::from_millis(100);
@@ -35,6 +37,16 @@ pub trait UiDriver {
     fn discard_pending(&mut self);
     fn next_event(&mut self, timeout: Duration) -> Option<UiEvent>;
     fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError>;
+
+    /// Called just before `action` runs, so the driver can tell afterwards whether the
+    /// action opened a dialog.
+    fn before_action(&mut self, _action: &Action) {}
+
+    /// When the last action opened a dialog, drive that dialog from now on and return
+    /// its title.
+    fn follow_dialog(&mut self) -> Option<String> {
+        None
+    }
 
     fn explorer_folder(&mut self) -> Option<std::path::PathBuf> {
         None
@@ -477,6 +489,7 @@ pub fn connect_desktop(pid: Option<u32>) -> Result<Box<dyn UiDriver>, String> {
     Ok(Box::new(explorer::Desktop {
         inner: SplitDriver::new(label, reader, events, executor),
         window,
+        dialogs_before: None,
     }))
 }
 

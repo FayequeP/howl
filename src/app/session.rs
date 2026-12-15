@@ -1,9 +1,9 @@
 use super::{
     cli::{CliConfig, TargetSpec, parse_brain_spec},
-    driver::{DriverEvents, UiDriver, connect_target},
+    driver::{UiDriver, connect_target},
 };
 use crate::{
-    actions::contract::{Action, ActionError, ExplorerCommand, Operation, Route},
+    actions::contract::{Action, ActionError, ExplorerCommand, Operation, Receipt, Route},
     brain::{
         CredentialStore, ProviderBrain, ProviderConfig,
         contract::{Brain, BrainMode, DecisionContext},
@@ -14,22 +14,19 @@ use crate::{
         normalize_name,
         speech::{SpeechResolver, next_desktop_clause},
     },
-    core::contract::{SkillOutcome, SkillStop},
+    core::contract::{
+        InstructionLoop, Operator, Planned, Report, Resolved, Scope, Settings, SkillOutcome,
+        SkillStop, Step, StepOutcome,
+    },
     ocr::contract::{OcrReader, Region},
     overlay::contract::{Hint, HintKind, Overlay},
-    safety::{
-        assess_resolved_target,
-        contract::{Decision, Impact, Proposal, SafetyGate},
-    },
+    safety::contract::{Impact, Proposal, SafetyGate},
     skills::{
         AnchorReplayer, FileSkills, MemoryRecorder, capture_verified,
         contract::{ReplayResolution, SkillRecorder, SkillReplayer, SkillStep, SkillStore},
     },
-    uia::contract::{Element, Role, Snapshot, TreeQuality},
-    verification::{
-        EventVerifier,
-        contract::{Verification, Verifier},
-    },
+    uia::contract::{Element, Role, Snapshot, TreeQuality, UiEvent, UiEvents, UiReader},
+    verification::{EventVerifier, contract::Verification},
 };
 use std::{
     collections::{BTreeSet, HashMap},
@@ -170,6 +167,7 @@ impl AppSession {
         #[cfg(windows)]
         {
             use super::driver::ExplorerChange;
+            use crate::safety::contract::Decision;
 
             let result = self
                 .driver
@@ -245,24 +243,27 @@ impl AppSession {
         before: &Snapshot,
         io: &mut dyn UserIo,
     ) -> StepReport {
-        let (action, used_brain) = match resolver.resolve(command, before) {
-            Resolution::Action(proposal) => (proposal.action, false),
-            Resolution::Ambiguous => {
-                self.show_hint(HintKind::Result, "Ambiguous target; be more specific.");
-                return StepReport::Ambiguous;
-            }
-            Resolution::Unmatched => match self.suggest_with_brain(command, before) {
-                Some(action) => (action, true),
-                None => {
-                    self.show_hint(HintKind::Result, "No matching control found.");
-                    return StepReport::Unmatched {
-                        tree_quality: before.quality,
-                    };
-                }
+        let brain = self.brain.as_mut();
+        let step = Step::new(
+            |snapshot: &Snapshot| match resolver.resolve(command, snapshot) {
+                Resolution::Unmatched => match suggest_with_brain(brain, command, snapshot) {
+                    Some(action) => Resolved::Suggested(action),
+                    None => Resolved::Unmatched,
+                },
+                resolution => resolution.into(),
             },
-        };
-
-        self.execute_action(action, before, used_brain, io)
+        );
+        let report = run_cli_step(
+            self.driver.as_mut(),
+            self.safety.as_ref(),
+            self.overlay.as_mut(),
+            self.route,
+            self.timeout,
+            io,
+            before.clone(),
+            step,
+        );
+        self.finish_step(report)
     }
 
     pub fn run_skill(
@@ -320,7 +321,21 @@ impl AppSession {
                 }
                 ReplayResolution::Action(action) => action,
             };
-            let report = self.execute_action(action, &snapshot, false, io);
+            let proposal = Proposal {
+                action,
+                impact: Impact::Routine,
+            };
+            let report = run_cli_step(
+                self.driver.as_mut(),
+                self.safety.as_ref(),
+                self.overlay.as_mut(),
+                self.route,
+                self.timeout,
+                io,
+                snapshot,
+                Step::new(move |_: &Snapshot| Resolved::Proposal(proposal.clone())),
+            );
+            let report = self.finish_step(report);
             let reason = match report {
                 StepReport::Completed {
                     verification: Verification::Verified,
@@ -820,57 +835,29 @@ impl AppSession {
         }
     }
 
-    fn suggest_with_brain(&mut self, command: &str, snapshot: &Snapshot) -> Option<Action> {
-        let mode = self.brain.mode();
-        if mode == BrainMode::Disabled || snapshot.quality == TreeQuality::Unavailable {
-            return None;
-        }
-        let redacted_command;
-        let redacted_elements: Vec<Element>;
-        let (cmd_ref, elem_slice): (&str, &[Element]) = if mode == BrainMode::RemoteOptIn {
-            redacted_command = redact_for_remote(command);
-            redacted_elements = snapshot
-                .elements
-                .iter()
-                .map(|element| Element {
-                    reference: element.reference,
-                    role: element.role,
-                    name: redact_for_remote(&element.name),
-                })
-                .collect();
-            (&redacted_command, &redacted_elements)
-        } else {
-            (command, &snapshot.elements)
+    /// Hint and record the outcome of a step the instruction loop ran.
+    fn finish_step(&mut self, report: Report) -> StepReport {
+        let Some(target) = report.target else {
+            return match report.outcome {
+                StepOutcome::Ambiguous => {
+                    self.show_hint(HintKind::Result, "Ambiguous target; be more specific.");
+                    StepReport::Ambiguous
+                }
+                StepOutcome::ActionFailed(error) => StepReport::ActionFailed(error),
+                _ => {
+                    self.show_hint(HintKind::Result, "No matching control found.");
+                    StepReport::Unmatched {
+                        tree_quality: report.before.quality,
+                    }
+                }
+            };
         };
-        self.brain.suggest(DecisionContext {
-            command: cmd_ref,
-            changed_elements: elem_slice,
-        })
-    }
-
-    fn execute_action(
-        &mut self,
-        action: Action,
-        before: &Snapshot,
-        used_brain: bool,
-        io: &mut dyn UserIo,
-    ) -> StepReport {
-        let proposal = Proposal {
-            action,
-            impact: Impact::Routine,
-        };
-        let (proposal, target) = match assess_resolved_target(
-            before,
-            proposal,
-            used_brain || !self.driver.is_simulated(),
-        ) {
-            Ok(resolved) => resolved,
-            Err(error) => return StepReport::ActionFailed(error),
-        };
-        let target_name = target.name.clone();
-        match self.safety.assess(&proposal) {
-            Decision::Allow => {}
-            Decision::Block => {
+        let target_name = target.name;
+        let operation = report.operation.unwrap_or(Operation::Invoke);
+        let op_desc = describe_operation(&operation, &target_name);
+        let verification = match report.outcome {
+            StepOutcome::Completed(verification) => verification,
+            StepOutcome::Blocked => {
                 self.show_hint(
                     HintKind::Result,
                     &format!(
@@ -880,55 +867,18 @@ impl AppSession {
                 );
                 return StepReport::Blocked;
             }
-            Decision::Confirm(impact) => {
-                let op_desc = describe_operation(&proposal.action.operation, &target_name);
-                self.show_hint(
-                    HintKind::ConfirmationRequired,
-                    &format!("Confirm ({impact:?}): {op_desc}"),
-                );
-                let preview = confirmation_value_preview(&proposal.action.operation);
-                let approved = io
-                    .confirm(&format!(
-                        "Safety confirmation required ({impact:?}) to {op_desc}{preview}. Proceed?"
-                    ))
-                    .unwrap_or(false);
-                if !approved {
-                    self.show_hint(HintKind::Result, "Action cancelled.");
-                    return StepReport::NeedsConfirmation(impact);
-                }
+            StepOutcome::NeedsConfirmation(impact) => {
+                self.show_hint(HintKind::Result, "Action cancelled.");
+                return StepReport::NeedsConfirmation(impact);
             }
-        }
-
-        let op_desc = describe_operation(&proposal.action.operation, &target_name);
-        self.show_hint(HintKind::Progress, &format!("Running: {op_desc}"));
-
-        self.driver.discard_pending();
-        let navigation = (proposal.action.operation == Operation::Invoke)
-            .then(|| self.driver.explorer_folder())
-            .flatten()
-            .and_then(|folder| {
-                expected_explorer_folder(&folder, &target_name).map(|next| (folder, next))
-            });
-        let receipt = match self.driver.execute(&proposal.action, self.route) {
-            Ok(receipt) => receipt,
-            Err(error) => {
+            StepOutcome::ActionFailed(error) => {
                 self.show_hint(HintKind::Result, &format!("Action failed: {error:?}"));
                 return StepReport::ActionFailed(error);
             }
+            StepOutcome::Stopped | StepOutcome::Unmatched | StepOutcome::Ambiguous => {
+                return StepReport::Blocked;
+            }
         };
-        let mut verification = EventVerifier.verify(
-            receipt,
-            &mut DriverEvents(self.driver.as_mut()),
-            self.timeout,
-        );
-        if verification == Verification::Unknown
-            && let Some((before, expected)) = navigation
-            && let Some(after) = self.driver.explorer_folder()
-            && after != before
-            && after == expected
-        {
-            verification = Verification::Verified;
-        }
 
         let recorded = if verification == Verification::Verified && self.recorder.is_recording() {
             let after = self.driver.snapshot();
@@ -937,11 +887,15 @@ impl AppSession {
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect();
+            let action = Action {
+                target: target.reference,
+                operation: operation.clone(),
+            };
             capture_verified(
                 &mut self.recorder,
-                &proposal.action,
+                &action,
                 verification,
-                before,
+                &report.before,
                 &after,
                 &param_refs,
             )
@@ -959,10 +913,10 @@ impl AppSession {
         StepReport::Completed {
             verification,
             target_name,
-            operation: proposal.action.operation,
+            operation,
             simulated: self.driver.is_simulated(),
             recorded,
-            used_brain,
+            used_brain: report.suggested,
         }
     }
 
@@ -1061,6 +1015,151 @@ impl AppSession {
             }
         }
     }
+}
+
+/// Run one CLI step through the shared instruction loop.
+#[allow(clippy::too_many_arguments)]
+fn run_cli_step(
+    driver: &mut dyn UiDriver,
+    safety: &dyn SafetyGate,
+    overlay: &mut dyn Overlay,
+    route: Route,
+    timeout: Duration,
+    io: &mut dyn UserIo,
+    before: Snapshot,
+    step: Step<'_>,
+) -> Report {
+    InstructionLoop {
+        scope: &mut DriverScope {
+            driver,
+            navigation: None,
+        },
+        safety,
+        verifier: &mut EventVerifier,
+        operator: &mut CliOperator { overlay, io },
+        settings: Settings {
+            route,
+            confirm_live: true,
+            timeout,
+        },
+    }
+    .run_on(before, step)
+}
+
+/// The CLI's side of the instruction loop: sensitive actions ask on the terminal, and
+/// the overlay shows what is about to run.
+struct CliOperator<'a> {
+    overlay: &'a mut dyn Overlay,
+    io: &'a mut dyn UserIo,
+}
+
+impl Operator for CliOperator<'_> {
+    fn confirm(&mut self, planned: &Planned<'_>) -> bool {
+        let impact = planned.impact;
+        let op_desc = describe_operation(planned.operation, &planned.target.name);
+        self.overlay.show(Hint {
+            kind: HintKind::ConfirmationRequired,
+            text: &format!("Confirm ({impact:?}): {op_desc}"),
+        });
+        let preview = confirmation_value_preview(planned.operation);
+        self.io
+            .confirm(&format!(
+                "Safety confirmation required ({impact:?}) to {op_desc}{preview}. Proceed?"
+            ))
+            .unwrap_or(false)
+    }
+
+    fn about_to_act(&mut self, planned: &Planned<'_>) -> bool {
+        let op_desc = describe_operation(planned.operation, &planned.target.name);
+        self.overlay.show(Hint {
+            kind: HintKind::Progress,
+            text: &format!("Running: {op_desc}"),
+        });
+        true
+    }
+}
+
+/// A CLI target as the instruction loop's scope. Opening a folder in Explorer counts as
+/// the effect of the click that opened it.
+struct DriverScope<'a> {
+    driver: &'a mut dyn UiDriver,
+    navigation: Option<(std::path::PathBuf, std::path::PathBuf)>,
+}
+
+impl UiReader for DriverScope<'_> {
+    fn snapshot(&mut self) -> Snapshot {
+        self.driver.snapshot()
+    }
+}
+
+impl UiEvents for DriverScope<'_> {
+    fn discard_pending(&mut self) {
+        self.driver.discard_pending();
+    }
+
+    fn next_event(&mut self, timeout: Duration) -> Option<UiEvent> {
+        self.driver.next_event(timeout)
+    }
+}
+
+impl Scope for DriverScope<'_> {
+    fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError> {
+        self.driver.execute(action, route)
+    }
+
+    fn is_simulated(&self) -> bool {
+        self.driver.is_simulated()
+    }
+
+    fn before_action(&mut self, action: &Action, target: &Element) {
+        self.navigation = (action.operation == Operation::Invoke)
+            .then(|| self.driver.explorer_folder())
+            .flatten()
+            .and_then(|folder| {
+                expected_explorer_folder(&folder, &target.name).map(|next| (folder, next))
+            });
+        self.driver.before_action(action);
+    }
+
+    fn effect_seen(&mut self) -> bool {
+        self.navigation.take().is_some_and(|(before, expected)| {
+            self.driver
+                .explorer_folder()
+                .is_some_and(|after| after != before && after == expected)
+        })
+    }
+
+    fn follow_dialog(&mut self) -> Option<String> {
+        self.driver.follow_dialog()
+    }
+}
+
+fn suggest_with_brain(brain: &mut dyn Brain, command: &str, snapshot: &Snapshot) -> Option<Action> {
+    let mode = brain.mode();
+    if mode == BrainMode::Disabled || snapshot.quality == TreeQuality::Unavailable {
+        return None;
+    }
+    let redacted_command;
+    let redacted_elements: Vec<Element>;
+    let (cmd_ref, elem_slice): (&str, &[Element]) = if mode == BrainMode::RemoteOptIn {
+        redacted_command = redact_for_remote(command);
+        redacted_elements = snapshot
+            .elements
+            .iter()
+            .map(|element| Element {
+                reference: element.reference,
+                role: element.role,
+                name: redact_for_remote(&element.name),
+            })
+            .collect();
+        (&redacted_command, &redacted_elements)
+    } else {
+        (command, &snapshot.elements)
+    };
+    brain.suggest(DecisionContext {
+        command: cmd_ref,
+        changed_elements: elem_slice,
+    })
 }
 
 pub(super) fn spoken_skill_request(transcript: &str) -> Option<&str> {

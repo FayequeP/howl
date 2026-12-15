@@ -1,10 +1,11 @@
 use crate::{
-    actions::contract::{ActionError, ActionExecutor},
-    commands::contract::CommandResolver,
-    safety::contract::{Impact, SafetyGate},
-    uia::contract::{UiEvents, UiReader},
+    actions::contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route},
+    commands::contract::{CommandResolver, Resolution},
+    safety::contract::{Decision, Impact, Proposal, SafetyGate},
+    uia::contract::{Bounds, Element, Snapshot, UiEvents, UiReader},
     verification::contract::{Verification, Verifier},
 };
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StepOutcome {
@@ -42,4 +43,165 @@ pub enum SkillStop {
 pub enum SkillOutcome {
     Completed,
     Stopped { step: usize, reason: SkillStop },
+}
+
+/// The window the instruction loop reads, acts on and listens to. When an action opens
+/// a dialog, the scope can move to that dialog so the next step is resolved, outlined
+/// and safety-checked against the dialog itself.
+pub trait Scope: UiReader + UiEvents {
+    fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError>;
+
+    /// True only for a scope with no effects outside an in-memory fixture.
+    fn is_simulated(&self) -> bool {
+        false
+    }
+
+    /// The scope's window title, when it has one.
+    fn title(&mut self) -> Option<String> {
+        None
+    }
+
+    /// Called just before `action` runs on `target`, so the scope can note what it needs
+    /// to tell afterwards whether the action had an effect or opened a dialog.
+    fn before_action(&mut self, _action: &Action, _target: &Element) {}
+
+    /// Evidence of the last action's effect other than a UI event, such as Explorer
+    /// showing the folder that was opened.
+    fn effect_seen(&mut self) -> bool {
+        false
+    }
+
+    /// When the last action opened a dialog, make it the scope and return its title.
+    fn follow_dialog(&mut self) -> Option<String> {
+        None
+    }
+}
+
+/// What a resolver found for one step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Resolved {
+    Proposal(Proposal),
+    /// An action a model suggested. It always asks before running.
+    Suggested(Action),
+    Ambiguous,
+    Unmatched,
+}
+
+impl From<Resolution> for Resolved {
+    fn from(resolution: Resolution) -> Self {
+        match resolution {
+            Resolution::Action(proposal) => Resolved::Proposal(proposal),
+            Resolution::Ambiguous => Resolved::Ambiguous,
+            Resolution::Unmatched => Resolved::Unmatched,
+        }
+    }
+}
+
+/// One step of an instruction: how to find its action in the scope's current snapshot.
+/// The typed box, speech, the CLI, the planner and replay all hand the loop a step.
+pub struct Step<'a> {
+    resolve: Box<dyn FnMut(&Snapshot) -> Resolved + 'a>,
+}
+
+impl<'a> Step<'a> {
+    pub fn new(resolve: impl FnMut(&Snapshot) -> Resolved + 'a) -> Self {
+        Self {
+            resolve: Box::new(resolve),
+        }
+    }
+
+    pub fn command(command: &'a str, resolver: &'a dyn CommandResolver) -> Self {
+        Self::new(move |snapshot| resolver.resolve(command, snapshot).into())
+    }
+
+    pub(super) fn resolve(&mut self, snapshot: &Snapshot) -> Resolved {
+        (self.resolve)(snapshot)
+    }
+}
+
+/// The action the loop is about to run, as shown to the user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Planned<'a> {
+    pub target: &'a Element,
+    pub operation: &'a Operation,
+    pub impact: Impact,
+    pub bounds: Option<Bounds>,
+    /// The user approved this exact action.
+    pub approved: bool,
+}
+
+/// The user's side of the loop.
+pub trait Operator {
+    /// A sensitive action is about to run. Return `true` only when the user approved
+    /// this exact action; `false` stops the step with `NeedsConfirmation`.
+    fn confirm(&mut self, planned: &Planned<'_>) -> bool;
+
+    /// Outline the target before acting. Return `false` to stop before the action runs.
+    fn about_to_act(&mut self, _planned: &Planned<'_>) -> bool {
+        true
+    }
+
+    /// Each stage of the loop as it happens.
+    fn stage(&mut self, _stage: Stage) {}
+}
+
+/// Asks nobody: every sensitive action stops with `NeedsConfirmation`.
+pub struct NoOperator;
+
+impl Operator for NoOperator {
+    fn confirm(&mut self, _planned: &Planned<'_>) -> bool {
+        false
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Resolved,
+    Checked(Decision),
+    Outlined,
+    Acted,
+    Verified(Verification),
+    DialogFollowed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Settings {
+    pub route: Route,
+    /// Ask before a routine action on a live (not simulated) scope.
+    pub confirm_live: bool,
+    pub timeout: Duration,
+}
+
+/// What happened to one step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Report {
+    pub outcome: StepOutcome,
+    /// The snapshot the step was resolved against.
+    pub before: Snapshot,
+    pub target: Option<Element>,
+    pub operation: Option<Operation>,
+    pub impact: Option<Impact>,
+    /// Where the target is on screen, read when the step ended.
+    pub bounds: Option<Bounds>,
+    pub approved: bool,
+    pub suggested: bool,
+    /// The title of a dialog the action opened, which is now the scope.
+    pub dialog: Option<String>,
+}
+
+/// The one instruction loop: resolve, check safety, outline, act, verify, follow a dialog
+/// the action opened, report. The tray, the CLI and `Engine` all run steps through it.
+pub struct InstructionLoop<'a> {
+    pub scope: &'a mut dyn Scope,
+    pub safety: &'a dyn SafetyGate,
+    pub verifier: &'a mut dyn Verifier,
+    pub operator: &'a mut dyn Operator,
+    pub settings: Settings,
+}
+
+/// Joins a separate reader, event source and executor into one [`Scope`].
+pub struct SplitScope<'a> {
+    pub reader: &'a mut dyn UiReader,
+    pub events: &'a mut dyn UiEvents,
+    pub actions: &'a mut dyn ActionExecutor,
 }
