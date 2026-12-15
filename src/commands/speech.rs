@@ -114,6 +114,9 @@ fn trim_politeness(rest: &str) -> &str {
 fn spoken_verb(clause: &str) -> Option<(String, &str)> {
     let (verb, rest) = split_verb(clause.trim_end())?;
     let verb = verb.to_ascii_lowercase();
+    if verb == "search" && trim_politeness(rest).is_empty() {
+        return Some((verb, ""));
+    }
     if verb == "look"
         && let Some((up, tail)) = split_verb(rest)
         && up.eq_ignore_ascii_case("up")

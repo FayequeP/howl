@@ -86,6 +86,24 @@ fn spoken_bare_buttons_accept_trailing_politeness() {
 }
 
 #[test]
+fn spoken_polite_search_invokes_the_button_without_dictating_politeness() {
+    let mut snapshot = dialog();
+    snapshot.elements.push(element(11, Role::Button, "Search"));
+    assert_eq!(
+        spoken_action("Search please", &snapshot),
+        (11, Operation::Invoke, Impact::Routine)
+    );
+    assert_eq!(
+        spoken_action("look up please", &snapshot).1,
+        Operation::SetValue("please".into())
+    );
+    snapshot
+        .elements
+        .retain(|element| element.role != Role::Edit);
+    assert_eq!(spoken_action("Search please", &snapshot).0, 11);
+}
+
+#[test]
 fn spoken_compound_recognizes_polite_bare_buttons_at_clause_boundaries() {
     let snapshot = dialog();
     for transcript in [
