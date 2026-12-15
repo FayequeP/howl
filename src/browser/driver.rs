@@ -19,12 +19,32 @@ use std::{
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[derive(Clone, PartialEq, Eq)]
+struct Target {
+    backend_id: u64,
+    role: Option<String>,
+    name: Option<String>,
+}
+
+impl Target {
+    fn from_ax_node(node: &Json) -> Option<Self> {
+        if matches!(node.get("ignored"), Some(Json::Bool(true))) {
+            return None;
+        }
+        Some(Self {
+            backend_id: node.get("backendDOMNodeId")?.u64()?,
+            role: ax_value(node, "role").map(str::to_owned),
+            name: ax_value(node, "name").map(str::to_owned),
+        })
+    }
+}
+
 pub struct CdpBrowser {
     config: CdpConfig,
     session: Option<Session>,
     process: Option<BrowserProcess>,
     version: u64,
-    targets: HashMap<u64, u64>,
+    targets: HashMap<u64, Target>,
     evidence: VecDeque<UiEvent>,
     pending_requests: HashMap<String, String>,
     last_network_activity: Option<Instant>,
@@ -359,13 +379,10 @@ impl UiReader for CdpBrowser {
         };
         snapshot.quality = TreeQuality::Usable;
         for node in nodes {
-            if matches!(node.get("ignored"), Some(Json::Bool(true))) {
-                continue;
-            }
-            let Some(backend_id) = node.get("backendDOMNodeId").and_then(Json::u64) else {
+            let Some(target) = Target::from_ax_node(node) else {
                 continue;
             };
-            let role = match ax_value(node, "role") {
+            let role = match target.role.as_deref() {
                 Some("button" | "toggleButton") => Role::Button,
                 Some(
                     "textbox" | "searchbox" | "spinbutton" | "TextField" | "TextFieldWithComboBox",
@@ -379,15 +396,15 @@ impl UiReader for CdpBrowser {
                 }
             };
             let id = snapshot.elements.len() as u64 + 1;
-            self.targets.insert(id, backend_id);
             snapshot.elements.push(Element {
                 reference: ElementRef {
                     snapshot: self.version,
                     id,
                 },
                 role,
-                name: ax_value(node, "name").unwrap_or_default().into(),
+                name: target.name.clone().unwrap_or_default(),
             });
+            self.targets.insert(id, target);
         }
         snapshot
     }
@@ -423,14 +440,18 @@ impl ActionExecutor for CdpBrowser {
         if action.target.snapshot != self.version {
             return Err(ActionError::StaleTarget);
         }
-        let backend = *self
+        let approved = self
             .targets
             .get(&action.target.id)
+            .cloned()
             .ok_or(ActionError::StaleTarget)?;
         let object = self
             .send(
                 "DOM.resolveNode",
-                Json::object([("backendNodeId", Json::Number(backend.to_string()))]),
+                Json::object([(
+                    "backendNodeId",
+                    Json::Number(approved.backend_id.to_string()),
+                )]),
             )
             .map_err(|error| match error {
                 CommandError::Rejected(error)
@@ -451,22 +472,45 @@ impl ActionExecutor for CdpBrowser {
             .and_then(Json::str)
             .ok_or(ActionError::Unavailable)?;
         let (kind, body, arguments) = script(&action.operation);
-        let function = format!("function(value) {{ if (!this.isConnected) return null; {body} }}");
-        let result = self.send(
-            "Runtime.callFunctionOn",
+        let current = self.send(
+            "Accessibility.getPartialAXTree",
             Json::object([
                 ("objectId", object.into()),
-                ("functionDeclaration", Json::String(function)),
-                ("arguments", Json::Array(arguments)),
-                ("returnByValue", Json::Bool(true)),
-                ("userGesture", Json::Bool(false)),
+                ("fetchRelatives", Json::Bool(false)),
             ]),
         );
+        let still_approved = current
+            .ok()
+            .as_ref()
+            .and_then(|result| result.get("nodes"))
+            .and_then(Json::array)
+            .is_some_and(|nodes| match nodes {
+                [node] => Target::from_ax_node(node).as_ref() == Some(&approved),
+                _ => false,
+            })
+            && self.targets.get(&action.target.id) == Some(&approved);
+        let result = if still_approved {
+            let function =
+                format!("function(value) {{ if (!this.isConnected) return null; {body} }}");
+            self.send(
+                "Runtime.callFunctionOn",
+                Json::object([
+                    ("objectId", object.into()),
+                    ("functionDeclaration", Json::String(function)),
+                    ("arguments", Json::Array(arguments)),
+                    ("returnByValue", Json::Bool(true)),
+                    ("userGesture", Json::Bool(false)),
+                ]),
+            )
+            .map_err(|_| ActionError::Unavailable)
+        } else {
+            Err(ActionError::StaleTarget)
+        };
         let _ = self.send(
             "Runtime.releaseObject",
             Json::object([("objectId", object.into())]),
         );
-        let result = result.map_err(|_| ActionError::Unavailable)?;
+        let result = result?;
         if result.get("exceptionDetails").is_some() {
             return Err(ActionError::Unavailable);
         }
