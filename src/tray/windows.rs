@@ -773,7 +773,11 @@ impl App {
     /// Show the typed box. A quick tap of the shortcut, a missing voice setup and the
     /// tray icon all lead here.
     fn open_typing(&mut self, note: Option<&str>) {
-        if !self.voice_status.update(Event::TypingOpened) {
+        self.open_typing_on(Event::TypingOpened, note);
+    }
+
+    fn open_typing_on(&mut self, event: Event, note: Option<&str>) {
+        if !self.voice_status.update(event) {
             return;
         }
         self.abandon_request();
@@ -918,7 +922,7 @@ impl App {
             if self.shortcut_pressed_at.is_some() {
                 self.voice_note = Some(finished.detail);
             } else {
-                self.open_typing(Some(&finished.detail));
+                self.open_typing_on(Event::VoiceFailed, Some(&finished.detail));
             }
             return;
         }
