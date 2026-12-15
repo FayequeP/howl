@@ -405,7 +405,7 @@ fn live_actions_require_confirmation_regardless_of_spoken_wording_or_operation()
         ),
         ("Buy", Role::Button, "choose buy", Impact::Pay),
         ("Set it up", Role::Button, "tap set it up", Impact::Unknown),
-        ("Continue", Role::Button, "continue", Impact::Unknown),
+        ("Continue", Role::Button, "continue", Impact::Install),
         ("Ｓｅｎｄ", Role::Button, "click Ｓｅｎｄ", Impact::Unknown),
         ("Send", Role::Edit, "type draft into send", Impact::Send),
         ("Pay", Role::Checkbox, "toggle pay", Impact::Pay),

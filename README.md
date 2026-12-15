@@ -256,7 +256,7 @@ different features: `core::Engine` (tests and benchmarks only),
 | Voice | `src/voice/` | CPU-only push-to-talk transcription with Vosk via `VoiceInput`. |
 | Overlay | `src/overlay/` | Click-through target outline with progress, confirmation, and result hints via `Overlay`. |
 | Tray | `src/tray/` | Native Windows notification icon, global shortcut (hold to talk, tap to type), stop keys, outline before acting, voice setup, confirmation dialog, and the unused provider preference. |
-| Safety | `src/safety/` | Classify send, delete, pay, permissions and installer actions from English words in the control's name (or, for a plain OK, Yes or Continue, in the rest of its window), require confirmation, veto admin/UAC, and audit decisions via `SafetyGate`. |
+| Safety | `src/safety/` | Classify send, delete, pay, permissions and installer actions from English words in the control's name (or, for a click on a plain OK, Yes or Continue, in its window's text), require confirmation, veto admin/UAC, and audit decisions via `SafetyGate`. |
 | Benchmarks | `src/bench/`, `benchmarks/` | Time in-memory task fixtures and run the Windows spoken latency and memory gates. |
 | Distribution | `packaging/` | Build and test the unsigned Windows installer; no runtime interface. |
 
@@ -288,9 +288,10 @@ match does not call a model unless `--brain` was passed to the voice CLI.
 
 In the tray, routine actions on a live window run without approval after the
 one-second outline. Send, delete, pay, install and permission changes require
-approval of that exact action in the tray confirmation dialog. A control whose
-name only agrees (OK, Yes, Continue, Confirm, Done, Proceed and similar) is
-judged by the text of the rest of its window: if that text names one of those
+approval of that exact action in the tray confirmation dialog. A click on a
+button whose name only agrees (OK, Yes, Continue, Confirm, Done, Proceed and
+similar) is judged by its window's text, meaning the title, labels and
+messages rather than the other controls: if that text names one of those
 impacts or shows an amount of money, it asks too, and if the window could not
 be read in full it asks.
 
