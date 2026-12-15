@@ -41,11 +41,19 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-On Windows, press **Ctrl+Alt+Space** or open **Open command bar** from the
-Zipline notification area icon (check the hidden icons menu if needed).
-Type `click save` and press Enter for a routine step, or try `click delete`
-to see the safety confirmation. Cancel or press Esc at the prompt to keep the
-step from running. Use **Quit Zipline** in the tray menu to exit.
+On Windows, hold **Ctrl+Alt+Space** to talk and release the shortcut to submit,
+without switching away from the foreground app. Set up the free
+[offline voice model](src/voice/README.md#tray-app) first. The click-through
+indicator shows **Listening**, **Working**, **Done**, or **Needs your input**.
+Try saying “click save”; the tray still simulates commands without changing
+your desktop.
+
+Choose **Type instead** from the Zipline notification area icon (check the
+hidden icons menu if needed) to enter a command or review why voice needs
+input. Voice never approves a sensitive command: type `click delete` and
+press Enter to review its safety confirmation. Cancel or press Esc at the
+prompt to keep the step from running. Use **Quit Zipline** in the tray menu
+to exit.
 
 **Provider settings** saves a per-user preference in
 `%LOCALAPPDATA%\Zipline\provider`. The tray demo still runs with deterministic
@@ -118,14 +126,20 @@ and summarizes 50 measured runs by default (`--warmups`, `--iterations`).
 It includes per-run outcomes and min/p50/p95/max in microseconds, using
 nearest rank (sorted rank = ceil(percentile × count / 100)). Missing outcomes
 are null, and any failed warm-up or measured attempt fails the gate. Gates
-are inclusive; override these provisional defaults for your target hardware:
+are inclusive. Defaults are based on the
+[research report's “Latency, RAM and quality budgets” section](https://app.devin.ai/attachments/8adc1902-2c58-4b0d-a123-33cdfffdbe2d/zipline-beat-skydive-freefall.md#latency-ram-and-quality-budgets-release-gates-not-measured-capabilities).
+First dispatch is a proxy for the report's first visible effect; the fixture
+does not measure when an app presents that effect. The 360 MiB baseline is
+applied to peak working set without OCR; the 450 MiB runtime-tree cap is
+applied to this benchmark's single-process private commit, not measured
+across a live desktop process tree. Override the defaults as needed:
 
 | Gate | Default | Override |
 | --- | ---: | --- |
 | Last speech to dispatch p95 | 500 ms | `--dispatch-p95-us` |
-| Last speech to verified p95 | 1,000 ms | `--verified-p95-us` |
-| Process peak resident working set | 512 MiB | `--peak-working-set-bytes` |
-| Process peak private committed bytes | 512 MiB | `--peak-private-bytes` |
+| Last speech to verified p95 | 800 ms | `--verified-p95-us` |
+| Process peak resident working set | 360 MiB | `--peak-working-set-bytes` |
+| Process peak private committed bytes | 450 MiB | `--peak-private-bytes` |
 
 Windows process peaks cover the benchmark executable's lifetime, including
 model load and warm-ups; private bytes measure commit, not resident RAM.
@@ -154,7 +168,7 @@ point is `src/tray/main.rs`.
 | Brain | `src/brain/` | Suggest a typed action for unmatched steps via `Brain`; providers never dispatch actions. |
 | Voice | `src/voice/` | CPU-only push-to-talk transcription via `VoiceInput`. |
 | Overlay | `src/overlay/` | Non-blocking progress, confirmation, and result hints via `Overlay`. |
-| Tray | `src/tray/` | Native Windows notification icon, global shortcut, command bar, and provider preferences around the demo Engine. |
+| Tray | `src/tray/` | Native Windows notification icon, global push-to-talk shortcut and status, typed fallback, and provider preferences around the demo Engine. |
 | Safety | `src/safety/` | Require confirmation for send, delete, pay, permissions, installers, and unknown effects; veto admin/UAC and audit decisions via `SafetyGate`. |
 | Benchmarks | `src/bench/`, `benchmarks/RESULTS.md` | Measure offline task fixtures (with optional Freefall comparison) and run Windows spoken latency and memory gates. |
 | Distribution | `packaging/` | Build and test the unsigned Windows installer; no runtime interface. |
