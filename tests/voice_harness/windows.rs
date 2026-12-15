@@ -33,8 +33,9 @@ use zipline::{
     },
     verification::{EventVerifier, contract::Verification},
     voice::{
-        PushToTalk,
+        PcmCapture, PushToTalk, SAMPLE_RATE,
         contract::VoiceInput,
+        diag,
         windows::{Microphone, Vosk},
     },
 };
@@ -45,6 +46,9 @@ const PAD: Duration = Duration::from_millis(180);
 const POLL: Duration = Duration::from_millis(10);
 const PLAYBACK_TIMEOUT: Duration = Duration::from_secs(12);
 const TARGET: ElementRef = ElementRef { snapshot: 1, id: 1 };
+const PROBE_TONE_MS: u32 = 600;
+const PROBE_TONE_PEAK: f32 = 12_000.0;
+const PROBE_AUDIBLE_PEAK: u16 = 1_000;
 
 type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -130,7 +134,7 @@ fn default_microphone_voice_tasks() -> TestResult<()> {
             "smoke_failed"
         },
         engine: "Zipline Engine, Grammar, FixedPolicy, EventVerifier and FixtureExecutor",
-        capture: "production Microphone (WinMM WAVE_MAPPER) + PushToTalk + Vosk",
+        capture: "production Microphone (WASAPI shared mode, WinMM fallback) + PushToTalk + Vosk",
         playback: "WinMM PlaySoundW (default render endpoint)",
         cases: samples.len(),
         exact_transcripts: samples.iter().filter(|s| s.word_errors == 0).count(),
@@ -159,6 +163,131 @@ fn default_microphone_voice_tasks() -> TestResult<()> {
         "clean TTS control did not transcribe and verify"
     );
     Ok(())
+}
+
+#[derive(Serialize)]
+struct Probe {
+    schema_version: u32,
+    capture: &'static str,
+    reason: String,
+}
+
+/// Reports whether sound played on the default playback endpoint reaches Zipline's
+/// `Microphone`. It recognizes no speech, so a passing probe is not a voice result.
+#[test]
+#[ignore = "plays a tone on the default playback endpoint; run scripts/voice-harness/probe.ps1"]
+fn default_microphone_hears_default_playback() -> TestResult<()> {
+    let report = env_path("ZIPLINE_VOICE_PROBE")?;
+    let tone = report.with_extension("wav");
+    fs::write(&tone, probe_tone())?;
+    let (capture, reason) = match hear(&tone.canonicalize()?) {
+        Ok(peak) if peak >= PROBE_AUDIBLE_PEAK => (
+            "available",
+            format!("Zipline's Microphone heard the probe tone (peak {peak} of 32767)."),
+        ),
+        Ok(peak) => (
+            "unavailable",
+            format!(
+                "Zipline's Microphone opened the default capture endpoint but the probe tone did not reach it (peak {peak} of 32767)."
+            ),
+        ),
+        Err(reason) => ("unavailable", reason),
+    };
+    println!("voice capture probe: {capture}: {reason}");
+    serde_json::to_writer_pretty(
+        fs::File::create(report)?,
+        &Probe {
+            schema_version: 1,
+            capture,
+            reason,
+        },
+    )?;
+    Ok(())
+}
+
+fn probe_tone() -> Vec<u8> {
+    let samples = SAMPLE_RATE * PROBE_TONE_MS / 1000;
+    let mut wav = Vec::new();
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + samples * 2).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    wav.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(samples * 2).to_le_bytes());
+    for sample in 0..samples {
+        let phase = sample as f32 * 440.0 * std::f32::consts::TAU / SAMPLE_RATE as f32;
+        wav.extend_from_slice(&((phase.sin() * PROBE_TONE_PEAK) as i16).to_le_bytes());
+    }
+    wav
+}
+
+fn hear(tone: &Path) -> Result<u16, String> {
+    let failed = |stage: &str| {
+        format!(
+            "Zipline's Microphone could not {stage} the default capture endpoint ({}).",
+            diag::last_error().unwrap_or_else(|| "no diagnostic was recorded".into())
+        )
+    };
+    let mut mic = Microphone::new().map_err(|_| failed("open"))?;
+    mic.start().map_err(|_| failed("open"))?;
+    let playback = play(tone);
+    let deadline = Instant::now() + PLAYBACK_TIMEOUT;
+    let mut peak = 0;
+    let mut listen_until = None;
+    loop {
+        for _ in 0..64 {
+            let Some(pcm) = mic.read().map_err(|_| failed("read"))? else {
+                break;
+            };
+            peak = pcm.iter().map(|s| s.unsigned_abs()).fold(peak, u16::max);
+        }
+        match listen_until {
+            Some(end) if Instant::now() >= end => return Ok(peak),
+            Some(_) => {}
+            None => match playback.try_recv() {
+                Ok((true, _, end)) => listen_until = Some(end + PAD),
+                Ok((false, _, _)) => {
+                    return Err(
+                        "Windows could not play the probe tone on the default playback endpoint."
+                            .into(),
+                    );
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return Err("The probe playback thread exited.".into());
+                }
+                Err(mpsc::TryRecvError::Empty) if Instant::now() >= deadline => {
+                    return Err("Playback of the probe tone timed out.".into());
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            },
+        }
+        thread::sleep(POLL);
+    }
+}
+
+fn play(wav: &Path) -> mpsc::Receiver<(bool, Instant, Instant)> {
+    let mut filename: Vec<_> = wav.as_os_str().encode_wide().collect();
+    filename.push(0);
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let start = Instant::now();
+        let success = unsafe {
+            PlaySoundW(
+                PCWSTR(filename.as_ptr()),
+                None,
+                SND_FILENAME | SND_NODEFAULT | SND_SYNC,
+            )
+        }
+        .as_bool();
+        let _ = sender.send((success, start, Instant::now()));
+    });
+    receiver
 }
 
 fn env_path(name: &str) -> TestResult<PathBuf> {
@@ -204,27 +333,13 @@ fn capture(
     voice: &mut PushToTalk<Microphone, Vosk>,
     wav: &Path,
 ) -> TestResult<((Instant, Instant), Instant)> {
-    let mut filename: Vec<_> = wav.as_os_str().encode_wide().collect();
-    filename.push(0);
     voice.press_to_talk()?;
     let lead_in = Instant::now() + PAD;
     while Instant::now() < lead_in {
         voice.poll_partial()?;
         thread::sleep(POLL);
     }
-    let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || {
-        let start = Instant::now();
-        let success = unsafe {
-            PlaySoundW(
-                PCWSTR(filename.as_ptr()),
-                None,
-                SND_FILENAME | SND_NODEFAULT | SND_SYNC,
-            )
-        }
-        .as_bool();
-        let _ = sender.send((success, start, Instant::now()));
-    });
+    let receiver = play(wav);
     let deadline = Instant::now() + PLAYBACK_TIMEOUT;
     let (start, end) = loop {
         voice.poll_partial()?;
