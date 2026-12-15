@@ -21,8 +21,9 @@ use windows::{
 };
 
 use super::{
-    contract::{Hint, HintKind, Overlay, TargetRect},
-    layout::{BORDER, Layout, layout},
+    companion::keyed_pixels,
+    contract::{Hint, HintKind, Overlay, TargetRect, WolfState},
+    layout::{BORDER, Layout, WOLF_SIZE, layout},
 };
 
 const UPDATE_HINT: u32 = WM_APP + 1;
@@ -34,6 +35,7 @@ const LABEL_PADDING: i32 = 12;
 
 struct DisplayHint {
     kind: HintKind,
+    wolf: WolfState,
     text: Vec<u16>,
     target: Option<TargetRect>,
 }
@@ -55,6 +57,7 @@ impl Update {
 struct Frame {
     hint: DisplayHint,
     layout: Layout,
+    wolf: Vec<u32>,
 }
 
 thread_local! {
@@ -86,9 +89,10 @@ impl WindowsOverlay {
         })
     }
 
-    fn show_hint(&self, hint: Hint<'_>, target: Option<TargetRect>) {
+    fn show_hint(&self, wolf: WolfState, hint: Hint<'_>, target: Option<TargetRect>) {
         self.update(Update::Show(DisplayHint {
             kind: hint.kind,
+            wolf,
             text: hint
                 .text
                 .chars()
@@ -119,11 +123,15 @@ impl WindowsOverlay {
 
 impl Overlay for WindowsOverlay {
     fn show(&mut self, hint: Hint<'_>) {
-        self.show_hint(hint, None);
+        self.show_hint(WolfState::for_hint(hint.kind, false), hint, None);
     }
 
     fn show_target(&mut self, hint: Hint<'_>, target: TargetRect) {
-        self.show_hint(hint, Some(target));
+        self.show_hint(WolfState::for_hint(hint.kind, true), hint, Some(target));
+    }
+
+    fn show_wolf(&mut self, wolf: WolfState, hint: Hint<'_>, target: Option<TargetRect>) {
+        self.show_hint(wolf, hint, target);
     }
 
     fn hide(&mut self) {
@@ -314,7 +322,8 @@ unsafe fn frame(hint: DisplayHint) -> Option<Frame> {
             },
             text_width(&hint.text).saturating_add(2 * LABEL_PADDING + 1),
         )?;
-        Some(Frame { hint, layout })
+        let wolf = keyed_pixels(hint.wolf, COLOR_KEY.0);
+        Some(Frame { hint, layout, wolf })
     }
 }
 
@@ -417,6 +426,7 @@ unsafe fn draw(dc: HDC, frame: &Frame, invalid: &RECT) {
     let Layout {
         target,
         label,
+        wolf,
         window,
     } = frame.layout;
     let accent = match frame.hint.kind {
@@ -452,6 +462,9 @@ unsafe fn draw(dc: HDC, frame: &Frame, invalid: &RECT) {
                 fill(dc, brush, &edge, accent);
             }
         }
+        if let Some(wolf) = wolf {
+            draw_wolf(dc, &frame.wolf, native_rect(wolf, window));
+        }
         let mut label = native_rect(label, window);
         fill(dc, brush, &label, COLORREF(0x00261d17));
         let stripe = RECT {
@@ -481,6 +494,37 @@ unsafe fn draw(dc: HDC, frame: &Frame, invalid: &RECT) {
     }
 }
 
+unsafe fn draw_wolf(dc: HDC, pixels: &[u32], at: RECT) {
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: WOLF_SIZE,
+            biHeight: -WOLF_SIZE,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    unsafe {
+        SetDIBitsToDevice(
+            dc,
+            at.left,
+            at.top,
+            WOLF_SIZE as u32,
+            WOLF_SIZE as u32,
+            0,
+            0,
+            0,
+            WOLF_SIZE as u32,
+            pixels.as_ptr().cast(),
+            &info,
+            DIB_RGB_COLORS,
+        );
+    }
+}
+
 unsafe fn fill(dc: HDC, brush: HBRUSH, rect: &RECT, color: COLORREF) {
     unsafe {
         SetDCBrushColor(dc, color);
@@ -497,6 +541,7 @@ mod tests {
         let update = |kind| {
             Update::Show(DisplayHint {
                 kind,
+                wolf: WolfState::Idle,
                 text: vec![],
                 target: None,
             })

@@ -266,15 +266,18 @@ different features: `core::Engine` (tests and benchmarks only),
 | Benchmarks | `src/bench/`, `benchmarks/` | Time in-memory task fixtures and run the Windows spoken latency and memory gates. |
 | Distribution | `packaging/` | Build and test the unsigned Windows installer; no runtime interface. |
 
-On Windows, the standalone overlay example shows a click-through target
-outline and progress label for 60 seconds:
+On Windows, the standalone overlay example steps the wolf companion and its
+label through every state, outlining the target while it is targeting or
+asking:
 
 ```sh
 cargo run --locked --example overlay -- 360 315 520 361
 ```
 
 Replace the four example coordinates with a visible target's left, top, right
-and bottom edges in physical desktop pixels. The example does not click or
+and bottom edges in physical desktop pixels. Add a state name (`idle`,
+`listening`, `working`, `targeting`, `asking`, `done`, `not-confirmed`,
+`stopped` or `error`) to show only that state with the outline for 60 seconds. The example does not click or
 activate the target. The tray draws the same outline on the control it is
 about to act on; the voice CLI does not draw it.
 
