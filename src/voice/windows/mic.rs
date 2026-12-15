@@ -12,10 +12,10 @@ use windows::{
         Foundation::{ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
         Media::{
             Audio::{
-                CALLBACK_FUNCTION, HWAVEIN, WAVE_FORMAT_PCM, WAVE_MAPPER, WAVEFORMATEX, WAVEHDR,
-                WAVEINCAPSW, waveInAddBuffer, waveInClose, waveInGetDevCapsW, waveInGetNumDevs,
-                waveInOpen, waveInPrepareHeader, waveInReset, waveInStart, waveInStop,
-                waveInUnprepareHeader,
+                CALLBACK_FUNCTION, HWAVEIN, WAVE_FORMAT_PCM, WAVE_FORMAT_QUERY, WAVE_MAPPER,
+                WAVEFORMATEX, WAVEHDR, WAVEINCAPSW, waveInAddBuffer, waveInClose,
+                waveInGetDevCapsW, waveInGetNumDevs, waveInOpen, waveInPrepareHeader, waveInReset,
+                waveInStart, waveInStop, waveInUnprepareHeader,
             },
             MM_WIM_DATA,
         },
@@ -39,6 +39,15 @@ use super::super::{
 pub(super) const BUFFER_COUNT: usize = 4;
 const CHUNK: usize = SAMPLE_RATE as usize / 10;
 const HEADER_SIZE: u32 = size_of::<WAVEHDR>() as u32;
+const INPUT_FORMAT: WAVEFORMATEX = WAVEFORMATEX {
+    wFormatTag: WAVE_FORMAT_PCM as u16,
+    nChannels: 1,
+    nSamplesPerSec: SAMPLE_RATE,
+    nAvgBytesPerSec: SAMPLE_RATE * 2,
+    nBlockAlign: 2,
+    wBitsPerSample: 16,
+    cbSize: 0,
+};
 
 struct Buffer {
     header: UnsafeCell<WAVEHDR>,
@@ -52,6 +61,19 @@ pub struct Microphone {
 }
 
 impl Microphone {
+    pub(super) fn probe() -> Result<(), VoiceUnavailable> {
+        check(unsafe {
+            waveInOpen(
+                None,
+                WAVE_MAPPER,
+                &INPUT_FORMAT,
+                None,
+                None,
+                WAVE_FORMAT_QUERY,
+            )
+        })
+    }
+
     pub fn new() -> Result<Self, VoiceUnavailable> {
         let event =
             unsafe { CreateEventW(None, false, false, None) }.map_err(|_| VoiceUnavailable)?;
@@ -102,20 +124,11 @@ struct Session {
 impl Session {
     fn start(event: Rc<OwnedHandle>) -> Result<Self, VoiceUnavailable> {
         let mut handle = HWAVEIN::default();
-        let format = WAVEFORMATEX {
-            wFormatTag: WAVE_FORMAT_PCM as u16,
-            nChannels: 1,
-            nSamplesPerSec: SAMPLE_RATE,
-            nAvgBytesPerSec: SAMPLE_RATE * 2,
-            nBlockAlign: 2,
-            wBitsPerSample: 16,
-            cbSize: 0,
-        };
         check(unsafe {
             waveInOpen(
                 Some(&mut handle),
                 WAVE_MAPPER,
-                &format,
+                &INPUT_FORMAT,
                 Some(on_wave_input as *const () as usize),
                 Some(event.as_raw_handle() as usize),
                 CALLBACK_FUNCTION,

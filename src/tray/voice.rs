@@ -15,7 +15,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use zipline::{
     commands,
     uia::contract::{Snapshot, TreeQuality},
-    voice::windows::DesktopVoice,
+    voice::{contract::VoiceUnavailable, windows::DesktopVoice},
 };
 
 use crate::{
@@ -117,7 +117,12 @@ fn voice_paths(
     ))
 }
 
-fn load() -> Option<DesktopVoice> {
+const SETUP_UNAVAILABLE: &str =
+    "Offline voice model not found. Install Vosk into %LOCALAPPDATA%\\Zipline\\voice.";
+const MICROPHONE_UNAVAILABLE: &str =
+    "Could not capture speech. Check your microphone and try again.";
+
+fn load() -> Result<DesktopVoice, &'static str> {
     let vocabulary = commands::vocabulary(&Snapshot {
         version: 0,
         quality: TreeQuality::Usable,
@@ -126,16 +131,26 @@ fn load() -> Option<DesktopVoice> {
     let root = zipline::voice::setup::default_voice_root();
     if let zipline::voice::setup::VoiceInstallStatus::Ready(paths) =
         zipline::voice::setup::detect_configured_voice_install(root.as_deref())
-        && let Ok(voice) = DesktopVoice::load(&paths.dll, &paths.model, &vocabulary)
     {
-        return Some(voice);
+        match DesktopVoice::load(&paths.dll, &paths.model, &vocabulary) {
+            Ok(voice) => return Ok(voice),
+            Err(error) if error.is::<VoiceUnavailable>() => return Err(MICROPHONE_UNAVAILABLE),
+            Err(_) => {}
+        }
     }
     let (dll, model) = voice_paths(
         env::var_os("LOCALAPPDATA").map(PathBuf::from),
         env::var_os("VOSK_DLL").map(PathBuf::from),
         env::var_os("VOSK_MODEL").map(PathBuf::from),
-    )?;
-    DesktopVoice::load(&dll, &model, &vocabulary).ok()
+    )
+    .ok_or(SETUP_UNAVAILABLE)?;
+    DesktopVoice::load(&dll, &model, &vocabulary).map_err(|error| {
+        if error.is::<VoiceUnavailable>() {
+            MICROPHONE_UNAVAILABLE
+        } else {
+            SETUP_UNAVAILABLE
+        }
+    })
 }
 
 fn shortcut_held() -> bool {
@@ -164,12 +179,27 @@ fn work(
             }
             WorkerMessage::Start(request) => request,
         };
-        if voice.is_none() {
-            voice = load();
-        }
         let target = request.target.clone();
+        let voice = match &mut voice {
+            Some(voice) => voice,
+            slot @ None => match load() {
+                Ok(voice) => slot.insert(voice),
+                Err(detail) => {
+                    if !post(Update {
+                        event: Event::Finished(None),
+                        detail: Some(detail.into()),
+                        clarification: None,
+                        confirmation: None,
+                        target,
+                    }) {
+                        break;
+                    }
+                    continue;
+                }
+            },
+        };
         let pending = request.pending.clone();
-        let (outcome, detail, clarification, confirmation) = if let Some(voice) = &mut voice {
+        let (outcome, detail, clarification, confirmation) = {
             let held = || {
                 !stopping.load(Ordering::Relaxed)
                     && match request.hold_mode {
@@ -222,21 +252,8 @@ fn work(
                     None,
                     None,
                 ),
-                Err(_) => (
-                    None,
-                    "Could not capture speech. Check your microphone and try again.".into(),
-                    None,
-                    None,
-                ),
+                Err(_) => (None, MICROPHONE_UNAVAILABLE.into(), None, None),
             }
-        } else {
-            (
-                None,
-                "Offline voice model not found. Install Vosk into %LOCALAPPDATA%\\Zipline\\voice."
-                    .into(),
-                None,
-                None,
-            )
         };
         if !post(Update {
             event: Event::Finished(outcome),
