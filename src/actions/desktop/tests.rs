@@ -466,6 +466,17 @@ fn key_press_changes_report_closure_titles_dialogs_and_foreground_moves() {
             to: "notes.txt - Notepad".into()
         }]
     );
+    assert_eq!(
+        window_changes(
+            &target,
+            &before,
+            &before,
+            Some("Untitled - Notepad"),
+            Some(&dialog),
+        ),
+        [WindowChange::Opened(dialog.clone())],
+        "a new dialog of the target in front counts as opened before it is listed"
+    );
     let unrelated = window(4, 40, "Toast", "other.exe");
     assert_eq!(
         window_changes(
