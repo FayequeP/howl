@@ -49,8 +49,9 @@ version with a hyphen (`0.2.0-beta.1`) is published as a pre-release.
 
 Uninstalling (from **Settings → Apps**) closes the tray, removes the program
 files, the Start menu entry and the Start with Windows entry, then asks:
-**Also remove Zipline's downloaded voice models, settings, logs and saved
-sign-ins?** **Yes** deletes `%LOCALAPPDATA%\Zipline` (voice runtime and model,
+**Also remove Zipline's downloaded voice models, settings, logs, saved
+sign-ins and API keys?** It asks whenever that folder or a saved key exists.
+**Yes** deletes `%LOCALAPPDATA%\Zipline` (voice runtime and model,
 provider preference, first-run marker, `voice.log`, browser profiles) and the
 `Zipline/Brain/...` entries in Windows Credential Manager. **No**, the default,
 keeps them for a later reinstall. A voice model you placed elsewhere with

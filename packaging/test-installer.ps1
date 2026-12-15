@@ -117,6 +117,12 @@ function Uninstall-App([string] $log, [string[]] $extra = @()) {
     while ((Test-Path -LiteralPath $uninstaller) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 250 }
 }
 
+function Assert-Offered([string] $log) {
+    # A silent uninstall answers No to the clean-up question and logs it.
+    $text = Get-Content -Raw -LiteralPath (Join-Path $LogDir $log)
+    Assert ($text -like "*Also remove $name's downloaded voice models*") "The uninstaller did not offer to remove user data ($log)."
+}
+
 function Assert-Removed {
     Assert (!(Get-TrayProcess)) 'Uninstall left the tray app running.'
     Assert (!(Test-Path -LiteralPath $installDir)) "Uninstall left the program folder $installDir."
@@ -184,9 +190,21 @@ try {
     Assert-Removed
     Assert (Test-Path -LiteralPath (Join-Path $dataDir 'voice\model\README')) 'A silent uninstall removed user data without /PURGEDATA.'
     Assert ([InstallerProbe]::HasCredential($credential)) 'A silent uninstall removed saved sign-ins without /PURGEDATA.'
-    Write-Host 'Uninstall stopped the tray and removed program files, Start menu entry, Start with Windows and Apps entry; user data kept.'
+    Assert-Offered 'uninstall-keep.log'
+    Write-Host 'Uninstall stopped the tray and removed program files, Start menu entry, Start with Windows and Apps entry; offered clean-up, user data kept.'
+
+    # Only a saved key, as `zipline byok-key set` leaves it, with no data folder.
+    Install-App 'reinstall-key-only.log'
+    Remove-Item -LiteralPath $dataDir -Recurse -Force
+    Uninstall-App 'uninstall-key-only.log'
+    Assert-Removed
+    Assert-Offered 'uninstall-key-only.log'
+    Assert ([InstallerProbe]::HasCredential($credential)) 'A silent uninstall removed a saved key without /PURGEDATA.'
+    Write-Host 'With only a saved key and no data folder, uninstall still offered clean-up.'
 
     Install-App 'reinstall.log'
+    New-Item -ItemType Directory -Force -Path (Join-Path $dataDir 'voice\model') | Out-Null
+    Set-Content -LiteralPath (Join-Path $dataDir 'voice\model\README') -Value 'installer test model'
     Uninstall-App 'uninstall-purge.log' '/PURGEDATA'
     Assert-Removed
     Assert (!(Test-Path -LiteralPath $dataDir)) "Uninstall with /PURGEDATA left $dataDir."

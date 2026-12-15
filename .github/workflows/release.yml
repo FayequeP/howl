@@ -70,6 +70,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: packaging/check-release-tag.sh
+          sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@v4
         with:
           name: release-installer
@@ -86,11 +90,7 @@ jobs:
         run: |
           set -euo pipefail
           tag="v$VERSION"
-          tagged=$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha 2>/dev/null || true)
-          if [ -n "$tagged" ] && [ "$tagged" != "$GITHUB_SHA" ]; then
-            echo "::error::$tag already points at $tagged. Bump the version in Cargo.toml for a new release."
-            exit 1
-          fi
+          ../packaging/check-release-tag.sh origin "$tag" "$GITHUB_SHA"
           sha256sum "$FILE" > "$FILE.sha256"
           if gh release view "$tag" > /dev/null 2>&1; then
             gh release upload "$tag" "$FILE" "$FILE.sha256" --clobber
