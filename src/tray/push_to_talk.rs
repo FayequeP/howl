@@ -23,6 +23,9 @@ pub enum Event {
     Released,
     /// The typed box opened, on its own or in place of listening.
     TypingOpened,
+    /// Speech could not be captured or transcribed, even after the shortcut was
+    /// released, so the request ends and the typed box takes its place.
+    VoiceFailed,
     /// A typed instruction was sent to run.
     Submitted,
     /// The user approved the action that was waiting for confirmation.
@@ -45,6 +48,7 @@ impl Status {
                 Self::Hidden | Self::Done | Self::NeedsInput | Self::Starting | Self::Listening,
                 Event::TypingOpened,
             ) => Self::Typing,
+            (Self::Starting | Self::Listening | Self::Working, Event::VoiceFailed) => Self::Typing,
             (Self::Typing, Event::Submitted) | (Self::NeedsInput, Event::Approved) => Self::Working,
             (
                 Self::Working,
@@ -261,6 +265,11 @@ mod tests {
         }
         let mut status = Status::Working;
         assert!(!status.update(Event::TypingOpened));
+        for mut status in [Status::Starting, Status::Listening, Status::Working] {
+            assert!(status.update(Event::VoiceFailed));
+            assert_eq!(status, Status::Typing);
+            assert!(!status.is_active(), "the stop keys are released");
+        }
         let mut status = Status::Typing;
         assert!(status.update(Event::Pressed));
         assert_eq!(status, Status::Starting);
