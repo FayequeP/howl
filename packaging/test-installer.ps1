@@ -18,6 +18,7 @@ $installDir = Join-Path $env:LOCALAPPDATA "Programs\$name"
 $cli = Join-Path $installDir $product.CliExe
 $tray = Join-Path $installDir $product.TrayExe
 $icon = Join-Path $installDir 'app-icon.ico'
+$notices = 'LICENSE.txt', 'THIRD-PARTY-NOTICES.txt' | ForEach-Object { Join-Path $installDir $_ }
 $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) "$name.lnk"
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{$($product.AppGuid)}_is1"
@@ -139,7 +140,7 @@ Assert (!(Test-Path -LiteralPath $installDir) -and !(Test-Path -LiteralPath $sho
 Install-App 'install.log'
 $trayProcess = $null
 try {
-    foreach ($file in $cli, $tray, $icon) {
+    foreach ($file in @($cli, $tray, $icon) + $notices) {
         Assert (Test-Path -LiteralPath $file) "Setup did not install $file."
     }
     $output = & $cli --help

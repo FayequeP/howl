@@ -51,7 +51,6 @@ saved multi-step skill.
 - No timing exists through the tray. The numbers under `benchmarks/` come
   from in-memory fixtures or adapter calls on a server VM; see
   [Benchmarks](#benchmarks).
-- The repository has no licence file yet.
 
 ## Install on Windows
 
@@ -250,6 +249,15 @@ Replace the four example coordinates with a visible target's left, top, right
 and bottom edges in physical desktop pixels. The example does not click or
 activate the target. The tray and the CLI never draw this outline, because
 elements carry no bounds.
+
+## Licence
+
+Zipline is licensed under the [Apache License 2.0](LICENSE). The Windows
+binaries include Rust crates under permissive licences; their notices are in
+[THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt), which the installer
+places beside the program. `deny.toml` lists the crate licences CI accepts;
+after changing dependencies, run `python3 scripts/licenses/third-party-notices.py`
+to refresh the notices.
 
 ## Safety and privacy
 
