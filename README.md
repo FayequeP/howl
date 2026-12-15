@@ -8,13 +8,15 @@ acts on an in-memory fixture, not on your desktop.
 ## Install on Windows
 
 On 64-bit Windows 10 or 11, download and extract the
-`zipline-windows-x64-installer` artifact from a successful **CI** run on the
-GitHub **Actions** tab. Run `Zipline-<version>-windows-x64-setup.exe`. Setup
-installs Zipline for the current user without administrator rights and adds
-**Zipline** to the Start menu.
+`zipline-windows-x64-installer` artifact from a successful **CI** push run on
+the `main` branch in GitHub **Actions**. Do not use artifacts from pull-request
+runs. Run `Zipline-<version>-windows-x64-setup.exe`. Setup installs Zipline for
+the current user without administrator rights and adds **Zipline** to the Start
+menu.
 
 The installer is unsigned. If SmartScreen warns you, verify that the file came
-from this repository's CI before choosing **More info → Run anyway**, if offered.
+from this repository's `main` branch CI before choosing **More info → Run
+anyway**, if offered.
 
 Zipline is a command-line demo. To pass a command, open a terminal and run
 `"%LOCALAPPDATA%\Programs\Zipline\zipline.exe" click save` from Command Prompt
