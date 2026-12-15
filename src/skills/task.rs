@@ -417,8 +417,9 @@ pub enum TaskStep {
         operation: TaskOperation,
         impact: Impact,
     },
-    /// The control must be present (within the replay timeout) before replay continues.
-    Check(Anchor),
+    /// A control with this role and name must be present in the current window (within the
+    /// replay timeout) before replay continues. The name may hold parameters.
+    Check { role: Role, name: Template },
     /// Start a program; later steps expect `window`.
     Open {
         app: AppRef,
@@ -442,7 +443,7 @@ impl TaskStep {
             TaskStep::Control { impact, .. }
             | TaskStep::Open { impact, .. }
             | TaskStep::Press { impact, .. } => *impact,
-            TaskStep::Check(_) | TaskStep::SwitchTo(_) | TaskStep::WaitFor { .. } => {
+            TaskStep::Check { .. } | TaskStep::SwitchTo(_) | TaskStep::WaitFor { .. } => {
                 Impact::Routine
             }
         }
@@ -458,7 +459,8 @@ impl TaskStep {
             TaskStep::Open { window, .. }
             | TaskStep::SwitchTo(window)
             | TaskStep::WaitFor { window, .. } => window.parameters().collect(),
-            TaskStep::Check(_) | TaskStep::Press { .. } => Vec::new(),
+            TaskStep::Check { name, .. } => name.parameters().collect(),
+            TaskStep::Press { .. } => Vec::new(),
         }
     }
 }
@@ -490,7 +492,14 @@ impl fmt::Display for TaskStep {
                     }
                 }
             }
-            TaskStep::Check(anchor) => write!(f, "check that {} appears", AnchorLabel(anchor)),
+            TaskStep::Check { role, name } => write!(
+                f,
+                "check that {} appears",
+                AnchorLabel(&Anchor {
+                    role: *role,
+                    name: name.to_string(),
+                })
+            ),
             TaskStep::Open { app, .. } => write!(f, "open {}", app.label()),
             TaskStep::SwitchTo(window) => write!(f, "switch to {window}"),
             TaskStep::Press { chord, .. } => write!(f, "press {chord}"),
@@ -593,7 +602,10 @@ impl Task {
                     },
                     impact: Impact::Routine,
                 },
-                SkillStep::CheckPresent(anchor) => TaskStep::Check(anchor.clone()),
+                SkillStep::CheckPresent(anchor) => TaskStep::Check {
+                    role: anchor.role,
+                    name: Template::literal(&anchor.name),
+                },
             })
             .collect();
         Self {
@@ -611,7 +623,10 @@ impl Task {
             .steps
             .iter()
             .map(|step| match step {
-                TaskStep::Check(anchor) => Some(SkillStep::CheckPresent(anchor.clone())),
+                TaskStep::Check { role, name } => Some(SkillStep::CheckPresent(Anchor {
+                    role: *role,
+                    name: name.as_literal()?,
+                })),
                 TaskStep::Control {
                     anchor,
                     operation,

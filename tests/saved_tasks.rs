@@ -8,8 +8,8 @@ use zipline::{
         format::{decode_tasks, encode_tasks},
         record::{Executed, JournalEntry, Outcome, RecordError, record_task},
         replay::{
-            Confirmation, DesktopOperation, ReplayHost, ReplayOutcome, StopReason, classify_press,
-            replay_task,
+            Confirmation, DesktopOperation, ReplayHost, ReplayOutcome, StopReason,
+            classify_control, classify_press, replay_task,
         },
         task::{
             AppRef, BindError, Place, Task, TaskOperation, TaskStep, Template, TitleMatch,
@@ -93,6 +93,9 @@ struct Desktop {
     existing: Vec<String>,
     folder_readable: bool,
     replace_checks: Vec<ExplorerCommand>,
+    /// After this many reads of the controls, this window opens in front.
+    appears: Option<(usize, WindowView)>,
+    snapshots_read: usize,
 }
 
 impl Desktop {
@@ -110,6 +113,8 @@ impl Desktop {
             existing: Vec::new(),
             folder_readable: true,
             replace_checks: Vec::new(),
+            appears: None,
+            snapshots_read: 0,
         }
     }
 
@@ -119,6 +124,37 @@ impl Desktop {
         } else {
             Verification::Unknown
         }
+    }
+
+    fn front_key(&self) -> Option<String> {
+        let front = self.windows.first()?;
+        self.controls
+            .iter()
+            .map(|(key, _)| key)
+            .find(|key| **key == front.title)
+            .or_else(|| {
+                self.controls
+                    .iter()
+                    .map(|(key, _)| key)
+                    .find(|key| **key == front.process)
+            })
+            .cloned()
+    }
+
+    fn front_controls(&self) -> Option<&Snapshot> {
+        let key = self.front_key()?;
+        self.controls
+            .iter()
+            .find(|(candidate, _)| *candidate == key)
+            .map(|(_, controls)| controls)
+    }
+
+    fn front_controls_mut(&mut self) -> Option<&mut Snapshot> {
+        let key = self.front_key()?;
+        self.controls
+            .iter_mut()
+            .find(|(candidate, _)| *candidate == key)
+            .map(|(_, controls)| controls)
     }
 
     fn typed(&self) -> Vec<String> {
@@ -138,15 +174,44 @@ impl ReplayHost for Desktop {
     }
 
     fn snapshot(&mut self) -> Snapshot {
-        let front = self.windows.first().map(|front| front.process.clone());
-        self.controls
-            .iter()
-            .find(|(process, _)| Some(process) == front.as_ref())
-            .map_or_else(|| snapshot(99, &[]), |(_, controls)| controls.clone())
+        self.snapshots_read += 1;
+        if let Some((after, window)) = self.appears.clone()
+            && self.snapshots_read > after
+        {
+            self.windows.insert(0, window);
+            self.appears = None;
+        }
+        self.front_controls()
+            .map_or_else(|| snapshot(99, &[]), |controls| controls.clone())
     }
 
+    /// Invoking Save shows the last typed value, and creating a folder shows the folder.
     fn act(&mut self, action: &Action) -> Result<Verification, String> {
         self.acted.push(action.clone());
+        let shown = match &action.operation {
+            Operation::Explorer(ExplorerCommand::CreateFolder(name)) => Some(name.clone()),
+            Operation::Invoke => {
+                let save = self.front_controls().is_some_and(|controls| {
+                    controls
+                        .elements
+                        .iter()
+                        .any(|element| element.reference == action.target && element.name == "Save")
+                });
+                self.typed().last().cloned().filter(|_| save)
+            }
+            _ => None,
+        };
+        if let (Some(name), Some(controls)) = (shown, self.front_controls_mut()) {
+            let id = controls.elements.len() as u64 + 100;
+            controls.elements.push(Element {
+                reference: ElementRef {
+                    snapshot: controls.version,
+                    id,
+                },
+                role: Role::Other,
+                name,
+            });
+        }
         Ok(self.evidence())
     }
 
@@ -232,6 +297,21 @@ fn control(
     }
 }
 
+fn showing(mut entry: JournalEntry, name: &str) -> JournalEntry {
+    if let Executed::Control { after, .. } = &mut entry.step {
+        let id = after.elements.len() as u64 + 100;
+        after.elements.push(Element {
+            reference: ElementRef {
+                snapshot: after.version,
+                id,
+            },
+            role: Role::Other,
+            name: name.into(),
+        });
+    }
+    entry
+}
+
 fn failed(mut entry: JournalEntry, outcome: Outcome) -> JournalEntry {
     entry.outcome = outcome;
     entry
@@ -304,7 +384,10 @@ fn a_recorded_three_step_task_replays_with_a_different_parameter() {
             control(notepad(), &form, "OK", Operation::Invoke),
             Outcome::Unconfirmed,
         ),
-        control(notepad(), &form, "Save", Operation::Invoke),
+        showing(
+            control(notepad(), &form, "Save", Operation::Invoke),
+            &format!("report-{date}.txt"),
+        ),
     ];
 
     let recording = record_task(" file a report ", &journal, &[("date", date)]).unwrap();
@@ -321,6 +404,10 @@ fn a_recorded_three_step_task_replays_with_a_different_parameter() {
                 TaskOperation::Set(Template::parse("report-{date}.txt").unwrap()),
             ),
             routine(anchor(Role::Button, "Save"), TaskOperation::Invoke),
+            TaskStep::Check {
+                role: Role::Other,
+                name: Template::parse("report-{date}.txt").unwrap(),
+            },
         ])
     );
     assert_eq!(recording.skipped.len(), 3, "{:?}", recording.skipped);
@@ -561,7 +648,10 @@ fn a_missing_control_or_unconfirmed_effect_stops_the_replay_at_that_step_by_name
     assert!(outcome.to_string().contains("could not be confirmed"));
     assert_eq!(unobserved.acted.len(), 1);
 
-    let check = notepad_task(vec![TaskStep::Check(anchor(Role::Other, "Saved"))]);
+    let check = notepad_task(vec![TaskStep::Check {
+        role: Role::Other,
+        name: Template::literal("Saved"),
+    }]);
     let outcome = replay_task(&check, &[], &mut Desktop::new(vec![notepad()]), TIMEOUT);
     assert_eq!(
         outcome.to_string(),
@@ -728,12 +818,19 @@ fn every_step_kind_round_trips_through_the_versioned_format() {
                     folder: Template::literal("Archive"),
                 },
             ),
-            TaskStep::Check(anchor(Role::Other, "Saved")),
+            TaskStep::Check {
+                role: Role::Other,
+                name: Template::parse("{file} {{saved}}").unwrap(),
+            },
         ],
     };
     let tasks = vec![task.clone(), notepad_task(vec![])];
     assert_eq!(decode_tasks(&encode_tasks(&tasks)), Ok(tasks));
     assert_eq!(task.parameters(), ["client", "file", "note", "folder"]);
+    assert_eq!(
+        task.steps.last().unwrap().to_string(),
+        "check that item \"{file} {{saved}}\" appears"
+    );
     assert!(decode_tasks("zipline-skills 3\n").is_err());
     assert!(decode_tasks("zipline-skills 2\ncheck\tbutton\tSave").is_err());
     assert!(decode_tasks("zipline-skills 2\ntask\tx\npress\tmaybe\tCtrl+S").is_err());
@@ -926,4 +1023,387 @@ fn an_explorer_rename_or_move_onto_an_existing_file_asks_as_a_delete() {
     unreadable.folder_readable = false;
     replay_task(&task, &[("name", "budget.xlsx")], &mut unreadable, TIMEOUT);
     assert_eq!(unreadable.asked[0].impact, Impact::Unknown);
+}
+
+fn dialog(title: &str) -> WindowView {
+    WindowView {
+        title: title.into(),
+        class: "#32770".into(),
+        process: "explorer.exe".into(),
+    }
+}
+
+fn slack() -> WindowView {
+    window("general - Slack", "slack.exe")
+}
+
+#[test]
+fn a_plain_confirmation_on_a_standard_dialog_asks_like_enter_does() {
+    let run = dialog("Run");
+    let controls = snapshot(
+        6,
+        &[
+            (Role::Edit, "Open:"),
+            (Role::Button, "OK"),
+            (Role::Button, "Cancel"),
+        ],
+    );
+    let recording = record_task(
+        "run a command",
+        &vec![
+            control(
+                run.clone(),
+                &controls,
+                "Open:",
+                Operation::SetValue("notepad".into()),
+            ),
+            control(run.clone(), &controls, "OK", Operation::Invoke),
+        ],
+        &[("command", "notepad")],
+    )
+    .unwrap();
+    assert_eq!(recording.task.steps[1].recorded_impact(), Impact::Unknown);
+
+    let task = Task {
+        name: "run a command".into(),
+        home: None,
+        steps: vec![
+            routine(
+                anchor(Role::Edit, "Open:"),
+                TaskOperation::Set(Template::parameter("command")),
+            ),
+            routine(anchor(Role::Button, "OK"), TaskOperation::Invoke),
+        ],
+    };
+    let mut desktop = Desktop::new(vec![run.clone()]);
+    desktop.controls = vec![("explorer.exe".into(), controls)];
+    desktop.approve = false;
+    let outcome = replay_task(&task, &[("command", "cmd /c del *")], &mut desktop, TIMEOUT);
+    assert_eq!(desktop.asked.len(), 1);
+    assert_eq!(desktop.asked[0].step, 1);
+    assert_eq!(desktop.asked[0].impact, Impact::Unknown);
+    assert!(matches!(
+        outcome,
+        ReplayOutcome::Stopped(stop) if stop.reason == StopReason::Declined(Impact::Unknown)
+    ));
+    assert_eq!(desktop.typed(), ["cmd /c del *"]);
+    assert_eq!(desktop.acted.len(), 1);
+
+    let confirm = dialog("Confirm Save As");
+    for (button, impact) in [
+        ("&Yes", Impact::Unknown),
+        ("OK", Impact::Unknown),
+        ("No", Impact::Routine),
+        ("Cancel", Impact::Routine),
+    ] {
+        assert_eq!(
+            classify_control(button, &Operation::Invoke, Some(&confirm)),
+            impact,
+            "{button}"
+        );
+    }
+    assert_eq!(
+        classify_control("OK", &Operation::Invoke, Some(&notepad())),
+        Impact::Routine
+    );
+    assert_eq!(
+        classify_control("Yes", &Operation::Invoke, Some(&dialog("Delete File"))),
+        Impact::Delete
+    );
+}
+
+#[test]
+fn keys_are_classed_the_same_whatever_their_spelling() {
+    for (same, window) in [
+        (["Shift+Delete", "Delete+Shift", "del+SHIFT"], notepad()),
+        (["Ctrl+Enter", "Enter+Ctrl", "control+return"], notepad()),
+        (["Space", "Spacebar", "SPACEBAR"], dialog("Confirm")),
+        (
+            ["Ctrl+D", "d+ctrl", "Control+D"],
+            window("Downloads", "explorer.exe"),
+        ),
+    ] {
+        let classes: Vec<_> = same
+            .iter()
+            .map(|chord| classify_press(chord, &window))
+            .collect();
+        assert!(
+            classes.iter().all(|class| *class == classes[0]),
+            "{same:?}: {classes:?}"
+        );
+        assert_ne!(classes[0], Impact::Routine, "{same:?}");
+    }
+    assert_eq!(classify_press("Enter+Ctrl", &notepad()), Impact::Send);
+    assert_eq!(classify_press("Win+R", &notepad()), Impact::Unknown);
+    assert_eq!(classify_press("Ctrl+Ctrl+S", &notepad()), Impact::Unknown);
+    assert_eq!(classify_press("S+Ctrl", &notepad()), Impact::Routine);
+
+    let task = notepad_task(vec![TaskStep::Press {
+        chord: "Enter+Ctrl".into(),
+        impact: Impact::Routine,
+    }]);
+    let mut desktop = Desktop::new(vec![notepad()]);
+    replay_task(&task, &[], &mut desktop, TIMEOUT);
+    assert_eq!(desktop.asked.len(), 1);
+    assert_eq!(desktop.asked[0].impact, Impact::Send);
+}
+
+#[test]
+fn enter_or_space_asks_unless_the_window_is_a_known_editor() {
+    assert_eq!(classify_press("Enter", &slack()), Impact::Unknown);
+    assert_eq!(
+        classify_press("Space", &window("Inbox - Outlook", "outlook.exe")),
+        Impact::Unknown
+    );
+    assert_eq!(
+        classify_press("Enter", &window("Checkout - Shop", "msedge.exe")),
+        Impact::Unknown
+    );
+    assert_eq!(
+        classify_press("Enter", &window("Downloads", "explorer.exe")),
+        Impact::Unknown
+    );
+    assert_eq!(classify_press("Enter", &notepad()), Impact::Routine);
+    assert_eq!(classify_press("Shift+Enter", &notepad()), Impact::Routine);
+    assert_eq!(classify_press("Tab", &slack()), Impact::Routine);
+
+    let send_message = Task {
+        name: "post standup".into(),
+        home: Some(Place {
+            app: Some(AppRef::Name("slack".into())),
+            window: WindowMatch::process("slack"),
+        }),
+        steps: vec![
+            routine(
+                anchor(Role::Edit, "Message"),
+                TaskOperation::Set(Template::parameter("text")),
+            ),
+            TaskStep::Press {
+                chord: "Enter".into(),
+                impact: Impact::Routine,
+            },
+        ],
+    };
+    for replay in 0..2 {
+        let mut desktop = Desktop::new(vec![slack()]);
+        desktop.controls = vec![("slack.exe".into(), snapshot(8, &[(Role::Edit, "Message")]))];
+        assert_eq!(
+            replay_task(&send_message, &[("text", "done")], &mut desktop, TIMEOUT),
+            ReplayOutcome::Completed
+        );
+        assert_eq!(desktop.asked.len(), 1, "replay {replay}");
+        assert_eq!(desktop.asked[0].step, 1);
+    }
+
+    let recording = record_task("post standup", &vec![press(slack(), "Enter")], &[]).unwrap();
+    assert_eq!(recording.task.steps[0].recorded_impact(), Impact::Unknown);
+}
+
+#[test]
+fn ctrl_d_in_explorer_deletes() {
+    assert_eq!(
+        classify_press("Ctrl+D", &window("Downloads", "explorer.exe")),
+        Impact::Delete
+    );
+    assert_eq!(classify_press("Ctrl+D", &notepad()), Impact::Routine);
+}
+
+#[test]
+fn a_dialog_that_opens_while_waiting_is_judged_as_itself_and_checks_need_the_expected_window() {
+    let main = window("Downloads", "explorer.exe");
+    let task = Task {
+        name: "confirm".into(),
+        home: Some(Place {
+            app: Some(AppRef::Name("explorer".into())),
+            window: WindowMatch::process("explorer"),
+        }),
+        steps: vec![routine(anchor(Role::Button, "Yes"), TaskOperation::Invoke)],
+    };
+    let mut desktop = Desktop::new(vec![main.clone()]);
+    desktop.controls = vec![
+        (
+            "Delete File".into(),
+            snapshot(9, &[(Role::Button, "Yes"), (Role::Button, "No")]),
+        ),
+        (
+            "explorer.exe".into(),
+            snapshot(10, &[(Role::Other, "Items View")]),
+        ),
+    ];
+    desktop.appears = Some((1, dialog("Delete File")));
+    desktop.approve = false;
+    let outcome = replay_task(&task, &[], &mut desktop, Duration::from_millis(500));
+    assert_eq!(desktop.asked.len(), 1);
+    assert_eq!(desktop.asked[0].impact, Impact::Delete);
+    assert!(matches!(outcome, ReplayOutcome::Stopped(_)));
+    assert!(desktop.acted.is_empty());
+
+    let check = notepad_task(vec![TaskStep::Check {
+        role: Role::Other,
+        name: Template::literal("Saved"),
+    }]);
+    let mut desktop = Desktop::new(vec![browser(), notepad()]);
+    desktop
+        .controls
+        .push(("chrome.exe".into(), snapshot(11, &[(Role::Other, "Saved")])));
+    let outcome = replay_task(&check, &[], &mut desktop, TIMEOUT);
+    assert!(matches!(
+        outcome,
+        ReplayOutcome::Stopped(stop) if stop.reason == StopReason::CheckFailed
+    ));
+    assert_eq!(desktop.windows[0], notepad());
+}
+
+#[test]
+fn corrections_and_undo_only_drop_the_step_they_correct() {
+    let form = report_form(12);
+    let chrome_form = snapshot(13, &[(Role::Edit, "File name")]);
+    let set = |window: WindowView, snapshot: &Snapshot, value: &str| {
+        control(
+            window,
+            snapshot,
+            "File name",
+            Operation::SetValue(value.into()),
+        )
+    };
+
+    let two_apps = record_task(
+        "two forms",
+        &vec![
+            set(notepad(), &form, "a.txt"),
+            set(browser(), &chrome_form, "b.txt"),
+        ],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(two_apps.task.steps.len(), 3, "{:?}", two_apps.task.steps);
+    assert!(two_apps.skipped.is_empty());
+
+    let undo_after_save = record_task(
+        "save then undo",
+        &vec![
+            control(notepad(), &form, "Save", Operation::Invoke),
+            press(notepad(), "Ctrl+Z"),
+        ],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        undo_after_save.task.steps,
+        [
+            routine(anchor(Role::Button, "Save"), TaskOperation::Invoke),
+            TaskStep::Press {
+                chord: "Ctrl+Z".into(),
+                impact: Impact::Routine
+            },
+        ]
+    );
+
+    let undo_elsewhere = record_task(
+        "undo elsewhere",
+        &vec![set(notepad(), &form, "a.txt"), press(browser(), "Ctrl+Z")],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(undo_elsewhere.task.steps.len(), 3);
+    assert!(undo_elsewhere.skipped.is_empty());
+
+    let undo_last_value = record_task(
+        "undo last value",
+        &vec![
+            set(notepad(), &form, "abc"),
+            set(notepad(), &form, "oops"),
+            press(notepad(), "z+CTRL"),
+        ],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        undo_last_value.task.steps,
+        [routine(
+            anchor(Role::Edit, "File name"),
+            TaskOperation::Set(Template::literal("abc"))
+        )]
+    );
+}
+
+#[test]
+fn a_check_for_what_appeared_follows_the_parameter() {
+    let explorer = window("Documents", "explorer.exe");
+    let files = snapshot(14, &[(Role::Other, "Items View")]);
+    let recording = record_task(
+        "new month",
+        &vec![showing(
+            control(
+                explorer.clone(),
+                &files,
+                "Items View",
+                Operation::Explorer(ExplorerCommand::CreateFolder("March".into())),
+            ),
+            "March",
+        )],
+        &[("month", "March")],
+    )
+    .unwrap();
+    assert_eq!(
+        recording.task.steps[1],
+        TaskStep::Check {
+            role: Role::Other,
+            name: Template::parameter("month")
+        }
+    );
+
+    let mut desktop = Desktop::new(vec![explorer]);
+    desktop.controls = vec![("explorer.exe".into(), files)];
+    assert_eq!(
+        replay_task(
+            &recording.task,
+            &[("month", "April")],
+            &mut desktop,
+            TIMEOUT
+        ),
+        ReplayOutcome::Completed
+    );
+    assert_eq!(
+        desktop.acted[0].operation,
+        Operation::Explorer(ExplorerCommand::CreateFolder("April".into()))
+    );
+}
+
+#[test]
+fn a_save_that_would_not_read_back_is_refused_and_the_file_is_kept() {
+    let switch_to_anything = notepad_task(vec![TaskStep::SwitchTo(WindowMatch::default())]);
+    for (legacy, name) in [
+        (
+            "zipline-skills 1\nskill\tfill\nparam\tedit\tName\tfile{part}\n",
+            "fill",
+        ),
+        (
+            "zipline-skills 1\nskill\tblank\nparam\tedit\tName\t\n",
+            "blank",
+        ),
+        (
+            "zipline-skills 1\nskill\tsave\nact\tbutton\tSave\tinvoke\n",
+            "file a report",
+        ),
+    ] {
+        let path = temp_file(name);
+        std::fs::write(&path, legacy).unwrap();
+        let mut store = FileSkills::open(&path).unwrap();
+        let new_task = if name == "file a report" {
+            switch_to_anything.clone()
+        } else {
+            notepad_task(vec![TaskStep::Press {
+                chord: "Ctrl+S".into(),
+                impact: Impact::Routine,
+            }])
+        };
+        match store.save_task(new_task) {
+            Err(StoreError::Unreadable(unreadable)) => assert_eq!(unreadable, name),
+            other => panic!("{name}: {other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), legacy);
+        assert_eq!(FileSkills::open(&path).unwrap().list().len(), 1);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
 }

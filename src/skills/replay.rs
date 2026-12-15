@@ -3,7 +3,7 @@ use super::{
     matching,
     task::{
         AppRef, BindError, Place, Task, TaskOperation, TaskStep, Values, WindowMatch, WindowView,
-        process_stem,
+        parameter_key, process_stem,
     },
 };
 use crate::{
@@ -212,11 +212,11 @@ impl Replay<'_> {
                 operation,
                 impact,
             } => {
-                let front = self.front_window(index, &description)?;
+                self.enter_context(index, &description)?;
                 let operation = self.fill(operation)?;
-                let snapshot = self.find(anchor)?;
+                let (snapshot, front) = self.find(anchor)?;
                 let target = unique(anchor, &snapshot)?;
-                let (proposal, _) = assess_resolved_target(
+                let (proposal, element) = assess_resolved_target(
                     &snapshot,
                     Proposal {
                         action: Action {
@@ -228,10 +228,10 @@ impl Replay<'_> {
                     false,
                 )
                 .map_err(|error| StopReason::Failed(format!("{error:?}")))?;
-                let mut live = proposal.impact;
-                if is_dialog(front.as_ref()) && !types_text(&operation) {
-                    live = stricter(live, dialog_impact(front.as_ref()));
-                }
+                let mut live = stricter(
+                    proposal.impact,
+                    classify_control(&element.name, &operation, front.as_ref()),
+                );
                 if let Operation::Explorer(command) = &operation {
                     live = stricter(
                         live,
@@ -245,13 +245,20 @@ impl Replay<'_> {
                 self.approve(live, || ask(live, typed_value(&operation)))?;
                 confirmed(self.host.act(&proposal.action))
             }
-            TaskStep::Check(anchor) => self.find(anchor).map(drop).map_err(|reason| {
-                if reason == StopReason::NotFound {
-                    StopReason::CheckFailed
-                } else {
-                    reason
-                }
-            }),
+            TaskStep::Check { role, name } => {
+                self.enter_context(index, &description)?;
+                let anchor = Anchor {
+                    role: *role,
+                    name: name.fill(self.values).map_err(missing)?,
+                };
+                self.find(&anchor).map(drop).map_err(|reason| {
+                    if reason == StopReason::NotFound {
+                        StopReason::CheckFailed
+                    } else {
+                        reason
+                    }
+                })
+            }
             TaskStep::Open {
                 app,
                 window,
@@ -370,21 +377,39 @@ impl Replay<'_> {
         }
     }
 
-    /// Wait up to the timeout for the anchor to appear in the window in front.
-    fn find(&mut self, anchor: &Anchor) -> Result<Snapshot, StopReason> {
+    /// Wait up to the timeout for the anchor to appear in the window in front, and return
+    /// that window's controls with the window itself. The front window is read before and
+    /// after the controls and must be the same both times, and must be the expected window
+    /// when there is one, so a dialog that opens meanwhile is judged as itself.
+    fn find(&mut self, anchor: &Anchor) -> Result<(Snapshot, Option<WindowView>), StopReason> {
+        let expected = match &self.context {
+            Some(place) => Some(place.window.fill(self.values).map_err(missing)?),
+            None => None,
+        };
         let deadline = Instant::now() + self.timeout;
         loop {
+            let before = self.host.windows().into_iter().next();
             let snapshot = self.host.snapshot();
+            let front = self.host.windows().into_iter().next();
+            let steady = before == front;
+            let expected_front = expected
+                .as_ref()
+                .is_none_or(|window| front.as_ref().is_some_and(|front| window.matches(front)));
             let readable = snapshot.quality != TreeQuality::Unavailable;
-            if readable && matching(anchor, &snapshot).next().is_some() {
-                return Ok(snapshot);
+            if steady && expected_front && readable && matching(anchor, &snapshot).next().is_some()
+            {
+                return Ok((snapshot, front));
             }
             let now = Instant::now();
             if now >= deadline {
-                return Err(if readable {
-                    StopReason::NotFound
-                } else {
-                    StopReason::Failed("the window's controls could not be read".into())
+                return Err(match &expected {
+                    Some(window) if !expected_front => {
+                        StopReason::WindowNotFound(window.to_string())
+                    }
+                    _ if !readable => {
+                        StopReason::Failed("the window's controls could not be read".into())
+                    }
+                    _ => StopReason::NotFound,
                 });
             }
             std::thread::sleep(POLL.min(deadline - now));
@@ -451,13 +476,46 @@ const SHELLS: &[&str] = &[
 ];
 const ADMIN_TOOLS: &[&str] = &["regedit", "mmc", "taskmgr", "control"];
 
+/// Plain confirmations whose effect only the dialog knows.
+const CONFIRM_BUTTONS: &[&str] = &[
+    "ok",
+    "yes",
+    "yes to all",
+    "continue",
+    "confirm",
+    "proceed",
+    "apply",
+    "run",
+    "go",
+    "done",
+    "finish",
+    "replace",
+    "retry",
+    "try again",
+];
+
 fn is_dialog(window: Option<&WindowView>) -> bool {
     window.is_some_and(|window| window.class.trim() == DIALOG_CLASS)
 }
 
-/// A standard dialog's buttons often say only "OK" or "Yes"; its title says what they do.
-fn dialog_impact(window: Option<&WindowView>) -> Impact {
-    window.map_or(Impact::Routine, |window| named_impact(&window.title))
+/// The class a control action gets from the control and the live window it is in. On a
+/// standard dialog, a button such as "Yes" takes the dialog title's class, and a plain
+/// confirmation under a title that names no class is unknown, as Enter on it would be.
+pub fn classify_control(name: &str, operation: &Operation, window: Option<&WindowView>) -> Impact {
+    let named = named_impact(name);
+    let Some(dialog) = window.filter(|_| is_dialog(window)) else {
+        return named;
+    };
+    if types_text(operation) {
+        return named;
+    }
+    let title = named_impact(&dialog.title);
+    let confirmation = CONFIRM_BUTTONS.contains(&parameter_key(name).as_str());
+    let dialog_impact = match title {
+        Impact::Routine if confirmation => Impact::Unknown,
+        title => title,
+    };
+    stricter(named, dialog_impact)
 }
 
 /// Class a program launch. Shells, admin tools, installers and programs given only by
@@ -476,45 +534,124 @@ pub fn classify_open(app: &AppRef) -> Impact {
     }
 }
 
-/// Class a key press from the chord and the live window it goes to, following the action
-/// layer's notes: closing keys and keys into a shell are unknown, delete keys delete, mail
-/// send shortcuts send, and a key that presses a dialog's default button takes the dialog's
-/// class.
-pub fn classify_press(chord: &str, window: &WindowView) -> Impact {
-    let parts: Vec<String> = {
-        let lower = chord.trim().to_lowercase();
-        let (head, plus) = match lower.strip_suffix("++") {
-            Some(head) => (head.to_owned(), true),
-            None => (lower, false),
-        };
-        let mut parts: Vec<String> = head
-            .split('+')
-            .map(|part| part.trim().to_owned())
-            .filter(|part| !part.is_empty())
-            .collect();
-        if plus {
-            parts.push("+".into());
-        }
-        parts
+/// Programs where Enter and Space only edit text or move around, outside their dialogs.
+const EDITORS: &[&str] = &[
+    "notepad",
+    "notepad++",
+    "wordpad",
+    "winword",
+    "excel",
+    "code",
+    "calc",
+    "calculatorapp",
+];
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Chord {
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    key: String,
+}
+
+/// Read a chord the way the action layer does: modifiers in any order, key names in any
+/// case and their aliases (\`Spacebar\`, \`Del\`, \`Return\`). \`None\` for anything it would
+/// refuse, such as two keys, a repeated modifier or the Windows key.
+fn parse_chord(text: &str) -> Option<Chord> {
+    let text = text.trim();
+    let (text, trailing_plus) = match text.strip_suffix("++") {
+        Some(rest) => (rest, true),
+        None if text == "+" => ("", true),
+        None => (text, false),
     };
-    let Some((key, modifiers)) = parts.split_last() else {
+    let mut chord = Chord::default();
+    let mut key = trailing_plus.then(|| "plus".to_owned());
+    for token in text.split('+').map(str::trim) {
+        if token.is_empty() && trailing_plus && text.is_empty() {
+            continue;
+        }
+        let lower = token.to_lowercase();
+        let flag = match lower.as_str() {
+            "ctrl" | "control" => &mut chord.ctrl,
+            "shift" => &mut chord.shift,
+            "alt" => &mut chord.alt,
+            _ => {
+                if key.is_some() {
+                    return None;
+                }
+                key = Some(key_name(&lower)?);
+                continue;
+            }
+        };
+        if *flag {
+            return None;
+        }
+        *flag = true;
+    }
+    chord.key = key?;
+    Some(chord)
+}
+
+/// Ctrl+Z in any spelling.
+pub(crate) fn is_undo(chord: &str) -> bool {
+    parse_chord(chord)
+        .is_some_and(|chord| chord.ctrl && !chord.shift && !chord.alt && chord.key == "z")
+}
+
+fn key_name(token: &str) -> Option<String> {
+    let name = match token {
+        "enter" | "return" => "enter",
+        "tab" => "tab",
+        "esc" | "escape" => "escape",
+        "space" | "spacebar" => "space",
+        "backspace" => "backspace",
+        "delete" | "del" => "delete",
+        "insert" | "ins" => "insert",
+        "home" => "home",
+        "end" => "end",
+        "pageup" | "pgup" => "pageup",
+        "pagedown" | "pgdn" => "pagedown",
+        "up" | "arrowup" => "up",
+        "down" | "arrowdown" => "down",
+        "left" | "arrowleft" => "left",
+        "right" | "arrowright" => "right",
+        "plus" | "=" => "plus",
+        "minus" | "-" => "minus",
+        "comma" | "," => "comma",
+        "period" | "." => "period",
+        other => {
+            let mut characters = other.chars();
+            return match (characters.next(), characters.as_str()) {
+                (Some('a'..='z' | '0'..='9'), "") => Some(other.to_owned()),
+                (Some('f'), number)
+                    if number.parse::<u8>().is_ok_and(|n| (1..=24).contains(&n)) =>
+                {
+                    Some(other.to_owned())
+                }
+                _ => None,
+            };
+        }
+    };
+    Some(name.to_owned())
+}
+
+/// Class a key press from the chord, read in any spelling, and the live window it goes
+/// to, following the action layer's notes. Closing keys and keys into a shell are unknown;
+/// Delete, and Backspace, Ctrl+X or Ctrl+D in Explorer, delete; Ctrl+Enter and Alt+S send.
+/// Enter and Space press whatever has focus, so they take a standard dialog's class, are
+/// routine only in a known editor, and are unknown everywhere else, since they send in chat
+/// apps.
+pub fn classify_press(chord: &str, window: &WindowView) -> Impact {
+    let Some(Chord {
+        ctrl,
+        shift,
+        alt,
+        key,
+    }) = parse_chord(chord)
+    else {
         return Impact::Unknown;
     };
-    let held = |name: &str| {
-        modifiers.iter().any(|modifier| match name {
-            "ctrl" => matches!(modifier.as_str(), "ctrl" | "control"),
-            other => modifier == other,
-        })
-    };
-    let (ctrl, shift, alt) = (held("ctrl"), held("shift"), held("alt"));
-    let key = match key.as_str() {
-        "esc" => "escape",
-        "del" => "delete",
-        "return" => "enter",
-        "pgup" => "pageup",
-        "pgdn" => "pagedown",
-        other => other,
-    };
+    let key = key.as_str();
     let navigation = !alt
         && (matches!(
             key,
@@ -525,12 +662,12 @@ pub fn classify_press(chord: &str, window: &WindowView) -> Impact {
         return Impact::Routine;
     }
     let process = process_stem(&window.process);
-    let title = named_impact(&window.title);
     if SHELLS.contains(&process.as_str()) {
         return Impact::Unknown;
     }
+    let explorer = process == "explorer";
     let pressed = if key == "delete"
-        || (process == "explorer" && (key == "backspace" || (ctrl && key == "x")))
+        || (explorer && (key == "backspace" || (ctrl && matches!(key, "x" | "d"))))
     {
         Impact::Delete
     } else if (ctrl && key == "enter") || (alt && key == "s") {
@@ -540,14 +677,18 @@ pub fn classify_press(chord: &str, window: &WindowView) -> Impact {
     } else {
         Impact::Routine
     };
-    let presses_button = matches!(key, "enter" | "space") || (alt && key.chars().count() == 1);
-    if window.class.trim() == DIALOG_CLASS && presses_button {
+    let title = named_impact(&window.title);
+    let presses_focus = matches!(key, "enter" | "space") && !ctrl && !alt;
+    if window.class.trim() == DIALOG_CLASS && (presses_focus || (alt && key.chars().count() == 1)) {
         let dialog = if title == Impact::Routine {
             Impact::Unknown
         } else {
             title
         };
         return stricter(pressed, dialog);
+    }
+    if presses_focus && !(EDITORS.contains(&process.as_str()) && title == Impact::Routine) {
+        return stricter(pressed, Impact::Unknown);
     }
     pressed
 }

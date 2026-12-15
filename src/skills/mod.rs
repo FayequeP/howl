@@ -51,6 +51,8 @@ pub enum StoreError {
     EmptyName,
     /// The file could not be read or written; the store and the file are unchanged.
     Io(io::Error),
+    /// This saved task would not read back from the file, so nothing was written.
+    Unreadable(String),
 }
 
 impl fmt::Display for StoreError {
@@ -61,6 +63,9 @@ impl fmt::Display for StoreError {
             StoreError::EmptyName => f.write_str("a saved task needs a name"),
             StoreError::Io(error) => {
                 write!(f, "the saved tasks file could not be updated: {error}")
+            }
+            StoreError::Unreadable(name) => {
+                write!(f, "'{name}' cannot be saved in a form that reads back")
             }
         }
     }
@@ -120,7 +125,9 @@ impl FileSkills {
 
     /// Write version 1 while every task fits it, so older builds can still read the file,
     /// and version 2 once any task needs more.
-    fn write(&self, tasks: &BTreeMap<String, Task>) -> io::Result<()> {
+    /// The text is read back before the file is replaced, so a change that would make the
+    /// file unreadable is refused and the file keeps its earlier contents.
+    fn write(&self, tasks: &BTreeMap<String, Task>) -> Result<(), StoreError> {
         let legacy: Option<Vec<Skill>> = tasks
             .values()
             .map(|task| {
@@ -132,10 +139,24 @@ impl FileSkills {
             Some(skills) => encode_skills(&skills),
             None => encode_tasks(tasks.values()),
         };
+        let expected: Vec<&Task> = tasks.values().collect();
+        let reads_back =
+            decode_tasks(&text).is_ok_and(|decoded| decoded.iter().eq(expected.iter().copied()));
+        if !reads_back {
+            let unreadable = tasks
+                .values()
+                .find(|task| {
+                    decode_tasks(&encode_tasks([*task])).ok().as_deref()
+                        != Some(&[(*task).clone()][..])
+                })
+                .map_or_else(String::new, |task| task.name.clone());
+            return Err(StoreError::Unreadable(unreadable));
+        }
         let mut temporary = self.path.clone().into_os_string();
         temporary.push(".tmp");
-        fs::write(&temporary, text)?;
-        fs::rename(&temporary, &self.path)
+        fs::write(&temporary, text)
+            .and_then(|()| fs::rename(&temporary, &self.path))
+            .map_err(StoreError::Io)
     }
 
     /// Apply `change` to the file's current contents, so changes through another store on
@@ -146,7 +167,7 @@ impl FileSkills {
     ) -> Result<(), StoreError> {
         let mut tasks = read_tasks(&self.path).map_err(StoreError::Io)?;
         change(&mut tasks)?;
-        self.write(&tasks).map_err(StoreError::Io)?;
+        self.write(&tasks)?;
         self.tasks = tasks;
         self.refresh_skills();
         Ok(())
