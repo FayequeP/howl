@@ -1,0 +1,527 @@
+use super::{
+    contract::Anchor,
+    matching,
+    task::{
+        AppRef, BindError, Place, Task, TaskOperation, TaskStep, Values, WindowMatch, WindowView,
+        process_stem,
+    },
+};
+use crate::{
+    actions::contract::{Action, Operation},
+    commands::named_impact,
+    safety::{
+        assess_resolved_target,
+        contract::{Impact, Proposal},
+    },
+    uia::contract::{Element, Snapshot, TreeQuality},
+    verification::contract::Verification,
+};
+use std::{
+    fmt,
+    time::{Duration, Instant},
+};
+
+const POLL: Duration = Duration::from_millis(50);
+
+/// A desktop operation for the host to carry out, mirroring the action layer's
+/// `DesktopAction`: `Open` maps to `Open`, `SwitchTo` and `Press` to a
+/// `WindowSelector::Window` for the window the host listed, and `WaitFor` to
+/// `Wait { condition: Appears(query) }`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DesktopOperation {
+    Open(AppRef),
+    SwitchTo(WindowView),
+    Press {
+        window: WindowView,
+        chord: String,
+    },
+    WaitFor {
+        window: WindowMatch<String>,
+        timeout: Duration,
+    },
+}
+
+/// A step that needs the person's approval before it runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Confirmation {
+    /// Zero-based step index.
+    pub step: usize,
+    pub description: String,
+    pub impact: Impact,
+    /// The text the step will type, after parameters are filled in.
+    pub value: Option<String>,
+}
+
+/// What replay needs from the engine that runs it.
+pub trait ReplayHost {
+    /// Visible top-level windows, front first.
+    fn windows(&mut self) -> Vec<WindowView>;
+    /// The UI tree of the window in front.
+    fn snapshot(&mut self) -> Snapshot;
+    /// Execute a resolved control action and report whether its effect was observed.
+    fn act(&mut self, action: &Action) -> Result<Verification, String>;
+    fn desktop(&mut self, operation: &DesktopOperation) -> Result<Verification, String>;
+    /// Ask the person; `true` only on an explicit approval of this one step.
+    fn confirm(&mut self, request: &Confirmation) -> bool;
+    /// Tell the person what replay is doing on its own, such as opening an app first.
+    fn announce(&mut self, _message: &str) {}
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StopReason {
+    /// The window the step expects is not open and could not be opened or brought forward.
+    WindowNotFound(String),
+    /// No control matches the step's anchor.
+    NotFound,
+    /// Several controls match the step's anchor.
+    Ambiguous,
+    /// The step ran but its effect was not observed.
+    NotConfirmed,
+    /// A control the task expects to appear did not.
+    CheckFailed,
+    Declined(Impact),
+    Blocked(Impact),
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplayStop {
+    /// Zero-based step index.
+    pub step: usize,
+    pub description: String,
+    pub reason: StopReason,
+}
+
+impl fmt::Display for ReplayStop {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Stopped at step {} ({}): ",
+            self.step + 1,
+            self.description
+        )?;
+        match &self.reason {
+            StopReason::WindowNotFound(window) => write!(f, "no {window} window is open"),
+            StopReason::NotFound => f.write_str("that control is not on screen"),
+            StopReason::Ambiguous => f.write_str("more than one control matches"),
+            StopReason::NotConfirmed => f.write_str("its effect could not be confirmed"),
+            StopReason::CheckFailed => f.write_str("it did not appear"),
+            StopReason::Declined(impact) => write!(f, "{} was not approved", impact_label(*impact)),
+            StopReason::Blocked(impact) => {
+                write!(f, "{} is never automated", impact_label(*impact))
+            }
+            StopReason::Failed(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReplayOutcome {
+    Completed,
+    /// Nothing ran because a parameter value is missing or given twice.
+    NotStarted {
+        task: String,
+        error: BindError,
+    },
+    Stopped(ReplayStop),
+}
+
+impl fmt::Display for ReplayOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ReplayOutcome::Completed => f.write_str("Done."),
+            ReplayOutcome::NotStarted { task, error } => write!(f, "'{task}' {error}."),
+            ReplayOutcome::Stopped(stop) => write!(f, "{stop}."),
+        }
+    }
+}
+
+fn impact_label(impact: Impact) -> &'static str {
+    match impact {
+        Impact::Routine => "this step",
+        Impact::Send => "sending",
+        Impact::Delete => "deleting",
+        Impact::Pay => "paying",
+        Impact::Permissions => "changing permissions",
+        Impact::Install => "installing",
+        Impact::Unknown => "this step",
+        Impact::AdminOrUac => "an administrator action",
+    }
+}
+
+/// Replay a saved task. Routine steps run without asking; a step whose recorded or live
+/// class is not routine asks every time; administrator prompts are refused. A step whose
+/// window or control cannot be found, or whose effect is not observed, stops the replay.
+pub fn replay_task(
+    task: &Task,
+    supplied: &[(&str, &str)],
+    host: &mut dyn ReplayHost,
+    timeout: Duration,
+) -> ReplayOutcome {
+    let values = match task.bind(supplied) {
+        Ok(values) => values,
+        Err(error) => {
+            return ReplayOutcome::NotStarted {
+                task: task.name.clone(),
+                error,
+            };
+        }
+    };
+    let mut replay = Replay {
+        host,
+        values: &values,
+        timeout,
+        context: task.home.clone(),
+    };
+    for (index, step) in task.steps.iter().enumerate() {
+        if let Err(reason) = replay.step(index, step) {
+            return ReplayOutcome::Stopped(ReplayStop {
+                step: index,
+                description: step.to_string(),
+                reason,
+            });
+        }
+    }
+    ReplayOutcome::Completed
+}
+
+struct Replay<'a> {
+    host: &'a mut dyn ReplayHost,
+    values: &'a Values,
+    timeout: Duration,
+    /// Where the next control or key press is expected to happen.
+    context: Option<Place>,
+}
+
+impl Replay<'_> {
+    fn step(&mut self, index: usize, step: &TaskStep) -> Result<(), StopReason> {
+        let description = step.to_string();
+        let ask = |impact, value| Confirmation {
+            step: index,
+            description: description.clone(),
+            impact,
+            value,
+        };
+        match step {
+            TaskStep::Control {
+                anchor,
+                operation,
+                impact,
+            } => {
+                let front = self.enter_context(index, &description)?;
+                let operation = self.fill(operation)?;
+                let snapshot = self.find(anchor)?;
+                let target = unique(anchor, &snapshot)?;
+                let (proposal, _) = assess_resolved_target(
+                    &snapshot,
+                    Proposal {
+                        action: Action {
+                            target: target.reference,
+                            operation: operation.clone(),
+                        },
+                        impact: *impact,
+                    },
+                    false,
+                )
+                .map_err(|error| StopReason::Failed(format!("{error:?}")))?;
+                let mut live = proposal.impact;
+                if is_dialog(front.as_ref()) && !types_text(&operation) {
+                    live = stricter(live, dialog_impact(front.as_ref()));
+                }
+                self.approve(live, || ask(live, typed_value(&operation)))?;
+                confirmed(self.host.act(&proposal.action))
+            }
+            TaskStep::Check(anchor) => self.find(anchor).map(drop).map_err(|reason| {
+                if reason == StopReason::NotFound {
+                    StopReason::CheckFailed
+                } else {
+                    reason
+                }
+            }),
+            TaskStep::Open {
+                app,
+                window,
+                impact,
+            } => {
+                let live = stricter(*impact, classify_open(app));
+                self.approve(live, || ask(live, None))?;
+                confirmed(self.host.desktop(&DesktopOperation::Open(app.clone())))?;
+                self.context = Some(Place {
+                    app: Some(app.clone()),
+                    window: window.clone(),
+                });
+                self.enter_context(index, &description).map(drop)
+            }
+            TaskStep::SwitchTo(window) => {
+                self.context = Some(Place {
+                    app: window.process.clone().map(AppRef::Name),
+                    window: window.clone(),
+                });
+                self.enter_context(index, &description).map(drop)
+            }
+            TaskStep::Press { chord, impact } => {
+                let front = self
+                    .enter_context(index, &description)?
+                    .or_else(|| self.host.windows().into_iter().next())
+                    .ok_or_else(|| StopReason::WindowNotFound("foreground".into()))?;
+                let live = stricter(*impact, classify_press(chord, &front));
+                self.approve(live, || ask(live, None))?;
+                confirmed(self.host.desktop(&DesktopOperation::Press {
+                    window: front,
+                    chord: chord.clone(),
+                }))
+            }
+            TaskStep::WaitFor { window, timeout } => {
+                let window = window.fill(self.values).map_err(missing)?;
+                confirmed(self.host.desktop(&DesktopOperation::WaitFor {
+                    window,
+                    timeout: *timeout,
+                }))
+            }
+        }
+    }
+
+    fn fill(&self, operation: &TaskOperation) -> Result<Operation, StopReason> {
+        operation.fill(self.values).map_err(missing)
+    }
+
+    fn approve(
+        &mut self,
+        impact: Impact,
+        request: impl FnOnce() -> Confirmation,
+    ) -> Result<(), StopReason> {
+        match impact {
+            Impact::Routine => Ok(()),
+            Impact::AdminOrUac => Err(StopReason::Blocked(impact)),
+            _ if self.host.confirm(&request()) => Ok(()),
+            _ => Err(StopReason::Declined(impact)),
+        }
+    }
+
+    /// Make sure the window in front is the one the task expects, switching to an open
+    /// match or opening the app first. Returns the window in front when one is expected.
+    fn enter_context(
+        &mut self,
+        index: usize,
+        description: &str,
+    ) -> Result<Option<WindowView>, StopReason> {
+        let Some(place) = self.context.clone() else {
+            return Ok(None);
+        };
+        let window = place.window.fill(self.values).map_err(missing)?;
+        let label = window.to_string();
+        let not_found = || StopReason::WindowNotFound(label.clone());
+        let windows = self.host.windows();
+        if let Some(front) = windows.first().filter(|front| window.matches(front)) {
+            return Ok(Some(front.clone()));
+        }
+        if !windows.iter().any(|open| window.matches(open)) {
+            let app = place.app.as_ref().ok_or_else(not_found)?;
+            let impact = classify_open(app);
+            self.approve(impact, || Confirmation {
+                step: index,
+                description: format!("open {} for {description}", app.label()),
+                impact,
+                value: None,
+            })?;
+            self.host
+                .announce(&format!("Opening {} first.", app.label()));
+            confirmed(self.host.desktop(&DesktopOperation::Open(app.clone())))?;
+        }
+        let windows = self.host.windows();
+        if let Some(front) = windows.first().filter(|front| window.matches(front)) {
+            return Ok(Some(front.clone()));
+        }
+        let open = windows
+            .into_iter()
+            .find(|open| window.matches(open))
+            .ok_or_else(not_found)?;
+        self.host.announce(&format!("Switching to {label} first."));
+        confirmed(self.host.desktop(&DesktopOperation::SwitchTo(open.clone())))?;
+        match self.host.windows().into_iter().next() {
+            Some(front) if window.matches(&front) => Ok(Some(front)),
+            _ => Err(not_found()),
+        }
+    }
+
+    /// Wait up to the timeout for the anchor to appear in the window in front.
+    fn find(&mut self, anchor: &Anchor) -> Result<Snapshot, StopReason> {
+        let deadline = Instant::now() + self.timeout;
+        loop {
+            let snapshot = self.host.snapshot();
+            let readable = snapshot.quality != TreeQuality::Unavailable;
+            if readable && matching(anchor, &snapshot).next().is_some() {
+                return Ok(snapshot);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(if readable {
+                    StopReason::NotFound
+                } else {
+                    StopReason::Failed("the window's controls could not be read".into())
+                });
+            }
+            std::thread::sleep(POLL.min(deadline - now));
+        }
+    }
+}
+
+fn unique<'s>(anchor: &'s Anchor, snapshot: &'s Snapshot) -> Result<&'s Element, StopReason> {
+    let mut targets = matching(anchor, snapshot);
+    match (targets.next(), targets.next()) {
+        (Some(target), None) => Ok(target),
+        (Some(_), Some(_)) => Err(StopReason::Ambiguous),
+        (None, _) => Err(StopReason::NotFound),
+    }
+}
+
+fn missing(error: super::task::MissingParameters) -> StopReason {
+    StopReason::Failed(format!("missing a value for '{}'", error.0.join("', '")))
+}
+
+fn confirmed(result: Result<Verification, String>) -> Result<(), StopReason> {
+    match result {
+        Ok(Verification::Verified) => Ok(()),
+        Ok(Verification::Unknown) => Err(StopReason::NotConfirmed),
+        Err(error) => Err(StopReason::Failed(error)),
+    }
+}
+
+fn types_text(operation: &Operation) -> bool {
+    matches!(
+        operation,
+        Operation::SetValue(_) | Operation::Append(_) | Operation::AppendSpoken(_)
+    )
+}
+
+fn typed_value(operation: &Operation) -> Option<String> {
+    match operation {
+        Operation::SetValue(value) | Operation::Append(value) | Operation::AppendSpoken(value) => {
+            Some(value.clone())
+        }
+        _ => None,
+    }
+}
+
+/// The stricter of two classes: an administrator prompt wins, then any class that is not
+/// routine, keeping the first when both are.
+pub fn stricter(first: Impact, second: Impact) -> Impact {
+    match (first, second) {
+        (Impact::AdminOrUac, _) | (_, Impact::AdminOrUac) => Impact::AdminOrUac,
+        (Impact::Routine, other) => other,
+        (first, _) => first,
+    }
+}
+
+const DIALOG_CLASS: &str = "#32770";
+const SHELLS: &[&str] = &[
+    "cmd",
+    "powershell",
+    "pwsh",
+    "wt",
+    "windowsterminal",
+    "conhost",
+    "openconsole",
+];
+const ADMIN_TOOLS: &[&str] = &["regedit", "mmc", "taskmgr", "control"];
+
+fn is_dialog(window: Option<&WindowView>) -> bool {
+    window.is_some_and(|window| window.class.trim() == DIALOG_CLASS)
+}
+
+/// A standard dialog's buttons often say only "OK" or "Yes"; its title says what they do.
+fn dialog_impact(window: Option<&WindowView>) -> Impact {
+    window.map_or(Impact::Routine, |window| named_impact(&window.title))
+}
+
+/// Class a program launch. Shells, admin tools, installers and programs given only by
+/// path are not routine.
+pub fn classify_open(app: &AppRef) -> Impact {
+    match app {
+        AppRef::Path(_) => Impact::Unknown,
+        AppRef::Name(name) => {
+            let stem = process_stem(name);
+            if SHELLS.contains(&stem.as_str()) || ADMIN_TOOLS.contains(&stem.as_str()) {
+                Impact::Unknown
+            } else {
+                named_impact(name)
+            }
+        }
+    }
+}
+
+/// Class a key press from the chord and the live window it goes to, following the action
+/// layer's notes: closing keys and keys into a shell are unknown, delete keys delete, mail
+/// send shortcuts send, and a key that presses a dialog's default button takes the dialog's
+/// class.
+pub fn classify_press(chord: &str, window: &WindowView) -> Impact {
+    let parts: Vec<String> = {
+        let lower = chord.trim().to_lowercase();
+        let (head, plus) = match lower.strip_suffix("++") {
+            Some(head) => (head.to_owned(), true),
+            None => (lower, false),
+        };
+        let mut parts: Vec<String> = head
+            .split('+')
+            .map(|part| part.trim().to_owned())
+            .filter(|part| !part.is_empty())
+            .collect();
+        if plus {
+            parts.push("+".into());
+        }
+        parts
+    };
+    let Some((key, modifiers)) = parts.split_last() else {
+        return Impact::Unknown;
+    };
+    let held = |name: &str| {
+        modifiers.iter().any(|modifier| match name {
+            "ctrl" => matches!(modifier.as_str(), "ctrl" | "control"),
+            other => modifier == other,
+        })
+    };
+    let (ctrl, shift, alt) = (held("ctrl"), held("shift"), held("alt"));
+    let key = match key.as_str() {
+        "esc" => "escape",
+        "del" => "delete",
+        "return" => "enter",
+        "pgup" => "pageup",
+        "pgdn" => "pagedown",
+        other => other,
+    };
+    let navigation = !alt
+        && (matches!(
+            key,
+            "tab" | "up" | "down" | "left" | "right" | "home" | "end" | "pageup" | "pagedown"
+        ) || (key == "f1" && !ctrl)
+            || (ctrl && !shift && matches!(key, "f" | "c" | "a")));
+    if navigation {
+        return Impact::Routine;
+    }
+    let process = process_stem(&window.process);
+    let title = named_impact(&window.title);
+    if SHELLS.contains(&process.as_str()) {
+        return Impact::Unknown;
+    }
+    let pressed = if key == "delete"
+        || (process == "explorer" && (key == "backspace" || (ctrl && key == "x")))
+    {
+        Impact::Delete
+    } else if (ctrl && key == "enter") || (alt && key == "s") {
+        Impact::Send
+    } else if (alt && key == "f4") || (ctrl && matches!(key, "w" | "f4")) || key == "escape" {
+        Impact::Unknown
+    } else {
+        Impact::Routine
+    };
+    let presses_button = matches!(key, "enter" | "space") || (alt && key.chars().count() == 1);
+    if window.class.trim() == DIALOG_CLASS && presses_button {
+        let dialog = if title == Impact::Routine {
+            Impact::Unknown
+        } else {
+            title
+        };
+        return stricter(pressed, dialog);
+    }
+    pressed
+}
