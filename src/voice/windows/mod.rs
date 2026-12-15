@@ -24,7 +24,10 @@ use windows::Win32::{
 use crate::commands::speech::is_dictation;
 
 use super::{
-    PhraseBiased, PushToTalk, SpeechDecoder, contract::VoiceInput, streaming::MAX_SECONDS,
+    PhraseBiased, PushToTalk, SpeechDecoder,
+    contract::{VoiceInput, VoiceUnavailable},
+    file::{PcmReplay, read_pcm},
+    streaming::MAX_SECONDS,
 };
 pub use mic::{Microphone, probe_microphone, test_microphone_levels};
 pub use sherpa::Zipformer;
@@ -41,9 +44,19 @@ pub struct DesktopVoice {
 impl DesktopVoice {
     /// Recognition prefers `phrases` and falls back to open vocabulary for other speech.
     pub fn load(dll: &Path, model: &Path, phrases: &[String]) -> Result<Self, Box<dyn Error>> {
+        Self::load_after_probe(dll, model, phrases, Microphone::probe)
+    }
+
+    fn load_after_probe(
+        dll: &Path,
+        model: &Path,
+        phrases: &[String],
+        probe: impl FnOnce() -> Result<(), VoiceUnavailable>,
+    ) -> Result<Self, Box<dyn Error>> {
+        probe()?;
+        let mic = Microphone::new()?;
         let open = Vosk::load(dll, model)?;
         let decoder = PhraseBiased::new(open.with_phrases(phrases)?, open, is_dictation);
-        let mic = Microphone::new()?;
         let event = mic.event();
         Ok(Self {
             voice: PushToTalk::new(mic, decoder),
@@ -106,6 +119,17 @@ fn space_action(holding: bool, console_press: bool, async_state: i16) -> SpaceAc
 fn physical_space_action(holding: bool, console_press: bool) -> SpaceAction {
     let async_state = unsafe { GetAsyncKeyState(i32::from(VK_SPACE.0)) };
     space_action(holding, console_press, async_state)
+}
+
+pub(crate) fn transcribe_file<D: SpeechDecoder>(
+    path: &Path,
+    load_decoder: impl FnOnce() -> Result<D, Box<dyn Error>>,
+) -> Result<Option<String>, Box<dyn Error>> {
+    let pcm = read_pcm(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let decoder = load_decoder()?;
+    let mut voice = PushToTalk::new(PcmReplay::new(&pcm), decoder);
+    voice.press_to_talk()?;
+    Ok(voice.release_and_transcribe()?)
 }
 
 /// Listen for a single push-to-talk utterance in the foreground Windows console.
@@ -177,7 +201,9 @@ pub fn listen_once<D: SpeechDecoder>(
             if key.wVirtualKeyCode == VK_SPACE.0 {
                 match physical_space_action(deadline.is_some(), pressed) {
                     SpaceAction::Start => {
-                        voice.press_to_talk()?;
+                        voice.press_to_talk().map_err(|_| {
+                            "could not start push-to-talk; check the default microphone or use --voice-file with a recording"
+                        })?;
                         deadline = Some(Instant::now() + Duration::from_secs(MAX_SECONDS));
                     }
                     SpaceAction::Release => return Ok(voice.release_and_transcribe()?),
@@ -263,7 +289,15 @@ pub fn listen_until_released(
 
 #[cfg(test)]
 mod tests {
-    use super::{SpaceAction, space_action};
+    use super::{DesktopVoice, Path, SpaceAction, VoiceUnavailable, space_action};
+
+    #[test]
+    fn missing_microphone_is_reported_without_loading_the_model() {
+        let missing = Path::new("not-a-valid-vosk-path");
+        let result =
+            DesktopVoice::load_after_probe(missing, missing, &[], || Err(VoiceUnavailable));
+        assert!(matches!(result, Err(error) if error.is::<VoiceUnavailable>()));
+    }
 
     #[test]
     fn synthesized_key_up_does_not_stop_a_physical_hold() {
