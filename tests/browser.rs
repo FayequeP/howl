@@ -109,6 +109,29 @@ fn cancelled_toggle_returns_a_receipt_without_state_change_evidence() {
 }
 
 #[test]
+fn scrolls_a_document_target_from_the_ax_root() {
+    let (mut browser, server) = mock(false);
+    browser.navigate("http://test/document").unwrap();
+    let snapshot = browser.snapshot();
+    assert_eq!(snapshot.elements[0].name, "Scrollable page");
+    let target = snapshot.elements[0].reference;
+    let receipt = browser
+        .execute(
+            &Action {
+                target,
+                operation: Operation::Scroll { lines: 3 },
+            },
+            Route::BackgroundOnly,
+        )
+        .unwrap();
+    assert_eq!(receipt.expected.kind, ChangeKind::Scrolled);
+    assert_eq!(receipt.expected.source, target);
+    assert_eq!(browser.next_event(Duration::ZERO), Some(receipt.expected));
+    drop(browser);
+    server.join().unwrap();
+}
+
+#[test]
 fn observes_idle_and_main_frame_url_changes() {
     let (mut browser, server) = mock(true);
     assert_eq!(browser.current_url().unwrap(), "about:blank");
@@ -344,6 +367,9 @@ fn serve_cdp(mut stream: BufReader<TcpStream>) {
             "DOM.resolveNode" if command.contains(r#""backendNodeId":43"#) => {
                 r#"{"object":{"objectId":"cancelled-toggle"}}"#
             }
+            "DOM.resolveNode" if command.contains(r#""backendNodeId":46"#) => {
+                r#"{"object":{"objectId":"document"}}"#
+            }
             "DOM.resolveNode" => {
                 assert!(command.contains(r#""backendNodeId":41"#));
                 r#"{"object":{"objectId":"resolved-id"}}"#
@@ -355,6 +381,15 @@ fn serve_cdp(mut stream: BufReader<TcpStream>) {
                 assert!(command.contains("this.click();"));
                 assert!(command.contains("return state() !== before;"));
                 r#"{"result":{"type":"boolean","value":false}}"#
+            }
+            "Runtime.callFunctionOn" if command.contains(r#""objectId":"document""#) => {
+                assert!(command.contains("const doc = this.ownerDocument || this;"));
+                assert!(command.contains("const win = doc.defaultView || window;"));
+                assert!(command.contains("this.nodeType === 9"));
+                assert!(command.contains("doc.scrollingElement"));
+                assert!(command.contains("target.scrollBy"));
+                assert!(command.contains(r#"{"value":3}"#));
+                r#"{"result":{"type":"boolean","value":true}}"#
             }
             "Runtime.callFunctionOn" => {
                 assert!(command.contains(r#""objectId":"resolved-id""#));
@@ -450,6 +485,8 @@ fn navigation(command: &str, stream: &mut TcpStream, ax: &mut &'static str) -> &
         *ax = r#"{"nodes":[]}"#;
     } else if command.contains("http://test/bad-tree") {
         *ax = "{}";
+    } else if command.contains("http://test/document") {
+        *ax = r#"{"nodes":[{"backendDOMNodeId":46,"role":{"value":"RootWebArea"},"name":{"value":"Scrollable page"}}]}"#;
     }
     r#"{"frameId":"main"}"#
 }

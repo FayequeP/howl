@@ -537,10 +537,11 @@ fn script(operation: &Operation) -> (ChangeKind, &'static str, Vec<Json>) {
         Operation::Scroll { lines } => (
             ChangeKind::Scrolled,
             r#"
-            const target = this.ownerDocument.scrollingElement === this || this === this.ownerDocument.body
-                ? this.ownerDocument.scrollingElement : this;
+            const doc = this.ownerDocument || this;
+            const win = doc.defaultView || window;
+            const target = this.nodeType === 9 || this === doc.body ? doc.scrollingElement : this;
             if (typeof target?.scrollBy !== 'function') return false;
-            const size = parseFloat(this.ownerDocument.defaultView.getComputedStyle(target).lineHeight);
+            const size = parseFloat(win.getComputedStyle(target).lineHeight);
             target.scrollBy({ top: value * (Number.isFinite(size) ? size : 16), behavior: 'instant' });
             return true;
         "#,
