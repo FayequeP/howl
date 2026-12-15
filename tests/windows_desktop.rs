@@ -306,9 +306,9 @@ fn ctrl_s_opens_save_as_and_refusals_hold_until_escape_and_switch() {
         "the dialog belongs to this Notepad"
     );
     assert!(
-        report
-            .changes
-            .contains(&WindowChange::Opened(dialog.clone())),
+        report.changes.iter().any(
+            |change| matches!(change, WindowChange::Opened(window) if window.window == dialog.window)
+        ),
         "the press reported the dialog it opened: {report:?}"
     );
     assert_eq!(
