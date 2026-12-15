@@ -30,8 +30,13 @@ $button = New-Object Windows.Forms.Button
 $button.Text = 'Apply'
 $button.Dock = 'Bottom'
 $button.Add_Click({ $form.Text = 'Zipline applied' })
+$remove = New-Object Windows.Forms.Button
+$remove.Text = 'Remove'
+$remove.Dock = 'Bottom'
+$remove.Add_Click({ $remove.Dispose(); $form.Text = 'Zipline removed control' })
 $form.Controls.Add($edit)
 $form.Controls.Add($button)
+$form.Controls.Add($remove)
 [Windows.Forms.Application]::Run($form)
 "#;
 
@@ -64,13 +69,13 @@ fn native_invoke_verifies_a_window_title_transition_but_not_an_unchanged_window(
             Err(_) => thread::sleep(Duration::from_millis(100)),
         }
     };
-    let mut run = |timeout| {
+    let mut run = |name, timeout| {
         let target = reader
             .snapshot()
             .elements
             .into_iter()
-            .find(|element| element.role == Role::Button && element.name == "Apply")
-            .expect("the real UIA tree exposes the Apply button")
+            .find(|element| element.role == Role::Button && element.name == name)
+            .expect("the real UIA tree exposes the fixture button")
             .reference;
         events.discard_pending();
         let receipt = executor
@@ -86,9 +91,13 @@ fn native_invoke_verifies_a_window_title_transition_but_not_an_unchanged_window(
     };
     let timeout = Duration::from_secs(2);
     let start = Instant::now();
-    assert_eq!(run(timeout), Verification::Verified);
+    assert_eq!(run("Apply", timeout), Verification::Verified);
     assert!(start.elapsed() < timeout, "elapsed: {:?}", start.elapsed());
-    assert_eq!(run(Duration::from_millis(300)), Verification::Unknown);
+    assert_eq!(
+        run("Apply", Duration::from_millis(300)),
+        Verification::Unknown
+    );
+    assert_eq!(run("Remove", timeout), Verification::Verified);
 }
 
 #[test]

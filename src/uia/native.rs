@@ -109,17 +109,31 @@ impl InvokeProbe {
     fn sample(self, send: &SyncSender<NativeEvent>) {
         let active =
             || self.started.elapsed() < self.timeout && !self.cancelled.load(Ordering::Relaxed);
-        if !active() {
-            return;
-        }
-        let Ok(element) = self.element.resolve() else {
-            return;
-        };
         let window = HWND(self.window as _);
+        let mut reference = Some(self.element);
+        let mut element = None;
         while active() {
-            if invoke_state(window, self.owner, &element, &active)
-                .is_some_and(|after| self.before.changed_to(&after))
+            if window_owner(window) != Some(self.owner) {
+                return;
+            }
+            let mut after = InvokeState {
+                caption: window_caption(window),
+                ..InvokeState::default()
+            };
+            if active() && !self.before.changed_to(&after) {
+                if let Some(reference) = reference.take() {
+                    element = reference.resolve().ok();
+                }
+                if let Some(element) = &element
+                    && let Some(control) = invoke_control_state(self.owner.1, element, &active)
+                {
+                    after.name = control.name;
+                    after.enabled = control.enabled;
+                }
+            }
+            if self.before.changed_to(&after)
                 && active()
+                && window_owner(window) == Some(self.owner)
             {
                 let _ = send.try_send(NativeEvent::InvokeChanged(self.before));
                 return;
@@ -290,13 +304,17 @@ impl Session {
         event: UiEvent,
     ) -> Option<InvokeEvidence> {
         self.invoke_evidence.borrow_mut().take();
+        let owner = self.bound_owner?;
+        if window_owner(self.window) != Some(owner) {
+            return None;
+        }
+        let mut before = invoke_control_state(owner.1, element, || true)?;
+        before.caption = window_caption(self.window);
+        if window_owner(self.window) != Some(owner) {
+            return None;
+        }
         Some(InvokeEvidence {
-            before: Arc::new(invoke_state(
-                self.window,
-                self.bound_owner?,
-                element,
-                || true,
-            )?),
+            before: Arc::new(before),
             element: Some(AgileReference::new(element).ok()?),
             cancelled: Arc::default(),
             event,
@@ -511,19 +529,14 @@ impl UiEvents for NativeUiEvents {
     }
 }
 
-fn invoke_state(
-    window: HWND,
-    owner: (u32, u32),
+fn invoke_control_state(
+    pid: u32,
     element: &IUIAutomationElement,
     active: impl Fn() -> bool,
 ) -> Option<InvokeState> {
-    if window_owner(window) != Some(owner)
-        || !active()
-        || unsafe { element.CurrentProcessId() }.ok()? as u32 != owner.1
-    {
+    if !active() || unsafe { element.CurrentProcessId() }.ok()? as u32 != pid {
         return None;
     }
-    let caption = active().then(|| window_caption(window)).flatten();
     let name = active()
         .then(|| {
             unsafe { element.CurrentName() }
@@ -538,10 +551,10 @@ fn invoke_state(
                 .map(|enabled| enabled.as_bool())
         })
         .flatten();
-    (active() && window_owner(window) == Some(owner)).then_some(InvokeState {
-        caption,
+    active().then_some(InvokeState {
         name,
         enabled,
+        ..InvokeState::default()
     })
 }
 
