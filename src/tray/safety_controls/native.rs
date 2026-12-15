@@ -9,16 +9,16 @@
 //! one click, and clicking it never moves focus away from the app Zipline is driving.
 
 use super::{
-    Held, HeldInputs, Input, InputWatch, MouseButton, PAUSED_TEXT, PauseLatch, WORKING_TEXT,
-    bar_origin, confirm_caption, confirm_note, seconds_left, timed_answer,
+    Held, HeldInputs, Input, InputWatch, MouseButton, PAUSED_TEXT, PauseLatch, TaskControls,
+    WORKING_TEXT, bar_origin, confirm_caption, confirm_note, seconds_left, timed_answer,
 };
 use crate::activity_log::Answer;
 use std::{
     mem::size_of,
     path::Path,
     sync::{
-        Mutex, OnceLock, PoisonError,
-        atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering},
+        Arc, Mutex, OnceLock, PoisonError,
+        atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -44,6 +44,7 @@ use windows::{
     },
     core::{BOOL, PCWSTR, w},
 };
+use zipline::actions::{SYNTHETIC_INPUT_TAG, is_synthetic_input};
 
 /// Posted to the owner window when the user touched the mouse or keyboard.
 pub const PAUSE_EVENT: u32 = WM_APP + 9;
@@ -68,6 +69,92 @@ static HELD: Mutex<HeldInputs> = Mutex::new(HeldInputs(Vec::new()));
 static PAUSE_POSTED: AtomicBool = AtomicBool::new(false);
 static CLOCK: OnceLock<Instant> = OnceLock::new();
 static CONFIRMING: Mutex<Option<Confirming>> = Mutex::new(None);
+static CONTROLS: Mutex<Option<Arc<TaskControls>>> = Mutex::new(None);
+/// Stop, pause and Continue that took effect and still need the tray to show them.
+static PENDING: AtomicU8 = AtomicU8::new(0);
+static BAR_LABEL: AtomicIsize = AtomicIsize::new(0);
+static BAR_RESUME: AtomicIsize = AtomicIsize::new(0);
+const PENDING_STOP: u8 = 1;
+const PENDING_PAUSE: u8 = 2;
+const PENDING_RESUME: u8 = 4;
+
+/// What took effect since the tray last looked, for it to show and log.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pending {
+    pub stop: bool,
+    pub pause: bool,
+    pub resume: bool,
+}
+
+pub fn take_pending() -> Pending {
+    let bits = PENDING.swap(0, Ordering::SeqCst);
+    Pending {
+        stop: bits & PENDING_STOP != 0,
+        pause: bits & PENDING_PAUSE != 0,
+        resume: bits & PENDING_RESUME != 0,
+    }
+}
+
+fn controls() -> Option<Arc<TaskControls>> {
+    CONTROLS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+/// Call from the owner window's procedure. Stop, pause and Continue take effect here, in
+/// whichever message loop dispatches them: the tray's own, a menu's or a message box's.
+/// Returns true for a message it handled; the tray then shows the change through
+/// [`take_pending`] once its own loop runs again.
+pub fn handle_message(message: u32) -> bool {
+    let Some(controls) = controls() else {
+        return false;
+    };
+    let stop = STOP_MESSAGE.load(Ordering::SeqCst);
+    if message == stop && stop != 0 {
+        controls.request_stop();
+        release_held();
+        PENDING.fetch_or(PENDING_STOP, Ordering::SeqCst);
+    } else if message == PAUSE_EVENT {
+        if controls.pause.touched() {
+            release_held();
+            set_bar_paused(true);
+            PENDING.fetch_or(PENDING_PAUSE, Ordering::SeqCst);
+        } else {
+            PAUSE_POSTED.store(false, Ordering::SeqCst);
+        }
+    } else if message == RESUME_EVENT {
+        if controls.pause.resume() {
+            *WATCH.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some(InputWatch::after_continue(now_ms(), cursor()));
+            PAUSE_POSTED.store(false, Ordering::SeqCst);
+            set_bar_paused(false);
+            PENDING.fetch_or(PENDING_RESUME, Ordering::SeqCst);
+        }
+    } else {
+        return false;
+    }
+    true
+}
+
+fn set_bar_paused(paused: bool) {
+    let label = BAR_LABEL.load(Ordering::SeqCst);
+    let resume = BAR_RESUME.load(Ordering::SeqCst);
+    if label == 0 || resume == 0 {
+        return;
+    }
+    unsafe {
+        let text: Vec<u16> = if paused { PAUSED_TEXT } else { WORKING_TEXT }
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        let _ = SetWindowTextW(HWND(label as *mut _), PCWSTR(text.as_ptr()));
+        let _ = ShowWindow(
+            HWND(resume as *mut _),
+            if paused { SW_SHOWNA } else { SW_HIDE },
+        );
+    }
+}
 
 fn now_ms() -> u32 {
     CLOCK.get_or_init(Instant::now).elapsed().as_millis() as u32
@@ -90,10 +177,12 @@ pub struct SafetyControls {
 
 impl SafetyControls {
     /// `stop_message` is what the Stop button posts to `owner`: the same message the
-    /// double-Esc stop key posts, so both stop a command the same way.
-    pub fn new(owner: HWND, stop_message: u32) -> Self {
+    /// double-Esc stop key posts, so both stop a command the same way. The owner's window
+    /// procedure passes its messages to [`handle_message`].
+    pub fn new(owner: HWND, stop_message: u32, controls: Arc<TaskControls>) -> Self {
         OWNER.store(owner.0 as isize, Ordering::SeqCst);
         STOP_MESSAGE.store(stop_message, Ordering::SeqCst);
+        *CONTROLS.lock().unwrap_or_else(PoisonError::into_inner) = Some(controls);
         Self {
             owner,
             bar: None,
@@ -136,26 +225,6 @@ impl SafetyControls {
         }
     }
 
-    /// The hooks saw the user's hand. True when this paused the command.
-    pub fn touched(&mut self, pause: &PauseLatch) -> bool {
-        if !pause.touched() {
-            return false;
-        }
-        release_held();
-        true
-    }
-
-    /// The user chose Continue. True when the command was paused.
-    pub fn resume(&mut self, pause: &PauseLatch) -> bool {
-        if !pause.resume() {
-            return false;
-        }
-        *WATCH.lock().unwrap_or_else(PoisonError::into_inner) =
-            Some(InputWatch::after_continue(now_ms(), cursor()));
-        PAUSE_POSTED.store(false, Ordering::SeqCst);
-        true
-    }
-
     /// The command is being stopped: let go of anything Zipline still holds.
     pub fn stopping(&mut self) {
         release_held();
@@ -167,6 +236,10 @@ impl Drop for SafetyControls {
         self.hooks = None;
         self.bar = None;
         OWNER.store(0, Ordering::SeqCst);
+        CONTROLS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
     }
 }
 
@@ -204,11 +277,12 @@ impl Drop for Hooks {
     }
 }
 
-fn observe(input: Option<Input>, held: Option<(Held, bool)>, injected: bool) {
+/// `ours`: the event carries the action layer's tag, so Zipline sent it.
+fn observe(input: Option<Input>, held: Option<(Held, bool)>, ours: bool) {
     if let Some((key, down)) = held {
         HELD.lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .observe(key, down, injected);
+            .observe(key, down, ours);
     }
     let Some(input) = input else {
         return;
@@ -217,7 +291,7 @@ fn observe(input: Option<Input>, held: Option<(Held, bool)>, injected: bool) {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .as_mut()
-        .is_some_and(|watch| watch.touched(input, now_ms(), injected));
+        .is_some_and(|watch| watch.touched(input, now_ms(), ours));
     if touched && !PAUSE_POSTED.swap(true, Ordering::SeqCst) {
         let owner = OWNER.load(Ordering::SeqCst);
         if owner != 0 {
@@ -238,7 +312,9 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
     unsafe {
         if code >= 0 {
             let event = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-            let injected = event.flags & LLMHF_INJECTED != 0;
+            // Only the action layer's tag marks Zipline's own input. Other injected input,
+            // such as the On-Screen Keyboard or a remote-desktop tool, is the user's.
+            let ours = is_synthetic_input(event.dwExtraInfo);
             let button = |button, down| Some((Held::Button(button), down));
             let (input, held) = match wparam.0 as u32 {
                 WM_MOUSEMOVE => (
@@ -258,7 +334,7 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
                 WM_MOUSEWHEEL | WM_MOUSEHWHEEL => (Some(Input::Wheel), None),
                 _ => (None, None),
             };
-            observe(input, held, injected);
+            observe(input, held, ours);
         }
         CallNextHookEx(None, code, wparam, lparam)
     }
@@ -269,16 +345,14 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     unsafe {
         if code >= 0 {
             let key = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-            let injected = key.flags.0 & LLKHF_INJECTED.0 != 0;
+            let ours = is_synthetic_input(key.dwExtraInfo);
             match wparam.0 as u32 {
                 WM_KEYDOWN | WM_SYSKEYDOWN => observe(
                     Some(Input::KeyDown(key.vkCode)),
                     Some((Held::Key(key.vkCode), true)),
-                    injected,
+                    ours,
                 ),
-                WM_KEYUP | WM_SYSKEYUP => {
-                    observe(None, Some((Held::Key(key.vkCode), false)), injected)
-                }
+                WM_KEYUP | WM_SYSKEYUP => observe(None, Some((Held::Key(key.vkCode), false)), ours),
                 _ => {}
             }
         }
@@ -327,7 +401,7 @@ fn key_up(virtual_key: u16) -> INPUT {
                 wScan: 0,
                 dwFlags: KEYBD_EVENT_FLAGS(KEYEVENTF_KEYUP.0),
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: SYNTHETIC_INPUT_TAG,
             },
         },
     }
@@ -343,7 +417,7 @@ fn mouse_up(flags: MOUSE_EVENT_FLAGS) -> INPUT {
                 mouseData: 0,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: SYNTHETIC_INPUT_TAG,
             },
         },
     }
@@ -474,6 +548,8 @@ impl Bar {
                 Some(LPARAM(1)),
             );
             BOLD.store(bold.0 as isize, Ordering::SeqCst);
+            BAR_LABEL.store(label.0 as isize, Ordering::SeqCst);
+            BAR_RESUME.store(resume.0 as isize, Ordering::SeqCst);
             Some(Self {
                 window,
                 label,
@@ -530,6 +606,8 @@ static BOLD: AtomicIsize = AtomicIsize::new(0);
 impl Drop for Bar {
     fn drop(&mut self) {
         unsafe {
+            BAR_LABEL.store(0, Ordering::SeqCst);
+            BAR_RESUME.store(0, Ordering::SeqCst);
             let _ = DestroyWindow(self.window);
             let _ = DeleteObject(self.font.into());
             let bold = BOLD.swap(0, Ordering::SeqCst);
@@ -696,4 +774,150 @@ pub fn open_log(path: &Path) -> std::io::Result<()> {
         .arg(path)
         .spawn()
         .map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::activity_log::ActivityLog;
+    use windows::Win32::Graphics::Gdi::HBRUSH;
+
+    const TEST_STOP: u32 = WM_APP + 40;
+    static TEST_WINDOW: AtomicIsize = AtomicIsize::new(0);
+    static STEP: AtomicU32 = AtomicU32::new(0);
+    static SEEN_PAUSED: AtomicBool = AtomicBool::new(false);
+    static SEEN_RESUMED: AtomicBool = AtomicBool::new(false);
+    static SEEN_STOPPED: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "system" fn test_proc(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if handle_message(message) {
+            return LRESULT(0);
+        }
+        unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+    }
+
+    /// Runs inside the message box's own loop: pause, Continue and Stop are posted to the
+    /// owner window there, and each must take effect before the box closes.
+    unsafe extern "system" fn tick(_: HWND, _: u32, _: usize, _: u32) {
+        let window = HWND(TEST_WINDOW.load(Ordering::SeqCst) as *mut _);
+        let post = |message| unsafe {
+            let _ = PostMessageW(Some(window), message, WPARAM(0), LPARAM(0));
+        };
+        let controls = controls().expect("registered");
+        match STEP.fetch_add(1, Ordering::SeqCst) {
+            0 => post(PAUSE_EVENT),
+            1 => {
+                SEEN_PAUSED.store(controls.pause.is_paused(), Ordering::SeqCst);
+                post(RESUME_EVENT);
+            }
+            2 => {
+                SEEN_RESUMED.store(!controls.pause.is_paused(), Ordering::SeqCst);
+                post(TEST_STOP);
+            }
+            3 => SEEN_STOPPED.store(controls.is_stopped(7), Ordering::SeqCst),
+            _ => {
+                if let Some(dialog) = unsafe { find_box(window.0 as isize) } {
+                    post_cancel(dialog);
+                }
+            }
+        }
+    }
+
+    fn post_cancel(dialog: HWND) {
+        unsafe {
+            let _ = PostMessageW(
+                Some(dialog),
+                WM_COMMAND,
+                WPARAM(IDCANCEL.0 as usize),
+                LPARAM(0),
+            );
+        }
+    }
+
+    #[test]
+    fn stop_pause_and_continue_take_effect_while_a_message_box_is_open() {
+        unsafe {
+            let instance = HINSTANCE(GetModuleHandleW(None).unwrap().0);
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(test_proc),
+                hInstance: instance,
+                hbrBackground: HBRUSH::default(),
+                lpszClassName: w!("ZiplineSafetyControlsTest"),
+                ..Default::default()
+            };
+            RegisterClassW(&class);
+            let window = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("ZiplineSafetyControlsTest"),
+                w!("Zipline safety controls test"),
+                WS_OVERLAPPED,
+                0,
+                0,
+                10,
+                10,
+                None,
+                None,
+                Some(instance),
+                None,
+            )
+            .unwrap();
+            TEST_WINDOW.store(window.0 as isize, Ordering::SeqCst);
+            let controls = Arc::new(TaskControls::new(ActivityLog::new(None)));
+            controls.active.store(7, Ordering::SeqCst);
+            let safety = SafetyControls::new(window, TEST_STOP, controls.clone());
+            controls.pause.arm();
+            take_pending();
+            let timer = SetTimer(None, 0, 60, Some(tick));
+            assert_ne!(timer, 0);
+            let started = Instant::now();
+            MessageBoxW(
+                Some(window),
+                w!("Closes itself."),
+                w!("Zipline safety controls test"),
+                MB_OKCANCEL,
+            );
+            let _ = KillTimer(None, timer);
+            assert!(
+                started.elapsed() >= Duration::from_millis(200),
+                "the box opened"
+            );
+            assert!(
+                SEEN_PAUSED.load(Ordering::SeqCst),
+                "pause landed in the box's loop"
+            );
+            assert!(
+                SEEN_RESUMED.load(Ordering::SeqCst),
+                "Continue landed in the box's loop"
+            );
+            assert!(
+                SEEN_STOPPED.load(Ordering::SeqCst),
+                "Stop landed in the box's loop"
+            );
+            assert_eq!(
+                take_pending(),
+                Pending {
+                    stop: true,
+                    pause: true,
+                    resume: true
+                }
+            );
+            drop(safety);
+            let _ = DestroyWindow(window);
+        }
+    }
+
+    #[test]
+    fn releases_carry_the_action_layers_tag() {
+        let key = key_up(0x11);
+        let mouse = mouse_up(MOUSEEVENTF_LEFTUP);
+        unsafe {
+            assert!(is_synthetic_input(key.Anonymous.ki.dwExtraInfo));
+            assert!(is_synthetic_input(mouse.Anonymous.mi.dwExtraInfo));
+        }
+    }
 }

@@ -21,12 +21,10 @@ use zipline::{
 
 use crate::{
     live::{self, TargetWindow},
-    safety_controls::{GuardedPresenter, TaskControls},
+    safety_controls::{GuardedPresenter, PREVIEW_DWELL, TaskControls},
     shell::{ConfirmationDetail, PendingClarification, Presenter, Preview, StepResult},
 };
 
-/// How long the outline and label stay up before a routine action runs.
-const PREVIEW_DWELL: Duration = Duration::from_millis(1_000);
 const STOP_POLL: Duration = Duration::from_millis(15);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,7 +120,7 @@ impl Worker {
         let (sender, updates) = mpsc::channel();
         let stopping = Arc::new(AtomicBool::new(false));
         let release_button = Arc::new(AtomicBool::new(false));
-        let stopped_through = Arc::new(AtomicU64::new(0));
+        let stopped_through = controls.stopped_through.clone();
         let stop = stopping.clone();
         let release = release_button.clone();
         let stopped = stopped_through.clone();

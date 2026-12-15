@@ -5,7 +5,7 @@ use crate::{
     push_to_talk::{DoubleTap, Event, Status},
     safety_controls::{
         CONFIRM_TIMEOUT, PAUSED_HINT, TaskControls,
-        native::{self as safety, PAUSE_EVENT, RESUME_EVENT, SafetyControls},
+        native::{self as safety, SafetyControls},
     },
     shell::{self, ConfirmationDetail, MODES, PendingClarification},
     voice::{self, Finished, HoldMode, Job, Request, UpdateKind, Worker},
@@ -311,6 +311,9 @@ impl App {
                 layout.window(w!("Zipline · Provider settings"), 520, 270)?,
                 layout.window(WIZARD_TITLE, 560, 398)?,
             );
+            let controls = Arc::new(TaskControls::new(ActivityLog::new(
+                ActivityLog::default_path(),
+            )));
             let hotkey = RegisterHotKey(
                 Some(command),
                 HOTKEY,
@@ -580,10 +583,8 @@ impl App {
                 voice_note: None,
                 typed: false,
                 stop_keys: None,
-                controls: Arc::new(TaskControls::new(ActivityLog::new(
-                    ActivityLog::default_path(),
-                ))),
-                safety: SafetyControls::new(command, STOP_EVENT),
+                safety: SafetyControls::new(command, STOP_EVENT, controls.clone()),
+                controls,
                 _fonts: fonts,
                 preference_path: env::var_os("LOCALAPPDATA")
                     .map(|root| PathBuf::from(root).join("Zipline").join("provider")),
@@ -630,15 +631,6 @@ impl App {
                     WM_HOTKEY if msg.hwnd == self.command && msg.wParam.0 == HOTKEY as usize => {
                         self.start_voice(HoldMode::Hotkey);
                     }
-                    WM_HOTKEY
-                        if msg.hwnd == self.command
-                            && msg.wParam.0 == STOP_WHILE_HELD_HOTKEY as usize =>
-                    {
-                        self.stop_command();
-                    }
-                    STOP_EVENT if msg.hwnd == self.command => self.stop_command(),
-                    PAUSE_EVENT if msg.hwnd == self.command => self.pause_command(),
-                    RESUME_EVENT if msg.hwnd == self.command => self.resume_command(),
                     WM_TIMER if msg.hwnd == self.command && msg.wParam.0 == VOICE_TIMER => {
                         self.poll_voice();
                     }
@@ -666,6 +658,7 @@ impl App {
                         DispatchMessageW(&msg);
                     }
                 }
+                self.show_safety_changes();
             }
         }
     }
@@ -717,6 +710,9 @@ impl App {
         }
         self.last_request += 1;
         self.active_request = self.last_request;
+        self.controls
+            .active
+            .store(self.active_request, Ordering::SeqCst);
         let pending = target
             .as_ref()
             .and_then(|target| self.pending_for(target.hwnd));
@@ -1045,10 +1041,26 @@ impl App {
         }
     }
 
+    /// Show what the Stop bar, the stop keys and the input hooks already did. They take
+    /// effect in the window procedure, so they work even while a menu or box is open;
+    /// this runs once the tray's own loop has the thread again.
+    fn show_safety_changes(&mut self) {
+        let pending = safety::take_pending();
+        if pending.pause {
+            self.pause_command();
+        }
+        if pending.resume {
+            self.resume_command();
+        }
+        if pending.stop {
+            self.stop_command();
+        }
+    }
+
     /// The user touched the mouse or keyboard while a command was acting: it waits
     /// before its next action until they choose Continue or Stop on the Stop bar.
     fn pause_command(&mut self) {
-        if self.voice_status == Status::Working && self.safety.touched(&self.controls.pause) {
+        if self.voice_status == Status::Working {
             self.controls
                 .log
                 .record(Entry::note("paused: you used the mouse or keyboard"));
@@ -1058,7 +1070,7 @@ impl App {
     }
 
     fn resume_command(&mut self) {
-        if self.safety.resume(&self.controls.pause) {
+        if self.voice_status == Status::Working {
             self.controls.log.record(Entry::note("continued by you"));
             self.voice_hint_detail = Some("Continuing...".into());
             self.render_voice_status();
@@ -2033,7 +2045,14 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     unsafe {
+        // Stop, pause and Continue take effect here, even inside a menu or box's loop.
+        if safety::handle_message(message) {
+            return LRESULT(0);
+        }
         match message {
+            WM_HOTKEY if wparam.0 == STOP_WHILE_HELD_HOTKEY as usize => {
+                safety::handle_message(STOP_EVENT);
+            }
             WM_CLOSE => {
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 let _ = PostMessageW(Some(hwnd), CONTROL_EVENT, WPARAM(WINDOW_CLOSED), LPARAM(0));
