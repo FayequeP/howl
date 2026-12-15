@@ -754,9 +754,10 @@ impl AppSession {
                     HintKind::ConfirmationRequired,
                     &format!("Confirm ({impact:?}): {op_desc}"),
                 );
+                let preview = confirmation_value_preview(&proposal.action.operation);
                 let approved = io
                     .confirm(&format!(
-                        "Safety confirmation required ({impact:?}) to {op_desc}. Proceed?"
+                        "Safety confirmation required ({impact:?}) to {op_desc}{preview}. Proceed?"
                     ))
                     .unwrap_or(false);
                 if !approved {
@@ -1067,6 +1068,26 @@ fn describe_operation(operation: &Operation, target_name: &str) -> String {
         Operation::Select => format!("select '{target_name}'"),
         Operation::Scroll { lines } => format!("scroll '{target_name}' by {lines} lines"),
     }
+}
+
+fn confirmation_value_preview(operation: &Operation) -> String {
+    const MAX_VALUE_CHARS: usize = 80;
+
+    let Operation::SetValue(value) = operation else {
+        return String::new();
+    };
+    if value.is_empty() {
+        return String::new();
+    }
+    let mut chars = value.chars();
+    let prefix: String = chars.by_ref().take(MAX_VALUE_CHARS).collect();
+    let marker = if chars.next().is_some() {
+        " [truncated]"
+    } else {
+        ""
+    };
+    let escaped = sanitize_for_terminal(&prefix.replace('\\', "\\\\").replace('"', "\\\""));
+    format!(" to \"{escaped}\"{marker}")
 }
 
 fn describe_past_tense(operation: &Operation, target_name: &str) -> String {

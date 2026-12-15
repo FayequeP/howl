@@ -333,9 +333,15 @@ fn provider_operations_use_the_resolved_label_and_reject_stale_targets() {
     for (target, operation, expected, label) in [
         (
             ElementRef { snapshot: 1, id: 1 },
-            Operation::SetValue("draft".into()),
+            Operation::SetValue("draft \"body\"\u{202e}\n".into()),
             StepReport::NeedsConfirmation(Impact::Send),
-            Some("set value in 'Send'"),
+            Some(r#"set value in 'Send' to "draft \"body\"\u{202e}\n""#),
+        ),
+        (
+            ElementRef { snapshot: 1, id: 1 },
+            Operation::SetValue(format!("{:80}not displayed", "draft")),
+            StepReport::NeedsConfirmation(Impact::Send),
+            Some("\" [truncated]. Proceed?"),
         ),
         (
             ElementRef { snapshot: 1, id: 3 },
@@ -363,6 +369,7 @@ fn provider_operations_use_the_resolved_label_and_reject_stale_targets() {
         if let Some(label) = label {
             assert_eq!(io.confirm_prompts.len(), 1);
             assert!(io.confirm_prompts[0].contains(label));
+            assert!(!io.confirm_prompts[0].contains("not displayed"));
         } else {
             assert!(io.confirm_prompts.is_empty());
         }
