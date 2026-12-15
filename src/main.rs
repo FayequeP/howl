@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 use std::{env, time::Duration};
+#[cfg(windows)]
+use std::{error::Error, path::Path};
 use zipline::{
     actions::FixtureExecutor,
     commands::Grammar,
@@ -12,11 +14,18 @@ use zipline::{
     },
     verification::{EventVerifier, contract::Verification},
 };
+#[cfg(windows)]
+use zipline::{
+    commands::contract::{CommandResolver, Resolution},
+    voice::windows::listen_once,
+};
 
 fn main() {
-    let input = env::args().skip(1).collect::<Vec<_>>().join(" ");
-    if input.is_empty() {
+    let args = env::args().skip(1).collect::<Vec<_>>();
+    if args.is_empty() {
         println!("Usage: zipline click save");
+        #[cfg(windows)]
+        println!("       zipline --voice <libvosk.dll> <model-directory>");
         return;
     }
 
@@ -30,6 +39,22 @@ fn main() {
             name: "Save".into(),
         }],
     };
+    #[cfg(windows)]
+    let input = if args[0] == "--voice" {
+        match voice_command(&args[1..], &snapshot) {
+            Ok(Some(command)) => command,
+            Ok(None) => return,
+            Err(error) => {
+                eprintln!("Voice input: {error}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        args.join(" ")
+    };
+    #[cfg(not(windows))]
+    let input = args.join(" ");
+
     let mut events = FixtureUi::new(snapshot.clone(), []);
     let mut actions = FixtureExecutor::new(snapshot.clone(), events.event_sink());
     let mut engine = Engine {
@@ -46,4 +71,16 @@ fn main() {
         }
         result => println!("Demo outcome: {result:?}"),
     }
+}
+
+#[cfg(windows)]
+fn voice_command(args: &[String], snapshot: &Snapshot) -> Result<Option<String>, Box<dyn Error>> {
+    let [dll, model] = args else {
+        return Err("usage: zipline --voice <libvosk.dll> <model-directory>".into());
+    };
+    listen_once(Path::new(dll), Path::new(model), |partial| {
+        if matches!(Grammar.resolve(partial, snapshot), Resolution::Action(_)) {
+            eprintln!("Planning a possible command; awaiting final transcript.");
+        }
+    })
 }
