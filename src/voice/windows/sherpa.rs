@@ -1,6 +1,8 @@
 use std::{
     error::Error,
     ffi::{CStr, CString, c_char, c_void},
+    fs::{self, File},
+    io::Read,
     path::Path,
     ptr::NonNull,
 };
@@ -127,13 +129,14 @@ impl Zipformer {
         let encoder = model_file(model, "encoder-epoch-99-avg-1-chunk-16-left-64.int8.onnx")?;
         let decoder = model_file(model, "decoder-epoch-99-avg-1-chunk-16-left-64.int8.onnx")?;
         let joiner = model_file(model, "joiner-epoch-99-avg-1-chunk-16-left-64.int8.onnx")?;
-        let tokens = model_file(model, "tokens.txt")?;
+        let tokens = load_tokens(&model.join("tokens.txt"))?;
         let config = OnlineConfig {
             sample_rate: SAMPLE_RATE as i32,
             feature_dim: 80,
             model: ModelConfig {
                 transducer: [encoder.as_ptr(), decoder.as_ptr(), joiner.as_ptr()],
-                tokens: tokens.as_ptr(),
+                tokens_buf: tokens.as_ptr().cast(),
+                tokens_buf_size: i32::try_from(tokens.len())?,
                 num_threads: 1,
                 provider: c"cpu".as_ptr(),
                 ..ModelConfig::default()
@@ -189,10 +192,53 @@ fn model_file(model: &Path, name: &str) -> Result<CString, Box<dyn Error>> {
     if !file.is_file() {
         return Err(format!("Zipformer model file is missing: {}", file.display()).into());
     }
+    let mut prefix = [0; 2];
+    // The supported exports start with the protobuf ir_version field, set to 7.
+    if File::open(&file)?.read_exact(&mut prefix).is_err() || prefix != [0x08, 0x07] {
+        return Err(format!(
+            "Zipformer model file has an invalid ONNX header: {}",
+            file.display()
+        )
+        .into());
+    }
     let path = file
         .to_str()
         .ok_or("Zipformer model path must be valid UTF-8")?;
     Ok(CString::new(path)?)
+}
+
+fn load_tokens(path: &Path) -> Result<String, Box<dyn Error>> {
+    let text = fs::read_to_string(path).map_err(|error| {
+        format!(
+            "could not read Zipformer token file {}: {error}",
+            path.display()
+        )
+    })?;
+    let mut tokens = String::with_capacity(text.len());
+    for (index, line) in text.lines().enumerate() {
+        let line = line.trim_ascii();
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line.split_ascii_whitespace();
+        if fields.next().is_none()
+            || fields.next().is_none_or(|id| id.parse::<i32>().is_err())
+            || fields.next().is_some()
+        {
+            return Err(format!(
+                "Invalid Zipformer token file {} at line {}: expected a symbol and an integer ID",
+                path.display(),
+                index + 1
+            )
+            .into());
+        }
+        tokens.push_str(line);
+        tokens.push('\n');
+    }
+    if tokens.is_empty() {
+        return Err(format!("Zipformer token file is empty: {}", path.display()).into());
+    }
+    Ok(tokens)
 }
 
 impl SpeechDecoder for Zipformer {

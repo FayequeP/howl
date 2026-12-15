@@ -54,7 +54,9 @@ cargo run --locked --release -- --voice-sherpa "C:\sherpa\lib\sherpa-onnx-c-api.
 For either recognizer, keep the runtime DLLs together and use only trusted
 runtime and model files. Zipline loads the selected DLL as native code. If the
 runtime cannot open a model under a path with non-ASCII characters, try an
-ASCII path. Missing assets produce a diagnostic and point back to typed input.
+ASCII path. Missing assets, malformed Zipformer token tables, and obvious
+Zipformer model download errors produce a diagnostic and point back to typed
+input.
 
 ### Push-to-talk
 

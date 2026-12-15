@@ -361,6 +361,44 @@ fn sherpa_voice_setup_failure_points_to_a_working_typed_command() {
     assert!(stdout.starts_with("Verified: invoked Save"), "{stdout}");
 }
 
+#[cfg(windows)]
+#[test]
+fn malformed_zipformer_assets_fail_before_loading_the_runtime() {
+    use zipline::voice::windows::Zipformer;
+
+    let dir = TestDirectory::new("sherpa-malformed-assets");
+    let dll = dir.0.join("missing.dll");
+    for part in ["encoder", "decoder", "joiner"] {
+        fs::write(
+            dir.0
+                .join(format!("{part}-epoch-99-avg-1-chunk-16-left-64.int8.onnx")),
+            [0x08, 0x07],
+        )
+        .unwrap();
+    }
+    fs::write(
+        dir.0.join("tokens.txt"),
+        "<blk> 0\r\n\r\n<html> download failed</html>\r\n",
+    )
+    .unwrap();
+    let error = Zipformer::load(&dll, &dir.0).err().unwrap().to_string();
+    assert!(error.contains("tokens.txt at line 3"), "{error}");
+    assert!(
+        error.contains("expected a symbol and an integer ID"),
+        "{error}"
+    );
+
+    let encoder = dir
+        .0
+        .join("encoder-epoch-99-avg-1-chunk-16-left-64.int8.onnx");
+    for invalid in [b"".as_slice(), b"<html>"] {
+        fs::write(&encoder, invalid).unwrap();
+        let error = Zipformer::load(&dll, &dir.0).err().unwrap().to_string();
+        assert!(error.contains("invalid ONNX header"), "{error}");
+        assert!(error.contains("encoder"), "{error}");
+    }
+}
+
 #[test]
 fn unrelated_event_does_not_verify_the_action() {
     let snapshot = save_snapshot();
