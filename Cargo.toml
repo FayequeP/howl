@@ -8,6 +8,10 @@ edition = "2024"
 default-run = "zipline"
 publish = false
 
+[[bin]]
+name = "zipline-tray"
+path = "src/tray/main.rs"
+
 [dependencies]
 base64 = "0.22"
 form_urlencoded = "1"
@@ -38,8 +42,10 @@ windows = { version = "0.62.2", features = [
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
     "Win32_UI_Accessibility",
+    "Win32_UI_Controls",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows-core = "0.62.2"
