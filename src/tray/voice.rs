@@ -57,15 +57,26 @@ impl Drop for Worker {
     }
 }
 
+fn voice_paths(
+    local_app_data: Option<PathBuf>,
+    dll: Option<PathBuf>,
+    model: Option<PathBuf>,
+) -> Option<(PathBuf, PathBuf)> {
+    let home = local_app_data.map(|root| root.join("Zipline").join("voice"));
+    let default = |name| home.as_ref().map(|root| root.join(name));
+    Some((
+        dll.or_else(|| default("libvosk.dll"))?,
+        model.or_else(|| default("vosk-model-small-en-us-0.15"))?,
+    ))
+}
+
 fn load() -> Option<DesktopVoice> {
-    let home = PathBuf::from(env::var_os("LOCALAPPDATA")?)
-        .join("Zipline")
-        .join("voice");
-    DesktopVoice::load(
-        &home.join("libvosk.dll"),
-        &home.join("vosk-model-small-en-us-0.15"),
-    )
-    .ok()
+    let (dll, model) = voice_paths(
+        env::var_os("LOCALAPPDATA").map(PathBuf::from),
+        env::var_os("VOSK_DLL").map(PathBuf::from),
+        env::var_os("VOSK_MODEL").map(PathBuf::from),
+    )?;
+    DesktopVoice::load(&dll, &model).ok()
 }
 
 fn shortcut_held() -> bool {
@@ -114,5 +125,37 @@ fn work(requests: Receiver<()>, updates: Sender<Update>, stopping: &AtomicBool) 
         if post(Event::Finished(outcome), Some(detail)).is_err() {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overrides_either_vosk_path_independently_of_the_profile() {
+        let profile = PathBuf::from("C:/Users/José/AppData/Local");
+        let home = profile.join("Zipline").join("voice");
+        let default_dll = home.join("libvosk.dll");
+        let default_model = home.join("vosk-model-small-en-us-0.15");
+        let dll = PathBuf::from("C:/vosk/libvosk.dll");
+        let model = PathBuf::from("C:/vosk/model");
+        assert_eq!(
+            voice_paths(Some(profile.clone()), None, None),
+            Some((default_dll.clone(), default_model.clone()))
+        );
+        assert_eq!(
+            voice_paths(Some(profile.clone()), None, Some(model.clone())),
+            Some((default_dll, model.clone()))
+        );
+        assert_eq!(
+            voice_paths(Some(profile), Some(dll.clone()), None),
+            Some((dll.clone(), default_model))
+        );
+        assert_eq!(
+            voice_paths(None, Some(dll.clone()), Some(model.clone())),
+            Some((dll, model))
+        );
+        assert_eq!(voice_paths(None, None, None), None);
     }
 }

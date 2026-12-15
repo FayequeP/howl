@@ -11,8 +11,15 @@ an ASCII path.
 
 For the tray app, place `libvosk.dll` and its companion DLLs directly under
 `%LOCALAPPDATA%\Zipline\voice`, next to the extracted model directory
-`vosk-model-small-en-us-0.15`. There is no automatic download. Start Zipline
-Tray and hold **Ctrl+Alt+Space**. The model loads on first use; wait for
+`vosk-model-small-en-us-0.15`. If your profile path contains non-ASCII
+characters, move the model to an ASCII path and set `VOSK_MODEL` to its
+full directory path. Set `VOSK_DLL` to the full path of a trusted
+`libvosk.dll` if you keep the runtime somewhere else. Each setting overrides
+only its own path. Set the variables before starting Zipline Tray; if it's
+already running, quit it from the tray menu and restart it.
+
+There is no automatic download. Start Zipline Tray and hold
+**Ctrl+Alt+Space**. The model loads on first use; wait for
 **Listening** before speaking, then release the shortcut. Subsequent holds
 reuse the loaded model until you quit Zipline. Without a working model or
 microphone, use **Type instead** in the tray menu.
