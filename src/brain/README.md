@@ -1,5 +1,30 @@
 # Optional Brain providers
 
+## Planner models (`models`)
+
+`models::open(settings, credentials)` returns a `PlannerModel` that
+implements `planner::Model` for the saved `ModelSettings`, or `None` when
+the choice is `Off` (the default). Providers: ChatGPT sign-in (Responses API
+with the plan token from `siwc`), an OpenAI-compatible service with the
+user's key (streamed chat completions), Anthropic with the user's key
+(streamed Messages API), and an OpenAI-compatible server on loopback.
+
+- Settings live in `%LOCALAPPDATA%\Zipline\models.json` (`SettingsFile`);
+  `switch_on` validates, saves a key if given, and refuses to switch on
+  without a key or a ChatGPT sign-in with plan usage. `switch_off` saves Off.
+  None of these make a network request.
+- Keys go through `save_api_key` into Credential Manager, bound to the base
+  URL they were saved for. Requests send them only in the provider's header.
+- Every failure is a `ModelFailure` with `message()` text. A reply ends at its
+  first failure with `Err(ModelError)`; provider error events and error
+  bodies are never yielded as text. `PlannerModel::last_failure` keeps the
+  typed reason because `planner::ModelError` carries only text.
+- Unit tests in `models/tests.rs` drive each provider and each failure
+  against a fake loopback HTTP server; `tests/brain_models.rs` covers the
+  public API.
+
+## Single-action suggestions (`ProviderBrain`)
+
 **Status: not wired into the product yet.** This module is kept so that
 opt-in models can be added later.
 

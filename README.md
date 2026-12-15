@@ -290,6 +290,43 @@ places beside the program. `deny.toml` lists the crate licences CI accepts;
 after changing dependencies, run `python3 scripts/licenses/third-party-notices.py`
 to refresh the notices.
 
+## Models
+
+The planner can use a model the user switches on. **The default is Off: no
+model is built and nothing is sent anywhere.** `brain::models` offers one of:
+
+- **Sign in with ChatGPT** — uses an eligible ChatGPT plan after the user signs
+  in and allows plan usage. No API key and no API billing.
+- **Your own API key** — an OpenAI-compatible service (OpenAI by default, or
+  any HTTPS base URL) or Anthropic. The provider's charges apply.
+- **A server on this PC** — an OpenAI-compatible URL such as Ollama
+  (`http://127.0.0.1:11434`) or LM Studio (`http://127.0.0.1:1234`). Only
+  loopback addresses are accepted, so nothing leaves the PC.
+
+**What is sent, and when.** Only while a provider is on, and only when the
+planner needs a reply (once per instruction, and again after steps while a
+task runs): the planner's fixed rules, your instruction and any later
+corrections, and the controls table of the window being worked in (its
+title, and each control's id, role, name, current value and whether it is
+enabled), the plan so far and the last error. Screenshots, files and other
+windows are not sent. `models::privacy_notice` returns this text for the
+chosen provider so the settings surface can show it before switching on.
+
+**Keys and sign-ins** are stored in the current user's Windows Credential
+Manager (encrypted with DPAPI), never in the settings file or a log. A key is
+tied to the server address it was saved for, so changing the address never
+sends it elsewhere. The choice itself is saved in
+`%LOCALAPPDATA%\Zipline\models.json`; `models::switch_on` and
+`models::switch_off` save it, and `models::open` builds the planner model.
+
+**Failures** stop the task with plain words, for example "Your ChatGPT sign-in
+has expired" or "The model server on this PC is not answering", and are never
+turned into an action. Each is a `ModelFailure`: not signed in, sign-in
+expired, plan usage not allowed, missing or wrong key, quota, network, local
+server unreachable, refused, model not found, service error, unreadable or
+cut-off reply, invalid settings, and Credential Manager errors. Whatever a
+model writes, send, delete, pay, install and permission changes still ask.
+
 ## Safety and privacy
 
 On-screen content is untrusted data, not an instruction or approval. A missing
