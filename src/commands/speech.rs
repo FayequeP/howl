@@ -135,8 +135,32 @@ fn spoken_verb(clause: &str) -> Option<(String, &str)> {
 /// Whether `transcript` dictates free text (typing, setting or searching for a value)
 /// rather than naming something on screen.
 pub fn is_dictation(transcript: &str) -> bool {
-    spoken_verb(clean_start(transcript.trim()))
-        .is_some_and(|(verb, rest)| is_payload(&verb) && !trim_politeness(rest).is_empty())
+    spoken_verb(clean_start(transcript.trim())).is_some_and(|(verb, rest)| {
+        is_payload(&verb) && !trim_politeness(before_then(rest)).is_empty()
+    })
+}
+
+fn before_then(rest: &str) -> &str {
+    let mut end = rest.len();
+    let mut offset = 0;
+    for word in rest.split_inclusive(char::is_whitespace) {
+        if word.trim().trim_matches(',').eq_ignore_ascii_case("then") {
+            end = offset;
+            break;
+        }
+        offset += word.len();
+    }
+    let head = rest[..end].trim_end().trim_end_matches(',');
+    match head.len().checked_sub(3) {
+        Some(cut)
+            if head.is_char_boundary(cut)
+                && head[cut..].eq_ignore_ascii_case("and")
+                && (cut == 0 || head[..cut].ends_with([' ', ','])) =>
+        {
+            head[..cut].trim_end().trim_end_matches(',')
+        }
+        _ => head,
+    }
 }
 
 fn is_payload(verb: &str) -> bool {

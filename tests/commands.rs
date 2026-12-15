@@ -602,7 +602,15 @@ fn dictation_is_free_text_after_a_typing_or_search_verb() {
     ] {
         assert!(is_dictation(spoken), "{spoken}");
     }
-    for spoken in ["click delete", "search", "tap the save button please", ""] {
+    assert!(is_dictation("search rust then click save"));
+    for spoken in [
+        "click delete",
+        "search",
+        "tap the save button please",
+        "",
+        "search then click save",
+        "search, and then click save",
+    ] {
         assert!(!is_dictation(spoken), "{spoken}");
     }
 }
