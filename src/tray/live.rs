@@ -187,11 +187,12 @@ pub fn run_approved(target: &TargetWindow, confirmed: &ConfirmationDetail) -> St
             executed_any: false,
         };
     };
-    shell::execute_approved(
+    shell::execute_approved_in_window(
         &mut reader,
         &mut events,
         &mut actions,
         confirmed,
+        Some(&target.title),
         LIVE_TIMEOUT,
     )
 }
