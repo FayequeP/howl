@@ -46,12 +46,12 @@ impl TargetWindow {
 /// non-minimized app window in Z-order.
 pub fn find_target_window(ignore_pid: u32) -> Option<TargetWindow> {
     let foreground = unsafe { GetForegroundWindow() };
-    if let Some(target) = usable_target(foreground, ignore_pid) {
+    if let Some(target) = usable_target(foreground, ignore_pid, false) {
         return Some(target);
     }
     let mut candidate = unsafe { GetTopWindow(None) };
     while let Ok(window) = candidate {
-        if let Some(target) = usable_target(window, ignore_pid) {
+        if let Some(target) = usable_target(window, ignore_pid, true) {
             return Some(target);
         }
         candidate = unsafe { GetWindow(window, GW_HWNDNEXT) };
@@ -59,7 +59,7 @@ pub fn find_target_window(ignore_pid: u32) -> Option<TargetWindow> {
     None
 }
 
-fn usable_target(hwnd: HWND, ignore_pid: u32) -> Option<TargetWindow> {
+fn usable_target(hwnd: HWND, ignore_pid: u32, require_title: bool) -> Option<TargetWindow> {
     if hwnd.is_invalid() {
         return None;
     }
@@ -83,7 +83,12 @@ fn usable_target(hwnd: HWND, ignore_pid: u32) -> Option<TargetWindow> {
     if IGNORED_CLASSES.iter().any(|&ignored| ignored == class) {
         return None;
     }
-    let title = window_title(hwnd)?;
+    let title = match window_title(hwnd) {
+        Some(title) => title,
+        None if require_title => return None,
+        None if !class.is_empty() => class,
+        None => "Active window".into(),
+    };
     Some(TargetWindow {
         hwnd: hwnd.0 as isize,
         title,
