@@ -1678,6 +1678,7 @@ unsafe fn confirm(owner: HWND, window_title: &str, prompt: &ConfirmationDetail) 
         let operation = match prompt.operation {
             Operation::Invoke => "Activate",
             Operation::SetValue(_) => "Change value of",
+            Operation::Append(_) | Operation::AppendSpoken(_) => "Append to",
             Operation::Toggle => "Toggle",
             Operation::Select => "Select",
             Operation::Scroll { .. } => "Scroll",

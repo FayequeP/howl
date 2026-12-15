@@ -1,9 +1,10 @@
 use super::{
     contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route},
-    receipt_for,
+    is_letter_or_digit, receipt_for, spoken_append_needs_separator,
 };
 use crate::uia::{contract::UiEvent, native::Session};
 use std::{
+    path::PathBuf,
     rc::Rc,
     thread,
     time::{Duration, Instant},
@@ -19,6 +20,11 @@ use windows::{
 const LEASE_DURATION: Duration = Duration::from_millis(250);
 const MAX_SCROLL_LINES: u32 = 32;
 const MAX_FALLBACK_TEXT: usize = 2_048;
+const MAX_APPEND_DOCUMENT: i32 = 65_536;
+
+fn can_space_after(character: char) -> bool {
+    is_letter_or_digit(character) || matches!(character, '.' | '!' | '?' | ',' | ';' | ':')
+}
 
 pub struct NativeExecutor {
     session: Rc<Session>,
@@ -53,7 +59,8 @@ impl NativeExecutor {
         {
             return Err(ActionError::Unavailable);
         }
-        if let Operation::SetValue(text) = &action.operation
+        if let Operation::SetValue(text) | Operation::Append(text) | Operation::AppendSpoken(text) =
+            &action.operation
             && text.contains('\0')
         {
             return Err(ActionError::Unavailable);
@@ -64,13 +71,49 @@ impl NativeExecutor {
             return Err(ActionError::Unavailable);
         }
         let receipt = receipt_for(action);
-        let invoke_evidence = if matches!(action.operation, Operation::Invoke) {
+        let save_button = self.session.save_dialog_button();
+        let watch_close = action.operation == Operation::Invoke
+            && save_button.is_some_and(|button| {
+                unsafe { element.CurrentNativeWindowHandle() }.ok() == Some(button)
+            });
+        let filename = matches!(
+            action.operation,
+            Operation::SetValue(_) | Operation::Append(_) | Operation::AppendSpoken(_)
+        ) && save_button.is_some()
+            && is_filename_edit(&element);
+        let save_path = watch_close
+            .then(|| self.session.find_element(is_filename_edit))
+            .flatten()
+            .and_then(|edit| {
+                let value =
+                    pattern::<IUIAutomationValuePattern>(&edit, UIA_ValuePatternId).ok()??;
+                Some(unsafe { value.CurrentValue() }.ok()?.to_string())
+            });
+        if watch_close {
+            let folder = (!save_path
+                .as_ref()
+                .is_some_and(|path| std::path::Path::new(path).is_absolute()))
+            .then(|| save_dialog_folder(&self.session))
+            .flatten();
+            self.session.watch_dialog_invoke(
+                receipt.expected,
+                save_path,
+                folder,
+                is_notepad_save_dialog(self.session.window),
+            );
+        }
+        let invoke_evidence = if !watch_close && action.operation == Operation::Invoke {
             self.session
                 .prepare_invoke_evidence(&element, receipt.expected)
         } else {
             None
         };
-        match dispatch(&element, &action.operation) {
+        let dispatched = if filename {
+            Ok(false)
+        } else {
+            dispatch(&element, &action.operation)
+        };
+        match dispatched {
             Ok(true) => {
                 if let Some(evidence) = invoke_evidence {
                     self.session.watch_invoke(evidence);
@@ -84,6 +127,37 @@ impl NativeExecutor {
         }
         Ok(receipt)
     }
+}
+
+fn is_filename_edit(element: &IUIAutomationElement) -> bool {
+    unsafe { element.CurrentControlType() }.ok() == Some(UIA_EditControlTypeId)
+        && unsafe { element.CurrentAutomationId() }.is_ok_and(|id| id == "1001")
+        && unsafe { element.CurrentName() }
+            .is_ok_and(|name| crate::commands::same_name(&name.to_string(), "File name"))
+}
+
+fn save_dialog_folder(session: &Session) -> Option<PathBuf> {
+    let mut folder = None;
+    session.find_element(|element| {
+        if unsafe { element.CurrentControlType() }.ok() != Some(UIA_ToolBarControlTypeId) {
+            return false;
+        }
+        folder = unsafe { element.CurrentName() }.ok().and_then(|name| {
+            let path = PathBuf::from(name.to_string().strip_prefix("Address: ")?);
+            path.is_absolute().then_some(path)
+        });
+        folder.is_some()
+    });
+    folder
+}
+
+fn is_notepad_save_dialog(dialog: HWND) -> bool {
+    let Ok(owner) = (unsafe { GetWindow(dialog, GW_OWNER) }) else {
+        return false;
+    };
+    let mut class = [0; 16];
+    let len = unsafe { GetClassNameW(owner, &mut class) };
+    len > 0 && String::from_utf16_lossy(&class[..len as usize]).eq_ignore_ascii_case("Notepad")
 }
 
 fn action_error(error: Error) -> ActionError {
@@ -130,6 +204,32 @@ fn background(
                 return Ok(false);
             };
             unsafe { pattern.SetValue(&BSTR::from(text.as_str()))? };
+        }
+        Operation::Append(text) | Operation::AppendSpoken(text) => {
+            let control = unsafe { element.CurrentControlType()? };
+            if (control != UIA_EditControlTypeId && control != UIA_DocumentControlTypeId)
+                || unsafe { element.CurrentIsPassword()? }.as_bool()
+            {
+                return Ok(false);
+            }
+            let Some(pattern) = pattern::<IUIAutomationValuePattern>(element, UIA_ValuePatternId)?
+            else {
+                return Ok(false);
+            };
+            unsafe {
+                if pattern.CurrentIsReadOnly()?.as_bool() {
+                    return Ok(false);
+                }
+                let mut value = pattern.CurrentValue()?.to_string();
+                if matches!(operation, Operation::AppendSpoken(_))
+                    && value.ends_with(can_space_after)
+                    && spoken_append_needs_separator(text)
+                {
+                    value.push(' ');
+                }
+                value.push_str(text);
+                pattern.SetValue(&BSTR::from(value.as_str()))?;
+            }
         }
         Operation::Toggle => {
             let Some(pattern) =
@@ -179,7 +279,10 @@ impl NativeExecutor {
         {
             return Err(ActionError::Unavailable);
         }
-        if let Operation::SetValue(text) = operation {
+        if let Operation::SetValue(text) | Operation::Append(text) | Operation::AppendSpoken(text) =
+            operation
+        {
+            let append = !matches!(operation, Operation::SetValue(_));
             let control = unsafe { element.CurrentControlType() }.map_err(action_error)?;
             if (control != UIA_EditControlTypeId
                 && control != UIA_DocumentControlTypeId
@@ -191,19 +294,59 @@ impl NativeExecutor {
             {
                 return Err(ActionError::Unavailable);
             }
+            let (key_code, mut expected_text) = if append {
+                let current = if let Some(value) =
+                    pattern::<IUIAutomationValuePattern>(element, UIA_ValuePatternId)
+                        .map_err(action_error)?
+                {
+                    if unsafe { value.CurrentIsReadOnly() }
+                        .map_err(action_error)?
+                        .as_bool()
+                    {
+                        return Err(ActionError::Unavailable);
+                    }
+                    unsafe { value.CurrentValue() }.map_err(action_error)?
+                } else {
+                    let document = pattern::<IUIAutomationTextPattern>(element, UIA_TextPatternId)
+                        .map_err(action_error)?
+                        .ok_or(ActionError::Unavailable)?;
+                    let range = unsafe { document.DocumentRange() }.map_err(action_error)?;
+                    unsafe { range.GetText(MAX_APPEND_DOCUMENT + 1) }.map_err(action_error)?
+                };
+                if current.len() > MAX_APPEND_DOCUMENT as usize {
+                    return Err(ActionError::Unavailable);
+                }
+                (VK_END, current.to_vec())
+            } else {
+                (VK_A, Vec::new())
+            };
+            let insert_space = matches!(operation, Operation::AppendSpoken(_))
+                && char::decode_utf16(
+                    expected_text[expected_text.len().saturating_sub(2)..]
+                        .iter()
+                        .copied(),
+                )
+                .last()
+                .is_some_and(|result| result.is_ok_and(can_space_after))
+                && spoken_append_needs_separator(text);
+            let utf16 = insert_space
+                .then_some(u16::from(b' '))
+                .into_iter()
+                .chain(text.encode_utf16());
             let mut inputs = vec![
                 key(VK_CONTROL, 0, KEYBD_EVENT_FLAGS(0)),
-                key(VK_A, 0, KEYBD_EVENT_FLAGS(0)),
-                key(VK_A, 0, KEYEVENTF_KEYUP),
+                key(key_code, 0, KEYBD_EVENT_FLAGS(0)),
+                key(key_code, 0, KEYEVENTF_KEYUP),
                 key(VK_CONTROL, 0, KEYEVENTF_KEYUP),
             ];
-            if text.is_empty() {
+            if !append && text.is_empty() {
                 inputs.extend([
                     key(VK_BACK, 0, KEYBD_EVENT_FLAGS(0)),
                     key(VK_BACK, 0, KEYEVENTF_KEYUP),
                 ]);
             }
-            for unit in text.encode_utf16() {
+            for unit in utf16 {
+                expected_text.push(unit);
                 inputs.extend([
                     key(VIRTUAL_KEY(0), unit, KEYEVENTF_UNICODE),
                     key(VIRTUAL_KEY(0), unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP),
@@ -219,12 +362,7 @@ impl NativeExecutor {
             {
                 return Err(ActionError::Unavailable);
             }
-            return lease.send_and_wait(
-                &self.session,
-                expected,
-                Some(text.encode_utf16().collect()),
-                &inputs,
-            );
+            return lease.send_and_wait(&self.session, expected, Some(expected_text), &inputs);
         }
 
         let mut point = POINT::default();

@@ -11,6 +11,23 @@ use crate::uia::{
     contract::{ChangeKind, Snapshot, UiEvent},
 };
 use contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route};
+use unicode_general_category::{GeneralCategory, get_general_category};
+
+pub(crate) fn spoken_append_needs_separator(text: &str) -> bool {
+    text.starts_with(is_letter_or_digit)
+}
+
+fn is_letter_or_digit(character: char) -> bool {
+    matches!(
+        get_general_category(character),
+        GeneralCategory::UppercaseLetter
+            | GeneralCategory::LowercaseLetter
+            | GeneralCategory::TitlecaseLetter
+            | GeneralCategory::ModifierLetter
+            | GeneralCategory::OtherLetter
+            | GeneralCategory::DecimalNumber
+    )
+}
 
 pub struct FixtureExecutor {
     snapshot: Snapshot,
@@ -47,7 +64,9 @@ impl ActionExecutor for FixtureExecutor {
 fn receipt_for(action: &Action) -> Receipt {
     let kind = match action.operation {
         Operation::Invoke => ChangeKind::Invoked,
-        Operation::SetValue(_) => ChangeKind::ValueChanged,
+        Operation::SetValue(_) | Operation::Append(_) | Operation::AppendSpoken(_) => {
+            ChangeKind::ValueChanged
+        }
         Operation::Toggle => ChangeKind::StateChanged,
         Operation::Select => ChangeKind::SelectionChanged,
         Operation::Scroll { .. } => ChangeKind::Scrolled,

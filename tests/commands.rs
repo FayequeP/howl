@@ -136,6 +136,94 @@ fn spoken_dictation_trims_politeness_from_the_explicit_destination_only() {
 }
 
 #[test]
+fn spoken_append_prefers_the_full_target_before_stripping_politeness() {
+    let mut snapshot = dialog();
+    snapshot.elements.extend([
+        element(11, Role::Edit, "Notes"),
+        element(12, Role::Edit, "Notes for Me"),
+    ]);
+    let command = "append follow-up into Notes for Me";
+    assert_eq!(
+        spoken_action(command, &snapshot),
+        (
+            12,
+            Operation::AppendSpoken("follow-up".into()),
+            Impact::Routine
+        )
+    );
+    snapshot
+        .elements
+        .retain(|element| element.reference.id != 12);
+    assert_eq!(
+        spoken_action(command, &snapshot),
+        (
+            11,
+            Operation::AppendSpoken("follow-up".into()),
+            Impact::Routine
+        )
+    );
+}
+
+#[test]
+fn spoken_append_resolves_literal_destinations_before_suffix_aliases() {
+    let mut snapshot = dialog();
+    snapshot.elements.extend([
+        element(11, Role::Edit, "Self"),
+        element(12, Role::Edit, "Notes"),
+        element(13, Role::Edit, "Notes to Self field"),
+    ]);
+    assert_eq!(
+        spoken_action("append follow-up to Notes to Self field", &snapshot),
+        (
+            13,
+            Operation::AppendSpoken("follow-up".into()),
+            Impact::Routine
+        )
+    );
+    assert_eq!(
+        spoken_action("append follow-up to Notes to Self field please", &snapshot),
+        (
+            13,
+            Operation::AppendSpoken("follow-up".into()),
+            Impact::Routine
+        )
+    );
+}
+
+#[test]
+fn spoken_append_does_not_guess_between_exact_separator_splits() {
+    let mut snapshot = dialog();
+    snapshot.elements.extend([
+        element(11, Role::Edit, "Self"),
+        element(12, Role::Edit, "Notes"),
+        element(13, Role::Edit, "Notes to Self"),
+    ]);
+    for command in [
+        "append follow-up to Notes to Self",
+        "append follow-up to Notes to Self for me",
+    ] {
+        assert_eq!(
+            ambiguous_targets(command, &snapshot, true),
+            ["Self", "Notes to Self"]
+        );
+        assert_eq!(
+            resolve_clarification(command, "Notes to Self", &snapshot, true),
+            Some(Resolution::Action(Proposal {
+                impact: Impact::Routine,
+                action: Action {
+                    target: snapshot.elements.last().unwrap().reference,
+                    operation: Operation::AppendSpoken("follow-up".into()),
+                },
+            }))
+        );
+    }
+    assert_eq!(
+        spoken_action(r#"append "follow-up" to Notes to Self"#, &snapshot),
+        (13, Operation::Append("follow-up".into()), Impact::Routine)
+    );
+}
+
+#[test]
 fn spoken_compound_recognizes_polite_bare_buttons_at_clause_boundaries() {
     let snapshot = dialog();
     for transcript in [
@@ -388,6 +476,32 @@ fn invoke_commands_match_buttons_by_normalized_name() {
     assert_eq!(action("click save as", &snapshot).0, 2);
     assert_eq!(action("cancel", &snapshot).0, 10);
     assert_eq!(action("open documents", &snapshot).0, 6);
+}
+
+#[test]
+fn append_preserves_quoted_text_and_requires_an_unambiguous_edit() {
+    let mut snapshot = dialog();
+    assert_eq!(
+        action("append \" in Q4\" to File name", &snapshot),
+        (3, Operation::Append(" in Q4".into()), Impact::Routine)
+    );
+    assert_eq!(
+        Grammar.resolve("append Next steps", &snapshot),
+        Resolution::Ambiguous
+    );
+    assert_eq!(
+        Grammar.resolve("append Next steps to Save", &snapshot),
+        Resolution::Unmatched
+    );
+    snapshot.elements.retain(|e| e.reference.id != 4);
+    assert_eq!(
+        action("append Next steps: reserve the conference room", &snapshot),
+        (
+            3,
+            Operation::Append("Next steps: reserve the conference room".into()),
+            Impact::Routine
+        )
+    );
 }
 
 #[test]
@@ -653,6 +767,7 @@ fn vocabulary_lists_command_words_and_on_screen_names_once() {
         "click",
         "press",
         "type",
+        "append",
         "into",
         "the",
         "button",

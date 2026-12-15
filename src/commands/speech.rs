@@ -1,7 +1,8 @@
 use super::{
     BARE_BUTTONS, DetailedResolution, Grammar, INVOKE_VERBS, MatchMode, TYPE_VERBS, Targets,
     contract::{CommandResolver, Resolution},
-    normalize_name, resolve_detailed, split_verb, target_words, unquote,
+    leading_quote, normalize_name, resolve_detailed, resolve_edit, split_verb, target_words,
+    unquote,
 };
 use crate::{
     actions::contract::Operation,
@@ -31,6 +32,21 @@ impl<'a> SpeechResolver<'a> {
 
 impl CommandResolver for SpeechResolver<'_> {
     fn resolve(&self, clause: &str, snapshot: &Snapshot) -> Resolution {
+        let mut resolution = self.resolve_clause(clause, snapshot);
+        let literal = spoken_verb(clean_start(clause))
+            .is_some_and(|(verb, rest)| verb == "append" && leading_quote(rest).is_some());
+        if !literal
+            && let Resolution::Action(proposal) = &mut resolution
+            && let Operation::Append(text) = &mut proposal.action.operation
+        {
+            proposal.action.operation = Operation::AppendSpoken(std::mem::take(text));
+        }
+        resolution
+    }
+}
+
+impl SpeechResolver<'_> {
+    fn resolve_clause(&self, clause: &str, snapshot: &Snapshot) -> Resolution {
         if snapshot.quality == TreeQuality::Unavailable {
             return Resolution::Unmatched;
         }
@@ -58,6 +74,35 @@ pub(super) fn resolve_spoken_detailed<'s>(
     let Some((verb, rest)) = spoken_verb(clause) else {
         return DetailedResolution::Unmatched;
     };
+    if verb == "ty" {
+        return resolve_edit(
+            Targets {
+                snapshot,
+                mode: MatchMode::Exact,
+            },
+            rest,
+            &[" into ", " in "],
+            Operation::SetValue,
+            false,
+        );
+    }
+    if verb == "append" {
+        let operation = if leading_quote(rest).is_some() {
+            Operation::Append
+        } else {
+            Operation::AppendSpoken
+        };
+        return resolve_edit(
+            Targets {
+                snapshot,
+                mode: MatchMode::Fuzzy,
+            },
+            rest,
+            &[" to ", " into "],
+            operation,
+            true,
+        );
+    }
     let rest = if is_payload(&verb) {
         rest
     } else {
@@ -179,7 +224,7 @@ fn before_then(rest: &str) -> &str {
 }
 
 fn is_payload(verb: &str) -> bool {
-    TYPE_VERBS.contains(&verb) || matches!(verb, "set" | "search")
+    TYPE_VERBS.contains(&verb) || matches!(verb, "ty" | "append" | "set" | "search")
 }
 
 /// Select the next clause from the current snapshot, without splitting an

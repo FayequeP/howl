@@ -405,6 +405,9 @@ fn verified_summary(target: &str, operation: &Operation) -> String {
         Operation::Invoke => format!("Done: clicked \"{target}\"."),
         Operation::SetValue(text) if text.is_empty() => format!("Done: cleared \"{target}\"."),
         Operation::SetValue(_) => format!("Done: updated \"{target}\"."),
+        Operation::Append(_) | Operation::AppendSpoken(_) => {
+            format!("Done: appended to \"{target}\".")
+        }
         Operation::Toggle => format!("Done: toggled \"{target}\"."),
         Operation::Select => format!("Done: selected \"{target}\"."),
         Operation::Scroll { .. } => format!("Done: scrolled \"{target}\"."),
