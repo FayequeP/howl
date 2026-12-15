@@ -176,7 +176,7 @@ impl Brain for ProviderBrain {
     }
 }
 
-fn validate_model(model: &str) -> Result<(), BrainError> {
+pub(super) fn validate_model(model: &str) -> Result<(), BrainError> {
     if model.is_empty()
         || model.len() > 200
         || model.trim() != model
