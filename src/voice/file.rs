@@ -11,6 +11,9 @@ const MAX_PCM_BYTES: u64 = SAMPLE_RATE as u64 * MAX_SECONDS * 2;
 const PCM_FORMAT: &str =
     "expected up to 30 s of 16 kHz mono signed 16-bit little-endian PCM (raw or WAV)";
 const WAV_FORMAT: &str = "expected RIFF/WAV with 16 kHz mono 16-bit PCM";
+const PCM_SUBFORMAT: [u8; 16] = [
+    1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71,
+];
 
 pub(crate) fn read_pcm(path: &Path) -> io::Result<Vec<i16>> {
     let file = File::open(path)?;
@@ -89,14 +92,32 @@ fn wav_data(reader: &mut (impl Read + Seek), len: u64) -> io::Result<(u64, u64)>
                 reader.read_exact(&mut fields)?;
                 let word = |i| u16::from_le_bytes([fields[i], fields[i + 1]]);
                 let dword = |i| u32::from_le_bytes(fields[i..i + 4].try_into().unwrap());
-                if word(0) != 1
-                    || word(2) != 1
+                if word(2) != 1
                     || dword(4) != SAMPLE_RATE
                     || dword(8) != SAMPLE_RATE * 2
                     || word(12) != 2
                     || word(14) != 16
                 {
                     return Err(invalid(WAV_FORMAT));
+                }
+                match word(0) {
+                    1 => {}
+                    0xfffe if size >= 40 => {
+                        let mut extension = [0; 24];
+                        reader.read_exact(&mut extension)?;
+                        let extension_size =
+                            u64::from(u16::from_le_bytes([extension[0], extension[1]]));
+                        if extension_size < 22 || 18 + extension_size > size {
+                            return Err(malformed());
+                        }
+                        if u16::from_le_bytes([extension[2], extension[3]]) != 16
+                            || extension[8..] != PCM_SUBFORMAT
+                        {
+                            return Err(invalid(WAV_FORMAT));
+                        }
+                    }
+                    0xfffe => return Err(malformed()),
+                    _ => return Err(invalid(WAV_FORMAT)),
                 }
                 format = true;
             }
@@ -184,6 +205,41 @@ mod tests {
             assert_eq!(decode(&bytes, true).unwrap_err().to_string(), WAV_FORMAT);
         }
         assert_eq!(decode(&[0; 12], true).unwrap_err().to_string(), WAV_FORMAT);
+    }
+
+    #[test]
+    fn voice_file_accepts_only_pcm_with_16_valid_bits_in_extensible_wave() {
+        let mut bytes = wav(&[0, 128, 255, 127]);
+        let fmt = 30;
+        let extension = fmt + 16;
+        bytes[fmt - 4..fmt].copy_from_slice(&40u32.to_le_bytes());
+        bytes[fmt..fmt + 2].copy_from_slice(&0xfffeu16.to_le_bytes());
+        bytes.splice(
+            extension..extension,
+            [
+                22, 0, 16, 0, 4, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38,
+                0x9b, 0x71,
+            ],
+        );
+        let riff_size = (bytes.len() - 8) as u32;
+        bytes[4..8].copy_from_slice(&riff_size.to_le_bytes());
+        assert_eq!(decode(&bytes, true).unwrap(), [-32768, 32767]);
+
+        for (field, value) in [(extension + 2, 12), (extension + 8, 3)] {
+            let mut unsupported = bytes.clone();
+            unsupported[field] = value;
+            assert_eq!(
+                decode(&unsupported, true).unwrap_err().to_string(),
+                WAV_FORMAT
+            );
+        }
+        bytes[extension] = 23;
+        assert!(
+            decode(&bytes, true)
+                .unwrap_err()
+                .to_string()
+                .contains("malformed")
+        );
     }
 
     #[test]
