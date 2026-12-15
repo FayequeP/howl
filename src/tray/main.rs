@@ -2,7 +2,12 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 #[cfg(any(windows, test))]
+mod push_to_talk;
+#[cfg(any(windows, test))]
 mod shell;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod voice;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod windows;
