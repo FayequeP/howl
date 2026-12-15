@@ -952,17 +952,22 @@ impl App {
                     }
                 }
                 WizardStep::QuickGuide => {}
-                WizardStep::TryVoice => match self.wizard.borrow().practice {
-                    PracticeState::Starting => {
+                WizardStep::TryVoice => {
+                    let (is_starting, is_listening) = {
+                        let wiz = self.wizard.borrow();
+                        (
+                            matches!(wiz.practice, PracticeState::Starting),
+                            matches!(wiz.practice, PracticeState::Listening { .. }),
+                        )
+                    };
+                    if is_starting {
                         self.voice_cancel.borrow().store(true, Ordering::Relaxed);
-                    }
-                    PracticeState::Listening { .. } => {
+                    } else if is_listening {
                         self.voice_release.borrow().store(true, Ordering::Relaxed);
-                    }
-                    _ => {
+                    } else {
                         self.start_practice_listening();
                     }
-                },
+                }
             }
         }
     }
