@@ -45,7 +45,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup update stable --no-self-update
       - run: rustup default stable
-      - run: cargo build --release --locked --bin zipline
+      - run: cargo build --release --locked --bin zipline --bin zipline-tray
       - name: Build unsigned installer
         shell: pwsh
         run: |
