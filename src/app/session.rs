@@ -991,7 +991,13 @@ pub fn split_meta_args(line: &str) -> Result<Vec<String>, String> {
                 current.push(ch);
                 in_token = true;
             }
-            None if (ch == '"' || ch == '\'') && (!in_token || current.ends_with('=')) => {
+            None if ch == '"'
+                || (ch == '\''
+                    && current
+                        .chars()
+                        .last()
+                        .is_none_or(|prev| !prev.is_alphanumeric())) =>
+            {
                 quote = Some(ch);
                 in_token = true;
             }
