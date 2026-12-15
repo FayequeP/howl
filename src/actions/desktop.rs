@@ -449,19 +449,31 @@ pub enum WindowSelector {
 }
 
 /// Pick the one window a selector names from windows listed in Z-order.
+/// A named window that is not an app window (the desktop, the taskbar, or Zipline's own
+/// chrome) is refused as `NotAppWindow`, whether it is named by reference or by query.
 pub fn select_window(
     windows: &[WindowInfo],
     selector: &WindowSelector,
 ) -> Result<WindowInfo, DesktopError> {
+    let eligible = |info: &&WindowInfo| is_app_window(&info.class, &info.title, 0, false);
     match selector {
-        WindowSelector::Window(window) => windows
-            .iter()
-            .find(|info| info.window == *window)
-            .cloned()
-            .ok_or(DesktopError::StaleWindow),
+        WindowSelector::Window(window) => {
+            let info = windows
+                .iter()
+                .find(|info| info.window == *window)
+                .ok_or(DesktopError::StaleWindow)?;
+            if eligible(&info) {
+                Ok(info.clone())
+            } else {
+                Err(DesktopError::NotAppWindow)
+            }
+        }
         WindowSelector::Query(query) => {
             query.check()?;
-            let mut matches = windows.iter().filter(|info| query.matches(info));
+            let mut matches = windows
+                .iter()
+                .filter(eligible)
+                .filter(|info| query.matches(info));
             match (matches.next(), matches.next()) {
                 (None, _) => Err(DesktopError::NoMatch),
                 (Some(one), None) => Ok(one.clone()),
@@ -506,6 +518,19 @@ pub fn is_app_window(class: &str, title: &str, ex_style: u32, cloaked: bool) -> 
         && !SHELL_CLASSES
             .iter()
             .any(|shell| shell.eq_ignore_ascii_case(class.trim()))
+}
+
+/// The policy for every window an action may target or list: an app window
+/// ([`is_app_window`]) that does not belong to `own_process`, so Zipline never presses keys
+/// into, switches to or waits on its own windows, such as its confirmation dialog.
+pub fn is_target_window(
+    window: &WindowInfo,
+    ex_style: u32,
+    cloaked: bool,
+    own_process: u32,
+) -> bool {
+    window.window.process_id != own_process
+        && is_app_window(&window.class, &window.title, ex_style, cloaked)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -581,15 +606,15 @@ pub enum Attribution {
     LaunchedProcess,
     /// A new window whose process has the program's name (a launcher stub handed off).
     ProcessName,
-    /// The only new window, which took the foreground.
-    Foreground,
     /// No new window; an existing window of the program came to the foreground
     /// (a single-instance app such as Windows 11 Notepad opening a tab).
     Reused,
 }
 
 /// Attribute a window to a launch from the windows before and after it, both in Z-order.
-/// Returns `None` while nothing can be attributed.
+/// Returns `None` while nothing can be attributed. A new window is attributed only by its
+/// process or the program's name: a new window in front with neither is not evidence of the
+/// launch, since any app can open one at the same moment.
 pub fn attribute_launch(
     before: &[WindowInfo],
     after: &[WindowInfo],
@@ -625,11 +650,6 @@ pub fn attribute_launch(
         .collect();
     if let Some(window) = main_first(by_name) {
         return Some((window, Attribution::ProcessName));
-    }
-    if let [only] = new.as_slice()
-        && Some(only.window) == foreground
-    {
-        return Some(((*only).clone(), Attribution::Foreground));
     }
     if allow_reuse && new.is_empty() {
         return after
@@ -717,6 +737,33 @@ pub enum DesktopAction {
     },
 }
 
+/// One check of a wait condition. `scan` lists visible windows, or is `None` when the scan
+/// failed: a failed scan is no evidence, so neither appearance nor closure is met. `live`
+/// says whether a particular window still exists. Returns whether the condition holds and
+/// the window involved: the match that appeared, or the match or window still present.
+pub fn check_wait(
+    condition: &WaitCondition,
+    scan: Option<&[WindowInfo]>,
+    live: impl Fn(WindowRef) -> bool,
+) -> (bool, Option<WindowInfo>) {
+    let find = |predicate: &dyn Fn(&WindowInfo) -> bool| {
+        scan.and_then(|windows| windows.iter().find(|window| predicate(window)).cloned())
+    };
+    match condition {
+        WaitCondition::Appears(query) => {
+            let found = find(&|window| query.matches(window));
+            (found.is_some(), found)
+        }
+        WaitCondition::Closes(query) => {
+            let found = find(&|window| query.matches(window));
+            (scan.is_some() && found.is_none(), found)
+        }
+        WaitCondition::ClosesWindow(target) => {
+            (!live(*target), find(&|window| window.window == *target))
+        }
+    }
+}
+
 /// What a window did after a key press, observed at the window level.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WindowChange {
@@ -747,6 +794,9 @@ pub struct OpenReport {
     pub program: PathBuf,
     pub process_id: u32,
     pub window: Option<(WindowInfo, Attribution)>,
+    /// When no window was attributed: windows that appeared during the launch but are tied
+    /// to it by neither process nor name. Not evidence of the launch.
+    pub unattributed: Vec<WindowInfo>,
     /// The launched process's exit code if it had already exited, as launcher stubs do.
     pub exit_code: Option<i32>,
 }
@@ -816,6 +866,9 @@ pub enum DesktopError {
     Ambiguous(Vec<WindowInfo>),
     /// The window closed, is hidden, or its handle now belongs to another process or thread.
     StaleWindow,
+    /// The window is not an app window: the desktop, the taskbar, a cloaked, tool or
+    /// non-activating window, or one of Zipline's own windows.
+    NotAppWindow,
     InvalidChord(ChordError),
     /// Not a program name or an absolute `.exe` path.
     InvalidApp,
@@ -948,6 +1001,7 @@ impl DesktopExecutor for FixtureDesktop {
                     program: PathBuf::from(program),
                     process_id,
                     window: Some((window, Attribution::LaunchedProcess)),
+                    unattributed: Vec::new(),
                     exit_code: None,
                 }))
             }
@@ -965,22 +1019,12 @@ impl DesktopExecutor for FixtureDesktop {
                 if *timeout > MAX_WAIT {
                     return Err(DesktopError::TimeoutTooLong);
                 }
-                let (met, window) = match condition {
-                    WaitCondition::Appears(query) => {
-                        query.check()?;
-                        let found = self.windows.iter().find(|w| query.matches(w)).cloned();
-                        (found.is_some(), found)
-                    }
-                    WaitCondition::Closes(query) => {
-                        query.check()?;
-                        let found = self.windows.iter().find(|w| query.matches(w)).cloned();
-                        (found.is_none(), found)
-                    }
-                    WaitCondition::ClosesWindow(window) => {
-                        let found = self.windows.iter().find(|w| w.window == *window).cloned();
-                        (found.is_none(), found)
-                    }
-                };
+                if let WaitCondition::Appears(query) | WaitCondition::Closes(query) = condition {
+                    query.check()?;
+                }
+                let (met, window) = check_wait(condition, Some(&self.windows), |target| {
+                    self.windows.iter().any(|window| window.window == target)
+                });
                 Ok(DesktopReport::Waited(WaitReport {
                     condition: condition.clone(),
                     met,

@@ -349,8 +349,24 @@ fn launches_are_attributed_by_process_then_name_then_foreground() {
             Some(frame.window),
             false
         ),
-        Some((frame.clone(), Attribution::Foreground))
+        None,
+        "a new window in front is not the launch without a process or name match"
     );
+    let outlook = window(88, 88, "Inbox - Outlook", "outlook.exe");
+    for allow_reuse in [false, true] {
+        assert_eq!(
+            attribute_launch(
+                &[],
+                std::slice::from_ref(&outlook),
+                42,
+                "notepad.exe",
+                Some(outlook.window),
+                allow_reuse,
+            ),
+            None,
+            "another app opening while Notepad starts is never returned as Notepad"
+        );
+    }
     assert_eq!(
         attribute_launch(
             &before,
@@ -540,6 +556,7 @@ fn reports_verify_only_positive_evidence() {
             program: PathBuf::from("notepad.exe"),
             process_id: 10,
             window,
+            unattributed: Vec::new(),
             exit_code: None,
         })
     };
@@ -625,5 +642,108 @@ fn fixture_desktop_opens_switches_presses_and_waits_without_sleeping() {
             chord: chord("Enter"),
         }),
         Err(DesktopError::StaleWindow)
+    );
+}
+
+#[test]
+fn targets_exclude_shell_cloaked_and_zipline_windows_by_reference_or_query() {
+    let own = 4242;
+    let notepad = window(1, 10, "Untitled - Notepad", "notepad.exe");
+    let mut desktop = window(2, 20, "Program Manager", "explorer.exe");
+    desktop.class = "Progman".into();
+    let mut taskbar = window(3, 20, "Taskbar", "explorer.exe");
+    taskbar.class = "Shell_TrayWnd".into();
+    let mut confirm = window(4, own, "Zipline \u{b7} Confirm action", "zipline-tray.exe");
+    confirm.class = "#32770".into();
+    assert!(is_target_window(&notepad, 0, false, own));
+    assert!(!is_target_window(&desktop, 0, false, own));
+    assert!(!is_target_window(&taskbar, 0, false, own));
+    assert!(!is_target_window(&notepad, 0, true, own), "cloaked");
+    assert!(!is_target_window(&notepad, 0x80, false, own), "tool window");
+    assert!(
+        !is_target_window(&confirm, 0, false, own),
+        "Zipline's own confirmation dialog is never a target"
+    );
+    assert!(
+        is_target_window(&confirm, 0, false, 1),
+        "another process's dialog is"
+    );
+
+    let windows = [desktop.clone(), taskbar.clone(), notepad.clone()];
+    for shell in [&desktop, &taskbar] {
+        assert_eq!(
+            select_window(&windows, &WindowSelector::Window(shell.window)),
+            Err(DesktopError::NotAppWindow),
+            "{}",
+            shell.class
+        );
+    }
+    assert_eq!(
+        select_window(
+            &windows,
+            &WindowSelector::Query(WindowQuery::process("explorer"))
+        ),
+        Err(DesktopError::NoMatch),
+        "a query never selects shell windows either"
+    );
+    let mut fixture = FixtureDesktop::new([]);
+    fixture.windows = windows.to_vec();
+    assert_eq!(
+        fixture.execute(&DesktopAction::Press {
+            target: WindowSelector::Window(desktop.window),
+            chord: chord("Alt+F4"),
+        }),
+        Err(DesktopError::NotAppWindow),
+        "Alt+F4 never reaches the desktop, where it would open Shut Down Windows"
+    );
+    assert_eq!(
+        fixture.execute(&DesktopAction::SwitchTo(WindowSelector::Window(
+            taskbar.window
+        ))),
+        Err(DesktopError::NotAppWindow)
+    );
+    assert!(fixture.pressed.is_empty());
+}
+
+#[test]
+fn a_failed_scan_is_no_evidence_of_a_window_appearing_or_closing() {
+    let notepad = window(1, 10, "Untitled - Notepad", "notepad.exe");
+    let query = WindowQuery::process("notepad");
+    let live = |_| true;
+    assert_eq!(
+        check_wait(&WaitCondition::Closes(query.clone()), None, live),
+        (false, None),
+        "an interrupted scan does not mean the window closed"
+    );
+    assert_eq!(
+        check_wait(&WaitCondition::Appears(query.clone()), None, live),
+        (false, None)
+    );
+    assert_eq!(
+        check_wait(&WaitCondition::Closes(query.clone()), Some(&[]), live),
+        (true, None)
+    );
+    assert_eq!(
+        check_wait(
+            &WaitCondition::Closes(query.clone()),
+            Some(std::slice::from_ref(&notepad)),
+            live
+        ),
+        (false, Some(notepad.clone()))
+    );
+    assert_eq!(
+        check_wait(
+            &WaitCondition::Appears(query),
+            Some(std::slice::from_ref(&notepad)),
+            live
+        ),
+        (true, Some(notepad.clone()))
+    );
+    assert_eq!(
+        check_wait(&WaitCondition::ClosesWindow(notepad.window), None, |_| {
+            false
+        }),
+        (true, None),
+        "closure of one window is read from the window itself, not the scan"
     );
 }

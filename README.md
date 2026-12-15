@@ -116,6 +116,7 @@ Google Chrome installed, left idle while it runs:
 
 ```sh
 cargo test --locked --test windows_tasks --test windows_desktop -- --ignored --test-threads=1 --nocapture
+cargo test --locked --lib actions::native::desktop:: -- --ignored --test-threads=1 --nocapture
 ```
 
 It is not the product path. It drives the engine directly with a safety gate
@@ -129,8 +130,12 @@ Explorer, Zipline clicks one folder and the test creates the new folder.
 `windows_desktop` calls the window-level actions directly, with no grammar or
 safety gate: Zipline opens Notepad and returns its window, saves with Ctrl+S
 (the test reads the file), opens and escapes Save As, closes a window with
-Alt+F4, restores a minimized window, and waits for windows that appear, close
-or never come. The job uploads `windows-tasks-log`, including on failure.
+Alt+F4, restores a minimized window, sends Ctrl+S to a Notepad behind another
+one and checks which got the dialog, refuses the desktop and taskbar as
+targets, and waits for windows that appear, close or never come. The same job
+runs the ignored `actions::native::desktop` unit tests, which check that a
+press is refused when the target cannot come to the front or loses it inside
+the lease. The job uploads `windows-tasks-log`, including on failure.
 
 ## Tray app
 
