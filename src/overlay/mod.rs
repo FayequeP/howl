@@ -1,3 +1,5 @@
+#[cfg(any(windows, test))]
+mod companion;
 pub mod contract;
 
 #[cfg(any(windows, test))]
