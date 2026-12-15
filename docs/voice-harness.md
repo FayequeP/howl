@@ -69,7 +69,9 @@ accent benchmark.
   thresholds.
 
 The hosted Windows CI job tries to provision the driver, then uploads the
-live report. If the driver does not expose both endpoints (for example, a
+live report. It temporarily enables microphone access if the hosted
+runner account has explicitly denied it, then restores that setting.
+If the driver does not expose both endpoints (for example, a
 runner needs a reboot), the report explicitly says `skipped`. An endpoint
 pair that exists but fails the control is a test failure, not a skip. The
 normal workspace tests always cover scoring without audio hardware.
