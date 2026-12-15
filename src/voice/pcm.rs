@@ -119,25 +119,81 @@ fn pcm_encoding(bits_per_sample: u16) -> Option<SampleEncoding> {
     }
 }
 
-/// Streaming downmixer and linear resampler from an arbitrary [`AudioFormat`]
-/// to mono signed 16-bit PCM at `target_rate` Hz.
+/// Second-order IIR biquad section (Direct Form II Transposed) used for
+/// anti-aliasing low-pass filtering prior to decimation.
+#[derive(Clone, Copy, Debug)]
+struct Biquad {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: f64,
+    z2: f64,
+}
+
+impl Biquad {
+    fn lowpass(sample_rate: f64, cutoff_hz: f64, q: f64) -> Self {
+        let k = (std::f64::consts::PI * cutoff_hz / sample_rate).tan();
+        let k2 = k * k;
+        let norm = 1.0 / (1.0 + k / q + k2);
+        let b0 = k2 * norm;
+        Self {
+            b0,
+            b1: 2.0 * b0,
+            b2: b0,
+            a1: 2.0 * (k2 - 1.0) * norm,
+            a2: (1.0 - k / q + k2) * norm,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, input: f32) -> f32 {
+        let x = f64::from(input);
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        y as f32
+    }
+}
+
+/// Streaming downmixer, anti-aliasing low-pass filter, and linear resampler
+/// from an arbitrary [`AudioFormat`] to mono signed 16-bit PCM at `target_rate` Hz.
 pub struct PcmResampler {
     format: AudioFormat,
     target_rate: u32,
     step: f64,
     pos: f64,
     prev: Option<f32>,
+    lowpass: Option<[Biquad; 2]>,
 }
 
 impl PcmResampler {
     pub fn new(format: AudioFormat, target_rate: u32) -> Self {
-        let step = f64::from(format.sample_rate) / f64::from(target_rate.max(1));
+        let target_rate = target_rate.max(1);
+        let step = f64::from(format.sample_rate) / f64::from(target_rate);
+        let lowpass = if format.sample_rate > target_rate {
+            // 4th-order Butterworth low-pass at 0.4375 * target_rate (7.0 kHz for 16 kHz)
+            // keeps speech (0-4 kHz) flat while attenuating frequencies above Nyquist (8 kHz)
+            // before decimation.
+            let fs = f64::from(format.sample_rate);
+            let fc = (0.4375 * f64::from(target_rate)).min(0.45 * fs);
+            Some([
+                Biquad::lowpass(fs, fc, 0.541_196_100_146_197),
+                Biquad::lowpass(fs, fc, 1.306_562_964_876_376_6),
+            ])
+        } else {
+            None
+        };
         Self {
             format,
-            target_rate: target_rate.max(1),
+            target_rate,
             step,
             pos: 0.0,
             prev: None,
+            lowpass,
         }
     }
 
@@ -162,11 +218,11 @@ impl PcmResampler {
                 .map(|&pair| i16::from_le_bytes(pair))
                 .collect();
         }
-        let mono: Vec<f32> = bytes
+        let mut mono: Vec<f32> = bytes
             .chunks_exact(self.format.block_align)
             .map(|frame| decode_frame_mono(frame, self.format))
             .collect();
-        self.resample_mono(&mono)
+        self.resample_mono(&mut mono)
     }
 
     /// Emit silence corresponding to `frames` input frames at `self.format.sample_rate`.
@@ -178,17 +234,23 @@ impl PcmResampler {
             self.prev = Some(0.0);
             return vec![0; frames];
         }
-        let mono = vec![0.0f32; frames];
-        self.resample_mono(&mono)
+        let mut mono = vec![0.0f32; frames];
+        self.resample_mono(&mut mono)
     }
 
-    fn resample_mono(&mut self, samples: &[f32]) -> Vec<i16> {
+    fn resample_mono(&mut self, samples: &mut [f32]) -> Vec<i16> {
         if samples.is_empty() {
             return Vec::new();
         }
         if self.format.sample_rate == self.target_rate {
             self.prev = samples.last().copied();
             return samples.iter().copied().map(f32_to_i16).collect();
+        }
+        if let Some([stage1, stage2]) = self.lowpass.as_mut() {
+            for sample in samples.iter_mut() {
+                let s = stage1.process(*sample);
+                *sample = stage2.process(s);
+            }
         }
         let n = samples.len();
         let estimated = ((n as f64) / self.step).ceil() as usize + 2;
@@ -372,7 +434,7 @@ mod tests {
 
         // 1 second at 44.1 kHz delivered in 70 ms RDP-style bursts (3087 frames each, 10 bursts = 0.7s).
         let mut total_out = 0usize;
-        for _ in 0..10 {
+        for burst in 0..10 {
             let mut bytes = Vec::with_capacity(3087 * 8);
             for _ in 0..3087 {
                 let left = 0.5f32;
@@ -381,11 +443,48 @@ mod tests {
                 bytes.extend_from_slice(&right.to_le_bytes());
             }
             let chunk = resampler.convert_bytes(&bytes);
-            assert!(chunk.iter().all(|&s| (s - 8192).abs() <= 2));
+            // Skip the initial low-pass step response (~16 output samples / 1 ms) on the first burst.
+            let steady = if burst == 0 { &chunk[16..] } else { &chunk[..] };
+            assert!(steady.iter().all(|&s| (s - 8192).abs() <= 2));
             total_out += chunk.len();
         }
         // 0.7s at 16 kHz = 11200 samples (±1 sample for boundary interpolation).
         assert!((11_198..=11_201).contains(&total_out), "got {total_out}");
+    }
+
+    #[test]
+    fn attenuates_high_frequency_aliasing_when_downsampling_from_48khz() {
+        let format = parse_wave_format(
+            WAVE_FORMAT_EXTENSIBLE_TAG,
+            1,
+            48_000,
+            32,
+            4,
+            Some(KSDATAFORMAT_SUBTYPE_IEEE_FLOAT),
+        )
+        .unwrap();
+        let mut resampler = PcmResampler::new(format, SAMPLE_RATE);
+
+        // 100 ms of a 15 kHz tone (above 8 kHz Nyquist; without anti-aliasing it folds
+        // directly to a full-amplitude 1 kHz tone in the 16 kHz speech band).
+        let mut bytes = Vec::with_capacity(4800 * 4);
+        for i in 0..4800 {
+            let t = i as f32 / 48_000.0;
+            let val = (2.0 * std::f32::consts::PI * 15_000.0 * t).sin() * 0.8;
+            bytes.extend_from_slice(&val.to_le_bytes());
+        }
+        let out = resampler.convert_bytes(&bytes);
+        // Check steady-state output after the first 2 ms (32 samples) of filter transient.
+        let steady_peak = out[32..]
+            .iter()
+            .map(|s| s.unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        // Input amplitude 0.8 corresponds to ~26214; expect strong attenuation (< 1000, >28 dB).
+        assert!(
+            steady_peak < 1000,
+            "expected >28 dB attenuation of 15 kHz alias, got peak {steady_peak}"
+        );
     }
 
     #[test]
