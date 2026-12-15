@@ -1,6 +1,9 @@
 #![deny(unsafe_code)]
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod instance;
 #[cfg(any(windows, test))]
 mod push_to_talk;
 #[cfg(any(windows, test))]
