@@ -1,0 +1,501 @@
+use super::contract::{
+    ChangeKind, Element, ElementRef, Role, Snapshot, TreeQuality, UiEvent, UiEvents, UiReader,
+};
+use crate::actions::NativeExecutor;
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    rc::Rc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+    },
+    time::Duration,
+};
+use windows::{
+    Win32::{
+        Foundation::{E_FAIL, E_INVALIDARG, HWND},
+        System::{
+            Com::{
+                CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+                CoUninitialize, SAFEARRAY,
+            },
+            Ole::{SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound},
+            Variant::{VARIANT, VT_ARRAY, VT_BSTR, VT_I4, VariantClear},
+        },
+        UI::{
+            Accessibility::*,
+            WindowsAndMessaging::{
+                GA_ROOT, GW_HWNDNEXT, GetAncestor, GetForegroundWindow, GetTopWindow, GetWindow,
+                GetWindowThreadProcessId, IsWindowVisible,
+            },
+        },
+    },
+    core::{Error, Interface, Ref, Result, implement},
+};
+
+const MAX_ELEMENTS: i32 = 8_192;
+static GENERATION: AtomicU64 = AtomicU64::new(1);
+type RuntimeId = Vec<i32>;
+type EventIndex = Arc<Mutex<HashMap<RuntimeId, ElementRef>>>;
+type InputWatch = Arc<Mutex<Option<InputEvidence>>>;
+
+#[derive(Clone)]
+struct InputEvidence {
+    expected: UiEvent,
+    value: Option<Arc<[u16]>>,
+    send: SyncSender<()>,
+}
+
+/// A UI Automation reader scoped to one top-level window. Create and use it
+/// on a non-UI thread initialized as MTA (or not yet initialized for COM).
+pub struct NativeUi {
+    shared: Rc<Session>,
+}
+
+pub struct NativeUiEvents {
+    pending: Receiver<UiEvent>,
+    index: EventIndex,
+    _session: Rc<Session>,
+}
+
+pub(crate) struct Session {
+    pub(crate) automation: IUIAutomation,
+    root: IUIAutomationElement,
+    pub(crate) window: HWND,
+    cache: IUIAutomationCacheRequest,
+    index: EventIndex,
+    input: InputWatch,
+    elements: RefCell<(u64, Vec<IUIAutomationElement>)>,
+    _apartment: Apartment,
+}
+
+struct Apartment;
+
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.automation.RemoveAllEventHandlers();
+        }
+    }
+}
+
+impl NativeUi {
+    /// Bind the reader, events and executor to the foreground window at open.
+    pub fn foreground() -> Result<(Self, NativeUiEvents, NativeExecutor)> {
+        Self::for_window(unsafe { GetForegroundWindow() })
+    }
+
+    /// Bind to the first visible top-level window owned by this PID.
+    pub fn for_process(process_id: u32) -> Result<(Self, NativeUiEvents, NativeExecutor)> {
+        let mut candidate = unsafe { GetTopWindow(None) };
+        while let Ok(window) = candidate {
+            let mut owner = 0;
+            unsafe {
+                GetWindowThreadProcessId(window, Some(&mut owner));
+            }
+            if owner == process_id && unsafe { IsWindowVisible(window) }.as_bool() {
+                return Self::for_window(window);
+            }
+            candidate = unsafe { GetWindow(window, GW_HWNDNEXT) };
+        }
+        Err(Error::from_hresult(E_FAIL))
+    }
+
+    pub fn for_window(window: HWND) -> Result<(Self, NativeUiEvents, NativeExecutor)> {
+        if window.is_invalid() || unsafe { GetAncestor(window, GA_ROOT) } != window {
+            return Err(Error::from_hresult(E_INVALIDARG));
+        }
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
+        let apartment = Apartment;
+        let automation: IUIAutomation =
+            unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)? };
+        let automation2 = automation.cast::<IUIAutomation2>()?;
+        unsafe {
+            automation2.SetConnectionTimeout(500)?;
+            automation2.SetTransactionTimeout(500)?;
+        }
+        let root = unsafe { automation.ElementFromHandle(window)? };
+        let index = EventIndex::default();
+        let cache = unsafe { automation.CreateCacheRequest()? };
+        unsafe {
+            cache.AddProperty(UIA_RuntimeIdPropertyId)?;
+            cache.AddProperty(UIA_NamePropertyId)?;
+            cache.AddProperty(UIA_ControlTypePropertyId)?;
+        }
+        let shared = Rc::new(Session {
+            automation,
+            root,
+            window,
+            cache,
+            index: index.clone(),
+            input: InputWatch::default(),
+            elements: RefCell::default(),
+            _apartment: apartment,
+        });
+        let (send, pending) = mpsc::sync_channel(512);
+        shared.subscribe(Events {
+            send,
+            index: index.clone(),
+            input: shared.input.clone(),
+        })?;
+        Ok((
+            Self {
+                shared: shared.clone(),
+            },
+            NativeUiEvents {
+                pending,
+                index,
+                _session: shared.clone(),
+            },
+            NativeExecutor::new(shared),
+        ))
+    }
+}
+
+const AUTOMATION_EVENTS: [UIA_EVENT_ID; 4] = [
+    UIA_Invoke_InvokedEventId,
+    UIA_SelectionItem_ElementSelectedEventId,
+    UIA_SelectionItem_ElementAddedToSelectionEventId,
+    UIA_Text_TextChangedEventId,
+];
+const PROPERTIES: [UIA_PROPERTY_ID; 5] = [
+    UIA_ValueValuePropertyId,
+    UIA_ToggleToggleStatePropertyId,
+    UIA_SelectionItemIsSelectedPropertyId,
+    UIA_ScrollVerticalScrollPercentPropertyId,
+    UIA_ScrollHorizontalScrollPercentPropertyId,
+];
+
+impl Session {
+    pub(crate) fn watch_input(&self, expected: UiEvent, value: Option<Vec<u16>>) -> Receiver<()> {
+        let (send, receive) = mpsc::sync_channel(1);
+        *self.input.lock().unwrap() = Some(InputEvidence {
+            expected,
+            value: value.map(Arc::from),
+            send,
+        });
+        receive
+    }
+
+    pub(crate) fn stop_watching_input(&self) {
+        self.input.lock().unwrap().take();
+    }
+
+    fn subscribe(&self, events: Events) -> Result<()> {
+        let event_cache = unsafe { self.automation.CreateCacheRequest()? };
+        unsafe {
+            event_cache.AddProperty(UIA_RuntimeIdPropertyId)?;
+            event_cache.AddProperty(UIA_ValueValuePropertyId)?;
+        }
+        let invoke: IUIAutomationEventHandler = events.into();
+        let property = invoke.cast::<IUIAutomationPropertyChangedEventHandler>()?;
+        let structure = invoke.cast::<IUIAutomationStructureChangedEventHandler>()?;
+        let focus = invoke.cast::<IUIAutomationFocusChangedEventHandler>()?;
+        unsafe {
+            for event in AUTOMATION_EVENTS {
+                self.automation.AddAutomationEventHandler(
+                    event,
+                    &self.root,
+                    TreeScope_Subtree,
+                    &event_cache,
+                    &invoke,
+                )?;
+            }
+            self.automation.AddPropertyChangedEventHandlerNativeArray(
+                &self.root,
+                TreeScope_Subtree,
+                &event_cache,
+                &property,
+                &PROPERTIES,
+            )?;
+            self.automation.AddStructureChangedEventHandler(
+                &self.root,
+                TreeScope_Subtree,
+                &event_cache,
+                &structure,
+            )?;
+            self.automation
+                .AddFocusChangedEventHandler(&event_cache, &focus)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn element(&self, reference: ElementRef) -> Option<IUIAutomationElement> {
+        let elements = self.elements.borrow();
+        if elements.0 != reference.snapshot {
+            return None;
+        }
+        elements.1.get(usize::try_from(reference.id).ok()?).cloned()
+    }
+
+    fn read(&self, version: u64) -> Result<Snapshot> {
+        let condition = unsafe { self.automation.ControlViewCondition()? };
+        let list = unsafe {
+            self.root
+                .FindAllBuildCache(TreeScope_Subtree, &condition, &self.cache)?
+        };
+        let count = unsafe { list.Length()? };
+        let mut quality = if count > MAX_ELEMENTS {
+            TreeQuality::Partial
+        } else {
+            TreeQuality::Usable
+        };
+        let mut elements = Vec::new();
+        let mut handles = Vec::new();
+        let mut index = HashMap::new();
+        for i in 0..count.min(MAX_ELEMENTS) {
+            let result = unsafe { list.GetElement(i) }.and_then(|handle| {
+                Ok((
+                    cached_runtime_id(&handle)?,
+                    unsafe { handle.CachedControlType()? },
+                    unsafe { handle.CachedName()? },
+                    handle,
+                ))
+            });
+            let Ok((runtime_id, control, name, handle)) = result else {
+                quality = TreeQuality::Partial;
+                continue;
+            };
+            if index.contains_key(&runtime_id) {
+                continue;
+            }
+            let reference = ElementRef {
+                snapshot: version,
+                id: handles.len() as u64,
+            };
+            #[allow(non_upper_case_globals)]
+            let role = match control {
+                UIA_ButtonControlTypeId => Role::Button,
+                UIA_EditControlTypeId | UIA_DocumentControlTypeId => Role::Edit,
+                UIA_CheckBoxControlTypeId => Role::Checkbox,
+                _ => Role::Other,
+            };
+            elements.push(Element {
+                reference,
+                role,
+                name: name.to_string(),
+            });
+            handles.push(handle);
+            index.insert(runtime_id, reference);
+        }
+        *self.elements.borrow_mut() = (version, handles);
+        *self.index.lock().unwrap() = index;
+        if elements.is_empty() {
+            quality = if count > 0 {
+                TreeQuality::Partial
+            } else {
+                TreeQuality::Unavailable
+            };
+        }
+        Ok(Snapshot {
+            version,
+            quality,
+            elements,
+        })
+    }
+}
+
+impl UiReader for NativeUi {
+    fn snapshot(&mut self) -> Snapshot {
+        let version = GENERATION.fetch_add(1, Ordering::Relaxed);
+        *self.shared.elements.borrow_mut() = (version, Vec::new());
+        self.shared.index.lock().unwrap().clear();
+        self.shared.read(version).unwrap_or(Snapshot {
+            version,
+            quality: TreeQuality::Unavailable,
+            elements: Vec::new(),
+        })
+    }
+}
+
+impl UiEvents for NativeUiEvents {
+    fn discard_pending(&mut self) {
+        let _guard = self.index.lock().unwrap();
+        while self.pending.try_recv().is_ok() {}
+    }
+
+    fn next_event(&mut self, timeout: Duration) -> Option<UiEvent> {
+        self.pending.recv_timeout(timeout).ok()
+    }
+}
+
+fn cached_runtime_id(element: &IUIAutomationElement) -> Result<RuntimeId> {
+    let mut value = unsafe { element.GetCachedPropertyValue(UIA_RuntimeIdPropertyId)? };
+    let stored = unsafe { &*value.Anonymous.Anonymous };
+    let result = if stored.vt == VT_ARRAY | VT_I4 {
+        read_runtime_id(unsafe { stored.Anonymous.parray })
+    } else {
+        Err(Error::from_hresult(E_FAIL))
+    };
+    unsafe { VariantClear(&mut value)? };
+    result
+}
+
+fn read_runtime_id(array: *const SAFEARRAY) -> Result<RuntimeId> {
+    if array.is_null() || unsafe { SafeArrayGetDim(array) } != 1 {
+        return Err(Error::from_hresult(E_FAIL));
+    }
+    let low = unsafe { SafeArrayGetLBound(array, 1)? };
+    let high = unsafe { SafeArrayGetUBound(array, 1)? };
+    if !(1..=64).contains(&(i64::from(high) - i64::from(low) + 1)) {
+        return Err(Error::from_hresult(E_FAIL));
+    }
+    (low..=high)
+        .map(|i| {
+            let mut part = 0i32;
+            unsafe { SafeArrayGetElement(array, &i, (&mut part as *mut i32).cast())? };
+            Ok(part)
+        })
+        .collect()
+}
+
+#[implement(
+    IUIAutomationEventHandler,
+    IUIAutomationPropertyChangedEventHandler,
+    IUIAutomationStructureChangedEventHandler,
+    IUIAutomationFocusChangedEventHandler
+)]
+struct Events {
+    send: SyncSender<UiEvent>,
+    index: EventIndex,
+    input: InputWatch,
+}
+
+impl Events {
+    fn emit(&self, sender: Ref<IUIAutomationElement>, kind: ChangeKind, value: Option<&[u16]>) {
+        let Some(sender) = sender.as_ref() else {
+            return;
+        };
+        let Ok(id) = cached_runtime_id(sender) else {
+            return;
+        };
+        let watch = {
+            let Ok(index) = self.index.lock() else { return };
+            let Some(&source) = index.get(&id) else {
+                return;
+            };
+            let event = UiEvent { source, kind };
+            let _ = self.send.try_send(event);
+            self.input.lock().ok().and_then(|watch| {
+                watch
+                    .as_ref()
+                    .filter(|watch| watch.expected == event)
+                    .cloned()
+            })
+        };
+        if let Some(watch) = watch
+            && watch.value.as_deref().is_none_or(|expected| match value {
+                Some(value) => value == expected,
+                None => cached_value_matches(sender, expected)
+                    .unwrap_or_else(|| document_text_matches(sender, expected)),
+            })
+        {
+            let _ = watch.send.try_send(());
+        }
+    }
+}
+
+fn cached_value_matches(sender: &IUIAutomationElement, expected: &[u16]) -> Option<bool> {
+    let mut value =
+        unsafe { sender.GetCachedPropertyValueEx(UIA_ValueValuePropertyId, true) }.ok()?;
+    let stored = unsafe { &*value.Anonymous.Anonymous };
+    let matches =
+        (stored.vt == VT_BSTR).then(|| unsafe { &stored.Anonymous.bstrVal[..] } == expected);
+    unsafe {
+        let _ = VariantClear(&mut value);
+    }
+    matches
+}
+
+fn document_text_matches(sender: &IUIAutomationElement, expected: &[u16]) -> bool {
+    let limit = i32::try_from(expected.len().saturating_add(1)).unwrap_or(i32::MAX);
+    unsafe {
+        sender
+            .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+            .and_then(|pattern| pattern.DocumentRange())
+            .and_then(|range| range.GetText(limit))
+    }
+    .is_ok_and(|text| &text[..] == expected)
+}
+
+#[cfg(test)]
+pub(crate) fn assert_document_text(element: &IUIAutomationElement, text: &str) {
+    let mut value: Vec<_> = text.encode_utf16().collect();
+    assert!(document_text_matches(element, &value));
+    value.pop();
+    assert!(!document_text_matches(element, &value));
+}
+
+#[allow(non_snake_case)]
+impl IUIAutomationEventHandler_Impl for Events_Impl {
+    fn HandleAutomationEvent(
+        &self,
+        sender: Ref<IUIAutomationElement>,
+        event: UIA_EVENT_ID,
+    ) -> Result<()> {
+        #[allow(non_upper_case_globals)]
+        let kind = match event {
+            UIA_Invoke_InvokedEventId => ChangeKind::Invoked,
+            UIA_Text_TextChangedEventId => ChangeKind::ValueChanged,
+            UIA_SelectionItem_ElementSelectedEventId
+            | UIA_SelectionItem_ElementAddedToSelectionEventId => ChangeKind::SelectionChanged,
+            _ => return Ok(()),
+        };
+        self.emit(sender, kind, None);
+        Ok(())
+    }
+}
+
+#[allow(non_snake_case)]
+impl IUIAutomationPropertyChangedEventHandler_Impl for Events_Impl {
+    fn HandlePropertyChangedEvent(
+        &self,
+        sender: Ref<IUIAutomationElement>,
+        property: UIA_PROPERTY_ID,
+        new_value: &VARIANT,
+    ) -> Result<()> {
+        #[allow(non_upper_case_globals)]
+        let kind = match property {
+            UIA_ValueValuePropertyId => ChangeKind::ValueChanged,
+            UIA_ToggleToggleStatePropertyId => ChangeKind::StateChanged,
+            UIA_SelectionItemIsSelectedPropertyId => ChangeKind::SelectionChanged,
+            UIA_ScrollVerticalScrollPercentPropertyId
+            | UIA_ScrollHorizontalScrollPercentPropertyId => ChangeKind::Scrolled,
+            _ => return Ok(()),
+        };
+        let stored = unsafe { &*new_value.Anonymous.Anonymous };
+        let value = (kind == ChangeKind::ValueChanged && stored.vt == VT_BSTR)
+            .then(|| unsafe { &stored.Anonymous.bstrVal[..] });
+        self.emit(sender, kind, value);
+        Ok(())
+    }
+}
+
+#[allow(non_snake_case)]
+impl IUIAutomationStructureChangedEventHandler_Impl for Events_Impl {
+    fn HandleStructureChangedEvent(
+        &self,
+        sender: Ref<IUIAutomationElement>,
+        _: StructureChangeType,
+        _: *const SAFEARRAY,
+    ) -> Result<()> {
+        self.emit(sender, ChangeKind::StructureChanged, None);
+        Ok(())
+    }
+}
+
+#[allow(non_snake_case)]
+impl IUIAutomationFocusChangedEventHandler_Impl for Events_Impl {
+    fn HandleFocusChangedEvent(&self, sender: Ref<IUIAutomationElement>) -> Result<()> {
+        self.emit(sender, ChangeKind::FocusChanged, None);
+        Ok(())
+    }
+}
