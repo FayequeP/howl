@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 
-use std::{env, time::Duration};
+use std::{env, process::ExitCode, time::Duration};
 use zipline::{
     actions::FixtureExecutor,
     commands::Grammar,
     core::contract::{Engine, StepOutcome},
-    safety::FixedPolicy,
+    safety::AuditedPolicy,
     uia::{
         FixtureUi,
         contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
@@ -13,13 +13,20 @@ use zipline::{
     verification::{EventVerifier, contract::Verification},
 };
 
-fn main() {
+fn main() -> ExitCode {
     let input = env::args().skip(1).collect::<Vec<_>>().join(" ");
     if input.is_empty() {
         println!("Usage: zipline click save");
-        return;
+        return ExitCode::SUCCESS;
     }
 
+    let safety = match AuditedPolicy::open("zipline-audit.log") {
+        Ok(safety) => safety,
+        Err(error) => {
+            eprintln!("Demo blocked: could not open zipline-audit.log: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     let target = ElementRef { snapshot: 1, id: 1 };
     let snapshot = Snapshot {
         version: target.snapshot,
@@ -36,7 +43,7 @@ fn main() {
         reader: &mut FixtureUi::new(snapshot, []),
         events: &mut events,
         commands: &Grammar,
-        safety: &FixedPolicy,
+        safety: &safety,
         actions: &mut actions,
         verifier: &mut EventVerifier,
     };
@@ -46,4 +53,5 @@ fn main() {
         }
         result => println!("Demo outcome: {result:?}"),
     }
+    ExitCode::SUCCESS
 }
