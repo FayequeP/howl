@@ -3,7 +3,7 @@
 use std::{env, time::Duration};
 use zipline::{
     actions::FixtureExecutor,
-    commands::FixtureGrammar,
+    commands::Grammar,
     core::contract::{Engine, StepOutcome},
     safety::FixedPolicy,
     uia::{
@@ -35,7 +35,7 @@ fn main() {
     let mut engine = Engine {
         reader: &mut FixtureUi::new(snapshot, []),
         events: &mut events,
-        commands: &FixtureGrammar,
+        commands: &Grammar,
         safety: &FixedPolicy,
         actions: &mut actions,
         verifier: &mut EventVerifier,
