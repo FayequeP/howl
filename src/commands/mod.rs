@@ -195,12 +195,11 @@ fn split_verb(command: &str) -> Option<(&str, &str)> {
 }
 
 /// Every way to split `text` at one of `keywords` (case-insensitive, overlapping matches
-/// included), except inside a `"..."` pair or after a leading quoted segment's first
-/// keyword. Callers keep only splits whose target exists, so names and values may
-/// themselves contain a keyword.
+/// included), except inside a `"..."` pair. When a split follows a leading quoted segment
+/// directly, only that split counts. Callers keep only splits whose target exists, so
+/// names and values may themselves contain a keyword.
 fn splits<'a>(text: &'a str, keywords: &[&str]) -> Vec<(&'a str, &'a str)> {
     let lower = text.to_ascii_lowercase();
-    let quoted_head = leading_quote(text).is_some();
     let odd_quotes = |part: &str| !part.matches('"').count().is_multiple_of(2);
     let mut splits = Vec::new();
     for index in 0..lower.len() {
@@ -209,12 +208,14 @@ fn splits<'a>(text: &'a str, keywords: &[&str]) -> Vec<(&'a str, &'a str)> {
                 continue;
             }
             let (head, tail) = (text[..index].trim(), text[index + keyword.len()..].trim());
-            let inside_quotes = odd_quotes(head) && odd_quotes(tail);
-            let splits_after_head = quoted_head && unquote(head) == head;
-            if !inside_quotes && !splits_after_head {
+            if !(odd_quotes(head) && odd_quotes(tail)) {
                 splits.push((head, tail));
             }
         }
+    }
+    let is_quoted = |head: &str| unquote(head) != head;
+    if splits.iter().any(|(head, _)| is_quoted(head)) {
+        splits.retain(|(head, _)| is_quoted(head));
     }
     splits
 }

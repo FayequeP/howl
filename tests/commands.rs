@@ -136,6 +136,14 @@ fn typing_sets_named_or_single_edit_fields_and_keeps_text_case() {
         action("type \"abc\" into Sign in Form", &forms),
         (11, Operation::SetValue("abc".into()), Impact::Routine),
     );
+    assert_eq!(
+        action("type \"Hello\" world into Search", &forms),
+        (
+            4,
+            Operation::SetValue("\"Hello\" world".into()),
+            Impact::Routine
+        ),
+    );
     let mut shipping = dialog();
     shipping
         .elements
