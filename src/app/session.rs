@@ -12,7 +12,7 @@ use crate::{
         Grammar,
         contract::{CommandResolver, Resolution},
         impact_for,
-        speech::{SpeechResolver, clauses},
+        speech::{SpeechResolver, next_clause},
     },
     core::contract::{SkillOutcome, SkillStop},
     ocr::contract::{OcrReader, Region},
@@ -173,23 +173,24 @@ impl AppSession {
     }
 
     pub fn run_command(&mut self, command: &str, io: &mut dyn UserIo) -> StepReport {
-        self.run_with_resolver(command, &Grammar, io)
+        let before = self.driver.snapshot();
+        self.run_with_resolver(command, &Grammar, &before, io)
     }
 
     fn run_with_resolver(
         &mut self,
         command: &str,
         resolver: &dyn CommandResolver,
+        before: &Snapshot,
         io: &mut dyn UserIo,
     ) -> StepReport {
-        let before = self.driver.snapshot();
-        let (proposal, used_brain) = match resolver.resolve(command, &before) {
+        let (proposal, used_brain) = match resolver.resolve(command, before) {
             Resolution::Action(proposal) => (proposal, false),
             Resolution::Ambiguous => {
                 self.show_hint(HintKind::Result, "Ambiguous target; be more specific.");
                 return StepReport::Ambiguous;
             }
-            Resolution::Unmatched => match self.suggest_with_brain(command, &before) {
+            Resolution::Unmatched => match self.suggest_with_brain(command, before) {
                 Some(proposal) => (proposal, true),
                 None => {
                     self.show_hint(HintKind::Result, "No matching control found.");
@@ -207,7 +208,7 @@ impl AppSession {
             .map(|element| element.name.clone())
             .unwrap_or_else(|| format!("#{}", proposal.action.target.id));
 
-        self.execute_proposal(proposal, target_name, &before, used_brain, io)
+        self.execute_proposal(proposal, target_name, before, used_brain, io)
     }
 
     pub fn run_skill(
@@ -320,12 +321,16 @@ impl AppSession {
 
     pub fn run_spoken_request(&mut self, transcript: &str, io: &mut dyn UserIo) -> ExitCode {
         let resolver = SpeechResolver::default();
-        for clause in clauses(transcript) {
-            let report = self.run_with_resolver(clause, &resolver, io);
+        let mut remaining = transcript.trim();
+        while !remaining.is_empty() {
+            let before = self.driver.snapshot();
+            let (clause, tail) = next_clause(remaining, &before);
+            let report = self.run_with_resolver(clause, &resolver, &before, io);
             self.print_report(&report, io);
             if !is_verified(&report) {
                 return self.finish_one_shot(false);
             }
+            remaining = tail;
         }
         self.finish_one_shot(true)
     }

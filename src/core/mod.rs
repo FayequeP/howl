@@ -5,10 +5,11 @@ use crate::{
     commands::{
         contract::{CommandResolver, Resolution},
         impact_for,
-        speech::{SpeechResolver, clauses},
+        speech::{SpeechResolver, next_clause},
     },
     safety::contract::{Decision, Proposal},
     skills::contract::{ReplayResolution, Skill, SkillReplayer, SkillStep},
+    uia::contract::Snapshot,
     verification::contract::Verification,
 };
 use contract::{Engine, SkillOutcome, SkillStop, StepOutcome};
@@ -18,7 +19,8 @@ const POSTCONDITION_POLL: Duration = Duration::from_millis(50);
 
 impl Engine<'_> {
     pub fn run_step(&mut self, command: &str, timeout: Duration) -> StepOutcome {
-        self.resolve_and_dispatch(command, self.commands, timeout)
+        let snapshot = self.reader.snapshot();
+        self.resolve_and_dispatch(command, self.commands, &snapshot, timeout)
     }
 
     /// Execute the final transcript in order, resolving each clause from a fresh
@@ -30,12 +32,16 @@ impl Engine<'_> {
         timeout: Duration,
     ) -> Vec<StepOutcome> {
         let mut outcomes = Vec::new();
-        for clause in clauses(transcript) {
-            let outcome = self.resolve_and_dispatch(clause, resolver, timeout);
+        let mut remaining = transcript.trim();
+        while !remaining.is_empty() {
+            let snapshot = self.reader.snapshot();
+            let (clause, tail) = next_clause(remaining, &snapshot);
+            let outcome = self.resolve_and_dispatch(clause, resolver, &snapshot, timeout);
             outcomes.push(outcome);
             if outcome != StepOutcome::Completed(Verification::Verified) {
                 break;
             }
+            remaining = tail;
         }
         outcomes
     }
@@ -44,10 +50,10 @@ impl Engine<'_> {
         &mut self,
         command: &str,
         resolver: &dyn CommandResolver,
+        snapshot: &Snapshot,
         timeout: Duration,
     ) -> StepOutcome {
-        let snapshot = self.reader.snapshot();
-        let proposal = match resolver.resolve(command, &snapshot) {
+        let proposal = match resolver.resolve(command, snapshot) {
             Resolution::Action(proposal) => proposal,
             Resolution::Unmatched => return StepOutcome::Unmatched,
             Resolution::Ambiguous => return StepOutcome::Ambiguous,
