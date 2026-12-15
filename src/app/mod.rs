@@ -120,7 +120,7 @@ fn run_with_config(config: CliConfig, io: &mut dyn UserIo) -> ExitCode {
         }
     };
 
-    let driver = match connect_target(&config.target) {
+    let mut driver = match connect_target(&config.target) {
         Ok(driver) => driver,
         Err(error) => {
             io.eprintln(&format!("Target error: {error}"));
@@ -134,6 +134,21 @@ fn run_with_config(config: CliConfig, io: &mut dyn UserIo) -> ExitCode {
         Route::ForegroundAllowed
     } else {
         Route::BackgroundOnly
+    };
+
+    let voice_command = match &config.mode {
+        RunMode::Voice { dll, model } => {
+            let snapshot = driver.snapshot();
+            match listen_for_voice(dll, model, &snapshot, io) {
+                Ok(Some(command)) => Some(command),
+                Ok(None) => return ExitCode::SUCCESS,
+                Err(error) => {
+                    io.eprintln(&format!("Voice input: {error}"));
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        _ => None,
     };
 
     let mut session = AppSession::new(
@@ -151,8 +166,43 @@ fn run_with_config(config: CliConfig, io: &mut dyn UserIo) -> ExitCode {
     match config.mode {
         RunMode::Interactive => session.run_repl(io),
         RunMode::Command(command) => session.run_one_shot(&command, io),
+        RunMode::Voice { .. } => {
+            if let Some(command) = voice_command {
+                session.run_one_shot(&command, io)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
         RunMode::Help | RunMode::Ocr { .. } => ExitCode::SUCCESS,
     }
+}
+
+#[cfg(windows)]
+fn listen_for_voice(
+    dll: &std::path::Path,
+    model: &std::path::Path,
+    snapshot: &crate::uia::contract::Snapshot,
+    io: &mut dyn UserIo,
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    use crate::commands::{
+        Grammar,
+        contract::{CommandResolver, Resolution},
+    };
+    crate::voice::windows::listen_once(dll, model, |partial| {
+        if matches!(Grammar.resolve(partial, snapshot), Resolution::Action(_)) {
+            io.eprintln("Planning a possible command; awaiting final transcript.");
+        }
+    })
+}
+
+#[cfg(not(windows))]
+fn listen_for_voice(
+    _dll: &std::path::Path,
+    _model: &std::path::Path,
+    _snapshot: &crate::uia::contract::Snapshot,
+    _io: &mut dyn UserIo,
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    Err("--voice requires Windows".into())
 }
 
 fn default_overlay(enabled: bool) -> Box<dyn Overlay> {
