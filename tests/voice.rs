@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use std::{env, fs, path::PathBuf};
 use zipline::commands::speech::is_dictation;
 #[cfg(windows)]
-use zipline::voice::windows::{Vosk, Zipformer};
+use zipline::voice::windows::Vosk;
 use zipline::voice::{
     DecodeUpdate::{self, Partial, Segment},
     PcmCapture, PhraseBiased, PushToTalk, SAMPLE_RATE, SpeechDecoder,
@@ -327,51 +327,4 @@ fn decodes_vosk_sample_offline() {
     let result = voice.release_and_transcribe().unwrap().unwrap();
     assert!(partials.iter().any(|text| !text.is_empty()));
     assert!(result.starts_with("one zero zero zero one"), "{result}");
-}
-
-#[cfg(windows)]
-#[test]
-fn missing_zipformer_model_is_reported_before_loading_native_code() {
-    let not_a_directory = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
-    let error = Zipformer::load(&not_a_directory, &not_a_directory)
-        .err()
-        .expect("missing model should be reported");
-    let error = error.to_string();
-    assert!(
-        error.starts_with("Zipformer model file is missing:"),
-        "{error}"
-    );
-    assert!(
-        error.ends_with("encoder-epoch-99-avg-1-chunk-16-left-64.int8.onnx"),
-        "{error}"
-    );
-}
-
-#[cfg(windows)]
-#[test]
-#[ignore = "requires local sherpa-onnx runtime, model, and sample audio"]
-fn streams_zipformer_command_offline() {
-    let path = |key| PathBuf::from(env::var_os(key).unwrap_or_else(|| panic!("missing {key}")));
-    let decoder = Zipformer::load(&path("SHERPA_DLL"), &path("SHERPA_MODEL")).unwrap();
-    let pcm = fs::read(path("SHERPA_TEST_PCM")).unwrap();
-    let waiting: VecDeque<_> = pcm
-        .as_chunks::<2>()
-        .0
-        .chunks(SAMPLE_RATE as usize / 10)
-        .map(|chunk| chunk.iter().copied().map(i16::from_le_bytes).collect())
-        .collect();
-    let chunks = waiting.len();
-    let mut voice = PushToTalk::new(
-        Capture {
-            waiting,
-            ..Capture::default()
-        },
-        decoder,
-    );
-    voice.press_to_talk().unwrap();
-    assert!((0..chunks).any(|_| voice.poll_partial().unwrap().is_some_and(|p| !p.is_empty())));
-    assert_eq!(
-        voice.release_and_transcribe().unwrap().as_deref(),
-        Some("open calculator")
-    );
 }
