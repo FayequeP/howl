@@ -142,3 +142,12 @@ file. Run `cargo test --locked --test voice decodes_vosk_sample_offline -- --ign
 To check phrase biasing, record “click delete” in the same PCM format, set
 `VOSK_COMMAND_PCM` to it, and run
 `cargo test --locked --test voice vosk_hears_an_on_screen_command_with_phrase_bias -- --ignored`.
+
+## Spoken confirmation
+
+When Zipline asks before an action, `voice::confirm::hear_answer` turns the final
+transcript into yes or no by fixed rules, not a model. Only a transcript made
+entirely of clear yes phrases ("yes", "yeah", "yep", "go ahead", "do it",
+"confirm", optionally with "please") approves. Silence, unavailable voice, a
+question, a mixed answer such as "yes, no wait", an unrecognised word or any
+other speech is no. Partial transcripts never answer.
