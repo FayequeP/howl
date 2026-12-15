@@ -5,6 +5,22 @@ a 4 GB PC with no GPU or NPU. This scaffold is one Rust binary with no external
 dependencies, model files, accounts, or network calls at runtime. The demo
 acts on an in-memory fixture, not on your desktop.
 
+## Install on Windows
+
+On 64-bit Windows 10 or 11, download and extract the
+`zipline-windows-x64-installer` artifact from a successful **CI** run on the
+GitHub **Actions** tab. Run `Zipline-<version>-windows-x64-setup.exe`. Setup
+installs Zipline for the current user without administrator rights and adds
+**Zipline** to the Start menu.
+
+The installer is unsigned. If SmartScreen warns you, verify that the file came
+from this repository's CI before choosing **More info → Run anyway**, if offered.
+
+Zipline is a command-line demo. To pass a command, open a terminal and run
+`"%LOCALAPPDATA%\Programs\Zipline\zipline.exe" click save` from Command Prompt
+(use the chosen install path if you changed it during setup).
+To remove Zipline, search for it in **Settings → Apps** and select **Uninstall**.
+
 ## Run and check
 
 Use stable Rust (on Windows, install the free MSVC C++ Build Tools and
@@ -46,7 +62,7 @@ through traits. Host-wide wiring lives in `src/main.rs`.
 | Overlay | `src/overlay/` | Non-blocking progress, confirmation, and result hints via `Overlay`. |
 | Safety | `src/safety/` | Require confirmation for send, delete, pay, permissions, installers, and unknown effects; veto admin/UAC and audit decisions via `SafetyGate`. |
 | Benchmarks | `src/bench/`, `benchmarks/RESULTS.md` | Time and report verification, latency, and working set across five offline Windows task fixtures, with optional Freefall comparison. |
-| Distribution | `packaging/` | Own MSIX packaging and Store signing; no runtime interface. |
+| Distribution | `packaging/` | Build and test the unsigned Windows installer; no runtime interface. |
 
 The demo wires only the deterministic path. Skills, OCR, browser, voice and
 overlay adapters are not wired into the demo. On Windows, the standalone overlay
