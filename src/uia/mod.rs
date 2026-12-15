@@ -12,6 +12,7 @@ use std::{cell::RefCell, collections::VecDeque, rc::Rc, time::Duration};
 /// A field's value as a controls table may show it: \`read\` runs only for a field known
 /// not to be a password field. A password field, or one whose kind is unknown, shows
 /// as empty.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn shown_value(
     is_password: Option<bool>,
     read: impl FnOnce() -> Option<String>,
