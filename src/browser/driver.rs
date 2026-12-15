@@ -1,6 +1,6 @@
 use super::{
     cdp::{CommandError, Session},
-    contract::{Browser, BrowserDriver, BrowserUnavailable},
+    contract::{Browser, BrowserDriver, BrowserUnavailable, NavigateError},
     json::JsonValue as Json,
     profile::{BrowserProcess, CdpConfig},
     ws::{deadline, decode_base64},
@@ -13,7 +13,7 @@ use crate::{
 };
 use std::{
     collections::{HashMap, VecDeque},
-    thread,
+    io, thread,
     time::{Duration, Instant},
 };
 
@@ -137,12 +137,17 @@ impl CdpBrowser {
     }
 
     fn send(&mut self, method: &str, params: Json) -> Result<Json, CommandError> {
-        let result = self.session.as_mut().ok_or(CommandError::Transport)?.send(
-            method,
-            params,
-            deadline(COMMAND_TIMEOUT),
-        );
-        if matches!(result, Err(CommandError::Transport)) {
+        let result = self
+            .session
+            .as_mut()
+            .ok_or_else(|| {
+                CommandError::Transport(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "no active CDP session",
+                ))
+            })?
+            .send(method, params, deadline(COMMAND_TIMEOUT));
+        if matches!(result, Err(CommandError::Transport(_))) {
             self.clear_session();
         } else {
             self.apply_buffered_events();
@@ -235,16 +240,19 @@ impl CdpBrowser {
     }
 
     /// Start navigating the current page. Use the wait methods to observe postconditions.
-    pub fn navigate(&mut self, url: &str) -> Result<(), BrowserUnavailable> {
+    pub fn navigate(&mut self, url: &str) -> Result<(), NavigateError> {
         let result = self
             .send("Page.navigate", Json::object([("url", url.into())]))
-            .map_err(|_| BrowserUnavailable)?;
-        if result
+            .map_err(|error| match error {
+                CommandError::Transport(error) => NavigateError::Transport(error),
+                CommandError::Rejected(error) => NavigateError::Rejected(error.encode()),
+            })?;
+        if let Some(text) = result
             .get("errorText")
             .and_then(Json::str)
-            .is_some_and(|text| !text.is_empty())
+            .filter(|text| !text.is_empty())
         {
-            return Err(BrowserUnavailable);
+            return Err(NavigateError::Page(text.into()));
         }
         self.targets.clear();
         Ok(())

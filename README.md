@@ -73,6 +73,13 @@ Notepad window in the foreground. It leaves Notepad open without saving.
 timeout, even if the change is visible. Notepad versions that redirect launches
 to a different process are not supported by this demo.
 
+For a desktop button that does not report an Invoke event, a one-shot
+`zipline --target desktop --pid <PID> --expect-window-title "Results ready" click Search`
+can also verify a change to that exact caption on the same target window.
+Use this only when the action uniquely causes the expected caption; a
+caption that already matches before the action is not evidence. Without
+this opt-in, the regular UI Automation evidence requirement is unchanged.
+
 Run the live task suite on an unlocked, English-language Windows desktop with
 Google Chrome installed. The tests use temporary files and a fresh browser
 profile; the form is served over loopback. Leave the desktop idle while they run.
@@ -118,11 +125,15 @@ cargo run --release --locked --bin zipline-bench -- release-gates `
 ```
 
 Replace `13359` with your marked sample index. The harness streams audio in
-100 ms chunks through the real push-to-talk front end and Vosk. It automatically
-releases at the end of the file, so any trailing silence and decoder backlog
-count toward latency. The start timestamp is calculated from the marked sample
-on the real-time replay clock, independent of when the decoder gets the chunk.
-The two endpoints are entry into the action executor and the Engine returning
+100 ms chunks through the real push-to-talk front end and Vosk. It releases at
+the end of the file by default, or at a 1-based `--release-sample` between the
+marked speech endpoint and the end of the file. Audio after that sample is not
+fed to the decoder. The schema v2 report separates speech-to-release (including
+any scheduled trailing silence) from release-to-dispatch and release-to-verified.
+The original speech-to-action gates still include both phases. The speech
+timestamp is calculated from the marked sample on the real-time replay clock,
+independent of when the decoder gets the chunk. The action endpoints are
+entry into the action executor and the Engine returning
 a verified result for the intended Save action. This uses the deterministic
 Save fixture (the same simulated control as the CLI demo), not a microphone,
 human key release, native desktop action or desktop event. No paid service,

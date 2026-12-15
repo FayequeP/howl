@@ -469,6 +469,35 @@ fn cli_parses_targets_modes_and_optional_brain_specs() {
 }
 
 #[test]
+fn cli_accepts_opt_in_title_evidence_only_for_a_bound_desktop_command() {
+    let args = [
+        "--target",
+        "desktop",
+        "--pid",
+        "42",
+        "--expect-window-title",
+        "Results ready",
+    ];
+    let config = parse_args(args.into_iter().chain(["click", "Search"])).unwrap();
+    assert_eq!(
+        config.expected_window_title.as_deref(),
+        Some("Results ready")
+    );
+    assert!(parse_args(args).is_err());
+    assert!(
+        parse_args([
+            "--target",
+            "desktop",
+            "--expect-window-title",
+            "Ready",
+            "search"
+        ])
+        .is_err()
+    );
+    assert!(parse_args(["--expect-window-title", "Ready", "click", "Save"]).is_err());
+}
+
+#[test]
 fn repl_records_replays_skills_enforces_safety_and_drives_overlay_and_ocr() {
     let dir = TestDir::new("repl");
     let audit_path = dir.0.join("audit.log");

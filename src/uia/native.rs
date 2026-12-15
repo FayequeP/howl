@@ -11,7 +11,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
@@ -28,7 +28,7 @@ use windows::{
             Accessibility::*,
             WindowsAndMessaging::{
                 GA_ROOT, GW_HWNDNEXT, GetAncestor, GetForegroundWindow, GetTopWindow, GetWindow,
-                GetWindowThreadProcessId, IsWindowVisible,
+                GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
             },
         },
     },
@@ -40,6 +40,7 @@ static GENERATION: AtomicU64 = AtomicU64::new(1);
 type RuntimeId = Vec<i32>;
 type EventIndex = Arc<Mutex<HashMap<RuntimeId, ElementRef>>>;
 type InputWatch = Arc<Mutex<Option<InputEvidence>>>;
+const TITLE_POLL: Duration = Duration::from_millis(25);
 
 #[derive(Clone)]
 struct InputEvidence {
@@ -57,7 +58,7 @@ pub struct NativeUi {
 pub struct NativeUiEvents {
     pending: Receiver<UiEvent>,
     index: EventIndex,
-    _session: Rc<Session>,
+    session: Rc<Session>,
 }
 
 pub(crate) struct Session {
@@ -67,8 +68,15 @@ pub(crate) struct Session {
     cache: IUIAutomationCacheRequest,
     index: EventIndex,
     input: InputWatch,
+    title_evidence: RefCell<Option<TitleEvidence>>,
     elements: RefCell<(u64, Vec<IUIAutomationElement>)>,
     _apartment: Apartment,
+}
+
+pub(crate) struct TitleEvidence {
+    title: Vec<u16>,
+    owner: (u32, u32),
+    event: UiEvent,
 }
 
 struct Apartment;
@@ -137,6 +145,7 @@ impl NativeUi {
             cache,
             index: index.clone(),
             input: InputWatch::default(),
+            title_evidence: RefCell::default(),
             elements: RefCell::default(),
             _apartment: apartment,
         });
@@ -153,7 +162,7 @@ impl NativeUi {
             NativeUiEvents {
                 pending,
                 index,
-                _session: shared.clone(),
+                session: shared.clone(),
             },
             NativeExecutor::new(shared),
         ))
@@ -175,6 +184,23 @@ const PROPERTIES: [UIA_PROPERTY_ID; 5] = [
 ];
 
 impl Session {
+    pub(crate) fn prepare_title_evidence(
+        &self,
+        title: &[u16],
+        event: UiEvent,
+    ) -> Option<TitleEvidence> {
+        let owner = window_owner(self.window)?;
+        (title_matches(self.window, owner, title) == Some(false)).then(|| TitleEvidence {
+            title: title.to_vec(),
+            owner,
+            event,
+        })
+    }
+
+    pub(crate) fn watch_title(&self, evidence: TitleEvidence) {
+        *self.title_evidence.borrow_mut() = Some(evidence);
+    }
+
     pub(crate) fn watch_input(&self, expected: UiEvent, value: Option<Vec<u16>>) -> Receiver<()> {
         let (send, receive) = mpsc::sync_channel(1);
         *self.input.lock().unwrap() = Some(InputEvidence {
@@ -318,13 +344,51 @@ impl UiReader for NativeUi {
 
 impl UiEvents for NativeUiEvents {
     fn discard_pending(&mut self) {
+        self.session.title_evidence.borrow_mut().take();
         let _guard = self.index.lock().unwrap();
         while self.pending.try_recv().is_ok() {}
     }
 
     fn next_event(&mut self, timeout: Duration) -> Option<UiEvent> {
-        self.pending.recv_timeout(timeout).ok()
+        if self.session.title_evidence.borrow().is_none() {
+            return self.pending.recv_timeout(timeout).ok();
+        }
+        let started = Instant::now();
+        loop {
+            if let Ok(event) = self.pending.try_recv() {
+                return Some(event);
+            }
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return None;
+            }
+            let mut watch = self.session.title_evidence.borrow_mut();
+            if let Some(evidence) = watch.as_ref()
+                && title_matches(self.session.window, evidence.owner, &evidence.title) == Some(true)
+            {
+                return watch.take().map(|evidence| evidence.event);
+            }
+            drop(watch);
+            if let Ok(event) = self.pending.recv_timeout(remaining.min(TITLE_POLL)) {
+                return Some(event);
+            }
+        }
     }
+}
+
+fn window_owner(window: HWND) -> Option<(u32, u32)> {
+    let mut pid = 0;
+    let thread = unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+    (thread != 0 && pid != 0).then_some((thread, pid))
+}
+
+fn title_matches(window: HWND, owner: (u32, u32), title: &[u16]) -> Option<bool> {
+    if window_owner(window) != Some(owner) {
+        return None;
+    }
+    let mut buffer = vec![0; title.len() + 2];
+    let len = unsafe { GetWindowTextW(window, &mut buffer) };
+    (len > 0 && window_owner(window) == Some(owner)).then(|| buffer[..len as usize] == *title)
 }
 
 fn cached_runtime_id(element: &IUIAutomationElement) -> Result<RuntimeId> {
