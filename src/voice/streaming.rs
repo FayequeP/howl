@@ -25,6 +25,24 @@ pub trait SpeechDecoder {
     fn discard(&mut self);
 }
 
+impl<D: SpeechDecoder> SpeechDecoder for &mut D {
+    fn start(&mut self) -> Result<(), VoiceUnavailable> {
+        (**self).start()
+    }
+
+    fn accept(&mut self, pcm: &[i16]) -> Result<DecodeUpdate, VoiceUnavailable> {
+        (**self).accept(pcm)
+    }
+
+    fn finish(&mut self) -> Result<String, VoiceUnavailable> {
+        (**self).finish()
+    }
+
+    fn discard(&mut self) {
+        (**self).discard();
+    }
+}
+
 #[derive(Default)]
 struct Utterance {
     samples: usize,
