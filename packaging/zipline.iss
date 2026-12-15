@@ -61,7 +61,7 @@ Root: HKCU; Subkey: "{#RunKey}"; ValueType: none; ValueName: "{#AppName}"; Flags
 Filename: "{app}\{#TrayExe}"; Description: "Launch {#AppName} to finish first-run setup"; Flags: nowait postinstall skipifsilent
 
 [CustomMessages]
-RemoveUserData=Also remove {#AppName}'s downloaded voice models, settings, logs and saved sign-ins?%n%nThis deletes %1. Choose No to keep them for a later reinstall.
+RemoveUserData=Also remove {#AppName}'s downloaded voice models, settings, logs, saved sign-ins and API keys?%n%nThis deletes %1 and the saved {#AppName} entries in Windows Credential Manager. Choose No to keep them for a later reinstall.
 RemoveUserDataFailed=Some of {#AppName}'s data could not be removed. Delete %1 by hand.
 
 [Code]
@@ -76,6 +76,24 @@ begin
   for I := 1 to ParamCount do
     if CompareText(ParamStr(I), Name) = 0 then
       Result := True;
+end;
+
+function CredEnumerate(Filter: String; Flags: DWORD; var Count: DWORD; var Credentials: Longint): BOOL;
+  external 'CredEnumerateW@advapi32.dll stdcall';
+procedure CredFree(Buffer: Longint);
+  external 'CredFree@advapi32.dll stdcall';
+
+function HasSavedCredentials: Boolean;
+var
+  Count: DWORD;
+  List: Longint;
+begin
+  Count := 0;
+  List := 0;
+  Result := CredEnumerate('{#CredentialPrefix}*', 0, Count, List);
+  if Result then
+    CredFree(List);
+  Result := Result and (Count > 0);
 end;
 
 function DataPath: String;
@@ -125,7 +143,7 @@ begin
   begin
     StopRunningApp;
     if HasSwitch('/PURGEDATA') or
-      (DirExists(DataPath) and
+      ((DirExists(DataPath) or HasSavedCredentials) and
        (SuppressibleMsgBox(FmtMessage(CustomMessage('RemoveUserData'), [DataPath]),
           mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES)) then
       RemoveUserData;
