@@ -174,7 +174,9 @@ impl Drop for Worker {
 }
 
 /// Shows each action on the tray's overlay before it runs, and lets the stop key
-/// cancel it while it is only being shown.
+/// cancel it while it is only being shown. An approved action is shown for the same
+/// second: it is the last chance to stop it, and the window's text read before that
+/// second is what keeps a ticking clock from counting as the action's effect.
 struct LivePresenter<'a> {
     show: &'a dyn Fn(Preview),
     stopped: &'a dyn Fn() -> bool,
@@ -186,14 +188,12 @@ impl Presenter for LivePresenter<'_> {
             return false;
         }
         (self.show)(preview.clone());
-        if !preview.approved {
-            let shown = Instant::now();
-            while shown.elapsed() < PREVIEW_DWELL {
-                if (self.stopped)() {
-                    return false;
-                }
-                thread::sleep(STOP_POLL);
+        let shown = Instant::now();
+        while shown.elapsed() < PREVIEW_DWELL {
+            if (self.stopped)() {
+                return false;
             }
+            thread::sleep(STOP_POLL);
         }
         !(self.stopped)()
     }
@@ -418,5 +418,31 @@ mod tests {
             Some((dll, model))
         );
         assert_eq!(voice_paths(None, None, None), None);
+    }
+
+    #[test]
+    fn an_approved_action_is_shown_for_the_full_second_and_can_still_be_stopped() {
+        let preview = Preview {
+            text: "Clicking \"Delete draft\"".into(),
+            bounds: None,
+            approved: true,
+        };
+        let show = |_| {};
+        let started = Instant::now();
+        let never = || false;
+        let mut presenter = LivePresenter {
+            show: &show,
+            stopped: &never,
+        };
+        assert!(presenter.about_to_act(&preview));
+        assert!(started.elapsed() >= PREVIEW_DWELL);
+
+        let started = Instant::now();
+        let after_a_moment = || started.elapsed() >= Duration::from_millis(200);
+        let mut presenter = LivePresenter {
+            show: &show,
+            stopped: &after_a_moment,
+        };
+        assert!(!presenter.about_to_act(&preview));
     }
 }
