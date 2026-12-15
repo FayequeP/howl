@@ -71,6 +71,7 @@ fn prompt() -> Prompt {
     Prompt {
         system: "rules".into(),
         user: "Instruction 1: open Notepad".into(),
+        grammar: String::new(),
     }
 }
 
