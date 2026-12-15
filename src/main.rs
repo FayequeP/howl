@@ -1,13 +1,13 @@
 #![forbid(unsafe_code)]
 
-use std::{env, time::Duration};
+use std::{env, process::ExitCode, time::Duration};
 #[cfg(windows)]
 use std::{error::Error, path::Path};
 use zipline::{
     actions::FixtureExecutor,
     commands::Grammar,
     core::contract::{Engine, StepOutcome},
-    safety::FixedPolicy,
+    safety::AuditedPolicy,
     uia::{
         FixtureUi,
         contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
@@ -20,13 +20,13 @@ use zipline::{
     voice::windows::listen_once,
 };
 
-fn main() {
+fn main() -> ExitCode {
     let args = env::args().skip(1).collect::<Vec<_>>();
     if args.is_empty() {
         println!("Usage: zipline click save");
         #[cfg(windows)]
         println!("       zipline --voice <libvosk.dll> <model-directory>");
-        return;
+        return ExitCode::SUCCESS;
     }
 
     let target = ElementRef { snapshot: 1, id: 1 };
@@ -43,10 +43,10 @@ fn main() {
     let input = if args[0] == "--voice" {
         match voice_command(&args[1..], &snapshot) {
             Ok(Some(command)) => command,
-            Ok(None) => return,
+            Ok(None) => return ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("Voice input: {error}");
-                std::process::exit(1);
+                return ExitCode::FAILURE;
             }
         }
     } else {
@@ -55,13 +55,20 @@ fn main() {
     #[cfg(not(windows))]
     let input = args.join(" ");
 
+    let safety = match AuditedPolicy::open("zipline-audit.log") {
+        Ok(safety) => safety,
+        Err(error) => {
+            eprintln!("Demo blocked: could not open zipline-audit.log: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     let mut events = FixtureUi::new(snapshot.clone(), []);
     let mut actions = FixtureExecutor::new(snapshot.clone(), events.event_sink());
     let mut engine = Engine {
         reader: &mut FixtureUi::new(snapshot, []),
         events: &mut events,
         commands: &Grammar,
-        safety: &FixedPolicy,
+        safety: &safety,
         actions: &mut actions,
         verifier: &mut EventVerifier,
     };
@@ -71,6 +78,7 @@ fn main() {
         }
         result => println!("Demo outcome: {result:?}"),
     }
+    ExitCode::SUCCESS
 }
 
 #[cfg(windows)]
