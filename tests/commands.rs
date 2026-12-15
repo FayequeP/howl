@@ -122,6 +122,27 @@ fn typing_sets_named_or_single_edit_fields_and_keeps_text_case() {
         Operation::SetValue("Hello!".into()),
     );
     assert_eq!(
+        action("type Sign in in Search", &snapshot).1,
+        Operation::SetValue("Sign in".into()),
+    );
+    assert_eq!(
+        action("type 6\" into Search", &snapshot).1,
+        Operation::SetValue("6\"".into()),
+    );
+    let mut shipping = dialog();
+    shipping
+        .elements
+        .push(element(11, Role::Edit, "Ship to address"));
+    assert_eq!(
+        action("set Ship to address to Boston", &shipping),
+        (11, Operation::SetValue("Boston".into()), Impact::Routine),
+    );
+    shipping.elements.push(element(12, Role::Edit, "Ship"));
+    assert_eq!(
+        Grammar.resolve("set Ship to address to Boston", &shipping),
+        Resolution::Ambiguous
+    );
+    assert_eq!(
         action("clear search", &snapshot).1,
         Operation::SetValue(String::new())
     );

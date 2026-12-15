@@ -49,10 +49,11 @@ impl CommandResolver for Grammar {
             return resolve_type(snapshot, rest);
         }
         match verb {
-            "set" => match split_keyword(rest, &[" to "], Occurrence::First) {
-                Some((field, text)) => set_value(snapshot, field, text),
-                None => Resolution::Unmatched,
-            },
+            "set" => one_of(
+                splits(rest, &[" to "])
+                    .into_iter()
+                    .map(|(field, text)| set_value(snapshot, field, text)),
+            ),
             "clear" => set_value(snapshot, rest, ""),
             "toggle" => pick(snapshot, rest, &[Role::Checkbox], |_| Operation::Toggle),
             "select" => pick(snapshot, rest, &[Role::Other, Role::Button], |_| {
@@ -193,42 +194,34 @@ fn split_verb(command: &str) -> Option<(&str, &str)> {
     })
 }
 
-#[derive(Clone, Copy)]
-enum Occurrence {
-    First,
-    Last,
+/// Every way to split `text` at one of `keywords` (case-insensitive, overlapping matches
+/// included). Callers keep only splits whose target exists, so names and values may
+/// themselves contain a keyword.
+fn splits<'a>(text: &'a str, keywords: &[&str]) -> Vec<(&'a str, &'a str)> {
+    let lower = text.to_ascii_lowercase();
+    let mut splits = Vec::new();
+    for index in 0..lower.len() {
+        for keyword in keywords {
+            if lower.as_bytes()[index..].starts_with(keyword.as_bytes()) {
+                splits.push((text[..index].trim(), text[index + keyword.len()..].trim()));
+            }
+        }
+    }
+    splits
 }
 
-/// Split at the first or last keyword outside double quotes, case-insensitively.
-/// A leading quoted segment is kept whole.
-fn split_keyword<'a>(
-    text: &'a str,
-    keywords: &[&str],
-    occurrence: Occurrence,
-) -> Option<(&'a str, &'a str)> {
-    if let Some((quoted, after)) = leading_quote(text) {
-        let lower = after.to_ascii_lowercase();
-        return keywords.iter().find_map(|keyword| {
-            let keyword = keyword.trim_start();
-            lower
-                .starts_with(keyword)
-                .then(|| (quoted, after[keyword.len()..].trim()))
-        });
+/// The single action among candidate readings; distinct actions are ambiguous.
+fn one_of(candidates: impl IntoIterator<Item = Resolution>) -> Resolution {
+    let mut found = Resolution::Unmatched;
+    for candidate in candidates {
+        found = match (found, candidate) {
+            (found, Resolution::Unmatched) => found,
+            (Resolution::Unmatched, candidate) => candidate,
+            (found, candidate) if found == candidate => found,
+            _ => return Resolution::Ambiguous,
+        };
     }
-    let lower = text.to_ascii_lowercase();
-    let matches = keywords
-        .iter()
-        .flat_map(|keyword| {
-            lower
-                .match_indices(keyword)
-                .map(move |(index, _)| (index, keyword.len()))
-        })
-        .filter(|(index, _)| text[..*index].matches('"').count().is_multiple_of(2));
-    match occurrence {
-        Occurrence::First => matches.min_by_key(|(index, _)| *index),
-        Occurrence::Last => matches.max_by_key(|(index, _)| *index),
-    }
-    .map(|(index, len)| (text[..index].trim(), text[index + len..].trim()))
+    found
 }
 
 fn leading_quote(text: &str) -> Option<(&str, &str)> {
@@ -337,10 +330,13 @@ fn set_value(snapshot: &Snapshot, field: &str, text: &str) -> Resolution {
 }
 
 fn resolve_type(snapshot: &Snapshot, rest: &str) -> Resolution {
-    if let Some((text, field)) = split_keyword(rest, &[" into ", " in "], Occurrence::Last)
-        && !field.is_empty()
-    {
-        return set_value(snapshot, field, text);
+    let destinations = splits(rest, &[" into ", " in "]);
+    if unquote(rest) == rest && !destinations.is_empty() {
+        return one_of(
+            destinations
+                .into_iter()
+                .map(|(text, field)| set_value(snapshot, field, text)),
+        );
     }
     if rest.is_empty() {
         return Resolution::Unmatched;
@@ -357,28 +353,33 @@ fn resolve_type(snapshot: &Snapshot, rest: &str) -> Resolution {
 }
 
 fn resolve_scroll(snapshot: &Snapshot, rest: &str) -> Resolution {
-    let Some((motion, target)) = split_keyword(rest, &[" in ", " on "], Occurrence::First) else {
-        return Resolution::Unmatched;
-    };
+    one_of(
+        splits(rest, &[" in ", " on "])
+            .into_iter()
+            .filter_map(|(motion, target)| Some((scroll_lines(motion)?, target)))
+            .map(|(lines, target)| {
+                pick(snapshot, target, &[Role::Other, Role::Edit], |_| {
+                    Operation::Scroll { lines }
+                })
+            }),
+    )
+}
+
+/// `down|up [<n> [line|lines]]` as signed lines.
+fn scroll_lines(motion: &str) -> Option<i32> {
     let mut words = motion.split_whitespace().map(str::to_ascii_lowercase);
     let sign = match words.next().as_deref() {
         Some("down") => 1,
         Some("up") => -1,
-        _ => return Resolution::Unmatched,
+        _ => return None,
     };
     let lines = match words.next() {
         None => DEFAULT_SCROLL_LINES,
-        Some(count) => match count.parse::<i32>() {
-            Ok(count) if (1..=1000).contains(&count) => count,
-            _ => return Resolution::Unmatched,
-        },
+        Some(count) => count
+            .parse::<i32>()
+            .ok()
+            .filter(|count| (1..=1000).contains(count))?,
     };
-    if !matches!(words.next().as_deref(), None | Some("line" | "lines")) || words.next().is_some() {
-        return Resolution::Unmatched;
-    }
-    pick(snapshot, target, &[Role::Other, Role::Edit], |_| {
-        Operation::Scroll {
-            lines: sign * lines,
-        }
-    })
+    (matches!(words.next().as_deref(), None | Some("line" | "lines")) && words.next().is_none())
+        .then_some(sign * lines)
 }
