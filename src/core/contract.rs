@@ -24,3 +24,20 @@ pub struct Engine<'a> {
     pub actions: &'a mut dyn ActionExecutor,
     pub verifier: &'a mut dyn Verifier,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkillStop {
+    /// The step's anchor or parameter is missing, duplicated, or the tree is unreadable.
+    Unresolved,
+    PostconditionFailed,
+    NeedsConfirmation(Impact),
+    Blocked,
+    ActionFailed(ActionError),
+    Unverified,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkillOutcome {
+    Completed,
+    Stopped { step: usize, reason: SkillStop },
+}
