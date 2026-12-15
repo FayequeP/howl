@@ -55,13 +55,19 @@ impl Snapshot {
 pub struct Prompt {
     pub system: String,
     pub user: String,
+    /// GBNF that every reply to this prompt fits, with `control` narrowed to
+    /// this turn's ids. A model that can constrain its output, such as a
+    /// local llama.cpp server, should use it; others may ignore it, since the
+    /// parser checks every line anyway.
+    pub grammar: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelError(pub String);
 
 /// A model that streams text. Nothing else about it is assumed: no tools, no
-/// JSON mode, no grammar. Dropping the stream cancels the reply.
+/// JSON mode, and the grammar in the prompt is optional to honour. Dropping
+/// the stream cancels the reply.
 pub trait Model {
     fn reply<'a>(
         &'a mut self,
