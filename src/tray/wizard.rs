@@ -95,9 +95,9 @@ impl WizardStep {
                 "Nothing leaves your PC unless you switch on a cloud model."
             ),
             Self::TryIt => concat!(
-                "1. Click the app you want to use.\r\n",
-                "2. Press Ctrl+Alt+Space and type: click Start\r\n",
-                "3. Press Enter. The wolf outlines the button for one second, then clicks it.\r\n\r\n",
+                "1. Open Notepad.\r\n",
+                "2. Press Ctrl+Alt+Space and type: click File\r\n",
+                "3. Press Enter. The wolf outlines the File menu for one second, then opens it.\r\n\r\n",
                 "Once voice is set up, hold Ctrl+Alt+Space and say it instead."
             ),
             Self::QuickGuide => concat!(
@@ -358,7 +358,7 @@ impl WizardState {
                     .into()
             }
             WizardStep::TryIt => {
-                "No Start button in that app? Use the name of any button you can see.".into()
+                "In any app, the name of a button or menu you can see works the same way.".into()
             }
             WizardStep::QuickGuide => {
                 "Tip: you can reopen this guide or set up voice anytime from the Zipline tray menu."
@@ -578,7 +578,7 @@ mod tests {
         );
         let try_it = WizardStep::TryIt.body();
         assert!(
-            try_it.contains("Press Ctrl+Alt+Space and type: click Start"),
+            try_it.contains("Press Ctrl+Alt+Space and type: click File"),
             "{try_it}"
         );
         assert!(try_it.contains("one second"), "{try_it}");
