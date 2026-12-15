@@ -339,10 +339,7 @@ fn resolve_type(snapshot: &Snapshot, rest: &str) -> Resolution {
     if let Some((text, field)) = split_keyword(rest, &[" into ", " in "], Occurrence::Last)
         && !field.is_empty()
     {
-        match set_value(snapshot, field, text) {
-            Resolution::Unmatched => {}
-            resolution => return resolution,
-        }
+        return set_value(snapshot, field, text);
     }
     if rest.is_empty() {
         return Resolution::Unmatched;

@@ -129,12 +129,20 @@ fn typing_sets_named_or_single_edit_fields_and_keeps_text_case() {
     let mut single = dialog();
     single.elements.retain(|element| element.name != "Search");
     assert_eq!(
-        action("type hello in there", &single),
-        (
-            3,
-            Operation::SetValue("hello in there".into()),
-            Impact::Routine
-        ),
+        action("type Hello!", &single),
+        (3, Operation::SetValue("Hello!".into()), Impact::Routine),
+    );
+    assert_eq!(
+        action("type \"hello in there\"", &single).1,
+        Operation::SetValue("hello in there".into()),
+    );
+    assert_eq!(
+        Grammar.resolve("type \"Hi\" into Search", &single),
+        Resolution::Unmatched
+    );
+    assert_eq!(
+        Grammar.resolve("type hello in there", &single),
+        Resolution::Unmatched
     );
 }
 
