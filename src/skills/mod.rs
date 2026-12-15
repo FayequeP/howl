@@ -261,6 +261,7 @@ fn encode_operation(operation: &Operation) -> String {
         Operation::Toggle => "toggle".into(),
         Operation::Select => "select".into(),
         Operation::Scroll { lines } => format!("scroll\t{lines}"),
+        Operation::Explorer(_) => "unsupported".into(),
     }
 }
 

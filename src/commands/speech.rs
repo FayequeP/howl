@@ -136,7 +136,7 @@ pub(super) fn resolve_spoken_detailed<'s>(
     DetailedResolution::Unmatched
 }
 
-fn clean_start(mut clause: &str) -> &str {
+pub(super) fn clean_start(mut clause: &str) -> &str {
     loop {
         clause = clause.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
         let Some((word, rest)) = split_verb(clause) else {
@@ -227,13 +227,33 @@ fn is_payload(verb: &str) -> bool {
     TYPE_VERBS.contains(&verb) || matches!(verb, "ty" | "append" | "set" | "search")
 }
 
+fn is_explorer_verb(verb: &str) -> bool {
+    matches!(verb, "create" | "rename" | "move")
+}
+
 /// Select the next clause from the current snapshot, without splitting an
 /// exact target name at a bare "and" or looking inside quotes.
 /// A bare "and" in dictation or a search query remains literal; say "then"
 /// or "and then" to follow those clauses with another command.
 pub fn next_clause<'a>(transcript: &'a str, snapshot: &Snapshot) -> (&'a str, &'a str) {
+    split_clause(transcript, snapshot, false)
+}
+
+pub(crate) fn next_desktop_clause<'a>(
+    transcript: &'a str,
+    snapshot: &Snapshot,
+) -> (&'a str, &'a str) {
+    split_clause(transcript, snapshot, true)
+}
+
+fn split_clause<'a>(
+    transcript: &'a str,
+    snapshot: &Snapshot,
+    explorer: bool,
+) -> (&'a str, &'a str) {
     let transcript = transcript.trim();
-    let payload = spoken_verb(clean_start(transcript)).is_some_and(|(verb, _)| is_payload(&verb));
+    let payload = spoken_verb(clean_start(transcript))
+        .is_some_and(|(verb, _)| is_payload(&verb) || (explorer && is_explorer_verb(&verb)));
     let mut split = None;
     let mut quote = None;
     let mut start = true;
@@ -262,7 +282,7 @@ pub fn next_clause<'a>(transcript: &'a str, snapshot: &Snapshot) -> (&'a str, &'
         let Some((explicit, tail)) = conjunction(word, tail) else {
             continue;
         };
-        if (!payload || explicit) && starts_command(tail) {
+        if (!payload || explicit) && starts_command(tail, explorer) {
             let clause = transcript[..index].trim_end_matches([',', ' ']);
             if split.is_none() || exact_target(clause, snapshot) {
                 split = Some((clause, tail));
@@ -305,8 +325,11 @@ fn conjunction<'a>(word: &str, tail: &'a str) -> Option<(bool, &'a str)> {
     }
 }
 
-fn starts_command(mut tail: &str) -> bool {
+fn starts_command(mut tail: &str, explorer: bool) -> bool {
     while let Some((verb, rest)) = spoken_verb(clean_start(tail)) {
+        if explorer && is_explorer_verb(&verb) {
+            return true;
+        }
         if !rest.is_empty()
             && (INVOKE_VERBS.contains(&verb.as_str())
                 || is_payload(&verb)
@@ -452,4 +475,53 @@ fn close_word(a: &str, b: &str) -> bool {
         return a == &b[1..];
     }
     a[1..] == b[1..] || a.len() >= 2 && a[0] == b[1] && a[1] == b[0] && a[2..] == b[2..]
+}
+
+#[cfg(test)]
+mod explorer_clause_tests {
+    use super::*;
+
+    fn desktop_clauses(mut transcript: &str) -> Vec<&str> {
+        let snapshot = Snapshot {
+            version: 1,
+            quality: TreeQuality::Partial,
+            elements: vec![],
+        };
+        let mut clauses = Vec::new();
+        while !transcript.is_empty() {
+            let (clause, tail) = next_desktop_clause(transcript, &snapshot);
+            clauses.push(clause);
+            transcript = tail;
+        }
+        clauses
+    }
+
+    #[test]
+    fn explorer_chain_preserves_then_inside_a_source_name() {
+        assert_eq!(
+            desktop_clauses(
+                "create folder Receipts then rename Notes then Draft to Final then move Final to Receipts"
+            ),
+            [
+                "create folder Receipts",
+                "rename Notes then Draft to Final",
+                "move Final to Receipts"
+            ]
+        );
+    }
+
+    #[test]
+    fn explorer_chain_keeps_an_incomplete_move_out_of_the_rename() {
+        let clauses = desktop_clauses("rename Notes to Final then move Final");
+        assert_eq!(clauses, ["rename Notes to Final", "move Final"]);
+        assert!(super::super::explorer::parse_spoken(clauses[1]).is_none());
+    }
+
+    #[test]
+    fn explorer_chain_recognizes_a_bare_command_before_an_explorer_command() {
+        assert_eq!(
+            desktop_clauses("click Save then back and create folder Receipts"),
+            ["click Save", "back", "create folder Receipts"]
+        );
+    }
 }
