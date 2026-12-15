@@ -12,7 +12,7 @@ use crate::{
     },
 };
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     thread,
     time::{Duration, Instant},
 };
@@ -26,9 +26,10 @@ pub struct CdpBrowser {
     version: u64,
     targets: HashMap<u64, u64>,
     evidence: VecDeque<UiEvent>,
-    pending_requests: HashSet<String>,
+    pending_requests: HashMap<String, String>,
     last_network_activity: Option<Instant>,
     main_frame: Option<String>,
+    main_loader: Option<String>,
     url: Option<String>,
 }
 
@@ -47,9 +48,10 @@ impl CdpBrowser {
             version: 0,
             targets: HashMap::new(),
             evidence: VecDeque::new(),
-            pending_requests: HashSet::new(),
+            pending_requests: HashMap::new(),
             last_network_activity: None,
             main_frame: None,
+            main_loader: None,
             url: None,
         }
     }
@@ -83,6 +85,7 @@ impl CdpBrowser {
         self.session = Some(session);
         if let Some(frame) = tree.get("frameTree").and_then(|tree| tree.get("frame")) {
             self.set_main_frame(frame);
+            self.update_main_loader(frame);
         }
         self.apply_buffered_events();
         Ok(())
@@ -95,6 +98,7 @@ impl CdpBrowser {
         self.pending_requests.clear();
         self.last_network_activity = None;
         self.main_frame = None;
+        self.main_loader = None;
         self.url = None;
     }
 
@@ -156,7 +160,8 @@ impl CdpBrowser {
         match event.get("method").and_then(Json::str) {
             Some("Network.requestWillBeSent") => {
                 if let Some(id) = params.get("requestId").and_then(Json::str) {
-                    self.pending_requests.insert(id.into());
+                    let loader = params.get("loaderId").and_then(Json::str).unwrap_or("");
+                    self.pending_requests.insert(id.into(), loader.into());
                     self.last_network_activity = Some(Instant::now());
                 }
             }
@@ -172,6 +177,7 @@ impl CdpBrowser {
                     && frame.get("parentId").is_none()
                 {
                     self.set_main_frame(frame);
+                    self.update_main_loader(frame);
                     self.targets.clear();
                 }
             }
@@ -194,6 +200,17 @@ impl CdpBrowser {
         if let Some(url) = frame.get("url").and_then(Json::str) {
             let fragment = frame.get("urlFragment").and_then(Json::str).unwrap_or("");
             self.url = Some(format!("{url}{fragment}"));
+        }
+    }
+
+    fn update_main_loader(&mut self, frame: &Json) {
+        if let Some(loader) = frame.get("loaderId").and_then(Json::str)
+            && self.main_loader.as_deref() != Some(loader)
+            && let Some(previous) = self.main_loader.replace(loader.into())
+        {
+            // Chromium may never signal completion for a request abandoned on navigation.
+            self.pending_requests
+                .retain(|_, request_loader| *request_loader != previous);
         }
     }
 
@@ -354,6 +371,7 @@ impl UiReader for CdpBrowser {
                     "textbox" | "searchbox" | "spinbutton" | "TextField" | "TextFieldWithComboBox",
                 ) => Role::Edit,
                 Some("checkbox" | "switch") => Role::Checkbox,
+                Some("StaticText" | "InlineTextBox") => continue,
                 Some(_) => Role::Other,
                 None => {
                     snapshot.quality = TreeQuality::Partial;
