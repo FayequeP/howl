@@ -12,6 +12,7 @@ use crate::{
         Grammar,
         contract::{CommandResolver, Resolution},
         impact_for,
+        speech::{SpeechResolver, clauses},
     },
     core::contract::{SkillOutcome, SkillStop},
     ocr::contract::{OcrReader, Region},
@@ -172,8 +173,17 @@ impl AppSession {
     }
 
     pub fn run_command(&mut self, command: &str, io: &mut dyn UserIo) -> StepReport {
+        self.run_with_resolver(command, &Grammar, io)
+    }
+
+    fn run_with_resolver(
+        &mut self,
+        command: &str,
+        resolver: &dyn CommandResolver,
+        io: &mut dyn UserIo,
+    ) -> StepReport {
         let before = self.driver.snapshot();
-        let (proposal, used_brain) = match Grammar.resolve(command, &before) {
+        let (proposal, used_brain) = match resolver.resolve(command, &before) {
             Resolution::Action(proposal) => (proposal, false),
             Resolution::Ambiguous => {
                 self.show_hint(HintKind::Result, "Ambiguous target; be more specific.");
@@ -305,18 +315,27 @@ impl AppSession {
     pub fn run_one_shot(&mut self, command: &str, io: &mut dyn UserIo) -> ExitCode {
         let report = self.run_command(command, io);
         self.print_report(&report, io);
+        self.finish_one_shot(is_verified(&report))
+    }
+
+    pub fn run_spoken_request(&mut self, transcript: &str, io: &mut dyn UserIo) -> ExitCode {
+        let resolver = SpeechResolver::default();
+        for clause in clauses(transcript) {
+            let report = self.run_with_resolver(clause, &resolver, io);
+            self.print_report(&report, io);
+            if !is_verified(&report) {
+                return self.finish_one_shot(false);
+            }
+        }
+        self.finish_one_shot(true)
+    }
+
+    fn finish_one_shot(&mut self, verified: bool) -> ExitCode {
         self.overlay.hide();
-        match report {
-            StepReport::Completed {
-                verification: Verification::Verified,
-                ..
-            } => ExitCode::SUCCESS,
-            StepReport::Completed {
-                verification: Verification::Unknown,
-                ..
-            } if self.driver.is_simulated() => ExitCode::SUCCESS,
-            _ if self.driver.is_simulated() => ExitCode::SUCCESS,
-            _ => ExitCode::FAILURE,
+        if verified || self.driver.is_simulated() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
         }
     }
 
@@ -912,6 +931,16 @@ impl AppSession {
             }
         }
     }
+}
+
+fn is_verified(report: &StepReport) -> bool {
+    matches!(
+        report,
+        StepReport::Completed {
+            verification: Verification::Verified,
+            ..
+        }
+    )
 }
 
 /// Redacts obvious personal/secret tokens before sending text to an opt-in remote Brain.
