@@ -92,6 +92,7 @@ const EXIT: usize = 105;
 const TALK: usize = 106;
 const SETUP: usize = 107;
 const WINDOW_CLOSED: usize = 108;
+const PROVIDER: usize = 109;
 const WIZ_PRIMARY: usize = 201;
 const WIZ_SECONDARY: usize = 202;
 const WIZ_SETTINGS: usize = 203;
@@ -361,7 +362,7 @@ impl App {
                 WINDOW_EX_STYLE(0),
                 WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
                 [24, 133, 472, 156],
-                0,
+                PROVIDER,
                 fonts.body,
             )?;
             for mode in MODES {
@@ -927,6 +928,7 @@ impl App {
                 SETTINGS => self.open_settings(),
                 SETUP => self.open_wizard(decode_setup_step(param)),
                 SAVE => self.save_settings(),
+                PROVIDER => set_text(self.settings_status, ""),
                 WIZ_PRIMARY => self.wizard_primary_action(),
                 WIZ_SECONDARY => self.wizard_secondary_action(),
                 WIZ_SETTINGS => self.open_mic_settings(),
@@ -1646,13 +1648,10 @@ unsafe extern "system" fn window_proc(
             DM_GETDEFID if GetDlgItem(Some(hwnd), WIZ_NEXT as i32).is_ok() => {
                 return LRESULT(((DC_HASDEFID as isize) << 16) | WIZ_NEXT as isize);
             }
-            WM_COMMAND if (wparam.0 >> 16) == BN_CLICKED as usize => {
-                let _ = PostMessageW(
-                    Some(hwnd),
-                    CONTROL_EVENT,
-                    WPARAM(wparam.0 & 0xffff),
-                    LPARAM(0),
-                );
+            WM_COMMAND => {
+                if let Some(id) = control_notification(wparam) {
+                    let _ = PostMessageW(Some(hwnd), CONTROL_EVENT, WPARAM(id), LPARAM(0));
+                }
             }
             TRAY_CALLBACK => {
                 let _ = PostMessageW(Some(hwnd), TRAY_EVENT, wparam, lparam);
@@ -1707,9 +1706,32 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
+fn control_notification(wparam: WPARAM) -> Option<usize> {
+    let id = wparam.0 & 0xffff;
+    let code = (wparam.0 >> 16) as u32;
+    match (id, code) {
+        (PROVIDER, CBN_SELCHANGE) => Some(id),
+        (id, BN_CLICKED) if id != PROVIDER => Some(id),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_selection_does_not_trigger_save() {
+        let change = (CBN_SELCHANGE as usize) << 16;
+        assert_eq!(
+            control_notification(WPARAM(PROVIDER | change)),
+            Some(PROVIDER)
+        );
+        assert_eq!(control_notification(WPARAM(PROVIDER)), None);
+        assert_eq!(control_notification(WPARAM(SAVE | change)), None);
+        assert_eq!(control_notification(WPARAM(SAVE)), Some(SAVE));
+        assert_eq!(control_notification(WPARAM(WIZ_NEXT)), Some(WIZ_NEXT));
+    }
 
     #[test]
     fn settings_and_wizard_advertise_their_default_buttons() -> Result<()> {
