@@ -32,6 +32,11 @@ Notepad window in the foreground. It leaves Notepad open without saving.
 timeout, even if the change is visible. Notepad versions that redirect launches
 to a different process are not supported by this demo.
 
+Run the offline fixture benchmark with `cargo run --release --locked --bin
+zipline-bench -- --iterations 20`. Use `--format json` for individual step
+samples or `--output PATH` to save a report. See [the first baseline](benchmarks/RESULTS.md)
+for timing and memory methodology and Freefall availability.
+
 ## Module ownership
 
 Each runtime module owns its directory, its `contract.rs`, and its adapters.
@@ -53,6 +58,7 @@ through traits. Host-wide wiring lives in `src/main.rs`.
 | Voice | `src/voice/` | CPU-only push-to-talk transcription via `VoiceInput`. |
 | Overlay | `src/overlay/` | Non-blocking progress, confirmation, and result hints via `Overlay`. |
 | Safety | `src/safety/` | Require confirmation for send, delete, pay, permissions, installers, and unknown effects; veto admin/UAC and audit decisions via `SafetyGate`. |
+| Benchmarks | `src/bench/`, `benchmarks/RESULTS.md` | Time and report verification, latency, and working set across five offline Windows task fixtures, with optional Freefall comparison. |
 | Distribution | `packaging/` | Own MSIX packaging and Store signing; no runtime interface. |
 
 The demo wires only the deterministic path. Skills, OCR, browser, voice and
@@ -72,7 +78,8 @@ match does not call a model. Future cloud providers must be opt-in with a privac
 warning and minimized, redacted inputs. Local CPU models are optional, not part
 of the 4 GB baseline.
 Optional ChatGPT plan usage and BYOK are future brain adapters, not prerequisites.
-The plan's latency, memory, and minimum-spec targets have not been measured.
+The fixture benchmark does not validate the plan's desktop latency, memory,
+or minimum-spec targets.
 
 The demo appends safety decisions to `zipline-audit.log` in the working directory.
 `AuditedPolicy::open` accepts a caller-chosen trusted local path. Each record

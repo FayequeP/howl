@@ -1,6 +1,7 @@
 #![deny(unsafe_code)]
 
 pub mod actions;
+pub mod bench;
 pub mod brain;
 pub mod browser;
 pub mod commands;
