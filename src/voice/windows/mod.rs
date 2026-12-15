@@ -192,6 +192,9 @@ pub fn listen_until_released(
     mut on_started: impl FnMut(),
     mut on_partial: impl FnMut(&str),
 ) -> Result<Option<String>, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
     let mic_status = probe_microphone();
     if !mic_status.is_ready() {
         return Err(format!(
@@ -202,6 +205,9 @@ pub fn listen_until_released(
     }
     let decoder = Vosk::load(dll, model)
         .map_err(|err| format!("Could not load the offline voice engine: {err}"))?;
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
     let mic =
         Microphone::new().map_err(|_| "Could not open the Windows microphone.".to_string())?;
     let event = mic.event();
