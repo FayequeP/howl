@@ -189,6 +189,7 @@ pub fn listen_until_released(
     model: &Path,
     release: &AtomicBool,
     cancel: &AtomicBool,
+    mut on_started: impl FnMut(),
     mut on_partial: impl FnMut(&str),
 ) -> Result<Option<String>, String> {
     let mic_status = probe_microphone();
@@ -208,6 +209,7 @@ pub fn listen_until_released(
     voice
         .press_to_talk()
         .map_err(|_| "Could not start listening on your microphone.".to_string())?;
+    on_started();
     let deadline = Instant::now() + Duration::from_secs(MAX_SECONDS);
 
     loop {
