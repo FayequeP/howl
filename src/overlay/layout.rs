@@ -53,14 +53,25 @@ pub(super) fn layout(
         let left = rect.left.clamp(area.left, area.right - width);
         let above = rect.top.saturating_sub(height + GAP);
         let below = rect.bottom.saturating_add(GAP).max(area.top);
-        let top = if (area.top..=area.bottom - height).contains(&above) {
-            above
+        if (area.top..=area.bottom - height).contains(&above) {
+            (left, above)
         } else if below <= area.bottom - height {
-            below
+            (left, below)
         } else {
-            fallback_top
-        };
-        (left, top)
+            let right = rect.right.saturating_add(GAP).max(area.left);
+            let left_side = rect
+                .left
+                .saturating_sub(width + GAP)
+                .min(area.right - width);
+            let top = rect.top.clamp(area.top, area.bottom - height);
+            if right <= area.right - width {
+                (right, top)
+            } else if left_side >= area.left {
+                (left_side, top)
+            } else {
+                (left, fallback_top)
+            }
+        }
     });
     let label = TargetRect {
         left,
@@ -106,6 +117,19 @@ mod tests {
         assert_eq!(layout.target, Some(rect(-800, 0, -650, 20)));
         assert_eq!(layout.label, rect(-800, 28, -460, 66));
         assert_eq!(layout.window, rect(-800, 0, -460, 66));
+    }
+
+    #[test]
+    fn tall_targets_prefer_the_right_side_then_the_left() {
+        let desktop = rect(0, 0, 1200, 600);
+        for (target, expected_label) in [
+            (rect(400, 10, 700, 590), rect(708, 10, 1048, 48)),
+            (rect(700, 10, 1000, 590), rect(352, 10, 692, 48)),
+        ] {
+            let layout = layout(Some(target), desktop, desktop).unwrap();
+            assert_eq!(layout.label, expected_label);
+            assert_eq!(layout.label.intersection(target), None);
+        }
     }
 
     #[test]
