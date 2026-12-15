@@ -155,7 +155,7 @@ impl ProviderBrain {
             ProviderConfig::ChatGpt { account, model } => {
                 let signin = ChatGptSignIn::with_agent(self.credentials.clone(), agent.clone());
                 let token = signin.access_token(account)?;
-                siwc::infer(agent, &token, model, &prompt, OUTPUT_TOKENS)?
+                siwc::infer(agent, &token, model, &prompt)?
             }
         };
         parse_action(&text, elements)
