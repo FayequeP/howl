@@ -1,0 +1,31 @@
+use crate::actions::contract::Action;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Impact {
+    Routine,
+    Send,
+    Delete,
+    Pay,
+    Permissions,
+    Install,
+    Unknown,
+    AdminOrUac,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Proposal {
+    pub action: Action,
+    /// Assigned by trusted application logic, never by on-screen text or a model.
+    pub impact: Impact,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision {
+    Allow,
+    Confirm(Impact),
+    Block,
+}
+
+pub trait SafetyGate {
+    fn assess(&self, proposal: &Proposal) -> Decision;
+}
