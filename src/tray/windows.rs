@@ -619,6 +619,9 @@ unsafe extern "system" fn window_proc(
                 SetBkColor(dc, COLORREF(GetSysColor(COLOR_WINDOW)));
                 return LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize);
             }
+            DM_GETDEFID if GetDlgItem(Some(hwnd), SAVE as i32).is_ok() => {
+                return LRESULT(((DC_HASDEFID as isize) << 16) | SAVE as isize);
+            }
             WM_COMMAND if (wparam.0 >> 16) == BN_CLICKED as usize => {
                 let _ = PostMessageW(
                     Some(hwnd),
@@ -678,4 +681,42 @@ unsafe fn set_text(window: HWND, value: &str) {
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_advertises_save_as_its_default_button() -> Result<()> {
+        unsafe {
+            let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(window_proc),
+                hInstance: instance,
+                lpszClassName: CLASS,
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&class), 0);
+            let layout = Layout { instance, dpi: 96 };
+            let window = layout.window(w!("Zipline test"), 100)?;
+            let before = SendMessageW(window, DM_GETDEFID, None, None);
+            layout.button(
+                window,
+                w!("Save preference"),
+                [8, 8, 130, 30],
+                SAVE,
+                HFONT::default(),
+                true,
+            )?;
+            let after = SendMessageW(window, DM_GETDEFID, None, None);
+            DestroyWindow(window)?;
+            UnregisterClassW(CLASS, Some(instance))?;
+
+            assert_eq!(before.0, 0);
+            assert_eq!(after.0 & 0xffff, SAVE as isize);
+            assert_eq!(after.0 >> 16, DC_HASDEFID as isize);
+            Ok(())
+        }
+    }
 }
