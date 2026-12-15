@@ -67,6 +67,12 @@ function New-NoisyWave([string]$Clean, [string]$Output) {
         '-c:a', 'pcm_s16le', $Output)
 }
 
+$previousEnvironment = @{
+    ZIPLINE_VOICE_CASES = $env:ZIPLINE_VOICE_CASES
+    ZIPLINE_VOICE_REPORT = $env:ZIPLINE_VOICE_REPORT
+    VOSK_DLL = $env:VOSK_DLL
+    VOSK_MODEL = $env:VOSK_MODEL
+}
 Push-Location $repo
 try {
     Import-VoiceAudioDevices $cache
@@ -161,5 +167,8 @@ try {
     if (!(Test-Path -LiteralPath $report)) { Write-StatusReport 'error' "$_" }
     throw
 } finally {
+    foreach ($name in $previousEnvironment.Keys) {
+        [Environment]::SetEnvironmentVariable($name, $previousEnvironment[$name], 'Process')
+    }
     Pop-Location
 }
