@@ -585,12 +585,6 @@ impl AppSession {
                 return;
             }
         };
-        if matches!(spec, TargetSpec::Chrome { .. } | TargetSpec::Edge { .. })
-            && matches!(self.driver.label(), "chrome" | "edge")
-        {
-            // Release the previous browser process and profile lock before launching a new one.
-            self.driver = default_fixture_driver();
-        }
         match connect_target(&spec) {
             Ok(driver) => {
                 let label = driver.label().to_string();
