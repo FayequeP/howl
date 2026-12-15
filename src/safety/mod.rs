@@ -75,9 +75,10 @@ fn only_confirms(name: &str) -> bool {
     AGREEING.contains(&words.join(" ").as_str())
 }
 
-/// The gravest impact named by the window's text (its title, labels and messages, not
-/// its other controls, which are separate actions), or Pay when that text shows an
-/// amount of money. A window that could not be read in full asks.
+/// The gravest impact named by the window's text (its title, labels and messages,
+/// including a message shown in a read-only edit box, but not its buttons and
+/// checkboxes, which are separate actions), or Pay when that text shows an amount of
+/// money. A window that could not be read in full asks.
 fn window_impact(snapshot: &Snapshot, target: ElementRef) -> Impact {
     if snapshot.quality != TreeQuality::Usable {
         return Impact::Unknown;
@@ -98,18 +99,231 @@ fn window_impact(snapshot: &Snapshot, target: ElementRef) -> Impact {
     snapshot
         .elements
         .iter()
-        .filter(|element| element.reference != target && element.role == Role::Other)
+        .filter(|element| {
+            element.reference != target && matches!(element.role, Role::Other | Role::Edit)
+        })
         .flat_map(|element| {
-            std::iter::once(named_impact(&element.name))
-                .chain(shows_money(&element.name).then_some(Impact::Pay))
+            [
+                named_impact(&element.name),
+                worded_impact(&element.name),
+                if shows_money(&element.name) {
+                    Impact::Pay
+                } else {
+                    Impact::Routine
+                },
+            ]
         })
         .min_by_key(|&impact| rank(impact))
         .filter(|&impact| rank(impact) != usize::MAX)
         .unwrap_or(Impact::Routine)
 }
 
-/// A currency sign next to a number, such as "$4.99", "€ 20" or "15 £".
+/// What a message in a window is about. A message says "will be permanently deleted"
+/// or "Do you want to replace it?", not "Delete", so every form of each word counts.
+fn worded_impact(text: &str) -> Impact {
+    const WORDS: &[(Impact, &[&str])] = &[
+        (
+            Impact::Install,
+            &[
+                "install",
+                "installs",
+                "installed",
+                "installing",
+                "installation",
+                "installer",
+                "uninstall",
+                "uninstalls",
+                "uninstalled",
+                "uninstalling",
+            ],
+        ),
+        (
+            Impact::Pay,
+            &[
+                "pay",
+                "pays",
+                "paid",
+                "paying",
+                "payment",
+                "payments",
+                "buy",
+                "buys",
+                "buying",
+                "bought",
+                "purchase",
+                "purchases",
+                "purchased",
+                "purchasing",
+                "checkout",
+                "ordered",
+                "ordering",
+                "subscribe",
+                "subscribes",
+                "subscribed",
+                "subscribing",
+                "subscription",
+                "donate",
+                "donated",
+                "donating",
+                "donation",
+                "charge",
+                "charges",
+                "charged",
+                "charging",
+                "billed",
+                "billing",
+            ],
+        ),
+        (
+            Impact::Delete,
+            &[
+                "delete",
+                "deletes",
+                "deleted",
+                "deleting",
+                "deletion",
+                "remove",
+                "removes",
+                "removed",
+                "removing",
+                "removal",
+                "erase",
+                "erases",
+                "erased",
+                "erasing",
+                "discard",
+                "discards",
+                "discarded",
+                "discarding",
+                "emptied",
+                "emptying",
+                "wipe",
+                "wipes",
+                "wiped",
+                "wiping",
+                "resetting",
+                "overwrite",
+                "overwrites",
+                "overwrote",
+                "overwritten",
+                "overwriting",
+                "replace",
+                "replaces",
+                "replaced",
+                "replacing",
+                "permanently",
+                "undone",
+                "destroy",
+                "destroyed",
+                "purge",
+                "purged",
+                "trash",
+                "trashed",
+                "recycle",
+            ],
+        ),
+        (
+            Impact::Send,
+            &[
+                "send",
+                "sends",
+                "sent",
+                "sending",
+                "posted",
+                "posting",
+                "publish",
+                "publishes",
+                "published",
+                "publishing",
+                "shared",
+                "sharing",
+                "submit",
+                "submits",
+                "submitted",
+                "submitting",
+                "submission",
+                "replied",
+                "replying",
+                "forwarded",
+                "forwarding",
+                "upload",
+                "uploads",
+                "uploaded",
+                "uploading",
+                "recipient",
+                "recipients",
+            ],
+        ),
+        (
+            Impact::Permissions,
+            &[
+                "allows",
+                "allowed",
+                "allowing",
+                "grants",
+                "granted",
+                "granting",
+                "permission",
+                "permissions",
+                "authorize",
+                "authorized",
+                "authorizing",
+                "authorise",
+                "authorised",
+                "authorization",
+                "accepted",
+                "accepting",
+                "trusted",
+            ],
+        ),
+    ];
+    let text = normalize_name(text);
+    let words: Vec<&str> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    WORDS
+        .iter()
+        .find(|(_, forms)| words.iter().any(|word| forms.contains(word)))
+        .map_or(Impact::Routine, |&(impact, _)| impact)
+}
+
+/// A currency sign or code next to a number, such as "$4.99", "€ 20", "15 £",
+/// "499 INR" or "USD4.99".
 fn shows_money(text: &str) -> bool {
+    const CODES: &[&str] = &[
+        "usd", "eur", "gbp", "inr", "rs", "jpy", "cny", "rmb", "aud", "cad", "chf", "sek", "nok",
+        "dkk", "pln", "brl", "mxn", "rub", "krw", "zar", "sgd", "hkd", "nzd", "aed", "sar",
+    ];
+    let tokens: Vec<String> = text
+        .split_whitespace()
+        .map(|token| {
+            token
+                .trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+        })
+        .collect();
+    let numeric = |token: &str| token.starts_with(|c: char| c.is_ascii_digit());
+    let coded = tokens.iter().enumerate().any(|(i, token)| {
+        let beside = |at: Option<usize>| {
+            at.and_then(|at| tokens.get(at))
+                .is_some_and(|token| numeric(token))
+        };
+        CODES.iter().any(|code| {
+            (token == code && (beside(i.checked_sub(1)) || beside(Some(i + 1))))
+                || token
+                    .strip_prefix(code)
+                    .is_some_and(|rest| numeric(rest.trim_start_matches('.')))
+                || token.strip_suffix(code).is_some_and(|rest| {
+                    rest.ends_with(|c: char| c.is_ascii_digit()) && numeric(rest)
+                })
+        })
+    });
+    coded || shows_currency_sign(text)
+}
+
+/// A currency sign next to a number, such as "$4.99", "€ 20" or "15 £".
+fn shows_currency_sign(text: &str) -> bool {
     const SIGNS: &[char] = &['$', '€', '£', '¥', '₹', '₩', '₽', '₺', '₫', '₪'];
     let chars: Vec<char> = text.chars().collect();
     let digit = |at: Option<usize>| {
@@ -330,6 +544,94 @@ mod tests {
     }
 
     #[test]
+    fn a_plain_button_asks_for_everyday_wording_of_a_risk() {
+        for (message, button, impact) in [
+            (
+                "This item will be permanently deleted.",
+                "OK",
+                Impact::Delete,
+            ),
+            (
+                "3 drafts will be permanently deleted.",
+                "Yes",
+                Impact::Delete,
+            ),
+            (
+                "Your message will be sent to 40 recipients.",
+                "Continue",
+                Impact::Send,
+            ),
+            (
+                "Deleting this conversation cannot be undone.",
+                "Confirm",
+                Impact::Delete,
+            ),
+            ("Confirm payment of 499 INR", "OK", Impact::Pay),
+            (
+                "Your payment will be processed now.",
+                "Continue",
+                Impact::Pay,
+            ),
+            ("Your card will be charged 4.99 USD.", "OK", Impact::Pay),
+            ("Total: USD4.99", "Proceed", Impact::Pay),
+            ("The driver will be installed", "Yes", Impact::Install),
+            (
+                "This app wants to change permissions.",
+                "OK",
+                Impact::Permissions,
+            ),
+            (
+                "draft.txt already exists. Do you want to replace it?",
+                "Yes",
+                Impact::Delete,
+            ),
+            ("The old copy will be overwritten.", "OK", Impact::Delete),
+            (
+                "Are you sure you want to move this file to the Recycle Bin?",
+                "Yes",
+                Impact::Delete,
+            ),
+        ] {
+            let window = dialog(
+                TreeQuality::Usable,
+                &[
+                    (Role::Other, "Zipline test"),
+                    (Role::Other, message),
+                    (Role::Button, button),
+                    (Role::Button, "Cancel"),
+                ],
+            );
+            assert_eq!(
+                click(&window, button),
+                Decision::Confirm(impact),
+                "{message}"
+            );
+        }
+
+        let in_edit_box = dialog(
+            TreeQuality::Usable,
+            &[
+                (Role::Edit, "Sending to all 240 recipients. Proceed?"),
+                (Role::Button, "OK"),
+            ],
+        );
+        assert_eq!(click(&in_edit_box, "OK"), Decision::Confirm(Impact::Send));
+
+        for message in [
+            "The report was saved.",
+            "Try 3 more times.",
+            "Version 2 is ready.",
+            "Settings updated.",
+        ] {
+            let window = dialog(
+                TreeQuality::Usable,
+                &[(Role::Other, message), (Role::Button, "OK")],
+            );
+            assert_eq!(click(&window, "OK"), Decision::Allow, "{message}");
+        }
+    }
+
+    #[test]
     fn a_named_button_keeps_its_own_risk_whatever_else_the_window_says() {
         let form = dialog(
             TreeQuality::Usable,
@@ -348,10 +650,30 @@ mod tests {
 
     #[test]
     fn money_is_a_currency_sign_next_to_a_number() {
-        for text in ["$4.99", "Total: € 20", "15 £ per month", "₹1,499"] {
+        for text in [
+            "$4.99",
+            "Total: € 20",
+            "15 £ per month",
+            "₹1,499",
+            "499 INR",
+            "charged 4.99 USD.",
+            "USD4.99",
+            "4.99EUR",
+            "Rs. 499",
+            "Rs.499",
+        ] {
             assert!(shows_money(text), "{text}");
         }
-        for text in ["$HOME", "Save 20%", "Q3 results", "US$ rates", "€  5"] {
+        for text in [
+            "$HOME",
+            "Save 20%",
+            "Q3 results",
+            "US$ rates",
+            "€  5",
+            "Try 3 more times",
+            "users 12",
+            "EUR rates",
+        ] {
             assert!(!shows_money(text), "{text}");
         }
     }
