@@ -1075,6 +1075,9 @@ impl App {
                 return;
             };
             let reinstall = self.wizard.borrow().voice_ready();
+            if let Some(worker) = &self.voice {
+                worker.unload();
+            }
             {
                 let mut wiz = self.wizard.borrow_mut();
                 wiz.download = VoiceDownloadState::Downloading(DownloadProgress {

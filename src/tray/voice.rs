@@ -7,6 +7,7 @@ use std::{
         mpsc::{self, Receiver, Sender, TryRecvError},
     },
     thread,
+    time::Duration,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SPACE,
@@ -20,8 +21,13 @@ pub(super) struct Update {
     pub detail: Option<String>,
 }
 
+enum Request {
+    Start,
+    Unload(mpsc::SyncSender<()>),
+}
+
 pub(super) struct Worker {
-    start: Sender<()>,
+    start: Sender<Request>,
     updates: Receiver<Update>,
     stopping: Arc<AtomicBool>,
 }
@@ -43,7 +49,14 @@ impl Worker {
     }
 
     pub fn start(&self) -> bool {
-        self.start.send(()).is_ok()
+        self.start.send(Request::Start).is_ok()
+    }
+
+    pub fn unload(&self) {
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        if self.start.send(Request::Unload(done_tx)).is_ok() {
+            let _ = done_rx.recv_timeout(Duration::from_secs(2));
+        }
     }
 
     pub fn update(&self) -> Result<Update, TryRecvError> {
@@ -92,10 +105,18 @@ fn shortcut_held() -> bool {
         .all(|key| unsafe { GetAsyncKeyState(key.0.into()) }.is_negative())
 }
 
-fn work(requests: Receiver<()>, updates: Sender<Update>, stopping: &AtomicBool) {
+fn work(requests: Receiver<Request>, updates: Sender<Update>, stopping: &AtomicBool) {
     let mut voice = None;
     let post = |event, detail| updates.send(Update { event, detail });
-    while requests.recv().is_ok() && !stopping.load(Ordering::Relaxed) {
+    while let Ok(request) = requests.recv() {
+        if stopping.load(Ordering::Relaxed) {
+            break;
+        }
+        if let Request::Unload(done) = request {
+            voice = None;
+            let _ = done.send(());
+            continue;
+        }
         if voice.is_none() {
             voice = load();
         }
