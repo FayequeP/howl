@@ -216,14 +216,14 @@ fn split_keyword<'a>(
         });
     }
     let lower = text.to_ascii_lowercase();
-    let mut matches = keywords
+    let matches = keywords
         .iter()
         .flat_map(|keyword| {
             lower
                 .match_indices(keyword)
                 .map(move |(index, _)| (index, keyword.len()))
         })
-        .filter(|(index, _)| text[..*index].matches('"').count() % 2 == 0);
+        .filter(|(index, _)| text[..*index].matches('"').count().is_multiple_of(2));
     match occurrence {
         Occurrence::First => matches.min_by_key(|(index, _)| *index),
         Occurrence::Last => matches.max_by_key(|(index, _)| *index),
