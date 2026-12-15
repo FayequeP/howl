@@ -1,0 +1,763 @@
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
+    sync::{Arc, Mutex},
+    thread,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use serde_json::{Value, json};
+
+use super::*;
+use crate::brain::siwc;
+use crate::planner::{
+    Boundaries, Clock, Limits, Outcome, Stuck, Task,
+    fakes::{FakeClock, FakeScreen, ScriptedApprover, trace},
+};
+
+#[derive(Clone, Debug)]
+struct Seen {
+    line: String,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+impl Seen {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.body).unwrap()
+    }
+}
+
+/// A one-thread HTTP server on loopback that answers each connection with
+/// the next canned response and records what it was sent.
+struct FakeServer {
+    url: String,
+    seen: Arc<Mutex<Vec<Seen>>>,
+}
+
+impl FakeServer {
+    fn new(responses: Vec<String>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        thread::spawn(move || {
+            for response in responses {
+                let Ok((stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut headers = Vec::new();
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    let header = header.trim_end();
+                    if header.is_empty() {
+                        break;
+                    }
+                    let (key, value) = header.split_once(':').unwrap();
+                    headers.push((key.trim().to_owned(), value.trim().to_owned()));
+                }
+                let length = headers
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case("content-length"))
+                    .map_or(0, |(_, value)| value.parse().unwrap());
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                log.lock().unwrap().push(Seen {
+                    line: line.trim_end().to_owned(),
+                    headers,
+                    body: String::from_utf8(body).unwrap(),
+                });
+                let mut stream = reader.into_inner();
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        Self { url, seen }
+    }
+
+    fn seen(&self) -> Vec<Seen> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+fn http(status: &str, content_type: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn sse(events: &[Value]) -> String {
+    let body: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+    http("200 OK", "text/event-stream", &body)
+}
+
+fn error(status: &str, body: Value) -> String {
+    http(status, "application/json", &body.to_string())
+}
+
+fn closed_port_url() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    url
+}
+
+fn prompt() -> Prompt {
+    Prompt {
+        system: "SYSTEM RULES".into(),
+        user: "Instruction 1: save the note".into(),
+    }
+}
+
+/// Collects a whole reply: the text and the failure that ended it, if any.
+fn collect(model: &mut PlannerModel) -> (String, Option<ModelFailure>) {
+    let mut text = String::new();
+    let mut error = None;
+    for item in model.reply(&prompt()) {
+        match item {
+            Ok(chunk) => text.push_str(&chunk),
+            Err(e) => {
+                assert!(error.is_none(), "a reply ends at its first error");
+                error = Some(e);
+            }
+        }
+    }
+    let failure = model.last_failure();
+    assert_eq!(
+        error.map(|ModelError(text)| text),
+        failure.map(|f| ModelError::from(f).0)
+    );
+    (text, failure)
+}
+
+fn chat_chunk(text: &str) -> Value {
+    json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":null}]})
+}
+
+fn chat_stop() -> Value {
+    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})
+}
+
+fn compatible(url: &str, credentials: &CredentialStore) -> PlannerModel {
+    open(
+        &ModelSettings::OpenAiCompatible {
+            base_url: url.into(),
+            model: "test-model".into(),
+        },
+        credentials.clone(),
+    )
+    .unwrap()
+    .unwrap()
+}
+
+fn keyed(url: &str) -> (PlannerModel, CredentialStore) {
+    let credentials = CredentialStore::default();
+    save_api_key(
+        &credentials,
+        KeyProvider::OpenAiCompatible,
+        url,
+        "sk-test-secret",
+    )
+    .unwrap();
+    (compatible(url, &credentials), credentials)
+}
+
+#[test]
+fn every_failure_has_plain_words_and_reaches_the_planner_without_a_double_stop() {
+    use ModelFailure::*;
+    for failure in [
+        NotSignedIn,
+        SignInExpired,
+        NoPlanPermission,
+        MissingKey,
+        WrongKey,
+        Quota,
+        Network,
+        Unreachable,
+        Refused,
+        ModelNotFound,
+        ServiceError,
+        BadReply,
+        CutOff,
+        InvalidSettings,
+        CredentialStore,
+    ] {
+        let text = failure.message();
+        assert!(text.ends_with('.') && text.len() < 140, "{text}");
+        assert!(!text.contains("HTTP") && !text.contains("40"), "{text}");
+        let shown = Stuck::Model(ModelError::from(failure).0).to_string();
+        assert!(shown.ends_with('.') && !shown.ends_with(".."), "{shown}");
+    }
+}
+
+#[test]
+fn off_builds_nothing_and_the_default_is_off() {
+    assert_eq!(ModelSettings::default(), ModelSettings::Off);
+    assert!(
+        open(&ModelSettings::Off, CredentialStore::default())
+            .unwrap()
+            .is_none()
+    );
+    assert!(!ModelSettings::Off.is_remote());
+    assert_eq!(
+        privacy_notice(&ModelSettings::Off),
+        "No model is on. Nothing is sent anywhere."
+    );
+}
+
+#[test]
+fn openai_compatible_streams_text_and_sends_the_key_only_in_its_header() {
+    let server = FakeServer::new(vec![sse(&[
+        chat_chunk("{\"done\":"),
+        chat_chunk("\"Saved.\"}"),
+        chat_stop(),
+    ])]);
+    let (mut model, _) = keyed(&server.url);
+    assert!(!model.is_remote());
+    assert_eq!(collect(&mut model), ("{\"done\":\"Saved.\"}".into(), None));
+    let seen = &server.seen()[0];
+    assert_eq!(seen.line, "POST /v1/chat/completions HTTP/1.1");
+    assert_eq!(seen.header("authorization"), Some("Bearer sk-test-secret"));
+    assert!(!seen.body.contains("sk-test-secret"));
+    assert_eq!(
+        seen.json(),
+        json!({
+            "model": "test-model",
+            "messages": [
+                {"role": "system", "content": "SYSTEM RULES"},
+                {"role": "user", "content": "Instruction 1: save the note"},
+            ],
+            "stream": true,
+        })
+    );
+}
+
+#[test]
+fn openai_compatible_done_marker_and_custom_path_are_honoured() {
+    let server = FakeServer::new(vec![http(
+        "200 OK",
+        "text/event-stream",
+        &format!("data: {}\n\ndata: [DONE]\n\n", chat_chunk("hi")),
+    )]);
+    let base = format!("{}/openai/v1/", server.url);
+    let (mut model, _) = keyed(&base);
+    assert_eq!(collect(&mut model), ("hi".into(), None));
+    assert_eq!(
+        server.seen()[0].line,
+        "POST /openai/v1/chat/completions HTTP/1.1"
+    );
+}
+
+#[test]
+fn openai_compatible_maps_each_error_to_a_typed_failure() {
+    let cases = [
+        (
+            error(
+                "401 Unauthorized",
+                json!({"error":{"message":"Incorrect API key sk-test-secret","code":"invalid_api_key"}}),
+            ),
+            ModelFailure::WrongKey,
+        ),
+        (error("401 Unauthorized", json!({})), ModelFailure::WrongKey),
+        (
+            error(
+                "429 Too Many Requests",
+                json!({"error":{"type":"insufficient_quota","code":"insufficient_quota"}}),
+            ),
+            ModelFailure::Quota,
+        ),
+        (
+            error("429 Too Many Requests", json!({})),
+            ModelFailure::Quota,
+        ),
+        (
+            error("402 Payment Required", json!({})),
+            ModelFailure::Quota,
+        ),
+        (
+            error("404 Not Found", json!({"error":{"code":"model_not_found"}})),
+            ModelFailure::ModelNotFound,
+        ),
+        (
+            error(
+                "400 Bad Request",
+                json!({"error":{"code":"content_policy_violation"}}),
+            ),
+            ModelFailure::Refused,
+        ),
+        (error("403 Forbidden", json!({})), ModelFailure::Refused),
+        (
+            error("500 Internal Server Error", json!({})),
+            ModelFailure::ServiceError,
+        ),
+        (
+            error("503 Service Unavailable", json!({})),
+            ModelFailure::ServiceError,
+        ),
+        (
+            sse(&[
+                chat_chunk("partial"),
+                json!({"error":{"code":"rate_limit_exceeded"}}),
+            ]),
+            ModelFailure::Quota,
+        ),
+        (
+            sse(&[
+                chat_chunk("partial"),
+                json!({"choices":[{"delta":{},"finish_reason":"length"}]}),
+            ]),
+            ModelFailure::CutOff,
+        ),
+        (
+            sse(&[json!({"choices":[{"delta":{},"finish_reason":"content_filter"}]})]),
+            ModelFailure::Refused,
+        ),
+        (sse(&[chat_chunk("never finished")]), ModelFailure::CutOff),
+        (
+            http("200 OK", "text/event-stream", "data: not json\n\n"),
+            ModelFailure::BadReply,
+        ),
+    ];
+    for (response, expected) in cases {
+        let server = FakeServer::new(vec![response]);
+        let (mut model, _) = keyed(&server.url);
+        let (text, failure) = collect(&mut model);
+        assert_eq!(failure, Some(expected), "{text}");
+        assert!(
+            !text.contains("sk-test") && !text.contains("error"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_missing_or_moved_key_fails_before_anything_is_sent() {
+    let server = FakeServer::new(vec![sse(&[chat_stop()])]);
+    let mut model = compatible(&server.url, &CredentialStore::default());
+    assert_eq!(
+        collect(&mut model),
+        (String::new(), Some(ModelFailure::MissingKey))
+    );
+
+    let credentials = CredentialStore::default();
+    save_api_key(
+        &credentials,
+        KeyProvider::OpenAiCompatible,
+        OPENAI_BASE_URL,
+        "sk-real",
+    )
+    .unwrap();
+    let mut moved = compatible(&server.url, &credentials);
+    assert_eq!(collect(&mut moved).1, Some(ModelFailure::MissingKey));
+    assert!(server.seen().is_empty());
+    assert_eq!(
+        has_api_key(
+            &credentials,
+            KeyProvider::OpenAiCompatible,
+            &format!("{OPENAI_BASE_URL}/")
+        ),
+        Ok(true)
+    );
+    forget_api_key(&credentials, KeyProvider::OpenAiCompatible).unwrap();
+    assert_eq!(
+        has_api_key(&credentials, KeyProvider::OpenAiCompatible, OPENAI_BASE_URL),
+        Ok(false)
+    );
+}
+
+#[test]
+fn unreachable_servers_are_named_by_where_they_are() {
+    let (mut local, _) = keyed(&closed_port_url());
+    assert_eq!(collect(&mut local).1, Some(ModelFailure::Unreachable));
+    let (mut cloud, _) = keyed("https://zipline-test.invalid/v1");
+    assert!(cloud.is_remote());
+    assert_eq!(collect(&mut cloud).1, Some(ModelFailure::Network));
+}
+
+#[test]
+fn local_server_gets_no_key_and_reports_its_own_failures() {
+    let server = FakeServer::new(vec![
+        sse(&[chat_chunk("ok"), chat_stop()]),
+        error(
+            "500 Internal Server Error",
+            json!({"error":"model failed to load"}),
+        ),
+        error("404 Not Found", json!({"error":"model 'tiny' not found"})),
+    ]);
+    let settings = ModelSettings::Local {
+        url: server.url.clone(),
+        model: "tiny".into(),
+    };
+    let mut model = open(&settings, CredentialStore::default())
+        .unwrap()
+        .unwrap();
+    assert!(!model.is_remote());
+    assert_eq!(collect(&mut model), ("ok".into(), None));
+    assert_eq!(collect(&mut model).1, Some(ModelFailure::ServiceError));
+    assert_eq!(collect(&mut model).1, Some(ModelFailure::ModelNotFound));
+    let seen = server.seen();
+    assert_eq!(seen[0].line, "POST /v1/chat/completions HTTP/1.1");
+    assert_eq!(seen[0].header("authorization"), None);
+
+    let mut gone = open(
+        &ModelSettings::Local {
+            url: closed_port_url(),
+            model: "tiny".into(),
+        },
+        CredentialStore::default(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(collect(&mut gone).1, Some(ModelFailure::Unreachable));
+}
+
+fn anthropic(server: &FakeServer) -> PlannerModel {
+    let credentials = CredentialStore::default();
+    save_api_key(
+        &credentials,
+        KeyProvider::Anthropic,
+        ANTHROPIC_BASE_URL,
+        "sk-ant-secret",
+    )
+    .unwrap();
+    PlannerModel::new(
+        Backend::Anthropic {
+            base_url: server.url.clone(),
+            model: "claude-test".into(),
+        },
+        credentials,
+    )
+}
+
+fn anthropic_text(text: &str) -> Value {
+    json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}})
+}
+
+fn anthropic_stop(reason: &str) -> Vec<Value> {
+    vec![
+        json!({"type":"message_delta","delta":{"stop_reason":reason}}),
+        json!({"type":"message_stop"}),
+    ]
+}
+
+#[test]
+fn anthropic_streams_text_with_the_system_message_and_key_header() {
+    let mut events = vec![
+        json!({"type":"message_start","message":{}}),
+        json!({"type":"ping"}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hidden"}}),
+        anthropic_text("{\"ask\":"),
+        anthropic_text("\"Which file?\"}"),
+    ];
+    events.extend(anthropic_stop("end_turn"));
+    let server = FakeServer::new(vec![sse(&events)]);
+    let mut model = anthropic(&server);
+    assert!(model.is_remote());
+    assert_eq!(
+        collect(&mut model),
+        ("{\"ask\":\"Which file?\"}".into(), None)
+    );
+    let seen = &server.seen()[0];
+    assert_eq!(seen.line, "POST /v1/messages HTTP/1.1");
+    assert_eq!(seen.header("x-api-key"), Some("sk-ant-secret"));
+    assert_eq!(seen.header("anthropic-version"), Some("2023-06-01"));
+    assert_eq!(seen.header("authorization"), None);
+    let body = seen.json();
+    assert_eq!(body["system"], "SYSTEM RULES");
+    assert_eq!(
+        body["messages"],
+        json!([{"role":"user","content":"Instruction 1: save the note"}])
+    );
+    assert_eq!(body["stream"], true);
+    assert!(!seen.body.contains("sk-ant-secret"));
+}
+
+#[test]
+fn anthropic_maps_each_error_to_a_typed_failure() {
+    let err = |kind: &str| json!({"type":"error","error":{"type":kind,"message":"details"}});
+    let invalid = |message: &str| json!({"type":"error","error":{"type":"invalid_request_error","message":message}});
+    let mut refusal = vec![anthropic_text("partial")];
+    refusal.extend(anthropic_stop("refusal"));
+    let mut cut = vec![anthropic_text("partial")];
+    cut.extend(anthropic_stop("max_tokens"));
+    let cases = [
+        (
+            error("401 Unauthorized", err("authentication_error")),
+            ModelFailure::WrongKey,
+        ),
+        (
+            error("429 Too Many Requests", err("rate_limit_error")),
+            ModelFailure::Quota,
+        ),
+        (
+            error("402 Payment Required", err("billing_error")),
+            ModelFailure::Quota,
+        ),
+        (
+            error(
+                "400 Bad Request",
+                invalid(
+                    "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.",
+                ),
+            ),
+            ModelFailure::Quota,
+        ),
+        (
+            error(
+                "400 Bad Request",
+                invalid(
+                    "You have reached your specified workspace API usage limits. You will regain access on 2027-01-01 at 00:00 UTC.",
+                ),
+            ),
+            ModelFailure::Quota,
+        ),
+        (
+            error(
+                "400 Bad Request",
+                invalid("Your organization has reached its monthly spend limit."),
+            ),
+            ModelFailure::Quota,
+        ),
+        (
+            error(
+                "400 Bad Request",
+                invalid("messages: text content blocks must be non-empty"),
+            ),
+            ModelFailure::Refused,
+        ),
+        (
+            error("403 Forbidden", err("permission_error")),
+            ModelFailure::Refused,
+        ),
+        (
+            error("404 Not Found", err("not_found_error")),
+            ModelFailure::ModelNotFound,
+        ),
+        (
+            error("529 Overloaded", err("overloaded_error")),
+            ModelFailure::ServiceError,
+        ),
+        (
+            sse(&[anthropic_text("partial"), err("overloaded_error")]),
+            ModelFailure::ServiceError,
+        ),
+        (sse(&refusal), ModelFailure::Refused),
+        (sse(&cut), ModelFailure::CutOff),
+        (sse(&[anthropic_text("partial")]), ModelFailure::CutOff),
+    ];
+    for (response, expected) in cases {
+        let server = FakeServer::new(vec![response]);
+        assert_eq!(collect(&mut anthropic(&server)).1, Some(expected));
+    }
+    let credentials = CredentialStore::default();
+    let mut keyless = PlannerModel::new(
+        Backend::Anthropic {
+            base_url: closed_port_url(),
+            model: "claude-test".into(),
+        },
+        credentials,
+    );
+    assert_eq!(collect(&mut keyless).1, Some(ModelFailure::MissingKey));
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn chatgpt(
+    credentials: &CredentialStore,
+    token_url: &str,
+    resource: &str,
+    account: &str,
+) -> PlannerModel {
+    PlannerModel::new(
+        Backend::ChatGpt {
+            sign_in: ChatGptSignIn::with_endpoints(
+                credentials.clone(),
+                crate::brain::transport::agent(),
+                token_url,
+                resource,
+            ),
+            account: account.into(),
+            model: "gpt-test".into(),
+        },
+        credentials.clone(),
+    )
+}
+
+fn delta(text: &str) -> Value {
+    json!({"type":"response.output_text.delta","delta":text})
+}
+
+#[test]
+fn chatgpt_streams_with_the_plan_token_and_reports_each_failure() {
+    let _serial = crate::brain::test_serial();
+    let credentials = CredentialStore::default();
+    let store = ChatGptSignIn::new(credentials.clone());
+    let fresh = siwc::save_test_session(&store, "fresh", now() + 3600).unwrap();
+    let id = fresh.registration_id().to_owned();
+
+    let server = FakeServer::new(vec![
+        sse(&[
+            json!({"type":"response.created"}),
+            delta("{\"done\":"),
+            delta("\"Done.\"}"),
+            json!({"type":"response.completed","response":{}}),
+        ]),
+        error(
+            "429 Too Many Requests",
+            json!({"error":{"code":"usage_limit_reached"}}),
+        ),
+        error(
+            "401 Unauthorized",
+            json!({"error":{"code":"invalid_api_key"}}),
+        ),
+        sse(&[
+            delta("partial"),
+            json!({"type":"response.refusal.delta","delta":"no"}),
+        ]),
+        sse(&[delta("partial"), json!({"type":"response.incomplete"})]),
+        sse(&[json!({"type":"response.failed","response":{"error":{"code":"server_error"}}})]),
+    ]);
+    let mut model = chatgpt(&credentials, &closed_port_url(), &server.url, &id);
+    assert!(model.is_remote());
+    assert_eq!(collect(&mut model), ("{\"done\":\"Done.\"}".into(), None));
+    let seen = &server.seen()[0];
+    assert_eq!(seen.line, "POST /responses HTTP/1.1");
+    assert_eq!(seen.header("authorization"), Some("Bearer access-fresh"));
+    assert_eq!(
+        seen.json(),
+        json!({
+            "model": "gpt-test",
+            "input": [
+                {"role": "developer", "content": "SYSTEM RULES"},
+                {"role": "user", "content": "Instruction 1: save the note"},
+            ],
+            "store": false,
+            "stream": true,
+        })
+    );
+    for expected in [
+        ModelFailure::Quota,
+        ModelFailure::SignInExpired,
+        ModelFailure::Refused,
+        ModelFailure::CutOff,
+        ModelFailure::ServiceError,
+    ] {
+        assert_eq!(collect(&mut model).1, Some(expected));
+    }
+
+    let mut offline = chatgpt(&credentials, &closed_port_url(), &closed_port_url(), &id);
+    assert_eq!(collect(&mut offline).1, Some(ModelFailure::Network));
+
+    let mut unknown = chatgpt(
+        &credentials,
+        &closed_port_url(),
+        &server.url,
+        "client-nobody",
+    );
+    assert_eq!(collect(&mut unknown).1, Some(ModelFailure::NotSignedIn));
+
+    let stale = siwc::save_test_session(&store, "stale", now() - 10).unwrap();
+    let token = FakeServer::new(vec![error(
+        "400 Bad Request",
+        json!({"error":"invalid_grant"}),
+    )]);
+    let mut expired = chatgpt(
+        &credentials,
+        &token.url,
+        &closed_port_url(),
+        stale.registration_id(),
+    );
+    assert_eq!(collect(&mut expired).1, Some(ModelFailure::SignInExpired));
+    assert_eq!(token.seen()[0].line, "POST / HTTP/1.1");
+    assert!(token.seen()[0].body.contains("grant_type=refresh_token"));
+    assert_eq!(collect(&mut expired).1, Some(ModelFailure::NotSignedIn));
+}
+
+#[test]
+fn settings_validate_addresses_and_keep_local_on_this_pc() {
+    let ok = |s: ModelSettings| assert_eq!(s.validate(), Ok(()), "{s:?}");
+    let bad =
+        |s: ModelSettings| assert_eq!(s.validate(), Err(ModelFailure::InvalidSettings), "{s:?}");
+    let compat = |url: &str| ModelSettings::OpenAiCompatible {
+        base_url: url.into(),
+        model: "m".into(),
+    };
+    let local = |url: &str| ModelSettings::Local {
+        url: url.into(),
+        model: "m".into(),
+    };
+    ok(compat(OPENAI_BASE_URL));
+    ok(compat("https://openrouter.ai/api/v1/"));
+    ok(compat("http://localhost:8080/v1"));
+    bad(compat("http://api.example.com/v1"));
+    bad(compat("https://user:sk-secret@api.example.com/v1"));
+    bad(compat("https://api.example.com/v1?key=sk"));
+    bad(compat("ftp://api.example.com"));
+    bad(compat("not a url"));
+    ok(local("http://127.0.0.1:11434"));
+    ok(local("http://[::1]:1234/v1"));
+    ok(local("http://localhost:1234"));
+    bad(local("http://192.168.1.20:11434"));
+    bad(local("https://api.openai.com/v1"));
+    bad(ModelSettings::Anthropic {
+        model: String::new(),
+    });
+    bad(ModelSettings::ChatGpt {
+        account: String::new(),
+        model: "m".into(),
+    });
+    assert!(compat(OPENAI_BASE_URL).is_remote());
+    assert!(!compat("http://127.0.0.1:1/v1").is_remote());
+    assert!(!local("http://127.0.0.1:1").is_remote());
+    assert_eq!(
+        open(&local("http://10.0.0.2:11434"), CredentialStore::default()).err(),
+        Some(ModelFailure::InvalidSettings)
+    );
+}
+
+#[test]
+fn a_failed_reply_stops_the_task_with_its_words_and_runs_nothing() {
+    let server = FakeServer::new(vec![sse(&[
+        chat_chunk("{\"step\":1,\"goal\":\"Saved\"}\n"),
+        json!({"error":{"code":"insufficient_quota"}}),
+    ])]);
+    let (mut model, _) = keyed(&server.url);
+    let trace = trace();
+    let screen = FakeScreen::new(&trace, "Notepad", &[(4, "button", "Save")]);
+    let (mut executor, mut observer) = (screen.clone(), screen.clone());
+    let mut approver = ScriptedApprover::new(&trace, &[]);
+    let clock = FakeClock::default();
+    let clock: &dyn Clock = &clock;
+    let mut task = Task::new("Save the note", Limits::default());
+    let outcome = task.run(&mut Boundaries {
+        model: &mut model,
+        executor: &mut executor,
+        observer: &mut observer,
+        approver: &mut approver,
+        inbox: &mut (),
+        clock,
+    });
+    assert_eq!(
+        outcome,
+        Outcome::Stuck(Stuck::Model(ModelError::from(ModelFailure::Quota).0))
+    );
+    assert!(screen.invoked().is_empty());
+    assert!(!trace.borrow().iter().any(|line| line.starts_with("exec ")));
+    assert_eq!(model.last_failure(), Some(ModelFailure::Quota));
+}
