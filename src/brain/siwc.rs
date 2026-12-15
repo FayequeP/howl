@@ -67,20 +67,44 @@ pub struct ChatGptModel {
 #[derive(Serialize, Deserialize)]
 struct Session {
     id_token: String,
-    access_token: String,
-    refresh_token: String,
+    access_token: Option<String>,
+    refresh_token: Option<String>,
     scope: String,
-    expires_at: u64,
+    expires_at: Option<u64>,
+}
+
+impl Session {
+    fn has_plan_scope(&self) -> bool {
+        [PLAN_SCOPE, API_SCOPE].into_iter().all(|required| {
+            self.scope
+                .split_ascii_whitespace()
+                .any(|scope| scope == required)
+        })
+    }
+
+    fn plan_access(&self) -> Result<(&str, &str, u64), BrainError> {
+        if !self.has_plan_scope() {
+            return Err(BrainError::PlanPermissionRequired);
+        }
+        let (Some(access_token), Some(refresh_token), Some(expires_at)) = (
+            self.access_token.as_deref(),
+            self.refresh_token.as_deref(),
+            self.expires_at,
+        ) else {
+            return Err(BrainError::InvalidResponse);
+        };
+        Ok((access_token, refresh_token, expires_at))
+    }
 }
 
 #[derive(Deserialize)]
 struct TokenResponse {
     id_token: Option<String>,
-    access_token: String,
+    access_token: Option<String>,
     refresh_token: Option<String>,
-    token_type: String,
+    token_type: Option<String>,
     scope: Option<String>,
-    expires_in: u64,
+    expires_in: Option<u64>,
 }
 
 impl TokenResponse {
@@ -88,37 +112,37 @@ impl TokenResponse {
         let (old_id, old_refresh, old_scope) = previous
             .map(|session| (session.id_token, session.refresh_token, session.scope))
             .unwrap_or_default();
-        let scope = self.scope.unwrap_or(old_scope);
-        if ![PLAN_SCOPE, API_SCOPE].into_iter().all(|required| {
-            scope
-                .split_ascii_whitespace()
-                .any(|scope| scope == required)
-        }) {
-            return Err(BrainError::PlanPermissionRequired);
-        }
-        let refresh_token = self.refresh_token.unwrap_or(old_refresh);
-        let expires_at = now()?
-            .checked_add(self.expires_in)
-            .ok_or(BrainError::InvalidResponse)?;
-        if !self.token_type.eq_ignore_ascii_case("Bearer")
-            || self.access_token.is_empty()
-            || refresh_token.is_empty()
-            || self.expires_in == 0
-        {
-            return Err(BrainError::InvalidResponse);
-        }
-        Ok(Session {
+        let mut session = Session {
             // The retained ID token was verified during interactive sign-in.
             id_token: if old_id.is_empty() {
                 self.id_token.ok_or(BrainError::SignInFailed)?
             } else {
                 old_id
             },
-            access_token: self.access_token,
-            refresh_token,
-            scope,
-            expires_at,
-        })
+            access_token: None,
+            refresh_token: self
+                .refresh_token
+                .or(old_refresh)
+                .filter(|token| !token.is_empty()),
+            scope: self.scope.unwrap_or(old_scope),
+            expires_at: None,
+        };
+        if session.has_plan_scope() {
+            if !self
+                .token_type
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("Bearer"))
+            {
+                return Err(BrainError::InvalidResponse);
+            }
+            session.access_token = self.access_token.filter(|token| !token.is_empty());
+            let seconds = self
+                .expires_in
+                .filter(|seconds| *seconds != 0)
+                .ok_or(BrainError::InvalidResponse)?;
+            session.expires_at = now()?.checked_add(seconds);
+            session.plan_access()?;
+        }
+        Ok(session)
     }
 }
 
@@ -140,16 +164,42 @@ impl ChatGptSignIn {
         Ok(self.read(ACCOUNTS_KEY)?.unwrap_or_default())
     }
 
+    /// Reports locally saved permission without making a network request.
+    pub fn plan_usage_enabled(&self, account: &ChatGptAccount) -> Result<bool, BrainError> {
+        Ok(self
+            .read::<Session>(&account.key())?
+            .is_some_and(|session| session.has_plan_scope()))
+    }
+
     /// Call only after an explicit user request. The callback opens the supplied
     /// authorization URL in the system browser; it must not log or retain the URL.
     /// This can block for up to three minutes waiting for the loopback redirect.
+    /// A successful sign-in may not grant plan usage; check `plan_usage_enabled`.
     pub fn sign_in(
         &self,
         account: Option<&ChatGptAccount>,
         open_browser: impl FnOnce(&str) -> io::Result<()>,
     ) -> Result<ChatGptAccount, BrainError> {
+        self.authorize(account, false, open_browser)
+    }
+
+    /// Ask for plan consent again, only when the user explicitly chooses to enable it.
+    pub fn enable_plan_usage(
+        &self,
+        account: &ChatGptAccount,
+        open_browser: impl FnOnce(&str) -> io::Result<()>,
+    ) -> Result<ChatGptAccount, BrainError> {
+        self.authorize(Some(account), true, open_browser)
+    }
+
+    fn authorize(
+        &self,
+        account: Option<&ChatGptAccount>,
+        request_consent: bool,
+        open_browser: impl FnOnce(&str) -> io::Result<()>,
+    ) -> Result<ChatGptAccount, BrainError> {
         let _lock = lock_accounts()?;
-        let mut accounts = self.accounts()?;
+        let accounts = self.accounts()?;
         if account.is_some_and(|selected| {
             !accounts
                 .iter()
@@ -193,7 +243,7 @@ impl ChatGptSignIn {
         if let Some(email) = account.and_then(ChatGptAccount::email) {
             params.push(("login_hint", email));
         }
-        open_browser(&format!("{AUTHORIZE}?{}", encoded(&params)))
+        open_browser(&authorization_url(params, request_consent))
             .map_err(|_| BrainError::SignInFailed)?;
 
         let (code, client_id) = callback.wait(&state, client)?;
@@ -213,6 +263,16 @@ impl ChatGptSignIn {
             subject: claims.sub,
             email: claims.email,
         };
+        self.save_sign_in(accounts, account, selected, &session)
+    }
+
+    fn save_sign_in(
+        &self,
+        mut accounts: Vec<ChatGptAccount>,
+        account: Option<&ChatGptAccount>,
+        selected: ChatGptAccount,
+        session: &Session,
+    ) -> Result<ChatGptAccount, BrainError> {
         if account.is_some_and(|prior| !prior.same_registration(&selected))
             || accounts.iter().any(|saved| {
                 saved.client_id == selected.client_id && !saved.same_registration(&selected)
@@ -226,7 +286,7 @@ impl ChatGptSignIn {
             accounts.push(selected.clone());
         }
         self.write(ACCOUNTS_KEY, &accounts)?;
-        self.write(&selected.key(), &session)?;
+        self.write(&selected.key(), session)?;
         Ok(selected)
     }
 
@@ -237,9 +297,12 @@ impl ChatGptSignIn {
         let Some(session) = self.read::<Session>(&account.key())? else {
             return Ok(());
         };
+        let Some(refresh_token) = session.refresh_token.as_deref() else {
+            return self.write(&account.key(), &Option::<Session>::None);
+        };
         let params = [
             ("client_id", account.client_id.as_str()),
-            ("token", session.refresh_token.as_str()),
+            ("token", refresh_token),
             ("token_type_hint", "refresh_token"),
         ];
         let mut result = self.form(REVOKE, &params);
@@ -275,13 +338,14 @@ impl ChatGptSignIn {
         let _lock = lock_accounts()?;
         let key = account.key();
         let session: Session = self.read(&key)?.ok_or(BrainError::SignInRequired)?;
-        if now()?.saturating_add(60) < session.expires_at {
-            return Ok(session.access_token);
+        let (access_token, refresh_token, expires_at) = session.plan_access()?;
+        if now()?.saturating_add(60) < expires_at {
+            return Ok(access_token.into());
         }
         let result = self.token(&[
             ("grant_type", "refresh_token"),
             ("client_id", &account.client_id),
-            ("refresh_token", &session.refresh_token),
+            ("refresh_token", refresh_token),
             ("resource", RESOURCE),
         ]);
         let result = match result {
@@ -291,15 +355,9 @@ impl ChatGptSignIn {
             }
             result => result?,
         };
-        let refreshed = match result.session(Some(session)) {
-            Err(BrainError::PlanPermissionRequired) => {
-                self.write(&key, &Option::<Session>::None)?;
-                return Err(BrainError::PlanPermissionRequired);
-            }
-            result => result?,
-        };
+        let refreshed = result.session(Some(session))?;
         self.write(&key, &refreshed)?;
-        Ok(refreshed.access_token)
+        Ok(refreshed.plan_access()?.0.into())
     }
 
     fn form(&self, url: &str, params: &[(&str, &str)]) -> Result<ureq::Body, BrainError> {
@@ -335,6 +393,13 @@ fn encoded(params: &[(&str, &str)]) -> String {
     form_urlencoded::Serializer::new(String::new())
         .extend_pairs(params)
         .finish()
+}
+
+fn authorization_url(mut params: Vec<(&str, &str)>, request_consent: bool) -> String {
+    if request_consent {
+        params.push(("prompt", "consent"));
+    }
+    format!("{AUTHORIZE}?{}", encoded(&params))
 }
 
 fn models(value: serde_json::Value) -> Result<Vec<ChatGptModel>, BrainError> {
@@ -515,28 +580,87 @@ mod tests {
     fn session_requires_plan_scope_and_retains_verified_identity_across_refresh() {
         let response = |scope: Option<&str>| TokenResponse {
             id_token: Some("verified-id".into()),
-            access_token: "access".into(),
+            access_token: Some("access".into()),
             refresh_token: Some("original-refresh".into()),
-            token_type: "Bearer".into(),
+            token_type: Some("Bearer".into()),
             scope: scope.map(str::to_owned),
-            expires_in: 3600,
+            expires_in: Some(3600),
         };
         assert!(matches!(
-            response(Some("resource.invoke")).session(None),
+            response(Some("resource.invoke"))
+                .session(None)
+                .unwrap()
+                .plan_access(),
             Err(BrainError::PlanPermissionRequired)
         ));
         let original = response(Some(SCOPES)).session(None).unwrap();
         let refreshed = TokenResponse {
             id_token: Some("unverified-id".into()),
-            access_token: "new-access".into(),
+            access_token: Some("new-access".into()),
             refresh_token: Some("rotated".into()),
             ..response(None)
         }
         .session(Some(original))
         .unwrap();
         assert_eq!(refreshed.id_token, "verified-id");
-        assert_eq!(refreshed.refresh_token, "rotated");
-        assert_eq!(refreshed.access_token, "new-access");
+        assert_eq!(refreshed.refresh_token.as_deref(), Some("rotated"));
+        assert_eq!(refreshed.access_token.as_deref(), Some("new-access"));
         assert_eq!(refreshed.scope, SCOPES);
+    }
+
+    #[test]
+    fn identity_only_oauth_response_does_not_require_inference_tokens() {
+        let response: TokenResponse = serde_json::from_value(json!({
+            "id_token": "verified-id",
+            "scope": "openid profile email",
+        }))
+        .unwrap();
+        let session = response.session(None).unwrap();
+        assert_eq!(session.id_token, "verified-id");
+        assert_eq!(
+            session.plan_access(),
+            Err(BrainError::PlanPermissionRequired)
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn identity_only_sign_in_is_saved_but_cannot_make_inference_requests() {
+        let sign_in = ChatGptSignIn::new(CredentialStore::default());
+        let session = TokenResponse {
+            id_token: Some("verified-id".into()),
+            access_token: None,
+            refresh_token: None,
+            token_type: None,
+            scope: Some("openid profile email".into()),
+            expires_in: None,
+        }
+        .session(None)
+        .unwrap();
+        let account = ChatGptAccount {
+            client_id: "issued-client".into(),
+            subject: "account".into(),
+            email: None,
+        };
+        sign_in
+            .save_sign_in(vec![], None, account.clone(), &session)
+            .unwrap();
+        assert_eq!(sign_in.accounts().unwrap(), std::slice::from_ref(&account));
+        assert_eq!(sign_in.plan_usage_enabled(&account), Ok(false));
+        assert_eq!(
+            sign_in.access_token(&account),
+            Err(BrainError::PlanPermissionRequired)
+        );
+        let stopped = sign_in.enable_plan_usage(&account, |url| {
+            let (_, query) = url.split_once('?').unwrap();
+            let params: std::collections::HashMap<_, _> =
+                form_urlencoded::parse(query.as_bytes()).collect();
+            assert_eq!(params["client_id"], "issued-client");
+            assert_eq!(params["id_token_hint"], "verified-id");
+            assert_eq!(params["scope"], SCOPES);
+            assert_eq!(params["prompt"], "consent");
+            Err(io::Error::other("do not open browser"))
+        });
+        assert_eq!(stopped, Err(BrainError::SignInFailed));
     }
 }
