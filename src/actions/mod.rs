@@ -1,5 +1,11 @@
 pub mod contract;
 
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod native;
+#[cfg(windows)]
+pub use native::NativeExecutor;
+
 use crate::uia::{
     FixtureEventSink,
     contract::{ChangeKind, Snapshot, UiEvent},
@@ -28,18 +34,24 @@ impl ActionExecutor for FixtureExecutor {
         {
             return Err(ActionError::StaleTarget);
         }
-        let kind = match action.operation {
-            Operation::Invoke => ChangeKind::Invoked,
-            Operation::SetValue(_) => ChangeKind::ValueChanged,
-            Operation::Toggle => ChangeKind::StateChanged,
-            Operation::Select => ChangeKind::SelectionChanged,
-            Operation::Scroll { .. } => ChangeKind::Scrolled,
-        };
-        let expected = UiEvent {
+        let receipt = receipt_for(action);
+        self.events.emit(receipt.expected);
+        Ok(receipt)
+    }
+}
+
+fn receipt_for(action: &Action) -> Receipt {
+    let kind = match action.operation {
+        Operation::Invoke => ChangeKind::Invoked,
+        Operation::SetValue(_) => ChangeKind::ValueChanged,
+        Operation::Toggle => ChangeKind::StateChanged,
+        Operation::Select => ChangeKind::SelectionChanged,
+        Operation::Scroll { .. } => ChangeKind::Scrolled,
+    };
+    Receipt {
+        expected: UiEvent {
             source: action.target,
             kind,
-        };
-        self.events.emit(expected);
-        Ok(Receipt { expected })
+        },
     }
 }
