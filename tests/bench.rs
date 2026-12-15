@@ -70,11 +70,14 @@ fn freefall_without_an_adapter_reports_no_measurements() {
 }
 
 #[test]
-fn freefall_distinguishes_a_missing_adapter_from_a_failed_task() {
+fn freefall_distinguishes_a_launch_failure_from_a_failed_task() {
     let mut tasks = windows_tasks();
     tasks.truncate(1);
     let missing = run_freefall_comparison(&tasks, Some("zipline-bench-nonexistent-executable"));
-    assert!(matches!(missing[0].status, TaskStatus::Unavailable(_)));
+    assert!(
+        matches!(&missing[0].status, TaskStatus::Failed(reason) if reason.starts_with("failed to launch adapter:"))
+    );
+    assert_eq!(missing[0].total_duration_us, None);
     let failed = run_freefall_comparison(&tasks, Some(env!("CARGO_BIN_EXE_zipline-bench")));
     assert!(matches!(failed[0].status, TaskStatus::Failed(_)));
     assert!(failed[0].total_duration_us.is_some());
@@ -122,4 +125,26 @@ fn cli_rejects_invalid_flags_without_running_the_suite() {
         assert!(!output.status.success());
         assert!(String::from_utf8(output.stderr).unwrap().contains("Usage:"));
     }
+}
+
+#[test]
+fn cli_fails_if_the_requested_freefall_adapter_cannot_launch() {
+    let output = Command::new(env!("CARGO_BIN_EXE_zipline-bench"))
+        .args([
+            "--iterations",
+            "1",
+            "--freefall-cmd",
+            "zipline-bench-nonexistent-executable",
+        ])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        report
+            .matches("| freefall | failed: failed to launch adapter:")
+            .count(),
+        5
+    );
 }

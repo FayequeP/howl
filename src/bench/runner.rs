@@ -112,7 +112,7 @@ fn run_freefall_task(task: &BenchTask, executable: &str) -> TaskResult {
     {
         Ok(child) => child,
         Err(err) => {
-            result.status = TaskStatus::Unavailable(format!("Could not launch adapter: {err}"));
+            result.status = TaskStatus::Failed(format!("failed to launch adapter: {err}"));
             return result;
         }
     };
