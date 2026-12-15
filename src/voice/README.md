@@ -18,11 +18,11 @@ After the prompt appears, hold **Space**, say “Um, could you tap the Save butt
 please?”, and release **Space**. You don't need to say an exact command.
 Press **Esc** to cancel without submitting. Each run listens for one utterance,
 for at most 30 seconds. The Windows default microphone must be enabled and
-accessible to desktop apps. Audio stays in memory; the app neither records
-files nor makes network requests. While you speak, changing hypotheses can
-start command resolution. Only the final transcript is sent through the
-offline speech resolver and the normal safety and verification path. The demo only simulates
-clicking Save; it does not control your desktop.
+accessible to desktop apps. Audio stays in memory and transcription is
+offline. While you speak, changing hypotheses can start command resolution.
+Only the final transcript can trigger actions through the app's safety and
+verification path. The example uses the simulated fixture; pass a supported
+`--target` to use voice with a live app instead.
 
 The speech resolver understands common variants like “launch,” “tap,” and
 “look up.” When an explicit target shows up in the accessible UI, it can
@@ -39,7 +39,9 @@ An optional local decision model such as Laya could implement
 `LocalSpeechFallback` for what the offline rules miss. Its suggestion must
 still resolve through the exact grammar and pass the usual safety and
 verification steps. No decision-model runtime or weights are included, and
-the fallback is off by default.
+the fallback is off by default. The app's separate, opt-in `--brain` provider
+can be used on unmatched clauses; a remote provider receives redacted text
+and element names, never audio.
 
 The recommended model is Apache 2.0, about 40 MB on disk. Vosk documents
 [about 300 MB of runtime memory](https://alphacephei.com/vosk/models) for

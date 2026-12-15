@@ -19,6 +19,14 @@ use std::{
 #[derive(Default)]
 pub struct MemorySkills(HashMap<String, Skill>);
 
+impl MemorySkills {
+    pub fn names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self.0.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        names
+    }
+}
+
 impl SkillStore for MemorySkills {
     fn save(&mut self, skill: Skill) {
         self.0.insert(skill.name.clone(), skill);
@@ -49,6 +57,10 @@ impl FileSkills {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn names(&self) -> Vec<&str> {
+        self.skills.keys().map(String::as_str).collect()
     }
 
     /// The error from the most recent failed write, if any. A later successful save clears it.
