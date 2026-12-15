@@ -160,7 +160,7 @@ Each action is outlined on its control for one second before it runs. Press
 Esc twice within that second to stop it; Ctrl+Alt+Esc also stops a command
 while the shortcut is still held. Routine actions then run. Send, delete, pay,
 install and permission changes wait for you to approve or cancel them in the
-confirmation dialog. The result appears on the same control: **Done** when a
+confirmation dialog first, then get the same outlined second. The result appears on the same control: **Done** when a
 change was observed, or that the command was sent but no change was confirmed.
 
 Say "append next steps to Body" to add text without replacing what is there.
@@ -201,10 +201,14 @@ For targets bound with `--pid`, a change to the bound window's caption, to
 the invoked control's name or enabled state, or to the text of the window's
 other controls also counts as evidence. Controls whose text changed on their
 own between reading the window and acting, such as a clock, are left out of
-that comparison. A typed value also counts when the field reads back as
-exactly that text and did not hold it before. With no
-matching event or observed change the result stays `Unverified (Unknown)`,
-even if the change is visible.
+that comparison. In the tray that interval is at least the one-second outline,
+approved actions included, so a control that changes more often than once a
+second is always left out; one that changes more rarely, such as a clock
+showing minutes, can still change during the wait after the action and be
+taken as its effect. A typed value also counts when the field reads back as
+exactly that text and did not hold it before. With no matching event or
+observed change the result stays `Unverified (Unknown)`, even if the change is
+visible.
 
 On an interactive Windows desktop, `cargo run --locked --example drive_notepad`
 opens a new Notepad process and tries to write into its editor, through UI
@@ -256,7 +260,7 @@ different features: `core::Engine` (tests and benchmarks only),
 | Voice | `src/voice/` | CPU-only push-to-talk transcription with Vosk via `VoiceInput`. |
 | Overlay | `src/overlay/` | Click-through target outline with progress, confirmation, and result hints via `Overlay`. |
 | Tray | `src/tray/` | Native Windows notification icon, global shortcut (hold to talk, tap to type), stop keys, outline before acting, voice setup, confirmation dialog, and the unused provider preference. |
-| Safety | `src/safety/` | Classify send, delete, pay, permissions and installer actions from English words in the control's name (or, for a click on a plain OK, Yes or Continue, in its window's text), require confirmation, veto admin/UAC, and audit decisions via `SafetyGate`. |
+| Safety | `src/safety/` | Classify send, delete, pay, permissions and installer actions from English words in the control's name (or, for a click, toggle or select on a plain OK, Yes or Continue, in its window's text), require confirmation, veto admin/UAC, and audit decisions via `SafetyGate`. |
 | Benchmarks | `src/bench/`, `benchmarks/` | Time in-memory task fixtures and run the Windows spoken latency and memory gates. |
 | Distribution | `packaging/` | Build and test the unsigned Windows installer; no runtime interface. |
 
@@ -288,12 +292,14 @@ match does not call a model unless `--brain` was passed to the voice CLI.
 
 In the tray, routine actions on a live window run without approval after the
 one-second outline. Send, delete, pay, install and permission changes require
-approval of that exact action in the tray confirmation dialog. A click on a
-button whose name only agrees (OK, Yes, Continue, Confirm, Done, Proceed and
-similar) is judged by its window's text, meaning the title, labels and
-messages rather than the other controls: if that text names one of those
-impacts or shows an amount of money, it asks too, and if the window could not
-be read in full it asks.
+approval of that exact action in the tray confirmation dialog, and an approved
+action is then outlined for the same second before it runs. A click, toggle or
+select on a control whose name only agrees (OK, Yes, Continue, Confirm, Done,
+Proceed and similar) is judged by its window's text, meaning the title, labels
+and messages rather than the buttons: if that text names one of those impacts
+in any form ("will be permanently deleted", "replace it?") or shows an amount
+of money ("$4.99", "499 INR"), it asks too, and if the window could not be read
+in full it asks.
 
 In the voice CLI, control actions on a live desktop or browser target always
 require approval, including each step of a saved skill. Spoken Explorer file
