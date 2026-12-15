@@ -289,6 +289,10 @@ fn replayer_resolves_anchors_in_a_new_snapshot_without_guessing() {
         replayer.resolve_step(&skill.steps[0], &moved, &[]),
         ReplayResolution::Unresolved,
     );
+    assert_eq!(
+        replayer.resolve_step(&skill.steps[0], &moved, &[("text", "a"), ("text", "b")]),
+        ReplayResolution::Unresolved,
+    );
 
     let mut duplicated = moved.clone();
     duplicated

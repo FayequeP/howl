@@ -415,9 +415,15 @@ impl SkillReplayer for AnchorReplayer {
             }
             SkillStep::Act { anchor, operation } => (anchor, operation.clone()),
             SkillStep::SetFromParameter { anchor, parameter } => {
-                match parameters.iter().find(|(name, _)| name == parameter) {
-                    Some((_, value)) => (anchor, Operation::SetValue(value.to_string())),
-                    None => return ReplayResolution::Unresolved,
+                let mut values = parameters
+                    .iter()
+                    .filter(|(name, _)| name == parameter)
+                    .map(|(_, value)| *value);
+                match values.next() {
+                    Some(value) if values.all(|other| other == value) => {
+                        (anchor, Operation::SetValue(value.to_string()))
+                    }
+                    _ => return ReplayResolution::Unresolved,
                 }
             }
         };
