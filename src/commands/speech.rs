@@ -239,7 +239,7 @@ fn exact_target(clause: &str, snapshot: &Snapshot) -> bool {
     spoken_verb(clean_start(clause)).is_some_and(|(verb, rest)| {
         !is_payload(&verb)
             && [rest, trim_politeness(rest)].iter().any(|rest| {
-                Grammar.resolve(&format!("{verb} {rest}"), snapshot) != Resolution::Unmatched
+                super::resolve_exact(&format!("{verb} {rest}"), snapshot) != Resolution::Unmatched
             })
     })
 }
