@@ -15,7 +15,7 @@ use zipline::{
     },
     overlay::{
         NoOverlay,
-        contract::{Hint, HintKind, Overlay},
+        contract::{Hint, HintKind, Overlay, TargetRect},
     },
     skills::{
         MemorySkills, NoRecorder, NoReplay,
@@ -78,6 +78,18 @@ fn optional_adapters_are_disabled_without_configuration() {
         kind: HintKind::Progress,
         text: "Checking",
     });
+    overlay.show_target(
+        Hint {
+            kind: HintKind::Progress,
+            text: "Checking a target",
+        },
+        TargetRect {
+            left: 10,
+            top: 10,
+            right: 50,
+            bottom: 30,
+        },
+    );
     overlay.hide();
 }
 
