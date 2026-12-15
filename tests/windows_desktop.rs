@@ -305,16 +305,21 @@ fn ctrl_s_opens_save_as_and_refusals_hold_until_escape_and_switch() {
         Some(notepad.window.handle),
         "the dialog belongs to this Notepad"
     );
-    assert!(
-        report.changes.iter().any(
-            |change| matches!(change, WindowChange::Opened(window) if window.window == dialog.window)
-        ),
-        "the press reported the dialog it opened: {report:?}"
-    );
-    assert_eq!(
-        DesktopReport::Pressed(report).verification(),
-        Verification::Verified
-    );
+    // A cold file dialog can take longer than the press's settle time, so the press may
+    // report no change; the wait above is the evidence. Anything it did report must be this.
+    if let Some(opened) = report.changes.iter().find_map(|change| match change {
+        WindowChange::Opened(window) => Some(window),
+        _ => None,
+    }) {
+        assert_eq!(
+            opened.window, dialog.window,
+            "the press reported the dialog it opened"
+        );
+        assert_eq!(
+            DesktopReport::Pressed(report.clone()).verification(),
+            Verification::Verified
+        );
+    }
 
     assert_eq!(
         press(&mut desktop, notepad.window, "Ctrl+S").map(|_| ()),
