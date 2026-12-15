@@ -7,7 +7,8 @@ trusted release: the app loads the supplied DLL as native code. If Vosk cannot
 open the model from a path containing non-ASCII characters, move the model to
 an ASCII path.
 
-Run from an interactive Windows console, replacing the paths with the local files:
+Run from an interactive Windows console on the active desktop, replacing the
+paths with the local files:
 
 ```powershell
 cargo run --locked --release -- --voice "C:\vosk\libvosk.dll" "C:\vosk\vosk-model-small-en-us-0.15"
