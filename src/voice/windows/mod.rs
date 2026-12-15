@@ -11,7 +11,6 @@ use std::{
 
 use windows::Win32::{
     Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
-    Media::Audio::waveInGetNumDevs,
     System::{
         Console::{
             CONSOLE_MODE, FOCUS_EVENT, GetConsoleMode, GetStdHandle, INPUT_RECORD, KEY_EVENT,
@@ -86,11 +85,11 @@ impl DesktopVoice {
             }
             let wait = (remaining.as_millis().max(1) as u32).min(RELEASE_POLL_MS);
             let ready = unsafe { WaitForMultipleObjects(&[self.event], false, wait) };
-            if ready == WAIT_OBJECT_0 {
-                for _ in 0..mic::BUFFER_COUNT {
+            if ready == WAIT_OBJECT_0 || ready == WAIT_TIMEOUT {
+                for _ in 0..mic::DRAIN_LIMIT {
                     self.voice.poll_partial()?;
                 }
-            } else if ready != WAIT_TIMEOUT {
+            } else {
                 self.voice.cancel();
                 return Err(std::io::Error::last_os_error().into());
             }
@@ -139,7 +138,8 @@ pub fn listen_once<D: SpeechDecoder>(
     load_decoder: impl FnOnce() -> Result<D, Box<dyn Error>>,
     mut on_partial: impl FnMut(&str),
 ) -> Result<Option<String>, Box<dyn Error>> {
-    check_microphone(unsafe { waveInGetNumDevs() })?;
+    let available = u32::from(probe_microphone().is_ready());
+    check_microphone(available)?;
     let console = unsafe { GetStdHandle(STD_INPUT_HANDLE)? };
     unsafe { GetConsoleMode(console, &mut CONSOLE_MODE::default()) }
         .map_err(|_| "push-to-talk requires an interactive Windows console")?;
@@ -166,12 +166,19 @@ pub fn listen_once<D: SpeechDecoder>(
             if physical_space_action(deadline.is_some(), false) == SpaceAction::Release {
                 return Ok(voice.release_and_transcribe()?);
             }
+            if deadline.is_some() {
+                for _ in 0..mic::DRAIN_LIMIT {
+                    if let Some(partial) = voice.poll_partial()? {
+                        on_partial(&partial);
+                    }
+                }
+            }
             continue;
         }
         if ready.0 == WAIT_OBJECT_0.0 + 1 {
             if deadline.is_some() {
                 // The event can coalesce notifications for multiple completed buffers.
-                for _ in 0..mic::BUFFER_COUNT {
+                for _ in 0..mic::DRAIN_LIMIT {
                     if let Some(partial) = voice.poll_partial()? {
                         on_partial(&partial);
                     }
@@ -269,17 +276,14 @@ pub fn listen_until_released(
         }
         let wait_ms = (remaining.as_millis().max(1) as u32).min(RELEASE_POLL_MS);
         let ready = unsafe { WaitForSingleObject(event, wait_ms) };
-        if ready == WAIT_TIMEOUT {
-            continue;
-        }
-        if ready != WAIT_OBJECT_0 {
+        if ready != WAIT_OBJECT_0 && ready != WAIT_TIMEOUT {
             voice.cancel();
             return Err("Microphone input was interrupted.".into());
         }
-        for _ in 0..mic::BUFFER_COUNT {
+        for _ in 0..mic::DRAIN_LIMIT {
             match voice.poll_partial() {
                 Ok(Some(partial)) => on_partial(&partial),
-                Ok(None) => break,
+                Ok(None) => {}
                 Err(_) => {
                     voice.cancel();
                     return Err("Could not process audio from your microphone.".into());

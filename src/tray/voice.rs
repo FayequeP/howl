@@ -15,7 +15,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use zipline::{
     commands,
     uia::contract::{Snapshot, TreeQuality},
-    voice::{contract::VoiceUnavailable, windows::DesktopVoice},
+    voice::{contract::VoiceUnavailable, diag, windows::DesktopVoice},
 };
 
 use crate::{
@@ -122,7 +122,16 @@ const SETUP_UNAVAILABLE: &str =
 const MICROPHONE_UNAVAILABLE: &str =
     "Could not capture speech. Check your microphone and try again.";
 
-fn load() -> Result<DesktopVoice, &'static str> {
+fn microphone_unavailable(error: &dyn std::error::Error) -> String {
+    let detail = diag::last_error().unwrap_or_else(|| {
+        let message = error.to_string();
+        diag::record_error("tray.voice", &message);
+        message
+    });
+    diag::format_capture_failure(MICROPHONE_UNAVAILABLE, Some(&detail))
+}
+
+fn load() -> Result<DesktopVoice, String> {
     let vocabulary = commands::vocabulary(&Snapshot {
         version: 0,
         quality: TreeQuality::Usable,
@@ -134,8 +143,12 @@ fn load() -> Result<DesktopVoice, &'static str> {
     {
         match DesktopVoice::load(&paths.dll, &paths.model, &vocabulary) {
             Ok(voice) => return Ok(voice),
-            Err(error) if error.is::<VoiceUnavailable>() => return Err(MICROPHONE_UNAVAILABLE),
-            Err(_) => {}
+            Err(error) if error.is::<VoiceUnavailable>() => {
+                return Err(microphone_unavailable(error.as_ref()));
+            }
+            Err(error) => {
+                diag::record_error("tray.load", &error.to_string());
+            }
         }
     }
     let (dll, model) = voice_paths(
@@ -143,12 +156,13 @@ fn load() -> Result<DesktopVoice, &'static str> {
         env::var_os("VOSK_DLL").map(PathBuf::from),
         env::var_os("VOSK_MODEL").map(PathBuf::from),
     )
-    .ok_or(SETUP_UNAVAILABLE)?;
+    .ok_or_else(|| SETUP_UNAVAILABLE.to_string())?;
     DesktopVoice::load(&dll, &model, &vocabulary).map_err(|error| {
         if error.is::<VoiceUnavailable>() {
-            MICROPHONE_UNAVAILABLE
+            microphone_unavailable(error.as_ref())
         } else {
-            SETUP_UNAVAILABLE
+            diag::record_error("tray.load", &error.to_string());
+            SETUP_UNAVAILABLE.to_string()
         }
     })
 }
@@ -187,7 +201,7 @@ fn work(
                 Err(detail) => {
                     if !post(Update {
                         event: Event::Finished(None),
-                        detail: Some(detail.into()),
+                        detail: Some(detail),
                         clarification: None,
                         confirmation: None,
                         target,
@@ -252,7 +266,7 @@ fn work(
                     None,
                     None,
                 ),
-                Err(_) => (None, MICROPHONE_UNAVAILABLE.into(), None, None),
+                Err(error) => (None, microphone_unavailable(error.as_ref()), None, None),
             }
         };
         if !post(Update {
