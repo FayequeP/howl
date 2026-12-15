@@ -38,9 +38,13 @@ try {
     if ($trayLink.TargetPath -ne $tray -or $trayLink.Arguments -or $trayLink.WorkingDirectory -ne $installDir) {
         throw 'The Zipline Tray shortcut does not launch the tray app directly.'
     }
-    $output = & $exe
-    if ($LASTEXITCODE -ne 0 -or $output -notcontains 'Usage: zipline click save') {
+    $output = & $exe --help
+    if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -notmatch 'Usage:') {
         throw "The installed executable did not print its usage successfully: $output"
+    }
+    $step = & $exe click save
+    if ($LASTEXITCODE -ne 0 -or ($step -join "`n") -notmatch 'Verified: invoked Save') {
+        throw "The installed executable did not run the fixture step successfully: $step"
     }
     Write-Host 'Installed executable and Start menu shortcut verified.'
     Write-Host 'Installed tray executable and Start menu shortcut verified.'

@@ -1,0 +1,632 @@
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    env, fs, io,
+    path::PathBuf,
+    process::{Command, Stdio},
+    rc::Rc,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
+use zipline::{
+    actions::contract::{Action, Operation, Route},
+    app::{
+        cli::{RunMode, TargetSpec, parse_args},
+        driver::fixture_driver_from_snapshot,
+        session::{
+            AppSession, StepReport, UserIo, redact_for_remote, sanitize_for_terminal,
+            split_meta_args,
+        },
+    },
+    brain::{
+        ByokProvider, CredentialStore, LocalProvider, ProviderConfig,
+        contract::{Brain, BrainMode, DecisionContext},
+    },
+    core::contract::{SkillOutcome, SkillStop},
+    ocr::contract::{OcrReader, OcrUnavailable, Region, TextLine},
+    overlay::contract::{Hint, HintKind, Overlay},
+    safety::{AuditedPolicy, contract::Impact},
+    skills::FileSkills,
+    uia::contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
+    verification::contract::Verification,
+};
+
+static DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new(name: &str) -> Self {
+        let id = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = env::temp_dir().join(format!("zipline-app-{name}-{}-{id}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ScriptedIo {
+    inputs: VecDeque<String>,
+    confirmations: VecDeque<bool>,
+    stdout: Vec<String>,
+    stderr: Vec<String>,
+    confirm_prompts: Vec<String>,
+}
+
+impl ScriptedIo {
+    fn new(
+        inputs: impl IntoIterator<Item = impl Into<String>>,
+        confirmations: impl IntoIterator<Item = bool>,
+    ) -> Self {
+        Self {
+            inputs: inputs.into_iter().map(Into::into).collect(),
+            confirmations: confirmations.into_iter().collect(),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            confirm_prompts: Vec::new(),
+        }
+    }
+}
+
+impl UserIo for ScriptedIo {
+    fn read_line(&mut self, _prompt: &str) -> io::Result<Option<String>> {
+        Ok(self.inputs.pop_front())
+    }
+
+    fn confirm(&mut self, prompt: &str) -> io::Result<bool> {
+        self.confirm_prompts.push(prompt.to_string());
+        Ok(self.confirmations.pop_front().unwrap_or(false))
+    }
+
+    fn println(&mut self, line: &str) {
+        self.stdout.push(line.to_string());
+    }
+
+    fn eprintln(&mut self, line: &str) {
+        self.stderr.push(line.to_string());
+    }
+}
+
+#[derive(Clone, Default)]
+struct RecordingOverlay {
+    hints: Rc<RefCell<Vec<(HintKind, String)>>>,
+    hidden: Rc<RefCell<usize>>,
+}
+
+impl Overlay for RecordingOverlay {
+    fn show(&mut self, hint: Hint<'_>) {
+        self.hints
+            .borrow_mut()
+            .push((hint.kind, hint.text.to_string()));
+    }
+
+    fn hide(&mut self) {
+        *self.hidden.borrow_mut() += 1;
+    }
+}
+
+struct StubOcr {
+    lines: Vec<TextLine>,
+}
+
+impl OcrReader for StubOcr {
+    fn read_region(&mut self, _changed: Region) -> Result<Vec<TextLine>, OcrUnavailable> {
+        Ok(self.lines.clone())
+    }
+}
+
+struct RecordingRemoteBrain {
+    seen_commands: Rc<RefCell<Vec<String>>>,
+    seen_elements: Rc<RefCell<Vec<Vec<String>>>>,
+    suggestion: Option<Action>,
+}
+
+impl Brain for RecordingRemoteBrain {
+    fn mode(&self) -> BrainMode {
+        BrainMode::RemoteOptIn
+    }
+
+    fn suggest(&mut self, context: DecisionContext<'_>) -> Option<Action> {
+        self.seen_commands
+            .borrow_mut()
+            .push(context.command.to_string());
+        self.seen_elements.borrow_mut().push(
+            context
+                .changed_elements
+                .iter()
+                .map(|element| element.name.clone())
+                .collect(),
+        );
+        self.suggestion.clone()
+    }
+}
+
+fn form_snapshot() -> Snapshot {
+    Snapshot {
+        version: 1,
+        quality: TreeQuality::Usable,
+        elements: vec![
+            Element {
+                reference: ElementRef { snapshot: 1, id: 1 },
+                role: Role::Edit,
+                name: "Name".into(),
+            },
+            Element {
+                reference: ElementRef { snapshot: 1, id: 2 },
+                role: Role::Checkbox,
+                name: "Agree".into(),
+            },
+            Element {
+                reference: ElementRef { snapshot: 1, id: 3 },
+                role: Role::Button,
+                name: "Save".into(),
+            },
+            Element {
+                reference: ElementRef { snapshot: 1, id: 4 },
+                role: Role::Button,
+                name: "Send".into(),
+            },
+            Element {
+                reference: ElementRef { snapshot: 1, id: 5 },
+                role: Role::Button,
+                name: "Run as administrator".into(),
+            },
+        ],
+    }
+}
+
+#[test]
+fn cli_parses_targets_modes_and_optional_brain_specs() {
+    let default = parse_args(Vec::<&str>::new()).unwrap();
+    assert_eq!(default.target, TargetSpec::Fixture);
+    assert_eq!(default.mode, RunMode::Interactive);
+    assert!(matches!(default.brain, ProviderConfig::Disabled));
+    assert!(!default.overlay);
+
+    let chrome = parse_args([
+        "--target",
+        "chrome",
+        "--url",
+        "http://127.0.0.1:8080",
+        "--allow-foreground",
+        "click",
+        "Save",
+    ])
+    .unwrap();
+    assert_eq!(
+        chrome.target,
+        TargetSpec::Chrome {
+            url: Some("http://127.0.0.1:8080".into()),
+            headless: false,
+            profile_dir: None,
+        }
+    );
+    assert_eq!(chrome.mode, RunMode::Command("click Save".into()));
+    assert!(chrome.overlay);
+    assert!(chrome.allow_foreground);
+
+    let ocr = parse_args(["ocr", "10", "20", "300", "120"]).unwrap();
+    assert_eq!(
+        ocr.mode,
+        RunMode::Ocr {
+            x: 10,
+            y: 20,
+            width: 300,
+            height: 120
+        }
+    );
+
+    let local = parse_args(["--brain", "local:ollama:qwen2.5:3b"]).unwrap();
+    assert!(matches!(
+        local.brain,
+        ProviderConfig::Local {
+            provider: LocalProvider::Ollama,
+            ..
+        }
+    ));
+
+    let byok = parse_args(["--brain", "byok:openai:gpt-4o-mini"]).unwrap();
+    assert!(matches!(
+        byok.brain,
+        ProviderConfig::Byok {
+            provider: ByokProvider::OpenAi,
+            ..
+        }
+    ));
+
+    assert!(parse_args(["--target", "chrome", "--cdp", "http://127.0.0.1:9222"]).is_err());
+    assert!(parse_args(["--brain-addr", "127.0.0.1:11434"]).is_err());
+    assert!(parse_args(["--unknown-flag"]).is_err());
+}
+
+#[test]
+fn repl_records_replays_skills_enforces_safety_and_drives_overlay_and_ocr() {
+    let dir = TestDir::new("repl");
+    let audit_path = dir.0.join("audit.log");
+    let skills_path = dir.0.join("skills.txt");
+
+    let overlay = RecordingOverlay::default();
+    let overlay_hints = overlay.hints.clone();
+    let overlay_hidden = overlay.hidden.clone();
+
+    let ocr = StubOcr {
+        lines: vec![TextLine {
+            region: Region {
+                x: 12,
+                y: 24,
+                width: 120,
+                height: 22,
+            },
+            text: "Hello from OCR".into(),
+        }],
+    };
+
+    let mut session = AppSession::new(
+        fixture_driver_from_snapshot(form_snapshot()),
+        Box::new(AuditedPolicy::open(&audit_path).unwrap()),
+        Box::new(overlay),
+        Box::new(ocr),
+        Box::new(zipline::brain::DisabledBrain),
+        CredentialStore::default(),
+        FileSkills::open(&skills_path).unwrap(),
+        Route::BackgroundOnly,
+        Duration::from_secs(1),
+    );
+
+    let mut io = ScriptedIo::new(
+        [
+            ":inspect",
+            ":ocr 10 20 200 100",
+            ":record start fill_form user=Alex",
+            "type Alex into Name",
+            "toggle Agree",
+            "click Save",
+            ":record finish",
+            ":skills",
+            ":skill run fill_form user=Jordan",
+            "click Send",                 // declined
+            "click Send",                 // approved
+            "click Run as administrator", // hard-blocked, never confirmable
+            ":quit",
+        ],
+        [false, true, true],
+    );
+
+    let code = session.run_repl(&mut io);
+    assert_eq!(code, std::process::ExitCode::SUCCESS);
+    assert!(*overlay_hidden.borrow() >= 1);
+
+    let joined_out = io.stdout.join("\n");
+    assert!(
+        joined_out.contains("Hello from OCR"),
+        "stdout:\n{joined_out}"
+    );
+    assert!(
+        joined_out.contains("Saved skill 'fill_form' (3 step(s))"),
+        "stdout:\n{joined_out}"
+    );
+    assert!(
+        joined_out.contains("Saved skills: fill_form"),
+        "stdout:\n{joined_out}"
+    );
+    assert!(
+        joined_out.contains("Skill 'fill_form' completed."),
+        "stdout:\n{joined_out}"
+    );
+    assert!(
+        joined_out.contains("Stopped: confirmation required (Send) and not approved."),
+        "stdout:\n{joined_out}"
+    );
+    assert!(
+        joined_out.contains("Verified: invoked Send"),
+        "stdout:\n{joined_out}"
+    );
+    assert!(
+        joined_out.contains("Blocked: action vetoed by safety policy."),
+        "stdout:\n{joined_out}"
+    );
+
+    // AdminOrUac must never trigger a confirmation prompt (only the two Send attempts prompted).
+    assert_eq!(io.confirm_prompts.len(), 2);
+
+    // Overlay saw progress, confirmation required, and result hints.
+    let hints = overlay_hints.borrow();
+    assert!(hints.iter().any(|(kind, _)| *kind == HintKind::Progress));
+    assert!(
+        hints
+            .iter()
+            .any(|(kind, _)| *kind == HintKind::ConfirmationRequired)
+    );
+    assert!(hints.iter().any(|(kind, _)| *kind == HintKind::Result));
+
+    // Skill persisted on disk and audit log recorded metadata only.
+    let skills_text = fs::read_to_string(&skills_path).unwrap();
+    assert!(skills_text.contains("skill\tfill_form"));
+    assert!(skills_text.contains("param\tedit\tName\tuser"));
+
+    let audit = fs::read_to_string(&audit_path).unwrap();
+    assert!(audit.contains("impact=AdminOrUac decision=Block"));
+    assert!(!audit.contains("Alex"));
+    assert!(!audit.contains("Jordan"));
+    assert!(!audit.contains("Run as administrator"));
+}
+
+#[test]
+fn remote_brain_fallback_redacts_inputs_and_still_applies_safety_and_verification() {
+    let dir = TestDir::new("brain-fallback");
+    let audit_path = dir.0.join("audit.log");
+    let skills_path = dir.0.join("skills.txt");
+
+    let seen_commands = Rc::new(RefCell::new(Vec::new()));
+    let seen_elements = Rc::new(RefCell::new(Vec::new()));
+    let brain = RecordingRemoteBrain {
+        seen_commands: seen_commands.clone(),
+        seen_elements: seen_elements.clone(),
+        suggestion: Some(Action {
+            target: ElementRef { snapshot: 1, id: 4 }, // "Send" button -> Impact::Send!
+            operation: Operation::Invoke,
+        }),
+    };
+
+    let mut snapshot = form_snapshot();
+    snapshot.elements[0].name = "Email alex@example.com".into();
+
+    let mut session = AppSession::new(
+        fixture_driver_from_snapshot(snapshot),
+        Box::new(AuditedPolicy::open(&audit_path).unwrap()),
+        Box::new(RecordingOverlay::default()),
+        Box::new(zipline::ocr::NoOcr),
+        Box::new(brain),
+        CredentialStore::default(),
+        FileSkills::open(&skills_path).unwrap(),
+        Route::BackgroundOnly,
+        Duration::from_secs(1),
+    );
+
+    // Unmatched phrasing triggers brain fallback, but Send still requires confirmation.
+    let mut declined = ScriptedIo::new(Vec::<&str>::new(), [false]);
+    let report = session.run_command(
+        "please dispatch message to alex@example.com with sk-secret12345",
+        &mut declined,
+    );
+    assert_eq!(report, StepReport::NeedsConfirmation(Impact::Send));
+
+    // Verify redaction happened before reaching the remote brain.
+    {
+        let commands = seen_commands.borrow();
+        assert_eq!(commands.len(), 1);
+        assert!(!commands[0].contains("alex@example.com"));
+        assert!(!commands[0].contains("sk-secret12345"));
+        assert!(commands[0].contains("[REDACTED_EMAIL]"));
+        assert!(commands[0].contains("[REDACTED_KEY]"));
+
+        let elements = seen_elements.borrow();
+        assert!(elements[0][0].contains("[REDACTED_EMAIL]"));
+    }
+
+    // Approving confirmation lets the brain-suggested action execute and verify.
+    let mut approved = ScriptedIo::new(Vec::<&str>::new(), [true]);
+    let report = session.run_command("please dispatch message now", &mut approved);
+    assert_eq!(
+        report,
+        StepReport::Completed {
+            verification: Verification::Verified,
+            target_name: "Send".into(),
+            operation: Operation::Invoke,
+            simulated: true,
+            recorded: false,
+            used_brain: true,
+        }
+    );
+}
+
+#[test]
+fn run_skill_replays_saved_skill_directly() {
+    let dir = TestDir::new("skill-direct");
+    let audit_path = dir.0.join("audit.log");
+    let skills_path = dir.0.join("skills.txt");
+    fs::write(
+        &skills_path,
+        "zipline-skills 1\nskill\tquick_save\nact\tbutton\tSave\tinvoke\n",
+    )
+    .unwrap();
+
+    let mut session = AppSession::new(
+        fixture_driver_from_snapshot(form_snapshot()),
+        Box::new(AuditedPolicy::open(&audit_path).unwrap()),
+        Box::new(RecordingOverlay::default()),
+        Box::new(zipline::ocr::NoOcr),
+        Box::new(zipline::brain::DisabledBrain),
+        CredentialStore::default(),
+        FileSkills::open(&skills_path).unwrap(),
+        Route::BackgroundOnly,
+        Duration::from_secs(1),
+    );
+    let mut io = ScriptedIo::new(Vec::<&str>::new(), []);
+    assert_eq!(
+        session.run_skill("quick_save", &[], &mut io).unwrap(),
+        SkillOutcome::Completed
+    );
+}
+
+#[test]
+fn redactor_masks_emails_keys_and_long_numbers() {
+    let redacted = redact_for_remote(
+        "Contact user@domain.com card 4111222233334444 key=sk-abc999 token:ghp_xyz123",
+    );
+    assert_eq!(
+        redacted,
+        "Contact [REDACTED_EMAIL] card [REDACTED_NUMBER] key=[REDACTED_KEY] token:[REDACTED_KEY]"
+    );
+}
+
+#[test]
+fn review_regressions_cover_negative_ocr_quotes_sanitization_overwrite_and_params() {
+    // Negative OCR coordinates on multi-monitor Windows setups.
+    let neg_ocr = parse_args(["ocr", "-1920", "-50", "800", "200"]).unwrap();
+    assert_eq!(
+        neg_ocr.mode,
+        RunMode::Ocr {
+            x: -1920,
+            y: -50,
+            width: 800,
+            height: 200,
+        }
+    );
+
+    // Quoted arguments with spaces in meta commands.
+    let args =
+        split_meta_args(r#":skill run fill_form name="Alex Morgan" path='C:\My Shots\a.png'"#)
+            .unwrap();
+    assert_eq!(
+        args,
+        vec![
+            ":skill",
+            "run",
+            "fill_form",
+            "name=Alex Morgan",
+            r"path=C:\My Shots\a.png"
+        ]
+    );
+    assert!(split_meta_args(r#":screenshot "unterminated"#).is_err());
+    let apostrophe_args =
+        split_meta_args(r#":skill run fill_form name=O'Neill band=Rock'n'Roll ./"My Shots"/a.png"#)
+            .unwrap();
+    assert_eq!(
+        apostrophe_args,
+        vec![
+            ":skill",
+            "run",
+            "fill_form",
+            "name=O'Neill",
+            "band=Rock'n'Roll",
+            "./My Shots/a.png",
+        ]
+    );
+
+    // Terminal control escape sanitization for untrusted UI labels.
+    let safe = sanitize_for_terminal("Save\x1b[31m\r\nFake");
+    assert!(!safe.contains('\x1b'));
+    assert!(!safe.contains('\r'));
+    assert!(!safe.contains('\n'));
+
+    // Missing skill parameter on a later step stops BEFORE executing earlier steps.
+    let dir = TestDir::new("review-regressions");
+    let audit_path = dir.0.join("audit.log");
+    let skills_path = dir.0.join("skills.txt");
+    fs::write(
+        &skills_path,
+        "zipline-skills 1\nskill\ttwo_step\nact\tbutton\tSave\tinvoke\nparam\tedit\tName\tuser\n",
+    )
+    .unwrap();
+
+    let mut session = AppSession::new(
+        fixture_driver_from_snapshot(form_snapshot()),
+        Box::new(AuditedPolicy::open(&audit_path).unwrap()),
+        Box::new(RecordingOverlay::default()),
+        Box::new(zipline::ocr::NoOcr),
+        Box::new(zipline::brain::DisabledBrain),
+        CredentialStore::default(),
+        FileSkills::open(&skills_path).unwrap(),
+        Route::BackgroundOnly,
+        Duration::from_secs(1),
+    );
+    let mut io = ScriptedIo::new(Vec::<&str>::new(), []);
+    assert_eq!(
+        session.run_skill("two_step", &[], &mut io).unwrap(),
+        SkillOutcome::Stopped {
+            step: 1,
+            reason: SkillStop::Unresolved
+        }
+    );
+    // Step 0 ("Save") must NOT have executed or logged an audit entry.
+    assert!(fs::read_to_string(&audit_path).unwrap().is_empty());
+
+    // Overwriting an existing skill requires confirmation; declining preserves original.
+    let mut overwrite_io = ScriptedIo::new(
+        [
+            ":record start two_step",
+            "toggle Agree",
+            ":record finish",
+            ":quit",
+        ],
+        [false],
+    );
+    assert_eq!(
+        session.run_repl(&mut overwrite_io),
+        std::process::ExitCode::SUCCESS
+    );
+    let saved = fs::read_to_string(&skills_path).unwrap();
+    assert!(saved.contains("act\tbutton\tSave\tinvoke"));
+    assert!(!saved.contains("toggle"));
+
+    // Brain-suggested routine actions still require confirmation (never auto-executed).
+    let brain = RecordingRemoteBrain {
+        seen_commands: Rc::new(RefCell::new(Vec::new())),
+        seen_elements: Rc::new(RefCell::new(Vec::new())),
+        suggestion: Some(Action {
+            target: ElementRef { snapshot: 1, id: 3 }, // "Save" (Routine)
+            operation: Operation::Invoke,
+        }),
+    };
+    session.set_brain(Box::new(brain));
+    let mut decline_brain = ScriptedIo::new(Vec::<&str>::new(), [false]);
+    assert_eq!(
+        session.run_command("unmatched phrasing", &mut decline_brain),
+        StepReport::NeedsConfirmation(Impact::Unknown)
+    );
+}
+
+#[test]
+fn binary_cli_supports_help_interactive_stdin_and_desktop_target() {
+    let dir = TestDir::new("cli-bin");
+
+    let help = Command::new(env!("CARGO_BIN_EXE_zipline"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let help_out = String::from_utf8(help.stdout).unwrap();
+    assert!(help_out.contains("Zipline"));
+    assert!(help_out.contains("--target"));
+    assert!(help_out.contains("--brain"));
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zipline"))
+        .current_dir(&dir.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, ":inspect").unwrap();
+        writeln!(stdin, "click save").unwrap();
+        writeln!(stdin, ":quit").unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("Zipline ready [target: fixture"));
+    assert!(stdout.contains("[button] \"Save\""));
+    assert!(stdout.contains("Verified: invoked Save (simulated; no desktop changes)."));
+
+    // Desktop target attaches via NativeUi on Windows and reports a clear error for an invalid PID.
+    let desktop = Command::new(env!("CARGO_BIN_EXE_zipline"))
+        .args(["--target", "desktop", "--pid", "0", "click", "Save"])
+        .current_dir(&dir.0)
+        .output()
+        .unwrap();
+    assert!(!desktop.status.success());
+    let stderr = String::from_utf8(desktop.stderr).unwrap();
+    assert!(
+        stderr.contains("Windows UIA"),
+        "expected Windows UIA error in stderr:\n{stderr}"
+    );
+}
