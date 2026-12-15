@@ -133,10 +133,8 @@ impl ExplorerChange {
             (&command, &source, &existing)
         {
             source != &destination
-                && source
-                    .as_os_str()
-                    .eq_ignore_ascii_case(destination.as_os_str())
                 && source.file_name() == Some(explorer::stored_name(&destination)?.as_os_str())
+                && explorer::file_identity(source)? == explorer::file_identity(&destination)?
         } else {
             false
         };
@@ -173,6 +171,30 @@ impl ExplorerChange {
 mod explorer_change_tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn unicode_case_only_renames_work_for_files_and_folders() {
+        let root =
+            std::env::temp_dir().join(format!("zipline-unicode-case-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("Équipe.txt"), "source").unwrap();
+        fs::create_dir(root.join("Équipe")).unwrap();
+        let plans = [("Équipe.txt", "équipe.txt"), ("Équipe", "équipe")].map(|(item, name)| {
+            ExplorerChange::prepare(
+                root.clone(),
+                ExplorerCommand::Rename {
+                    item: item.into(),
+                    name: name.into(),
+                },
+            )
+        });
+        fs::remove_dir_all(root).unwrap();
+        for plan in plans {
+            let plan = plan.unwrap();
+            assert!(plan.case_only_rename);
+            assert!(!plan.collision);
+        }
+    }
 
     #[test]
     fn case_only_rename_is_not_an_overwrite_or_a_no_op() {
