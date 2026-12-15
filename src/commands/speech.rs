@@ -224,11 +224,7 @@ fn before_then(rest: &str) -> &str {
 }
 
 fn is_payload(verb: &str) -> bool {
-    TYPE_VERBS.contains(&verb)
-        || matches!(
-            verb,
-            "ty" | "append" | "set" | "search" | "create" | "rename" | "move"
-        )
+    TYPE_VERBS.contains(&verb) || matches!(verb, "ty" | "append" | "set" | "search")
 }
 
 /// Select the next clause from the current snapshot, without splitting an
@@ -236,8 +232,25 @@ fn is_payload(verb: &str) -> bool {
 /// A bare "and" in dictation or a search query remains literal; say "then"
 /// or "and then" to follow those clauses with another command.
 pub fn next_clause<'a>(transcript: &'a str, snapshot: &Snapshot) -> (&'a str, &'a str) {
+    split_clause(transcript, snapshot, false)
+}
+
+pub(crate) fn next_desktop_clause<'a>(
+    transcript: &'a str,
+    snapshot: &Snapshot,
+) -> (&'a str, &'a str) {
+    split_clause(transcript, snapshot, true)
+}
+
+fn split_clause<'a>(
+    transcript: &'a str,
+    snapshot: &Snapshot,
+    explorer: bool,
+) -> (&'a str, &'a str) {
     let transcript = transcript.trim();
-    let payload = spoken_verb(clean_start(transcript)).is_some_and(|(verb, _)| is_payload(&verb));
+    let payload = spoken_verb(clean_start(transcript)).is_some_and(|(verb, _)| {
+        is_payload(&verb) || (explorer && matches!(verb.as_str(), "create" | "rename" | "move"))
+    });
     let mut split = None;
     let mut quote = None;
     let mut start = true;
@@ -266,7 +279,12 @@ pub fn next_clause<'a>(transcript: &'a str, snapshot: &Snapshot) -> (&'a str, &'
         let Some((explicit, tail)) = conjunction(word, tail) else {
             continue;
         };
-        if (!payload || explicit) && starts_command(tail) {
+        if (!payload || explicit)
+            && (starts_command(tail)
+                || (explorer
+                    && (super::explorer::parse_spoken(before_then(tail)).is_some()
+                        || super::explorer::parse_spoken(tail).is_some())))
+        {
             let clause = transcript[..index].trim_end_matches([',', ' ']);
             if split.is_none() || exact_target(clause, snapshot) {
                 split = Some((clause, tail));

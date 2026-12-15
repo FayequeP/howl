@@ -464,6 +464,22 @@ mod tests {
     }
 
     #[test]
+    fn tray_dictation_keeps_explorer_phrases_in_the_value() {
+        let snapshot = fixture_snapshot(&[(1, Role::Edit, "Notes")]);
+        for text in [
+            "meeting notes then create a checklist",
+            "meeting notes then create folder Receipts",
+        ] {
+            let result = run_fixture(snapshot.clone(), &format!("type {text}"), None, None);
+            assert_eq!(
+                result.outcome,
+                StepOutcome::Completed(Verification::Verified)
+            );
+            assert_eq!(next_clause(&format!("type {text}"), &snapshot).1, "");
+        }
+    }
+
+    #[test]
     fn runs_spoken_steps_by_partial_name_and_asks_clarifying_question_when_ambiguous() {
         let wiki = fixture_snapshot(&[
             (1, Role::Edit, "Search Wikipedia"),

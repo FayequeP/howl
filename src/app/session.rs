@@ -12,7 +12,7 @@ use crate::{
         Grammar,
         contract::{CommandResolver, Resolution},
         normalize_name,
-        speech::{SpeechResolver, next_clause},
+        speech::{SpeechResolver, next_desktop_clause},
     },
     core::contract::{SkillOutcome, SkillStop},
     ocr::contract::{OcrReader, Region},
@@ -365,7 +365,7 @@ impl AppSession {
         let mut remaining = transcript.trim();
         while !remaining.is_empty() {
             let before = self.driver.snapshot();
-            let (clause, tail) = next_clause(remaining, &before);
+            let (clause, tail) = next_desktop_clause(remaining, &before);
             let report = if let Some(command) = crate::commands::explorer::parse_spoken(clause) {
                 self.run_explorer(command, &before, io)
             } else {
