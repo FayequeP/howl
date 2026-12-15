@@ -5,7 +5,7 @@ use zipline::{
         contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route},
     },
     commands::{
-        FixtureGrammar,
+        Grammar,
         contract::{CommandResolver, Resolution},
     },
     core::contract::{Engine, StepOutcome},
@@ -132,13 +132,7 @@ fn unrelated_event_does_not_verify_the_action() {
     };
 
     assert_eq!(
-        run(
-            snapshot,
-            &mut events,
-            "click save",
-            &FixtureGrammar,
-            &mut executor
-        ),
+        run(snapshot, &mut events, "click save", &Grammar, &mut executor),
         StepOutcome::Completed(Verification::Unknown),
     );
 }
@@ -153,13 +147,7 @@ fn matching_evidence_queued_before_dispatch_does_not_verify_the_action() {
     };
 
     assert_eq!(
-        run(
-            snapshot,
-            &mut events,
-            "click save",
-            &FixtureGrammar,
-            &mut executor
-        ),
+        run(snapshot, &mut events, "click save", &Grammar, &mut executor),
         StepOutcome::Completed(Verification::Unknown),
     );
 }
@@ -176,7 +164,7 @@ fn stale_target_fails_before_verification() {
             save_snapshot(),
             &mut events,
             "click save",
-            &FixtureGrammar,
+            &Grammar,
             &mut executor
         ),
         StepOutcome::ActionFailed(ActionError::StaleTarget),
@@ -195,7 +183,7 @@ fn no_match_or_multiple_matches_do_not_execute() {
             snapshot.clone(),
             &mut FixtureUi::default(),
             "open calendar",
-            &FixtureGrammar,
+            &Grammar,
             &mut NeverExecute
         ),
         StepOutcome::Unmatched,
@@ -205,7 +193,7 @@ fn no_match_or_multiple_matches_do_not_execute() {
             snapshot,
             &mut FixtureUi::default(),
             "click save",
-            &FixtureGrammar,
+            &Grammar,
             &mut NeverExecute
         ),
         StepOutcome::Ambiguous,
