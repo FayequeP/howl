@@ -226,7 +226,19 @@ fn press_impact(keys: &str, target: Option<&Control>, window: &str) -> Impact {
     if !plain_modifiers || matches!(*key, "alt" | "win") {
         return Impact::Unknown;
     }
+    // A function key can open a menu or run a command, and a letter or digit
+    // outside a text field can be the access key of another control in a
+    // dialog or an open menu, so the planner cannot tell what they reach.
+    let function =
+        key.len() > 1 && key.starts_with('f') && key[1..].bytes().all(|b| b.is_ascii_digit());
+    let character = key.len() == 1 && !modifiers.contains(&"ctrl");
+    if function {
+        return Impact::Unknown;
+    }
     match target {
+        Some(row) if character && !TEXT_ROLES.contains(&row.role.to_lowercase().as_str()) => {
+            Impact::Unknown
+        }
         None => Impact::Unknown,
         Some(row) if TEXT_ROLES.contains(&row.role.to_lowercase().as_str()) => Impact::Routine,
         Some(row) => activation(row, window),
@@ -607,6 +619,56 @@ mod tests {
             judge(&act(Op::Click { control: 7 }), Some(&link)),
             Impact::Routine
         );
+    }
+
+    #[test]
+    fn an_access_key_or_function_key_asks_unless_it_types_into_a_text_field() {
+        let press = |keys: &str| {
+            act(Op::Press {
+                control: None,
+                keys: keys.into(),
+            })
+        };
+        let no = control("No");
+        let menu_item = Control {
+            role: "menuitem".into(),
+            ..control("Open")
+        };
+        let file = Control {
+            role: "listitem".into(),
+            ..control("Report.docx")
+        };
+        let field = Control {
+            role: "edit".into(),
+            ..control("Name")
+        };
+        for (keys, row, window, impact) in [
+            ("y", &no, "Delete File", Impact::Unknown),
+            (
+                "d",
+                &menu_item,
+                "Documents - File Explorer",
+                Impact::Unknown,
+            ),
+            (
+                "shift+f10",
+                &file,
+                "Documents - File Explorer",
+                Impact::Unknown,
+            ),
+            ("f5", &field, "Form", Impact::Unknown),
+            ("3", &file, "Documents - File Explorer", Impact::Unknown),
+            ("y", &field, "Delete File", Impact::Routine),
+            ("shift+a", &field, "Form", Impact::Routine),
+            ("space", &no, "Delete File", Impact::Routine),
+        ] {
+            assert_eq!(
+                judge_in(&press(keys), Some(row), window),
+                impact,
+                "{keys} on {}",
+                row.name
+            );
+        }
     }
 
     #[test]
