@@ -4,7 +4,10 @@ Zipline is an experimental voice remote for single controls in Windows apps.
 You hold a shortcut and say one command, such as "click Save" or "type hello
 into Body". Zipline matches the words against the names of the controls in the
 active window through UI Automation, acts on the match and waits for a UI
-Automation event as evidence. It does not plan or carry out multi-step tasks.
+Automation event as evidence. It does not plan. One utterance can still chain
+several commands with "and" or "then"; they run in order and stop at the first
+step that is declined or cannot be verified. The voice CLI can also replay a
+saved multi-step skill.
 
 ## Status
 
@@ -113,7 +116,8 @@ cargo test --locked --test windows_tasks -- --ignored --test-threads=1 --nocaptu
 ```
 
 It is not the product path. It drives the engine directly with a safety gate
-that approves every action, counts a step as done even when no confirming
+that turns confirmations for unknown impact into approvals (other
+confirmations and blocks still apply), counts a step as done even when no confirming
 event arrived, and sends its own keystrokes for what Zipline cannot do. In
 Notepad, Zipline types the text and the test sends the save shortcuts. In
 Chrome, Zipline fills and submits a local form. In Calculator on the hosted
@@ -148,7 +152,9 @@ zipline --voice <libvosk.dll> <model-directory> [--voice-file <AUDIO>] [--target
 zipline ocr <x> <y> <width> <height>
 ```
 
-Without `--target` it acts on an in-memory simulation, not on your desktop.
+Without `--target`, `--pid` or `--cdp` it acts on an in-memory simulation,
+not on your desktop. `--pid` alone binds the live desktop target to that
+process, and `--cdp` attaches to a running browser.
 The [offline voice guide](src/voice/README.md) covers setup, recordings
 instead of a microphone, saved-skill replay and the optional `--brain`
 provider.
@@ -173,8 +179,9 @@ foreground. It leaves Notepad open without saving.
 
 ## Benchmarks
 
-None of these measures the tray, a 4 GB PC or another product. Each document
-states its own limits at the top.
+None of these times a command through the tray, runs on a 4 GB PC or compares
+like for like with another product. Each document states its own limits at
+the top.
 
 - [Fixture baseline](benchmarks/RESULTS.md): times string matching against
   in-memory lists of control names. No app is opened.
@@ -235,16 +242,19 @@ elements carry no bounds.
 On-screen content is untrusted data, not an instruction or approval. A missing
 match does not call a model unless `--brain` was passed to the voice CLI.
 
-Actions on a live desktop or browser target always require approval,
+Control actions on a live desktop or browser target always require approval,
 including each step of a saved skill: an unfamiliar or harmless-looking label
-is not proof that a control is safe. Model-suggested actions also always
+is not proof that a control is safe. Spoken Explorer file commands in the voice
+CLI are the exception: creating a folder, or a move or rename that replaces no
+existing file, is classed Routine and runs without a prompt; one that would
+replace a file requires confirmation. Model-suggested actions also always
 require approval, even in the simulation. Approve the specific action in the
 tray confirmation dialog, or in an interactive terminal when using the voice
 CLI. Piped input cannot approve. Elevation proposals classified as
 `AdminOrUac` are blocked, not confirmable. Impact is judged from English
 keywords in the control's name, so a destructive control with a neutral name
-is not recognized as such; approving every live action is what covers that
-today.
+is not recognized as such; approving every live control action is what covers
+that today.
 
 The voice CLI appends safety decisions to `zipline-audit.log` in the working
 directory (`--audit-log` changes the path). Each record stores the time,
@@ -253,8 +263,10 @@ command, UI label, or field value. The gate blocks if it cannot record a
 decision. The log records assessments, not action results. The tray writes no
 audit log.
 
-Zipline makes no network calls at runtime unless you pass `--brain` to the
-voice CLI; the wizard downloads the voice model once. The screen is captured
+Zipline sends no requests to a remote model or service at runtime unless you
+pass `--brain` to the voice CLI; the wizard downloads the voice model once.
+Browser targets do connect to the browser over loopback HTTP and WebSocket, and
+`--url` sends that browser to any address you give it. The screen is captured
 only by the manual `zipline ocr` subcommand. A remote provider receives the
 command text and element names after a token-based redaction that does not
 catch every personal detail.

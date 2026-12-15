@@ -73,7 +73,8 @@ For example, “click the blue Send button” can match an accessible label
 “Blue Send”; Zipline does not infer colors that aren't in the accessible name.
 Join steps with “and” or “then”; after text or a search query, use “then” or
 “and then” so a plain “and” stays part of what you said. Later steps stop if an
-earlier step can't be verified or requires confirmation. “Look up” fills a
+earlier step can't be verified or you decline its confirmation; after you
+approve a step, the rest of the utterance runs. “Look up” fills a
 visible accessible Search field; it doesn't launch a browser or submit a query
 on its own.
 

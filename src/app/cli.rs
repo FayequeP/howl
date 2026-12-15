@@ -78,7 +78,7 @@ impl Default for CliConfig {
 
 pub fn help_text() -> &'static str {
     "\
-Zipline voice CLI: hears one spoken command and acts on one control
+Zipline voice CLI: hears one utterance and runs the commands in it
 
 Usage:
   zipline [OPTIONS] --voice <dll> <dir> Listen once with offline Vosk voice input (Windows)

@@ -79,8 +79,8 @@ python -B "$bench\job_probe.py" --timeout 120 --cwd $out -- $exe release-gates -
 
 The measured PCM contained 24,480 samples, with speech ending at 11,512
 and simulated release at 13,912 (150 ms later). Re-mark the end of speech for
-a separately generated clip. On main, which has no release flag, use the
-same PCM trimmed to 13,912 samples for the short-tail comparison. The EOF
+a separately generated clip. On the baseline `2918bd8`, which has no release flag, use
+the same PCM trimmed to 13,912 samples for the short-tail comparison. The EOF
 benchmark can exit nonzero on its latency gates; keep its JSON.
 
 ## Test boundary

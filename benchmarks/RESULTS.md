@@ -7,7 +7,8 @@ Read this first:
   clicked or typed, and no file or setting changes. The fixture names
   (Notepad, Calculator and so on) are labels, not the apps.
 - They say nothing about live desktop automation, the tray app, voice, or
-  minimum hardware. The host was a 32 GiB server VM.
+  minimum hardware. The Windows host was a 32 GiB server VM; the
+  macOS timings come from a 16 GiB VM.
 - **There is no comparison with Freefall.** Freefall never ran any of these
   tasks: on Windows it exited at screen capture, and on macOS only its
   scripted demo ran. The Freefall notes below record why.
