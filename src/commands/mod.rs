@@ -179,6 +179,10 @@ fn trim_command(command: &str) -> &str {
     for prefix in ["please ", "zipline "] {
         if let Some(rest) = strip_prefix_ci(command, prefix) {
             command = rest.trim_start();
+        } else if let Some(rest) =
+            strip_prefix_ci(command, prefix.trim_end()).and_then(|rest| rest.strip_prefix(','))
+        {
+            command = rest.trim_start();
         }
     }
     command
