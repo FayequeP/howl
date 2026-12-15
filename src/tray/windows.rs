@@ -87,6 +87,7 @@ const OPEN: usize = 104;
 const EXIT: usize = 105;
 const SETUP: usize = 106;
 const SPEAK: usize = 107;
+const WINDOW_CLOSED: usize = 108;
 const WIZ_PRIMARY: usize = 201;
 const WIZ_SECONDARY: usize = 202;
 const WIZ_SETTINGS: usize = 203;
@@ -778,6 +779,7 @@ impl App {
                 WIZ_BACK => self.wizard_back(),
                 WIZ_SKIP => self.finish_wizard(true),
                 WIZ_NEXT => self.wizard_next(),
+                WINDOW_CLOSED => self.stop_active_audio(),
                 EXIT => {
                     self.stop_active_audio();
                     PostQuitMessage(0);
@@ -1592,6 +1594,7 @@ unsafe extern "system" fn window_proc(
         match message {
             WM_CLOSE => {
                 let _ = ShowWindow(hwnd, SW_HIDE);
+                let _ = PostMessageW(Some(hwnd), CONTROL_EVENT, WPARAM(WINDOW_CLOSED), LPARAM(0));
             }
             WM_CTLCOLORSTATIC => {
                 let dc = HDC(wparam.0 as *mut _);
