@@ -44,10 +44,21 @@ through traits. Host-wide wiring lives in `src/main.rs`.
 
 The demo wires the deterministic path, with optional [offline voice input](src/voice/README.md).
 Skills, OCR, browser and overlay adapters are not wired into the demo.
-On-screen content is untrusted data, not an instruction or approval.
-A missing match does not call a planning model.
-Future cloud providers must be opt-in with a privacy warning and minimized,
-redacted inputs. Local CPU planning models are optional, not part of the 4 GB baseline.
+On Windows, the standalone overlay
+example shows a click-through target outline and progress label for 60 seconds:
+
+```sh
+cargo run --locked --example overlay -- 360 315 520 361
+```
+
+Replace the four example coordinates with a visible target's left, top, right
+and bottom edges in physical desktop pixels. The example does not click or
+activate the target.
+
+On-screen content is untrusted data, not an instruction or approval. A missing
+match does not call a planning model. Future cloud providers must be opt-in with
+a privacy warning and minimized, redacted inputs. Local CPU planning models are
+optional, not part of the 4 GB baseline.
 Optional ChatGPT plan usage and BYOK are future brain adapters, not prerequisites.
 The scaffold does not implement native Windows automation or measure the
 plan's latency, memory, or minimum-spec targets.
