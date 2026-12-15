@@ -52,3 +52,70 @@ attempts to sample the adapter process's RAM on supported hosts (Windows and
 Linux). It does not measure the adapter's individual steps or descendants.
 No adapter is run by default; no paid or cloud provider is configured by the
 harness.
+
+### macOS cloud run: Freefall no-key demo and Zipline fixtures
+
+Freefall's offline demo ran successfully on macOS, including real screen
+capture. It replayed one fixed script (say, move, click, type, done) without
+posting input. It does not use the prompt or screenshot to choose actions,
+and `--live` rejects scripted providers. The five Zipline workflows therefore
+have **no equivalent run in the upstream no-key demo**, not zero-second or
+failed Freefall runs.
+
+| Task | Zipline Windows mean (µs), PR #13 | Zipline macOS median of means (min–max), µs | Freefall macOS no-key demo |
+| --- | ---: | ---: | --- |
+| Notepad: Save a note | 22.23 | 8.97 (8.17–9.26) | Not supported |
+| Calculator: Multiply 7 by 6 | 52.33 | 19.05 (17.94–19.30) | Not supported |
+| Explorer: Find and open Documents | 30.40 | 11.21 (10.65–13.81) | Not supported |
+| Settings: Turn on dark mode | 26.45 | 11.73 (11.25–12.08) | Not supported |
+| Browser: Complete a local form | 21.93 | 10.14 (9.99–11.57) | Not supported |
+
+The Windows column uses the separate 10,000-iteration measurements in
+[PR #13](https://github.com/FayequeP/zipline/pull/13), not the 20-iteration
+run above. The macOS column uses five release-binary runs, each with 10,000
+iterations per task and four verified fixture steps per iteration. Each mean
+is the batch wall time divided by 10,000, excluding process startup and
+report output. These tasks use simulated snapshots and events on both hosts.
+
+| macOS process workload | Runs | Wall time, median (min–max) | Peak RSS, median (min–max) |
+| --- | ---: | ---: | ---: |
+| Freefall CLI: one scripted dry run with screen capture | 5 | 0.37 s (0.31–0.56) | 89.50 MiB (89.41–89.70) |
+| Zipline CLI: full five-task fixture suite, 50,000 iterations total | 5 | 0.61 s (0.59–0.63) | 16.69 MiB (16.67–16.70) |
+
+- **Host:** macOS 26.6.2 (25G83), arm64 VM, virtual Apple M4 Pro,
+  12 logical CPUs, 16 GiB RAM. The Windows comparison used a different
+  OS, CPU and RAM configuration.
+- **Freefall:** [commit `c1bfb38`](https://github.com/walidboulanouar/freefall/tree/c1bfb38e422251cf3b04aecb8d99c80aa6b8e3dc),
+  Python 3.12.15, PyObjC Quartz and ScreenCaptureKit 13.1. The demo used
+  ScreenCaptureKit on a 1600×1200 display at 1×, downscaled to 1280×960,
+  with the default 4 fps cap. All five timed runs captured a frame and reported
+  `done` after one turn and five commands. That verifies demo execution,
+  not completion of a desktop task. The initial `make brain-only` install
+  took 9.36 s (one sample, package cache not controlled; no Swift app build).
+  Zipline has no matched install or startup-only measurement here.
+- **Zipline:** commit `7dbaa9e8579cfd0379031ac38638306dfd8f4652`, Rust 1.99.0.
+  The harness does not sample task RAM on macOS; the table reports peak RSS
+  over the whole binary invocation. The Windows per-batch peaks in PR #13
+  are also process high-water marks, not isolated task measurements.
+- **Process measurement:** macOS `/usr/bin/time -l` measured launch to exit
+  and maximum resident set size (bytes, converted to MiB). The Freefall
+  sample includes Python import, capture setup, scripted dispatch and teardown;
+  the Zipline sample includes startup, all five batches and report output.
+  These are different workloads and neither measures live task completion;
+  no head-to-head speed or RAM ratio is implied.
+- **Untested:** OpenRouter live workflows require an API key, which was not
+  available. No compatible local model server was configured. A local model
+  could remove the key requirement, but a live comparison would still need
+  equivalent workflows and independent verification of each result on both agents.
+
+From the Zipline checkout, with the pinned Freefall checkout next to it:
+
+```sh
+(cd ../freefall && make brain-only)
+sh benchmarks/freefall-demo.sh ../freefall
+
+cargo build --release --locked --bin zipline-bench
+for run in 1 2 3 4 5; do
+    /usr/bin/time -l target/release/zipline-bench --iterations 10000
+done
+```
