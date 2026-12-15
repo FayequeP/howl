@@ -225,7 +225,10 @@ fn before_then(rest: &str) -> &str {
 
 fn is_payload(verb: &str) -> bool {
     TYPE_VERBS.contains(&verb)
-        || matches!(verb, "ty" | "append" | "set" | "search" | "create" | "rename" | "move")
+        || matches!(
+            verb,
+            "ty" | "append" | "set" | "search" | "create" | "rename" | "move"
+        )
 }
 
 /// Select the next clause from the current snapshot, without splitting an

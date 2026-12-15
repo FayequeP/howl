@@ -200,12 +200,12 @@ fn missing_invoke_event_requires_the_expected_explorer_folder_change() {
         (
             dir.0.clone(),
             std::process::ExitCode::FAILURE,
-            "Unverified (Unknown)",
+            "Could not verify: invoke 'Inbox'. Check the target before retrying.",
         ),
         (
             unrelated,
             std::process::ExitCode::FAILURE,
-            "Unverified (Unknown)",
+            "Could not verify: invoke 'Inbox'. Check the target before retrying.",
         ),
     ] {
         let mut session = AppSession::new(
@@ -224,7 +224,10 @@ fn missing_invoke_event_requires_the_expected_explorer_folder_change() {
             Duration::from_millis(1),
         );
         let mut io = ScriptedIo::new(Vec::<&str>::new(), [true]);
-        assert_eq!(session.run_spoken_request("open Inbox", &mut io), expected_exit);
+        assert_eq!(
+            session.run_spoken_request("open Inbox", &mut io),
+            expected_exit
+        );
         assert!(
             io.stdout.iter().any(|line| line.starts_with(expected_text)),
             "{:?}",
