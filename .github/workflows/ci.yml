@@ -20,6 +20,20 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
 
+  check-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update
+      - run: rustup default stable
+      - run: rustup component add rustfmt clippy
+      - uses: Swatinem/rust-cache@c676846f29d98ff6b0106d3608c7ffd4048af17b # v2.9.0
+        with:
+          cache-bin: "false"
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
   windows-tasks:
     runs-on: windows-latest
     timeout-minutes: 15
@@ -39,7 +53,50 @@ jobs:
           path: windows-tasks.log
           if-no-files-found: error
 
+  # Reports whether this runner can loop audio into Zipline's microphone.
+  # A green probe is not a voice result: read its summary.
+  voice-capture-probe:
+    name: voice-capture-probe (not a voice test)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: powershell
+    outputs:
+      capture: ${{ steps.report.outputs.capture }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update
+      - run: rustup default stable
+      - name: Allow microphone access on the throwaway runner
+        run: ./scripts/voice-harness/ci-allow-microphone.ps1
+      - name: Probe audio loopback into Zipline's microphone
+        run: ./scripts/voice-harness/probe.ps1
+      - name: Report whether the voice job will run
+        id: report
+        shell: pwsh
+        run: |
+          $probe = Get-Content -LiteralPath target/voice-probe.json -Raw | ConvertFrom-Json
+          if ($probe.capture -notin 'available', 'unavailable') { throw "Unexpected probe result: $($probe.capture)" }
+          "capture=$($probe.capture)" >> $env:GITHUB_OUTPUT
+          if ($probe.capture -eq 'available') {
+            "Audio capture is available on this runner, so the windows-voice job runs. $($probe.reason)" >> $env:GITHUB_STEP_SUMMARY
+          } else {
+            "**Voice was not tested in this run.** The windows-voice job is skipped because this runner cannot capture audio. $($probe.reason)" >> $env:GITHUB_STEP_SUMMARY
+            Write-Host "::warning title=Voice was not tested in this run::The windows-voice job is skipped. $($probe.reason)"
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: voice-capture-probe
+          path: target/voice-probe.json
+          if-no-files-found: warn
+
+  # Skipped, not passed, when the probe finds no usable capture device.
+  # When it runs it has no skip mode: it captures audio or fails.
   windows-voice:
+    needs: voice-capture-probe
+    if: needs.voice-capture-probe.outputs.capture == 'available'
     runs-on: windows-latest
     timeout-minutes: 20
     defaults:
@@ -50,7 +107,7 @@ jobs:
       - run: rustup update stable --no-self-update
       - run: rustup default stable
       - name: Install the standalone VB-CABLE driver
-        run: ./scripts/voice-harness/install-cable.ps1 -AllowUnavailable
+        run: ./scripts/voice-harness/install-cable.ps1
       - name: Ensure FFmpeg is available
         run: |
           if (!(Get-Command ffmpeg -ErrorAction SilentlyContinue) -or
@@ -58,22 +115,10 @@ jobs:
             choco install ffmpeg -y --no-progress
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+      - name: Allow microphone access on the throwaway runner
+        run: ./scripts/voice-harness/ci-allow-microphone.ps1
       - name: Score playback through Zipline's default microphone
-        run: |
-          $consentKey = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone'
-          $previous = (Get-ItemProperty -LiteralPath $consentKey -Name Value -ErrorAction SilentlyContinue).Value
-          $changed = $previous -eq 'Deny'
-          try {
-            if ($changed) {
-              Write-Host 'Temporarily allowing microphone access for the hosted runner account.'
-              Set-ItemProperty -LiteralPath $consentKey -Name Value -Value Allow
-            }
-            ./scripts/voice-harness/run.ps1 -AllowUnavailable
-          } finally {
-            if ($changed) {
-              Set-ItemProperty -LiteralPath $consentKey -Name Value -Value $previous
-            }
-          }
+        run: ./scripts/voice-harness/run.ps1
       - name: Print the uploaded report summary
         if: always()
         run: |

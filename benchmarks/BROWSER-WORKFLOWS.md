@@ -1,6 +1,18 @@
-# Live Chrome and Edge browser workflows
+# Chrome and Edge browser workflows
 
-Zipline completed 20/20 tasks in Chrome and 20/20 in Edge. These were real
+Read this first:
+
+- This records one run, made when the test was added (`e1c9f6a`). The test is
+  `#[ignore]`, runs in no CI job and has not been re-run since.
+- It is not expected to pass on current `main`. Every action on a live browser
+  now asks for confirmation, and the test's scripted user approves only the
+  form submission and the cart removal, so the other steps would stop at the
+  prompt. This follows from reading the code; the test was not run to confirm
+  it.
+- The pages are local fixtures driven through the voice CLI's session with
+  typed text. The tray has no browser path.
+
+In that run Zipline completed 20/20 tasks in Chrome and 20/20 in Edge. These were real
 headless browser sessions on local fixture sites for search, registration,
 webmail and shopping; no external accounts, emails, payments, model downloads
 or paid services were used. The input was typed voice-style text (one or more

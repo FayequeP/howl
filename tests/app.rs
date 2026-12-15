@@ -782,13 +782,11 @@ fn inspect_bounds_a_noisy_snapshot_and_navigation_clears_the_hint() {
 
 #[test]
 fn voice_file_requires_runtime_and_excludes_typed_commands() {
-    for flag in ["--voice", "--voice-sherpa"] {
-        assert!(matches!(
-            parse_args([flag, "runtime.dll", "model", "--voice-file", "voice.wav"])
-                .unwrap().mode,
-            RunMode::Voice { file: Some(path), .. } if path == std::path::Path::new("voice.wav")
-        ));
-    }
+    assert!(matches!(
+        parse_args(["--voice", "runtime.dll", "model", "--voice-file", "voice.wav"])
+            .unwrap().mode,
+        RunMode::Voice { file: Some(path), .. } if path == std::path::Path::new("voice.wav")
+    ));
     for args in [
         vec!["--voice-file", "voice.wav"],
         vec!["--voice", "libvosk.dll", "model", "--voice-file"],

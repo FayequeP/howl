@@ -33,8 +33,8 @@ peak working set of the Rust test process, not total system or build memory.
 
 The test plays WAVs on the Windows render endpoint (WinMM `PlaySoundW`).
 The driver loops that audio into the Windows default microphone, which is
-opened by Zipline's production `Microphone` (WinMM `waveInOpen` with
-`WAVE_MAPPER`). The test drives the production `PushToTalk` and Vosk
+opened by Zipline's production `Microphone` (shared-mode WASAPI, falling back
+to WinMM `waveInOpen`). The test drives the production `PushToTalk` and Vosk
 decoder; it automates press/release instead of synthesizing console
 keyboard events. It does not feed source PCM to the recognizer.
 
@@ -42,8 +42,9 @@ The final transcript alone goes to Zipline's actual Grammar, safety policy,
 Engine and event verifier. A successful task must dispatch the expected
 operation on the expected target and receive `Verified`. The test uses an
 isolated UI/action fixture, with a decoy button, so a bad transcript cannot
-operate the desktop. This scores the voice-to-verified-action pipeline,
-not native UI Automation or foreground push-to-talk hotkeys.
+operate the desktop. This scores the voice-to-verified-action pipeline on a
+simulated target. It does not cover native UI Automation, the tray app, its
+global shortcut or a physical microphone.
 
 Each of five requests has a clean and a seeded pink-noise variant. The
 noise gain targets +10 dB SNR over the clip using FFmpeg RMS measurements
@@ -68,14 +69,26 @@ accent benchmark.
   live test; the other samples characterize accuracy rather than set
   thresholds.
 
-The hosted Windows CI job tries to provision the driver, then uploads the
-live report. It temporarily enables microphone access if the hosted
-runner account has explicitly denied it, then restores that setting.
-If the driver does not expose both endpoints or a standalone WinMM probe
-cannot open the selected microphone at 16 kHz mono PCM, the report
-explicitly says `skipped`. If the probe opens the microphone but the
-Zipline control fails, that is a test failure, not a skip. The
-normal workspace tests always cover scoring without audio hardware.
+## In CI
+
+Two jobs run on GitHub's hosted Windows runner:
+
+- `voice-capture-probe` installs the driver and runs `probe.ps1`, which plays
+  a short tone and checks that Zipline's `Microphone` hears it. It writes
+  `available` or `unavailable` with the reason to the job summary. A green
+  probe only means the probe ran; it recognizes no speech.
+- `windows-voice` runs `run.ps1` only when the probe reported `available`.
+  Neither script has a skip mode: the run captures audio or fails. When the
+  probe reports `unavailable`, GitHub shows `windows-voice` as **skipped**. A
+  skipped job is not a pass and provides no voice evidence.
+
+Both jobs first run `ci-allow-microphone.ps1`, which grants desktop apps
+microphone access in the registry. It is meant for throwaway CI machines;
+`run.ps1` and `probe.ps1` do not change privacy settings. Without it the
+hosted runner refuses capture with "Access is denied", because the per-user
+consent value is unset there.
+
+The normal workspace tests always cover scoring without audio hardware.
 
 ## Sources and verification
 
@@ -123,9 +136,27 @@ rather than silently replacing the pinned clip.
   “Open the terminal.” (take `20261102T204154Z_4k7q6h`). The harness
   resamples the recordings and adds noise to the labeled noisy variants.
 
-## Local baseline
+## Results so far
 
-One live run on an x64 Windows Server 2022 VM, with VB-CABLE Pack 46,
+These are a handful of single runs, not distributions.
+
+The first three hosted-runner runs that captured audio (GitHub
+`windows-latest`, 2026-12-15, same ten clips each time):
+
+| Run | Exact transcripts | Word errors | Intended tasks verified | Gating "Click Save" clip |
+| --- | ---: | ---: | ---: | --- |
+| 1 | 9/10 | 1/26 (3.8%) | 9/10 | Passed |
+| 2 | 8/10 | 2/26 (7.7%) | 8/10 | Passed |
+| 3 | 6/10 | 5/26 (19.2%) | 6/10 | Passed |
+
+Recognition through the virtual cable on the hosted runner varies from run to
+run. The misses were mostly the human recordings ("Open the terminal" heard
+as "open a terminal" or "open determine"), and in run 3 the clean synthetic
+"Click Cancel" was heard as "click castle". Only the clean "Click Save" clip
+decides the job, so the job passed all three times; a mishearing of that one
+clip would fail it. The harness process peaked at 150 to 157 MiB working set.
+
+One earlier local run on an x64 Windows Server 2022 VM, with VB-CABLE Pack 46,
 Vosk 0.3.45 and FFmpeg 9.0.2:
 
 | Measure | Result |
