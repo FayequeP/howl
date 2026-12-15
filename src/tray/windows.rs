@@ -1,6 +1,8 @@
 use crate::{
     instance::Instance,
+    push_to_talk::{Event, Status},
     shell::{self, Confirmation, MODES},
+    voice::Worker,
     wizard::{
         self, LaunchOptions, MicTestOutcome, PracticeState, VoiceDownloadState, WizardState,
         WizardStep,
@@ -14,7 +16,7 @@ use std::{
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, Sender},
+        mpsc::{self, Receiver, Sender, TryRecvError},
     },
     thread,
     time::{Duration, Instant},
@@ -51,6 +53,7 @@ use windows::{
 use zipline::{
     actions::contract::Operation,
     core::contract::StepOutcome,
+    overlay::{WindowsOverlay, contract::Overlay},
     verification::contract::Verification,
     voice::{
         mic_check::{MicStatus, SPEECH_LEVEL_THRESHOLD},
@@ -75,6 +78,7 @@ const CONTROL_EVENT: u32 = WM_APP + 3;
 const RESTORE_TRAY: u32 = WM_APP + 4;
 const WORKER_EVENT: u32 = WM_APP + 5;
 const HOTKEY: i32 = 1;
+const VOICE_TIMER: usize = 1;
 const INPUT_LIMIT: usize = 1024;
 const RUN: usize = 101;
 const SETTINGS: usize = 102;
@@ -208,6 +212,10 @@ struct App {
     worker_rx: Receiver<WorkerEvent>,
     tray: NOTIFYICONDATAW,
     hotkey: bool,
+    voice: Option<Worker>,
+    overlay: Option<WindowsOverlay>,
+    voice_status: Status,
+    hide_hint_at: Option<Instant>,
     _fonts: Fonts,
 }
 
@@ -295,7 +303,7 @@ impl App {
             )?;
             let result = layout.label(command, w!("Ready."), [24, 158, 472, 42], fonts.body)?;
             let shortcut = if hotkey {
-                w!("Ctrl+Alt+Space opens Zipline.")
+                w!("Hold Ctrl+Alt+Space to talk.")
             } else {
                 w!("Use the tray icon to open Zipline.")
             };
@@ -472,7 +480,7 @@ impl App {
                 ..Default::default()
             };
             let tooltip = wide(if hotkey {
-                "Zipline · Ctrl+Alt+Space"
+                "Zipline · Hold Ctrl+Alt+Space to talk"
             } else {
                 "Zipline"
             });
@@ -503,6 +511,10 @@ impl App {
                 settings_status,
                 tray,
                 hotkey,
+                voice: None,
+                overlay: None,
+                voice_status: Status::default(),
+                hide_hint_at: None,
                 _fonts: fonts,
                 preference_path: env::var_os("LOCALAPPDATA")
                     .map(|root| PathBuf::from(root).join("Zipline").join("provider")),
@@ -538,7 +550,7 @@ impl App {
         }
     }
 
-    unsafe fn pump(&self) -> Result<()> {
+    unsafe fn pump(mut self) -> Result<()> {
         unsafe {
             let mut msg = MSG::default();
             loop {
@@ -548,7 +560,12 @@ impl App {
                     _ => {}
                 }
                 match msg.message {
-                    WM_HOTKEY if msg.wParam.0 == HOTKEY as usize => self.open_command(),
+                    WM_HOTKEY if msg.hwnd == self.command && msg.wParam.0 == HOTKEY as usize => {
+                        self.start_voice();
+                    }
+                    WM_TIMER if msg.hwnd == self.command && msg.wParam.0 == VOICE_TIMER => {
+                        self.poll_voice();
+                    }
                     TRAY_EVENT if msg.hwnd == self.command => {
                         match (msg.lParam.0 as u32) & 0xffff {
                             NIN_SELECT | NIN_KEYSELECT => self.open_command(),
@@ -573,6 +590,88 @@ impl App {
                         DispatchMessageW(&msg);
                     }
                 }
+            }
+        }
+    }
+
+    fn start_voice(&mut self) {
+        if !self.voice_status.update(Event::Pressed) {
+            return;
+        }
+        self.hide_hint_at = None;
+        if self.overlay.is_none() {
+            self.overlay = WindowsOverlay::new().ok();
+        }
+        self.render_voice_status();
+
+        if self.voice.is_none() {
+            self.voice = Worker::new().ok();
+        }
+        let timer = unsafe { SetTimer(Some(self.command), VOICE_TIMER, 15, None) } != 0;
+        if !timer || !self.voice.as_ref().is_some_and(Worker::start) {
+            self.finish_voice_unavailable();
+        }
+    }
+
+    fn poll_voice(&mut self) {
+        if let Some(deadline) = self.hide_hint_at {
+            if Instant::now() >= deadline {
+                self.hide_hint_at = None;
+                let _ = unsafe { KillTimer(Some(self.command), VOICE_TIMER) };
+                if self.voice_status.update(Event::Dismissed) {
+                    self.render_voice_status();
+                }
+            }
+            return;
+        }
+        if let Some(voice) = &self.voice {
+            match voice.update() {
+                Ok(update) => {
+                    if self.voice_status.update(update.event) {
+                        if let Some(detail) = update.detail {
+                            unsafe { set_text(self.result, detail) };
+                        }
+                        self.render_voice_status();
+                        let duration = match self.voice_status {
+                            Status::Done => 2,
+                            Status::NeedsInput => 6,
+                            _ => return,
+                        };
+                        self.hide_hint_at = Some(Instant::now() + Duration::from_secs(duration));
+                        let _ = unsafe {
+                            SetTimer(
+                                Some(self.command),
+                                VOICE_TIMER,
+                                duration as u32 * 1000,
+                                None,
+                            )
+                        };
+                    }
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.voice = None;
+                    self.finish_voice_unavailable();
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+    }
+
+    fn finish_voice_unavailable(&mut self) {
+        if self.voice_status.update(Event::Finished(None)) {
+            unsafe { set_text(self.result, "Voice unavailable. Type instead.") };
+            self.render_voice_status();
+            self.hide_hint_at = Some(Instant::now() + Duration::from_secs(6));
+            let _ = unsafe { SetTimer(Some(self.command), VOICE_TIMER, 6000, None) };
+        }
+    }
+
+    fn render_voice_status(&mut self) {
+        if let Some(overlay) = &mut self.overlay {
+            if let Some(hint) = self.voice_status.hint() {
+                overlay.show(hint);
+            } else {
+                overlay.hide();
             }
         }
     }

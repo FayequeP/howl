@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Zipline offline browser workflows</title>
+<main></main>
+<script>
+"use strict";
+const main = document.querySelector("main");
+const mode = location.pathname.split("/")[1];
+const report = (action, value) => {
+  const query = new URLSearchParams({action, value});
+  fetch(location.pathname + "/outcome?" + query, {method: "POST"});
+};
+const render = (title, content) => {
+  main.innerHTML = "<h1>" + title + "</h1>" + content + '<p role="status"></p>';
+};
+const status = (text) => { main.querySelector('[role="status"]').textContent = text; };
+const on = (id, handler) => { document.getElementById(id).onclick = handler; };
+const form = (handler) => {
+  main.querySelector("form").onsubmit = (event) => {
+    event.preventDefault();
+    handler(new FormData(event.currentTarget));
+  };
+};
+if (mode === "search") {
+  const pages = ["Bicycle repair", "Weather forecast", "Wildflower guide", "Train timetable", "City library"];
+  render("Local search", '<form><label>Search query<input type="search" name="q" required></label> <button>Search</button></form><ul></ul><article></article>');
+  form((data) => {
+    const q = data.get("q");
+    const matches = pages.filter(page => page.toLowerCase().includes(q.toLowerCase()));
+    const results = main.querySelector("ul");
+    results.replaceChildren();
+    for (const title of matches) {
+      const li = document.createElement("li");
+      const link = document.createElement("a");
+      link.href = "#" + title.toLowerCase().replaceAll(" ", "-");
+      link.textContent = title;
+      link.onclick = () => {
+        main.querySelector("article").textContent = "Reading: " + title;
+        report("open-result", title);
+      };
+      results.append(li);
+      li.append(link);
+    }
+    status(matches.length + " results");
+    report("search", q + ":" + matches.length);
+  });
+} else if (mode === "forms") {
+  render("Community event registration", `
+    <form>
+      <label>Full name<input name="name" required></label>
+      <label>Email address<input type="email" name="email" required></label>
+      <label>Workshop <select name="workshop"><option>Painting</option><option>Pottery</option></select></label>
+      <label>Notes<textarea name="notes"></textarea></label>
+      <label><input type="checkbox" name="newsletter"> Newsletter</label>
+      <button>Submit registration</button>
+    </form>`);
+  form((data) => {
+    const receipt = Object.fromEntries(data);
+    status("Registered " + receipt.name + " for " + receipt.workshop);
+    report("register", [receipt.name, receipt.email, receipt.workshop, receipt.notes, data.has("newsletter")].join("|"));
+  });
+} else if (mode === "mail") {
+  let unread = true;
+  let starred = false;
+  let archived = false;
+  render("Sample webmail inbox", `
+    <ul><li id="message"><button id="open">Open weekend plans</button></li></ul>
+    <section id="reading" hidden>
+      <h2>Weekend plans</h2><p>Let's meet at the park.</p>
+      <button id="unread">Mark as unread</button>
+      <button id="star" aria-pressed="false">Star message</button>
+      <button id="archive">Archive message</button>
+    </section>
+    <button id="compose">Compose</button>
+    <form hidden>
+      <label>Recipient<input type="email" name="recipient" required></label>
+      <label>Subject<input name="subject" required></label>
+      <label>Message body<textarea name="body" required></textarea></label>
+      <button>Save draft</button>
+    </form>`);
+  const reading = document.getElementById("reading");
+  on("open", () => {
+    if (archived) return;
+    reading.hidden = false;
+    unread = false;
+    status("Reading weekend plans");
+    report("read", String(!unread && !reading.hidden));
+  });
+  on("unread", () => {
+    unread = true;
+    reading.hidden = true;
+    status("Marked unread");
+    report("unread", String(unread && reading.hidden));
+  });
+  on("star", () => {
+    starred = !starred;
+    document.getElementById("star").setAttribute("aria-pressed", String(starred));
+    status(starred ? "Starred" : "Unstarred");
+    report("star", String(starred));
+  });
+  on("archive", () => {
+    archived = true;
+    document.getElementById("message").remove();
+    reading.hidden = true;
+    status("Archived");
+    report("archive", String(archived && !document.getElementById("message")));
+  });
+  on("compose", () => { main.querySelector("form").hidden = false; });
+  form((data) => {
+    const draft = JSON.stringify(Object.fromEntries(data));
+    sessionStorage.setItem("draft", draft);
+    status("Draft saved, not sent");
+    report("draft", sessionStorage.getItem("draft"));
+  });
+} else if (mode === "shop") {
+  const cart = new Map();
+  render("Sample shop", `
+    <button id="mug">Add mug to cart</button>
+    <button id="tea">Add tea to cart</button>
+    <button id="view">View cart</button>
+    <section id="cart" hidden>
+      <h2>Shopping cart</h2><ul></ul>
+      <button id="remove">Remove mug</button>
+    </section>`);
+  const section = document.getElementById("cart");
+  const update = (action) => {
+    const summary = [...cart].map(([item, quantity]) => item + ":" + quantity);
+    section.querySelector("ul").replaceChildren(...summary.map(line => {
+      const li = document.createElement("li");
+      li.textContent = line;
+      return li;
+    }));
+    status([...cart.values()].reduce((total, quantity) => total + quantity, 0) + " items");
+    report(action, summary.join(","));
+  };
+  const add = (item) => {
+    cart.set(item, (cart.get(item) || 0) + 1);
+    update("add");
+  };
+  on("mug", () => add("mug"));
+  on("tea", () => add("tea"));
+  on("view", () => { section.hidden = false; update("view"); });
+  on("remove", () => { cart.delete("mug"); update("remove"); });
+}
+</script>

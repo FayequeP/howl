@@ -1,0 +1,369 @@
+use super::{
+    BARE_BUTTONS, Grammar, INVOKE_VERBS, TYPE_VERBS, Targets,
+    contract::{CommandResolver, Resolution},
+    normalize_name, resolve, split_verb, unquote,
+};
+use crate::{
+    actions::contract::Operation,
+    uia::contract::{Element, Role, Snapshot, TreeQuality},
+};
+
+/// Optional local intent/target interpreter, e.g. a local Laya adapter.
+/// Return one exact grammar command, or abstain. The suggestion cannot dispatch
+/// actions and is re-resolved against the current snapshot by trusted grammar.
+pub trait LocalSpeechFallback {
+    fn suggest_command(&self, clause: &str, snapshot: &Snapshot) -> Option<String>;
+}
+
+/// Resolve one spoken clause. No model or network access is used by default.
+#[derive(Default)]
+pub struct SpeechResolver<'a> {
+    fallback: Option<&'a dyn LocalSpeechFallback>,
+}
+
+impl<'a> SpeechResolver<'a> {
+    pub fn with_fallback(fallback: &'a dyn LocalSpeechFallback) -> Self {
+        Self {
+            fallback: Some(fallback),
+        }
+    }
+}
+
+impl CommandResolver for SpeechResolver<'_> {
+    fn resolve(&self, clause: &str, snapshot: &Snapshot) -> Resolution {
+        if snapshot.quality == TreeQuality::Unavailable {
+            return Resolution::Unmatched;
+        }
+        let clause = clean_start(clause);
+        let Some((verb, rest)) = spoken_verb(clause) else {
+            return Resolution::Unmatched;
+        };
+        let rest = if is_payload(&verb) {
+            rest
+        } else {
+            let exact = Grammar.resolve(&format!("{verb} {rest}"), snapshot);
+            if exact != Resolution::Unmatched {
+                return exact;
+            }
+            trim_politeness(rest)
+        };
+        let command = format!("{verb} {rest}");
+        let exact = if verb == "search" && !rest.is_empty() {
+            Targets {
+                snapshot,
+                fuzzy: false,
+            }
+            .pick("Search", &[Role::Edit], |_| {
+                Operation::SetValue(unquote(rest).into())
+            })
+        } else {
+            Grammar.resolve(&command, snapshot)
+        };
+        if exact != Resolution::Unmatched {
+            return exact;
+        }
+        if verb != "search" || rest.is_empty() {
+            let fuzzy = resolve(&command, snapshot, true);
+            if fuzzy != Resolution::Unmatched {
+                return fuzzy;
+            }
+        }
+        self.fallback
+            .and_then(|fallback| fallback.suggest_command(clause, snapshot))
+            .map_or(Resolution::Unmatched, |suggestion| {
+                Grammar.resolve(&suggestion, snapshot)
+            })
+    }
+}
+
+fn clean_start(mut clause: &str) -> &str {
+    loop {
+        clause = clause.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        let Some((word, rest)) = split_verb(clause) else {
+            return clause;
+        };
+        match word.trim_end_matches(',').to_ascii_lowercase().as_str() {
+            "uh" | "um" | "erm" | "hey" | "okay" | "zipline" | "please" => clause = rest,
+            "can" | "could" | "would" | "will" => {
+                let Some((you, tail)) = split_verb(rest) else {
+                    return clause;
+                };
+                if !you.eq_ignore_ascii_case("you") {
+                    return clause;
+                }
+                clause = tail;
+            }
+            _ => return clause,
+        }
+    }
+}
+
+pub(super) fn trim_politeness(rest: &str) -> &str {
+    let body = rest.trim_end_matches(['.', '!', '?']).trim_end();
+    for suffix in ["please", "for me", "thanks", "thank you"] {
+        if let Some((head, tail)) = body.split_at_checked(body.len().saturating_sub(suffix.len()))
+            && tail.eq_ignore_ascii_case(suffix)
+            && (head.is_empty() || head.ends_with(char::is_whitespace))
+        {
+            return head.trim_end().trim_end_matches(',').trim_end();
+        }
+    }
+    rest
+}
+
+fn spoken_verb(clause: &str) -> Option<(String, &str)> {
+    let (verb, rest) = split_verb(clause.trim_end())?;
+    let verb = verb.to_ascii_lowercase();
+    if verb == "search" && trim_politeness(rest).is_empty() {
+        return Some((verb, ""));
+    }
+    if verb == "look"
+        && let Some((up, tail)) = split_verb(rest)
+        && up.eq_ignore_ascii_case("up")
+    {
+        return Some(("search".into(), tail));
+    }
+    let verb = match verb.as_str() {
+        "launch" | "start" => "open",
+        "google" => "search",
+        "press" | "tap" | "hit" => "click",
+        _ => &verb,
+    };
+    Some((verb.to_owned(), rest))
+}
+
+fn is_payload(verb: &str) -> bool {
+    TYPE_VERBS.contains(&verb) || matches!(verb, "set" | "search")
+}
+
+/// Select the next clause from the current snapshot, without splitting an
+/// exact target name at a bare "and" or looking inside quotes.
+/// A bare "and" in dictation or a search query remains literal; say "then"
+/// or "and then" to follow those clauses with another command.
+pub fn next_clause<'a>(transcript: &'a str, snapshot: &Snapshot) -> (&'a str, &'a str) {
+    let transcript = transcript.trim();
+    let payload = spoken_verb(clean_start(transcript)).is_some_and(|(verb, _)| is_payload(&verb));
+    let mut split = None;
+    let mut quote = None;
+    let mut start = true;
+    for (index, ch) in transcript.char_indices() {
+        let at_start = start;
+        start = ch.is_whitespace();
+        if let Some(delimiter) = quote {
+            if ch == delimiter {
+                quote = None;
+            }
+            continue;
+        }
+        if !at_start || start {
+            continue;
+        }
+        if matches!(ch, '"' | '\'') {
+            quote = Some(ch);
+            continue;
+        }
+        if index == 0 {
+            continue;
+        }
+        let Some((word, tail)) = split_verb(&transcript[index..]) else {
+            continue;
+        };
+        let Some((explicit, tail)) = conjunction(word, tail) else {
+            continue;
+        };
+        if (!payload || explicit) && starts_command(tail) {
+            let clause = transcript[..index].trim_end_matches([',', ' ']);
+            if split.is_none() || exact_target(clause, snapshot) {
+                split = Some((clause, tail));
+            }
+            if explicit {
+                return split.unwrap_or((clause, tail));
+            }
+        }
+    }
+    if let Some(split) = split
+        && !exact_target(transcript, snapshot)
+    {
+        return split;
+    }
+    (transcript, "")
+}
+
+fn exact_target(clause: &str, snapshot: &Snapshot) -> bool {
+    spoken_verb(clean_start(clause)).is_some_and(|(verb, rest)| {
+        !is_payload(&verb)
+            && [rest, trim_politeness(rest)].iter().any(|rest| {
+                Grammar.resolve(&format!("{verb} {rest}"), snapshot) != Resolution::Unmatched
+            })
+    })
+}
+
+fn conjunction<'a>(word: &str, tail: &'a str) -> Option<(bool, &'a str)> {
+    let word = word.trim_end_matches(',');
+    if word.eq_ignore_ascii_case("then") {
+        Some((true, tail))
+    } else if word.eq_ignore_ascii_case("and") {
+        Some(match split_verb(tail) {
+            Some((then, tail)) if then.trim_end_matches(',').eq_ignore_ascii_case("then") => {
+                (true, tail)
+            }
+            _ => (false, tail),
+        })
+    } else {
+        None
+    }
+}
+
+fn starts_command(mut tail: &str) -> bool {
+    while let Some((verb, rest)) = spoken_verb(clean_start(tail)) {
+        if !rest.is_empty()
+            && (INVOKE_VERBS.contains(&verb.as_str())
+                || is_payload(&verb)
+                || matches!(verb.as_str(), "clear" | "scroll" | "toggle" | "select"))
+        {
+            return true;
+        }
+        if !BARE_BUTTONS.contains(&verb.as_str()) {
+            return false;
+        }
+        if trim_politeness(rest).is_empty() {
+            return true;
+        }
+        let Some((explicit, next)) = bare_continuation(rest) else {
+            return false;
+        };
+        if explicit {
+            return true;
+        }
+        tail = next;
+    }
+    false
+}
+
+fn bare_continuation(rest: &str) -> Option<(bool, &str)> {
+    std::iter::once(0)
+        .chain(
+            rest.match_indices(char::is_whitespace)
+                .map(|(index, _)| index),
+        )
+        .find_map(|index| {
+            let (before, after) = rest.split_at(index);
+            if !trim_politeness(before.trim_end()).is_empty() {
+                return None;
+            }
+            let (word, tail) = split_verb(after.trim_start())?;
+            conjunction(word, tail).filter(|(_, tail)| !tail.is_empty())
+        })
+}
+
+pub(super) fn number_words(count: &str) -> Option<i32> {
+    const SMALL: &[&str] = &[
+        "zero",
+        "one",
+        "two",
+        "three",
+        "four",
+        "five",
+        "six",
+        "seven",
+        "eight",
+        "nine",
+        "ten",
+        "eleven",
+        "twelve",
+        "thirteen",
+        "fourteen",
+        "fifteen",
+        "sixteen",
+        "seventeen",
+        "eighteen",
+        "nineteen",
+    ];
+    const TENS: &[&str] = &[
+        "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+    ];
+    let position = |words: &[&str], word: &str| {
+        words
+            .iter()
+            .position(|item| *item == word)
+            .map(|i| i as i32)
+    };
+    let parts: Vec<_> = count
+        .split(|c: char| c == '-' || c.is_whitespace())
+        .collect();
+    match parts.as_slice() {
+        [first, second] => Some(position(TENS, first)? * 10 + position(&SMALL[1..10], second)? + 1),
+        [first] if !first.is_empty() => {
+            position(SMALL, first).or_else(|| position(TENS, first).map(|n| n * 10))
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn fuzzy_target<'a>(
+    snapshot: &'a Snapshot,
+    targets: &[String],
+    roles: &[Role],
+) -> Result<&'a Element, Resolution> {
+    let targets: Vec<_> = targets.iter().map(|target| target_words(target)).collect();
+    let mut best = None;
+    let mut tied = false;
+    for element in snapshot.elements.iter().filter(|e| roles.contains(&e.role)) {
+        let name = normalize_name(&element.name);
+        let name = target_words(&name);
+        let Some(score) = targets
+            .iter()
+            .filter_map(|target| distance(target, &name))
+            .min()
+        else {
+            continue;
+        };
+        match best {
+            Some((previous, _)) if score > previous => {}
+            Some((previous, _)) if score == previous => tied = true,
+            _ => {
+                best = Some((score, element));
+                tied = false;
+            }
+        }
+    }
+    match best {
+        Some(_) if tied => Err(Resolution::Ambiguous),
+        Some((_, element)) => Ok(element),
+        None => Err(Resolution::Unmatched),
+    }
+}
+
+fn target_words(name: &str) -> Vec<&str> {
+    name.split(|c: char| !c.is_alphanumeric() && !matches!(c, '\'' | '’'))
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+fn distance(target: &[&str], name: &[&str]) -> Option<u8> {
+    if target.is_empty() || target.len() != name.len() {
+        return None;
+    }
+    let mut differences = target.iter().zip(name).filter(|(a, b)| a != b);
+    match (differences.next(), differences.next()) {
+        (None, _) => Some(0),
+        (Some((a, b)), None) if close_word(a, b) => Some(1),
+        _ => None,
+    }
+}
+
+fn close_word(a: &str, b: &str) -> bool {
+    if !a.bytes().chain(b.bytes()).all(|c| c.is_ascii_alphabetic()) {
+        return false;
+    }
+    let (a, b) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    if a.len() < 5 || b.len() - a.len() > 1 {
+        return false;
+    }
+    let prefix = a.bytes().zip(b.bytes()).take_while(|(a, b)| a == b).count();
+    let (a, b) = (&a.as_bytes()[prefix..], &b.as_bytes()[prefix..]);
+    if a.len() < b.len() {
+        return a == &b[1..];
+    }
+    a[1..] == b[1..] || a.len() >= 2 && a[0] == b[1] && a[1] == b[0] && a[2..] == b[2..]
+}

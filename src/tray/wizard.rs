@@ -76,8 +76,8 @@ impl WizardStep {
                 "We check that Windows sees your microphone and that it picks up your voice clearly."
             ),
             Self::QuickGuide => concat!(
-                "1. Open Zipline anytime: press Ctrl+Alt+Space or click the Zipline icon in your taskbar.\r\n\r\n",
-                "2. Speak a task: click Listen (or hold Space), say a command like \"click save\", then stop. Typing always works too.\r\n\r\n",
+                "1. Talk anytime: hold Ctrl+Alt+Space to speak, or click the Zipline icon in your taskbar to open the command bar.\r\n\r\n",
+                "2. Speak or type: click Speak (or Start listening in practice), say a command like \"click save\", then stop. Typing always works too.\r\n\r\n",
                 "3. Stay in control: safe actions run right away. Risky actions (Delete, Send, Pay) always ask first. Admin prompts are blocked."
             ),
             Self::TryVoice => concat!(
