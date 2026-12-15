@@ -2,6 +2,7 @@
 
 use std::{
     process::{Child, Command, Stdio},
+    sync::{Mutex, MutexGuard, PoisonError},
     thread,
     time::{Duration, Instant},
 };
@@ -40,6 +41,15 @@ $form.Controls.Add($remove)
 [Windows.Forms.Application]::Run($form)
 "#;
 
+/// A second live `NativeUi` session in the same process can make UI Automation drop
+/// the first session's events, so these tests, which cargo runs on parallel threads
+/// of one process, take turns.
+static ONE_SESSION: Mutex<()> = Mutex::new(());
+
+fn one_session() -> MutexGuard<'static, ()> {
+    ONE_SESSION.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 struct TestWindow(Child);
 
 impl Drop for TestWindow {
@@ -51,6 +61,7 @@ impl Drop for TestWindow {
 
 #[test]
 fn native_invoke_verifies_a_window_title_transition_but_not_an_unchanged_window() {
+    let _session = one_session();
     let window = TestWindow(
         Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", FIXTURE])
@@ -102,6 +113,7 @@ fn native_invoke_verifies_a_window_title_transition_but_not_an_unchanged_window(
 
 #[test]
 fn native_value_pattern_produces_verifiable_evidence_and_invalidates_old_refs() {
+    let _session = one_session();
     let window = TestWindow(
         Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", FIXTURE])
