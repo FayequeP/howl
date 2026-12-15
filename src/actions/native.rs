@@ -17,6 +17,9 @@ use windows::{
     core::{BSTR, Error, HRESULT, Interface},
 };
 
+mod desktop;
+pub use desktop::NativeDesktop;
+
 const LEASE_DURATION: Duration = Duration::from_millis(250);
 const MAX_SCROLL_LINES: u32 = 32;
 const MAX_FALLBACK_TEXT: usize = 2_048;
@@ -465,13 +468,7 @@ impl ForegroundLease {
         value: Option<Vec<u16>>,
         inputs: &[INPUT],
     ) -> Result<(), ActionError> {
-        let modifiers = [
-            VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN, VK_LBUTTON, VK_RBUTTON, VK_MBUTTON,
-        ];
-        if modifiers
-            .iter()
-            .any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0)
-        {
+        if user_input_held() {
             return Err(ActionError::Unavailable);
         }
         self.check()?;
@@ -508,6 +505,16 @@ impl Drop for ForegroundLease {
             }
         }
     }
+}
+
+/// The user is holding a modifier key or mouse button, so synthesized input would combine
+/// with theirs.
+fn user_input_held() -> bool {
+    [
+        VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN, VK_LBUTTON, VK_RBUTTON, VK_MBUTTON,
+    ]
+    .iter()
+    .any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0)
 }
 
 fn absolute_point(point: POINT) -> Result<(i32, i32), ActionError> {

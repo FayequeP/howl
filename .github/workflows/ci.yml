@@ -43,7 +43,7 @@ jobs:
       - run: rustup default stable
       - name: Run live Windows tasks
         run: |
-          cargo test --locked --test windows_tasks -- --ignored --test-threads=1 --nocapture 2>&1 |
+          cargo test --locked --test windows_tasks --test windows_desktop -- --ignored --test-threads=1 --nocapture 2>&1 |
             Tee-Object -FilePath windows-tasks.log
           exit $LASTEXITCODE
       - uses: actions/upload-artifact@v4
