@@ -79,7 +79,7 @@ pub fn run_zipline_task(task: &BenchTask, iterations: usize) -> TaskResult {
     result
 }
 
-fn nearest_rank(sorted: &[u128], percentile: usize) -> Option<u128> {
+pub(super) fn nearest_rank(sorted: &[u128], percentile: usize) -> Option<u128> {
     let rank = (sorted.len() as u128 * percentile as u128).div_ceil(100);
     sorted.get((rank as usize).checked_sub(1)?).copied()
 }
