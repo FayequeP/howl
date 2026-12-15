@@ -1,12 +1,14 @@
 use crate::{
     instance::Instance,
+    push_to_talk::{Event, Status},
     shell::{self, Confirmation, MODES},
+    voice::Worker,
 };
 use std::{
     env,
     mem::size_of,
     path::PathBuf,
-    sync::OnceLock,
+    sync::{OnceLock, mpsc::TryRecvError},
     thread,
     time::{Duration, Instant},
 };
@@ -35,11 +37,14 @@ use windows::{
     },
     core::{Error, PCWSTR, Result, w},
 };
-use zipline::actions::contract::Operation;
+use zipline::{
+    actions::contract::Operation,
+    overlay::{WindowsOverlay, contract::Overlay},
+};
 
 const INSTANCE_NAME: &str = "Local\\Zipline.Tray";
 const CLASS: PCWSTR = w!("ZiplineTrayInstanceWindow");
-const COMMAND_TITLE: PCWSTR = w!("Zipline · Command bar");
+const COMMAND_TITLE: PCWSTR = w!("Zipline · Type instead");
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
 const STARTUP_POLL: Duration = Duration::from_millis(25);
 const TRAY_CALLBACK: u32 = WM_APP + 1;
@@ -47,6 +52,7 @@ const TRAY_EVENT: u32 = WM_APP + 2;
 const CONTROL_EVENT: u32 = WM_APP + 3;
 const RESTORE_TRAY: u32 = WM_APP + 4;
 const HOTKEY: i32 = 1;
+const VOICE_TIMER: usize = 1;
 const INPUT_LIMIT: usize = 1024;
 const RUN: usize = 101;
 const SETTINGS: usize = 102;
@@ -126,6 +132,10 @@ struct App {
     preference_path: Option<PathBuf>,
     tray: NOTIFYICONDATAW,
     hotkey: bool,
+    voice: Option<Worker>,
+    overlay: Option<WindowsOverlay>,
+    voice_status: Status,
+    hide_hint_at: Option<Instant>,
     _fonts: Fonts,
 }
 
@@ -168,7 +178,12 @@ impl App {
             )
             .is_ok();
 
-            layout.label(command, w!("Command bar"), [24, 18, 472, 35], fonts.heading)?;
+            layout.label(
+                command,
+                w!("Type instead"),
+                [24, 18, 472, 35],
+                fonts.heading,
+            )?;
             layout.label(
                 command,
                 w!("Simulation · Commands do not change your desktop."),
@@ -202,7 +217,7 @@ impl App {
             )?;
             let result = layout.label(command, w!("Ready."), [24, 161, 472, 24], fonts.body)?;
             let shortcut = if hotkey {
-                w!("Ctrl+Alt+Space opens Zipline from any app.")
+                w!("Hold Ctrl+Alt+Space to talk.")
             } else {
                 w!("Shortcut unavailable. Use the tray menu.")
             };
@@ -283,7 +298,7 @@ impl App {
                 ..Default::default()
             };
             let tooltip = wide(if hotkey {
-                "Zipline · Ctrl+Alt+Space"
+                "Zipline · Hold Ctrl+Alt+Space to talk"
             } else {
                 "Zipline"
             });
@@ -299,6 +314,10 @@ impl App {
                 settings_status,
                 tray,
                 hotkey,
+                voice: None,
+                overlay: None,
+                voice_status: Status::default(),
+                hide_hint_at: None,
                 _fonts: fonts,
                 preference_path: env::var_os("LOCALAPPDATA")
                     .map(|root| PathBuf::from(root).join("Zipline").join("provider")),
@@ -320,7 +339,7 @@ impl App {
         }
     }
 
-    unsafe fn pump(&self) -> Result<()> {
+    unsafe fn pump(mut self) -> Result<()> {
         unsafe {
             let mut msg = MSG::default();
             loop {
@@ -330,7 +349,12 @@ impl App {
                     _ => {}
                 }
                 match msg.message {
-                    WM_HOTKEY if msg.wParam.0 == HOTKEY as usize => self.open_command(),
+                    WM_HOTKEY if msg.hwnd == self.command && msg.wParam.0 == HOTKEY as usize => {
+                        self.start_voice();
+                    }
+                    WM_TIMER if msg.hwnd == self.command && msg.wParam.0 == VOICE_TIMER => {
+                        self.poll_voice();
+                    }
                     TRAY_EVENT if msg.hwnd == self.command => {
                         match (msg.lParam.0 as u32) & 0xffff {
                             NIN_SELECT | NIN_KEYSELECT => self.open_command(),
@@ -354,6 +378,88 @@ impl App {
                         DispatchMessageW(&msg);
                     }
                 }
+            }
+        }
+    }
+
+    fn start_voice(&mut self) {
+        if !self.voice_status.update(Event::Pressed) {
+            return;
+        }
+        self.hide_hint_at = None;
+        if self.overlay.is_none() {
+            self.overlay = WindowsOverlay::new().ok();
+        }
+        self.render_voice_status();
+
+        if self.voice.is_none() {
+            self.voice = Worker::new().ok();
+        }
+        let timer = unsafe { SetTimer(Some(self.command), VOICE_TIMER, 15, None) } != 0;
+        if !timer || !self.voice.as_ref().is_some_and(Worker::start) {
+            self.finish_voice_unavailable();
+        }
+    }
+
+    fn poll_voice(&mut self) {
+        if let Some(deadline) = self.hide_hint_at {
+            if Instant::now() >= deadline {
+                self.hide_hint_at = None;
+                let _ = unsafe { KillTimer(Some(self.command), VOICE_TIMER) };
+                if self.voice_status.update(Event::Dismissed) {
+                    self.render_voice_status();
+                }
+            }
+            return;
+        }
+        if let Some(voice) = &self.voice {
+            match voice.update() {
+                Ok(update) => {
+                    if self.voice_status.update(update.event) {
+                        if let Some(detail) = update.detail {
+                            unsafe { set_text(self.result, detail) };
+                        }
+                        self.render_voice_status();
+                        let duration = match self.voice_status {
+                            Status::Done => 2,
+                            Status::NeedsInput => 6,
+                            _ => return,
+                        };
+                        self.hide_hint_at = Some(Instant::now() + Duration::from_secs(duration));
+                        let _ = unsafe {
+                            SetTimer(
+                                Some(self.command),
+                                VOICE_TIMER,
+                                duration as u32 * 1000,
+                                None,
+                            )
+                        };
+                    }
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.voice = None;
+                    self.finish_voice_unavailable();
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+    }
+
+    fn finish_voice_unavailable(&mut self) {
+        if self.voice_status.update(Event::Finished(None)) {
+            unsafe { set_text(self.result, "Voice unavailable. Type instead.") };
+            self.render_voice_status();
+            self.hide_hint_at = Some(Instant::now() + Duration::from_secs(6));
+            let _ = unsafe { SetTimer(Some(self.command), VOICE_TIMER, 6000, None) };
+        }
+    }
+
+    fn render_voice_status(&mut self) {
+        if let Some(overlay) = &mut self.overlay {
+            if let Some(hint) = self.voice_status.hint() {
+                overlay.show(hint);
+            } else {
+                overlay.hide();
             }
         }
     }
@@ -386,7 +492,7 @@ impl App {
         unsafe {
             let menu = CreatePopupMenu()?;
             let selection: Result<usize> = (|| {
-                AppendMenuW(menu, MF_STRING, OPEN, w!("Open command bar"))?;
+                AppendMenuW(menu, MF_STRING, OPEN, w!("Type instead"))?;
                 AppendMenuW(menu, MF_STRING, SETTINGS, w!("Provider settings"))?;
                 AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
                 AppendMenuW(menu, MF_STRING, EXIT, w!("Quit Zipline"))?;
