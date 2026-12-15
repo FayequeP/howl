@@ -391,9 +391,11 @@ mod tests {
 
     fn temp_log(name: &str) -> (ActivityLog, PathBuf) {
         let dir = std::env::temp_dir().join(format!(
-            "zipline-activity-{name}-{}-{:?}",
+            "zipline-activity-{name}-{}-{}",
             std::process::id(),
             SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |since| since.as_nanos())
         ));
         let path = dir.join("activity.log");
         (ActivityLog::new(Some(path.clone())), path)
