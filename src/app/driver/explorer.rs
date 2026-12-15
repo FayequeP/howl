@@ -86,6 +86,10 @@ impl UiDriver for Desktop {
         } else if !run_shell_change(self.window, change)? {
             return Ok(false);
         }
+        if change.case_only_rename {
+            return Ok(Some(stored_name(&change.destination)?.as_os_str())
+                == change.destination.file_name());
+        }
         if let Some(source) = &change.source {
             Ok(
                 matches!(fs::symlink_metadata(source), Err(error) if error.kind() == std::io::ErrorKind::NotFound)

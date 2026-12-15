@@ -65,6 +65,7 @@ pub struct ExplorerChange {
     pub(crate) source: Option<std::path::PathBuf>,
     pub(crate) destination: std::path::PathBuf,
     pub(crate) collision: bool,
+    pub(crate) case_only_rename: bool,
     #[cfg(windows)]
     destination_identity: Option<explorer::FileIdentity>,
 }
@@ -128,12 +129,21 @@ impl ExplorerChange {
             }
         };
         let existing = read(&destination)?;
-        if source.as_ref().is_some_and(|source| {
-            source
-                .as_os_str()
-                .eq_ignore_ascii_case(destination.as_os_str())
-        }) || (source.is_none() && existing.is_some())
-            || (existing.is_some()
+        let case_only_rename = if let (ExplorerCommand::Rename { .. }, Some(source), Some(_)) =
+            (&command, &source, &existing)
+        {
+            source != &destination
+                && source
+                    .as_os_str()
+                    .eq_ignore_ascii_case(destination.as_os_str())
+                && source.file_name() == Some(explorer::stored_name(&destination)?.as_os_str())
+        } else {
+            false
+        };
+        let collision = existing.is_some() && !case_only_rename;
+        if source.as_ref() == Some(&destination)
+            || (source.is_none() && collision)
+            || (collision
                 && source.as_ref().is_some_and(|source| {
                     !source.is_file()
                         || existing
@@ -144,7 +154,7 @@ impl ExplorerChange {
             return Err(ActionError::Unavailable);
         }
         Ok(Self {
-            destination_identity: if existing.is_some() {
+            destination_identity: if collision {
                 Some(explorer::file_identity(&destination)?)
             } else {
                 None
@@ -153,7 +163,8 @@ impl ExplorerChange {
             command,
             source,
             destination,
-            collision: existing.is_some(),
+            collision,
+            case_only_rename,
         })
     }
 }
@@ -162,6 +173,23 @@ impl ExplorerChange {
 mod explorer_change_tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn case_only_rename_is_not_an_overwrite_or_a_no_op() {
+        let root = std::env::temp_dir().join(format!("zipline-rename-case-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("report.txt"), "source").unwrap();
+        let command = |name: &str| ExplorerCommand::Rename {
+            item: "report.txt".into(),
+            name: name.into(),
+        };
+        let plan = ExplorerChange::prepare(root.clone(), command("Report.txt")).unwrap();
+        let no_op = ExplorerChange::prepare(root.clone(), command("report.txt"));
+        fs::remove_dir_all(root).unwrap();
+        assert!(plan.case_only_rename);
+        assert!(!plan.collision);
+        assert_eq!(no_op, Err(ActionError::Unavailable));
+    }
 
     #[test]
     fn move_keeps_the_actual_filename_when_the_command_uses_different_case() {
@@ -177,7 +205,7 @@ mod explorer_change_tests {
             },
         )
         .unwrap();
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(&root).unwrap();
         assert_eq!(plan.destination, root.join("Archive").join("Report.TXT"));
     }
 
