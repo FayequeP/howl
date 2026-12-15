@@ -1,9 +1,8 @@
 # Zipline
 
 Zipline is a local-first Windows desktop assistant designed for a $0 setup on
-a 4 GB PC with no GPU or NPU. This scaffold is one Rust binary with no external
-dependencies, model files, accounts, or network calls at runtime. The demo
-acts on an in-memory fixture, not on your desktop.
+a 4 GB PC with no GPU or NPU. The demo needs no model files, accounts, or
+network calls at runtime. It acts on an in-memory fixture, not on your desktop.
 
 ## Run and check
 
@@ -14,17 +13,30 @@ Windows SDK for the default Rust toolchain).
 rustup component add rustfmt clippy
 cargo run --locked -- click save
 # Verified: invoked Save (simulated; no desktop changes).
+cargo run --locked --bin zipline-tray
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
+
+On Windows, press **Ctrl+Alt+Space** or open **Open command bar** from the
+Zipline notification area icon (check the hidden icons menu if needed).
+Type `click save` and press Enter for a routine step, or try `click delete`
+to see the safety confirmation. Cancel or press Esc at the prompt to keep the
+step from running. Use **Quit Zipline** in the tray menu to exit.
+
+**Provider settings** saves a per-user preference in
+`%LOCALAPPDATA%\Zipline\provider`. The demo runs with deterministic rules
+regardless of that preference: local CPU and remote providers are not wired
+up, and saving a preference does not allow data to be sent anywhere.
 
 ## Module ownership
 
 Each runtime module owns its directory, its `contract.rs`, and its adapters.
 Coordinate changes to a contract with its consumers. Keep native APIs and
 provider dependencies in their owning module; the core composes adapters
-through traits. Host-wide wiring lives in `src/main.rs`.
+through traits. The CLI entry point is `src/main.rs`; the tray app entry
+point is `src/tray/main.rs`.
 
 | Module | Path | Responsibility and key interface |
 | --- | --- | --- |
@@ -39,6 +51,7 @@ through traits. Host-wide wiring lives in `src/main.rs`.
 | Brain | `src/brain/` | Suggest a typed action for unmatched steps via `Brain`; providers never dispatch actions. |
 | Voice | `src/voice/` | CPU-only push-to-talk transcription via `VoiceInput`. |
 | Overlay | `src/overlay/` | Non-blocking progress, confirmation, and result hints via `Overlay`. |
+| Tray | `src/tray/` | Native Windows notification icon, global shortcut, command bar, and provider preferences around the demo Engine. |
 | Safety | `src/safety/` | Require confirmation for send, delete, pay, permissions, installers, and unknown effects; veto admin/UAC via `SafetyGate`. |
 | Distribution | `packaging/` | Own MSIX packaging and Store signing; no runtime interface. |
 
