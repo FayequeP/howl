@@ -1,9 +1,13 @@
-//! Zipline never types into a password field and never reads what one holds. The
-//! refusal sits in front of the executor, so nothing a command, a saved task or a model
-//! asks for can reach the field.
+//! Refusals that keep Zipline from typing into a password field or reading what one
+//! holds. [`PasswordGuard`] wraps an element executor and refuses setting or appending
+//! a value. [`check_keys_into_focus`] judges a key press or paste aimed at the focused
+//! control; it protects the field only once the key-press executor calls it.
 
 use crate::{
-    actions::contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route},
+    actions::{
+        contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route},
+        desktop::{Chord, Key},
+    },
     uia::contract::ElementRef,
 };
 use std::{error::Error, fmt};
@@ -50,6 +54,52 @@ pub fn check_secret_field(
     operation: &Operation,
 ) -> Result<(), PasswordRefused> {
     if touches_value(operation) && is_password != Some(false) {
+        return Err(PasswordRefused);
+    }
+    Ok(())
+}
+
+/// A chord that puts text into the focused field: a character key on its own or with
+/// Shift, the same with Ctrl+Alt (AltGr on many layouts), or a paste (Ctrl+V,
+/// Ctrl+Shift+V, Shift+Insert).
+pub fn types_or_pastes(chord: &Chord) -> bool {
+    let character = matches!(
+        chord.key,
+        Key::Letter(_)
+            | Key::Digit(_)
+            | Key::Plus
+            | Key::Minus
+            | Key::Comma
+            | Key::Period
+            | Key::Space
+    );
+    let modifiers = chord.modifiers;
+    let typed = character && modifiers.ctrl == modifiers.alt;
+    let pasted = (chord.key == Key::Letter('V') && modifiers.ctrl && !modifiers.alt)
+        || (chord.key == Key::Insert && modifiers.shift && !modifiers.ctrl && !modifiers.alt);
+    typed || pasted
+}
+
+/// For the key-press path: refuses a chord that types or pastes into the focused
+/// control when that control is a password field or cannot be shown not to be one.
+/// `focused_is_password` is UI Automation's `IsPassword` for the focused element.
+/// Keys that cannot be parsed are refused too.
+pub fn check_keys_into_focus(
+    keys: &str,
+    focused_is_password: Option<bool>,
+) -> Result<(), PasswordRefused> {
+    let Ok(chord) = keys.parse::<Chord>() else {
+        return Err(PasswordRefused);
+    };
+    check_chord_into_focus(&chord, focused_is_password)
+}
+
+/// [`check_keys_into_focus`] for an already parsed chord.
+pub fn check_chord_into_focus(
+    chord: &Chord,
+    focused_is_password: Option<bool>,
+) -> Result<(), PasswordRefused> {
+    if types_or_pastes(chord) && focused_is_password != Some(false) {
         return Err(PasswordRefused);
     }
     Ok(())
@@ -202,6 +252,62 @@ mod tests {
             }
         }
         assert_eq!(guard.inner().executed.len(), 3 + 4 * 2);
+    }
+
+    #[test]
+    fn typing_or_pasting_keys_into_a_password_field_is_refused() {
+        for keys in [
+            "h",
+            "shift+h",
+            "2",
+            "shift+2",
+            "space",
+            "period",
+            "minus",
+            "ctrl+alt+q",
+            "ctrl+v",
+            "ctrl+shift+v",
+            "shift+insert",
+        ] {
+            for focused in [Some(true), None] {
+                assert_eq!(
+                    check_keys_into_focus(keys, focused),
+                    Err(PasswordRefused),
+                    "{keys} {focused:?}"
+                );
+            }
+            assert_eq!(check_keys_into_focus(keys, Some(false)), Ok(()), "{keys}");
+        }
+        assert_eq!(
+            check_keys_into_focus("not a key", Some(false)),
+            Err(PasswordRefused)
+        );
+    }
+
+    #[test]
+    fn keys_that_do_not_type_or_paste_pass_a_password_field() {
+        for keys in [
+            "enter",
+            "tab",
+            "shift+tab",
+            "escape",
+            "backspace",
+            "delete",
+            "left",
+            "home",
+            "ctrl+a",
+            "ctrl+c",
+            "ctrl+z",
+            "alt+f4",
+            "alt+v",
+            "f5",
+            "insert",
+            "ctrl+insert",
+        ] {
+            for focused in [Some(true), None, Some(false)] {
+                assert_eq!(check_keys_into_focus(keys, focused), Ok(()), "{keys}");
+            }
+        }
     }
 
     #[test]
