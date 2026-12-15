@@ -90,6 +90,43 @@ impl Status {
     }
 }
 
+/// The stop key is Esc pressed twice within a second. Each press still reaches the app
+/// in front, and the repeats of a held key are not a second press.
+#[derive(Debug, Default)]
+pub struct DoubleTap {
+    last: Option<u32>,
+    held: bool,
+}
+
+impl DoubleTap {
+    pub const WINDOW_MS: u32 = 1_000;
+
+    pub const fn new() -> Self {
+        Self {
+            last: None,
+            held: false,
+        }
+    }
+
+    /// A key-down at `at` milliseconds; true when it completes a double tap.
+    pub fn key_down(&mut self, at: u32) -> bool {
+        if std::mem::replace(&mut self.held, true) {
+            return false;
+        }
+        match self.last.take() {
+            Some(last) if at.wrapping_sub(last) <= Self::WINDOW_MS => true,
+            _ => {
+                self.last = Some(at);
+                false
+            }
+        }
+    }
+
+    pub fn key_up(&mut self) {
+        self.held = false;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,5 +276,32 @@ mod tests {
         assert!(status.hint(None).is_none());
         assert!(status.update(Event::Finished(None)));
         assert_eq!(status.hint(None).unwrap().text, "Needs your input");
+    }
+
+    #[test]
+    fn only_two_separate_presses_within_a_second_stop() {
+        let mut tap = DoubleTap::default();
+        assert!(!tap.key_down(10_000));
+        tap.key_up();
+        assert!(tap.key_down(10_400));
+        tap.key_up();
+
+        assert!(!tap.key_down(20_000));
+        assert!(!tap.key_down(20_030), "a held key repeats");
+        assert!(!tap.key_down(20_060));
+        tap.key_up();
+        assert!(tap.key_down(20_900));
+        tap.key_up();
+
+        assert!(!tap.key_down(30_000));
+        tap.key_up();
+        assert!(
+            !tap.key_down(31_001),
+            "too slow: this press starts a new pair"
+        );
+        tap.key_up();
+        assert!(tap.key_down(31_500));
+        tap.key_up();
+        assert!(!tap.key_down(31_700), "a third press starts over");
     }
 }

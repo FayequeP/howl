@@ -1,7 +1,7 @@
 use crate::{
     instance::Instance,
     live::{self, TargetWindow},
-    push_to_talk::{Event, Status},
+    push_to_talk::{DoubleTap, Event, Status},
     shell::{self, ConfirmationDetail, MODES, PendingClarification},
     voice::{self, Finished, HoldMode, Job, Request, UpdateKind, Worker},
     wizard::{
@@ -15,8 +15,8 @@ use std::{
     mem::size_of,
     path::PathBuf,
     sync::{
-        Arc, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock, PoisonError,
+        atomic::{AtomicBool, AtomicIsize, Ordering},
         mpsc::{self, Receiver, Sender, TryRecvError},
     },
     thread,
@@ -85,8 +85,8 @@ const TRAY_EVENT: u32 = WM_APP + 2;
 const CONTROL_EVENT: u32 = WM_APP + 3;
 const RESTORE_TRAY: u32 = WM_APP + 4;
 const WORKER_EVENT: u32 = WM_APP + 6;
+const STOP_EVENT: u32 = WM_APP + 7;
 const HOTKEY: i32 = 1;
-const STOP_HOTKEY: i32 = 2;
 const STOP_WHILE_HELD_HOTKEY: i32 = 3;
 /// A press of the shortcut released within this time opens the typed box instead of
 /// being treated as push to talk.
@@ -262,7 +262,7 @@ struct App {
     voice_note: Option<String>,
     /// The command that is running or just finished was typed.
     typed: bool,
-    stop_hotkeys: bool,
+    stop_keys: Option<StopKeys>,
     _fonts: Fonts,
 }
 
@@ -348,7 +348,7 @@ impl App {
                 fonts.body,
             )?;
             let shortcut = if hotkey {
-                w!("Ctrl+Alt+Space: tap to type, hold to talk. Esc stops a command.")
+                w!("Ctrl+Alt+Space: tap to type, hold to talk. Esc twice stops a command.")
             } else {
                 w!("Shortcut unavailable. Open Zipline from the tray icon.")
             };
@@ -567,7 +567,7 @@ impl App {
                 shortcut_pressed_at: None,
                 voice_note: None,
                 typed: false,
-                stop_hotkeys: false,
+                stop_keys: None,
                 _fonts: fonts,
                 preference_path: env::var_os("LOCALAPPDATA")
                     .map(|root| PathBuf::from(root).join("Zipline").join("provider")),
@@ -616,11 +616,11 @@ impl App {
                     }
                     WM_HOTKEY
                         if msg.hwnd == self.command
-                            && [STOP_HOTKEY as usize, STOP_WHILE_HELD_HOTKEY as usize]
-                                .contains(&msg.wParam.0) =>
+                            && msg.wParam.0 == STOP_WHILE_HELD_HOTKEY as usize =>
                     {
                         self.stop_command();
                     }
+                    STOP_EVENT if msg.hwnd == self.command => self.stop_command(),
                     WM_TIMER if msg.hwnd == self.command && msg.wParam.0 == VOICE_TIMER => {
                         self.poll_voice();
                     }
@@ -808,7 +808,7 @@ impl App {
             unsafe {
                 set_text(
                     self.result,
-                    "Still working on the last command. Esc stops it.",
+                    "Still working on the last command. Press Esc twice to stop it.",
                 )
             };
             return;
@@ -905,7 +905,7 @@ impl App {
                     }
                 }
                 UpdateKind::Finished(finished) => {
-                    self.finish(finished);
+                    self.finish(*finished);
                     return;
                 }
             }
@@ -1028,7 +1028,7 @@ impl App {
             _ => "&Push to talk (hold Ctrl+Alt+Space)",
         };
         unsafe { set_text(self.talk_button, button_label) };
-        self.set_stop_hotkeys(self.voice_status.is_active());
+        self.set_stop_keys(self.voice_status.is_active());
         if let Some(overlay) = &mut self.overlay {
             match (
                 self.voice_status.hint(self.voice_hint_detail.as_deref()),
@@ -1041,32 +1041,12 @@ impl App {
         }
     }
 
-    /// Esc stops a command only while one is listening or running; the rest of the time
-    /// the key is left to the app in front. Ctrl+Alt+Esc covers a held shortcut.
-    fn set_stop_hotkeys(&mut self, wanted: bool) {
-        if wanted == self.stop_hotkeys {
-            return;
-        }
-        unsafe {
-            if wanted {
-                let plain = RegisterHotKey(
-                    Some(self.command),
-                    STOP_HOTKEY,
-                    MOD_NOREPEAT,
-                    VK_ESCAPE.0.into(),
-                );
-                let held = RegisterHotKey(
-                    Some(self.command),
-                    STOP_WHILE_HELD_HOTKEY,
-                    MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-                    VK_ESCAPE.0.into(),
-                );
-                self.stop_hotkeys = plain.is_ok() || held.is_ok();
-            } else {
-                let _ = UnregisterHotKey(Some(self.command), STOP_HOTKEY);
-                let _ = UnregisterHotKey(Some(self.command), STOP_WHILE_HELD_HOTKEY);
-                self.stop_hotkeys = false;
-            }
+    /// The stop keys are watched only while a command is listening or running.
+    fn set_stop_keys(&mut self, wanted: bool) {
+        if wanted != self.stop_keys.is_some() {
+            self.stop_keys = wanted
+                .then(|| unsafe { StopKeys::watch(self.command) })
+                .flatten();
         }
     }
 
@@ -1667,20 +1647,91 @@ fn run_practice_demo(transcript: &str) -> StepOutcome {
 
 impl Drop for App {
     fn drop(&mut self) {
+        self.stop_keys = None;
         self.stop_active_audio();
         unsafe {
             let _ = Shell_NotifyIconW(NIM_DELETE, &self.tray);
             if self.hotkey {
                 let _ = UnregisterHotKey(Some(self.command), HOTKEY);
             }
-            if self.stop_hotkeys {
-                let _ = UnregisterHotKey(Some(self.command), STOP_HOTKEY);
-                let _ = UnregisterHotKey(Some(self.command), STOP_WHILE_HELD_HOTKEY);
-            }
             let _ = DestroyWindow(self.command);
             let _ = DestroyWindow(self.settings);
             let _ = DestroyWindow(self.wizard_ui.window);
         }
+    }
+}
+
+static STOP_WINDOW: AtomicIsize = AtomicIsize::new(0);
+static STOP_TAP: Mutex<DoubleTap> = Mutex::new(DoubleTap::new());
+
+/// While a command is active: Esc twice within a second, watched without taking the key
+/// from the app in front, or Ctrl+Alt+Esc while the shortcut is still held.
+struct StopKeys {
+    window: HWND,
+    hook: Option<HHOOK>,
+    held: bool,
+}
+
+impl StopKeys {
+    unsafe fn watch(window: HWND) -> Option<Self> {
+        *STOP_TAP.lock().unwrap_or_else(PoisonError::into_inner) = DoubleTap::new();
+        STOP_WINDOW.store(window.0 as isize, Ordering::Relaxed);
+        unsafe {
+            let instance = GetModuleHandleW(None)
+                .ok()
+                .map(|module| HINSTANCE(module.0));
+            let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(stop_key_hook), instance, 0).ok();
+            let held = RegisterHotKey(
+                Some(window),
+                STOP_WHILE_HELD_HOTKEY,
+                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                VK_ESCAPE.0.into(),
+            )
+            .is_ok();
+            (hook.is_some() || held).then_some(Self { window, hook, held })
+        }
+    }
+}
+
+impl Drop for StopKeys {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(hook) = self.hook {
+                let _ = UnhookWindowsHookEx(hook);
+            }
+            if self.held {
+                let _ = UnregisterHotKey(Some(self.window), STOP_WHILE_HELD_HOTKEY);
+            }
+        }
+        STOP_WINDOW.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Sees every Esc and always passes it on, so the app in front still gets it.
+unsafe extern "system" fn stop_key_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        if code >= 0 {
+            let key = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+            if key.vkCode == u32::from(VK_ESCAPE.0) {
+                let mut tap = STOP_TAP.lock().unwrap_or_else(PoisonError::into_inner);
+                match wparam.0 as u32 {
+                    WM_KEYDOWN | WM_SYSKEYDOWN if tap.key_down(key.time) => {
+                        let window = STOP_WINDOW.load(Ordering::Relaxed);
+                        if window != 0 {
+                            let _ = PostMessageW(
+                                Some(HWND(window as *mut _)),
+                                STOP_EVENT,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                    WM_KEYUP | WM_SYSKEYUP => tap.key_up(),
+                    _ => {}
+                }
+            }
+        }
+        CallNextHookEx(None, code, wparam, lparam)
     }
 }
 
