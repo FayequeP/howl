@@ -1,8 +1,9 @@
 use super::{
-    BARE_BUTTONS, DetailedResolution, Grammar, INVOKE_VERBS, MatchMode, TYPE_VERBS, Targets,
+    BARE_BUTTONS, DetailedResolution, Grammar, INVOKE_VERBS, MatchMode, SENTENCE_END, TYPE_VERBS,
+    Targets, contains_words,
     contract::{CommandResolver, Resolution},
-    leading_quote, normalize_name, resolve_detailed, resolve_edit, split_verb, target_words,
-    unquote,
+    leading_quote, normalize_name, resolve_detailed_in_window, resolve_edit, split_verb,
+    strip_target, target_words, unquote,
 };
 use crate::{
     actions::contract::Operation,
@@ -20,13 +21,24 @@ pub trait LocalSpeechFallback {
 #[derive(Default)]
 pub struct SpeechResolver<'a> {
     fallback: Option<&'a dyn LocalSpeechFallback>,
+    window_title: Option<&'a str>,
 }
 
 impl<'a> SpeechResolver<'a> {
     pub fn with_fallback(fallback: &'a dyn LocalSpeechFallback) -> Self {
         Self {
             fallback: Some(fallback),
+            window_title: None,
         }
+    }
+
+    /// Supply the active window title so spoken edits targeting the app name
+    /// (for example `"type hello world inside the notepad"` on `"Untitled - Notepad"`)
+    /// resolve when the window exposes a single edit control.
+    pub fn with_window_title(mut self, title: &'a str) -> Self {
+        let title = title.trim();
+        self.window_title = (!title.is_empty()).then_some(title);
+        self
     }
 }
 
@@ -50,7 +62,7 @@ impl SpeechResolver<'_> {
         if snapshot.quality == TreeQuality::Unavailable {
             return Resolution::Unmatched;
         }
-        let detailed = resolve_spoken_detailed(clause, snapshot);
+        let detailed = resolve_spoken_detailed_in_window(clause, snapshot, self.window_title);
         if !matches!(detailed, DetailedResolution::Unmatched) {
             return detailed.into_resolution();
         }
@@ -67,6 +79,14 @@ pub(super) fn resolve_spoken_detailed<'s>(
     clause: &str,
     snapshot: &'s Snapshot,
 ) -> DetailedResolution<'s> {
+    resolve_spoken_detailed_in_window(clause, snapshot, None)
+}
+
+fn resolve_spoken_detailed_in_window<'s>(
+    clause: &str,
+    snapshot: &'s Snapshot,
+    window_title: Option<&'s str>,
+) -> DetailedResolution<'s> {
     if snapshot.quality == TreeQuality::Unavailable {
         return DetailedResolution::Unmatched;
     }
@@ -79,9 +99,10 @@ pub(super) fn resolve_spoken_detailed<'s>(
             Targets {
                 snapshot,
                 mode: MatchMode::Exact,
+                window_title,
             },
             rest,
-            &[" into ", " in "],
+            &[" inside ", " into ", " in "],
             Operation::SetValue,
             false,
         );
@@ -96,9 +117,10 @@ pub(super) fn resolve_spoken_detailed<'s>(
             Targets {
                 snapshot,
                 mode: MatchMode::Fuzzy,
+                window_title,
             },
             rest,
-            &[" to ", " into "],
+            &[" to ", " into ", " inside "],
             operation,
             true,
         );
@@ -106,7 +128,12 @@ pub(super) fn resolve_spoken_detailed<'s>(
     let rest = if is_payload(&verb) {
         rest
     } else {
-        let exact = resolve_detailed(&format!("{verb} {rest}"), snapshot, MatchMode::Partial);
+        let exact = resolve_detailed_in_window(
+            &format!("{verb} {rest}"),
+            snapshot,
+            MatchMode::Partial,
+            window_title,
+        );
         if !matches!(exact, DetailedResolution::Unmatched) {
             return exact;
         }
@@ -117,18 +144,19 @@ pub(super) fn resolve_spoken_detailed<'s>(
         Targets {
             snapshot,
             mode: MatchMode::Partial,
+            window_title,
         }
         .pick_detailed("Search", &[Role::Edit], |_| {
             Operation::SetValue(unquote(rest).into())
         })
     } else {
-        resolve_detailed(&command, snapshot, MatchMode::Partial)
+        resolve_detailed_in_window(&command, snapshot, MatchMode::Partial, window_title)
     };
     if !matches!(matched, DetailedResolution::Unmatched) {
         return matched;
     }
     if verb != "search" || rest.is_empty() {
-        let fuzzy = resolve_detailed(&command, snapshot, MatchMode::Fuzzy);
+        let fuzzy = resolve_detailed_in_window(&command, snapshot, MatchMode::Fuzzy, window_title);
         if !matches!(fuzzy, DetailedResolution::Unmatched) {
             return fuzzy;
         }
@@ -450,15 +478,117 @@ pub(super) fn fuzzy_targets<'a>(
 }
 
 fn distance(target: &[&str], name: &[&str]) -> Option<u8> {
-    if target.is_empty() || target.len() != name.len() {
+    if target.is_empty() || name.is_empty() {
         return None;
     }
-    let mut differences = target.iter().zip(name).filter(|(a, b)| a != b);
-    match (differences.next(), differences.next()) {
-        (None, _) => Some(0),
-        (Some((a, b)), None) if close_word(a, b) => Some(1),
-        _ => None,
+    if target.len() == name.len() {
+        let mut differences = target.iter().zip(name).filter(|(a, b)| a != b);
+        match (differences.next(), differences.next()) {
+            (None, _) => return Some(0),
+            (Some((a, b)), None) if close_word(a, b) => return Some(1),
+            _ => {}
+        }
     }
+    close_spoken_phrase(target, name).then_some(2)
+}
+
+/// Match compound/split and voiced/unvoiced ASR confusions such as
+/// `"not bad"` <-> `"notepad"` or `"text box"` <-> `"textbox"`.
+fn close_spoken_phrase(spoken: &[&str], candidate: &[&str]) -> bool {
+    if spoken.is_empty() || candidate.is_empty() {
+        return false;
+    }
+    let Some(a) = phonetic_key(spoken) else {
+        return false;
+    };
+    let Some(b) = phonetic_key(candidate) else {
+        return false;
+    };
+    if a.len() < 5 || b.len() < 5 || a.as_bytes()[0] != b.as_bytes()[0] {
+        return false;
+    }
+    a == b || within_one_edit(&a, &b)
+}
+
+fn phonetic_key(words: &[&str]) -> Option<String> {
+    let mut out = String::new();
+    for word in words {
+        if word.is_empty() || !word.bytes().all(|c| c.is_ascii_alphabetic()) {
+            return None;
+        }
+        for byte in word.bytes() {
+            let folded = match byte.to_ascii_lowercase() {
+                b'b' => b'p',
+                b'd' => b't',
+                b'g' => b'k',
+                b'v' => b'f',
+                b'z' => b's',
+                other => other,
+            };
+            if out.as_bytes().last() != Some(&folded) {
+                out.push(folded as char);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn within_one_edit(a: &str, b: &str) -> bool {
+    let (a, b) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    if b.len() - a.len() > 1 {
+        return false;
+    }
+    let prefix = a.bytes().zip(b.bytes()).take_while(|(a, b)| a == b).count();
+    let (a, b) = (&a.as_bytes()[prefix..], &b.as_bytes()[prefix..]);
+    if a.is_empty() {
+        return b.len() <= 1;
+    }
+    if a.len() < b.len() {
+        return a == &b[1..];
+    }
+    a[1..] == b[1..] || a.len() >= 2 && a[0] == b[1] && a[1] == b[0] && a[2..] == b[2..]
+}
+
+pub(super) fn matches_window_title(field: &str, window_title: &str, mode: MatchMode) -> bool {
+    let field = field.trim().trim_end_matches(SENTENCE_END);
+    let field = if mode == MatchMode::Fuzzy {
+        trim_politeness(field)
+    } else {
+        field
+    };
+    let mut candidates = vec![normalize_name(unquote(field))];
+    let stripped = normalize_name(strip_target(field));
+    if !candidates.contains(&stripped) {
+        candidates.push(stripped);
+    }
+    let title = normalize_name(window_title);
+    let title_words = target_words(&title);
+    if title_words.is_empty() {
+        return false;
+    }
+    for candidate in candidates.iter().filter(|c| !c.is_empty()) {
+        if *candidate == title {
+            return true;
+        }
+        let needle = target_words(candidate);
+        if needle.is_empty() {
+            continue;
+        }
+        if mode != MatchMode::Exact && contains_words(&title_words, &needle) {
+            return true;
+        }
+        if mode == MatchMode::Fuzzy {
+            for len in 1..=title_words.len().min(3) {
+                if title_words
+                    .windows(len)
+                    .any(|window| distance(&needle, window).is_some())
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn close_word(a: &str, b: &str) -> bool {

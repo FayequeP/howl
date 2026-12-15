@@ -127,9 +127,26 @@ pub fn execute_command(
     events: &mut dyn UiEvents,
     actions: &mut dyn ActionExecutor,
     command: &str,
+    spoken: bool,
+    pending: Option<&PendingClarification>,
+    approved: Option<&ConfirmationDetail>,
+    timeout: Duration,
+) -> StepResult {
+    execute_command_in_window(
+        reader, events, actions, command, spoken, pending, approved, None, timeout,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_command_in_window(
+    reader: &mut dyn UiReader,
+    events: &mut dyn UiEvents,
+    actions: &mut dyn ActionExecutor,
+    command: &str,
     _spoken: bool,
     pending: Option<&PendingClarification>,
     approved: Option<&ConfirmationDetail>,
+    window_title: Option<&str>,
     timeout: Duration,
 ) -> StepResult {
     let trimmed = command.trim();
@@ -179,8 +196,15 @@ pub fn execute_command(
             if result.outcome == StepOutcome::Completed(Verification::Verified)
                 && !pending.remaining.trim().is_empty()
             {
-                let mut rest =
-                    execute_spoken(reader, events, actions, &pending.remaining, None, timeout);
+                let mut rest = execute_spoken(
+                    reader,
+                    events,
+                    actions,
+                    &pending.remaining,
+                    None,
+                    window_title,
+                    timeout,
+                );
                 rest.executed_any = true;
                 return rest;
             }
@@ -191,7 +215,15 @@ pub fn execute_command(
         }
     }
 
-    execute_spoken(reader, events, actions, trimmed, approved, timeout)
+    execute_spoken(
+        reader,
+        events,
+        actions,
+        trimmed,
+        approved,
+        window_title,
+        timeout,
+    )
 }
 
 /// Run a single previously confirmed sensitive action, then resume any remaining
@@ -236,7 +268,15 @@ pub fn execute_approved(
     if step.outcome == StepOutcome::Completed(Verification::Verified)
         && !confirmed.remaining.trim().is_empty()
     {
-        let mut rest = execute_spoken(reader, events, actions, &confirmed.remaining, None, timeout);
+        let mut rest = execute_spoken(
+            reader,
+            events,
+            actions,
+            &confirmed.remaining,
+            None,
+            None,
+            timeout,
+        );
         rest.executed_any = true;
         return rest;
     }
@@ -252,9 +292,13 @@ fn execute_spoken(
     actions: &mut dyn ActionExecutor,
     transcript: &str,
     mut approved: Option<&ConfirmationDetail>,
+    window_title: Option<&str>,
     timeout: Duration,
 ) -> StepResult {
-    let resolver = SpeechResolver::default();
+    let resolver = match window_title {
+        Some(title) => SpeechResolver::default().with_window_title(title),
+        None => SpeechResolver::default(),
+    };
     let mut remaining = transcript.trim();
     let mut executed_any = false;
     let mut last = StepResult::simple(StepOutcome::Unmatched, "No speech captured.");
@@ -588,6 +632,30 @@ mod tests {
 
         let blocked = run_fixture(snap, "click run as administrator", None, Some(&detail));
         assert_eq!(blocked.outcome, StepOutcome::Blocked);
+    }
+
+    #[test]
+    fn tray_executes_spoken_edit_targeting_active_notepad_window_even_when_misheard() {
+        let snap = fixture_snapshot(&[(1, Role::Edit, "Text Editor"), (2, Role::Button, "File")]);
+        let mut reader = FixtureUi::new(snap.clone(), []);
+        let mut events = FixtureUi::new(snap.clone(), []);
+        let mut actions = FixtureExecutor::new(snap, events.event_sink());
+        let result = execute_command_in_window(
+            &mut reader,
+            &mut events,
+            &mut actions,
+            "type hello world inside the not bad",
+            true,
+            None,
+            None,
+            Some("Untitled - Notepad"),
+            Duration::from_millis(200),
+        );
+        assert_eq!(
+            result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+        assert!(result.message.contains("Text Editor"), "{}", result.message);
     }
 
     #[test]
