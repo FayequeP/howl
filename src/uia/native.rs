@@ -1,5 +1,6 @@
 use super::contract::{
-    ChangeKind, Element, ElementRef, Role, Snapshot, TreeQuality, UiEvent, UiEvents, UiReader,
+    Bounds, ChangeKind, Element, ElementRef, Role, Snapshot, TreeQuality, UiEvent, UiEvents,
+    UiReader,
 };
 use crate::actions::NativeExecutor;
 use std::{
@@ -19,7 +20,7 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{E_FAIL, E_INVALIDARG, HWND},
+        Foundation::{E_FAIL, E_INVALIDARG, HWND, RECT},
         System::{
             Com::{
                 CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -33,7 +34,7 @@ use windows::{
             Controls::TOOLTIPS_CLASSW,
             WindowsAndMessaging::{
                 GA_ROOT, GW_HWNDNEXT, GW_OWNER, GetAncestor, GetClassNameW, GetDlgItem,
-                GetForegroundWindow, GetTopWindow, GetWindow, GetWindowTextW,
+                GetForegroundWindow, GetTopWindow, GetWindow, GetWindowRect, GetWindowTextW,
                 GetWindowThreadProcessId, IDOK, IsWindow, IsWindowVisible,
             },
         },
@@ -170,6 +171,8 @@ pub(crate) struct InvokeEvidence {
     before: Arc<InvokeState>,
     cancelled: Arc<AtomicBool>,
     event: UiEvent,
+    /// For a typed value: what the control must read back as.
+    wanted: Option<Arc<[u16]>>,
 }
 
 impl Drop for InvokeEvidence {
@@ -188,16 +191,30 @@ struct InvokeProbe {
     window: isize,
     owner: (u32, u32),
     before: Arc<InvokeState>,
+    wanted: Option<Arc<[u16]>>,
     cancelled: Arc<AtomicBool>,
     started: Instant,
     timeout: Duration,
 }
 
 impl InvokeProbe {
-    fn sample(self, send: &SyncSender<NativeEvent>) {
+    fn sample(self, send: &SyncSender<NativeEvent>, reader: Option<&TextReader>) {
         let active =
             || self.started.elapsed() < self.timeout && !self.cancelled.load(Ordering::Relaxed);
         let window = HWND(self.window as _);
+        if let Some(wanted) = &self.wanted {
+            let Ok(element) = self.element.resolve() else {
+                return;
+            };
+            while active() && window_owner(window) == Some(self.owner) {
+                if current_value(&element).as_deref() == Some(&wanted[..]) && active() {
+                    let _ = send.try_send(NativeEvent::InvokeChanged(self.before));
+                    return;
+                }
+                thread::sleep(INVOKE_POLL.min(self.timeout.saturating_sub(self.started.elapsed())));
+            }
+            return;
+        }
         let mut reference = Some(self.element);
         let mut element = None;
         while active() {
@@ -218,6 +235,13 @@ impl InvokeProbe {
                     after.name = control.name;
                     after.enabled = control.enabled;
                 }
+            }
+            if active()
+                && self.before.text.is_some()
+                && !self.before.changed_to(&after)
+                && let Some(reader) = reader
+            {
+                after.text = reader.read(window);
             }
             if self.before.changed_to(&after)
                 && active()
@@ -242,8 +266,9 @@ fn start_invoke_worker(send: SyncSender<NativeEvent>) -> Option<SyncSender<Invok
                 return;
             }
             let _apartment = Apartment;
+            let reader = TextReader::new().ok();
             while let Ok(probe) = pending.recv() {
-                probe.sample(&send);
+                probe.sample(&send, reader.as_ref());
             }
         })
         .ok()?;
@@ -255,6 +280,57 @@ struct InvokeState {
     caption: Option<Vec<u16>>,
     name: Option<Vec<u16>>,
     enabled: Option<bool>,
+    /// The names of every control in the window, so a click whose only effect is new
+    /// text elsewhere in that window, such as a status line, still counts.
+    text: Option<Vec<u16>>,
+}
+
+/// Reads the names of a window's controls on whichever thread owns it.
+struct TextReader {
+    automation: IUIAutomation,
+    cache: IUIAutomationCacheRequest,
+}
+
+impl TextReader {
+    fn new() -> Result<Self> {
+        let automation: IUIAutomation =
+            unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)? };
+        let timeouts = automation.cast::<IUIAutomation2>()?;
+        unsafe {
+            timeouts.SetConnectionTimeout(500)?;
+            timeouts.SetTransactionTimeout(500)?;
+        }
+        let cache = unsafe { automation.CreateCacheRequest()? };
+        unsafe { cache.AddProperty(UIA_NamePropertyId)? };
+        Ok(Self { automation, cache })
+    }
+
+    fn read(&self, window: HWND) -> Option<Vec<u16>> {
+        let root = unsafe { self.automation.ElementFromHandle(window) }.ok()?;
+        window_text(&self.automation, &root, &self.cache)
+    }
+}
+
+/// None when the window is too large or did not answer in full: half a reading must
+/// never look like a change.
+fn window_text(
+    automation: &IUIAutomation,
+    root: &IUIAutomationElement,
+    cache: &IUIAutomationCacheRequest,
+) -> Option<Vec<u16>> {
+    let condition = unsafe { automation.ControlViewCondition() }.ok()?;
+    let list = unsafe { root.FindAllBuildCache(TreeScope_Subtree, &condition, cache) }.ok()?;
+    let count = unsafe { list.Length() }.ok()?;
+    if count > MAX_ELEMENTS {
+        return None;
+    }
+    let mut text = Vec::new();
+    for i in 0..count {
+        let name = unsafe { list.GetElement(i).ok()?.CachedName() }.ok()?;
+        text.extend_from_slice(&name);
+        text.push(0);
+    }
+    Some(text)
 }
 
 impl InvokeState {
@@ -265,6 +341,7 @@ impl InvokeState {
         changed(&self.caption, &after.caption)
             || changed(&self.name, &after.name)
             || changed(&self.enabled, &after.enabled)
+            || changed(&self.text, &after.text)
     }
 }
 
@@ -303,8 +380,10 @@ impl NativeUi {
         Self::attach(window, Some(owner))
     }
 
+    /// Bind to one top-level window and to the process that owns it now, so a later
+    /// change in that window can count as evidence that a click took effect.
     pub fn for_window(window: HWND) -> Result<(Self, NativeUiEvents, NativeExecutor)> {
-        Self::attach(window, None)
+        Self::attach(window, window_owner(window))
     }
 
     fn attach(
@@ -492,6 +571,7 @@ impl Session {
         }
         let mut before = invoke_control_state(owner.1, element, || true)?;
         before.caption = window_caption(self.window);
+        before.text = window_text(&self.automation, &self.root, &self.cache);
         if window_owner(self.window) != Some(owner) {
             return None;
         }
@@ -500,6 +580,36 @@ impl Session {
             element: Some(AgileReference::new(element).ok()?),
             cancelled: Arc::default(),
             event,
+            wanted: None,
+        })
+    }
+
+    /// Evidence for a typed value that does not depend on the app raising an event:
+    /// the control did not hold the text before, and reads back as exactly that text
+    /// afterwards.
+    pub(crate) fn prepare_value_evidence(
+        &self,
+        element: &IUIAutomationElement,
+        event: UiEvent,
+        wanted: &str,
+    ) -> Option<InvokeEvidence> {
+        self.invoke_evidence.borrow_mut().take();
+        let owner = self.bound_owner?;
+        if window_owner(self.window) != Some(owner)
+            || unsafe { element.CurrentProcessId() }.ok()? as u32 != owner.1
+        {
+            return None;
+        }
+        let wanted: Arc<[u16]> = wanted.encode_utf16().collect();
+        if current_value(element)?[..] == wanted[..] {
+            return None;
+        }
+        Some(InvokeEvidence {
+            before: Arc::default(),
+            element: Some(AgileReference::new(element).ok()?),
+            cancelled: Arc::default(),
+            event,
+            wanted: Some(wanted),
         })
     }
 
@@ -667,6 +777,65 @@ impl UiReader for NativeUi {
             elements: Vec::new(),
         })
     }
+
+    fn bounds(&mut self, element: ElementRef) -> Option<Bounds> {
+        let handle = self.shared.element(element)?;
+        if unsafe { handle.CurrentIsOffscreen() }.ok()?.as_bool() {
+            return None;
+        }
+        let rect = unsafe { handle.CurrentBoundingRectangle() }.ok()?;
+        let mut window = RECT::default();
+        unsafe { GetWindowRect(self.shared.window, &mut window) }.ok()?;
+        visible_bounds(rect, window)
+    }
+}
+
+/// The part of an element's rectangle that lies inside its top-level window.
+fn visible_bounds(element: RECT, window: RECT) -> Option<Bounds> {
+    let bounds = Bounds {
+        left: element.left.max(window.left),
+        top: element.top.max(window.top),
+        right: element.right.min(window.right),
+        bottom: element.bottom.min(window.bottom),
+    };
+    (bounds.left < bounds.right && bounds.top < bounds.bottom).then_some(bounds)
+}
+
+#[cfg(test)]
+#[test]
+fn bounds_are_clipped_to_the_window_and_empty_ones_are_dropped() {
+    let rect = |left, top, right, bottom| RECT {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    let window = rect(100, 100, 500, 400);
+    assert_eq!(
+        visible_bounds(rect(120, 130, 220, 160), window),
+        Some(Bounds {
+            left: 120,
+            top: 130,
+            right: 220,
+            bottom: 160,
+        })
+    );
+    assert_eq!(
+        visible_bounds(rect(450, 380, 620, 460), window),
+        Some(Bounds {
+            left: 450,
+            top: 380,
+            right: 500,
+            bottom: 400,
+        })
+    );
+    for hidden in [
+        rect(0, 0, 0, 0),
+        rect(600, 120, 700, 160),
+        rect(-32000, -32000, -31840, -31972),
+    ] {
+        assert_eq!(visible_bounds(hidden, window), None);
+    }
 }
 
 impl UiEvents for NativeUiEvents {
@@ -697,6 +866,7 @@ impl UiEvents for NativeUiEvents {
                     owner,
                     element,
                     before: evidence.before.clone(),
+                    wanted: evidence.wanted.clone(),
                     cancelled: evidence.cancelled.clone(),
                     started,
                     timeout,
@@ -826,6 +996,13 @@ fn invoke_control_state(
     })
 }
 
+fn current_value(element: &IUIAutomationElement) -> Option<Vec<u16>> {
+    let pattern =
+        unsafe { element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
+            .ok()?;
+    Some(unsafe { pattern.CurrentValue() }.ok()?.to_vec())
+}
+
 fn window_owner(window: HWND) -> Option<(u32, u32)> {
     let mut pid = 0;
     let thread = unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
@@ -847,6 +1024,7 @@ mod invoke_tests {
             caption: Some(caption.encode_utf16().collect()),
             name: Some("Apply".encode_utf16().collect()),
             enabled: Some(enabled),
+            text: Some("Apply\0Ready\0".encode_utf16().collect()),
         }
     }
 
@@ -861,6 +1039,11 @@ mod invoke_tests {
         let mut renamed = button_fixture("Settings", true);
         renamed.name = Some("Applied".encode_utf16().collect());
         assert!(before.changed_to(&renamed));
+        let mut status_line = button_fixture("Settings", true);
+        status_line.text = Some("Apply\0Saved\0".encode_utf16().collect());
+        assert!(before.changed_to(&status_line));
+        status_line.text = None;
+        assert!(!before.changed_to(&status_line));
     }
 }
 
