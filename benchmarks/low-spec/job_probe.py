@@ -69,6 +69,11 @@ def check(result):
 
 
 def run(command, cwd, input_bytes, marker, timeout, steady_seconds, cap, console=False):
+    if not 0 < cap <= SIZE(-1).value:
+        raise ValueError(
+            f"job cap of {cap} bytes does not fit a {C.sizeof(SIZE) * 8}-bit SIZE_T; "
+            "the default 4 GiB cap requires 64-bit Python"
+        )
     limit = Limits()
     limit.flags = 0x2000 | 0x200  # kill-on-close and job-wide commit cap
     limit.job_memory = cap

@@ -1,6 +1,6 @@
 # Windows low-spec benchmark
 
-Run this on an idle, unlocked Windows desktop with Python 3.11+. See
+Run this on an idle, unlocked Windows desktop with 64-bit Python 3.11+. See
 [the installer recipe](../../packaging/README.md) to build and smoke-test the
 installer. For the voice replay also build
 `cargo build --release --locked --bin zipline-bench`. Source the CPU-only
