@@ -56,10 +56,21 @@ through traits. Host-wide wiring lives in `src/main.rs`.
 | Distribution | `packaging/` | Own MSIX packaging and Store signing; no runtime interface. |
 
 The demo wires only the deterministic path. Skills, OCR, browser, voice and
-overlay adapters are not wired into the demo. On-screen content is untrusted
-data, not an instruction or approval. A missing match does not call a model.
-Future cloud providers must be opt-in with a privacy warning and minimized,
-redacted inputs. Local CPU models are optional, not part of the 4 GB baseline.
+overlay adapters are not wired into the demo. On Windows, the standalone overlay
+example shows a click-through target outline and progress label for 60 seconds:
+
+```sh
+cargo run --locked --example overlay -- 360 315 520 361
+```
+
+Replace the four example coordinates with a visible target's left, top, right
+and bottom edges in physical desktop pixels. The example does not click or
+activate the target.
+
+On-screen content is untrusted data, not an instruction or approval. A missing
+match does not call a model. Future cloud providers must be opt-in with a privacy
+warning and minimized, redacted inputs. Local CPU models are optional, not part
+of the 4 GB baseline.
 Optional ChatGPT plan usage and BYOK are future brain adapters, not prerequisites.
 The plan's latency, memory, and minimum-spec targets have not been measured.
 
