@@ -1,2 +1,52 @@
-# zipline
-Free, fast, local-first Windows computer-use agent that runs on low-end PCs
+# Zipline
+
+Zipline is a local-first Windows desktop assistant designed for a $0 setup on
+a 4 GB PC with no GPU or NPU. This scaffold is one Rust binary with no external
+dependencies, model files, accounts, or network calls at runtime. The demo
+acts on an in-memory fixture, not on your desktop.
+
+## Run and check
+
+Use stable Rust (on Windows, install the free MSVC C++ Build Tools and
+Windows SDK for the default Rust toolchain).
+
+```sh
+rustup component add rustfmt clippy
+cargo run --locked -- click save
+# Verified: invoked Save (simulated; no desktop changes).
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+```
+
+## Module ownership
+
+Each runtime module owns its directory, its `contract.rs`, and its adapters.
+Coordinate changes to a contract with its consumers. Keep native APIs and
+provider dependencies in their owning module; the core composes adapters
+through traits. Host-wide wiring lives in `src/main.rs`.
+
+| Module | Path | Responsibility and key interface |
+| --- | --- | --- |
+| Core | `src/core/` | Compose snapshot, command, safety, action, and verification via `Engine::run_step`. |
+| UI Automation | `src/uia/` | Bulk UIA snapshots, tree quality, versioned references, and event subscriptions via `UiReader` / `UiEvents`. |
+| OCR | `src/ocr/` | Recognize text in changed regions with Windows OCR via `OcrReader`. |
+| Actions | `src/actions/` | Route semantic actions through native patterns, then messages or a bounded foreground lease via `ActionExecutor`. |
+| Verification | `src/verification/` | Match expected post-action events, later with a bounded pixel-change watchdog, via `Verifier`; lack of evidence is `Unknown`. |
+| Browser | `src/browser/` | Adapt CDP for the installed Edge/Chrome agent profile via `BrowserDriver`. |
+| Commands | `src/commands/` | Resolve common commands against the accessible UI via `CommandResolver`; don't guess between ambiguous matches. |
+| Skills | `src/skills/` | Record, store, and resolve parameterized steps via `SkillRecorder`, `SkillStore`, and `SkillReplayer`. |
+| Brain | `src/brain/` | Suggest a typed action for unmatched steps via `Brain`; providers never dispatch actions. |
+| Voice | `src/voice/` | CPU-only push-to-talk transcription via `VoiceInput`. |
+| Overlay | `src/overlay/` | Non-blocking progress, confirmation, and result hints via `Overlay`. |
+| Safety | `src/safety/` | Require confirmation for send, delete, pay, permissions, installers, and unknown effects; veto admin/UAC via `SafetyGate`. |
+| Distribution | `packaging/` | Own MSIX packaging and Store signing; no runtime interface. |
+
+The demo wires only the deterministic path. Skills, OCR, browser, voice and
+overlay adapters are not wired into the demo. On-screen content is untrusted
+data, not an instruction or approval. A missing match does not call a model.
+Future cloud providers must be opt-in with a privacy warning and minimized,
+redacted inputs. Local CPU models are optional, not part of the 4 GB baseline.
+Optional ChatGPT plan usage and BYOK are future brain adapters, not prerequisites.
+The scaffold does not implement native Windows automation or measure the
+plan's latency, memory, or minimum-spec targets.
