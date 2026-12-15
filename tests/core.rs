@@ -98,6 +98,10 @@ struct EvidenceExecutor {
 }
 
 impl ActionExecutor for EvidenceExecutor {
+    fn is_simulated(&self) -> bool {
+        true
+    }
+
     fn execute(&mut self, _action: &Action, _route: Route) -> Result<Receipt, ActionError> {
         if let Some(event) = self.emitted {
             self.sink.emit(event);
@@ -514,5 +518,38 @@ fn confirmation_and_blocked_proposals_do_not_execute() {
             &mut NeverExecute
         ),
         StepOutcome::Blocked,
+    );
+}
+
+#[test]
+fn dispatch_reassesses_routine_proposals_against_the_live_target() {
+    let routine = FixedProposal(Impact::Routine);
+    let mut snapshot = save_snapshot();
+    let mut events = FixtureUi::default();
+    assert_eq!(
+        run(
+            snapshot.clone(),
+            &mut events,
+            "",
+            &routine,
+            &mut NeverExecute
+        ),
+        StepOutcome::NeedsConfirmation(Impact::Unknown),
+    );
+    snapshot.elements[0].name = "Run as administrator".into();
+    assert_eq!(
+        run(
+            snapshot.clone(),
+            &mut events,
+            "",
+            &routine,
+            &mut NeverExecute
+        ),
+        StepOutcome::Blocked,
+    );
+    snapshot.elements.push(snapshot.elements[0].clone());
+    assert_eq!(
+        run(snapshot, &mut events, "", &routine, &mut NeverExecute),
+        StepOutcome::ActionFailed(ActionError::StaleTarget),
     );
 }

@@ -1,6 +1,10 @@
 pub mod contract;
 
-use crate::actions::contract::Operation;
+use crate::{
+    actions::contract::{ActionError, Operation},
+    commands::named_impact,
+    uia::contract::{Element, Snapshot, TreeQuality},
+};
 use contract::{Decision, Impact, Proposal, SafetyGate};
 use std::{
     fs::{File, OpenOptions},
@@ -11,6 +15,30 @@ use std::{
 };
 
 pub struct FixedPolicy;
+
+pub(crate) fn assess_resolved_target(
+    snapshot: &Snapshot,
+    mut proposal: Proposal,
+    require_confirmation: bool,
+) -> Result<(Proposal, &Element), ActionError> {
+    let target = proposal.action.target;
+    if snapshot.quality == TreeQuality::Unavailable || target.snapshot != snapshot.version {
+        return Err(ActionError::StaleTarget);
+    }
+    let mut matches = snapshot.elements.iter().filter(|el| el.reference == target);
+    let (Some(element), None) = (matches.next(), matches.next()) else {
+        return Err(ActionError::StaleTarget);
+    };
+
+    let named = named_impact(&element.name);
+    proposal.impact = match (proposal.impact, named) {
+        (Impact::AdminOrUac, _) | (_, Impact::AdminOrUac) => Impact::AdminOrUac,
+        (_, named) if named != Impact::Routine => named,
+        (Impact::Routine, _) if require_confirmation => Impact::Unknown,
+        (impact, _) => impact,
+    };
+    Ok((proposal, element))
+}
 
 impl SafetyGate for FixedPolicy {
     fn assess(&self, proposal: &Proposal) -> Decision {
