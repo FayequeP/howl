@@ -1,4 +1,4 @@
-use super::{ExplorerChange, SplitDriver, UiDriver};
+use super::{ExplorerChange, SplitDriver, UiDriver, window};
 use crate::{
     actions::{
         NativeExecutor,
@@ -46,6 +46,7 @@ use windows::{
 pub(super) struct Desktop {
     pub(super) inner: SplitDriver<NativeUi, NativeUiEvents, NativeExecutor>,
     pub(super) window: HWND,
+    pub(super) dialogs_before: Option<Vec<isize>>,
 }
 
 impl UiDriver for Desktop {
@@ -67,6 +68,20 @@ impl UiDriver for Desktop {
 
     fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError> {
         self.inner.execute(action, route)
+    }
+
+    fn before_action(&mut self, action: &Action) {
+        self.dialogs_before =
+            window::can_open_dialog(&action.operation).then(|| window::dialogs_of(self.window));
+    }
+
+    fn follow_dialog(&mut self) -> Option<String> {
+        let before = self.dialogs_before.take()?;
+        let (dialog, title) = window::opened_dialog(self.window, &before, window::DIALOG_WAIT)?;
+        let (reader, events, executor) = NativeUi::for_window(dialog).ok()?;
+        self.inner = SplitDriver::new(self.inner.label().to_owned(), reader, events, executor);
+        self.window = dialog;
+        Some(title)
     }
 
     fn explorer_folder(&mut self) -> Option<PathBuf> {
