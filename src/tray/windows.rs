@@ -1280,8 +1280,10 @@ impl App {
                         self.start_mic_test();
                     }
                 }
-                WizardStep::Models => self.open_settings(),
-                WizardStep::Welcome | WizardStep::TryIt | WizardStep::QuickGuide => {}
+                WizardStep::Welcome
+                | WizardStep::TryIt
+                | WizardStep::QuickGuide
+                | WizardStep::Models => {}
                 WizardStep::TryVoice => {
                     let (is_starting, is_listening) = {
                         let wiz = self.wizard.borrow();

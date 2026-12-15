@@ -54,6 +54,11 @@ impl WizardStep {
             .copied()
     }
 
+    /// The step's number as the badge shows it, counting from 1.
+    pub fn number(self) -> usize {
+        self as usize + 1
+    }
+
     pub fn next(self) -> Option<Self> {
         Self::ALL.get(self as usize + 1).copied()
     }
@@ -108,8 +113,8 @@ impl WizardStep {
                 "It says Done only when it sees the change happen."
             ),
             Self::Models => concat!(
-                "Zipline works without any AI model. For harder tasks you can switch one on ",
-                "in Provider settings. Models stay off until you do."
+                "Zipline works without any AI model, using its built-in rules. ",
+                "Models are off in this version; turning one on will come later in the tray menu."
             ),
             Self::VoiceModel => concat!(
                 "Zipline listens to your voice offline on this PC — free, no account, and no GPU required.\r\n\r\n",
@@ -241,8 +246,10 @@ impl WizardState {
                 MicTestOutcome::Running { .. } => "&Stop mic test",
                 _ => "&Test microphone",
             }),
-            WizardStep::Models => Some("&Provider settings..."),
-            WizardStep::Welcome | WizardStep::TryIt | WizardStep::QuickGuide => None,
+            WizardStep::Welcome
+            | WizardStep::TryIt
+            | WizardStep::QuickGuide
+            | WizardStep::Models => None,
             WizardStep::TryVoice => Some(match self.practice {
                 PracticeState::Starting => "&Cancel",
                 PracticeState::Listening { .. } => "&Stop && run",
@@ -258,8 +265,10 @@ impl WizardState {
                 self.mic_status.is_ready()
                     || matches!(self.mic_test, MicTestOutcome::Running { .. })
             }
-            WizardStep::Models => true,
-            WizardStep::Welcome | WizardStep::TryIt | WizardStep::QuickGuide => false,
+            WizardStep::Welcome
+            | WizardStep::TryIt
+            | WizardStep::QuickGuide
+            | WizardStep::Models => false,
             WizardStep::TryVoice => {
                 (self.voice_ready() && self.mic_status.is_ready())
                     || matches!(
@@ -376,11 +385,15 @@ impl WizardState {
             WizardStep::TryVoice => match &self.practice {
                 PracticeState::Idle => {
                     if !self.voice_ready() {
-                        "Offline voice model is not installed yet. Go Back to Step 1 to download it before practicing.".into()
+                        format!(
+                            "Offline voice model is not installed yet. Go Back to Step {} to download it before practicing.",
+                            WizardStep::VoiceModel.number()
+                        )
                     } else if !self.mic_status.is_ready() {
                         format!(
-                            "{} Go Back to Step 2 to fix your microphone before practicing.",
-                            self.mic_status.summary()
+                            "{} Go Back to Step {} to fix your microphone before practicing.",
+                            self.mic_status.summary(),
+                            WizardStep::MicCheck.number()
                         )
                     } else {
                         "Ready to listen. Click Start listening, say \"click save\", then click Stop & run.".into()
@@ -509,6 +522,7 @@ mod tests {
         assert_eq!(state.step, WizardStep::MicCheck);
         for (index, step) in WizardStep::ALL.into_iter().enumerate() {
             assert_eq!(WizardStep::from_one_based(index + 1), Some(step));
+            assert_eq!(step.number(), index + 1);
             assert!(
                 step.badge()
                     .starts_with(&format!("Step {} of 7", index + 1))
@@ -592,6 +606,28 @@ mod tests {
     }
 
     #[test]
+    fn practice_points_back_to_the_voice_and_microphone_steps_by_their_numbers() {
+        let mut state = WizardState::new(VoiceInstallStatus::NotInstalled, MicStatus::NoMicrophone);
+        state.step = WizardStep::TryVoice;
+        let voice = format!("Step {}", WizardStep::VoiceModel.number());
+        assert!(WizardStep::VoiceModel.badge().starts_with(&voice));
+        assert!(
+            state
+                .status_text()
+                .contains(&format!("Go Back to {voice} "))
+        );
+
+        state.voice_status = VoiceInstallStatus::Ready(zipline::voice::setup::VoicePaths {
+            dll: PathBuf::from("C:\\voice\\libvosk.dll"),
+            model: PathBuf::from("C:\\voice\\model"),
+        });
+        let mic = format!("Step {}", WizardStep::MicCheck.number());
+        assert!(WizardStep::MicCheck.badge().starts_with(&mic));
+        assert!(state.status_text().contains(&format!("Go Back to {mic} ")));
+        assert_eq!((voice.as_str(), mic.as_str()), ("Step 5", "Step 6"));
+    }
+
+    #[test]
     fn the_models_step_is_off_by_default_and_shows_the_privacy_notice() {
         let mut state = WizardState::new(VoiceInstallStatus::NotInstalled, MicStatus::NoMicrophone);
         state.step = WizardStep::Models;
@@ -600,8 +636,11 @@ mod tests {
             state.status_text(),
             format!("Now: Off. {}", privacy_notice(&ModelSettings::Off))
         );
-        assert_eq!(state.primary_button_label(), Some("&Provider settings..."));
-        assert!(state.primary_button_enabled());
+        assert_eq!(state.primary_button_label(), None);
+        assert!(!state.primary_button_enabled());
+        let body = WizardStep::Models.body().to_lowercase();
+        assert!(body.contains("off in this version"), "{body}");
+        assert!(!body.contains("provider settings"), "{body}");
 
         let anthropic = ModelSettings::Anthropic {
             model: "claude-model".into(),
