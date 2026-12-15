@@ -85,6 +85,10 @@ for timing and memory methodology and Freefall availability.
 
 ### Spoken release gates (Windows)
 
+To benchmark transcription and task success through the real Windows default
+microphone (rather than PCM injection), run the
+[virtual microphone voice harness](docs/voice-harness.md).
+
 Install the [CPU-only Vosk DLL and small English model](src/voice/README.md).
 Record or locally synthesize the phrase **click save** as headerless 16 kHz
 mono signed 16-bit little-endian PCM (up to 30 seconds). Mark the 1-based
