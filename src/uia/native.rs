@@ -125,7 +125,7 @@ impl InvokeProbe {
                     element = reference.resolve().ok();
                 }
                 if let Some(element) = &element
-                    && let Some(control) = invoke_control_state(self.owner.1, element, &active)
+                    && let Some(control) = invoke_control_state(self.owner.1, element, active)
                 {
                     after.name = control.name;
                     after.enabled = control.enabled;
