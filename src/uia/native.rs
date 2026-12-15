@@ -1,5 +1,6 @@
 use super::contract::{
-    ChangeKind, Element, ElementRef, Role, Snapshot, TreeQuality, UiEvent, UiEvents, UiReader,
+    Bounds, ChangeKind, Element, ElementRef, Role, Snapshot, TreeQuality, UiEvent, UiEvents,
+    UiReader,
 };
 use crate::actions::NativeExecutor;
 use std::{
@@ -19,7 +20,7 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{E_FAIL, E_INVALIDARG, HWND},
+        Foundation::{E_FAIL, E_INVALIDARG, HWND, RECT},
         System::{
             Com::{
                 CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -33,7 +34,7 @@ use windows::{
             Controls::TOOLTIPS_CLASSW,
             WindowsAndMessaging::{
                 GA_ROOT, GW_HWNDNEXT, GW_OWNER, GetAncestor, GetClassNameW, GetDlgItem,
-                GetForegroundWindow, GetTopWindow, GetWindow, GetWindowTextW,
+                GetForegroundWindow, GetTopWindow, GetWindow, GetWindowRect, GetWindowTextW,
                 GetWindowThreadProcessId, IDOK, IsWindow, IsWindowVisible,
             },
         },
@@ -80,6 +81,9 @@ pub(crate) struct Session {
     bound_owner: Option<(u32, u32)>,
     invoke_evidence: RefCell<Option<InvokeEvidence>>,
     elements: RefCell<(u64, Vec<IUIAutomationElement>)>,
+    /// The window's text when it was last read, so a control that changes on its own
+    /// before an action, such as a clock, is not taken as that action's effect.
+    seen_text: RefCell<Option<WindowText>>,
     _apartment: Apartment,
 }
 
@@ -170,6 +174,8 @@ pub(crate) struct InvokeEvidence {
     before: Arc<InvokeState>,
     cancelled: Arc<AtomicBool>,
     event: UiEvent,
+    /// For a typed value: what the control must read back as.
+    wanted: Option<Arc<[u16]>>,
 }
 
 impl Drop for InvokeEvidence {
@@ -188,16 +194,30 @@ struct InvokeProbe {
     window: isize,
     owner: (u32, u32),
     before: Arc<InvokeState>,
+    wanted: Option<Arc<[u16]>>,
     cancelled: Arc<AtomicBool>,
     started: Instant,
     timeout: Duration,
 }
 
 impl InvokeProbe {
-    fn sample(self, send: &SyncSender<NativeEvent>) {
+    fn sample(self, send: &SyncSender<NativeEvent>, reader: Option<&TextReader>) {
         let active =
             || self.started.elapsed() < self.timeout && !self.cancelled.load(Ordering::Relaxed);
         let window = HWND(self.window as _);
+        if let Some(wanted) = &self.wanted {
+            let Ok(element) = self.element.resolve() else {
+                return;
+            };
+            while active() && window_owner(window) == Some(self.owner) {
+                if current_value(&element).as_deref() == Some(&wanted[..]) && active() {
+                    let _ = send.try_send(NativeEvent::InvokeChanged(self.before));
+                    return;
+                }
+                thread::sleep(INVOKE_POLL.min(self.timeout.saturating_sub(self.started.elapsed())));
+            }
+            return;
+        }
         let mut reference = Some(self.element);
         let mut element = None;
         while active() {
@@ -218,6 +238,13 @@ impl InvokeProbe {
                     after.name = control.name;
                     after.enabled = control.enabled;
                 }
+            }
+            if active()
+                && self.before.text.is_some()
+                && !self.before.changed_to(&after)
+                && let Some(reader) = reader
+            {
+                after.text = reader.read(window);
             }
             if self.before.changed_to(&after)
                 && active()
@@ -242,8 +269,9 @@ fn start_invoke_worker(send: SyncSender<NativeEvent>) -> Option<SyncSender<Invok
                 return;
             }
             let _apartment = Apartment;
+            let reader = TextReader::new().ok();
             while let Ok(probe) = pending.recv() {
-                probe.sample(&send);
+                probe.sample(&send, reader.as_ref());
             }
         })
         .ok()?;
@@ -255,6 +283,71 @@ struct InvokeState {
     caption: Option<Vec<u16>>,
     name: Option<Vec<u16>>,
     enabled: Option<bool>,
+    /// The text of every control in the window, so a click whose only effect is new
+    /// text elsewhere in that window, such as a status line, still counts.
+    text: Option<WindowText>,
+    /// Controls whose text changed on its own between the last reading of the window
+    /// and the action. A later change in them proves nothing about the action.
+    moving: Vec<bool>,
+}
+
+type WindowText = Vec<Vec<u16>>;
+
+/// Reads the text of a window's controls on whichever thread owns it.
+struct TextReader {
+    automation: IUIAutomation,
+}
+
+impl TextReader {
+    fn new() -> Result<Self> {
+        let automation: IUIAutomation =
+            unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)? };
+        let timeouts = automation.cast::<IUIAutomation2>()?;
+        unsafe {
+            timeouts.SetConnectionTimeout(500)?;
+            timeouts.SetTransactionTimeout(500)?;
+        }
+        Ok(Self { automation })
+    }
+
+    fn read(&self, window: HWND) -> Option<WindowText> {
+        let root = unsafe { self.automation.ElementFromHandle(window) }.ok()?;
+        window_text(&self.automation, &root)
+    }
+}
+
+/// The name of every control in the window, and the window text of each control that
+/// has its own window handle, because a label given an accessible name keeps its shown
+/// text out of its name. None when the window is too large or did not answer in full:
+/// half a reading must never look like a change.
+fn window_text(automation: &IUIAutomation, root: &IUIAutomationElement) -> Option<WindowText> {
+    let cache = unsafe { automation.CreateCacheRequest() }.ok()?;
+    unsafe {
+        cache.AddProperty(UIA_NamePropertyId).ok()?;
+        cache.AddProperty(UIA_NativeWindowHandlePropertyId).ok()?;
+    }
+    let condition = unsafe { automation.ControlViewCondition() }.ok()?;
+    let list = unsafe { root.FindAllBuildCache(TreeScope_Subtree, &condition, &cache) }.ok()?;
+    let count = unsafe { list.Length() }.ok()?;
+    if count > MAX_ELEMENTS {
+        return None;
+    }
+    (0..count)
+        .map(|i| element_text(&unsafe { list.GetElement(i) }.ok()?))
+        .collect()
+}
+
+/// One control's cached name, then the text of its own window if it has one.
+fn element_text(element: &IUIAutomationElement) -> Option<Vec<u16>> {
+    let mut text = unsafe { element.CachedName() }.ok()?.to_vec();
+    text.push(0);
+    let handle = unsafe { element.CachedNativeWindowHandle() }.ok()?;
+    if !handle.is_invalid()
+        && let Some(shown) = window_caption(handle)
+    {
+        text.extend_from_slice(&shown);
+    }
+    Some(text)
 }
 
 impl InvokeState {
@@ -262,9 +355,31 @@ impl InvokeState {
         fn changed<T: PartialEq>(before: &Option<T>, after: &Option<T>) -> bool {
             matches!((before, after), (Some(before), Some(after)) if before != after)
         }
+        let text_changed = match (&self.text, &after.text) {
+            (Some(before), Some(after)) if before.len() == after.len() => before
+                .iter()
+                .zip(after)
+                .zip(&self.moving)
+                .any(|((before, after), moving)| !moving && before != after),
+            (Some(_), Some(_)) => true,
+            _ => false,
+        };
         changed(&self.caption, &after.caption)
             || changed(&self.name, &after.name)
             || changed(&self.enabled, &after.enabled)
+            || text_changed
+    }
+
+    /// Keep the window's text as the baseline only when it can be compared with an
+    /// earlier reading of the same controls, and mark the ones that changed meanwhile.
+    fn with_text(mut self, earlier: Option<WindowText>, now: Option<WindowText>) -> Self {
+        if let (Some(earlier), Some(now)) = (earlier, now)
+            && earlier.len() == now.len()
+        {
+            self.moving = earlier.iter().zip(&now).map(|(a, b)| a != b).collect();
+            self.text = Some(now);
+        }
+        self
     }
 }
 
@@ -303,8 +418,10 @@ impl NativeUi {
         Self::attach(window, Some(owner))
     }
 
+    /// Bind to one top-level window and to the process that owns it now, so a later
+    /// change in that window can count as evidence that a click took effect.
     pub fn for_window(window: HWND) -> Result<(Self, NativeUiEvents, NativeExecutor)> {
-        Self::attach(window, None)
+        Self::attach(window, window_owner(window))
     }
 
     fn attach(
@@ -332,6 +449,7 @@ impl NativeUi {
             cache.AddProperty(UIA_ControlTypePropertyId)?;
             cache.AddProperty(UIA_IsValuePatternAvailablePropertyId)?;
             cache.AddProperty(UIA_ValueIsReadOnlyPropertyId)?;
+            cache.AddProperty(UIA_NativeWindowHandlePropertyId)?;
         }
         let shared = Rc::new(Session {
             automation,
@@ -344,6 +462,7 @@ impl NativeUi {
             bound_owner,
             invoke_evidence: RefCell::default(),
             elements: RefCell::default(),
+            seen_text: RefCell::default(),
             _apartment: apartment,
         });
         let (send, pending) = mpsc::sync_channel(512);
@@ -490,7 +609,10 @@ impl Session {
         if window_owner(self.window) != Some(owner) {
             return None;
         }
-        let mut before = invoke_control_state(owner.1, element, || true)?;
+        let mut before = invoke_control_state(owner.1, element, || true)?.with_text(
+            self.seen_text.take(),
+            window_text(&self.automation, &self.root),
+        );
         before.caption = window_caption(self.window);
         if window_owner(self.window) != Some(owner) {
             return None;
@@ -500,6 +622,36 @@ impl Session {
             element: Some(AgileReference::new(element).ok()?),
             cancelled: Arc::default(),
             event,
+            wanted: None,
+        })
+    }
+
+    /// Evidence for a typed value that does not depend on the app raising an event:
+    /// the control did not hold the text before, and reads back as exactly that text
+    /// afterwards.
+    pub(crate) fn prepare_value_evidence(
+        &self,
+        element: &IUIAutomationElement,
+        event: UiEvent,
+        wanted: &str,
+    ) -> Option<InvokeEvidence> {
+        self.invoke_evidence.borrow_mut().take();
+        let owner = self.bound_owner?;
+        if window_owner(self.window) != Some(owner)
+            || unsafe { element.CurrentProcessId() }.ok()? as u32 != owner.1
+        {
+            return None;
+        }
+        let wanted: Arc<[u16]> = wanted.encode_utf16().collect();
+        if current_value(element)?[..] == wanted[..] {
+            return None;
+        }
+        Some(InvokeEvidence {
+            before: Arc::default(),
+            element: Some(AgileReference::new(element).ok()?),
+            cancelled: Arc::default(),
+            event,
+            wanted: Some(wanted),
         })
     }
 
@@ -529,7 +681,6 @@ impl Session {
         }
         let invoke: IUIAutomationEventHandler = events.into();
         let property = invoke.cast::<IUIAutomationPropertyChangedEventHandler>()?;
-        let structure = invoke.cast::<IUIAutomationStructureChangedEventHandler>()?;
         let focus = invoke.cast::<IUIAutomationFocusChangedEventHandler>()?;
         unsafe {
             for event in AUTOMATION_EVENTS {
@@ -547,12 +698,6 @@ impl Session {
                 &event_cache,
                 &property,
                 &PROPERTIES,
-            )?;
-            self.automation.AddStructureChangedEventHandler(
-                &self.root,
-                TreeScope_Subtree,
-                &event_cache,
-                &structure,
             )?;
             self.automation
                 .AddFocusChangedEventHandler(&event_cache, &focus)?;
@@ -596,6 +741,7 @@ impl Session {
         let mut handles = Vec::new();
         let mut index = HashMap::new();
         let save_dialog = self.save_dialog_button().is_some();
+        let mut text = (count <= MAX_ELEMENTS).then(Vec::new);
         for i in 0..count.min(MAX_ELEMENTS) {
             let result = unsafe { list.GetElement(i) }.and_then(|handle| {
                 Ok((
@@ -607,8 +753,13 @@ impl Session {
             });
             let Ok((runtime_id, control, name, handle)) = result else {
                 quality = TreeQuality::Partial;
+                text = None;
                 continue;
             };
+            text = text.and_then(|mut text| {
+                text.push(element_text(&handle)?);
+                Some(text)
+            });
             if index.contains_key(&runtime_id) {
                 continue;
             }
@@ -641,6 +792,7 @@ impl Session {
         }
         *self.elements.borrow_mut() = (version, handles);
         *self.index.lock().unwrap() = index;
+        *self.seen_text.borrow_mut() = text;
         if elements.is_empty() {
             quality = if count > 0 {
                 TreeQuality::Partial
@@ -666,6 +818,65 @@ impl UiReader for NativeUi {
             quality: TreeQuality::Unavailable,
             elements: Vec::new(),
         })
+    }
+
+    fn bounds(&mut self, element: ElementRef) -> Option<Bounds> {
+        let handle = self.shared.element(element)?;
+        if unsafe { handle.CurrentIsOffscreen() }.ok()?.as_bool() {
+            return None;
+        }
+        let rect = unsafe { handle.CurrentBoundingRectangle() }.ok()?;
+        let mut window = RECT::default();
+        unsafe { GetWindowRect(self.shared.window, &mut window) }.ok()?;
+        visible_bounds(rect, window)
+    }
+}
+
+/// The part of an element's rectangle that lies inside its top-level window.
+fn visible_bounds(element: RECT, window: RECT) -> Option<Bounds> {
+    let bounds = Bounds {
+        left: element.left.max(window.left),
+        top: element.top.max(window.top),
+        right: element.right.min(window.right),
+        bottom: element.bottom.min(window.bottom),
+    };
+    (bounds.left < bounds.right && bounds.top < bounds.bottom).then_some(bounds)
+}
+
+#[cfg(test)]
+#[test]
+fn bounds_are_clipped_to_the_window_and_empty_ones_are_dropped() {
+    let rect = |left, top, right, bottom| RECT {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    let window = rect(100, 100, 500, 400);
+    assert_eq!(
+        visible_bounds(rect(120, 130, 220, 160), window),
+        Some(Bounds {
+            left: 120,
+            top: 130,
+            right: 220,
+            bottom: 160,
+        })
+    );
+    assert_eq!(
+        visible_bounds(rect(450, 380, 620, 460), window),
+        Some(Bounds {
+            left: 450,
+            top: 380,
+            right: 500,
+            bottom: 400,
+        })
+    );
+    for hidden in [
+        rect(0, 0, 0, 0),
+        rect(600, 120, 700, 160),
+        rect(-32000, -32000, -31840, -31972),
+    ] {
+        assert_eq!(visible_bounds(hidden, window), None);
     }
 }
 
@@ -697,6 +908,7 @@ impl UiEvents for NativeUiEvents {
                     owner,
                     element,
                     before: evidence.before.clone(),
+                    wanted: evidence.wanted.clone(),
                     cancelled: evidence.cancelled.clone(),
                     started,
                     timeout,
@@ -826,6 +1038,13 @@ fn invoke_control_state(
     })
 }
 
+fn current_value(element: &IUIAutomationElement) -> Option<Vec<u16>> {
+    let pattern =
+        unsafe { element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
+            .ok()?;
+    Some(unsafe { pattern.CurrentValue() }.ok()?.to_vec())
+}
+
 fn window_owner(window: HWND) -> Option<(u32, u32)> {
     let mut pid = 0;
     let thread = unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
@@ -840,13 +1059,22 @@ fn window_caption(window: HWND) -> Option<Vec<u16>> {
 
 #[cfg(test)]
 mod invoke_tests {
-    use super::InvokeState;
+    use super::{InvokeState, WindowText};
+
+    fn text(lines: &[&str]) -> WindowText {
+        lines
+            .iter()
+            .map(|line| line.encode_utf16().collect())
+            .collect()
+    }
 
     fn button_fixture(caption: &str, enabled: bool) -> InvokeState {
         InvokeState {
             caption: Some(caption.encode_utf16().collect()),
             name: Some("Apply".encode_utf16().collect()),
             enabled: Some(enabled),
+            text: Some(text(&["Apply", "Ready"])),
+            moving: vec![false, false],
         }
     }
 
@@ -861,6 +1089,35 @@ mod invoke_tests {
         let mut renamed = button_fixture("Settings", true);
         renamed.name = Some("Applied".encode_utf16().collect());
         assert!(before.changed_to(&renamed));
+        let mut status_line = button_fixture("Settings", true);
+        status_line.text = Some(text(&["Apply", "Saved"]));
+        assert!(before.changed_to(&status_line));
+        status_line.text = None;
+        assert!(!before.changed_to(&status_line));
+    }
+
+    #[test]
+    fn text_that_changes_on_its_own_is_not_evidence() {
+        let before = InvokeState::default().with_text(
+            Some(text(&["Apply", "Ready", "12:00:01"])),
+            Some(text(&["Apply", "Ready", "12:00:02"])),
+        );
+        let after = |lines: &[&str]| InvokeState {
+            text: Some(text(lines)),
+            ..InvokeState::default()
+        };
+        assert!(!before.changed_to(&after(&["Apply", "Ready", "12:00:03"])));
+        assert!(before.changed_to(&after(&["Apply", "Saved", "12:00:03"])));
+        assert!(before.changed_to(&after(&["Apply", "Ready", "12:00:03", "Saved"])));
+
+        let unsettled = InvokeState::default().with_text(
+            Some(text(&["Apply", "Ready"])),
+            Some(text(&["Apply", "Ready", "Loading"])),
+        );
+        assert_eq!(unsettled.text, None);
+        assert!(!unsettled.changed_to(&after(&["Apply", "Saved"])));
+        let unread = InvokeState::default().with_text(None, Some(text(&["Apply", "Ready"])));
+        assert_eq!(unread.text, None);
     }
 }
 
@@ -897,7 +1154,6 @@ fn read_runtime_id(array: *const SAFEARRAY) -> Result<RuntimeId> {
 #[implement(
     IUIAutomationEventHandler,
     IUIAutomationPropertyChangedEventHandler,
-    IUIAutomationStructureChangedEventHandler,
     IUIAutomationFocusChangedEventHandler
 )]
 struct Events {
@@ -1012,19 +1268,6 @@ impl IUIAutomationPropertyChangedEventHandler_Impl for Events_Impl {
         let value = (kind == ChangeKind::ValueChanged && stored.vt == VT_BSTR)
             .then(|| unsafe { &stored.Anonymous.bstrVal[..] });
         self.emit(sender, kind, value);
-        Ok(())
-    }
-}
-
-#[allow(non_snake_case)]
-impl IUIAutomationStructureChangedEventHandler_Impl for Events_Impl {
-    fn HandleStructureChangedEvent(
-        &self,
-        sender: Ref<IUIAutomationElement>,
-        _: StructureChangeType,
-        _: *const SAFEARRAY,
-    ) -> Result<()> {
-        self.emit(sender, ChangeKind::StructureChanged, None);
         Ok(())
     }
 }

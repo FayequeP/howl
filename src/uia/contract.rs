@@ -30,6 +30,16 @@ pub struct Element {
     pub name: String,
 }
 
+/// Where an element is on screen, in physical virtual-desktop pixels. Right and bottom
+/// are exclusive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bounds {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
     pub version: u64,
@@ -56,6 +66,12 @@ pub struct UiEvent {
 
 pub trait UiReader {
     fn snapshot(&mut self) -> Snapshot;
+
+    /// Where an element of the latest snapshot is on screen right now. `None` when the
+    /// reference is stale, or the element is gone, off screen or has no visible area.
+    fn bounds(&mut self, _element: ElementRef) -> Option<Bounds> {
+        None
+    }
 }
 
 pub trait UiEvents {

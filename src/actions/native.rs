@@ -112,6 +112,11 @@ impl NativeExecutor {
         let invoke_evidence = if !watch_close && action.operation == Operation::Invoke {
             self.session
                 .prepare_invoke_evidence(&element, receipt.expected)
+        } else if let Operation::SetValue(text) = &action.operation
+            && !filename
+        {
+            self.session
+                .prepare_value_evidence(&element, receipt.expected, text)
         } else {
             None
         };

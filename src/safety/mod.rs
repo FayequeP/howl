@@ -2,8 +2,8 @@ pub mod contract;
 
 use crate::{
     actions::contract::{ActionError, Operation},
-    commands::named_impact,
-    uia::contract::{Element, Snapshot, TreeQuality},
+    commands::{named_impact, normalize_name},
+    uia::contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
 };
 use contract::{Decision, Impact, Proposal, SafetyGate};
 use std::{
@@ -30,7 +30,13 @@ pub fn assess_resolved_target(
         return Err(ActionError::StaleTarget);
     };
 
-    let named = named_impact(&element.name);
+    let mut named = named_impact(&element.name);
+    if named == Impact::Routine
+        && can_click(&proposal.action.operation)
+        && only_confirms(&element.name)
+    {
+        named = window_impact(snapshot, target);
+    }
     proposal.impact = match (proposal.impact, named) {
         (Impact::AdminOrUac, _) | (_, Impact::AdminOrUac) => Impact::AdminOrUac,
         (_, named) if named != Impact::Routine => named,
@@ -38,6 +44,309 @@ pub fn assess_resolved_target(
         (impact, _) => impact,
     };
     Ok((proposal, element))
+}
+
+/// Invoke, toggle and select can all end in a mouse click on the control when it has
+/// no pattern for them, so each gets the decision a click would.
+fn can_click(operation: &Operation) -> bool {
+    matches!(
+        operation,
+        Operation::Invoke | Operation::Toggle | Operation::Select
+    )
+}
+
+/// A button whose name only agrees, such as OK, Yes or Continue, does whatever the
+/// window around it is asking about.
+fn only_confirms(name: &str) -> bool {
+    const AGREEING: &[&str] = &[
+        "ok",
+        "okay",
+        "yes",
+        "continue",
+        "confirm",
+        "done",
+        "proceed",
+        "apply",
+        "next",
+        "finish",
+        "agree",
+        "i agree",
+        "go",
+        "go ahead",
+        "sure",
+        "yes please",
+    ];
+    let name = normalize_name(name);
+    let words: Vec<&str> = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    AGREEING.contains(&words.join(" ").as_str())
+}
+
+/// The gravest impact named by the window's text (its title, labels and messages,
+/// including a message shown in a read-only edit box, but not its buttons and
+/// checkboxes, which are separate actions), or Pay when that text shows an amount of
+/// money. A window that could not be read in full asks.
+fn window_impact(snapshot: &Snapshot, target: ElementRef) -> Impact {
+    if snapshot.quality != TreeQuality::Usable {
+        return Impact::Unknown;
+    }
+    let rank = |impact| {
+        [
+            Impact::AdminOrUac,
+            Impact::Install,
+            Impact::Pay,
+            Impact::Delete,
+            Impact::Send,
+            Impact::Permissions,
+        ]
+        .iter()
+        .position(|&grave| grave == impact)
+        .unwrap_or(usize::MAX)
+    };
+    snapshot
+        .elements
+        .iter()
+        .filter(|element| {
+            element.reference != target && matches!(element.role, Role::Other | Role::Edit)
+        })
+        .flat_map(|element| {
+            [
+                named_impact(&element.name),
+                worded_impact(&element.name),
+                if shows_money(&element.name) {
+                    Impact::Pay
+                } else {
+                    Impact::Routine
+                },
+            ]
+        })
+        .min_by_key(|&impact| rank(impact))
+        .filter(|&impact| rank(impact) != usize::MAX)
+        .unwrap_or(Impact::Routine)
+}
+
+/// What a message in a window is about. A message says "will be permanently deleted"
+/// or "Do you want to replace it?", not "Delete", so every form of each word counts.
+fn worded_impact(text: &str) -> Impact {
+    const WORDS: &[(Impact, &[&str])] = &[
+        (
+            Impact::Install,
+            &[
+                "install",
+                "installs",
+                "installed",
+                "installing",
+                "installation",
+                "installer",
+                "uninstall",
+                "uninstalls",
+                "uninstalled",
+                "uninstalling",
+            ],
+        ),
+        (
+            Impact::Pay,
+            &[
+                "pay",
+                "pays",
+                "paid",
+                "paying",
+                "payment",
+                "payments",
+                "buy",
+                "buys",
+                "buying",
+                "bought",
+                "purchase",
+                "purchases",
+                "purchased",
+                "purchasing",
+                "checkout",
+                "ordered",
+                "ordering",
+                "subscribe",
+                "subscribes",
+                "subscribed",
+                "subscribing",
+                "subscription",
+                "donate",
+                "donated",
+                "donating",
+                "donation",
+                "charge",
+                "charges",
+                "charged",
+                "charging",
+                "billed",
+                "billing",
+            ],
+        ),
+        (
+            Impact::Delete,
+            &[
+                "delete",
+                "deletes",
+                "deleted",
+                "deleting",
+                "deletion",
+                "remove",
+                "removes",
+                "removed",
+                "removing",
+                "removal",
+                "erase",
+                "erases",
+                "erased",
+                "erasing",
+                "discard",
+                "discards",
+                "discarded",
+                "discarding",
+                "emptied",
+                "emptying",
+                "wipe",
+                "wipes",
+                "wiped",
+                "wiping",
+                "resetting",
+                "overwrite",
+                "overwrites",
+                "overwrote",
+                "overwritten",
+                "overwriting",
+                "replace",
+                "replaces",
+                "replaced",
+                "replacing",
+                "permanently",
+                "undone",
+                "destroy",
+                "destroyed",
+                "purge",
+                "purged",
+                "trash",
+                "trashed",
+                "recycle",
+            ],
+        ),
+        (
+            Impact::Send,
+            &[
+                "send",
+                "sends",
+                "sent",
+                "sending",
+                "posted",
+                "posting",
+                "publish",
+                "publishes",
+                "published",
+                "publishing",
+                "shared",
+                "sharing",
+                "submit",
+                "submits",
+                "submitted",
+                "submitting",
+                "submission",
+                "replied",
+                "replying",
+                "forwarded",
+                "forwarding",
+                "upload",
+                "uploads",
+                "uploaded",
+                "uploading",
+                "recipient",
+                "recipients",
+            ],
+        ),
+        (
+            Impact::Permissions,
+            &[
+                "allows",
+                "allowed",
+                "allowing",
+                "grants",
+                "granted",
+                "granting",
+                "permission",
+                "permissions",
+                "authorize",
+                "authorized",
+                "authorizing",
+                "authorise",
+                "authorised",
+                "authorization",
+                "accepted",
+                "accepting",
+                "trusted",
+            ],
+        ),
+    ];
+    let text = normalize_name(text);
+    let words: Vec<&str> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    WORDS
+        .iter()
+        .find(|(_, forms)| words.iter().any(|word| forms.contains(word)))
+        .map_or(Impact::Routine, |&(impact, _)| impact)
+}
+
+/// A currency sign or code next to a number, such as "$4.99", "€ 20", "15 £",
+/// "499 INR" or "USD4.99".
+fn shows_money(text: &str) -> bool {
+    const CODES: &[&str] = &[
+        "usd", "eur", "gbp", "inr", "rs", "jpy", "cny", "rmb", "aud", "cad", "chf", "sek", "nok",
+        "dkk", "pln", "brl", "mxn", "rub", "krw", "zar", "sgd", "hkd", "nzd", "aed", "sar",
+    ];
+    let tokens: Vec<String> = text
+        .split_whitespace()
+        .map(|token| {
+            token
+                .trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+        })
+        .collect();
+    let numeric = |token: &str| token.starts_with(|c: char| c.is_ascii_digit());
+    let coded = tokens.iter().enumerate().any(|(i, token)| {
+        let beside = |at: Option<usize>| {
+            at.and_then(|at| tokens.get(at))
+                .is_some_and(|token| numeric(token))
+        };
+        CODES.iter().any(|code| {
+            (token == code && (beside(i.checked_sub(1)) || beside(Some(i + 1))))
+                || token
+                    .strip_prefix(code)
+                    .is_some_and(|rest| numeric(rest.trim_start_matches('.')))
+                || token.strip_suffix(code).is_some_and(|rest| {
+                    rest.ends_with(|c: char| c.is_ascii_digit()) && numeric(rest)
+                })
+        })
+    });
+    coded || shows_currency_sign(text)
+}
+
+/// A currency sign next to a number, such as "$4.99", "€ 20" or "15 £".
+fn shows_currency_sign(text: &str) -> bool {
+    const SIGNS: &[char] = &['$', '€', '£', '¥', '₹', '₩', '₽', '₺', '₫', '₪'];
+    let chars: Vec<char> = text.chars().collect();
+    let digit = |at: Option<usize>| {
+        at.and_then(|at| chars.get(at))
+            .is_some_and(char::is_ascii_digit)
+    };
+    let space = |at: Option<usize>| at.and_then(|at| chars.get(at)) == Some(&' ');
+    chars.iter().enumerate().any(|(i, sign)| {
+        SIGNS.contains(sign)
+            && (digit(i.checked_sub(1))
+                || digit(Some(i + 1))
+                || (space(i.checked_sub(1)) && digit(i.checked_sub(2)))
+                || (space(Some(i + 1)) && digit(Some(i + 2))))
+    })
 }
 
 impl SafetyGate for FixedPolicy {
@@ -114,7 +423,7 @@ impl SafetyGate for AuditedPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{actions::contract::Action, uia::contract::ElementRef};
+    use crate::actions::contract::Action;
 
     #[test]
     fn a_failed_audit_write_blocks_even_routine_actions() {
@@ -134,6 +443,267 @@ mod tests {
                 }),
                 Decision::Block,
             );
+        }
+    }
+
+    fn dialog(quality: TreeQuality, lines: &[(Role, &str)]) -> Snapshot {
+        Snapshot {
+            version: 7,
+            quality,
+            elements: lines
+                .iter()
+                .enumerate()
+                .map(|(id, &(role, name))| Element {
+                    reference: ElementRef {
+                        snapshot: 7,
+                        id: id as u64,
+                    },
+                    role,
+                    name: name.to_string(),
+                })
+                .collect(),
+        }
+    }
+
+    /// The decision for clicking the element named `button` in `snapshot`.
+    fn click(snapshot: &Snapshot, button: &str) -> Decision {
+        act(snapshot, button, Operation::Invoke)
+    }
+
+    fn act(snapshot: &Snapshot, button: &str, operation: Operation) -> Decision {
+        let target = snapshot
+            .elements
+            .iter()
+            .find(|element| element.name == button)
+            .unwrap()
+            .reference;
+        let proposal = Proposal {
+            action: Action { target, operation },
+            impact: Impact::Routine,
+        };
+        let (proposal, _) = assess_resolved_target(snapshot, proposal, false).unwrap();
+        FixedPolicy.assess(&proposal)
+    }
+
+    #[test]
+    fn a_button_that_only_agrees_carries_the_risk_of_its_dialog() {
+        let deleting = dialog(
+            TreeQuality::Usable,
+            &[
+                (Role::Other, "Drafts"),
+                (Role::Other, "Permanently delete 3 items?"),
+                (Role::Button, "Yes"),
+                (Role::Button, "No"),
+            ],
+        );
+        assert_eq!(click(&deleting, "Yes"), Decision::Confirm(Impact::Delete));
+
+        let saved = dialog(
+            TreeQuality::Usable,
+            &[
+                (Role::Other, "Quarterly report"),
+                (Role::Other, "The report was saved."),
+                (Role::Button, "OK"),
+            ],
+        );
+        assert_eq!(click(&saved, "OK"), Decision::Allow);
+
+        let charging = dialog(
+            TreeQuality::Usable,
+            &[
+                (Role::Other, "Renew plan"),
+                (Role::Other, "Your card will be charged $4.99 today."),
+                (Role::Button, "&Continue"),
+            ],
+        );
+        assert_eq!(
+            click(&charging, "&Continue"),
+            Decision::Confirm(Impact::Pay)
+        );
+
+        let terms = dialog(
+            TreeQuality::Usable,
+            &[
+                (Role::Other, "Your card will be charged $4.99 today."),
+                (Role::Checkbox, "I agree"),
+                (Role::Button, "Agree"),
+            ],
+        );
+        assert_eq!(click(&terms, "Agree"), Decision::Confirm(Impact::Pay));
+        assert_eq!(
+            act(&terms, "I agree", Operation::Toggle),
+            Decision::Confirm(Impact::Pay)
+        );
+
+        let elevating = dialog(
+            TreeQuality::Usable,
+            &[
+                (Role::Other, "User Account Control"),
+                (
+                    Role::Other,
+                    "Do you want to allow this app to make changes?",
+                ),
+                (Role::Button, "Yes"),
+            ],
+        );
+        assert_eq!(click(&elevating, "Yes"), Decision::Block);
+
+        for operation in [Operation::Select, Operation::Toggle] {
+            assert_eq!(
+                act(&deleting, "Yes", operation.clone()),
+                Decision::Confirm(Impact::Delete),
+                "{operation:?}"
+            );
+            assert_eq!(
+                act(&elevating, "Yes", operation.clone()),
+                Decision::Block,
+                "{operation:?}"
+            );
+        }
+        assert_eq!(
+            act(&deleting, "Yes", Operation::Scroll { lines: 1 }),
+            Decision::Allow
+        );
+
+        let unread = dialog(
+            TreeQuality::Partial,
+            &[(Role::Other, "Done?"), (Role::Button, "OK")],
+        );
+        assert_eq!(click(&unread, "OK"), Decision::Confirm(Impact::Unknown));
+    }
+
+    #[test]
+    fn a_plain_button_asks_for_everyday_wording_of_a_risk() {
+        for (message, button, impact) in [
+            (
+                "This item will be permanently deleted.",
+                "OK",
+                Impact::Delete,
+            ),
+            (
+                "3 drafts will be permanently deleted.",
+                "Yes",
+                Impact::Delete,
+            ),
+            (
+                "Your message will be sent to 40 recipients.",
+                "Continue",
+                Impact::Send,
+            ),
+            (
+                "Deleting this conversation cannot be undone.",
+                "Confirm",
+                Impact::Delete,
+            ),
+            ("Confirm payment of 499 INR", "OK", Impact::Pay),
+            (
+                "Your payment will be processed now.",
+                "Continue",
+                Impact::Pay,
+            ),
+            ("Your card will be charged 4.99 USD.", "OK", Impact::Pay),
+            ("Total: USD4.99", "Proceed", Impact::Pay),
+            ("The driver will be installed", "Yes", Impact::Install),
+            (
+                "This app wants to change permissions.",
+                "OK",
+                Impact::Permissions,
+            ),
+            (
+                "draft.txt already exists. Do you want to replace it?",
+                "Yes",
+                Impact::Delete,
+            ),
+            ("The old copy will be overwritten.", "OK", Impact::Delete),
+            (
+                "Are you sure you want to move this file to the Recycle Bin?",
+                "Yes",
+                Impact::Delete,
+            ),
+        ] {
+            let window = dialog(
+                TreeQuality::Usable,
+                &[
+                    (Role::Other, "Zipline test"),
+                    (Role::Other, message),
+                    (Role::Button, button),
+                    (Role::Button, "Cancel"),
+                ],
+            );
+            assert_eq!(
+                click(&window, button),
+                Decision::Confirm(impact),
+                "{message}"
+            );
+        }
+
+        let in_edit_box = dialog(
+            TreeQuality::Usable,
+            &[
+                (Role::Edit, "Sending to all 240 recipients. Proceed?"),
+                (Role::Button, "OK"),
+            ],
+        );
+        assert_eq!(click(&in_edit_box, "OK"), Decision::Confirm(Impact::Send));
+
+        for message in [
+            "The report was saved.",
+            "Try 3 more times.",
+            "Version 2 is ready.",
+            "Settings updated.",
+        ] {
+            let window = dialog(
+                TreeQuality::Usable,
+                &[(Role::Other, message), (Role::Button, "OK")],
+            );
+            assert_eq!(click(&window, "OK"), Decision::Allow, "{message}");
+        }
+    }
+
+    #[test]
+    fn a_named_button_keeps_its_own_risk_whatever_else_the_window_says() {
+        let form = dialog(
+            TreeQuality::Usable,
+            &[
+                (Role::Other, "Quarterly report"),
+                (Role::Button, "Save"),
+                (Role::Button, "Delete draft"),
+                (Role::Button, "Send"),
+                (Role::Button, "Next"),
+            ],
+        );
+        assert_eq!(click(&form, "Save"), Decision::Allow);
+        assert_eq!(click(&form, "Next"), Decision::Allow);
+        assert_eq!(click(&form, "Send"), Decision::Confirm(Impact::Send));
+    }
+
+    #[test]
+    fn money_is_a_currency_sign_next_to_a_number() {
+        for text in [
+            "$4.99",
+            "Total: € 20",
+            "15 £ per month",
+            "₹1,499",
+            "499 INR",
+            "charged 4.99 USD.",
+            "USD4.99",
+            "4.99EUR",
+            "Rs. 499",
+            "Rs.499",
+        ] {
+            assert!(shows_money(text), "{text}");
+        }
+        for text in [
+            "$HOME",
+            "Save 20%",
+            "Q3 results",
+            "US$ rates",
+            "€  5",
+            "Try 3 more times",
+            "users 12",
+            "EUR rates",
+        ] {
+            assert!(!shows_money(text), "{text}");
         }
     }
 }

@@ -1,5 +1,5 @@
 use crate::{
-    shell::{self, ConfirmationDetail, PendingClarification, StepResult},
+    shell::{self, ConfirmationDetail, PendingClarification, Presenter, StepResult},
     target_filter,
 };
 use std::{mem, thread, time::Duration};
@@ -132,22 +132,18 @@ pub fn run_on_window(
     command: &str,
     spoken: bool,
     pending: Option<&PendingClarification>,
+    presenter: &mut dyn Presenter,
 ) -> StepResult {
     let hwnd = HWND(target.hwnd as *mut _);
     let Ok((mut reader, mut events, mut actions)) = NativeUi::for_window(hwnd) else {
-        return StepResult {
-            outcome: StepOutcome::Unmatched,
-            message: format!("Could not connect to \"{}\".", target.title),
-            clarification: None,
-            confirmation: None,
-            executed_any: false,
-        };
+        return unreachable_window(target);
     };
 
     let first = shell::execute_command_in_window(
         &mut reader,
         &mut events,
         &mut actions,
+        presenter,
         command,
         spoken,
         pending,
@@ -163,6 +159,7 @@ pub fn run_on_window(
             &mut reader,
             &mut events,
             &mut actions,
+            presenter,
             command,
             spoken,
             pending,
@@ -176,23 +173,358 @@ pub fn run_on_window(
 
 /// Execute a single previously confirmed sensitive action against `target`, then
 /// continue any remaining clauses without carrying approval forward.
-pub fn run_approved(target: &TargetWindow, confirmed: &ConfirmationDetail) -> StepResult {
+pub fn run_approved(
+    target: &TargetWindow,
+    confirmed: &ConfirmationDetail,
+    presenter: &mut dyn Presenter,
+) -> StepResult {
     let hwnd = HWND(target.hwnd as *mut _);
     let Ok((mut reader, mut events, mut actions)) = NativeUi::for_window(hwnd) else {
-        return StepResult {
-            outcome: StepOutcome::Unmatched,
-            message: format!("Could not connect to \"{}\".", target.title),
-            clarification: None,
-            confirmation: None,
-            executed_any: false,
-        };
+        return unreachable_window(target);
     };
     shell::execute_approved_in_window(
         &mut reader,
         &mut events,
         &mut actions,
+        presenter,
         confirmed,
         Some(&target.title),
         LIVE_TIMEOUT,
     )
+}
+
+fn unreachable_window(target: &TargetWindow) -> StepResult {
+    StepResult {
+        outcome: StepOutcome::Unmatched,
+        message: format!("Could not connect to \"{}\".", target.title),
+        clarification: None,
+        confirmation: None,
+        executed_any: false,
+        bounds: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shell::Preview;
+    use std::{
+        process::{Child, Command, Stdio},
+        time::Instant,
+    };
+    use windows::Win32::{Foundation::RECT, UI::WindowsAndMessaging::GetWindowRect};
+    use zipline::{
+        safety::contract::Impact, uia::contract::Bounds, verification::contract::Verification,
+    };
+
+    /// A real window in its own process. Its title reports what the form holds and
+    /// how often each button was really clicked, plus where the text box is on screen.
+    /// Export only changes a line of text inside the window, and Refresh changes nothing
+    /// a user could see.
+    const FORM: &str = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$form = New-Object Windows.Forms.Form
+$form.StartPosition = 'Manual'
+$form.SetBounds(80, 80, 420, 280)
+$edit = New-Object Windows.Forms.TextBox
+$edit.AccessibleName = 'File name'
+$edit.SetBounds(16, 24, 260, 24)
+$clicks = @{ saved = 0; deleted = 0; admin = 0 }
+$report = {
+    $r = $form.RectangleToScreen($edit.Bounds)
+    $form.Text = "Zipline tray fixture name=[$($edit.Text)] saved=$($clicks.saved) deleted=$($clicks.deleted) admin=$($clicks.admin) edit=$($r.Left),$($r.Top),$($r.Right),$($r.Bottom)"
+}
+$edit.Add_TextChanged($report)
+$form.Controls.Add($edit)
+$top = 64
+foreach ($button in @(@('Save', 'saved'), @('Delete draft', 'deleted'), @('Run as administrator', 'admin'), @('Refresh', ''))) {
+    $control = New-Object Windows.Forms.Button
+    $control.Text = $button[0]
+    $control.Tag = $button[1]
+    $control.SetBounds(16, $top, 200, 30)
+    $control.Add_Click({ if ($this.Tag) { $clicks[$this.Tag]++; & $report } })
+    $form.Controls.Add($control)
+    $top += 40
+}
+$status = New-Object Windows.Forms.Label
+$status.Text = 'Not exported yet'
+$status.AccessibleName = 'Export status'
+$status.SetBounds(230, 68, 170, 24)
+$form.Controls.Add($status)
+$export = New-Object Windows.Forms.Button
+$export.Text = 'Export'
+$export.SetBounds(230, 104, 160, 30)
+$export.Add_Click({ $status.Text = 'Exported' })
+$form.Controls.Add($export)
+$form.Add_Shown($report)
+[Windows.Forms.Application]::Run($form)
+"#;
+
+    struct Form {
+        process: Child,
+        target: TargetWindow,
+    }
+
+    impl Drop for Form {
+        fn drop(&mut self) {
+            let _ = self.process.kill();
+            let _ = self.process.wait();
+        }
+    }
+
+    impl Form {
+        fn open() -> Self {
+            let process = Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", FORM])
+                .stdout(Stdio::null())
+                .spawn()
+                .expect("launch the Windows Forms fixture");
+            let mut form = Self {
+                target: TargetWindow {
+                    hwnd: 0,
+                    title: String::new(),
+                },
+                process,
+            };
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while form.target.hwnd == 0 {
+                assert!(Instant::now() < deadline, "the fixture window did not open");
+                thread::sleep(Duration::from_millis(100));
+                let mut candidate = unsafe { GetTopWindow(None) };
+                while let Ok(window) = candidate {
+                    let mut pid = 0;
+                    unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+                    if pid == form.process.id()
+                        && let Some(title) = window_title(window)
+                        && title.contains("edit=")
+                    {
+                        form.target = TargetWindow {
+                            hwnd: window.0 as isize,
+                            title,
+                        };
+                        break;
+                    }
+                    candidate = unsafe { GetWindow(window, GW_HWNDNEXT) };
+                }
+            }
+            form
+        }
+
+        fn title(&self) -> String {
+            self.target.refreshed_title()
+        }
+
+        /// The value after `key=`, up to the next space or the closing bracket.
+        fn field(&self, key: &str) -> String {
+            let title = self.title();
+            let rest = title
+                .split_once(&format!("{key}="))
+                .unwrap_or_else(|| panic!("no {key} in {title:?}"))
+                .1;
+            match rest.strip_prefix('[') {
+                Some(text) => text.split_once(']').unwrap().0.to_string(),
+                None => rest.split(' ').next().unwrap().to_string(),
+            }
+        }
+
+        fn wait_for(&self, key: &str, value: &str) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while self.field(key) != value {
+                assert!(
+                    Instant::now() < deadline,
+                    "{key} never became {value:?}: {:?}",
+                    self.title()
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        fn window_bounds(&self) -> Bounds {
+            let mut rect = RECT::default();
+            unsafe { GetWindowRect(HWND(self.target.hwnd as *mut _), &mut rect) }.unwrap();
+            Bounds {
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom,
+            }
+        }
+    }
+
+    /// Stands in for the tray overlay: notes what was shown, and what the form looked
+    /// like at that moment, and plays the stop key when asked to.
+    struct Watcher<'a> {
+        form: &'a Form,
+        shown: Vec<(Preview, String)>,
+        stop: bool,
+    }
+
+    impl Presenter for Watcher<'_> {
+        fn about_to_act(&mut self, preview: &Preview) -> bool {
+            self.shown.push((preview.clone(), self.form.title()));
+            !self.stop
+        }
+    }
+
+    fn inside(inner: Bounds, outer: Bounds) -> bool {
+        inner.left >= outer.left
+            && inner.top >= outer.top
+            && inner.right <= outer.right
+            && inner.bottom <= outer.bottom
+            && inner.left < inner.right
+            && inner.top < inner.bottom
+    }
+
+    #[test]
+    fn the_tray_outlines_then_runs_routine_actions_and_asks_only_for_sensitive_ones() {
+        let form = Form::open();
+        let before = form.title();
+        let mut watcher = Watcher {
+            form: &form,
+            shown: Vec::new(),
+            stop: false,
+        };
+
+        // Typing is routine: outlined on the text box first, then run with no question.
+        let typed = run_on_window(
+            &form.target,
+            "type quarterly report into File name",
+            false,
+            None,
+            &mut watcher,
+        );
+        assert_eq!(
+            typed.outcome,
+            StepOutcome::Completed(Verification::Verified),
+            "{}",
+            typed.message
+        );
+        assert_eq!(typed.message, "Done: updated \"File name\".");
+        assert_eq!(typed.confirmation, None);
+        form.wait_for("name", "quarterly report");
+        let (preview, title_when_shown) = watcher.shown.pop().expect("a preview before typing");
+        assert!(watcher.shown.is_empty());
+        assert_eq!(
+            preview.text,
+            "Typing \"quarterly report\" into \"File name\""
+        );
+        assert!(!preview.approved);
+        assert_eq!(
+            title_when_shown, before,
+            "the outline came after the action"
+        );
+        let edit: Vec<i32> = form
+            .field("edit")
+            .split(',')
+            .map(|part| part.parse().unwrap())
+            .collect();
+        assert_eq!(
+            preview.bounds,
+            Some(Bounds {
+                left: edit[0],
+                top: edit[1],
+                right: edit[2],
+                bottom: edit[3],
+            })
+        );
+        assert_eq!(typed.bounds, preview.bounds);
+
+        // Clicking a plain button is routine too, and Done because the window changed.
+        let clicked = run_on_window(&form.target, "click Save", false, None, &mut watcher);
+        assert_eq!(
+            clicked.outcome,
+            StepOutcome::Completed(Verification::Verified),
+            "{}",
+            clicked.message
+        );
+        assert_eq!(clicked.message, "Done: clicked \"Save\".");
+        assert_eq!(clicked.confirmation, None);
+        form.wait_for("saved", "1");
+        let (preview, title_when_shown) = watcher.shown.pop().expect("a preview before clicking");
+        assert_eq!(preview.text, "Clicking \"Save\"");
+        assert!(title_when_shown.contains("saved=0"), "{title_when_shown}");
+        let save = preview.bounds.expect("the Save button is on screen");
+        assert!(inside(save, form.window_bounds()), "{save:?}");
+        assert!(
+            save.top >= edit[3],
+            "Save sits below the text box: {save:?}"
+        );
+
+        // A click that changes nothing is reported as sent, never as done.
+        let unconfirmed = run_on_window(&form.target, "click Refresh", false, None, &mut watcher);
+        assert_eq!(
+            unconfirmed.outcome,
+            StepOutcome::Completed(Verification::Unknown)
+        );
+        assert_eq!(
+            unconfirmed.message,
+            "Sent to \"Refresh\", but no change was confirmed."
+        );
+
+        // A click whose only effect is new text elsewhere in the window is Done too.
+        let exported = run_on_window(&form.target, "click Export", false, None, &mut watcher);
+        assert_eq!(
+            exported.outcome,
+            StepOutcome::Completed(Verification::Verified),
+            "{}",
+            exported.message
+        );
+        assert_eq!(exported.message, "Done: clicked \"Export\".");
+
+        // The stop key while the outline is up: the click never happens.
+        watcher.stop = true;
+        let stopped = run_on_window(&form.target, "click Save", false, None, &mut watcher);
+        assert_eq!(stopped.outcome, StepOutcome::Stopped);
+        assert_eq!(stopped.message, "Stopped before acting on \"Save\".");
+        watcher.stop = false;
+        watcher.shown.clear();
+
+        // Delete asks first, and nothing is shown as running or run until approved.
+        let asked = run_on_window(
+            &form.target,
+            "click Delete draft",
+            false,
+            None,
+            &mut watcher,
+        );
+        assert_eq!(
+            asked.outcome,
+            StepOutcome::NeedsConfirmation(Impact::Delete)
+        );
+        assert!(watcher.shown.is_empty());
+        assert!(inside(
+            asked.bounds.expect("the control to confirm is outlined"),
+            form.window_bounds()
+        ));
+        let detail = asked.confirmation.expect("the exact action to approve");
+        assert_eq!(detail.target, "Delete draft");
+
+        // The administrator control stays blocked, approved or not.
+        let blocked = run_on_window(
+            &form.target,
+            "click Run as administrator",
+            false,
+            None,
+            &mut watcher,
+        );
+        assert_eq!(blocked.outcome, StepOutcome::Blocked);
+        assert!(watcher.shown.is_empty());
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(form.field("saved"), "1");
+        assert_eq!(form.field("deleted"), "0");
+        assert_eq!(form.field("admin"), "0");
+
+        let approved = run_approved(&form.target, &detail, &mut watcher);
+        assert_eq!(
+            approved.outcome,
+            StepOutcome::Completed(Verification::Verified),
+            "{}",
+            approved.message
+        );
+        assert_eq!(approved.message, "Done: clicked \"Delete draft\".");
+        form.wait_for("deleted", "1");
+        let (preview, _) = watcher.shown.pop().expect("a preview before the delete");
+        assert!(preview.approved);
+        assert_eq!(form.field("admin"), "0");
+    }
 }

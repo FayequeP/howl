@@ -13,7 +13,7 @@ use zipline::{
         FixedPolicy, assess_resolved_target,
         contract::{Decision, Impact, Proposal, SafetyGate},
     },
-    uia::contract::{Snapshot, UiEvents, UiReader},
+    uia::contract::{Bounds, Snapshot, UiEvents, UiReader},
     verification::{
         EventVerifier,
         contract::{Verification, Verifier},
@@ -104,6 +104,8 @@ pub struct StepResult {
     pub clarification: Option<PendingClarification>,
     pub confirmation: Option<ConfirmationDetail>,
     pub executed_any: bool,
+    /// Where the control this result is about is on screen, when it is still visible.
+    pub bounds: Option<Bounds>,
 }
 
 impl StepResult {
@@ -114,7 +116,31 @@ impl StepResult {
             clarification: None,
             confirmation: None,
             executed_any: false,
+            bounds: None,
         }
+    }
+}
+
+/// What Zipline is about to do, shown to the user before the action runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Preview {
+    pub text: String,
+    pub bounds: Option<Bounds>,
+    /// The user has just approved this exact action.
+    pub approved: bool,
+}
+
+pub trait Presenter {
+    /// Show the action that is about to run. Return `false` to stop before it does.
+    fn about_to_act(&mut self, preview: &Preview) -> bool;
+}
+
+/// Runs every action without showing it first.
+pub struct NoPresenter;
+
+impl Presenter for NoPresenter {
+    fn about_to_act(&mut self, _preview: &Preview) -> bool {
+        true
     }
 }
 
@@ -133,7 +159,16 @@ pub fn execute_command(
     timeout: Duration,
 ) -> StepResult {
     execute_command_in_window(
-        reader, events, actions, command, spoken, pending, approved, None, timeout,
+        reader,
+        events,
+        actions,
+        &mut NoPresenter,
+        command,
+        spoken,
+        pending,
+        approved,
+        None,
+        timeout,
     )
 }
 
@@ -142,6 +177,7 @@ pub fn execute_command_in_window(
     reader: &mut dyn UiReader,
     events: &mut dyn UiEvents,
     actions: &mut dyn ActionExecutor,
+    presenter: &mut dyn Presenter,
     command: &str,
     _spoken: bool,
     pending: Option<&PendingClarification>,
@@ -171,8 +207,10 @@ pub fn execute_command_in_window(
                         remaining: String::new(),
                     }),
                     approved,
+                    reader,
                     events,
                     actions,
+                    presenter,
                     timeout,
                 ),
                 Resolution::Ambiguous => {
@@ -181,11 +219,8 @@ pub fn execute_command_in_window(
                             "More than one target matched. Be more specific.".into()
                         });
                     StepResult {
-                        outcome: StepOutcome::Ambiguous,
-                        message,
                         clarification: Some(pending.clone()),
-                        confirmation: None,
-                        executed_any: false,
+                        ..StepResult::simple(StepOutcome::Ambiguous, message)
                     }
                 }
                 Resolution::Unmatched => StepResult::simple(
@@ -200,6 +235,7 @@ pub fn execute_command_in_window(
                     reader,
                     events,
                     actions,
+                    presenter,
                     &pending.remaining,
                     None,
                     window_title,
@@ -219,6 +255,7 @@ pub fn execute_command_in_window(
         reader,
         events,
         actions,
+        presenter,
         trimmed,
         approved,
         window_title,
@@ -236,7 +273,15 @@ pub fn execute_approved(
     confirmed: &ConfirmationDetail,
     timeout: Duration,
 ) -> StepResult {
-    execute_approved_in_window(reader, events, actions, confirmed, None, timeout)
+    execute_approved_in_window(
+        reader,
+        events,
+        actions,
+        &mut NoPresenter,
+        confirmed,
+        None,
+        timeout,
+    )
 }
 
 /// Run a single previously confirmed sensitive action with optional active window
@@ -245,6 +290,7 @@ pub fn execute_approved_in_window(
     reader: &mut dyn UiReader,
     events: &mut dyn UiEvents,
     actions: &mut dyn ActionExecutor,
+    presenter: &mut dyn Presenter,
     confirmed: &ConfirmationDetail,
     window_title: Option<&str>,
     timeout: Duration,
@@ -259,6 +305,7 @@ pub fn execute_approved_in_window(
             reader,
             events,
             actions,
+            presenter,
             &confirmed.clause,
             true,
             Some(&single_pending),
@@ -278,8 +325,10 @@ pub fn execute_approved_in_window(
             &confirmed.clause,
             &confirmed.remaining,
             Some(confirmed),
+            reader,
             events,
             actions,
+            presenter,
             timeout,
         )
     };
@@ -290,6 +339,7 @@ pub fn execute_approved_in_window(
             reader,
             events,
             actions,
+            presenter,
             &confirmed.remaining,
             None,
             window_title,
@@ -304,10 +354,12 @@ pub fn execute_approved_in_window(
     step
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_spoken(
     reader: &mut dyn UiReader,
     events: &mut dyn UiEvents,
     actions: &mut dyn ActionExecutor,
+    presenter: &mut dyn Presenter,
     transcript: &str,
     mut approved: Option<&ConfirmationDetail>,
     window_title: Option<&str>,
@@ -330,8 +382,10 @@ fn execute_spoken(
             clause,
             tail,
             clause_approval,
+            reader,
             events,
             actions,
+            presenter,
             timeout,
         );
         if matches!(last.outcome, StepOutcome::Completed(_)) {
@@ -353,27 +407,27 @@ fn execute_clause(
     clause: &str,
     tail: &str,
     approved: Option<&ConfirmationDetail>,
+    reader: &mut dyn UiReader,
     events: &mut dyn UiEvents,
     actions: &mut dyn ActionExecutor,
+    presenter: &mut dyn Presenter,
     timeout: Duration,
 ) -> StepResult {
     match resolver.resolve(clause, snapshot) {
         Resolution::Action(proposal) => dispatch_proposal(
-            snapshot, proposal, clause, tail, None, approved, events, actions, timeout,
+            snapshot, proposal, clause, tail, None, approved, reader, events, actions, presenter,
+            timeout,
         ),
         Resolution::Ambiguous => {
             let message = clarifying_question(clause, snapshot, true)
                 .unwrap_or_else(|| "More than one target matched. Be more specific.".into());
             StepResult {
-                outcome: StepOutcome::Ambiguous,
-                message,
                 clarification: Some(PendingClarification {
                     original_command: clause.to_string(),
                     spoken: true,
                     remaining: tail.trim().to_string(),
                 }),
-                confirmation: None,
-                executed_any: false,
+                ..StepResult::simple(StepOutcome::Ambiguous, message)
             }
         }
         Resolution::Unmatched => StepResult::simple(
@@ -383,6 +437,9 @@ fn execute_clause(
     }
 }
 
+/// Decide, show and run one resolved action. A routine action runs without asking;
+/// send, delete, pay, install and permission changes need the user's approval of that
+/// exact action first, and administrator or UAC targets are never run.
 #[allow(clippy::too_many_arguments)]
 fn dispatch_proposal(
     snapshot: &Snapshot,
@@ -391,74 +448,131 @@ fn dispatch_proposal(
     remaining: &str,
     clarification: Option<PendingClarification>,
     approved: Option<&ConfirmationDetail>,
+    reader: &mut dyn UiReader,
     events: &mut dyn UiEvents,
     actions: &mut dyn ActionExecutor,
+    presenter: &mut dyn Presenter,
     timeout: Duration,
 ) -> StepResult {
-    let (proposal, target_name) =
-        match assess_resolved_target(snapshot, proposal, !actions.is_simulated()) {
-            Ok((proposal, element)) => (proposal, element.name.clone()),
-            Err(error) => {
-                return StepResult::simple(
-                    StepOutcome::ActionFailed(error),
-                    "The target changed before the action could run.",
-                );
-            }
-        };
+    let (proposal, target_name) = match assess_resolved_target(snapshot, proposal, false) {
+        Ok((proposal, element)) => (proposal, element.name.clone()),
+        Err(error) => {
+            return StepResult::simple(
+                StepOutcome::ActionFailed(error),
+                "The target changed before the action could run.",
+            );
+        }
+    };
+    let target = proposal.action.target;
+    let shown_name = brief(&target_name, NAME_LIMIT);
 
+    let mut was_approved = false;
     match FixedPolicy.assess(&proposal) {
         Decision::Allow => {}
         Decision::Block => {
-            return StepResult::simple(StepOutcome::Blocked, "Blocked by the safety policy.");
+            return StepResult {
+                bounds: reader.bounds(target),
+                ..StepResult::simple(
+                    StepOutcome::Blocked,
+                    "Blocked: Zipline never runs administrator actions.",
+                )
+            };
         }
         Decision::Confirm(impact) => {
-            let matches_approval = approved.is_some_and(|confirmed| {
+            was_approved = approved.is_some_and(|confirmed| {
                 confirmed.impact == impact
                     && confirmed.target == target_name
                     && confirmed.operation == proposal.action.operation
             });
-            if !matches_approval {
+            if !was_approved {
                 return StepResult {
-                    outcome: StepOutcome::NeedsConfirmation(impact),
-                    message: format!("Confirm \"{target_name}\" to run."),
-                    clarification: None,
                     confirmation: Some(ConfirmationDetail {
                         impact,
-                        target: target_name,
+                        target: target_name.clone(),
                         operation: proposal.action.operation,
                         clause: clause.to_string(),
                         remaining: remaining.trim().to_string(),
                         clarification,
                     }),
-                    executed_any: false,
+                    bounds: reader.bounds(target),
+                    ..StepResult::simple(
+                        StepOutcome::NeedsConfirmation(impact),
+                        format!("Confirm \"{shown_name}\" to run."),
+                    )
                 };
             }
         }
+    }
+
+    let preview = Preview {
+        text: intent(&shown_name, &proposal.action.operation),
+        bounds: reader.bounds(target),
+        approved: was_approved,
+    };
+    if !presenter.about_to_act(&preview) {
+        return StepResult {
+            bounds: preview.bounds,
+            ..StepResult::simple(
+                StepOutcome::Stopped,
+                format!("Stopped before acting on \"{shown_name}\"."),
+            )
+        };
     }
 
     events.discard_pending();
     let receipt = match actions.execute(&proposal.action, Route::ForegroundAllowed) {
         Ok(receipt) => receipt,
         Err(error) => {
-            return StepResult::simple(
-                StepOutcome::ActionFailed(error),
-                format!("Could not act on \"{target_name}\"."),
-            );
+            return StepResult {
+                bounds: reader.bounds(target),
+                ..StepResult::simple(
+                    StepOutcome::ActionFailed(error),
+                    format!("Could not act on \"{shown_name}\"."),
+                )
+            };
         }
     };
     let verification = EventVerifier.verify(receipt, events, timeout);
     let message = match verification {
-        Verification::Verified => verified_summary(&target_name, &proposal.action.operation),
+        Verification::Verified => verified_summary(&shown_name, &proposal.action.operation),
         Verification::Unknown => {
-            format!("Sent to \"{target_name}\", but no change was confirmed.")
+            format!("Sent to \"{shown_name}\", but no change was confirmed.")
         }
     };
     StepResult {
-        outcome: StepOutcome::Completed(verification),
-        message,
-        clarification: None,
-        confirmation: None,
         executed_any: true,
+        bounds: reader.bounds(target),
+        ..StepResult::simple(StepOutcome::Completed(verification), message)
+    }
+}
+
+const PREVIEW_TEXT_LIMIT: usize = 28;
+/// A control's name is cut to this many characters in a hint, so the words after it,
+/// which say what happened, always fit in the label.
+const NAME_LIMIT: usize = 32;
+
+fn brief(text: &str, limit: usize) -> String {
+    if text.chars().count() > limit {
+        let head: String = text.chars().take(limit - 1).collect();
+        format!("{}…", head.trim_end())
+    } else {
+        text.to_string()
+    }
+}
+
+fn intent(target: &str, operation: &Operation) -> String {
+    let shown = |text: &str| brief(text, PREVIEW_TEXT_LIMIT);
+    match operation {
+        Operation::Invoke => format!("Clicking \"{target}\""),
+        Operation::SetValue(text) if text.is_empty() => format!("Clearing \"{target}\""),
+        Operation::SetValue(text) => format!("Typing \"{}\" into \"{target}\"", shown(text)),
+        Operation::Append(text) | Operation::AppendSpoken(text) => {
+            format!("Adding \"{}\" to \"{target}\"", shown(text))
+        }
+        Operation::Toggle => format!("Toggling \"{target}\""),
+        Operation::Select => format!("Selecting \"{target}\""),
+        Operation::Scroll { .. } => format!("Scrolling \"{target}\""),
+        Operation::Explorer(_) => format!("Changing \"{target}\""),
     }
 }
 
@@ -481,13 +595,320 @@ fn verified_summary(target: &str, operation: &Operation) -> String {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+    use std::{cell::RefCell, rc::Rc};
     use zipline::{
-        actions::FixtureExecutor,
+        actions::{
+            FixtureExecutor,
+            contract::{Action, ActionError, Receipt},
+        },
         uia::{
             FixtureUi,
             contract::{Element, ElementRef, Role, TreeQuality},
         },
     };
+
+    const SAVE_BOUNDS: Bounds = Bounds {
+        left: 40,
+        top: 60,
+        right: 140,
+        bottom: 92,
+    };
+
+    /// What a person watching the screen would see, in order.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Seen {
+        Preview(Preview),
+        Acted(Operation),
+    }
+
+    type Log = Rc<RefCell<Vec<Seen>>>;
+
+    /// A reader that knows where its controls are, as the live reader does.
+    struct PlacedUi(FixtureUi);
+
+    impl UiReader for PlacedUi {
+        fn snapshot(&mut self) -> Snapshot {
+            self.0.snapshot()
+        }
+
+        fn bounds(&mut self, element: ElementRef) -> Option<Bounds> {
+            (element.id == 1).then_some(SAVE_BOUNDS)
+        }
+    }
+
+    /// An executor that is not flagged as a simulation, so the policy treats it as a
+    /// live window.
+    struct LiveLike {
+        inner: FixtureExecutor,
+        log: Log,
+    }
+
+    impl ActionExecutor for LiveLike {
+        fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError> {
+            self.log
+                .borrow_mut()
+                .push(Seen::Acted(action.operation.clone()));
+            self.inner.execute(action, route)
+        }
+    }
+
+    /// Records each preview and stops once \`allow\` actions have been shown.
+    struct Watcher {
+        log: Log,
+        allow: usize,
+    }
+
+    impl Presenter for Watcher {
+        fn about_to_act(&mut self, preview: &Preview) -> bool {
+            self.log.borrow_mut().push(Seen::Preview(preview.clone()));
+            let go = self.allow > 0;
+            self.allow = self.allow.saturating_sub(1);
+            go
+        }
+    }
+
+    struct Silent;
+
+    impl UiEvents for Silent {
+        fn discard_pending(&mut self) {}
+
+        fn next_event(&mut self, _timeout: Duration) -> Option<zipline::uia::contract::UiEvent> {
+            None
+        }
+    }
+
+    fn form() -> Snapshot {
+        fixture_snapshot(&[
+            (1, Role::Button, "Save"),
+            (2, Role::Edit, "File name"),
+            (3, Role::Button, "Send"),
+            (4, Role::Button, "Delete draft"),
+            (5, Role::Button, "Pay now"),
+            (6, Role::Button, "Install update"),
+            (7, Role::Button, "Allow access"),
+            (8, Role::Button, "Run as administrator"),
+            (9, Role::Button, "Cancel"),
+            (
+                10,
+                Role::Button,
+                "Export the quarterly report to the shared finance folder",
+            ),
+        ])
+    }
+
+    fn run_live(
+        command: &str,
+        allow: usize,
+        approved: Option<&ConfirmationDetail>,
+    ) -> (StepResult, Vec<Seen>) {
+        let snapshot = form();
+        let log = Log::default();
+        let mut reader = PlacedUi(FixtureUi::new(snapshot.clone(), []));
+        let mut events = FixtureUi::new(snapshot.clone(), []);
+        let mut actions = LiveLike {
+            inner: FixtureExecutor::new(snapshot, events.event_sink()),
+            log: log.clone(),
+        };
+        let mut watcher = Watcher {
+            log: log.clone(),
+            allow,
+        };
+        let result = match approved {
+            Some(confirmed) => execute_approved_in_window(
+                &mut reader,
+                &mut events,
+                &mut actions,
+                &mut watcher,
+                confirmed,
+                None,
+                Duration::from_millis(200),
+            ),
+            None => execute_command_in_window(
+                &mut reader,
+                &mut events,
+                &mut actions,
+                &mut watcher,
+                command,
+                false,
+                None,
+                None,
+                None,
+                Duration::from_millis(200),
+            ),
+        };
+        let seen = log.borrow().clone();
+        (result, seen)
+    }
+
+    #[test]
+    fn a_routine_action_on_a_live_window_is_outlined_then_runs_without_asking() {
+        let (result, seen) = run_live("click Save", usize::MAX, None);
+        assert_eq!(
+            result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+        assert_eq!(result.message, "Done: clicked \"Save\".");
+        assert_eq!(result.confirmation, None);
+        assert_eq!(result.bounds, Some(SAVE_BOUNDS));
+        assert_eq!(
+            seen,
+            [
+                Seen::Preview(Preview {
+                    text: "Clicking \"Save\"".into(),
+                    bounds: Some(SAVE_BOUNDS),
+                    approved: false,
+                }),
+                Seen::Acted(Operation::Invoke),
+            ]
+        );
+
+        let (typed, seen) = run_live("type quarterly report into File name", usize::MAX, None);
+        assert_eq!(
+            typed.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+        assert_eq!(typed.message, "Done: updated \"File name\".");
+        assert_eq!(typed.bounds, None);
+        assert_eq!(
+            seen,
+            [
+                Seen::Preview(Preview {
+                    text: "Typing \"quarterly report\" into \"File name\"".into(),
+                    bounds: None,
+                    approved: false,
+                }),
+                Seen::Acted(Operation::SetValue("quarterly report".into())),
+            ]
+        );
+    }
+
+    #[test]
+    fn send_delete_pay_install_and_permissions_ask_first_and_admin_stays_blocked() {
+        for (name, impact) in [
+            ("Send", Impact::Send),
+            ("Delete draft", Impact::Delete),
+            ("Pay now", Impact::Pay),
+            ("Install update", Impact::Install),
+            ("Allow access", Impact::Permissions),
+        ] {
+            let (asked, seen) = run_live(&format!("click {name}"), usize::MAX, None);
+            assert_eq!(
+                asked.outcome,
+                StepOutcome::NeedsConfirmation(impact),
+                "{name}"
+            );
+            assert_eq!(seen, [], "{name} must not be shown as running or be run");
+            let detail = asked.confirmation.expect("the exact action to approve");
+            assert_eq!(detail.target, name);
+
+            let (approved, seen) = run_live("", usize::MAX, Some(&detail));
+            assert_eq!(
+                approved.outcome,
+                StepOutcome::Completed(Verification::Verified),
+                "{name}"
+            );
+            assert!(
+                matches!(&seen[..], [Seen::Preview(preview), Seen::Acted(Operation::Invoke)] if preview.approved),
+                "{name}: {seen:?}"
+            );
+        }
+
+        let (blocked, seen) = run_live("click Run as administrator", usize::MAX, None);
+        assert_eq!(blocked.outcome, StepOutcome::Blocked);
+        assert_eq!(
+            blocked.message,
+            "Blocked: Zipline never runs administrator actions."
+        );
+        assert_eq!(seen, []);
+    }
+
+    #[test]
+    fn a_long_control_name_is_shortened_so_the_result_still_reads() {
+        let (result, seen) = run_live(
+            "click Export the quarterly report to the shared finance folder",
+            usize::MAX,
+            None,
+        );
+        assert_eq!(
+            result.message,
+            "Done: clicked \"Export the quarterly report to…\"."
+        );
+        assert!(
+            matches!(&seen[..], [Seen::Preview(preview), Seen::Acted(Operation::Invoke)]
+                if preview.text == "Clicking \"Export the quarterly report to…\""),
+            "{seen:?}"
+        );
+    }
+
+    #[test]
+    fn stopping_while_an_action_is_only_shown_means_it_never_runs() {
+        let (stopped, seen) = run_live("click Save", 0, None);
+        assert_eq!(stopped.outcome, StepOutcome::Stopped);
+        assert_eq!(stopped.message, "Stopped before acting on \"Save\".");
+        assert!(!stopped.executed_any);
+        assert!(matches!(&seen[..], [Seen::Preview(_)]), "{seen:?}");
+
+        let (midway, seen) = run_live("click Save and click Cancel", 1, None);
+        assert_eq!(midway.outcome, StepOutcome::Stopped);
+        assert_eq!(midway.message, "Stopped before acting on \"Cancel\".");
+        assert!(midway.executed_any);
+        assert!(
+            matches!(
+                &seen[..],
+                [
+                    Seen::Preview(_),
+                    Seen::Acted(Operation::Invoke),
+                    Seen::Preview(_)
+                ]
+            ),
+            "{seen:?}"
+        );
+    }
+
+    #[test]
+    fn an_action_the_app_does_not_confirm_is_reported_as_sent_not_done() {
+        let snapshot = form();
+        let mut reader = FixtureUi::new(snapshot.clone(), []);
+        let sink = FixtureUi::new(snapshot.clone(), []);
+        let mut actions = FixtureExecutor::new(snapshot, sink.event_sink());
+        let result = execute_command_in_window(
+            &mut reader,
+            &mut Silent,
+            &mut actions,
+            &mut NoPresenter,
+            "click Save",
+            false,
+            None,
+            None,
+            None,
+            Duration::from_millis(50),
+        );
+        assert_eq!(
+            result.outcome,
+            StepOutcome::Completed(Verification::Unknown)
+        );
+        assert_eq!(
+            result.message,
+            "Sent to \"Save\", but no change was confirmed."
+        );
+        assert!(result.executed_any);
+    }
+
+    #[test]
+    fn a_long_typed_value_is_shortened_in_the_preview() {
+        let text = intent(
+            "Notes",
+            &Operation::SetValue("the quick brown fox jumps over the lazy dog".into()),
+        );
+        assert_eq!(
+            text,
+            "Typing \"the quick brown fox jumps o…\" into \"Notes\""
+        );
+        assert_eq!(
+            intent("Notes", &Operation::SetValue(String::new())),
+            "Clearing \"Notes\""
+        );
+    }
 
     fn fixture_snapshot(items: &[(u64, Role, &str)]) -> Snapshot {
         Snapshot {
@@ -662,6 +1083,7 @@ mod tests {
             &mut reader,
             &mut events,
             &mut actions,
+            &mut NoPresenter,
             "type hello world inside the not bad",
             true,
             None,
@@ -687,6 +1109,7 @@ mod tests {
             &mut reader,
             &mut events,
             &mut actions,
+            &mut NoPresenter,
             "click Delete draft and type hello world inside the not bad",
             true,
             None,
@@ -706,6 +1129,7 @@ mod tests {
             &mut reader,
             &mut events,
             &mut actions,
+            &mut NoPresenter,
             &detail,
             Some("Untitled - Notepad"),
             Duration::from_millis(200),

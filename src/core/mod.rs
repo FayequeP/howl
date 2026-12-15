@@ -99,7 +99,8 @@ impl Engine<'_> {
                 StepOutcome::Completed(Verification::Verified) => continue,
                 StepOutcome::Completed(Verification::Unknown) => SkillStop::Unverified,
                 StepOutcome::NeedsConfirmation(impact) => SkillStop::NeedsConfirmation(impact),
-                StepOutcome::Blocked => SkillStop::Blocked,
+                // `dispatch` has no stop control, so `Stopped` cannot come back from it.
+                StepOutcome::Blocked | StepOutcome::Stopped => SkillStop::Blocked,
                 StepOutcome::ActionFailed(error) => SkillStop::ActionFailed(error),
                 StepOutcome::Unmatched | StepOutcome::Ambiguous => SkillStop::Unresolved,
             };
