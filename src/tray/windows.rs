@@ -1,5 +1,15 @@
-use crate::shell::{self, Confirmation, MODES};
-use std::{env, mem::size_of, path::PathBuf, sync::OnceLock};
+use crate::{
+    instance::Instance,
+    shell::{self, Confirmation, MODES},
+};
+use std::{
+    env,
+    mem::size_of,
+    path::PathBuf,
+    sync::OnceLock,
+    thread,
+    time::{Duration, Instant},
+};
 use windows::{
     Win32::{
         Foundation::{COLORREF, E_FAIL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
@@ -27,7 +37,11 @@ use windows::{
 };
 use zipline::actions::contract::Operation;
 
-const CLASS: PCWSTR = w!("ZiplineTrayWindow");
+const INSTANCE_NAME: &str = "Local\\Zipline.Tray";
+const CLASS: PCWSTR = w!("ZiplineTrayInstanceWindow");
+const COMMAND_TITLE: PCWSTR = w!("Zipline · Command bar");
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
+const STARTUP_POLL: Duration = Duration::from_millis(25);
 const TRAY_CALLBACK: u32 = WM_APP + 1;
 const TRAY_EVENT: u32 = WM_APP + 2;
 const CONTROL_EVENT: u32 = WM_APP + 3;
@@ -47,8 +61,7 @@ static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
 pub fn run() {
     // All handles and the message pump belong to this thread.
     unsafe {
-        let _ = SetProcessDPIAware();
-        if let Err(error) = App::new().and_then(|app| app.pump()) {
+        if let Err(error) = start() {
             let text = wide(&format!(
                 "Zipline could not run the tray app.\r\n\r\n{error}"
             ));
@@ -59,6 +72,47 @@ pub fn run() {
                 MB_OK | MB_ICONERROR,
             );
         }
+    }
+}
+
+fn start() -> Result<()> {
+    let deadline = Instant::now() + STARTUP_TIMEOUT;
+    loop {
+        if let Some(_instance) = Instance::claim(INSTANCE_NAME)? {
+            unsafe {
+                let _ = SetProcessDPIAware();
+                return App::new().and_then(|app| app.pump());
+            }
+        }
+        if activate_running_instance() {
+            return Ok(());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        thread::sleep(STARTUP_POLL.min(remaining));
+    }
+}
+
+fn activate_running_instance() -> bool {
+    unsafe {
+        let Ok(window) = FindWindowW(CLASS, COMMAND_TITLE) else {
+            return false;
+        };
+        let mut pid = 0;
+        if GetWindowThreadProcessId(window, Some(&mut pid)) == 0 {
+            return false;
+        }
+        let popup = GetLastActivePopup(window);
+        if popup != window
+            && IsWindowVisible(popup).as_bool()
+            && SetForegroundWindow(popup).as_bool()
+        {
+            return true;
+        }
+        let _ = AllowSetForegroundWindow(pid);
+        PostMessageW(Some(window), CONTROL_EVENT, WPARAM(OPEN), LPARAM(0)).is_ok()
     }
 }
 
@@ -103,7 +157,7 @@ impl App {
                 heading: layout.font(27, FW_SEMIBOLD.0 as i32),
             };
             let (command, settings) = (
-                layout.window(w!("Zipline · Command bar"), 224)?,
+                layout.window(COMMAND_TITLE, 224)?,
                 layout.window(w!("Zipline · Provider settings"), 270)?,
             );
             let hotkey = RegisterHotKey(
