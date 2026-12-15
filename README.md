@@ -26,9 +26,14 @@ to see the safety confirmation. Cancel or press Esc at the prompt to keep the
 step from running. Use **Quit Zipline** in the tray menu to exit.
 
 **Provider settings** saves a per-user preference in
-`%LOCALAPPDATA%\Zipline\provider`. The demo runs with deterministic rules
-regardless of that preference: local CPU and remote providers are not wired
-up, and saving a preference does not allow data to be sent anywhere.
+`%LOCALAPPDATA%\Zipline\provider`. The tray demo still runs with deterministic
+rules: local CPU and remote providers are not connected to the tray, and
+saving a preference does not allow data to be sent anywhere.
+
+Run the offline fixture benchmark with `cargo run --release --locked --bin
+zipline-bench -- --iterations 20`. Use `--format json` for individual step
+samples or `--output PATH` to save a report. See [the first baseline](benchmarks/RESULTS.md)
+for timing and memory methodology and Freefall availability.
 
 ## Module ownership
 
@@ -53,6 +58,7 @@ point is `src/tray/main.rs`.
 | Overlay | `src/overlay/` | Non-blocking progress, confirmation, and result hints via `Overlay`. |
 | Tray | `src/tray/` | Native Windows notification icon, global shortcut, command bar, and provider preferences around the demo Engine. |
 | Safety | `src/safety/` | Require confirmation for send, delete, pay, permissions, installers, and unknown effects; veto admin/UAC and audit decisions via `SafetyGate`. |
+| Benchmarks | `src/bench/`, `benchmarks/RESULTS.md` | Time and report verification, latency, and working set across five offline Windows task fixtures, with optional Freefall comparison. |
 | Distribution | `packaging/` | Own MSIX packaging and Store signing; no runtime interface. |
 
 The demo wires only the deterministic path. Skills, OCR, browser, voice and
@@ -72,8 +78,8 @@ match does not call a model. Future cloud providers must be opt-in with a privac
 warning and minimized, redacted inputs. Local CPU models are optional, not part
 of the 4 GB baseline.
 Optional ChatGPT plan usage and BYOK are future brain adapters, not prerequisites.
-The scaffold does not implement native Windows automation or measure the
-plan's latency, memory, or minimum-spec targets.
+The scaffold does not implement native Windows automation; the fixture benchmark
+does not validate the plan's desktop latency, memory, or minimum-spec targets.
 
 The CLI demo appends safety decisions to `zipline-audit.log` in the working directory.
 `AuditedPolicy::open` accepts a caller-chosen trusted local path. Each record
