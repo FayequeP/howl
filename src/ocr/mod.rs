@@ -1,5 +1,11 @@
 pub mod contract;
 
+#[cfg(windows)]
+mod windows;
+
+#[cfg(windows)]
+pub use windows::WindowsOcr;
+
 use contract::{OcrReader, OcrUnavailable, Region, TextLine};
 
 pub struct NoOcr;
