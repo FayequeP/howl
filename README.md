@@ -11,17 +11,19 @@ On 64-bit Windows 10 or 11, download and extract the
 `zipline-windows-x64-installer` artifact from a successful **CI** push run on
 the `main` branch in GitHub **Actions**. Do not use artifacts from pull-request
 runs. Run `Zipline-<version>-windows-x64-setup.exe`. Setup installs Zipline for
-the current user without administrator rights and adds **Zipline** to the Start
-menu.
+the current user without administrator rights and adds **Zipline** (CLI) and
+**Zipline Tray** to the Start menu.
 
 The installer is unsigned. If SmartScreen warns you, verify that the file came
 from this repository's `main` branch CI before choosing **More info → Run
 anyway**, if offered.
 
-Zipline is a command-line demo. To pass a command, open a terminal and run
+Choose **Zipline Tray** to launch the tray app, then press **Ctrl+Alt+Space**
+or use the notification area icon to open the command bar. To try the CLI, run
 `"%LOCALAPPDATA%\Programs\Zipline\zipline.exe" click save` from Command Prompt
 (use the chosen install path if you changed it during setup).
-To remove Zipline, search for it in **Settings → Apps** and select **Uninstall**.
+To remove Zipline, quit the tray app from its notification area menu, then
+search for Zipline in **Settings → Apps** and select **Uninstall**.
 
 ## Run and check
 
