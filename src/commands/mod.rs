@@ -444,6 +444,7 @@ pub(crate) fn named_impact(name: &str) -> Impact {
                 "installer",
                 "installers",
                 "add extension",
+                "add extensions",
                 "add to chrome",
                 "add to edge",
                 "setup",
@@ -466,6 +467,7 @@ pub(crate) fn named_impact(name: &str) -> Impact {
                 "payment",
                 "payments",
                 "membership",
+                "memberships",
             ],
         ),
         (
@@ -511,6 +513,7 @@ pub(crate) fn named_impact(name: &str) -> Impact {
                 "trust",
                 "sign in",
                 "account type",
+                "account types",
                 "camera access",
                 "microphone access",
                 "access your camera",
