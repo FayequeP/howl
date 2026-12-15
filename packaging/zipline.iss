@@ -46,6 +46,8 @@ Source: "..\target\release\{#CliExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\release\{#TrayExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\assets\brand\windows\{#AppIcon}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "remove-user-data.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
+Source: "..\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{userprograms}\{#AppName}"; Filename: "{app}\{#TrayExe}"; WorkingDir: "{app}"; IconFilename: "{app}\{#AppIcon}"
