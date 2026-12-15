@@ -411,6 +411,7 @@ fn verified_summary(target: &str, operation: &Operation) -> String {
         Operation::Toggle => format!("Done: toggled \"{target}\"."),
         Operation::Select => format!("Done: selected \"{target}\"."),
         Operation::Scroll { .. } => format!("Done: scrolled \"{target}\"."),
+        Operation::Explorer(_) => format!("Done: changed \"{target}\"."),
     }
 }
 
