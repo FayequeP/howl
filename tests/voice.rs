@@ -5,8 +5,13 @@ use std::{env, fs, path::PathBuf};
 use zipline::voice::windows::{Vosk, Zipformer};
 use zipline::voice::{
     DecodeUpdate::{self, Partial, Segment},
-    PcmCapture, PushToTalk, SAMPLE_RATE, SpeechDecoder,
+    PcmCapture, PhraseBiased, PushToTalk, SAMPLE_RATE, SpeechDecoder,
     contract::{VoiceInput, VoiceUnavailable},
+};
+#[cfg(windows)]
+use zipline::{
+    commands::vocabulary,
+    uia::contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
 };
 
 #[derive(Default)]
@@ -157,14 +162,77 @@ fn oversized_audio_or_decoder_error_aborts_without_a_final_command() {
     }
 }
 
-#[cfg(windows)]
+fn capture(chunks: usize) -> Capture {
+    Capture {
+        waiting: (0..chunks).map(|_| vec![1]).collect(),
+        ..Capture::default()
+    }
+}
+
+fn decoder(updates: impl IntoIterator<Item = DecodeUpdate>, final_text: &str) -> Decoder {
+    Decoder {
+        updates: updates.into_iter().map(Ok).collect(),
+        final_text: final_text.into(),
+        ..Decoder::default()
+    }
+}
+
+fn hear(phrases: Decoder, open: Decoder) -> (Vec<String>, Option<String>) {
+    let chunks = phrases.updates.len();
+    let mut voice = PushToTalk::new(capture(chunks), PhraseBiased::new(phrases, open));
+    voice.press_to_talk().unwrap();
+    let partials = (0..chunks)
+        .filter_map(|_| voice.poll_partial().unwrap())
+        .collect();
+    (partials, voice.release_and_transcribe().unwrap())
+}
+
 #[test]
-#[ignore = "requires local Vosk runtime, model, and sample audio"]
-fn decodes_vosk_sample_offline() {
-    let path = |key| PathBuf::from(env::var_os(key).unwrap_or_else(|| panic!("missing {key}")));
-    let decoder = Vosk::load(&path("VOSK_DLL"), &path("VOSK_MODEL")).unwrap();
-    let bytes = fs::read(path("VOSK_TEST_PCM")).unwrap();
-    let waiting: VecDeque<_> = bytes
+fn a_command_within_the_phrases_is_not_replaced_by_a_similar_sounding_one() {
+    let (partials, heard) = hear(
+        decoder(
+            [Partial("click".into()), Segment("click delete".into())],
+            "",
+        ),
+        decoder(
+            [Partial("click".into()), Partial("click to".into())],
+            "click to leave",
+        ),
+    );
+    assert_eq!(partials, ["click", "click delete"]);
+    assert_eq!(heard.as_deref(), Some("click delete"));
+}
+
+#[test]
+fn speech_outside_the_phrases_uses_the_open_transcript() {
+    let (partials, heard) = hear(
+        decoder(
+            [
+                Partial("type [unk]".into()),
+                Partial("type [unk] in search".into()),
+            ],
+            "type [unk] in search",
+        ),
+        decoder(
+            [Segment("type hello".into()), Partial("world".into())],
+            "world in search",
+        ),
+    );
+    assert_eq!(partials, ["type", "type in search"]);
+    assert_eq!(heard.as_deref(), Some("type hello world in search"));
+
+    let (_, heard) = hear(
+        decoder([Partial("[unk]".into())], "[unk]"),
+        decoder([Partial(String::new())], ""),
+    );
+    assert_eq!(heard, None);
+}
+
+#[cfg(windows)]
+fn pcm_chunks(key: &str) -> VecDeque<Vec<i16>> {
+    let path = PathBuf::from(env::var_os(key).unwrap_or_else(|| panic!("missing {key}")));
+    fs::read(path)
+        .unwrap()
         .chunks(SAMPLE_RATE as usize * 2 / 10)
         .map(|chunk| {
             chunk
@@ -175,7 +243,55 @@ fn decodes_vosk_sample_offline() {
                 .map(i16::from_le_bytes)
                 .collect()
         })
-        .collect();
+        .collect()
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires local Vosk runtime, model, and a spoken \"click delete\" clip"]
+fn vosk_hears_an_on_screen_command_with_phrase_bias() {
+    let path = |key| PathBuf::from(env::var_os(key).unwrap_or_else(|| panic!("missing {key}")));
+    let snapshot = Snapshot {
+        version: 1,
+        quality: TreeQuality::Usable,
+        elements: ["Save", "Delete", "Run as administrator"]
+            .into_iter()
+            .zip(1..)
+            .map(|(name, id)| Element {
+                reference: ElementRef { snapshot: 1, id },
+                role: Role::Button,
+                name: name.into(),
+            })
+            .collect(),
+    };
+    let open = Vosk::load(&path("VOSK_DLL"), &path("VOSK_MODEL")).unwrap();
+    let decoder = PhraseBiased::new(open.with_phrases(&vocabulary(&snapshot)).unwrap(), open);
+    let waiting = pcm_chunks("VOSK_COMMAND_PCM");
+    let chunks = waiting.len();
+    let mut voice = PushToTalk::new(
+        Capture {
+            waiting,
+            ..Capture::default()
+        },
+        decoder,
+    );
+    voice.press_to_talk().unwrap();
+    for _ in 0..chunks {
+        voice.poll_partial().unwrap();
+    }
+    assert_eq!(
+        voice.release_and_transcribe().unwrap().as_deref(),
+        Some("click delete")
+    );
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires local Vosk runtime, model, and sample audio"]
+fn decodes_vosk_sample_offline() {
+    let path = |key| PathBuf::from(env::var_os(key).unwrap_or_else(|| panic!("missing {key}")));
+    let decoder = Vosk::load(&path("VOSK_DLL"), &path("VOSK_MODEL")).unwrap();
+    let waiting = pcm_chunks("VOSK_TEST_PCM");
     let chunks = waiting.len();
     let mut voice = PushToTalk::new(
         Capture {
