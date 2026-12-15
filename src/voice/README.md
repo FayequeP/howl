@@ -9,7 +9,8 @@ untested.
 ## Guided setup (recommended)
 
 Launch **Zipline Tray** (`cargo run --locked --bin zipline-tray -- --setup`, or
-automatically on first run after installing). Step 1 downloads the official
+automatically on first run after installing). Step 5, Offline voice setup,
+downloads the official
 CPU-only Vosk 0.3.45 Windows runtime and small English model into
 `%LOCALAPPDATA%\Zipline\voice`, verifies both SHA-256 checksums before
 unpacking, and lets you test your microphone and try your first spoken command.
