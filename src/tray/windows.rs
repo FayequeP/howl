@@ -103,8 +103,10 @@ enum WorkerEvent {
     DownloadFinished(std::result::Result<VoicePaths, SetupError>),
     MicLevel(u8),
     MicFinished(std::result::Result<u8, MicStatus>),
+    PracticeStarted,
     PracticePartial(String),
     PracticeFinished(std::result::Result<Option<String>, String>),
+    CommandStarted,
     CommandPartial(String),
     CommandFinished(std::result::Result<Option<String>, String>),
 }
@@ -705,7 +707,7 @@ impl App {
                     && self.wizard.borrow().step == WizardStep::TryVoice
                     && !matches!(
                         self.wizard.borrow().practice,
-                        PracticeState::Listening { .. }
+                        PracticeState::Starting | PracticeState::Listening { .. }
                     )
                     && self.wizard.borrow().primary_button_enabled()
                 {
@@ -716,13 +718,18 @@ impl App {
                 && foreground == self.wizard_ui.window
                 && msg.wParam.0 == VK_SPACE.0 as usize
                 && self.wizard.borrow().step == WizardStep::TryVoice
-                && matches!(
-                    self.wizard.borrow().practice,
-                    PracticeState::Listening { .. }
-                )
             {
-                self.voice_release.borrow().store(true, Ordering::Relaxed);
-                return true;
+                match self.wizard.borrow().practice {
+                    PracticeState::Starting => {
+                        self.voice_cancel.borrow().store(true, Ordering::Relaxed);
+                        return true;
+                    }
+                    PracticeState::Listening { .. } => {
+                        self.voice_release.borrow().store(true, Ordering::Relaxed);
+                        return true;
+                    }
+                    _ => {}
+                }
             }
             IsDialogMessageW(foreground, msg).as_bool()
         }
@@ -882,7 +889,7 @@ impl App {
             self.refresh_command_voice_button();
             set_text(
                 self.result,
-                "Listening... Say a command (e.g. \"click save\"), then click Stop & run.",
+                "Starting voice engine... Wait for Listening before speaking.",
             );
             let release = Arc::new(AtomicBool::new(false));
             let cancel = Arc::new(AtomicBool::new(false));
@@ -891,11 +898,20 @@ impl App {
             let tx = self.worker_tx.clone();
             let notify_hwnd = self.command.0 as usize;
             thread::spawn(move || {
-                let outcome =
-                    listen_until_released(&paths.dll, &paths.model, &release, &cancel, |partial| {
+                let outcome = listen_until_released(
+                    &paths.dll,
+                    &paths.model,
+                    &release,
+                    &cancel,
+                    || {
+                        let _ = tx.send(WorkerEvent::CommandStarted);
+                        post_worker_event(notify_hwnd);
+                    },
+                    |partial| {
                         let _ = tx.send(WorkerEvent::CommandPartial(partial.to_string()));
                         post_worker_event(notify_hwnd);
-                    });
+                    },
+                );
                 let _ = tx.send(WorkerEvent::CommandFinished(outcome));
                 post_worker_event(notify_hwnd);
             });
@@ -918,16 +934,17 @@ impl App {
                     }
                 }
                 WizardStep::QuickGuide => {}
-                WizardStep::TryVoice => {
-                    if matches!(
-                        self.wizard.borrow().practice,
-                        PracticeState::Listening { .. }
-                    ) {
+                WizardStep::TryVoice => match self.wizard.borrow().practice {
+                    PracticeState::Starting => {
+                        self.voice_cancel.borrow().store(true, Ordering::Relaxed);
+                    }
+                    PracticeState::Listening { .. } => {
                         self.voice_release.borrow().store(true, Ordering::Relaxed);
-                    } else {
+                    }
+                    _ => {
                         self.start_practice_listening();
                     }
-                }
+                },
             }
         }
     }
@@ -1090,19 +1107,26 @@ impl App {
             *self.voice_cancel.borrow_mut() = Arc::clone(&cancel);
             {
                 let mut wiz = self.wizard.borrow_mut();
-                wiz.practice = PracticeState::Listening {
-                    partial: String::new(),
-                };
+                wiz.practice = PracticeState::Starting;
             }
             self.render_wizard();
             let tx = self.worker_tx.clone();
             let notify_hwnd = self.command.0 as usize;
             thread::spawn(move || {
-                let outcome =
-                    listen_until_released(&paths.dll, &paths.model, &release, &cancel, |partial| {
+                let outcome = listen_until_released(
+                    &paths.dll,
+                    &paths.model,
+                    &release,
+                    &cancel,
+                    || {
+                        let _ = tx.send(WorkerEvent::PracticeStarted);
+                        post_worker_event(notify_hwnd);
+                    },
+                    |partial| {
                         let _ = tx.send(WorkerEvent::PracticePartial(partial.to_string()));
                         post_worker_event(notify_hwnd);
-                    });
+                    },
+                );
                 let _ = tx.send(WorkerEvent::PracticeFinished(outcome));
                 post_worker_event(notify_hwnd);
             });
@@ -1188,6 +1212,12 @@ impl App {
                         }
                         wizard_dirty = true;
                     }
+                    WorkerEvent::PracticeStarted => {
+                        self.wizard.borrow_mut().practice = PracticeState::Listening {
+                            partial: String::new(),
+                        };
+                        wizard_dirty = true;
+                    }
                     WorkerEvent::PracticePartial(partial) => {
                         self.wizard.borrow_mut().practice = PracticeState::Listening { partial };
                         wizard_dirty = true;
@@ -1211,6 +1241,12 @@ impl App {
                         };
                         self.wizard.borrow_mut().practice = next_state;
                         wizard_dirty = true;
+                    }
+                    WorkerEvent::CommandStarted => {
+                        set_text(
+                            self.result,
+                            "Listening... Say a command (e.g. \"click save\"), then click Stop & run.",
+                        );
                     }
                     WorkerEvent::CommandPartial(partial) => {
                         if partial.is_empty() {

@@ -114,6 +114,7 @@ pub enum VoiceDownloadState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PracticeState {
     Idle,
+    Starting,
     Listening { partial: String },
     Succeeded { transcript: String },
     Unmatched { transcript: String },
@@ -144,7 +145,10 @@ impl WizardState {
     pub fn is_busy(&self) -> bool {
         matches!(self.download, VoiceDownloadState::Downloading(_))
             || matches!(self.mic_test, MicTestOutcome::Running { .. })
-            || matches!(self.practice, PracticeState::Listening { .. })
+            || matches!(
+                self.practice,
+                PracticeState::Starting | PracticeState::Listening { .. }
+            )
     }
 
     pub fn voice_ready(&self) -> bool {
@@ -164,6 +168,7 @@ impl WizardState {
             }),
             WizardStep::QuickGuide => None,
             WizardStep::TryVoice => Some(match self.practice {
+                PracticeState::Starting => "&Cancel",
                 PracticeState::Listening { .. } => "&Stop && run",
                 _ => "&Start listening",
             }),
@@ -180,7 +185,10 @@ impl WizardState {
             WizardStep::QuickGuide => false,
             WizardStep::TryVoice => {
                 (self.voice_ready() && self.mic_status.is_ready())
-                    || matches!(self.practice, PracticeState::Listening { .. })
+                    || matches!(
+                        self.practice,
+                        PracticeState::Starting | PracticeState::Listening { .. }
+                    )
             }
         }
     }
@@ -286,6 +294,10 @@ impl WizardState {
                     } else {
                         "Ready to listen. Click Start listening, say \"click save\", then click Stop & run.".into()
                     }
+                }
+                PracticeState::Starting => {
+                    "Starting voice engine and microphone... Wait for Listening before speaking."
+                        .into()
                 }
                 PracticeState::Listening { partial } => {
                     if partial.is_empty() {
