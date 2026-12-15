@@ -83,6 +83,9 @@ zipline-bench -- --iterations 20`. Use `--format json` for individual step
 samples or `--output PATH` to save a report. See [the first baseline](benchmarks/RESULTS.md)
 for timing and memory methodology and Freefall availability.
 
+The opt-in [offline candidate ranker](benchmarks/RANKER.md) adds CPU-only Laya
+selection after a grammar miss and includes a labeled accuracy and latency benchmark.
+
 ## Module ownership
 
 Each runtime module owns its directory, its `contract.rs`, and its adapters.
