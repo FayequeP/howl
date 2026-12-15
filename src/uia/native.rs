@@ -639,6 +639,7 @@ impl Session {
         let owner = self.bound_owner?;
         if window_owner(self.window) != Some(owner)
             || unsafe { element.CurrentProcessId() }.ok()? as u32 != owner.1
+            || unsafe { element.CurrentIsPassword() }.map_or(true, |password| password.as_bool())
         {
             return None;
         }
@@ -1021,6 +1022,19 @@ impl UiReader for NativeUi {
         let mut window = RECT::default();
         unsafe { GetWindowRect(self.shared.window, &mut window) }.ok()?;
         visible_bounds(rect, window)
+    }
+
+    fn value(&mut self, element: ElementRef) -> Option<String> {
+        let handle = self.shared.element(element)?;
+        let pattern =
+            unsafe { handle.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
+                .ok()?;
+        let is_password = unsafe { handle.CurrentIsPassword() }
+            .ok()
+            .map(|password| password.as_bool());
+        Some(super::shown_value(is_password, || {
+            Some(unsafe { pattern.CurrentValue() }.ok()?.to_string())
+        }))
     }
 }
 

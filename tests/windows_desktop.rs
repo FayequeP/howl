@@ -560,16 +560,13 @@ $form.Width = 560
 $form.Height = 380
 $form.TopMost = $true
 $form.StartPosition = 'CenterScreen'
-$menu = New-Object Windows.Forms.MenuStrip
-$file = New-Object Windows.Forms.ToolStripMenuItem('File')
-$saveAs = New-Object Windows.Forms.ToolStripMenuItem('Save as')
+$menu = New-Object Windows.Forms.MainMenu
+$file = $menu.MenuItems.Add('File')
+$saveAs = $file.MenuItems.Add('Save as')
 $saveAs.Add_Click({ $form.Text = 'Zipline saved as' })
-$delete = New-Object Windows.Forms.ToolStripMenuItem('Delete')
+$delete = $file.MenuItems.Add('Delete')
 $delete.Add_Click({ $form.Text = 'Zipline deleted' })
-[void]$file.DropDownItems.Add($saveAs)
-[void]$file.DropDownItems.Add($delete)
-[void]$menu.Items.Add($file)
-$form.MainMenuStrip = $menu
+$form.Menu = $menu
 $size = New-Object Windows.Forms.ComboBox
 $size.DropDownStyle = 'DropDownList'
 $size.AccessibleName = 'Size'
@@ -582,16 +579,16 @@ $double.Text = 'Double target'
 $double.Location = New-Object Drawing.Point(20, 80)
 $double.Size = New-Object Drawing.Size(200, 30)
 $double.Add_DoubleClick({ $form.Text = 'Zipline double clicked' })
-$context = New-Object Windows.Forms.ContextMenuStrip
-$rename = $context.Items.Add('Rename')
+$context = New-Object Windows.Forms.ContextMenu
+$rename = $context.MenuItems.Add('Rename')
 $rename.Add_Click({ $form.Text = 'Zipline renamed' })
-$remove = $context.Items.Add('Remove')
+$remove = $context.MenuItems.Add('Remove')
 $remove.Add_Click({ $form.Text = 'Zipline removed' })
 $notes = New-Object Windows.Forms.Label
 $notes.Text = 'Context target'
 $notes.Location = New-Object Drawing.Point(20, 120)
 $notes.Size = New-Object Drawing.Size(200, 30)
-$notes.ContextMenuStrip = $context
+$notes.ContextMenu = $context
 $source = New-Object Windows.Forms.Label
 $source.Text = 'Drag source'
 $source.Location = New-Object Drawing.Point(20, 180)
@@ -606,7 +603,7 @@ $target.BackColor = [Drawing.Color]::LightGreen
 $target.AllowDrop = $true
 $target.Add_DragEnter({ param($sender, $e) $e.Effect = 'Copy' })
 $target.Add_DragDrop({ $form.Text = 'Zipline dropped' })
-$form.Controls.AddRange(@($size, $double, $notes, $source, $target, $menu))
+$form.Controls.AddRange(@($size, $double, $notes, $source, $target))
 $form.Add_Shown({ $form.Activate() })
 [Windows.Forms.Application]::Run($form)
 "#;
