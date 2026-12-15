@@ -3,68 +3,114 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use zipline::voice::{
-    mic_check::{MicStatus, SPEECH_LEVEL_THRESHOLD},
-    setup::{DownloadProgress, SetupError, VoiceInstallStatus},
+use zipline::{
+    brain::models::{ModelSettings, SettingsFile, privacy_notice},
+    voice::{
+        mic_check::{MicStatus, SPEECH_LEVEL_THRESHOLD},
+        setup::{DownloadProgress, SetupError, VoiceInstallStatus},
+    },
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WizardStep {
-    VoiceModel = 0,
-    MicCheck = 1,
+    Welcome = 0,
+    TryIt = 1,
     QuickGuide = 2,
-    TryVoice = 3,
+    Models = 3,
+    VoiceModel = 4,
+    MicCheck = 5,
+    TryVoice = 6,
 }
 
+/// Where a step's controls go, in the wizard's 96-DPI client coordinates
+/// (left, top, width, height).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepLayout {
+    pub body: [i32; 4],
+    pub status: [i32; 4],
+    pub primary: [i32; 4],
+}
+
+/// The wolf art beside the badge and heading on every step.
+pub const WOLF_ART: [i32; 4] = [472, 12, 64, 64];
+pub const BADGE: [i32; 4] = [24, 16, 440, 20];
+pub const HEADING: [i32; 4] = [24, 38, 440, 34];
+pub const WOLF_ART_FILE: &str = "app-icon.ico";
+
 impl WizardStep {
+    pub const ALL: [Self; 7] = [
+        Self::Welcome,
+        Self::TryIt,
+        Self::QuickGuide,
+        Self::Models,
+        Self::VoiceModel,
+        Self::MicCheck,
+        Self::TryVoice,
+    ];
+
     pub fn from_one_based(step: usize) -> Option<Self> {
-        match step {
-            1 => Some(Self::VoiceModel),
-            2 => Some(Self::MicCheck),
-            3 => Some(Self::QuickGuide),
-            4 => Some(Self::TryVoice),
-            _ => None,
-        }
+        step.checked_sub(1)
+            .and_then(|index| Self::ALL.get(index))
+            .copied()
     }
 
     pub fn next(self) -> Option<Self> {
-        match self {
-            Self::VoiceModel => Some(Self::MicCheck),
-            Self::MicCheck => Some(Self::QuickGuide),
-            Self::QuickGuide => Some(Self::TryVoice),
-            Self::TryVoice => None,
-        }
+        Self::ALL.get(self as usize + 1).copied()
     }
 
     pub fn prev(self) -> Option<Self> {
-        match self {
-            Self::VoiceModel => None,
-            Self::MicCheck => Some(Self::VoiceModel),
-            Self::QuickGuide => Some(Self::MicCheck),
-            Self::TryVoice => Some(Self::QuickGuide),
-        }
+        (self as usize).checked_sub(1).map(|index| Self::ALL[index])
     }
 
     pub fn badge(self) -> &'static str {
         match self {
-            Self::VoiceModel => "Step 1 of 4 · Offline voice setup",
-            Self::MicCheck => "Step 2 of 4 · Microphone check",
-            Self::QuickGuide => "Step 3 of 4 · Quick guide",
-            Self::TryVoice => "Step 4 of 4 · First spoken task",
+            Self::Welcome => "Step 1 of 7 · Welcome",
+            Self::TryIt => "Step 2 of 7 · Try it",
+            Self::QuickGuide => "Step 3 of 7 · Safety",
+            Self::Models => "Step 4 of 7 · AI models",
+            Self::VoiceModel => "Step 5 of 7 · Offline voice setup",
+            Self::MicCheck => "Step 6 of 7 · Microphone check",
+            Self::TryVoice => "Step 7 of 7 · First spoken task",
         }
     }
 
     pub fn heading(self) -> &'static str {
         match self {
+            Self::Welcome => "Meet the Zipline wolf",
+            Self::TryIt => "Try it now",
+            Self::QuickGuide => "You stay in control",
+            Self::Models => "AI models (optional)",
             Self::VoiceModel => "Set up offline voice",
             Self::MicCheck => "Check your microphone",
-            Self::QuickGuide => "How Zipline works",
             Self::TryVoice => "Try your first spoken task",
         }
     }
 
     pub fn body(self) -> &'static str {
         match self {
+            Self::Welcome => concat!(
+                "Tell the wolf what to do in the app you are using. ",
+                "It finds the button or box, outlines it, and does it for you.\r\n\r\n",
+                "Zipline is free and runs on this PC. ",
+                "Nothing leaves your PC unless you switch on a cloud model."
+            ),
+            Self::TryIt => concat!(
+                "1. Click the app you want to use.\r\n",
+                "2. Press Ctrl+Alt+Space and type: click Start\r\n",
+                "3. Press Enter. The wolf outlines the button for one second, then clicks it.\r\n\r\n",
+                "Once voice is set up, hold Ctrl+Alt+Space and say it instead."
+            ),
+            Self::QuickGuide => concat!(
+                "Before each action the wolf outlines the control for one second. ",
+                "Press Esc twice to stop it before it acts.\r\n\r\n",
+                "It asks first for Send, Delete, Pay, Install or permission controls, ",
+                "and for OK or Yes in a window that mentions one. It refuses admin prompts.\r\n\r\n",
+                "It says Done only when it sees the change happen."
+            ),
+            Self::Models => concat!(
+                "Zipline works without any AI model. For harder tasks you can switch one on ",
+                "in Provider settings. Models stay off until you do."
+            ),
             Self::VoiceModel => concat!(
                 "Zipline listens to your voice offline on this PC — free, no account, and no GPU required.\r\n\r\n",
                 "One-time download: ~54 MB. ",
@@ -74,12 +120,6 @@ impl WizardStep {
                 "Zipline uses your default Windows microphone when you talk. ",
                 "Audio stays in memory and is never saved to disk.\r\n\r\n",
                 "We check that Windows sees your microphone and that it picks up your voice clearly."
-            ),
-            Self::QuickGuide => concat!(
-                "1. Talk anytime: hold Ctrl+Alt+Space from any app to speak, without switching windows.\r\n\r\n",
-                "2. Say a command: wait for Listening, say a command like \"click save\", then release the shortcut.\r\n\r\n",
-                "3. Stay in control: Zipline outlines the control for one second; Esc twice stops it. ",
-                "It asks first for Send, Delete, Pay, Install or permission controls, and for OK or Yes in a window that mentions one; it blocks admin prompts."
             ),
             Self::TryVoice => concat!(
                 "Practice safely — this uses Zipline's built-in simulation and will not change anything on your desktop.\r\n\r\n",
@@ -94,6 +134,37 @@ impl WizardStep {
             _ => "&Next",
         }
     }
+
+    pub fn layout(self) -> StepLayout {
+        match self {
+            Self::Welcome | Self::TryIt | Self::QuickGuide => StepLayout {
+                body: [24, 80, 512, 190],
+                status: [24, 274, 512, 64],
+                primary: [24, 206, 150, 30],
+            },
+            Self::Models => StepLayout {
+                body: [24, 80, 512, 62],
+                status: [24, 150, 512, 190],
+                primary: [118, 348, 200, 30],
+            },
+            Self::VoiceModel | Self::MicCheck | Self::TryVoice => StepLayout {
+                body: [24, 80, 512, 118],
+                status: [24, 274, 512, 64],
+                primary: [
+                    24,
+                    206,
+                    if self == Self::VoiceModel { 256 } else { 150 },
+                    30,
+                ],
+            },
+        }
+    }
+}
+
+/// The saved model choice; `None` when the settings file cannot be read, which
+/// counts as off.
+pub fn saved_models() -> Option<ModelSettings> {
+    SettingsFile::default_location().map_or(Some(ModelSettings::Off), |file| file.load().ok())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,17 +200,20 @@ pub struct WizardState {
     pub mic_status: MicStatus,
     pub mic_test: MicTestOutcome,
     pub practice: PracticeState,
+    /// The saved model choice, read when the wizard opens. `None` when unreadable.
+    pub models: Option<ModelSettings>,
 }
 
 impl WizardState {
     pub fn new(voice_status: VoiceInstallStatus, mic_status: MicStatus) -> Self {
         Self {
-            step: WizardStep::VoiceModel,
+            step: WizardStep::Welcome,
             voice_status,
             download: VoiceDownloadState::Idle,
             mic_status,
             mic_test: MicTestOutcome::NotRun,
             practice: PracticeState::Idle,
+            models: Some(ModelSettings::Off),
         }
     }
 
@@ -167,7 +241,8 @@ impl WizardState {
                 MicTestOutcome::Running { .. } => "&Stop mic test",
                 _ => "&Test microphone",
             }),
-            WizardStep::QuickGuide => None,
+            WizardStep::Models => Some("&Provider settings..."),
+            WizardStep::Welcome | WizardStep::TryIt | WizardStep::QuickGuide => None,
             WizardStep::TryVoice => Some(match self.practice {
                 PracticeState::Starting => "&Cancel",
                 PracticeState::Listening { .. } => "&Stop && run",
@@ -183,7 +258,8 @@ impl WizardState {
                 self.mic_status.is_ready()
                     || matches!(self.mic_test, MicTestOutcome::Running { .. })
             }
-            WizardStep::QuickGuide => false,
+            WizardStep::Models => true,
+            WizardStep::Welcome | WizardStep::TryIt | WizardStep::QuickGuide => false,
             WizardStep::TryVoice => {
                 (self.voice_ready() && self.mic_status.is_ready())
                     || matches!(
@@ -196,9 +272,8 @@ impl WizardState {
 
     pub fn secondary_button_label(&self) -> Option<&'static str> {
         match self.step {
-            WizardStep::VoiceModel => None,
             WizardStep::MicCheck => Some("&Check again"),
-            WizardStep::QuickGuide | WizardStep::TryVoice => None,
+            _ => None,
         }
     }
 
@@ -222,7 +297,7 @@ impl WizardState {
                 MicTestOutcome::NoSound => Some(0),
                 _ => None,
             },
-            WizardStep::QuickGuide | WizardStep::TryVoice => None,
+            _ => None,
         }
     }
 
@@ -278,10 +353,26 @@ impl WizardState {
                     )
                 }
             },
+            WizardStep::Welcome => {
+                "Click Next to try it. You can reopen this guide anytime from the Zipline tray menu."
+                    .into()
+            }
+            WizardStep::TryIt => {
+                "No Start button in that app? Use the name of any button you can see.".into()
+            }
             WizardStep::QuickGuide => {
                 "Tip: you can reopen this guide or set up voice anytime from the Zipline tray menu."
                     .into()
             }
+            WizardStep::Models => match &self.models {
+                Some(settings) => {
+                    format!("Now: {}. {}", settings.label(), privacy_notice(settings))
+                }
+                None => format!(
+                    "Model settings could not be read, so models are off. {}",
+                    privacy_notice(&ModelSettings::Off)
+                ),
+            },
             WizardStep::TryVoice => match &self.practice {
                 PracticeState::Idle => {
                     if !self.voice_ready() {
@@ -403,20 +494,28 @@ mod tests {
     use zipline::voice::setup::VoicePaths;
 
     #[test]
-    fn walks_all_four_wizard_steps_forward_and_back() {
+    fn walks_all_seven_wizard_steps_forward_and_back() {
         let mut state = WizardState::new(VoiceInstallStatus::NotInstalled, MicStatus::NoMicrophone);
-        assert_eq!(state.step, WizardStep::VoiceModel);
+        assert_eq!(state.step, WizardStep::Welcome);
         assert!(!state.go_back());
-        assert!(state.go_next());
-        assert_eq!(state.step, WizardStep::MicCheck);
-        assert!(state.go_next());
-        assert_eq!(state.step, WizardStep::QuickGuide);
-        assert!(state.go_next());
+        for expected in &WizardStep::ALL[1..] {
+            assert!(state.go_next());
+            assert_eq!(state.step, *expected);
+        }
         assert_eq!(state.step, WizardStep::TryVoice);
         assert!(!state.go_next());
         assert_eq!(state.step.next_button_label(), "&Finish");
         assert!(state.go_back());
-        assert_eq!(state.step, WizardStep::QuickGuide);
+        assert_eq!(state.step, WizardStep::MicCheck);
+        for (index, step) in WizardStep::ALL.into_iter().enumerate() {
+            assert_eq!(WizardStep::from_one_based(index + 1), Some(step));
+            assert!(
+                step.badge()
+                    .starts_with(&format!("Step {} of 7", index + 1))
+            );
+        }
+        assert_eq!(WizardStep::from_one_based(0), None);
+        assert_eq!(WizardStep::from_one_based(8), None);
     }
 
     #[test]
@@ -470,36 +569,126 @@ mod tests {
     }
 
     #[test]
-    fn wizard_is_strictly_voice_only_with_no_typing_or_fallback_copy() {
-        let mut state = WizardState::new(VoiceInstallStatus::NotInstalled, MicStatus::NoMicrophone);
-        for step in [
-            WizardStep::VoiceModel,
-            WizardStep::MicCheck,
-            WizardStep::QuickGuide,
-            WizardStep::TryVoice,
-        ] {
-            state.step = step;
-            for text in [
-                step.heading().to_lowercase(),
-                step.body().to_lowercase(),
-                state.status_text().to_lowercase(),
-                state
-                    .primary_button_label()
-                    .unwrap_or_default()
-                    .to_lowercase(),
-                state
-                    .secondary_button_label()
-                    .unwrap_or_default()
-                    .to_lowercase(),
-            ] {
-                assert!(!text.contains("type"), "unexpected 'type' in {text:?}");
-                assert!(!text.contains("typing"), "unexpected 'typing' in {text:?}");
-                assert!(
-                    !text.contains("fallback"),
-                    "unexpected 'fallback' in {text:?}"
-                );
+    fn the_first_steps_introduce_the_wolf_and_a_typed_try_it() {
+        let welcome = WizardStep::Welcome.body();
+        assert!(welcome.contains("wolf"), "{welcome}");
+        assert!(
+            welcome.contains("Nothing leaves your PC unless you switch on a cloud model"),
+            "{welcome}"
+        );
+        let try_it = WizardStep::TryIt.body();
+        assert!(
+            try_it.contains("Press Ctrl+Alt+Space and type: click Start"),
+            "{try_it}"
+        );
+        assert!(try_it.contains("one second"), "{try_it}");
+        let state = WizardState::new(VoiceInstallStatus::NotInstalled, MicStatus::NoMicrophone);
+        for step in WizardStep::ALL {
+            for text in [step.heading(), step.body()] {
+                assert!(!text.to_lowercase().contains("fallback"), "{text:?}");
             }
         }
+        assert_eq!(state.primary_button_label(), None);
+    }
+
+    #[test]
+    fn the_models_step_is_off_by_default_and_shows_the_privacy_notice() {
+        let mut state = WizardState::new(VoiceInstallStatus::NotInstalled, MicStatus::NoMicrophone);
+        state.step = WizardStep::Models;
+        assert_eq!(state.models, Some(ModelSettings::Off));
+        assert_eq!(
+            state.status_text(),
+            format!("Now: Off. {}", privacy_notice(&ModelSettings::Off))
+        );
+        assert_eq!(state.primary_button_label(), Some("&Provider settings..."));
+        assert!(state.primary_button_enabled());
+
+        let anthropic = ModelSettings::Anthropic {
+            model: "claude-model".into(),
+        };
+        state.models = Some(anthropic.clone());
+        assert!(state.status_text().ends_with(&privacy_notice(&anthropic)));
+
+        state.models = None;
+        assert!(state.status_text().contains("models are off"));
+        assert!(
+            state
+                .status_text()
+                .ends_with(&privacy_notice(&ModelSettings::Off))
+        );
+    }
+
+    /// Lines a label of `width` px needs for `text` in the 15 px wizard font. Segoe UI
+    /// averages about 7 px a character at that size; 7.5 px leaves room for capitals.
+    fn wrapped_lines(text: &str, width: i32) -> usize {
+        let per_line = (width as f32 / 7.5) as usize;
+        text.split("\r\n")
+            .map(|paragraph| {
+                let mut lines = 1;
+                let mut used = 0;
+                for word in paragraph.split(' ') {
+                    let len = word.chars().count();
+                    if used > 0 && used + 1 + len > per_line {
+                        lines += 1;
+                        used = len;
+                    } else {
+                        used += len + usize::from(used > 0);
+                    }
+                }
+                lines
+            })
+            .sum()
+    }
+
+    fn fits(text: &str, [_, _, width, height]: [i32; 4]) -> bool {
+        const LINE_HEIGHT: usize = 20;
+        wrapped_lines(text, width) * LINE_HEIGHT <= height as usize
+    }
+
+    #[test]
+    fn every_step_text_fits_its_label_without_clipping() {
+        let mut state = WizardState::new(VoiceInstallStatus::NotInstalled, MicStatus::NoMicrophone);
+        for step in WizardStep::ALL {
+            state.step = step;
+            let layout = step.layout();
+            assert!(fits(step.body(), layout.body), "{step:?} body");
+            assert!(fits(&state.status_text(), layout.status), "{step:?} status");
+            assert!(fits(step.badge(), BADGE), "{step:?} badge");
+            let [x, y, w, h] = layout.body;
+            let [_, status_y, _, _] = layout.status;
+            assert!(y + h <= status_y || step == WizardStep::Models, "{step:?}");
+            assert!(x + w <= WOLF_ART[0] + WOLF_ART[2]);
+        }
+        state.step = WizardStep::Models;
+        for settings in [
+            ModelSettings::Off,
+            ModelSettings::Local {
+                url: "http://127.0.0.1:11434/v1".into(),
+                model: "qwen3.5-4b".into(),
+            },
+            ModelSettings::OpenAiCompatible {
+                base_url: "https://openrouter.ai/api/v1".into(),
+                model: "a-long-provider/model-name-v2".into(),
+            },
+            ModelSettings::Anthropic {
+                model: "claude-sonnet-4-5".into(),
+            },
+            ModelSettings::ChatGpt {
+                account: "account".into(),
+                model: "gpt-5".into(),
+            },
+        ] {
+            state.models = Some(settings.clone());
+            assert!(
+                fits(&state.status_text(), state.step.layout().status),
+                "{settings:?}: {} lines",
+                wrapped_lines(&state.status_text(), 512)
+            );
+        }
+        let [_, body_y, _, body_h] = WizardStep::Models.layout().body;
+        let [_, status_y, _, status_h] = WizardStep::Models.layout().status;
+        assert!(body_y + body_h <= status_y);
+        assert!(status_y + status_h <= WizardStep::Models.layout().primary[1]);
     }
 
     #[test]
