@@ -27,7 +27,7 @@ use zipline::{
     },
     core::contract::{SkillOutcome, SkillStop},
     ocr::contract::{OcrReader, OcrUnavailable, Region, TextLine},
-    overlay::contract::{Hint, HintKind, Overlay},
+    overlay::contract::{Hint, HintKind, Overlay, TargetRect, WolfState},
     safety::{AuditedPolicy, FixedPolicy, contract::Impact},
     skills::FileSkills,
     uia::{
@@ -294,6 +294,7 @@ impl UserIo for ScriptedIo {
 #[derive(Clone, Default)]
 struct RecordingOverlay {
     hints: Rc<RefCell<Vec<(HintKind, String)>>>,
+    wolves: Rc<RefCell<Vec<(WolfState, String)>>>,
     hidden: Rc<RefCell<usize>>,
 }
 
@@ -302,6 +303,11 @@ impl Overlay for RecordingOverlay {
         self.hints
             .borrow_mut()
             .push((hint.kind, hint.text.to_string()));
+    }
+
+    fn show_wolf(&mut self, wolf: WolfState, hint: Hint<'_>, _target: Option<TargetRect>) {
+        self.wolves.borrow_mut().push((wolf, hint.text.to_string()));
+        self.show(hint);
     }
 
     fn hide(&mut self) {
@@ -868,6 +874,7 @@ fn repl_records_replays_skills_enforces_safety_and_drives_overlay_and_ocr() {
 
     let overlay = RecordingOverlay::default();
     let overlay_hints = overlay.hints.clone();
+    let overlay_wolves = overlay.wolves.clone();
     let overlay_hidden = overlay.hidden.clone();
 
     let ocr = StubOcr {
@@ -959,6 +966,26 @@ fn repl_records_replays_skills_enforces_safety_and_drives_overlay_and_ocr() {
             .any(|(kind, _)| *kind == HintKind::ConfirmationRequired)
     );
     assert!(hints.iter().any(|(kind, _)| *kind == HintKind::Result));
+
+    // Each result shows the wolf for what really happened, in order.
+    let recorded = overlay_wolves.borrow();
+    let wolves: Vec<(WolfState, &str)> = recorded
+        .iter()
+        .map(|(wolf, text)| (*wolf, text.as_str()))
+        .skip_while(|(_, text)| *text != "Skill 'fill_form' completed.")
+        .collect();
+    assert_eq!(
+        wolves,
+        [
+            (WolfState::Done, "Skill 'fill_form' completed."),
+            (WolfState::NotConfirmed, "Action cancelled."),
+            (WolfState::Done, "Verified: invoke 'Send'"),
+            (
+                WolfState::Stopped,
+                "Blocked by safety policy: 'Run as administrator'"
+            ),
+        ]
+    );
 
     // Skill persisted on disk and audit log recorded metadata only.
     let skills_text = fs::read_to_string(&skills_path).unwrap();
@@ -1364,6 +1391,7 @@ fn unverified_action_tells_the_user_to_check_before_retrying() {
     let dir = TestDir::new("unverified");
     let overlay = RecordingOverlay::default();
     let hints = overlay.hints.clone();
+    let wolves = overlay.wolves.clone();
     let mut session = AppSession::new(
         fixture_driver_from_snapshot(form_snapshot()),
         Box::new(AuditedPolicy::open(dir.0.join("audit.log")).unwrap()),
@@ -1388,6 +1416,7 @@ fn unverified_action_tells_the_user_to_check_before_retrying() {
             .contains(&format!("{result}. Check the target before retrying."))
     );
     assert!(hints.borrow().contains(&(HintKind::Result, result.into())));
+    assert_eq!(*wolves.borrow(), [(WolfState::Idle, result.into())]);
 }
 
 #[test]

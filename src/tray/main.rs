@@ -23,6 +23,9 @@ mod windows;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod wizard;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod wolf;
 
 #[cfg(windows)]
 fn main() {
