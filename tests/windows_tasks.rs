@@ -84,12 +84,14 @@ fn system_app(exe: &str) -> Command {
     Command::new(root.join(exe))
 }
 
-struct Window(HWND);
+struct Window(HWND, bool);
 
 impl Drop for Window {
     fn drop(&mut self) {
-        unsafe {
-            let _ = PostMessageW(Some(self.0), WM_CLOSE, WPARAM(0), LPARAM(0));
+        if self.1 {
+            unsafe {
+                let _ = PostMessageW(Some(self.0), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
         }
     }
 }
@@ -128,10 +130,13 @@ fn windows_with(title: impl Fn(&str) -> bool, classes: &[&str]) -> Vec<HWND> {
 }
 
 fn window(description: &str, find: impl Fn() -> Vec<HWND>) -> Window {
-    Window(until(description, || match find().as_slice() {
-        [one] => Some(*one),
-        _ => None,
-    }))
+    Window(
+        until(description, || match find().as_slice() {
+            [one] => Some(*one),
+            _ => None,
+        }),
+        true,
+    )
 }
 
 fn native(window: &Window) -> (NativeUi, NativeUiEvents, NativeExecutor) {
@@ -240,18 +245,22 @@ fn notepad_writes_and_saves_a_document() {
     let name = format!("{}.txt", workspace.0.file_name().unwrap().to_string_lossy());
     let document = workspace.0.join(&name);
     fs::write(&document, "").expect("seed the empty document");
-    let _notepad = Launched(
+    let notepad = Launched(
         system_app("System32/notepad.exe")
             .arg(&document)
             .spawn()
             .expect("launch Notepad"),
     );
-    let window = window("Notepad opens the test document", || {
+    let mut window = window("Notepad opens the test document", || {
         windows_with(
             |title| title.contains(name.trim_end_matches(".txt")),
             &["Notepad"],
         )
     });
+    let mut owner = 0;
+    unsafe { GetWindowThreadProcessId(window.0, Some(&mut owner)) };
+    // If Notepad reused an existing window, leave the test tab open.
+    window.1 = owner == notepad.0.id();
     let mut adapters = native(&window);
     wait_for(&mut adapters.0, "Notepad editor", |e| e.role == Role::Edit);
     let text = "Zipline saved this document";
