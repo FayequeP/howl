@@ -523,6 +523,8 @@ mod dialog_window {
 
     pub struct CleanUpWindow {
         pub in_dialog: bool,
+        /// The click lands but the executor times out waiting on the modal dialog.
+        pub invoke_times_out: bool,
         opening: bool,
         pending: VecDeque<UiEvent>,
         pub calls: Calls,
@@ -532,6 +534,7 @@ mod dialog_window {
         pub fn new() -> Self {
             Self {
                 in_dialog: false,
+                invoke_times_out: false,
                 opening: false,
                 pending: VecDeque::new(),
                 calls: Calls::default(),
@@ -603,6 +606,9 @@ mod dialog_window {
                 .ok_or(ActionError::StaleTarget)?;
             self.call(format!("execute {name}"));
             self.opening = !self.in_dialog && name == "Clean up";
+            if self.invoke_times_out {
+                return Err(ActionError::Unavailable);
+            }
             let expected = UiEvent {
                 source: action.target,
                 kind: ChangeKind::Invoked,
@@ -763,4 +769,48 @@ fn a_step_resolved_by_its_caller_runs_the_same_loop() {
         StepOutcome::NeedsConfirmation(Impact::Unknown),
         "a model's suggestion always asks"
     );
+}
+
+#[test]
+fn a_click_that_times_out_on_the_modal_dialog_it_opened_still_follows_it() {
+    use dialog_window::CleanUpWindow;
+    use zipline::core::contract::{InstructionLoop, NoOperator, Settings, Step};
+
+    let resolver = SpeechResolver::default();
+    let settings = Settings {
+        route: Route::BackgroundOnly,
+        confirm_live: false,
+        timeout: TIMEOUT,
+    };
+    let mut window = CleanUpWindow::new();
+    window.invoke_times_out = true;
+    let opened = InstructionLoop {
+        scope: &mut window,
+        safety: &FixedPolicy,
+        verifier: &mut EventVerifier,
+        operator: &mut NoOperator,
+        settings,
+    }
+    .run(Step::command("click Clean up", &resolver));
+    assert_eq!(
+        opened.outcome,
+        StepOutcome::Completed(Verification::Verified)
+    );
+    assert_eq!(opened.dialog.as_deref(), Some("Clean up"));
+    assert!(window.in_dialog);
+
+    // With no dialog to show for it, a failed action stays failed.
+    let failed = InstructionLoop {
+        scope: &mut window,
+        safety: &FixedPolicy,
+        verifier: &mut EventVerifier,
+        operator: &mut NoOperator,
+        settings,
+    }
+    .run(Step::command("click Cancel", &resolver));
+    assert_eq!(
+        failed.outcome,
+        StepOutcome::ActionFailed(ActionError::Unavailable)
+    );
+    assert_eq!(failed.dialog, None);
 }

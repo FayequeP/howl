@@ -226,21 +226,34 @@ impl InstructionLoop<'_> {
 
         self.scope.before_action(&proposal.action, &element);
         self.scope.discard_pending();
-        let receipt = match self.scope.execute(&proposal.action, self.settings.route) {
-            Ok(receipt) => receipt,
+        let mut verification = match self.scope.execute(&proposal.action, self.settings.route) {
+            Ok(receipt) => {
+                self.operator.stage(Stage::Acted);
+                let verification =
+                    self.verifier
+                        .verify(receipt, &mut *self.scope, self.settings.timeout);
+                if verification == Verification::Unknown && self.scope.effect_seen() {
+                    Verification::Verified
+                } else {
+                    verification
+                }
+            }
             Err(error) => {
                 report.bounds = self.scope.bounds(target);
-                report.outcome = StepOutcome::ActionFailed(error);
+                // A click whose handler opens a modal dialog can time out in the
+                // executor although it landed: the dialog it opened is the evidence.
+                let Some(title) = self.scope.follow_dialog() else {
+                    report.outcome = StepOutcome::ActionFailed(error);
+                    return report;
+                };
+                self.operator.stage(Stage::Acted);
+                self.operator.stage(Stage::DialogFollowed);
+                report.dialog = Some(title);
+                self.operator.stage(Stage::Verified(Verification::Verified));
+                report.outcome = StepOutcome::Completed(Verification::Verified);
                 return report;
             }
         };
-        self.operator.stage(Stage::Acted);
-        let mut verification =
-            self.verifier
-                .verify(receipt, &mut *self.scope, self.settings.timeout);
-        if verification == Verification::Unknown && self.scope.effect_seen() {
-            verification = Verification::Verified;
-        }
         report.bounds = self.scope.bounds(target);
         if let Some(title) = self.scope.follow_dialog() {
             self.operator.stage(Stage::DialogFollowed);
