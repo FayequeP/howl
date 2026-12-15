@@ -132,6 +132,9 @@ pub struct Preview {
 pub trait Presenter {
     /// Show the action that is about to run. Return `false` to stop before it does.
     fn about_to_act(&mut self, preview: &Preview) -> bool;
+
+    /// A step of the instruction ended, run or not. `clause` is the words it came from.
+    fn step_done(&mut self, _clause: &str, _report: &Report) {}
 }
 
 /// Runs every action without showing it first.
@@ -195,6 +198,7 @@ pub fn execute_command_in_window(
                     let report = run_step(
                         scope,
                         presenter,
+                        trimmed,
                         snapshot,
                         Step::new(move |_: &Snapshot| Resolved::Proposal(proposal.clone())),
                         approved,
@@ -390,6 +394,7 @@ fn execute_clause(
     let report = run_step(
         scope,
         presenter,
+        clause,
         snapshot,
         Step::command(clause, resolver),
         approved,
@@ -447,22 +452,25 @@ impl Operator for TrayOperator<'_> {
 fn run_step(
     scope: &mut dyn Scope,
     presenter: &mut dyn Presenter,
+    clause: &str,
     snapshot: Snapshot,
     step: Step<'_>,
     approved: Option<&ConfirmationDetail>,
     timeout: Duration,
 ) -> Report {
-    InstructionLoop {
+    let report = InstructionLoop {
         scope,
         safety: &FixedPolicy,
         verifier: &mut EventVerifier,
         operator: &mut TrayOperator {
-            presenter,
+            presenter: &mut *presenter,
             approved,
         },
         settings: tray_settings(timeout),
     }
-    .run_on(snapshot, step)
+    .run_on(snapshot, step);
+    presenter.step_done(clause, &report);
+    report
 }
 
 /// The tray acts in the foreground and runs routine actions on a live window without

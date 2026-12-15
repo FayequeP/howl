@@ -261,7 +261,7 @@ different features: `core::Engine` (tests and benchmarks only),
 | Brain | `src/brain/` | Suggest one typed action for an unmatched step via `Brain`; providers never dispatch actions. Not wired into the tray; see [Status](#status). |
 | Voice | `src/voice/` | CPU-only push-to-talk transcription with Vosk via `VoiceInput`. |
 | Overlay | `src/overlay/` | Click-through target outline with progress, confirmation, and result hints via `Overlay`. |
-| Tray | `src/tray/` | Native Windows notification icon, global shortcut (hold to talk, tap to type), stop keys, outline before acting, voice setup, confirmation dialog, and the unused provider preference. |
+| Tray | `src/tray/` | Native Windows notification icon, global shortcut (hold to talk, tap to type), stop keys and Stop bar, pause when the user touches the mouse or keyboard, outline before acting, voice setup, confirmation dialog that counts no answer in 30 s as no, a local text-only activity log (`%LOCALAPPDATA%\Zipline\activity.log`, never typed text), and the unused provider preference. |
 | Safety | `src/safety/` | Classify send, delete, pay, permissions and installer actions from English words in the control's name (or, for a click, toggle or select on a plain OK, Yes or Continue, in its window's text), require confirmation, veto admin/UAC, and audit decisions via `SafetyGate`. |
 | Benchmarks | `src/bench/`, `benchmarks/` | Time in-memory task fixtures and run the Windows spoken latency and memory gates. |
 | Distribution | `packaging/` | Build and test the unsigned Windows installer; no runtime interface. |

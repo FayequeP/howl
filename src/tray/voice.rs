@@ -7,7 +7,7 @@ use std::{
         mpsc::{self, Receiver, Sender, TryRecvError},
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SPACE,
@@ -21,6 +21,7 @@ use zipline::{
 
 use crate::{
     live::{self, TargetWindow},
+    safety_controls::{GuardedPresenter, TaskControls},
     shell::{ConfirmationDetail, PendingClarification, Presenter, Preview, StepResult},
 };
 
@@ -116,7 +117,7 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    pub fn new() -> std::io::Result<Self> {
+    pub fn new(controls: Arc<TaskControls>) -> std::io::Result<Self> {
         let (start, requests) = mpsc::channel();
         let (sender, updates) = mpsc::channel();
         let stopping = Arc::new(AtomicBool::new(false));
@@ -127,7 +128,7 @@ impl Worker {
         let stopped = stopped_through.clone();
         thread::Builder::new()
             .name("zipline-tray-voice".into())
-            .spawn(move || work(requests, sender, &stop, &release, &stopped))?;
+            .spawn(move || work(requests, sender, &stop, &release, &stopped, &controls))?;
         Ok(Self {
             start,
             updates,
@@ -177,25 +178,33 @@ impl Drop for Worker {
 /// cancel it while it is only being shown. An approved action is shown for the same
 /// second: it is the last chance to stop it, and the window's text read before that
 /// second is what keeps a ticking clock from counting as the action's effect.
+/// A command paused because the user touched the mouse or keyboard waits here before
+/// its next action, and each step is written to the activity log.
 struct LivePresenter<'a> {
     show: &'a dyn Fn(Preview),
     stopped: &'a dyn Fn() -> bool,
+    controls: &'a TaskControls,
 }
 
 impl Presenter for LivePresenter<'_> {
     fn about_to_act(&mut self, preview: &Preview) -> bool {
-        if (self.stopped)() {
-            return false;
+        self.guarded().about_to_act(preview)
+    }
+
+    fn step_done(&mut self, clause: &str, report: &zipline::core::contract::Report) {
+        self.guarded().step_done(clause, report);
+    }
+}
+
+impl LivePresenter<'_> {
+    fn guarded(&self) -> GuardedPresenter<'_> {
+        GuardedPresenter {
+            show: self.show,
+            stopped: self.stopped,
+            controls: self.controls,
+            dwell: PREVIEW_DWELL,
+            poll: STOP_POLL,
         }
-        (self.show)(preview.clone());
-        let shown = Instant::now();
-        while shown.elapsed() < PREVIEW_DWELL {
-            if (self.stopped)() {
-                return false;
-            }
-            thread::sleep(STOP_POLL);
-        }
-        !(self.stopped)()
     }
 }
 
@@ -275,6 +284,7 @@ fn work(
     stopping: &AtomicBool,
     release_button: &AtomicBool,
     stopped_through: &AtomicU64,
+    controls: &TaskControls,
 ) {
     let mut voice = None;
     while let Ok(message) = requests.recv() {
@@ -299,6 +309,7 @@ fn work(
         let mut presenter = LivePresenter {
             show: &show,
             stopped: &stopped,
+            controls,
         };
         let target = request.target;
         let finished = match request.job {
@@ -392,6 +403,7 @@ fn work(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn overrides_either_vosk_path_independently_of_the_profile() {
@@ -430,9 +442,11 @@ mod tests {
         let show = |_| {};
         let started = Instant::now();
         let never = || false;
+        let controls = TaskControls::new(crate::activity_log::ActivityLog::new(None));
         let mut presenter = LivePresenter {
             show: &show,
             stopped: &never,
+            controls: &controls,
         };
         assert!(presenter.about_to_act(&preview));
         assert!(started.elapsed() >= PREVIEW_DWELL);
@@ -442,6 +456,7 @@ mod tests {
         let mut presenter = LivePresenter {
             show: &show,
             stopped: &after_a_moment,
+            controls: &controls,
         };
         assert!(!presenter.about_to_act(&preview));
     }
