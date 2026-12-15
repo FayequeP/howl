@@ -53,7 +53,7 @@ use windows::{
 };
 use zipline::{
     actions::{FixtureExecutor, contract::Operation},
-    core::contract::StepOutcome,
+    core::contract::{SplitScope, StepOutcome},
     overlay::{
         WindowsOverlay,
         contract::{Overlay, TargetRect},
@@ -1637,9 +1637,11 @@ fn run_practice_demo(transcript: &str) -> StepOutcome {
     let mut events = FixtureUi::new(snapshot.clone(), []);
     let mut actions = FixtureExecutor::new(snapshot, events.event_sink());
     shell::execute_command(
-        &mut reader,
-        &mut events,
-        &mut actions,
+        &mut SplitScope {
+            reader: &mut reader,
+            events: &mut events,
+            actions: &mut actions,
+        },
         transcript,
         true,
         None,

@@ -1,20 +1,20 @@
 pub mod contract;
 
 use crate::{
-    actions::contract::Route,
-    commands::{
-        contract::{CommandResolver, Resolution},
-        speech::{SpeechResolver, next_clause},
-    },
+    actions::contract::{Action, ActionError, Receipt, Route},
+    commands::speech::{SpeechResolver, next_clause},
     safety::{
         assess_resolved_target,
         contract::{Decision, Impact, Proposal},
     },
     skills::contract::{ReplayResolution, Skill, SkillReplayer, SkillStep},
-    uia::contract::Snapshot,
+    uia::contract::{Bounds, ElementRef, Snapshot, UiEvent, UiEvents, UiReader},
     verification::contract::Verification,
 };
-use contract::{Engine, SkillOutcome, SkillStop, StepOutcome};
+use contract::{
+    Engine, InstructionLoop, NoOperator, Planned, Report, Resolved, Scope, Settings, SkillOutcome,
+    SkillStop, SplitScope, Stage, Step, StepOutcome,
+};
 use std::time::{Duration, Instant};
 
 const POSTCONDITION_POLL: Duration = Duration::from_millis(50);
@@ -22,7 +22,8 @@ const POSTCONDITION_POLL: Duration = Duration::from_millis(50);
 impl Engine<'_> {
     pub fn run_step(&mut self, command: &str, timeout: Duration) -> StepOutcome {
         let snapshot = self.reader.snapshot();
-        self.resolve_and_dispatch(command, self.commands, &snapshot, timeout)
+        let commands = self.commands;
+        self.run_on(snapshot, Step::command(command, commands), timeout)
     }
 
     /// Execute the final transcript in order, resolving each clause from a fresh
@@ -38,7 +39,7 @@ impl Engine<'_> {
         while !remaining.is_empty() {
             let snapshot = self.reader.snapshot();
             let (clause, tail) = next_clause(remaining, &snapshot);
-            let outcome = self.resolve_and_dispatch(clause, resolver, &snapshot, timeout);
+            let outcome = self.run_on(snapshot, Step::command(clause, resolver), timeout);
             outcomes.push(outcome);
             if outcome != StepOutcome::Completed(Verification::Verified) {
                 break;
@@ -46,21 +47,6 @@ impl Engine<'_> {
             remaining = tail;
         }
         outcomes
-    }
-
-    fn resolve_and_dispatch(
-        &mut self,
-        command: &str,
-        resolver: &dyn CommandResolver,
-        snapshot: &Snapshot,
-        timeout: Duration,
-    ) -> StepOutcome {
-        let proposal = match resolver.resolve(command, snapshot) {
-            Resolution::Action(proposal) => proposal,
-            Resolution::Unmatched => return StepOutcome::Unmatched,
-            Resolution::Ambiguous => return StepOutcome::Ambiguous,
-        };
-        self.dispatch(snapshot, proposal, timeout)
     }
 
     /// Replay a saved skill with no model: every action passes safety and must verify,
@@ -88,18 +74,16 @@ impl Engine<'_> {
                 }
                 ReplayResolution::Action(action) => action,
             };
-            let reason = match self.dispatch(
-                &snapshot,
-                Proposal {
-                    action,
-                    impact: Impact::Routine,
-                },
-                timeout,
-            ) {
+            let proposal = Proposal {
+                action,
+                impact: Impact::Routine,
+            };
+            let step = Step::new(move |_: &Snapshot| Resolved::Proposal(proposal.clone()));
+            let reason = match self.run_on(snapshot, step, timeout) {
                 StepOutcome::Completed(Verification::Verified) => continue,
                 StepOutcome::Completed(Verification::Unknown) => SkillStop::Unverified,
                 StepOutcome::NeedsConfirmation(impact) => SkillStop::NeedsConfirmation(impact),
-                // `dispatch` has no stop control, so `Stopped` cannot come back from it.
+                // The engine outlines nothing, so `Stopped` cannot come back from it.
                 StepOutcome::Blocked | StepOutcome::Stopped => SkillStop::Blocked,
                 StepOutcome::ActionFailed(error) => SkillStop::ActionFailed(error),
                 StepOutcome::Unmatched | StepOutcome::Ambiguous => SkillStop::Unresolved,
@@ -128,31 +112,188 @@ impl Engine<'_> {
         }
     }
 
-    fn dispatch(
-        &mut self,
-        snapshot: &Snapshot,
-        proposal: Proposal,
-        timeout: Duration,
-    ) -> StepOutcome {
-        let proposal =
-            match assess_resolved_target(snapshot, proposal, !self.actions.is_simulated()) {
-                Ok((proposal, _)) => proposal,
-                Err(error) => return StepOutcome::ActionFailed(error),
+    /// Run one step through the shared instruction loop. The engine asks nobody, so a
+    /// sensitive action stops with `NeedsConfirmation`.
+    fn run_on(&mut self, snapshot: Snapshot, step: Step<'_>, timeout: Duration) -> StepOutcome {
+        let mut scope = SplitScope {
+            reader: &mut *self.reader,
+            events: &mut *self.events,
+            actions: &mut *self.actions,
+        };
+        InstructionLoop {
+            scope: &mut scope,
+            safety: self.safety,
+            verifier: &mut *self.verifier,
+            operator: &mut NoOperator,
+            settings: Settings {
+                route: Route::BackgroundOnly,
+                confirm_live: true,
+                timeout,
+            },
+        }
+        .run_on(snapshot, step)
+        .outcome
+    }
+}
+
+impl InstructionLoop<'_> {
+    /// Run one step against a fresh snapshot of the scope. This is the one entry point
+    /// the tray, the CLI, the engine, the planner and replay share.
+    pub fn run(&mut self, step: Step<'_>) -> Report {
+        let snapshot = self.scope.snapshot();
+        self.run_on(snapshot, step)
+    }
+
+    /// Run one step against `snapshot`, which must come from this scope.
+    pub fn run_on(&mut self, snapshot: Snapshot, mut step: Step<'_>) -> Report {
+        let mut report = Report {
+            outcome: StepOutcome::Unmatched,
+            before: snapshot,
+            target: None,
+            operation: None,
+            impact: None,
+            bounds: None,
+            approved: false,
+            suggested: false,
+            dialog: None,
+        };
+        let (proposal, suggested) = match step.resolve(&report.before) {
+            Resolved::Proposal(proposal) => (proposal, false),
+            Resolved::Suggested(action) => (
+                Proposal {
+                    action,
+                    impact: Impact::Routine,
+                },
+                true,
+            ),
+            Resolved::Ambiguous => {
+                report.outcome = StepOutcome::Ambiguous;
+                return report;
+            }
+            Resolved::Unmatched => return report,
+        };
+        self.operator.stage(Stage::Resolved);
+        report.suggested = suggested;
+        report.operation = Some(proposal.action.operation.clone());
+        let require_confirmation =
+            suggested || (self.settings.confirm_live && !self.scope.is_simulated());
+        let (proposal, element) =
+            match assess_resolved_target(&report.before, proposal, require_confirmation) {
+                Ok((proposal, element)) => (proposal, element.clone()),
+                Err(error) => {
+                    report.outcome = StepOutcome::ActionFailed(error);
+                    return report;
+                }
             };
-        match self.safety.assess(&proposal) {
+        let target = proposal.action.target;
+        report.target = Some(element.clone());
+        report.impact = Some(proposal.impact);
+
+        let decision = self.safety.assess(&proposal);
+        self.operator.stage(Stage::Checked(decision));
+        match decision {
             Decision::Allow => {}
-            Decision::Confirm(impact) => return StepOutcome::NeedsConfirmation(impact),
-            Decision::Block => return StepOutcome::Blocked,
+            Decision::Block => {
+                report.bounds = self.scope.bounds(target);
+                report.outcome = StepOutcome::Blocked;
+                return report;
+            }
+            Decision::Confirm(impact) => {
+                let bounds = self.scope.bounds(target);
+                let planned = Planned {
+                    impact,
+                    ..planned(&element, &proposal, bounds, false)
+                };
+                if !self.operator.confirm(&planned) {
+                    report.bounds = bounds;
+                    report.outcome = StepOutcome::NeedsConfirmation(impact);
+                    return report;
+                }
+                report.approved = true;
+            }
         }
 
-        self.events.discard_pending();
-        let receipt = match self
-            .actions
-            .execute(&proposal.action, Route::BackgroundOnly)
+        let bounds = self.scope.bounds(target);
+        if !self
+            .operator
+            .about_to_act(&planned(&element, &proposal, bounds, report.approved))
         {
+            report.bounds = bounds;
+            report.outcome = StepOutcome::Stopped;
+            return report;
+        }
+        self.operator.stage(Stage::Outlined);
+
+        self.scope.before_action(&proposal.action, &element);
+        self.scope.discard_pending();
+        let receipt = match self.scope.execute(&proposal.action, self.settings.route) {
             Ok(receipt) => receipt,
-            Err(error) => return StepOutcome::ActionFailed(error),
+            Err(error) => {
+                report.bounds = self.scope.bounds(target);
+                report.outcome = StepOutcome::ActionFailed(error);
+                return report;
+            }
         };
-        StepOutcome::Completed(self.verifier.verify(receipt, self.events, timeout))
+        self.operator.stage(Stage::Acted);
+        let mut verification =
+            self.verifier
+                .verify(receipt, &mut *self.scope, self.settings.timeout);
+        if verification == Verification::Unknown && self.scope.effect_seen() {
+            verification = Verification::Verified;
+        }
+        report.bounds = self.scope.bounds(target);
+        if let Some(title) = self.scope.follow_dialog() {
+            self.operator.stage(Stage::DialogFollowed);
+            report.dialog = Some(title);
+            verification = Verification::Verified;
+        }
+        self.operator.stage(Stage::Verified(verification));
+        report.outcome = StepOutcome::Completed(verification);
+        report
+    }
+}
+
+fn planned<'a>(
+    target: &'a crate::uia::contract::Element,
+    proposal: &'a Proposal,
+    bounds: Option<Bounds>,
+    approved: bool,
+) -> Planned<'a> {
+    Planned {
+        target,
+        operation: &proposal.action.operation,
+        impact: proposal.impact,
+        bounds,
+        approved,
+    }
+}
+
+impl UiReader for SplitScope<'_> {
+    fn snapshot(&mut self) -> Snapshot {
+        self.reader.snapshot()
+    }
+
+    fn bounds(&mut self, element: ElementRef) -> Option<Bounds> {
+        self.reader.bounds(element)
+    }
+}
+
+impl UiEvents for SplitScope<'_> {
+    fn discard_pending(&mut self) {
+        self.events.discard_pending();
+    }
+
+    fn next_event(&mut self, timeout: Duration) -> Option<UiEvent> {
+        self.events.next_event(timeout)
+    }
+}
+
+impl Scope for SplitScope<'_> {
+    fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError> {
+        self.actions.execute(action, route)
+    }
+
+    fn is_simulated(&self) -> bool {
+        self.actions.is_simulated()
     }
 }
