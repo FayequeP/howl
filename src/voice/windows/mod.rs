@@ -1,4 +1,5 @@
 mod mic;
+mod sherpa;
 mod vosk;
 
 use std::{
@@ -19,8 +20,9 @@ use windows::Win32::{
     UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_SPACE},
 };
 
-use super::{PushToTalk, contract::VoiceInput, streaming::MAX_SECONDS};
+use super::{PushToTalk, SpeechDecoder, contract::VoiceInput, streaming::MAX_SECONDS};
 pub use mic::Microphone;
+pub use sherpa::Zipformer;
 pub use vosk::Vosk;
 
 const RELEASE_POLL_MS: u32 = 15;
@@ -101,15 +103,14 @@ fn physical_space_action(holding: bool, console_press: bool) -> SpaceAction {
 
 /// Listen for a single push-to-talk utterance in the foreground Windows console.
 /// The callback may plan speculatively; only the returned transcript is final.
-pub fn listen_once(
-    dll: &Path,
-    model: &Path,
+pub fn listen_once<D: SpeechDecoder>(
+    load_decoder: impl FnOnce() -> Result<D, Box<dyn Error>>,
     mut on_partial: impl FnMut(&str),
 ) -> Result<Option<String>, Box<dyn Error>> {
     let console = unsafe { GetStdHandle(STD_INPUT_HANDLE)? };
     unsafe { GetConsoleMode(console, &mut CONSOLE_MODE::default()) }
         .map_err(|_| "push-to-talk requires an interactive Windows console")?;
-    let decoder = Vosk::load(dll, model)?;
+    let decoder = load_decoder()?;
     let mic = Microphone::new()?;
     let handles = [console, mic.event()];
     let mut voice = PushToTalk::new(mic, decoder);
