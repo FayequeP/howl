@@ -1,8 +1,8 @@
 # Windows low-spec benchmark
 
-Run this on an idle, unlocked Windows desktop with Python 3.11+ and Chrome
-installed. See [the installer recipe](../../packaging/README.md) to build,
-smoke-test and then reinstall each build. For the voice replay also build
+Run this on an idle, unlocked Windows desktop with Python 3.11+. See
+[the installer recipe](../../packaging/README.md) to build and smoke-test the
+installer. For the voice replay also build
 `cargo build --release --locked --bin zipline-bench`. Source the CPU-only
 [Vosk 0.3.45 DLL and small English 0.15 model](../../src/voice/README.md).
 
@@ -13,17 +13,25 @@ $bench = (Resolve-Path benchmarks/low-spec).Path
 $out = (Resolve-Path .git/low-spec).Path
 $dll = "$out\vosk-win64-0.3.45\libvosk.dll"
 $model = "$out\vosk-model-small-en-us-0.15"
-python -B "$bench\measure.py" --output "$out\before\desktop.json" --voice-dll $dll --voice-model $model
-# Switch to the changed installer, then:
-python -B "$bench\measure.py" --output "$out\after\desktop.json" --voice-dll $dll --voice-model $model
+cargo build --release --locked --example low_spec_uia
+python -B "$bench\measure.py" --uia-adapter target/release/examples/low_spec_uia.exe --output "$out\current\desktop.json" --voice-dll $dll --voice-model $model
 ```
 
-Both sides run the same WinForms fixture with identical commands and no
-verification flags. The fixture logs the actual actions independently.
-Cold Chrome uses a fresh profile per run and
-checks that the loopback server receives the submitted query.
-`--browser-only --browser-iterations 50` repeats only that workload.
-The script writes per-attempt results even if a workload returns nonzero.
+Current live CLI actions require interactive approval. Start Zipline in a
+real terminal with `--target desktop --pid <fixture PID>`, enter the command
+at its prompt, and approve there to exercise the full CLI flow. A one-shot
+command or piped approval cannot approve a live action. For unattended
+timings, the example exercises the PID-bound Windows adapter below the CLI
+gate, with the same 4 GiB job cap, no verification flags, and independently
+logged WinForms side effects. It does not measure command parsing, approval,
+or human response time. Other rows still use the installed binaries.
+
+To reproduce the historical unattended CLI measurements, use the corresponding
+pre-approval installers with `--legacy-cli-actions` instead of `--uia-adapter`.
+That mode also runs cold Chrome (requires Chrome installed); each run uses a
+fresh profile and checks that the loopback server received the query.
+Add `--browser-only --browser-iterations 50` to repeat only Chrome. The script
+writes per-attempt results even if a workload returns nonzero.
 
 To check event delivery independently, run `desktop_fixture.ps1 -Evidence
 <log path>` from Windows PowerShell and, in another terminal, run
@@ -69,10 +77,11 @@ peak commit are for the job. CPU time sums time across cores. The voice
 replay uses the real CPU recognizer but a simulated Save control and release;
 it does not measure physical microphone or keyboard latency.
 
-## Before and after
+## Historical installer measurements (before live approval)
 
 Before is the locally built main installer at `2918bd8`. After is the
-locally built patched installer. Latencies are measured from process start to
+locally built patched installer at `0ebf699`, also based on pre-approval
+main. Latencies are measured from process start to
 the ready marker (startup, UIA inspect, voice-ready) or exit (actions, OCR,
 Chrome). Each desktop action ran 10 times; tray and voice-ready ran 3 times.
 The p50/p95 use nearest rank. Memory is the **largest** observed peak, not
@@ -89,6 +98,21 @@ steady memory. Arrows show before → after.
 | OCR crop | 10/10 → 10/10 | 118 / 165 → 116 / 135 | 31 → 31 | 20.1 / 8.6 / 14.8 → 20.1 / 8.6 / 14.8 |
 | Chrome launch + search | 10/10 → 10/10 | 1,202 / 1,736 → 1,132 / 1,197 | 1,430 → 1,508 | 6.9 / 1.5 / 260.8 → 6.8 / 1.5 / 265.2 |
 | Installed voice ready | 3/3 → 3/3 | 339 / 350 → 376 / 390 | 375 → 406 | 122.1 / 510.3 / 510.3 → 122.1 / 381.9 / 381.9 |
+
+### Native adapter on the rebased branch
+
+On the same Windows VM and 4 GiB job cap, the release example measured
+process start through adapter verification and exit. Each passing run also
+had the expected fixture log entry. These are not installer CLI timings
+and should not be read as a direct before/after comparison with the rows above.
+
+| Workload | Passed | p50 / p95 (ms) | Median job CPU (ms) | Peak WS / private / job commit (MiB) |
+|---|---:|---:|---:|---:|
+| UIA type | 10/10 | 128 / 671 | 86 | 12.8 / 2.6 / 8.8 |
+| UIA search | 10/10 | 183 / 654 | 62 | 12.5 / 2.6 / 8.8 |
+| UIA click | 10/10 | 145 / 399 | 62 | 12.5 / 2.6 / 8.8 |
+
+### Observations
 
 Search and Apply each performed their expected side effect 10/10 on **both**
 builds. On main, Zipline subscribed before dispatch using the target window,
