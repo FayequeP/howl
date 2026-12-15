@@ -40,18 +40,9 @@ impl FileSkills {
     /// Load the file at `path`; a missing file is an empty store.
     pub fn open(path: impl Into<PathBuf>) -> io::Result<Self> {
         let path = path.into();
-        let skills = match fs::read_to_string(&path) {
-            Ok(text) => decode_skills(&text)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => return Err(error),
-        };
         Ok(Self {
+            skills: read_skills(&path)?,
             path,
-            skills: skills
-                .into_iter()
-                .map(|skill| (skill.name.clone(), skill))
-                .collect(),
             write_error: None,
         })
     }
@@ -75,14 +66,33 @@ impl FileSkills {
 }
 
 impl SkillStore for FileSkills {
+    /// Merge with the file's current contents first, so saves through another store on
+    /// the same path are kept. An unreadable file is left untouched.
     fn save(&mut self, skill: Skill) {
+        let on_disk = read_skills(&self.path);
+        if let Ok(on_disk) = &on_disk {
+            self.skills.clone_from(on_disk);
+        }
         self.skills.insert(skill.name.clone(), skill);
-        self.write_error = self.write().err();
+        self.write_error = on_disk.and_then(|_| self.write()).err();
     }
 
     fn find(&self, name: &str) -> Option<&Skill> {
         self.skills.get(name)
     }
+}
+
+fn read_skills(path: &Path) -> io::Result<BTreeMap<String, Skill>> {
+    let skills = match fs::read_to_string(path) {
+        Ok(text) => decode_skills(&text)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error),
+    };
+    Ok(skills
+        .into_iter()
+        .map(|skill| (skill.name.clone(), skill))
+        .collect())
 }
 
 const FORMAT_HEADER: &str = "zipline-skills 1";
