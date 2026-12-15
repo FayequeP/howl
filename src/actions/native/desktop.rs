@@ -232,14 +232,16 @@ fn resolve(selector: &WindowSelector) -> Result<WindowInfo, DesktopError> {
 }
 
 fn press(target: &WindowSelector, chord: &Chord) -> Result<PressReport, DesktopError> {
-    press_with(target, chord, || {})
+    press_with(target, chord, || {}, || {})
 }
 
-/// `before_send` runs inside the lease just before the final checks; tests use it to move the
-/// foreground and observe the refusal.
+/// `before_activate` runs after the press's own checks and just before the lease activates
+/// the window; `before_send` runs inside the lease just before the final checks. Tests use
+/// them to change the desktop at those moments and observe the refusals.
 fn press_with(
     target: &WindowSelector,
     chord: &Chord,
+    before_activate: impl FnOnce(),
     before_send: impl FnOnce(),
 ) -> Result<PressReport, DesktopError> {
     let strokes = chord.strokes()?;
@@ -270,6 +272,7 @@ fn press_with(
         return Err(DesktopError::UserInputActive);
     }
     let before = windows()?;
+    before_activate();
     let lease = ForegroundLease::acquire(window).map_err(|_| DesktopError::FocusRefused)?;
     before_send();
     send_keys(lease, &inputs)?;

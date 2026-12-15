@@ -161,9 +161,12 @@ fn a_press_is_refused_when_the_foreground_moves_away_inside_the_lease() {
     let target = Notepad::open();
     let other = Notepad::open();
     let chord = "Z".parse::<Chord>().unwrap();
-    let result = press_with(&WindowSelector::Window(target.window), &chord, || {
-        bring_to_front(handle(other.window));
-    });
+    let result = press_with(
+        &WindowSelector::Window(target.window),
+        &chord,
+        || {},
+        || bring_to_front(handle(other.window)),
+    );
     println!("  press with the foreground moved to another window -> {result:?}");
     assert_eq!(result.map(|_| ()), Err(DesktopError::FocusLost));
     thread::sleep(Duration::from_millis(300));
@@ -171,111 +174,36 @@ fn a_press_is_refused_when_the_foreground_moves_away_inside_the_lease() {
     assert_eq!(other.text(), "", "the window in front received nothing");
 }
 
-/// A separate process that comes to the front and then locks foreground activation, so
-/// another process's `SetForegroundWindow` is refused. Windows does not hold a process to its
-/// own lock, so the lock must come from another process.
-const LOCK_HOLDER: &str = r#"
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type @'
-using System;
-using System.Runtime.InteropServices;
-public static class ZiplineForeground {
-    [DllImport("user32.dll")] public static extern bool LockSetForegroundWindow(uint code);
-    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-}
-'@
-$form = New-Object Windows.Forms.Form
-$form.Text = 'Zipline foreground lock holder'
-$state = @{ locked = $false }
-$timer = New-Object Windows.Forms.Timer
-$timer.Interval = 20
-$timer.Add_Tick({
-    if (Test-Path -LiteralPath $env:ZIPLINE_UNLOCK) {
-        [void][ZiplineForeground]::LockSetForegroundWindow(2)
-        $form.Close()
-    } elseif (-not $state.locked -and (Test-Path -LiteralPath $env:ZIPLINE_LOCK) -and
-              [ZiplineForeground]::GetForegroundWindow() -eq $form.Handle) {
-        $state.locked = [ZiplineForeground]::LockSetForegroundWindow(1)
-        if ($state.locked) { Set-Content -LiteralPath $env:ZIPLINE_LOCKED -Value 'locked' }
-    }
-})
-$timer.Start()
-[Windows.Forms.Application]::Run($form)
-"#;
-
 #[test]
 #[ignore = "requires an unlocked Windows desktop that grants foreground activation"]
 fn a_press_is_refused_when_the_target_cannot_come_to_the_front() {
     let target = Notepad::open();
-    let signals = env::temp_dir().join(format!(
-        "zipline-lock-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&signals).unwrap();
-    let [lock, locked, unlock] = ["lock", "locked", "unlock"].map(|name| signals.join(name));
-    let mut holder = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-STA",
-            "-Command",
-            LOCK_HOLDER,
-        ])
-        .env("ZIPLINE_LOCK", &lock)
-        .env("ZIPLINE_LOCKED", &locked)
-        .env("ZIPLINE_UNLOCK", &unlock)
-        .stdout(Stdio::null())
-        .spawn()
-        .expect("start the lock holder");
-    let id = holder.id();
-    let start = Instant::now();
-    let front = loop {
-        if let Some(window) = windows()
-            .unwrap_or_default()
-            .into_iter()
-            .find(|info| info.window.process_id == id)
-        {
-            break handle(window.window);
-        }
-        assert!(
-            start.elapsed() < Duration::from_secs(30),
-            "the lock holder opens"
-        );
-        thread::sleep(Duration::from_millis(100));
-    };
-    bring_to_front(front);
-    std::fs::write(&lock, "").unwrap();
-    let start = Instant::now();
-    while !locked.exists() {
-        assert!(
-            start.elapsed() < Duration::from_secs(10),
-            "the lock holder locked activation"
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
-    let result = press(
+    let window = handle(target.window);
+    let result = press_with(
         &WindowSelector::Window(target.window),
         &"Z".parse::<Chord>().unwrap(),
+        || {
+            unsafe {
+                let _ = ShowWindow(window, SW_MINIMIZE);
+            }
+            let start = Instant::now();
+            while !unsafe { IsIconic(window) }.as_bool() {
+                assert!(
+                    start.elapsed() < Duration::from_secs(2),
+                    "Notepad minimizes"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        },
+        || {},
     );
-    let foreground_after = unsafe { GetForegroundWindow() };
-    std::fs::write(&unlock, "").unwrap();
-    let start = Instant::now();
-    while matches!(holder.try_wait(), Ok(None)) && start.elapsed() < Duration::from_secs(5) {
-        thread::sleep(Duration::from_millis(50));
-    }
-    let _ = holder.kill();
-    let _ = holder.wait();
-    let _ = std::fs::remove_dir_all(&signals);
-    println!("  press while another process locks activation -> {result:?}");
+    println!("  press with the target minimized before activation -> {result:?}");
     assert_eq!(result.map(|_| ()), Err(DesktopError::FocusRefused));
-    assert_eq!(
-        foreground_after, front,
-        "the target never came to the front"
+    assert!(
+        unsafe { IsIconic(window) }.as_bool(),
+        "the target was never brought to the front"
     );
+    assert_ne!(unsafe { GetForegroundWindow() }, window);
     thread::sleep(Duration::from_millis(300));
     assert_eq!(target.text(), "", "the target received nothing");
 }
