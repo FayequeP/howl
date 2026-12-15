@@ -865,10 +865,14 @@ fn resolve_edit<'s>(
                 .collect();
             if let [only_edit] = edits.as_slice() {
                 let by_window = try_modes(targets, |t| {
-                    one_of_detailed(destinations.iter().filter_map(|(text, field)| {
-                        speech::matches_window_title(field, window_title, t.mode)
-                            .then(|| DetailedResolution::Action(only_edit, edit(text)))
-                    }))
+                    one_of_detailed(
+                        destinations
+                            .iter()
+                            .filter(|(_, field)| {
+                                speech::matches_window_title(field, window_title, t.mode)
+                            })
+                            .map(|(text, _)| DetailedResolution::Action(only_edit, edit(text))),
+                    )
                 });
                 if !matches!(by_window, DetailedResolution::Unmatched) {
                     return by_window;
