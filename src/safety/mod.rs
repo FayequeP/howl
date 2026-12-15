@@ -32,7 +32,7 @@ pub fn assess_resolved_target(
 
     let mut named = named_impact(&element.name);
     if named == Impact::Routine
-        && proposal.action.operation == Operation::Invoke
+        && can_click(&proposal.action.operation)
         && only_confirms(&element.name)
     {
         named = window_impact(snapshot, target);
@@ -44,6 +44,15 @@ pub fn assess_resolved_target(
         (impact, _) => impact,
     };
     Ok((proposal, element))
+}
+
+/// Invoke, toggle and select can all end in a mouse click on the control when it has
+/// no pattern for them, so each gets the decision a click would.
+fn can_click(operation: &Operation) -> bool {
+    matches!(
+        operation,
+        Operation::Invoke | Operation::Toggle | Operation::Select
+    )
 }
 
 /// A button whose name only agrees, such as OK, Yes or Continue, does whatever the
@@ -521,7 +530,10 @@ mod tests {
             ],
         );
         assert_eq!(click(&terms, "Agree"), Decision::Confirm(Impact::Pay));
-        assert_eq!(act(&terms, "I agree", Operation::Toggle), Decision::Allow);
+        assert_eq!(
+            act(&terms, "I agree", Operation::Toggle),
+            Decision::Confirm(Impact::Pay)
+        );
 
         let elevating = dialog(
             TreeQuality::Usable,
@@ -535,6 +547,23 @@ mod tests {
             ],
         );
         assert_eq!(click(&elevating, "Yes"), Decision::Block);
+
+        for operation in [Operation::Select, Operation::Toggle] {
+            assert_eq!(
+                act(&deleting, "Yes", operation.clone()),
+                Decision::Confirm(Impact::Delete),
+                "{operation:?}"
+            );
+            assert_eq!(
+                act(&elevating, "Yes", operation.clone()),
+                Decision::Block,
+                "{operation:?}"
+            );
+        }
+        assert_eq!(
+            act(&deleting, "Yes", Operation::Scroll { lines: 1 }),
+            Decision::Allow
+        );
 
         let unread = dialog(
             TreeQuality::Partial,

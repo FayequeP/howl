@@ -415,7 +415,7 @@ fn live_actions_require_confirmation_regardless_of_spoken_wording_or_operation()
             "scroll down in install",
             Impact::Install,
         ),
-        ("Done", Role::Other, "select done", Impact::Unknown),
+        ("Done", Role::Other, "select done", Impact::Install),
     ];
     let snapshot = Snapshot {
         version: 1,
