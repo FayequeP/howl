@@ -10,7 +10,7 @@ use crate::{
     uia::contract::{Element, Role, Snapshot, TreeQuality},
 };
 
-/// Optional local intent/target interpreter, e.g. a local Laya adapter.
+/// Optional local intent/target interpreter. No implementation ships; only tests supply one.
 /// Return one exact grammar command, or abstain. The suggestion cannot dispatch
 /// actions and is re-resolved against the current snapshot by trusted grammar.
 pub trait LocalSpeechFallback {

@@ -41,26 +41,10 @@ pub enum RunMode {
         height: u32,
     },
     Voice {
-        backend: VoiceBackend,
         dll: PathBuf,
         model: PathBuf,
         file: Option<PathBuf>,
     },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VoiceBackend {
-    Vosk,
-    Zipformer,
-}
-
-impl VoiceBackend {
-    pub(super) fn flag(self) -> &'static str {
-        match self {
-            Self::Vosk => "--voice",
-            Self::Zipformer => "--voice-sherpa",
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -94,11 +78,10 @@ impl Default for CliConfig {
 
 pub fn help_text() -> &'static str {
     "\
-Zipline — local-first Windows desktop & browser assistant ($0 baseline, no GPU)
+Zipline voice CLI: hears one utterance and runs the commands in it
 
 Usage:
   zipline [OPTIONS] --voice <dll> <dir> Listen once with offline Vosk voice input (Windows)
-  zipline [OPTIONS] --voice-sherpa <dll> <dir> Listen once with offline sherpa-onnx (Windows)
   zipline ocr <x> <y> <w> <h>           Read desktop text in a physical-pixel rectangle
   zipline byok-key set <provider> <ENV_VAR>  Store a key from the named environment variable (Windows)
   zipline byok-key remove <provider>         Remove a stored key (Windows)
@@ -112,7 +95,7 @@ Target options:
   --pid <PID>                             Bind desktop UIA target to a process ID
 
 Runtime options:
-  --voice-file <AUDIO>                   Decode 16 kHz mono 16-bit PCM (WAV or raw) with either voice backend
+  --voice-file <AUDIO>                   Decode 16 kHz mono 16-bit PCM (WAV or raw) instead of the microphone
   --audit-log <PATH>                      Safety audit log path (default: zipline-audit.log)
   --skills <PATH>                         Skills store file path (default: zipline-skills.txt)
   --timeout-ms <MS>                       Verification timeout in ms (default: 2000)
@@ -233,27 +216,14 @@ where
                     .map_err(|_| format!("invalid --brain-addr (expected HOST:PORT): {value}"))?;
                 brain_addr = Some(addr);
             }
-            "--voice" | "--voice-sherpa" => {
-                let backend = if arg == "--voice" {
-                    VoiceBackend::Vosk
-                } else {
-                    VoiceBackend::Zipformer
-                };
+            "--voice" => {
                 if i + 2 >= items.len() {
-                    return Err(match backend {
-                        VoiceBackend::Vosk => {
-                            "usage: zipline --voice <libvosk.dll> <model-directory>"
-                        }
-                        VoiceBackend::Zipformer => {
-                            "expected a runtime DLL and a model directory for --voice-sherpa (see --help)"
-                        }
-                    }
-                    .into());
+                    return Err("usage: zipline --voice <libvosk.dll> <model-directory>".into());
                 }
                 let dll = PathBuf::from(&items[i + 1]);
                 let model = PathBuf::from(&items[i + 2]);
                 i += 3;
-                voice = Some((backend, dll, model));
+                voice = Some((dll, model));
             }
             "--voice-file" => {
                 if voice_file.is_some()
@@ -316,20 +286,14 @@ where
     };
 
     if voice_file.is_some() && voice.is_none() {
-        return Err(
-            "--voice-file requires --voice or --voice-sherpa with runtime and model paths".into(),
-        );
+        return Err("--voice-file requires --voice with runtime and model paths".into());
     }
 
-    let mode = if let Some((backend, dll, model)) = voice {
+    let mode = if let Some((dll, model)) = voice {
         if !positional.is_empty() {
-            return Err(format!(
-                "cannot combine {} with a text command",
-                backend.flag()
-            ));
+            return Err("cannot combine --voice with a text command".into());
         }
         RunMode::Voice {
-            backend,
             dll,
             model,
             file: voice_file,
@@ -368,7 +332,10 @@ where
             height,
         }
     } else {
-        return Err("Speak a command with --voice or --voice-sherpa, or pass a recording with --voice-file (see --help).".into());
+        return Err(
+            "Speak a command with --voice, or pass a recording with --voice-file (see --help)."
+                .into(),
+        );
     };
 
     // Keep fixture and headless runs non-intrusive by default unless explicitly requested.
