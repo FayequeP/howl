@@ -144,7 +144,7 @@ fn start(launch: LaunchOptions) -> Result<()> {
                 return App::new(launch).and_then(|app| app.pump());
             }
         }
-        if activate_running_instance(launch.open_setup) {
+        if activate_running_instance(launch.open_setup, launch.setup_step) {
             return Ok(());
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -155,7 +155,21 @@ fn start(launch: LaunchOptions) -> Result<()> {
     }
 }
 
-fn activate_running_instance(open_setup: bool) -> bool {
+fn encode_setup_step(step: Option<WizardStep>) -> isize {
+    step.map_or(0, |step| (step as isize) + 1)
+}
+
+fn decode_setup_step(param: isize) -> Option<WizardStep> {
+    match param {
+        1 => Some(WizardStep::VoiceModel),
+        2 => Some(WizardStep::MicCheck),
+        3 => Some(WizardStep::QuickGuide),
+        4 => Some(WizardStep::TryVoice),
+        _ => None,
+    }
+}
+
+fn activate_running_instance(open_setup: bool, setup_step: Option<WizardStep>) -> bool {
     unsafe {
         let Ok(window) = FindWindowW(CLASS, COMMAND_TITLE) else {
             return false;
@@ -174,7 +188,12 @@ fn activate_running_instance(open_setup: bool) -> bool {
         }
         let _ = AllowSetForegroundWindow(pid);
         let event = if open_setup { SETUP } else { OPEN };
-        PostMessageW(Some(window), CONTROL_EVENT, WPARAM(event), LPARAM(0)).is_ok()
+        let param = if open_setup {
+            encode_setup_step(setup_step)
+        } else {
+            0
+        };
+        PostMessageW(Some(window), CONTROL_EVENT, WPARAM(event), LPARAM(param)).is_ok()
     }
 }
 
@@ -583,7 +602,7 @@ impl App {
                         self.add_tray();
                     }
                     WORKER_EVENT => self.drain_worker_events(),
-                    CONTROL_EVENT => self.control_event(msg.wParam.0),
+                    CONTROL_EVENT => self.control_event(msg.wParam.0, msg.lParam.0),
                     _ if self.keyboard(&msg) => {}
                     _ => {
                         let _ = TranslateMessage(&msg);
@@ -756,17 +775,17 @@ impl App {
                 Ok(selection.0 as usize)
             })();
             let _ = DestroyMenu(menu);
-            self.control_event(selection?);
+            self.control_event(selection?, 0);
             Ok(())
         }
     }
 
-    unsafe fn control_event(&self, id: usize) {
+    unsafe fn control_event(&self, id: usize, param: isize) {
         unsafe {
             match id {
                 OPEN => self.open_command(),
                 SETTINGS => self.open_settings(),
-                SETUP => self.open_wizard(None),
+                SETUP => self.open_wizard(decode_setup_step(param)),
                 RUN => self.run_command(),
                 SPEAK => self.toggle_command_voice(),
                 SAVE => self.save_settings(),
