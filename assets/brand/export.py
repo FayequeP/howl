@@ -39,7 +39,17 @@ TRAY = {
     "dark": {16: "icon/wolf-16px.svg", 20: "icon/wolf-20px.svg",
              24: "icon/wolf-24px.svg", 32: "icon/wolf-small.svg"},
 }
-STATES = ["idle", "listening", "working", "asking", "done", "error"]
+STATES = ["idle", "listening", "working", "targeting", "asking", "done", "not-confirmed",
+          "stopped", "error"]
+# The overlay draws the companion at this size from raw RGBA files, so it needs
+# no image decoder.
+OVERLAY_COMPANION = 48
+# Inno Setup wizard images, (width, height) at 100, 125, 150 and 200% scaling. Inno picks
+# the closest size for the display.
+WIZARD_IMAGE = [(164, 314), (192, 386), (246, 459), (328, 628)]
+WIZARD_SMALL_IMAGE = [(55, 55), (64, 68), (83, 80), (110, 106)]
+INK = (0x1F, 0x1E, 0x22)
+WHITE = (0xFF, 0xFF, 0xFF)
 # Cursor hotspot (x, y) in pixels from the top-left, per exported size.
 CURSOR_HOTSPOT = {32: (2, 2), 48: (3, 3), 64: (4, 4)}
 
@@ -118,6 +128,21 @@ def write_ico(frames, path):
     path.write_bytes(data)
 
 
+def save_rgba(image, path):
+    """Straight (not premultiplied) RGBA rows, top row first, for the overlay."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(image.tobytes())
+
+
+def wizard_bitmap(svg, size, background, art_width):
+    """A 24-bit BMP of the master centred on a solid background, as Inno Setup expects."""
+    width, height = size
+    art = render(svg, round(width * art_width))
+    canvas = Image.new("RGBA", size, background + (255,))
+    canvas.alpha_composite(art, ((width - art.width) // 2, (height - art.height) // 2))
+    return canvas.convert("RGB")
+
+
 def main():
     if shutil.which("rsvg-convert") is None:
         sys.exit("rsvg-convert not found: install librsvg (apt install librsvg2-bin, brew install librsvg)")
@@ -140,6 +165,17 @@ def main():
         for size in (48, 72, 96):
             save_png(render(f"companion/companion-{state}.svg", size),
                      PNG / "companion" / f"companion-{state}-{size}.png")
+        save_rgba(render(f"companion/companion-{state}.svg", OVERLAY_COMPANION),
+                  WIN / "companion" / f"companion-{state}-{OVERLAY_COMPANION}.rgba")
+
+    installer = WIN / "installer"
+    installer.mkdir(exist_ok=True)
+    for width, height in WIZARD_IMAGE:
+        wizard_bitmap("wolf-mark-on-dark.svg", (width, height), INK, 0.72).save(
+            installer / f"wizard-image-{width}x{height}.bmp")
+    for width, height in WIZARD_SMALL_IMAGE:
+        wizard_bitmap("wolf-mark.svg", (width, height), WHITE, 0.9).save(
+            installer / f"wizard-small-image-{width}x{height}.bmp")
 
     save_png(render("wolf-mark.svg", 512), PNG / "wolf-mark-512.png")
     save_png(render("wolf-mark-on-dark.svg", 512), PNG / "wolf-mark-on-dark-512.png")
