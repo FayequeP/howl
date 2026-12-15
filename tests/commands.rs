@@ -58,6 +58,22 @@ fn spoken_action(clause: &str, snapshot: &Snapshot) -> (u64, Operation, Impact) 
 }
 
 #[test]
+fn spoken_bare_buttons_accept_trailing_politeness() {
+    let snapshot = dialog();
+    for clause in [
+        "save please",
+        "Save thanks!",
+        "save for me",
+        "Save thank you",
+    ] {
+        assert_eq!(
+            spoken_action(clause, &snapshot),
+            (1, Operation::Invoke, Impact::Routine)
+        );
+    }
+}
+
+#[test]
 fn spoken_clauses_normalize_without_changing_written_commands() {
     let mut snapshot = dialog();
     snapshot.elements.extend([
