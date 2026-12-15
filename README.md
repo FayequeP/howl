@@ -83,6 +83,52 @@ zipline-bench -- --iterations 20`. Use `--format json` for individual step
 samples or `--output PATH` to save a report. See [the first baseline](benchmarks/RESULTS.md)
 for timing and memory methodology and Freefall availability.
 
+### Spoken release gates (Windows)
+
+Install the [CPU-only Vosk DLL and small English model](src/voice/README.md).
+Record or locally synthesize the phrase **click save** as headerless 16 kHz
+mono signed 16-bit little-endian PCM (up to 30 seconds). Mark the 1-based
+index of the final spoken sample in your editor, not the end of any trailing
+silence. For a clip trimmed exactly to the speech endpoint, use the PCM file
+size in bytes divided by two. Keep the same recording, endpoint and Vosk model
+when comparing builds.
+
+```powershell
+cargo run --release --locked --bin zipline-bench -- release-gates `
+  --vosk-dll 'C:\vosk\libvosk.dll' --vosk-model 'C:\vosk\vosk-model-small-en-us-0.15' `
+  --pcm .\click-save.pcm --last-spoken-sample 13359 --output .\release-gates.json
+```
+
+Replace `13359` with your marked sample index. The harness streams audio in
+100 ms chunks through the real push-to-talk front end and Vosk. It automatically
+releases at the end of the file, so any trailing silence and decoder backlog
+count toward latency. The start timestamp is calculated from the marked sample
+on the real-time replay clock, independent of when the decoder gets the chunk.
+The two endpoints are entry into the action executor and the Engine returning
+a verified result for the intended Save action. This uses the deterministic
+Save fixture (the same simulated control as the CLI demo), not a microphone,
+human key release, native desktop action or desktop event. No paid service,
+GPU, network access during the run, or interactive desktop is required.
+
+The JSON report excludes the first 5 warm-up runs from latency statistics
+and summarizes 50 measured runs by default (`--warmups`, `--iterations`).
+It includes per-run outcomes and min/p50/p95/max in microseconds, using
+nearest rank (sorted rank = ceil(percentile × count / 100)). Missing outcomes
+are null, and any failed warm-up or measured attempt fails the gate. Gates
+are inclusive; override these provisional defaults for your target hardware:
+
+| Gate | Default | Override |
+| --- | ---: | --- |
+| Last speech to dispatch p95 | 500 ms | `--dispatch-p95-us` |
+| Last speech to verified p95 | 1,000 ms | `--verified-p95-us` |
+| Process peak resident working set | 512 MiB | `--peak-working-set-bytes` |
+| Process peak private committed bytes | 512 MiB | `--peak-private-bytes` |
+
+Windows process peaks cover the benchmark executable's lifetime, including
+model load and warm-ups; private bytes measure commit, not resident RAM.
+Exit code 0 means all gates passed, and 1 means one failed or the benchmark
+could not run. A gate failure still emits the JSON report.
+
 ## Module ownership
 
 Each runtime module owns its directory, its `contract.rs`, and its adapters.
@@ -107,7 +153,7 @@ point is `src/tray/main.rs`.
 | Overlay | `src/overlay/` | Non-blocking progress, confirmation, and result hints via `Overlay`. |
 | Tray | `src/tray/` | Native Windows notification icon, global shortcut, command bar, and provider preferences around the demo Engine. |
 | Safety | `src/safety/` | Require confirmation for send, delete, pay, permissions, installers, and unknown effects; veto admin/UAC and audit decisions via `SafetyGate`. |
-| Benchmarks | `src/bench/`, `benchmarks/RESULTS.md` | Time and report verification, latency, and working set across five offline Windows task fixtures, with optional Freefall comparison. |
+| Benchmarks | `src/bench/`, `benchmarks/RESULTS.md` | Measure offline task fixtures (with optional Freefall comparison) and run Windows spoken latency and memory gates. |
 | Distribution | `packaging/` | Build and test the unsigned Windows installer; no runtime interface. |
 
 The `zipline` binary wires commands, skills, safety confirmation, overlay hints,
