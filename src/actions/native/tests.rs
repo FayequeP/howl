@@ -175,4 +175,8 @@ fn send_input_requires_a_live_lease_and_produces_native_evidence() {
         Verification::Verified
     );
     expect_foreground(desktop.previous);
+    let Operation::SetValue(text) = &action.operation else {
+        unreachable!()
+    };
+    crate::uia::native::assert_document_text(&executor.session.element(editor).unwrap(), text);
 }
