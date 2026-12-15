@@ -162,10 +162,7 @@ fn send_input_requires_a_live_lease_and_produces_native_evidence() {
             start: Instant::now() - LEASE_DURATION,
             ..ForegroundLease::acquire(desktop.target).expect("acquire foreground for expiry check")
         };
-        assert_eq!(
-            lease.send(&[key(VK_X, 0, KEYBD_EVENT_FLAGS(0))]),
-            Err(ActionError::Unavailable)
-        );
+        assert_eq!(lease.check(), Err(ActionError::Unavailable));
     }
     expect_foreground(desktop.previous);
 
@@ -173,9 +170,9 @@ fn send_input_requires_a_live_lease_and_produces_native_evidence() {
     let receipt = executor
         .execute_with(&action, Route::ForegroundAllowed, |_, _| Ok(false))
         .expect("SendInput dispatch with a valid foreground lease");
-    expect_foreground(desktop.previous);
     assert_eq!(
         EventVerifier.verify(receipt, &mut events, Duration::from_secs(3)),
         Verification::Verified
     );
+    expect_foreground(desktop.previous);
 }

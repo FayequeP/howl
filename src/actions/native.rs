@@ -2,7 +2,7 @@ use super::{
     contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route},
     receipt_for,
 };
-use crate::uia::native::Session;
+use crate::uia::{contract::UiEvent, native::Session};
 use std::{
     rc::Rc,
     thread,
@@ -67,7 +67,7 @@ impl NativeExecutor {
         match dispatch(&element, &action.operation) {
             Ok(true) => {}
             Ok(false) if route == Route::ForegroundAllowed => {
-                self.foreground(&element, &action.operation)?
+                self.foreground(&element, &action.operation, receipt_for(action).expected)?
             }
             Ok(false) => return Err(ActionError::Unavailable),
             Err(error) => return Err(action_error(error)),
@@ -161,6 +161,7 @@ impl NativeExecutor {
         &self,
         element: &IUIAutomationElement,
         operation: &Operation,
+        expected: UiEvent,
     ) -> Result<(), ActionError> {
         if unsafe { element.CurrentIsOffscreen() }
             .map_err(action_error)?
@@ -206,7 +207,12 @@ impl NativeExecutor {
             {
                 return Err(ActionError::Unavailable);
             }
-            return lease.send(&inputs);
+            return lease.send_and_wait(
+                &self.session,
+                expected,
+                Some(text.encode_utf16().collect()),
+                &inputs,
+            );
         }
 
         let mut point = POINT::default();
@@ -234,16 +240,26 @@ impl NativeExecutor {
             MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
         );
         if let Operation::Scroll { lines } = operation {
-            lease.send(&[
-                move_mouse,
-                mouse(0, 0, (-120 * lines) as u32, MOUSEEVENTF_WHEEL),
-            ])
+            lease.send_and_wait(
+                &self.session,
+                expected,
+                None,
+                &[
+                    move_mouse,
+                    mouse(0, 0, (-120 * lines) as u32, MOUSEEVENTF_WHEEL),
+                ],
+            )
         } else {
-            lease.send(&[
-                move_mouse,
-                mouse(0, 0, 0, MOUSEEVENTF_LEFTDOWN),
-                mouse(0, 0, 0, MOUSEEVENTF_LEFTUP),
-            ])
+            lease.send_and_wait(
+                &self.session,
+                expected,
+                None,
+                &[
+                    move_mouse,
+                    mouse(0, 0, 0, MOUSEEVENTF_LEFTDOWN),
+                    mouse(0, 0, 0, MOUSEEVENTF_LEFTUP),
+                ],
+            )
         }
     }
 }
@@ -252,6 +268,7 @@ struct ForegroundLease {
     window: HWND,
     previous: HWND,
     start: Instant,
+    restore: bool,
 }
 
 impl ForegroundLease {
@@ -265,6 +282,7 @@ impl ForegroundLease {
             window,
             previous,
             start,
+            restore: true,
         };
         if previous != window {
             unsafe { SetForegroundWindow(window) }
@@ -286,7 +304,13 @@ impl ForegroundLease {
         Ok(())
     }
 
-    fn send(&self, inputs: &[INPUT]) -> Result<(), ActionError> {
+    fn send_and_wait(
+        mut self,
+        session: &Session,
+        expected: UiEvent,
+        value: Option<Vec<u16>>,
+        inputs: &[INPUT],
+    ) -> Result<(), ActionError> {
         let modifiers = [
             VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN, VK_LBUTTON, VK_RBUTTON, VK_MBUTTON,
         ];
@@ -297,7 +321,20 @@ impl ForegroundLease {
             return Err(ActionError::Unavailable);
         }
         self.check()?;
+        let evidence = session.watch_input(expected, value);
+        if let Err(error) = self.check() {
+            session.stop_watching_input();
+            return Err(error);
+        }
         let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
+        if sent != 0 {
+            // Queued input cannot be recalled. Without evidence, don't direct it at another window.
+            self.restore = sent as usize == inputs.len()
+                && evidence
+                    .recv_timeout(LEASE_DURATION.saturating_sub(self.start.elapsed()))
+                    .is_ok();
+        }
+        session.stop_watching_input();
         if sent as usize != inputs.len() {
             return Err(ActionError::Unavailable);
         }
@@ -307,7 +344,8 @@ impl ForegroundLease {
 
 impl Drop for ForegroundLease {
     fn drop(&mut self) {
-        if !self.previous.is_invalid()
+        if self.restore
+            && !self.previous.is_invalid()
             && self.previous != self.window
             && unsafe { GetForegroundWindow() } == self.window
         {
