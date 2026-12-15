@@ -14,6 +14,8 @@ pub enum StepOutcome {
     Blocked,
     ActionFailed(ActionError),
     Completed(Verification),
+    /// The user stopped the command before this step ran.
+    Stopped,
 }
 
 pub struct Engine<'a> {

@@ -67,7 +67,7 @@ impl WizardStep {
         match self {
             Self::VoiceModel => concat!(
                 "Zipline listens to your voice offline on this PC — free, no account, and no GPU required.\r\n\r\n",
-                "One-time download: ~54 MB (uses ~300 MB RAM while listening). ",
+                "One-time download: ~54 MB. ",
                 "Audio stays on your PC and is never uploaded."
             ),
             Self::MicCheck => concat!(
@@ -78,7 +78,8 @@ impl WizardStep {
             Self::QuickGuide => concat!(
                 "1. Talk anytime: hold Ctrl+Alt+Space from any app to speak, without switching windows.\r\n\r\n",
                 "2. Say a command: wait for Listening, say a command like \"click save\", then release the shortcut.\r\n\r\n",
-                "3. Stay in control: safe actions run right away. Risky actions (Delete, Send, Pay) always ask first. Admin prompts are blocked."
+                "3. Stay in control: Zipline outlines the control first, and Esc stops it. Routine actions then run right away. ",
+                "Send, Delete, Pay, Install and permission changes always ask first. Admin prompts are blocked."
             ),
             Self::TryVoice => concat!(
                 "Practice safely — this uses Zipline's built-in simulation and will not change anything on your desktop.\r\n\r\n",

@@ -9,7 +9,7 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
         Graphics::Gdi::*,
         System::LibraryLoader::GetModuleHandleW,
         UI::{
@@ -29,6 +29,8 @@ const UPDATE_HINT: u32 = WM_APP + 1;
 const RESULT_EXPIRY_MS: u32 = 3500;
 const COLOR_KEY: COLORREF = COLORREF(0x00ff00ff);
 const CLASS: windows::core::PCWSTR = w!("ZiplineActionHint");
+/// Space between the label's edges and its text.
+const LABEL_PADDING: i32 = 12;
 
 struct DisplayHint {
     kind: HintKind,
@@ -310,8 +312,61 @@ unsafe fn frame(hint: DisplayHint) -> Option<Frame> {
                 right: work.right,
                 bottom: work.bottom,
             },
+            text_width(&hint.text).saturating_add(2 * LABEL_PADDING + 1),
         )?;
         Some(Frame { hint, layout })
+    }
+}
+
+unsafe fn label_font() -> HFONT {
+    unsafe {
+        CreateFontW(
+            -18,
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY,
+            DEFAULT_PITCH.0 as u32,
+            w!("Segoe UI"),
+        )
+    }
+}
+
+/// Select the label font, falling back to the stock GUI font. Returns what to restore.
+unsafe fn select_label_font(dc: HDC, font: HFONT) -> HGDIOBJ {
+    unsafe {
+        if font.is_invalid() {
+            SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT))
+        } else {
+            SelectObject(dc, HGDIOBJ(font.0))
+        }
+    }
+}
+
+/// How many pixels the hint needs on one line in the label font.
+unsafe fn text_width(text: &[u16]) -> i32 {
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        if dc.is_invalid() {
+            return 0;
+        }
+        let font = label_font();
+        let previous = select_label_font(dc, font);
+        let mut size = SIZE::default();
+        let measured = GetTextExtentPoint32W(dc, text, &mut size).as_bool();
+        let _ = SelectObject(dc, previous);
+        if !font.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(font.0));
+        }
+        let _ = DeleteDC(dc);
+        if measured { size.cx } else { 0 }
     }
 }
 
@@ -404,30 +459,11 @@ unsafe fn draw(dc: HDC, frame: &Frame, invalid: &RECT) {
             ..label
         };
         fill(dc, brush, &stripe, accent);
-        if label.right - label.left > 24 {
-            label.left += 12;
-            label.right -= 12;
-            let font = CreateFontW(
-                -18,
-                0,
-                0,
-                0,
-                FW_NORMAL.0 as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                ANTIALIASED_QUALITY,
-                DEFAULT_PITCH.0 as u32,
-                w!("Segoe UI"),
-            );
-            let previous = if font.is_invalid() {
-                SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT))
-            } else {
-                SelectObject(dc, HGDIOBJ(font.0))
-            };
+        if label.right - label.left > 2 * LABEL_PADDING {
+            label.left += LABEL_PADDING;
+            label.right -= LABEL_PADDING;
+            let font = label_font();
+            let previous = select_label_font(dc, font);
             SetTextColor(dc, COLORREF(0x00ffffff));
             SetBkMode(dc, TRANSPARENT);
             let mut text = frame.hint.text.clone();
