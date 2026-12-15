@@ -119,7 +119,8 @@ fn voice_paths(
 
 const SETUP_UNAVAILABLE: &str =
     "Offline voice model not found. Install Vosk into %LOCALAPPDATA%\\Zipline\\voice.";
-const MICROPHONE_UNAVAILABLE: &str = "Could not capture speech. Check your microphone and try again.";
+const MICROPHONE_UNAVAILABLE: &str =
+    "Could not capture speech. Check your microphone and try again.";
 
 fn load() -> Result<DesktopVoice, &'static str> {
     let vocabulary = commands::vocabulary(&Snapshot {
@@ -251,12 +252,7 @@ fn work(
                     None,
                     None,
                 ),
-                Err(_) => (
-                    None,
-                    MICROPHONE_UNAVAILABLE.into(),
-                    None,
-                    None,
-                ),
+                Err(_) => (None, MICROPHONE_UNAVAILABLE.into(), None, None),
             }
         };
         if !post(Update {

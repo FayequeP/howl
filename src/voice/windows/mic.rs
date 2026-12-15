@@ -13,9 +13,9 @@ use windows::{
         Media::{
             Audio::{
                 CALLBACK_FUNCTION, HWAVEIN, WAVE_FORMAT_PCM, WAVE_FORMAT_QUERY, WAVE_MAPPER,
-                WAVEFORMATEX, WAVEHDR, WAVEINCAPSW, waveInAddBuffer, waveInClose, waveInGetDevCapsW,
-                waveInGetNumDevs, waveInOpen, waveInPrepareHeader, waveInReset, waveInStart,
-                waveInStop, waveInUnprepareHeader,
+                WAVEFORMATEX, WAVEHDR, WAVEINCAPSW, waveInAddBuffer, waveInClose,
+                waveInGetDevCapsW, waveInGetNumDevs, waveInOpen, waveInPrepareHeader, waveInReset,
+                waveInStart, waveInStop, waveInUnprepareHeader,
             },
             MM_WIM_DATA,
         },
