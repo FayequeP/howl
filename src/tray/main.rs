@@ -4,6 +4,9 @@
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod instance;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod live;
 #[cfg(any(windows, test))]
 mod push_to_talk;
 #[cfg(any(windows, test))]

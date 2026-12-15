@@ -22,7 +22,7 @@ use windows::{
                 CoUninitialize, SAFEARRAY,
             },
             Ole::{SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound},
-            Variant::{VARIANT, VT_ARRAY, VT_BSTR, VT_I4, VariantClear},
+            Variant::{VARIANT, VT_ARRAY, VT_BOOL, VT_BSTR, VT_I4, VariantClear},
         },
         UI::{
             Accessibility::*,
@@ -129,6 +129,8 @@ impl NativeUi {
             cache.AddProperty(UIA_RuntimeIdPropertyId)?;
             cache.AddProperty(UIA_NamePropertyId)?;
             cache.AddProperty(UIA_ControlTypePropertyId)?;
+            cache.AddProperty(UIA_IsValuePatternAvailablePropertyId)?;
+            cache.AddProperty(UIA_ValueIsReadOnlyPropertyId)?;
         }
         let shared = Rc::new(Session {
             automation,
@@ -275,6 +277,7 @@ impl Session {
             let role = match control {
                 UIA_ButtonControlTypeId => Role::Button,
                 UIA_EditControlTypeId | UIA_DocumentControlTypeId => Role::Edit,
+                UIA_ComboBoxControlTypeId if is_editable_combo(&handle) => Role::Edit,
                 UIA_CheckBoxControlTypeId => Role::Checkbox,
                 _ => Role::Other,
             };
@@ -498,4 +501,18 @@ impl IUIAutomationFocusChangedEventHandler_Impl for Events_Impl {
         self.emit(sender, ChangeKind::FocusChanged, None);
         Ok(())
     }
+}
+
+fn is_editable_combo(element: &IUIAutomationElement) -> bool {
+    let has_value = cached_bool(element, UIA_IsValuePatternAvailablePropertyId).unwrap_or(false);
+    let read_only = cached_bool(element, UIA_ValueIsReadOnlyPropertyId).unwrap_or(false);
+    has_value && !read_only
+}
+
+fn cached_bool(element: &IUIAutomationElement, property: UIA_PROPERTY_ID) -> Option<bool> {
+    let mut value = unsafe { element.GetCachedPropertyValue(property) }.ok()?;
+    let stored = unsafe { &*value.Anonymous.Anonymous };
+    let result = (stored.vt == VT_BOOL).then(|| unsafe { stored.Anonymous.boolVal.as_bool() });
+    let _ = unsafe { VariantClear(&mut value) };
+    result
 }

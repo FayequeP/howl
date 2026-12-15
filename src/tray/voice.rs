@@ -11,19 +11,43 @@ use std::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SPACE,
 };
-use zipline::voice::windows::DesktopVoice;
+use zipline::{
+    commands,
+    uia::contract::{Snapshot, TreeQuality},
+    voice::windows::DesktopVoice,
+};
 
-use crate::{push_to_talk::Event, shell};
+use crate::{
+    live::{self, TargetWindow},
+    push_to_talk::Event,
+    shell::{ConfirmationDetail, PendingClarification},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HoldMode {
+    Hotkey,
+    Button,
+}
+
+pub(super) struct Request {
+    pub target: Option<TargetWindow>,
+    pub pending: Option<PendingClarification>,
+    pub hold_mode: HoldMode,
+}
 
 pub(super) struct Update {
     pub event: Event,
     pub detail: Option<String>,
+    pub clarification: Option<PendingClarification>,
+    pub confirmation: Option<ConfirmationDetail>,
+    pub target: Option<TargetWindow>,
 }
 
 pub(super) struct Worker {
-    start: Sender<()>,
+    start: Sender<Request>,
     updates: Receiver<Update>,
     stopping: Arc<AtomicBool>,
+    release_button: Arc<AtomicBool>,
 }
 
 impl Worker {
@@ -31,19 +55,27 @@ impl Worker {
         let (start, requests) = mpsc::channel();
         let (sender, updates) = mpsc::channel();
         let stopping = Arc::new(AtomicBool::new(false));
+        let release_button = Arc::new(AtomicBool::new(false));
         let stop = stopping.clone();
+        let release = release_button.clone();
         thread::Builder::new()
             .name("zipline-tray-voice".into())
-            .spawn(move || work(requests, sender, &stop))?;
+            .spawn(move || work(requests, sender, &stop, &release))?;
         Ok(Self {
             start,
             updates,
             stopping,
+            release_button,
         })
     }
 
-    pub fn start(&self) -> bool {
-        self.start.send(()).is_ok()
+    pub fn start(&self, request: Request) -> bool {
+        self.release_button.store(false, Ordering::Relaxed);
+        self.start.send(request).is_ok()
+    }
+
+    pub fn release_button(&self) {
+        self.release_button.store(true, Ordering::Relaxed);
     }
 
     pub fn update(&self) -> Result<Update, TryRecvError> {
@@ -54,6 +86,7 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::Relaxed);
+        self.release_button.store(true, Ordering::Relaxed);
     }
 }
 
@@ -76,7 +109,12 @@ fn load() -> Option<DesktopVoice> {
         env::var_os("VOSK_DLL").map(PathBuf::from),
         env::var_os("VOSK_MODEL").map(PathBuf::from),
     )?;
-    DesktopVoice::load(&dll, &model, &shell::demo_vocabulary()).ok()
+    let vocabulary = commands::vocabulary(&Snapshot {
+        version: 0,
+        quality: TreeQuality::Usable,
+        elements: Vec::new(),
+    });
+    DesktopVoice::load(&dll, &model, &vocabulary).ok()
 }
 
 fn shortcut_held() -> bool {
@@ -85,44 +123,99 @@ fn shortcut_held() -> bool {
         .all(|key| unsafe { GetAsyncKeyState(key.0.into()) }.is_negative())
 }
 
-fn work(requests: Receiver<()>, updates: Sender<Update>, stopping: &AtomicBool) {
+fn work(
+    requests: Receiver<Request>,
+    updates: Sender<Update>,
+    stopping: &AtomicBool,
+    release_button: &AtomicBool,
+) {
     let mut voice = None;
-    let post = |event, detail| updates.send(Update { event, detail });
-    while requests.recv().is_ok() && !stopping.load(Ordering::Relaxed) {
+    let post = |update: Update| updates.send(update).is_ok();
+    while let Ok(request) = requests.recv() {
+        if stopping.load(Ordering::Relaxed) {
+            break;
+        }
         if voice.is_none() {
             voice = load();
         }
-        let (outcome, detail) = if let Some(voice) = &mut voice {
-            let held = || !stopping.load(Ordering::Relaxed) && shortcut_held();
+        let target = request.target.clone();
+        let pending = request.pending.clone();
+        let (outcome, detail, clarification, confirmation) = if let Some(voice) = &mut voice {
+            let held = || {
+                !stopping.load(Ordering::Relaxed)
+                    && match request.hold_mode {
+                        HoldMode::Hotkey => shortcut_held(),
+                        HoldMode::Button => !release_button.load(Ordering::Relaxed),
+                    }
+            };
             match voice.listen_while_held(
                 held,
                 || {
-                    let _ = post(Event::CaptureStarted, None);
+                    let _ = post(Update {
+                        event: Event::CaptureStarted,
+                        detail: None,
+                        clarification: None,
+                        confirmation: None,
+                        target: target.clone(),
+                    });
                 },
                 || {
-                    let _ = post(Event::Released, None);
+                    let _ = post(Update {
+                        event: Event::Released,
+                        detail: None,
+                        clarification: None,
+                        confirmation: None,
+                        target: target.clone(),
+                    });
                 },
             ) {
                 Ok(Some(text)) if !stopping.load(Ordering::Relaxed) => {
-                    let outcome = shell::run_demo(&text, |_| false);
-                    (Some(outcome), shell::voice_status(&text, outcome))
+                    if let Some(target) = &target {
+                        let result = live::run_on_window(target, &text, true, pending.as_ref());
+                        (
+                            Some(result.outcome),
+                            result.message,
+                            result.clarification,
+                            result.confirmation,
+                        )
+                    } else {
+                        (
+                            None,
+                            "No active app window found. Click an app window and try again.".into(),
+                            None,
+                            None,
+                        )
+                    }
                 }
                 Ok(_) => (
                     None,
-                    "No speech captured. Hold the shortcut until you finish speaking.".into(),
+                    "No speech captured. Hold Ctrl+Alt+Space until you finish speaking.".into(),
+                    None,
+                    None,
                 ),
                 Err(_) => (
                     None,
-                    "Could not capture speech. Check your microphone or type instead.".into(),
+                    "Could not capture speech. Check your microphone and try again.".into(),
+                    None,
+                    None,
                 ),
             }
         } else {
             (
                 None,
-                "Offline voice isn't set up. See the README or type instead.".into(),
+                "Offline voice model not found. Install Vosk into %LOCALAPPDATA%\\Zipline\\voice."
+                    .into(),
+                None,
+                None,
             )
         };
-        if post(Event::Finished(outcome), Some(detail)).is_err() {
+        if !post(Update {
+            event: Event::Finished(outcome),
+            detail: Some(detail),
+            clarification,
+            confirmation,
+            target,
+        }) {
             break;
         }
     }
