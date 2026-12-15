@@ -10,7 +10,7 @@ use crate::{
     safety::AuditedPolicy,
     skills::FileSkills,
 };
-use cli::{CliConfig, RunMode, TargetSpec, help_text, parse_args};
+use cli::{CliConfig, RunMode, TargetSpec, VoiceBackend, help_text, parse_args};
 use driver::connect_target;
 use session::{AppSession, StdIo, UserIo, build_provider_brain};
 use std::process::ExitCode;
@@ -49,8 +49,8 @@ where
     }
 
     #[cfg(not(windows))]
-    if matches!(config.mode, RunMode::Voice { .. }) {
-        eprintln!("Voice input: --voice requires Windows");
+    if let RunMode::Voice { backend, .. } = config.mode {
+        eprintln!("Voice input: {} requires Windows", backend.flag());
         return ExitCode::FAILURE;
     }
 
@@ -142,14 +142,21 @@ fn run_with_config(config: CliConfig, io: &mut dyn UserIo) -> ExitCode {
         Route::BackgroundOnly
     };
 
-    let voice_command = match &config.mode {
-        RunMode::Voice { dll, model } => {
+    let transcript = match &config.mode {
+        RunMode::Voice {
+            backend,
+            dll,
+            model,
+        } => {
             let snapshot = driver.snapshot();
-            match listen_for_voice(dll, model, &snapshot, io) {
-                Ok(Some(command)) => Some(command),
+            match listen_for_voice(*backend, dll, model, &snapshot, io) {
+                Ok(Some(transcript)) => Some(transcript),
                 Ok(None) => return ExitCode::SUCCESS,
                 Err(error) => {
                     io.eprintln(&format!("Voice input: {error}"));
+                    io.eprintln(
+                        "Use the typed command bar or run `zipline click save` without voice.",
+                    );
                     return ExitCode::FAILURE;
                 }
             }
@@ -173,8 +180,8 @@ fn run_with_config(config: CliConfig, io: &mut dyn UserIo) -> ExitCode {
         RunMode::Interactive => session.run_repl(io),
         RunMode::Command(command) => session.run_one_shot(&command, io),
         RunMode::Voice { .. } => {
-            if let Some(command) = voice_command {
-                session.run_one_shot(&command, io)
+            if let Some(transcript) = transcript {
+                session.run_spoken_request(&transcript, io)
             } else {
                 ExitCode::SUCCESS
             }
@@ -185,30 +192,39 @@ fn run_with_config(config: CliConfig, io: &mut dyn UserIo) -> ExitCode {
 
 #[cfg(windows)]
 fn listen_for_voice(
+    backend: VoiceBackend,
     dll: &std::path::Path,
     model: &std::path::Path,
     snapshot: &crate::uia::contract::Snapshot,
     io: &mut dyn UserIo,
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
     use crate::commands::{
-        Grammar,
         contract::{CommandResolver, Resolution},
+        speech::{SpeechResolver, next_clause},
     };
-    crate::voice::windows::listen_once(dll, model, |partial| {
-        if matches!(Grammar.resolve(partial, snapshot), Resolution::Action(_)) {
+    use crate::voice::windows::{Vosk, Zipformer, listen_once};
+    let resolver = SpeechResolver::default();
+    let on_partial = |partial: &str| {
+        let (clause, _) = next_clause(partial, snapshot);
+        if matches!(resolver.resolve(clause, snapshot), Resolution::Action(_)) {
             io.eprintln("Planning a possible command; awaiting final transcript.");
         }
-    })
+    };
+    match backend {
+        VoiceBackend::Vosk => listen_once(|| Vosk::load(dll, model), on_partial),
+        VoiceBackend::Zipformer => listen_once(|| Zipformer::load(dll, model), on_partial),
+    }
 }
 
 #[cfg(not(windows))]
 fn listen_for_voice(
+    backend: VoiceBackend,
     _dll: &std::path::Path,
     _model: &std::path::Path,
     _snapshot: &crate::uia::contract::Snapshot,
     _io: &mut dyn UserIo,
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
-    Err("--voice requires Windows".into())
+    Err(format!("{} requires Windows", backend.flag()).into())
 }
 
 fn default_overlay(enabled: bool) -> Box<dyn Overlay> {

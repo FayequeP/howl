@@ -1,4 +1,5 @@
 mod mic;
+mod sherpa;
 mod vosk;
 
 use std::{
@@ -19,11 +20,64 @@ use windows::Win32::{
     UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_SPACE},
 };
 
-use super::{PushToTalk, contract::VoiceInput, streaming::MAX_SECONDS};
+use super::{PushToTalk, SpeechDecoder, contract::VoiceInput, streaming::MAX_SECONDS};
 pub use mic::Microphone;
+pub use sherpa::Zipformer;
 pub use vosk::Vosk;
 
 const RELEASE_POLL_MS: u32 = 15;
+
+/// An offline recognizer for desktop callers without an interactive console.
+pub struct DesktopVoice {
+    voice: PushToTalk<Microphone, Vosk>,
+    event: windows::Win32::Foundation::HANDLE,
+}
+
+impl DesktopVoice {
+    pub fn load(dll: &Path, model: &Path) -> Result<Self, Box<dyn Error>> {
+        let decoder = Vosk::load(dll, model)?;
+        let mic = Microphone::new()?;
+        let event = mic.event();
+        Ok(Self {
+            voice: PushToTalk::new(mic, decoder),
+            event,
+        })
+    }
+
+    /// Capture while held, reporting when capture starts and when it stops.
+    pub fn listen_while_held(
+        &mut self,
+        held: impl Fn() -> bool,
+        started: impl FnOnce(),
+        released: impl FnOnce(),
+    ) -> Result<Option<String>, Box<dyn Error>> {
+        if !held() {
+            return Ok(None);
+        }
+        self.voice.press_to_talk()?;
+        started();
+        let deadline = Instant::now() + Duration::from_secs(MAX_SECONDS);
+        while held() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.voice.cancel();
+                return Err("push-to-talk timed out; limit is 30 seconds".into());
+            }
+            let wait = (remaining.as_millis().max(1) as u32).min(RELEASE_POLL_MS);
+            let ready = unsafe { WaitForMultipleObjects(&[self.event], false, wait) };
+            if ready == WAIT_OBJECT_0 {
+                for _ in 0..mic::BUFFER_COUNT {
+                    self.voice.poll_partial()?;
+                }
+            } else if ready != WAIT_TIMEOUT {
+                self.voice.cancel();
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
+        released();
+        Ok(self.voice.release_and_transcribe()?)
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum SpaceAction {
@@ -49,15 +103,14 @@ fn physical_space_action(holding: bool, console_press: bool) -> SpaceAction {
 
 /// Listen for a single push-to-talk utterance in the foreground Windows console.
 /// The callback may plan speculatively; only the returned transcript is final.
-pub fn listen_once(
-    dll: &Path,
-    model: &Path,
+pub fn listen_once<D: SpeechDecoder>(
+    load_decoder: impl FnOnce() -> Result<D, Box<dyn Error>>,
     mut on_partial: impl FnMut(&str),
 ) -> Result<Option<String>, Box<dyn Error>> {
     let console = unsafe { GetStdHandle(STD_INPUT_HANDLE)? };
     unsafe { GetConsoleMode(console, &mut CONSOLE_MODE::default()) }
         .map_err(|_| "push-to-talk requires an interactive Windows console")?;
-    let decoder = Vosk::load(dll, model)?;
+    let decoder = load_decoder()?;
     let mic = Microphone::new()?;
     let handles = [console, mic.event()];
     let mut voice = PushToTalk::new(mic, decoder);

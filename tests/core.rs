@@ -7,6 +7,7 @@ use zipline::{
     commands::{
         Grammar,
         contract::{CommandResolver, Resolution},
+        speech::SpeechResolver,
     },
     core::contract::{Engine, StepOutcome},
     safety::{
@@ -17,6 +18,7 @@ use zipline::{
         FixtureEventSink, FixtureUi,
         contract::{
             ChangeKind, Element, ElementRef, Role, Snapshot, TreeQuality, UiEvent, UiEvents,
+            UiReader,
         },
     },
     verification::{EventVerifier, contract::Verification},
@@ -115,6 +117,95 @@ impl CommandResolver for FixedProposal {
             impact: self.0,
         })
     }
+}
+
+struct Snapshots(std::vec::IntoIter<Snapshot>);
+
+impl UiReader for Snapshots {
+    fn snapshot(&mut self) -> Snapshot {
+        self.0
+            .next()
+            .expect("a later clause should not run after a stop")
+    }
+}
+
+#[test]
+fn spoken_compound_refreshes_targets_and_stops_at_safety_confirmation() {
+    let first = save_snapshot();
+    let mut second = first.clone();
+    second.version += 1;
+    second.elements[0].reference.snapshot = second.version;
+    second.elements[0].name = "Blue Send".into();
+    let mut events = FixtureUi::new(first.clone(), []);
+    let mut executor = FixtureExecutor::new(first.clone(), events.event_sink());
+    let outcomes = Engine {
+        reader: &mut Snapshots(vec![first, second].into_iter()),
+        events: &mut events,
+        commands: &Grammar,
+        safety: &FixedPolicy,
+        actions: &mut executor,
+        verifier: &mut EventVerifier,
+    }
+    .run_spoken_request(
+        "Um, could you tap Save and then hit the blue send button and then click Save",
+        &SpeechResolver::default(),
+        TIMEOUT,
+    );
+    assert_eq!(
+        outcomes,
+        [
+            StepOutcome::Completed(Verification::Verified),
+            StepOutcome::NeedsConfirmation(Impact::Send),
+        ],
+    );
+}
+
+#[test]
+fn spoken_compound_runs_bare_button_between_explicit_commands() {
+    let snapshot = save_snapshot();
+    let mut events = FixtureUi::new(snapshot.clone(), []);
+    let mut executor = FixtureExecutor::new(snapshot.clone(), events.event_sink());
+    let outcomes = Engine {
+        reader: &mut FixtureUi::new(snapshot, []),
+        events: &mut events,
+        commands: &Grammar,
+        safety: &FixedPolicy,
+        actions: &mut executor,
+        verifier: &mut EventVerifier,
+    }
+    .run_spoken_request(
+        "click Save then save then click Save",
+        &SpeechResolver::default(),
+        TIMEOUT,
+    );
+    assert_eq!(
+        outcomes,
+        [StepOutcome::Completed(Verification::Verified); 3]
+    );
+}
+
+#[test]
+fn spoken_compound_does_not_continue_after_unverified_action() {
+    let snapshot = save_snapshot();
+    let mut events = FixtureUi::new(snapshot.clone(), []);
+    let mut executor = EvidenceExecutor {
+        sink: events.event_sink(),
+        emitted: None,
+    };
+    let outcomes = Engine {
+        reader: &mut Snapshots(vec![snapshot].into_iter()),
+        events: &mut events,
+        commands: &Grammar,
+        safety: &FixedPolicy,
+        actions: &mut executor,
+        verifier: &mut EventVerifier,
+    }
+    .run_spoken_request(
+        "Tap Save then click Save",
+        &SpeechResolver::default(),
+        TIMEOUT,
+    );
+    assert_eq!(outcomes, [StepOutcome::Completed(Verification::Unknown)]);
 }
 
 #[test]
@@ -239,6 +330,73 @@ fn voice_demo_checks_the_audit_log_before_starting_voice_input() {
     assert!(output.stdout.is_empty());
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.starts_with("Demo blocked:"), "{stderr}");
+}
+
+#[cfg(windows)]
+#[test]
+fn sherpa_voice_setup_failure_points_to_a_working_typed_command() {
+    let dir = TestDirectory::new("sherpa-typed-fallback");
+    let zipline = env!("CARGO_BIN_EXE_zipline");
+    let output = Command::new(zipline)
+        .arg("--voice-sherpa")
+        .current_dir(&dir.0)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("expected a runtime DLL and a model directory"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("zipline click save"), "{stderr}");
+
+    let typed = Command::new(zipline)
+        .args(["click", "save"])
+        .current_dir(&dir.0)
+        .output()
+        .unwrap();
+    assert!(typed.status.success());
+    let stdout = String::from_utf8(typed.stdout).unwrap();
+    assert!(stdout.starts_with("Verified: invoked Save"), "{stdout}");
+}
+
+#[cfg(windows)]
+#[test]
+fn malformed_zipformer_assets_fail_before_loading_the_runtime() {
+    use zipline::voice::windows::Zipformer;
+
+    let dir = TestDirectory::new("sherpa-malformed-assets");
+    let dll = dir.0.join("missing.dll");
+    for part in ["encoder", "decoder", "joiner"] {
+        fs::write(
+            dir.0
+                .join(format!("{part}-epoch-99-avg-1-chunk-16-left-64.int8.onnx")),
+            [0x08, 0x07],
+        )
+        .unwrap();
+    }
+    fs::write(
+        dir.0.join("tokens.txt"),
+        "<blk> 0\r\n\r\n<html> download failed</html>\r\n",
+    )
+    .unwrap();
+    let error = Zipformer::load(&dll, &dir.0).err().unwrap().to_string();
+    assert!(error.contains("tokens.txt at line 3"), "{error}");
+    assert!(
+        error.contains("expected a symbol and an integer ID"),
+        "{error}"
+    );
+
+    let encoder = dir
+        .0
+        .join("encoder-epoch-99-avg-1-chunk-16-left-64.int8.onnx");
+    for invalid in [b"".as_slice(), b"<html>"] {
+        fs::write(&encoder, invalid).unwrap();
+        let error = Zipformer::load(&dll, &dir.0).err().unwrap().to_string();
+        assert!(error.contains("invalid ONNX header"), "{error}");
+        assert!(error.contains("encoder"), "{error}");
+    }
 }
 
 #[test]
