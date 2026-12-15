@@ -1,20 +1,15 @@
 # Windows distribution
 
-The CI workflow uses Inno Setup 6 to build an unsigned, per-user installer
-for Zipline on x64 Windows. No signing certificate or Store account is needed.
-Setup installs the voice CLI and tray app, with a Start menu entry for Zipline Tray.
-Download the `zipline-windows-x64-installer` artifact only from a successful CI
-push run on the `main` branch, not from a pull-request run.
+Inno Setup 6 builds an unsigned, per-user installer for Zipline on x64
+Windows. No signing certificate or Store account is needed.
 
-To build and smoke-test the installer locally on Windows with Inno Setup 6 and
-the Rust toolchain installed, run from the repository root in PowerShell:
+| File | Purpose |
+| --- | --- |
+| `product.ini` | Product name, publisher and file names; the only place to change them. |
+| `zipline.iss` | The Inno Setup script. |
+| `build-installer.ps1` | Builds the release binaries and the installer. |
+| `test-installer.ps1` | Installs silently, starts the tray, uninstalls and checks nothing is left. |
+| `remove-user-data.ps1` | Installed with the app; the uninstaller runs it when the user asks to remove their data. |
 
-```powershell
-cargo build --release --locked --bin zipline --bin zipline-tray
-$metadata = cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json
-$version = ($metadata.packages | Where-Object name -eq 'zipline').version
-& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DZiplineVersion=$version" packaging/zipline.iss
-./packaging/test-installer.ps1 -Installer "target/installer/Zipline-$version-windows-x64-setup.exe"
-```
-
-Use a Windows user profile without Zipline installed for the smoke test.
+See [Installer and releases](../docs/installer-and-releases.md) for what the
+installer does, how to cut a release and how to build it locally.

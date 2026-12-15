@@ -1,0 +1,106 @@
+name: Release
+
+# Push a tag v<Cargo version> to publish a release, or run this workflow on
+# demand from main or from such a tag. See docs/installer-and-releases.md.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  installer:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    outputs:
+      file: ${{ steps.installer.outputs.file }}
+      name: ${{ steps.installer.outputs.name }}
+      version: ${{ steps.installer.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check what this run may release
+        shell: pwsh
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          $version = (cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            if ($env:GITHUB_REF_NAME -ne "v$version") {
+              throw "Tag $env:GITHUB_REF_NAME does not match the Cargo version $version. Tag v$version instead."
+            }
+          } elseif ($env:GITHUB_REF_NAME -ne $env:DEFAULT_BRANCH) {
+            throw "Release from $env:DEFAULT_BRANCH or a v* tag, not $env:GITHUB_REF_NAME."
+          }
+          "Releasing v$version from $env:GITHUB_REF_NAME at $env:GITHUB_SHA."
+      - run: rustup update stable --no-self-update
+      - run: rustup default stable
+      - name: Build unsigned installer
+        id: installer
+        shell: pwsh
+        run: ./packaging/build-installer.ps1
+      - name: Install, start the tray, uninstall
+        shell: pwsh
+        run: >-
+          ./packaging/test-installer.ps1
+          -Installer '${{ steps.installer.outputs.installer }}'
+          -Version '${{ steps.installer.outputs.version }}'
+          -LogDir target/installer-logs
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: installer-logs
+          path: target/installer-logs
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-installer
+          path: ${{ steps.installer.outputs.installer }}
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: installer
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-installer
+          path: dist
+      - name: Publish the GitHub release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          FILE: ${{ needs.installer.outputs.file }}
+          NAME: ${{ needs.installer.outputs.name }}
+          VERSION: ${{ needs.installer.outputs.version }}
+          DOCS: ${{ github.server_url }}/${{ github.repository }}/blob/${{ github.sha }}/docs/installer-and-releases.md
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          tagged=$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha 2>/dev/null || true)
+          if [ -n "$tagged" ] && [ "$tagged" != "$GITHUB_SHA" ]; then
+            echo "::error::$tag already points at $tagged. Bump the version in Cargo.toml for a new release."
+            exit 1
+          fi
+          sha256sum "$FILE" > "$FILE.sha256"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            gh release upload "$tag" "$FILE" "$FILE.sha256" --clobber
+          else
+            flags=()
+            case "$VERSION" in *-*) flags+=(--prerelease) ;; esac
+            notes="Download **$FILE** below and run it. It installs for your Windows account only, without administrator rights.
+
+          This beta is not code-signed, so Windows SmartScreen warns before it runs. Check the file came from this page, then choose **More info** and **Run anyway**. See [installing and releasing]($DOCS) for each screen."
+            gh release create "$tag" "$FILE" "$FILE.sha256" --target "$GITHUB_SHA" \
+              --title "$NAME $VERSION" --notes "$notes" --generate-notes "${flags[@]}"
+          fi
+          echo "Published $FILE to $tag: $(gh release view "$tag" --json url --jq .url)" >> "$GITHUB_STEP_SUMMARY"

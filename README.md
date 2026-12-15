@@ -41,8 +41,9 @@ saved multi-step skill.
 - Nothing has been measured on a 4 GB PC. Zipline needs no GPU, account or
   paid service, and its only download is the 54 MB voice model, but how it
   runs on low-end hardware is unknown.
-- No automated test runs the tray, the shortcut, the confirmation dialog, the
-  overlay, the voice model download or a physical microphone. See
+- No automated test uses the tray beyond starting it after install, or
+  covers the confirmation dialog, the overlay, the voice model download or a
+  physical microphone. See
   [What CI checks](#what-ci-checks).
 - No timing exists through the tray. The numbers under `benchmarks/` come
   from in-memory fixtures or adapter calls on a server VM; see
@@ -51,18 +52,18 @@ saved multi-step skill.
 
 ## Install on Windows
 
-On 64-bit Windows 10 or 11, download and extract the
-`zipline-windows-x64-installer` artifact from a successful **CI** push run on
-the `main` branch in GitHub **Actions**. Do not use artifacts from pull-request
-runs. Run `Zipline-<version>-windows-x64-setup.exe`. Setup installs Zipline for
-the current user without administrator rights and adds **Zipline Tray**
-to the Start menu.
+On 64-bit Windows 10 or 11, download `Zipline-<version>-windows-x64-setup.exe`
+from this repository's
+[latest release](https://github.com/fayequep/zipline/releases/latest) and run
+it. Setup installs Zipline for the current user without administrator rights,
+adds **Zipline** to the Start menu and offers **Start with Windows**.
 
-The installer is unsigned. If SmartScreen warns you, verify that the file came
-from this repository's `main` branch CI before choosing **More info → Run
-anyway**, if offered.
+The installer is unsigned, so SmartScreen warns before it runs: choose **More
+info → Run anyway**, if offered. See
+[Installer and releases](docs/installer-and-releases.md) for each step, what
+uninstalling removes, and how to cut a release.
 
-**Zipline Tray** opens a 4-step first-run wizard: it downloads the CPU-only
+**Zipline** opens a 4-step first-run wizard: it downloads the CPU-only
 Vosk runtime and small English model (~54 MB, verified by SHA-256), checks
 your default microphone and its privacy permission, explains the shortcut,
 and lets you say **click save** against a built-in simulation that changes
@@ -71,8 +72,9 @@ on a live window they do not (see [Status](#status)).
 
 Afterwards, hold **Ctrl+Alt+Space** from any app to speak. Reopen the wizard
 with **Setup guide & voice...** in the notification area menu or
-`zipline-tray.exe --setup`. To remove Zipline, quit the tray app from that
-menu, then uninstall it in **Settings → Apps**.
+`zipline-tray.exe --setup`. To remove Zipline, uninstall it in **Settings →
+Apps**; it closes the tray and asks whether to delete the voice model and
+settings too.
 
 ## Run and check
 
@@ -101,7 +103,7 @@ there, and `zipline-tray` only prints that it requires Windows.
 | `windows-tasks` | Windows | The live suite below passed. |
 | `voice-capture-probe` | Windows | Only that the probe ran. It reports whether a tone played on the runner reaches Zipline's microphone. It is not a voice test. |
 | `windows-voice` | Windows | Ten clips played through a virtual audio cable were captured by Zipline's microphone code and transcribed by Vosk, and the clean "Click Save" clip produced the right action on a simulated button. Runs only when the probe finds working capture; otherwise GitHub shows it as **skipped**, which is not a pass. |
-| `windows-installer` | Windows | The installer builds, installs silently and uninstalls. The tray is never started. |
+| `windows-installer` | Windows | The installer builds and installs silently; the installed tray starts from the Start with Windows entry and is still running with its notification icon after 5 s; uninstalling stops it and removes the program files, Start menu entry, Start with Windows entry and Apps entry, and with `/PURGEDATA` the voice model, settings and saved sign-ins. Nothing checks the installer's windows or the icon by eye. |
 
 The voice job has no skip mode: when it runs it captures audio or fails. It
 does not cover the tray, the shortcut, a physical microphone or a live app,
