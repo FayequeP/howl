@@ -44,8 +44,8 @@ impl Desktop {
                 }
                 .expect("create a native test window")
             };
-            let previous = create(w!("Zipline lease return window"), 100);
             let target = create(w!("Zipline input target"), 440);
+            let previous = create(w!("Zipline lease return window"), 100);
             unsafe {
                 CreateWindowExW(
                     WINDOW_EX_STYLE(0),
@@ -68,6 +68,17 @@ impl Desktop {
             while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
                 if msg.message == WM_APP {
                     break;
+                }
+                if msg.message == WM_APP + 1 {
+                    unsafe {
+                        let unlock = [
+                            key(VK_MENU, 0, KEYBD_EVENT_FLAGS(0)),
+                            key(VK_MENU, 0, KEYEVENTF_KEYUP),
+                        ];
+                        let _ = SendInput(&unlock, size_of::<INPUT>() as i32);
+                        let _ = SetForegroundWindow(previous);
+                    }
+                    continue;
                 }
                 unsafe {
                     let _ = TranslateMessage(&msg);
@@ -97,6 +108,7 @@ impl Drop for Desktop {
     }
 }
 
+#[track_caller]
 fn expect_foreground(window: HWND) {
     let start = Instant::now();
     while unsafe { GetForegroundWindow() } != window && start.elapsed() < Duration::from_secs(1) {
@@ -109,7 +121,13 @@ fn expect_foreground(window: HWND) {
 #[ignore = "requires an unlocked Windows desktop that grants foreground activation"]
 fn send_input_requires_a_live_lease_and_produces_native_evidence() {
     let desktop = Desktop::open();
-    assert!(unsafe { SetForegroundWindow(desktop.previous) }.as_bool());
+    let start = Instant::now();
+    while unsafe { GetForegroundWindow() } != desktop.previous
+        && start.elapsed() < Duration::from_secs(2)
+    {
+        unsafe { PostMessageW(Some(desktop.previous), WM_APP + 1, WPARAM(0), LPARAM(0)) }.unwrap();
+        thread::sleep(Duration::from_millis(100));
+    }
     expect_foreground(desktop.previous);
     let (mut reader, mut events, executor) = NativeUi::for_window(desktop.target).unwrap();
     let editor = reader
