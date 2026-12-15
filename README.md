@@ -12,17 +12,19 @@ On 64-bit Windows 10 or 11, download and extract the
 `zipline-windows-x64-installer` artifact from a successful **CI** push run on
 the `main` branch in GitHub **Actions**. Do not use artifacts from pull-request
 runs. Run `Zipline-<version>-windows-x64-setup.exe`. Setup installs Zipline for
-the current user without administrator rights and adds **Zipline** to the Start
-menu.
+the current user without administrator rights and adds **Zipline** (CLI) and
+**Zipline Tray** to the Start menu.
 
 The installer is unsigned. If SmartScreen warns you, verify that the file came
 from this repository's `main` branch CI before choosing **More info → Run
 anyway**, if offered.
 
-Zipline is a command-line demo. To pass a command, open a terminal and run
+Choose **Zipline Tray** to launch the tray app, then press **Ctrl+Alt+Space**
+or use the notification area icon to open the command bar. To try the CLI, run
 `"%LOCALAPPDATA%\Programs\Zipline\zipline.exe" click save` from Command Prompt
 (use the chosen install path if you changed it during setup).
-To remove Zipline, search for it in **Settings → Apps** and select **Uninstall**.
+To remove Zipline, quit the tray app from its notification area menu, then
+search for Zipline in **Settings → Apps** and select **Uninstall**.
 
 ## Run and check
 
@@ -62,6 +64,19 @@ Notepad window in the foreground. It leaves Notepad open without saving.
 `Unknown` means the UIA provider did not report matching evidence before the
 timeout, even if the change is visible. Notepad versions that redirect launches
 to a different process are not supported by this demo.
+
+Run the live task suite on an unlocked, English-language Windows desktop with
+Google Chrome installed. The tests use temporary files and a fresh browser
+profile; the form is served over loopback. Leave the desktop idle while they run.
+
+```sh
+cargo test --locked --test windows_tasks -- --ignored --test-threads=1 --nocapture
+```
+
+The suite checks Notepad's saved text, Calculator's UI Automation display,
+Explorer's new directory on disk, and the browser's submitted form values.
+The Windows CI job runs these tests serially and uploads `windows-tasks-log`,
+including on failure.
 
 Run the offline fixture benchmark with `cargo run --release --locked --bin
 zipline-bench -- --iterations 20`. Use `--format json` for individual step
