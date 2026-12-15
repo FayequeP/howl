@@ -13,6 +13,7 @@ use contract::{CommandResolver, Resolution};
 /// - `click|press|invoke|tap|open|choose <name>`, or a bare common button word (`save`, `ok`, ...)
 /// - `type|enter|write|input <text> in|into <field>`, `set <field> to <text>`,
 ///   `clear <field>`, and `type <text>` when exactly one edit field is present
+///   (quote text that contains ` in `/` into `)
 /// - `toggle <checkbox>`
 /// - `select <name>`
 /// - `scroll up|down [<n> [lines]] in <name>`
