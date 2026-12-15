@@ -1,4 +1,4 @@
-use std::{process::Command, time::Duration};
+use std::{env, fs, path::PathBuf, process::Command, time::Duration};
 use zipline::{
     actions::{
         FixtureExecutor,
@@ -10,8 +10,8 @@ use zipline::{
     },
     core::contract::{Engine, StepOutcome},
     safety::{
-        FixedPolicy,
-        contract::{Impact, Proposal},
+        AuditedPolicy, FixedPolicy,
+        contract::{Decision, Impact, Proposal, SafetyGate},
     },
     uia::{
         FixtureEventSink, FixtureUi,
@@ -28,6 +28,22 @@ const SAVE_INVOKED: UiEvent = UiEvent {
     kind: ChangeKind::Invoked,
 };
 const TIMEOUT: Duration = Duration::from_secs(1);
+
+struct TestDirectory(PathBuf);
+
+impl TestDirectory {
+    fn new(name: &str) -> Self {
+        let path = env::temp_dir().join(format!("zipline-{name}-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TestDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 fn save_snapshot() -> Snapshot {
     Snapshot {
@@ -103,8 +119,10 @@ impl CommandResolver for FixedProposal {
 
 #[test]
 fn demo_verifies_the_fixture_end_to_end() {
+    let dir = TestDirectory::new("demo");
     let output = Command::new(env!("CARGO_BIN_EXE_zipline"))
         .args(["click", "save"])
+        .current_dir(&dir.0)
         .output()
         .unwrap();
 
@@ -112,6 +130,98 @@ fn demo_verifies_the_fixture_end_to_end() {
     assert_eq!(
         String::from_utf8(output.stdout).unwrap().trim(),
         "Verified: invoked Save (simulated; no desktop changes).",
+    );
+    let log = fs::read_to_string(dir.0.join("zipline-audit.log")).unwrap();
+    assert!(log.ends_with("snapshot=1 target=1 operation=invoke impact=Routine decision=Allow\n"));
+}
+
+#[test]
+fn audited_gate_stops_sensitive_dispatch_and_appends_metadata_only() {
+    let dir = TestDirectory::new("safety");
+    let path = dir.0.join("audit.log");
+    let gate = AuditedPolicy::open(&path).unwrap();
+    let cases = [
+        ("Send message", Impact::Send, "Confirm(Send)"),
+        ("Delete file", Impact::Delete, "Confirm(Delete)"),
+        ("Pay now", Impact::Pay, "Confirm(Pay)"),
+        ("Allow access", Impact::Permissions, "Confirm(Permissions)"),
+        ("Install update", Impact::Install, "Confirm(Install)"),
+        ("User Account Control", Impact::AdminOrUac, "Block"),
+    ];
+    for (name, impact, _) in cases {
+        let mut snapshot = save_snapshot();
+        snapshot.elements[0].name = name.into();
+        let outcome = Engine {
+            reader: &mut FixtureUi::new(snapshot, []),
+            events: &mut FixtureUi::default(),
+            commands: &Grammar,
+            safety: &gate,
+            actions: &mut NeverExecute,
+            verifier: &mut EventVerifier,
+        }
+        .run_step(&format!("click {name}"), TIMEOUT);
+        assert_eq!(
+            outcome,
+            if impact == Impact::AdminOrUac {
+                StepOutcome::Blocked
+            } else {
+                StepOutcome::NeedsConfirmation(impact)
+            }
+        );
+    }
+    drop(gate);
+
+    let gate = AuditedPolicy::open(&path).unwrap();
+    assert_eq!(
+        gate.assess(&Proposal {
+            action: Action {
+                target: SAVE,
+                operation: Operation::SetValue("private\ntext".into()),
+            },
+            impact: Impact::Unknown,
+        }),
+        Decision::Confirm(Impact::Unknown),
+    );
+    let log = fs::read_to_string(&path).unwrap();
+    let mut entries = log.lines().map(|line| {
+        let (time, metadata) = line.split_once(' ').unwrap();
+        assert!(
+            time.strip_prefix("unix_ms=")
+                .unwrap()
+                .parse::<u128>()
+                .unwrap()
+                > 0
+        );
+        metadata
+    });
+    for (_, impact, decision) in cases {
+        assert_eq!(
+            entries.next().unwrap(),
+            format!("snapshot=1 target=1 operation=invoke impact={impact:?} decision={decision}")
+        );
+    }
+    assert_eq!(
+        entries.next(),
+        Some("snapshot=1 target=1 operation=set_value impact=Unknown decision=Confirm(Unknown)")
+    );
+    assert_eq!(entries.next(), None);
+}
+
+#[test]
+fn demo_refuses_to_run_when_audit_log_cannot_be_opened() {
+    let dir = TestDirectory::new("demo-audit-blocked");
+    fs::create_dir(dir.0.join("zipline-audit.log")).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_zipline"))
+        .args(["click", "save"])
+        .current_dir(&dir.0)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .starts_with("Demo blocked:")
     );
 }
 
