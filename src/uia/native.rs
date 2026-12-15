@@ -41,9 +41,10 @@ type RuntimeId = Vec<i32>;
 type EventIndex = Arc<Mutex<HashMap<RuntimeId, ElementRef>>>;
 type InputWatch = Arc<Mutex<Option<InputEvidence>>>;
 
+#[derive(Clone)]
 struct InputEvidence {
     expected: UiEvent,
-    value: Option<Vec<u16>>,
+    value: Option<Arc<[u16]>>,
     send: SyncSender<()>,
 }
 
@@ -178,7 +179,7 @@ impl Session {
         let (send, receive) = mpsc::sync_channel(1);
         *self.input.lock().unwrap() = Some(InputEvidence {
             expected,
-            value,
+            value: value.map(Arc::from),
             send,
         });
         receive
@@ -376,37 +377,61 @@ impl Events {
         let Ok(id) = cached_runtime_id(sender) else {
             return;
         };
-        let Ok(index) = self.index.lock() else { return };
-        if let Some(source) = index.get(&id) {
-            let event = UiEvent {
-                source: *source,
-                kind,
+        let watch = {
+            let Ok(index) = self.index.lock() else { return };
+            let Some(&source) = index.get(&id) else {
+                return;
             };
+            let event = UiEvent { source, kind };
             let _ = self.send.try_send(event);
-            if let Ok(watch) = self.input.lock()
-                && let Some(watch) = &*watch
-                && watch.expected == event
-                && watch.value.as_deref().is_none_or(|expected| {
-                    value == Some(expected)
-                        || (value.is_none() && cached_value_matches(sender, expected))
-                })
-            {
-                let _ = watch.send.try_send(());
-            }
+            self.input.lock().ok().and_then(|watch| {
+                watch
+                    .as_ref()
+                    .filter(|watch| watch.expected == event)
+                    .cloned()
+            })
+        };
+        if let Some(watch) = watch
+            && watch.value.as_deref().is_none_or(|expected| match value {
+                Some(value) => value == expected,
+                None => cached_value_matches(sender, expected)
+                    .unwrap_or_else(|| document_text_matches(sender, expected)),
+            })
+        {
+            let _ = watch.send.try_send(());
         }
     }
 }
 
-fn cached_value_matches(sender: &IUIAutomationElement, expected: &[u16]) -> bool {
-    let Ok(mut value) = (unsafe { sender.GetCachedPropertyValue(UIA_ValueValuePropertyId) }) else {
-        return false;
-    };
+fn cached_value_matches(sender: &IUIAutomationElement, expected: &[u16]) -> Option<bool> {
+    let mut value =
+        unsafe { sender.GetCachedPropertyValueEx(UIA_ValueValuePropertyId, true) }.ok()?;
     let stored = unsafe { &*value.Anonymous.Anonymous };
-    let matches = stored.vt == VT_BSTR && unsafe { &stored.Anonymous.bstrVal[..] } == expected;
+    let matches =
+        (stored.vt == VT_BSTR).then(|| unsafe { &stored.Anonymous.bstrVal[..] } == expected);
     unsafe {
         let _ = VariantClear(&mut value);
     }
     matches
+}
+
+fn document_text_matches(sender: &IUIAutomationElement, expected: &[u16]) -> bool {
+    let limit = i32::try_from(expected.len().saturating_add(1)).unwrap_or(i32::MAX);
+    unsafe {
+        sender
+            .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+            .and_then(|pattern| pattern.DocumentRange())
+            .and_then(|range| range.GetText(limit))
+    }
+    .is_ok_and(|text| &text[..] == expected)
+}
+
+#[cfg(test)]
+pub(crate) fn assert_document_text(element: &IUIAutomationElement, text: &str) {
+    let mut value: Vec<_> = text.encode_utf16().collect();
+    assert!(document_text_matches(element, &value));
+    value.pop();
+    assert!(!document_text_matches(element, &value));
 }
 
 #[allow(non_snake_case)]
