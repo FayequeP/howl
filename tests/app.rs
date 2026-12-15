@@ -928,7 +928,10 @@ fn spoken_skill_replay_passes_parameters_and_does_not_guess() {
          skill\tquick-save\nact\tbutton\tSave\tinvoke\n\
          skill\tsave\nact\tbutton\tSend\tinvoke\n\
          skill\tsave_with_timestamp\nact\tbutton\tSave\tinvoke\n\
-         skill\tsave_with_details\nappend-param\tedit\tName\tnote_as_written\nappend-param\tedit\tName\tnote_with_context\n",
+         skill\tsave_with_details\nappend-param\tedit\tName\tnote_as_written\nappend-param\tedit\tName\tnote_with_context\n\
+         skill\tfill_form_with_first_name_as_ambiguous\nact\tbutton\tSave\tinvoke\n\
+         skill\tfill_form_with_first_name_as_jordan\nappend-param\tedit\tName\textra\n\
+         skill\toverlap\nappend-param\tedit\tName\tnote\nappend-param\tedit\tName\tnote_as_written\n",
     )
     .unwrap();
     let snapshot = form_snapshot();
@@ -951,46 +954,83 @@ fn spoken_skill_replay_passes_parameters_and_does_not_guess() {
         Route::BackgroundOnly,
         Duration::from_secs(1),
     );
-    let mut io = ScriptedIo::new(Vec::<&str>::new(), []);
-
-    let _ = session.run_spoken_request("Run skill quick save", &mut io);
-    let _ = session.run_spoken_request("Run skill fill form", &mut io);
-    assert!(actions.borrow().is_empty());
-    assert!(io.stderr[0].contains("More than one saved skill"));
-    assert!(io.stderr[1].contains("Unresolved"));
-
-    assert_eq!(
-        session.run_spoken_request("Run skill fill form with first name as Alex Smith", &mut io),
-        std::process::ExitCode::SUCCESS
-    );
-    assert!(matches!(
-        &actions.borrow()[..],
-        [Action { operation: Operation::Append(value), .. }] if value == "Alex Smith"
-    ));
-    assert_eq!(io.stdout, ["Skill 'fill_form' completed."]);
-
-    actions.borrow_mut().clear();
-    assert_eq!(
-        session.run_spoken_request("Run skill save with timestamp", &mut io),
-        std::process::ExitCode::SUCCESS
-    );
-    assert_eq!(&io.stdout[1..], ["Skill 'save_with_timestamp' completed."]);
-    assert_eq!(actions.borrow().len(), 1);
-
-    actions.borrow_mut().clear();
-    assert_eq!(
-        session.run_spoken_request(
-            "Run skill save with details with note as written as Alex Smith with note with context as Casey",
-            &mut io,
+    enum Expected<'a> {
+        Replay(&'a str, Vec<Operation>),
+        NoReplay(&'a str),
+    }
+    use Expected::{NoReplay, Replay};
+    let append = |text: &str| Operation::Append(text.into());
+    let cases = [
+        ("quick save", NoReplay("Can you rephrase")),
+        ("fill form", NoReplay("No matching skill.")),
+        (
+            "fill form with first name as Alex Smith",
+            Replay("fill_form", vec![append("Alex Smith")]),
         ),
-        std::process::ExitCode::SUCCESS
-    );
-    assert!(matches!(
-        &actions.borrow()[..],
-        [Action { operation: Operation::Append(first), .. }, Action { operation: Operation::Append(second), .. }]
-            if first == "Alex Smith" && second == "Casey"
-    ));
-    assert_eq!(&io.stdout[2..], ["Skill 'save_with_details' completed."]);
+        (
+            "save with timestamp",
+            Replay("save_with_timestamp", vec![Operation::Invoke]),
+        ),
+        (
+            "save with details with note as written as Alex Smith with note with context as Casey",
+            Replay(
+                "save_with_details",
+                vec![append("Alex Smith"), append("Casey")],
+            ),
+        ),
+        (
+            "fill form with first name as ambiguous",
+            NoReplay("Can you rephrase"),
+        ),
+        (
+            "fill form with first name as jordan",
+            Replay("fill_form", vec![append("jordan")]),
+        ),
+        (
+            "overlap with note as written as with note as written as Casey",
+            Replay("overlap", vec![append("written as"), append("Casey")]),
+        ),
+        (
+            "overlap with note as written as Alex with note as written as Casey",
+            NoReplay("Can you rephrase"),
+        ),
+        (
+            "fill form with first name as Alex with first name as Casey",
+            Replay("fill_form", vec![append("Alex with first name as Casey")]),
+        ),
+    ];
+    for (request, expected) in cases {
+        let mut io = ScriptedIo::new(Vec::<&str>::new(), []);
+        actions.borrow_mut().clear();
+        let exit = session.run_spoken_request(&format!("Run skill {request}"), &mut io);
+        match expected {
+            Replay(skill, operations) => {
+                assert_eq!(exit, std::process::ExitCode::SUCCESS, "{request}");
+                assert_eq!(
+                    io.stdout,
+                    [format!("Skill '{skill}' completed.")],
+                    "{request}"
+                );
+                assert_eq!(
+                    actions
+                        .borrow()
+                        .iter()
+                        .map(|action| &action.operation)
+                        .collect::<Vec<_>>(),
+                    operations.iter().collect::<Vec<_>>(),
+                    "{request}"
+                );
+            }
+            NoReplay(message) => {
+                assert!(
+                    io.stderr.iter().any(|line| line.contains(message)),
+                    "{request}: {:?}",
+                    io.stderr
+                );
+                assert!(actions.borrow().is_empty(), "{request}");
+            }
+        }
+    }
 }
 
 #[test]
