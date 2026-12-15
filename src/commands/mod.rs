@@ -441,6 +441,12 @@ pub(crate) fn named_impact(name: &str) -> Impact {
             &[
                 "install",
                 "uninstall",
+                "installer",
+                "installers",
+                "add extension",
+                "add extensions",
+                "add to chrome",
+                "add to edge",
                 "setup",
                 "set up",
                 "update now",
@@ -458,6 +464,10 @@ pub(crate) fn named_impact(name: &str) -> Impact {
                 "order",
                 "subscribe",
                 "donate",
+                "payment",
+                "payments",
+                "membership",
+                "memberships",
             ],
         ),
         (
@@ -473,6 +483,8 @@ pub(crate) fn named_impact(name: &str) -> Impact {
                 "reset",
                 "overwrite",
                 "get rid of",
+                "replace the file",
+                "replace the files",
             ],
         ),
         (
@@ -495,19 +507,36 @@ pub(crate) fn named_impact(name: &str) -> Impact {
                 "allow",
                 "grant",
                 "permission",
+                "permissions",
                 "authorize",
                 "accept",
                 "trust",
                 "sign in",
+                "account type",
+                "account types",
+                "camera access",
+                "microphone access",
+                "access your camera",
+                "access your microphone",
+                "access to your camera",
+                "access to your microphone",
             ],
         ),
     ];
+    const WHOLE_NAMES: &[(Impact, &[&str])] = &[(Impact::Install, &["get"])];
     let name = normalize_name(name);
     let words: Vec<&str> = name
         .split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
         .collect();
-    let phrase = format!(" {} ", words.join(" "));
+    let joined = words.join(" ");
+    if let Some(&(impact, _)) = WHOLE_NAMES
+        .iter()
+        .find(|(_, names)| names.contains(&joined.as_str()))
+    {
+        return impact;
+    }
+    let phrase = format!(" {joined} ");
     for (impact, keywords) in RULES {
         if keywords
             .iter()

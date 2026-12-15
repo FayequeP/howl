@@ -328,3 +328,156 @@ fn decodes_vosk_sample_offline() {
     assert!(partials.iter().any(|text| !text.is_empty()));
     assert!(result.starts_with("one zero zero zero one"), "{result}");
 }
+
+mod spoken_confirmation {
+    use zipline::voice::{
+        confirm::{SpokenAnswer, answer_from, hear_answer, spoken_answer},
+        contract::{VoiceInput, VoiceUnavailable},
+    };
+
+    #[test]
+    fn a_clear_yes_approves() {
+        for transcript in [
+            "yes",
+            "Yes.",
+            "YES!",
+            "yeah",
+            "yep",
+            "go ahead",
+            "Go ahead.",
+            "do it",
+            "confirm",
+            "yes please",
+            "please do it",
+            "yeah, go ahead",
+            "yes yes",
+            "  yes  ",
+        ] {
+            assert_eq!(
+                spoken_answer(transcript),
+                SpokenAnswer::Yes,
+                "{transcript:?}"
+            );
+            assert!(spoken_answer(transcript).approves());
+        }
+    }
+
+    #[test]
+    fn mixed_answers_are_no() {
+        for transcript in [
+            "yes, no wait",
+            "yes no",
+            "no yes",
+            "yeah no",
+            "go ahead, actually stop",
+            "do it, wait",
+            "yes but not now",
+            "confirm cancel",
+        ] {
+            assert_eq!(
+                spoken_answer(transcript),
+                SpokenAnswer::No,
+                "{transcript:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn silence_and_unclear_speech_are_no() {
+        for transcript in [
+            "",
+            "   ",
+            ".",
+            "please",
+            "[unk]",
+            "yes [unk]",
+            "uh yes",
+            "um",
+            "yes?",
+            "do it?",
+            "no",
+            "nope",
+            "don't",
+            "don't do it",
+            "do not do it",
+            "not yet",
+            "yesterday",
+            "eyes",
+            "go",
+            "ahead",
+            "do",
+            "it",
+            "sure",
+            "okay",
+            "open notepad",
+            "send it",
+            "I guess",
+            "maybe",
+            "do it later",
+            "confirmation",
+        ] {
+            assert_eq!(
+                spoken_answer(transcript),
+                SpokenAnswer::No,
+                "{transcript:?}"
+            );
+            assert!(!spoken_answer(transcript).approves());
+        }
+    }
+
+    #[test]
+    fn a_missing_transcript_or_voice_is_no() {
+        assert_eq!(answer_from(Ok(None)), SpokenAnswer::No);
+        assert_eq!(answer_from(Err(VoiceUnavailable)), SpokenAnswer::No);
+        assert_eq!(answer_from(Ok(Some(String::new()))), SpokenAnswer::No);
+        assert_eq!(answer_from(Ok(Some("go ahead".into()))), SpokenAnswer::Yes);
+    }
+
+    struct Heard {
+        partial: Option<String>,
+        last: Result<Option<String>, VoiceUnavailable>,
+    }
+
+    impl VoiceInput for Heard {
+        fn press_to_talk(&mut self) -> Result<(), VoiceUnavailable> {
+            Ok(())
+        }
+
+        fn poll_partial(&mut self) -> Result<Option<String>, VoiceUnavailable> {
+            Ok(self.partial.take())
+        }
+
+        fn release_and_transcribe(&mut self) -> Result<Option<String>, VoiceUnavailable> {
+            std::mem::replace(&mut self.last, Ok(None))
+        }
+    }
+
+    #[test]
+    fn only_the_final_transcript_answers() {
+        let mut voice = Heard {
+            partial: Some("yes".into()),
+            last: Ok(Some("yes, no wait".into())),
+        };
+        voice.press_to_talk().unwrap();
+        assert_eq!(voice.poll_partial().unwrap().as_deref(), Some("yes"));
+        assert_eq!(hear_answer(&mut voice), SpokenAnswer::No);
+
+        let mut silent = Heard {
+            partial: Some("yes".into()),
+            last: Ok(None),
+        };
+        assert_eq!(hear_answer(&mut silent), SpokenAnswer::No);
+
+        let mut broken = Heard {
+            partial: None,
+            last: Err(VoiceUnavailable),
+        };
+        assert_eq!(hear_answer(&mut broken), SpokenAnswer::No);
+
+        let mut clear = Heard {
+            partial: None,
+            last: Ok(Some("Yeah, do it.".into())),
+        };
+        assert_eq!(hear_answer(&mut clear), SpokenAnswer::Yes);
+    }
+}
