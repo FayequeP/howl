@@ -239,7 +239,7 @@ fn leading_quote(text: &str) -> Option<(&str, &str)> {
 
 fn unquote(text: &str) -> &str {
     match leading_quote(text) {
-        Some((inner, "")) => inner,
+        Some((inner, rest)) if rest.trim_end_matches(SENTENCE_END).is_empty() => inner,
         _ => text,
     }
 }
