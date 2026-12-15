@@ -117,6 +117,12 @@ uses the same speech resolver and safety checks as console push-to-talk.
 When stdin and stdout are interactive terminals, Zipline prompts for approval
 before running a sensitive action. Redirected input cannot approve an action.
 
+To replay a saved skill, say “run skill quick save” for a skill named
+`quick_save`. Select the skill file with `--skills <PATH>` if needed. Say
+“run skill fill form with user as Alex” to supply a parameter; repeat
+“with <parameter> as <value>” for each value. Say the replay request on its
+own, and rephrase parameter values that contain the reserved word “with”.
+
 ## CPU benchmark
 
 Windows Server 2022, Intel Xeon Platinum 8559C, CPU only. We fed the same

@@ -233,10 +233,12 @@ fn listen_for_voice(
             file,
             || {
                 let open = Vosk::load(dll, model)?;
+                let mut phrases = vocabulary(snapshot);
+                phrases.extend(["run", "skill", "with", "as"].map(str::to_owned));
                 Ok(PhraseBiased::new(
-                    open.with_phrases(&vocabulary(snapshot))?,
+                    open.with_phrases(&phrases)?,
                     open,
-                    is_dictation,
+                    |text| is_dictation(text) || session::spoken_skill_request(text).is_some(),
                 ))
             },
             on_partial,
