@@ -195,15 +195,24 @@ fn split_verb(command: &str) -> Option<(&str, &str)> {
 }
 
 /// Every way to split `text` at one of `keywords` (case-insensitive, overlapping matches
-/// included). Callers keep only splits whose target exists, so names and values may
+/// included), except inside a `"..."` pair or after a leading quoted segment's first
+/// keyword. Callers keep only splits whose target exists, so names and values may
 /// themselves contain a keyword.
 fn splits<'a>(text: &'a str, keywords: &[&str]) -> Vec<(&'a str, &'a str)> {
     let lower = text.to_ascii_lowercase();
+    let quoted_head = leading_quote(text).is_some();
+    let odd_quotes = |part: &str| !part.matches('"').count().is_multiple_of(2);
     let mut splits = Vec::new();
     for index in 0..lower.len() {
         for keyword in keywords {
-            if lower.as_bytes()[index..].starts_with(keyword.as_bytes()) {
-                splits.push((text[..index].trim(), text[index + keyword.len()..].trim()));
+            if !lower.as_bytes()[index..].starts_with(keyword.as_bytes()) {
+                continue;
+            }
+            let (head, tail) = (text[..index].trim(), text[index + keyword.len()..].trim());
+            let inside_quotes = odd_quotes(head) && odd_quotes(tail);
+            let splits_after_head = quoted_head && unquote(head) == head;
+            if !inside_quotes && !splits_after_head {
+                splits.push((head, tail));
             }
         }
     }
@@ -331,7 +340,7 @@ fn set_value(snapshot: &Snapshot, field: &str, text: &str) -> Resolution {
 
 fn resolve_type(snapshot: &Snapshot, rest: &str) -> Resolution {
     let destinations = splits(rest, &[" into ", " in "]);
-    if unquote(rest) == rest && !destinations.is_empty() {
+    if !destinations.is_empty() {
         return one_of(
             destinations
                 .into_iter()
