@@ -13,6 +13,7 @@ use std::{
 };
 use zipline::{
     actions::contract::Operation,
+    commands::speech::is_dictation,
     core::contract::{Report, StepOutcome},
     verification::contract::Verification,
 };
@@ -22,10 +23,18 @@ pub const HEADER: &str = "Zipline activity log. Text only: no screenshots, and t
 pub const HIDDEN_TEXT: &str = "[typed text hidden]";
 /// Shown in place of an instruction that may hold typed text Zipline could not pick out.
 pub const HIDDEN_INSTRUCTION: &str = "[instruction hidden: it may contain typed text]";
-/// Words that introduce text to type. An instruction that uses one but resolved to no
-/// typing action is hidden, since the text in it cannot be told apart.
+/// Shown in place of an instruction Zipline did not understand. Any text in it, a
+/// password or a search included, cannot be told apart from the rest, so none is kept.
+pub const NOT_UNDERSTOOD: &str = "[instruction not understood: not logged]";
+/// Words that introduce text to type, or a sign-in that carries a secret. An instruction
+/// that resolved to a click or other action without typing is still hidden when it uses
+/// one, since the text in it cannot be told apart.
 const TYPING_WORDS: &[&str] = &[
     "type",
+    "typed",
+    "types",
+    "typing",
+    "ty",
     "enter",
     "write",
     "input",
@@ -35,12 +44,20 @@ const TYPING_WORDS: &[&str] = &[
     "add",
     "append",
     "set",
+    "key",
+    "dictate",
     "password",
     "passcode",
     "passphrase",
     "pin",
     "secret",
+    "login",
+    "logon",
+    "signin",
+    "credentials",
 ];
+/// Two-word sign-in phrases, such as "log in as ... with ...".
+const SIGN_IN: &[(&str, &str)] = &[("log", "in"), ("log", "on"), ("sign", "in")];
 const FIELD_LIMIT: usize = 160;
 /// When the file grows past this, the oldest half is dropped.
 const MAX_BYTES: u64 = 512 * 1024;
@@ -141,7 +158,8 @@ pub fn instruction_text(clause: &str, operation: Option<&Operation>) -> String {
             hide(clause, value.trim()).unwrap_or_else(|| HIDDEN_INSTRUCTION.to_string())
         }
         Some(_) => clause.to_string(),
-        None if operation.is_none() && mentions_typing(clause) => HIDDEN_INSTRUCTION.to_string(),
+        None if operation.is_none() => NOT_UNDERSTOOD.to_string(),
+        None if is_dictation(clause) || mentions_typing(clause) => HIDDEN_INSTRUCTION.to_string(),
         None => clause.to_string(),
     }
 }
@@ -156,11 +174,21 @@ fn typed_text(operation: &Operation) -> Option<&str> {
 }
 
 fn mentions_typing(clause: &str) -> bool {
-    clause.split(|c: char| !c.is_alphanumeric()).any(|word| {
+    let words: Vec<&str> = clause
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let typing = |word: &&str| {
         TYPING_WORDS
             .iter()
             .any(|typing| word.eq_ignore_ascii_case(typing))
-    })
+    };
+    let signs_in = |pair: &[&str]| {
+        SIGN_IN
+            .iter()
+            .any(|(a, b)| pair[0].eq_ignore_ascii_case(a) && pair[1].eq_ignore_ascii_case(b))
+    };
+    words.iter().any(typing) || words.windows(2).any(signs_in)
 }
 
 /// Replace every case-insensitive occurrence of `value` in `clause`; `None` when it
@@ -367,9 +395,12 @@ fn trim(path: &Path) -> io::Result<()> {
         .strip_prefix(HEADER)
         .unwrap_or(&text)
         .trim_start_matches('\n');
+    // A newline byte is never part of a multi-byte character, so cutting just after one
+    // keeps every line whole and valid UTF-8.
     let keep_from = body.len() / 2;
-    let start = body[keep_from..]
-        .find('\n')
+    let start = body.as_bytes()[keep_from..]
+        .iter()
+        .position(|&byte| byte == b'\n')
         .map_or(body.len(), |offset| keep_from + offset + 1);
     let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
     let result = fs::write(&temporary, format!("{HEADER}\n{}", &body[start..]))
@@ -486,6 +517,7 @@ mod tests {
         assert!(text.contains("type [typed text hidden] into the password box"));
         assert!(text.contains("action: type 21 characters (text not logged)"));
         assert!(text.contains(HIDDEN_INSTRUCTION));
+        assert!(text.contains(NOT_UNDERSTOOD));
         assert!(text.contains("no answer in 30 s, counted as no"));
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
@@ -525,6 +557,42 @@ mod tests {
         );
     }
 
+    /// Every way the grammar dictates text, and a sign-in, as an instruction that was not
+    /// understood and as one that resolved to an action with no typing.
+    #[test]
+    fn no_dictation_form_puts_its_text_in_the_log() {
+        let secret = "Tr0ub4dor";
+        let forms = [
+            format!("ty {secret}"),
+            format!("type {secret}"),
+            format!("search {secret}"),
+            format!("search for {secret}"),
+            format!("google {secret}"),
+            format!("look up {secret}"),
+            format!("typed {secret}"),
+            format!("types {secret} in the box"),
+            format!("key in {secret}"),
+            format!("enter {secret}"),
+            format!("write {secret}"),
+            format!("input {secret}"),
+            format!("paste {secret}"),
+            format!("set name to {secret}"),
+            format!("append {secret}"),
+            format!("log in as bob with {secret}"),
+            format!("sign in as bob with {secret}"),
+        ];
+        for form in &forms {
+            for operation in [None, Some(Operation::Invoke), Some(Operation::Select)] {
+                let logged = instruction_text(form, operation.as_ref());
+                assert!(
+                    !logged.to_lowercase().contains(&secret.to_lowercase()),
+                    "{form:?} with {operation:?} logged {logged:?}"
+                );
+            }
+        }
+        assert_eq!(instruction_text(&forms[0], None), NOT_UNDERSTOOD);
+    }
+
     #[test]
     fn an_instruction_with_no_typing_is_kept_as_is() {
         assert_eq!(
@@ -532,9 +600,10 @@ mod tests {
             "click Save"
         );
         assert_eq!(
-            instruction_text("open the file menu", None),
-            "open the file menu"
+            instruction_text("click Search", Some(&Operation::Invoke)),
+            "click Search"
         );
+        assert_eq!(instruction_text("open the file menu", None), NOT_UNDERSTOOD);
         assert_eq!(
             instruction_text(
                 "type Grüße into note",
@@ -569,6 +638,22 @@ mod tests {
         }
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.len() as u64 <= MAX_BYTES);
+        log.clear().unwrap();
+        // Three-byte characters, so the midpoint of the file falls inside one.
+        let wide = "नमस्ते ".repeat(FIELD_LIMIT / 7);
+        for index in 0..4_000 {
+            log.record(Entry::note(&format!("{index} {wide}")));
+        }
+        let wide_text = fs::read_to_string(&path).unwrap();
+        assert!(wide_text.len() as u64 <= MAX_BYTES);
+        assert!(wide_text.starts_with(HEADER));
+        assert!(
+            wide_text
+                .lines()
+                .skip(1)
+                .all(|line| line.contains("| result: "))
+        );
+        assert!(wide_text.contains("| result: 3999 नमस्ते"));
         assert!(text.starts_with(HEADER));
         assert!(text.contains("3999 "));
         assert!(!text.contains("| result: 0 x"));

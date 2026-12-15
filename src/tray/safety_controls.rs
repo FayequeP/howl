@@ -7,7 +7,10 @@ use crate::{
     shell::{Presenter, Preview},
 };
 use std::{
-    sync::atomic::{AtomicU8, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU8, AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -19,11 +22,15 @@ pub mod native;
 
 /// A confirmation box not answered within this time counts as no.
 pub const CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the outline and label stay up before an action runs, and again after
+/// Continue.
+pub const PREVIEW_DWELL: Duration = Duration::from_millis(1_000);
 /// Input this soon after a command starts acting is the end of the user's own request,
 /// such as letting go of the talk button, not a reach for the controls.
 pub const TOUCH_GRACE_MS: u32 = 400;
-/// After Continue, the hand that clicked it needs a moment to leave the mouse.
-pub const RESUME_GRACE_MS: u32 = 1_500;
+/// After Continue, the hand that clicked it settles for this long. It ends well before
+/// the re-shown action can run, so a fresh touch still pauses that action.
+pub const RESUME_GRACE_MS: u32 = 300;
 /// The pointer must move this far, in pixels, before it counts as the user's hand.
 pub const TOUCH_DISTANCE: i32 = 16;
 /// The Stop bar's text while a command is paused, and the overlay label's.
@@ -31,11 +38,15 @@ pub const PAUSED_TEXT: &str = "Paused: you used the mouse or keyboard.";
 pub const PAUSED_HINT: &str = "Paused. Continue or Stop?";
 pub const WORKING_TEXT: &str = "Working. Esc twice also stops.";
 
-/// What a running command shares with the window thread: whether it is paused, and the
-/// log it writes each step to.
+/// What a running command shares with the window thread: whether it is paused or
+/// stopped, and the log it writes each step to.
 pub struct TaskControls {
     pub pause: PauseLatch,
     pub log: ActivityLog,
+    /// Every request with an id up to this one is stopped before its next action.
+    pub stopped_through: Arc<AtomicU64>,
+    /// The id of the request the window thread last started.
+    pub active: AtomicU64,
 }
 
 impl TaskControls {
@@ -43,7 +54,21 @@ impl TaskControls {
         Self {
             pause: PauseLatch::default(),
             log,
+            stopped_through: Arc::new(AtomicU64::new(0)),
+            active: AtomicU64::new(0),
         }
+    }
+
+    /// Stop the request the window thread last started, from wherever the stop arrives,
+    /// even from inside a menu or message box.
+    pub fn request_stop(&self) {
+        self.stopped_through
+            .fetch_max(self.active.load(Ordering::SeqCst), Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub fn is_stopped(&self, id: u64) -> bool {
+        self.stopped_through.load(Ordering::SeqCst) >= id
     }
 }
 
@@ -198,10 +223,11 @@ impl InputWatch {
     }
 
     /// True when `input` at `at` milliseconds is the user touching the mouse or keyboard.
-    /// Injected input is Zipline's own (or another program's), and Esc belongs to the
-    /// double-Esc stop, so neither pauses.
-    pub fn touched(&mut self, input: Input, at: u32, injected: bool) -> bool {
-        if injected {
+    /// Input Zipline's action layer sent (`ours`) and Esc, which belongs to the double-Esc
+    /// stop, never pause. Input other programs inject on the user's behalf, such as the
+    /// On-Screen Keyboard or a remote-desktop tool, does.
+    pub fn touched(&mut self, input: Input, at: u32, ours: bool) -> bool {
+        if ours {
             return false;
         }
         let settling = at.wrapping_sub(self.armed_at) < self.grace;
@@ -244,11 +270,11 @@ pub enum MouseButton {
 pub struct HeldInputs(Vec<Held>);
 
 impl HeldInputs {
-    /// A key or button went down or up. Only injected downs are tracked; any up,
-    /// injected or the user's own, means it is no longer held.
-    pub fn observe(&mut self, held: Held, down: bool, injected: bool) {
+    /// A key or button went down or up. Only downs Zipline's action layer sent (`ours`)
+    /// are tracked; any up, from anyone, means it is no longer held.
+    pub fn observe(&mut self, held: Held, down: bool, ours: bool) {
         self.0.retain(|&known| known != held);
-        if down && injected {
+        if down && ours {
             self.0.push(held);
         }
     }
@@ -450,12 +476,31 @@ mod tests {
     }
 
     #[test]
-    fn the_click_on_continue_and_the_hand_leaving_the_mouse_do_not_pause_again() {
+    fn the_click_on_continue_does_not_pause_again_but_a_touch_before_the_action_does() {
+        assert!(u128::from(RESUME_GRACE_MS) < PREVIEW_DWELL.as_millis() / 2);
         let mut watch = InputWatch::after_continue(10_000, Some((700, 900)));
         assert!(!watch.touched(Input::MouseButton, 10_050, false));
-        assert!(!watch.touched(Input::MouseMove { x: 760, y: 860 }, 11_000, false));
-        assert!(!watch.touched(Input::MouseMove { x: 762, y: 860 }, 11_600, false));
-        assert!(watch.touched(Input::MouseMove { x: 800, y: 860 }, 11_700, false));
+        assert!(!watch.touched(Input::MouseMove { x: 740, y: 870 }, 10_200, false));
+        assert!(!watch.touched(Input::MouseMove { x: 742, y: 870 }, 10_500, false));
+        // The re-shown action runs at about +1000 ms; each of these comes before it.
+        for (input, at) in [
+            (Input::KeyDown(0x41), 10_800),
+            (Input::MouseButton, 10_900),
+            (Input::Wheel, 10_600),
+        ] {
+            assert!(watch.clone().touched(input, at, false), "{input:?} at {at}");
+        }
+        assert!(watch.touched(Input::MouseMove { x: 742, y: 900 }, 11_000, false));
+    }
+
+    #[test]
+    fn a_stop_from_anywhere_stops_the_request_last_started() {
+        let controls = TaskControls::new(ActivityLog::new(None));
+        controls.active.store(4, Ordering::SeqCst);
+        assert!(!controls.is_stopped(4));
+        controls.request_stop();
+        assert!(controls.is_stopped(3) && controls.is_stopped(4));
+        assert!(!controls.is_stopped(5), "a later request is not stopped");
     }
 
     #[test]
