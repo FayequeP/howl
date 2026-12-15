@@ -3,7 +3,7 @@ use std::{fs, path::Path};
 use zipline::bench::release_gates::{Config, Limits, run as benchmark};
 
 const USAGE: &str = "Usage: zipline-bench release-gates --vosk-dll PATH --vosk-model PATH --pcm PATH --last-spoken-sample N
-       [--iterations N] [--warmups N] [--dispatch-p95-us N] [--verified-p95-us N]
+       [--release-sample N] [--iterations N] [--warmups N] [--dispatch-p95-us N] [--verified-p95-us N]
        [--peak-working-set-bytes N] [--peak-private-bytes N] [--output PATH]";
 
 pub(super) fn run(args: impl Iterator<Item = String>) -> Result<bool, String> {
@@ -15,6 +15,7 @@ fn run_inner(mut args: impl Iterator<Item = String>) -> Result<bool, String> {
     let mut model = None;
     let mut pcm = None;
     let mut last_spoken_sample = None;
+    let mut release_sample = None;
     let mut output = None;
     let mut warmup_runs = 5;
     let mut runs = 50;
@@ -33,6 +34,7 @@ fn run_inner(mut args: impl Iterator<Item = String>) -> Result<bool, String> {
             "--vosk-model" => model = Some(value),
             "--pcm" => pcm = Some(value),
             "--last-spoken-sample" => last_spoken_sample = Some(positive(&value, &flag)?),
+            "--release-sample" => release_sample = Some(positive(&value, &flag)?),
             "--output" => output = Some(value),
             "--warmups" => warmup_runs = positive(&value, &flag)?,
             "--iterations" => runs = positive(&value, &flag)?,
@@ -54,6 +56,7 @@ fn run_inner(mut args: impl Iterator<Item = String>) -> Result<bool, String> {
         model: &required_path(model, "--vosk-model")?,
         pcm: &required_path(pcm, "--pcm")?,
         last_spoken_sample: last_spoken_sample.ok_or("Missing --last-spoken-sample")?,
+        release_sample,
         warmup_runs,
         runs,
         limits,

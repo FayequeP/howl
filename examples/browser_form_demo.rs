@@ -50,7 +50,7 @@ fn run(profile: PathBuf) -> io::Result<()> {
         .connect_agent_profile(Browser::Chrome)
         .map_err(problem)?;
     let initial = browser.current_url().map_err(problem)?;
-    browser.navigate(&base).map_err(problem)?;
+    browser.navigate(&base).map_err(io::Error::other)?;
     browser
         .wait_for_url_change(&initial, TIMEOUT)
         .ok_or_else(|| io::Error::other("form did not load"))?;

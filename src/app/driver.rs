@@ -1,4 +1,4 @@
-use super::cli::TargetSpec;
+use super::{cli::TargetSpec, session::sanitize_for_terminal};
 use crate::{
     actions::{
         FixtureExecutor,
@@ -212,9 +212,13 @@ impl UiDriver for BrowserTarget {
 
     fn navigate(&mut self, url: &str) -> Result<String, String> {
         let previous = self.browser.current_url().unwrap_or_default();
-        self.browser
-            .navigate(url)
-            .map_err(|_| format!("failed to navigate to {url}"))?;
+        self.browser.navigate(url).map_err(|error| {
+            format!(
+                "failed to navigate to {}: {}",
+                sanitize_for_terminal(url),
+                sanitize_for_terminal(&error.to_string())
+            )
+        })?;
         let same_url = previous.trim_end_matches('/') == url.trim_end_matches('/');
         let landed = if same_url {
             self.browser
