@@ -11,14 +11,17 @@ use crate::{
 };
 use std::{
     fs,
-    os::windows::ffi::OsStrExt,
+    os::windows::{ffi::OsStrExt, io::AsRawHandle},
     path::{Path, PathBuf},
     time::Duration,
 };
 use windows::{
     Win32::{
-        Foundation::HWND,
-        Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW},
+        Foundation::{HANDLE, HWND},
+        Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle, MOVEFILE_REPLACE_EXISTING,
+            MoveFileExW,
+        },
         System::Com::{
             CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance,
             CoInitializeEx, CoUninitialize,
@@ -126,6 +129,29 @@ impl Drop for ShellApartment {
 
 fn wide(value: &std::ffi::OsStr) -> Vec<u16> {
     value.encode_wide().chain([0]).collect()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct FileIdentity {
+    volume: u32,
+    index: (u32, u32),
+    created: (u32, u32),
+}
+
+#[allow(unsafe_code)]
+pub(super) fn file_identity(path: &Path) -> Result<FileIdentity, ActionError> {
+    let file = fs::File::open(path).map_err(|_| ActionError::Unavailable)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+        .map_err(|_| ActionError::Unavailable)?;
+    Ok(FileIdentity {
+        volume: info.dwVolumeSerialNumber,
+        index: (info.nFileIndexHigh, info.nFileIndexLow),
+        created: (
+            info.ftCreationTime.dwHighDateTime,
+            info.ftCreationTime.dwLowDateTime,
+        ),
+    })
 }
 
 #[allow(unsafe_code)]
