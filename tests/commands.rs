@@ -129,6 +129,13 @@ fn typing_sets_named_or_single_edit_fields_and_keeps_text_case() {
         action("type 6\" into Search", &snapshot).1,
         Operation::SetValue("6\"".into()),
     );
+    let mut forms = dialog();
+    forms.elements.push(element(11, Role::Edit, "Sign in Form"));
+    forms.elements.push(element(12, Role::Edit, "Form"));
+    assert_eq!(
+        action("type \"abc\" into Sign in Form", &forms),
+        (11, Operation::SetValue("abc".into()), Impact::Routine),
+    );
     let mut shipping = dialog();
     shipping
         .elements
@@ -160,6 +167,10 @@ fn typing_sets_named_or_single_edit_fields_and_keeps_text_case() {
     assert_eq!(
         action("type \"hello in there\"", &single).1,
         Operation::SetValue("hello in there".into()),
+    );
+    assert_eq!(
+        action("type He said \"sign in now\"", &single).1,
+        Operation::SetValue("He said \"sign in now\"".into()),
     );
     assert_eq!(
         Grammar.resolve("type \"Hi\" into Search", &single),
