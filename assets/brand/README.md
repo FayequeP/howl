@@ -78,7 +78,7 @@ and position of the Skydive companion in the reference screenshot. The
 ## Cursor hotspot
 
 The hotspot is the arrow tip. In `svg/cursor.svg` the tip of the outline sits
-at (4, 4) on the 64-unit grid.
+at (4.5, 4.5) on the 64-unit grid, inside pixel (4, 4) at 64 px.
 
 | File | Hotspot (x, y) in pixels from the top-left |
 | --- | --- |
@@ -107,6 +107,10 @@ To set a different name, install `fonttools` and `uharfbuzz`, download
 python3 assets/brand/wordmark.py --word Howl --font Poppins-BoldItalic.ttf
 python3 assets/brand/export.py
 ```
+
+`wordmark.py` sizes the wordmark and lockup boxes from the measured bounds of
+every glyph, so ascenders, descenders and i dots fit. Both scripts stop with an
+error if any ink would touch the edge of a wordmark or lockup.
 
 ## Regenerating the rasters
 

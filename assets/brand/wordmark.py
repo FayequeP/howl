@@ -11,6 +11,7 @@ https://github.com/google/fonts/tree/main/ofl/poppins.
 """
 import argparse
 import re
+from xml.sax.saxutils import escape
 from pathlib import Path
 
 import uharfbuzz as hb
@@ -33,7 +34,11 @@ def fmt(value):
 
 
 def set_word(word, font_path, color):
-    """Outline WORD followed by an orange round full stop. Returns (svg, xmin, xmax)."""
+    """Outline WORD followed by an orange round full stop.
+
+    Returns (svg, ink) where ink is the measured (xmin, ymin, xmax, ymax) of every
+    glyph and the dot, so boxes fit ascenders, descenders and i dots.
+    """
     font_file = TTFont(font_path)
     glyphs = font_file.getGlyphSet()
     order = font_file.getGlyphOrder()
@@ -47,28 +52,33 @@ def set_word(word, font_path, color):
     hb.shape(hb.Font(face), buffer, {"kern": True, "liga": True})
 
     letters, dot = [], ""
-    x, xmin, xmax = 0.0, float("inf"), float("-inf")
-    for info, pos in zip(buffer.glyph_infos, buffer.glyph_positions):
+    x = 0.0
+    xmin = ymin = float("inf")
+    xmax = ymax = float("-inf")
+    last = len(buffer.glyph_infos) - 1
+    for index, (info, pos) in enumerate(zip(buffer.glyph_infos, buffer.glyph_positions)):
         name = order[info.codepoint]
         transform = (scale, 0, 0, -scale, (x + pos.x_offset) * scale, CAP - pos.y_offset * scale)
         bounds = BoundsPen(glyphs)
         glyphs[name].draw(TransformPen(bounds, transform))
         if bounds.bounds:
             x0, y0, x1, y1 = bounds.bounds
-            if name == "period":
+            if index == last:
                 radius = (y1 - y0) / 2
                 cx = (x0 + x1) / 2
                 dot = (f'<circle id="accent-dot" cx="{fmt(cx)}" cy="{fmt(CAP - radius)}" '
                        f'r="{fmt(radius)}" fill="{ORANGE}"/>')
-                xmax = max(xmax, cx + radius)
+                x0, x1 = cx - radius, cx + radius
+                y0, y1 = CAP - 2 * radius, CAP
             else:
                 pen = SVGPathPen(glyphs, ntos=fmt)
                 glyphs[name].draw(TransformPen(pen, transform))
                 letters.append(f'<path d="{pen.getCommands()}"/>')
-                xmin, xmax = min(xmin, x0), max(xmax, x1)
+            xmin, ymin = min(xmin, x0), min(ymin, y0)
+            xmax, ymax = max(xmax, x1), max(ymax, y1)
         x += pos.x_advance + TRACKING * upm / 1000
     svg = f'<g id="word" fill="{color}">{"".join(letters)}</g>{dot}'
-    return svg, xmin, xmax
+    return svg, (xmin, ymin, xmax, ymax)
 
 
 def read_mark(name):
@@ -79,13 +89,23 @@ def read_mark(name):
     return body, box
 
 
+def check_inside(name, ink, box, margin):
+    """Fail loudly if any ink would touch or cross the edge of the viewBox."""
+    x, y, w, h = box
+    xmin, ymin, xmax, ymax = ink
+    gaps = (xmin - x, ymin - y, x + w - xmax, y + h - ymax)
+    if min(gaps) < margin - 1e-6:
+        raise SystemExit(f"{name}: ink comes within {min(gaps):.2f} units of the edge "
+                         f"(needs {margin}); box {box}, ink {ink}")
+
+
 def write(name, body, box, title, width=None):
     x, y, w, h = box
     width = width or w
     height = width * h / w
     (SVG / name).write_text(
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="{fmt(x)} {fmt(y)} {fmt(w)} {fmt(h)}" '
-        f'width="{fmt(width)}" height="{fmt(height)}">\n<title>{title}</title>\n{body}\n</svg>\n')
+        f'width="{fmt(width)}" height="{fmt(height)}">\n<title>{escape(title)}</title>\n{body}\n</svg>\n')
 
 
 def main():
@@ -95,10 +115,11 @@ def main():
     args = parser.parse_args()
 
     for suffix, color in (("", INK), ("-on-dark", CREAM)):
-        word, x0, x1 = set_word(args.word, args.font, color)
+        word, (x0, y0, x1, y1) = set_word(args.word, args.font, color)
         pad = 0.08 * CAP
-        write(f"wordmark{suffix}.svg", word, (x0 - pad, -pad, x1 - x0 + 2 * pad, CAP + 2 * pad),
-              f"{args.word} wordmark")
+        box = (x0 - pad, y0 - pad, x1 - x0 + 2 * pad, y1 - y0 + 2 * pad)
+        check_inside(f"wordmark{suffix}.svg", (x0, y0, x1, y1), box, pad)
+        write(f"wordmark{suffix}.svg", word, box, f"{args.word} wordmark")
 
         mark, (mx, my, mw, mh) = read_mark(f"wolf-profile{suffix}.svg")
         scale = MARK_HEIGHT * CAP / mh
@@ -109,10 +130,10 @@ def main():
                 f'scale({scale:.5f})">\n{mark}\n</g>\n'
                 f'<g id="wordmark" transform="translate({fmt(word_x)} 0)">{word}</g>')
         clear = CLEAR * CAP
-        width = mark_w + GAP * CAP + (x1 - x0)
-        write(f"lockup{suffix}.svg", body,
-              (-clear, top - clear, width + 2 * clear, MARK_HEIGHT * CAP + 2 * clear),
-              f"{args.word} lockup", width=640)
+        ink = (0, min(top, y0), mark_w + GAP * CAP + (x1 - x0), max(top + MARK_HEIGHT * CAP, y1))
+        box = (ink[0] - clear, ink[1] - clear, ink[2] - ink[0] + 2 * clear, ink[3] - ink[1] + 2 * clear)
+        check_inside(f"lockup{suffix}.svg", ink, box, clear)
+        write(f"lockup{suffix}.svg", body, box, f"{args.word} lockup", width=640)
 
 
 if __name__ == "__main__":

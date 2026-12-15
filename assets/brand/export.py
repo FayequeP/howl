@@ -57,6 +57,15 @@ def render(svg, width, height=None):
     return image
 
 
+def check_clear_edges(image, name):
+    """Fail if any opaque pixel touches the image edge, which means the box clips the art."""
+    alpha = image.getchannel("A")
+    w, h = image.size
+    edges = [alpha.crop(box) for box in ((0, 0, w, 1), (0, h - 1, w, h), (0, 0, 1, h), (w - 1, 0, w, h))]
+    if any(edge.getextrema()[1] > 0 for edge in edges):
+        sys.exit(f"{name}: art touches the edge of the exported image; widen its viewBox")
+
+
 def save_png(image, path):
     path.parent.mkdir(parents=True, exist_ok=True)
     image.save(path, optimize=True)
@@ -136,7 +145,10 @@ def main():
     save_png(render("wolf-mark-on-dark.svg", 512), PNG / "wolf-mark-on-dark-512.png")
     for name in ("wolf-profile", "wolf-profile-on-dark", "wordmark", "wordmark-on-dark",
                  "lockup", "lockup-on-dark"):
-        save_png(render(f"{name}.svg", 1200, 1200), PNG / f"{name}.png")
+        image = render(f"{name}.svg", 1200, 1200)
+        if name.startswith(("wordmark", "lockup")):
+            check_clear_edges(image, f"{name}.svg")
+        save_png(image, PNG / f"{name}.png")
 
 
 if __name__ == "__main__":
