@@ -92,6 +92,22 @@ fn typing_sets_named_or_single_edit_fields_and_keeps_text_case() {
         Operation::SetValue("notes".into()),
     );
     assert_eq!(
+        action("set Search to \"ready to ship\"", &snapshot),
+        (
+            4,
+            Operation::SetValue("ready to ship".into()),
+            Impact::Routine
+        ),
+    );
+    assert_eq!(
+        action("set search to ready to ship", &snapshot).1,
+        Operation::SetValue("ready to ship".into()),
+    );
+    assert_eq!(
+        action("type \"a in b\" into search", &snapshot).1,
+        Operation::SetValue("a in b".into()),
+    );
+    assert_eq!(
         action("clear search", &snapshot).1,
         Operation::SetValue(String::new())
     );
@@ -127,6 +143,14 @@ fn toggle_select_and_scroll_use_their_roles() {
     assert_eq!(
         action("scroll up 10 lines in the folder list", &snapshot).1,
         Operation::Scroll { lines: -10 },
+    );
+    let mut progress = dialog();
+    progress
+        .elements
+        .push(element(11, Role::Other, "Files in Progress"));
+    assert_eq!(
+        action("scroll down 2 in files in progress", &progress),
+        (11, Operation::Scroll { lines: 2 }, Impact::Routine),
     );
     assert_eq!(
         Grammar.resolve("toggle save", &snapshot),

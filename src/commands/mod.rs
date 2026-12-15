@@ -47,7 +47,7 @@ impl CommandResolver for Grammar {
             return resolve_type(snapshot, rest);
         }
         match verb {
-            "set" => match split_keyword(rest, &[" to "]) {
+            "set" => match split_keyword(rest, &[" to "], Occurrence::First) {
                 Some((field, text)) => set_value(snapshot, field, text),
                 None => Resolution::Unmatched,
             },
@@ -191,8 +191,19 @@ fn split_verb(command: &str) -> Option<(&str, &str)> {
     })
 }
 
-/// Split at the last occurrence of any keyword, case-insensitively. Quoted text is kept whole.
-fn split_keyword<'a>(text: &'a str, keywords: &[&str]) -> Option<(&'a str, &'a str)> {
+#[derive(Clone, Copy)]
+enum Occurrence {
+    First,
+    Last,
+}
+
+/// Split at the first or last keyword outside double quotes, case-insensitively.
+/// A leading quoted segment is kept whole.
+fn split_keyword<'a>(
+    text: &'a str,
+    keywords: &[&str],
+    occurrence: Occurrence,
+) -> Option<(&'a str, &'a str)> {
     if let Some((quoted, after)) = leading_quote(text) {
         let lower = after.to_ascii_lowercase();
         return keywords.iter().find_map(|keyword| {
@@ -203,11 +214,19 @@ fn split_keyword<'a>(text: &'a str, keywords: &[&str]) -> Option<(&'a str, &'a s
         });
     }
     let lower = text.to_ascii_lowercase();
-    keywords
+    let mut matches = keywords
         .iter()
-        .filter_map(|keyword| lower.rfind(keyword).map(|index| (index, keyword.len())))
-        .max_by_key(|(index, _)| *index)
-        .map(|(index, len)| (text[..index].trim(), text[index + len..].trim()))
+        .flat_map(|keyword| {
+            lower
+                .match_indices(keyword)
+                .map(move |(index, _)| (index, keyword.len()))
+        })
+        .filter(|(index, _)| text[..*index].matches('"').count() % 2 == 0);
+    match occurrence {
+        Occurrence::First => matches.min_by_key(|(index, _)| *index),
+        Occurrence::Last => matches.max_by_key(|(index, _)| *index),
+    }
+    .map(|(index, len)| (text[..index].trim(), text[index + len..].trim()))
 }
 
 fn leading_quote(text: &str) -> Option<(&str, &str)> {
@@ -315,7 +334,7 @@ fn set_value(snapshot: &Snapshot, field: &str, text: &str) -> Resolution {
 }
 
 fn resolve_type(snapshot: &Snapshot, rest: &str) -> Resolution {
-    if let Some((text, field)) = split_keyword(rest, &[" into ", " in "])
+    if let Some((text, field)) = split_keyword(rest, &[" into ", " in "], Occurrence::Last)
         && !field.is_empty()
     {
         match set_value(snapshot, field, text) {
@@ -338,7 +357,7 @@ fn resolve_type(snapshot: &Snapshot, rest: &str) -> Resolution {
 }
 
 fn resolve_scroll(snapshot: &Snapshot, rest: &str) -> Resolution {
-    let Some((motion, target)) = split_keyword(rest, &[" in ", " on "]) else {
+    let Some((motion, target)) = split_keyword(rest, &[" in ", " on "], Occurrence::First) else {
         return Resolution::Unmatched;
     };
     let mut words = motion.split_whitespace().map(str::to_ascii_lowercase);
