@@ -29,20 +29,22 @@ pub trait SpeechDecoder {
 
 /// Decodes the same audio with a phrase-limited recognizer and an open-vocabulary one.
 /// Short commands come from the limited reading, which cannot drift to similar-sounding
-/// words; anything it could not place falls back to the open reading, so dictated text
-/// still works.
+/// words. Dictation (as judged by `dictation`) and anything the limited reading could
+/// not place come from the open reading, so free text is never forced into those words.
 pub struct PhraseBiased<P, O> {
     phrases: P,
     open: O,
+    dictation: fn(&str) -> bool,
     phrase_text: String,
     open_text: String,
 }
 
 impl<P: SpeechDecoder, O: SpeechDecoder> PhraseBiased<P, O> {
-    pub fn new(phrases: P, open: O) -> Self {
+    pub fn new(phrases: P, open: O, dictation: fn(&str) -> bool) -> Self {
         Self {
             phrases,
             open,
+            dictation,
             phrase_text: String::new(),
             open_text: String::new(),
         }
@@ -83,7 +85,8 @@ impl<P: SpeechDecoder, O: SpeechDecoder> SpeechDecoder for PhraseBiased<P, O> {
             && !self
                 .phrase_text
                 .split_whitespace()
-                .any(|word| word == UNKNOWN_WORD);
+                .any(|word| word == UNKNOWN_WORD)
+            && !(self.dictation)(&self.phrase_text);
         Ok(if placed {
             std::mem::take(&mut self.phrase_text)
         } else {

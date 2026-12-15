@@ -67,8 +67,8 @@ for at most 30 seconds. The Windows default microphone must be enabled and
 accessible to desktop apps. Audio stays in memory and transcription is
 offline. With Vosk, recognition prefers command words and the names on
 screen, so a short command such as “click delete” is not heard as a
-similar-sounding phrase; other speech, such as text to type, falls back to
-open vocabulary. After you release **Space**, the app prints what it heard. While you speak, changing
+similar-sounding phrase; other speech, and text you dictate after “type,”
+“set” or “search,” uses open vocabulary. After you release **Space**, the app prints what it heard. While you speak, changing
 hypotheses can start command resolution.
 Only the final transcript can trigger actions through the app's safety and
 verification path. The examples use the simulated fixture; pass a supported

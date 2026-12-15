@@ -20,6 +20,8 @@ use windows::Win32::{
     UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_SPACE},
 };
 
+use crate::commands::speech::is_dictation;
+
 use super::{
     PhraseBiased, PushToTalk, SpeechDecoder, contract::VoiceInput, streaming::MAX_SECONDS,
 };
@@ -39,7 +41,7 @@ impl DesktopVoice {
     /// Recognition prefers `phrases` and falls back to open vocabulary for other speech.
     pub fn load(dll: &Path, model: &Path, phrases: &[String]) -> Result<Self, Box<dyn Error>> {
         let open = Vosk::load(dll, model)?;
-        let decoder = PhraseBiased::new(open.with_phrases(phrases)?, open);
+        let decoder = PhraseBiased::new(open.with_phrases(phrases)?, open, is_dictation);
         let mic = Microphone::new()?;
         let event = mic.event();
         Ok(Self {

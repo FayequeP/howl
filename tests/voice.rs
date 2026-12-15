@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 #[cfg(windows)]
 use std::{env, fs, path::PathBuf};
+use zipline::commands::speech::is_dictation;
 #[cfg(windows)]
 use zipline::voice::windows::{Vosk, Zipformer};
 use zipline::voice::{
@@ -179,7 +180,10 @@ fn decoder(updates: impl IntoIterator<Item = DecodeUpdate>, final_text: &str) ->
 
 fn hear(phrases: Decoder, open: Decoder) -> (Vec<String>, Option<String>) {
     let chunks = phrases.updates.len();
-    let mut voice = PushToTalk::new(capture(chunks), PhraseBiased::new(phrases, open));
+    let mut voice = PushToTalk::new(
+        capture(chunks),
+        PhraseBiased::new(phrases, open, is_dictation),
+    );
     voice.press_to_talk().unwrap();
     let partials = (0..chunks)
         .filter_map(|_| voice.poll_partial().unwrap())
@@ -201,6 +205,15 @@ fn a_command_within_the_phrases_is_not_replaced_by_a_similar_sounding_one() {
     );
     assert_eq!(partials, ["click", "click delete"]);
     assert_eq!(heard.as_deref(), Some("click delete"));
+}
+
+#[test]
+fn dictated_text_comes_from_the_open_transcript_even_when_the_phrases_fit_it() {
+    let (_, heard) = hear(
+        decoder([Partial("type save".into())], "type save in search"),
+        decoder([Partial("type hello".into())], "type hello in search"),
+    );
+    assert_eq!(heard.as_deref(), Some("type hello in search"));
 }
 
 #[test]
@@ -265,7 +278,11 @@ fn vosk_hears_an_on_screen_command_with_phrase_bias() {
             .collect(),
     };
     let open = Vosk::load(&path("VOSK_DLL"), &path("VOSK_MODEL")).unwrap();
-    let decoder = PhraseBiased::new(open.with_phrases(&vocabulary(&snapshot)).unwrap(), open);
+    let decoder = PhraseBiased::new(
+        open.with_phrases(&vocabulary(&snapshot)).unwrap(),
+        open,
+        is_dictation,
+    );
     let waiting = pcm_chunks("VOSK_COMMAND_PCM");
     let chunks = waiting.len();
     let mut voice = PushToTalk::new(
