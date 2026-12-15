@@ -1,4 +1,4 @@
-use crate::shell::{self, PendingClarification, StepResult};
+use crate::shell::{self, ConfirmationDetail, PendingClarification, StepResult};
 use std::{thread, time::Duration};
 use windows::Win32::{
     Foundation::HWND,
@@ -118,7 +118,6 @@ pub fn run_on_window(
     command: &str,
     spoken: bool,
     pending: Option<&PendingClarification>,
-    approved: bool,
 ) -> StepResult {
     let hwnd = HWND(target.hwnd as *mut _);
     let Ok((mut reader, mut events, mut actions)) = NativeUi::for_window(hwnd) else {
@@ -127,6 +126,7 @@ pub fn run_on_window(
             message: format!("Could not connect to \"{}\".", target.title),
             clarification: None,
             confirmation: None,
+            executed_any: false,
         };
     };
 
@@ -137,10 +137,10 @@ pub fn run_on_window(
         command,
         spoken,
         pending,
-        approved,
+        None,
         LIVE_TIMEOUT,
     );
-    if first.outcome == StepOutcome::Unmatched {
+    if first.outcome == StepOutcome::Unmatched && !first.executed_any {
         // Browsers like Chrome lazily enable their web accessibility tree on the first
         // UIA query; wait briefly and retry once before reporting unmatched.
         thread::sleep(CHROME_LAZY_UIA_RETRY);
@@ -151,9 +151,31 @@ pub fn run_on_window(
             command,
             spoken,
             pending,
-            approved,
+            None,
             LIVE_TIMEOUT,
         );
     }
     first
+}
+
+/// Execute a single previously confirmed sensitive action against `target`, then
+/// continue any remaining clauses without carrying approval forward.
+pub fn run_approved(target: &TargetWindow, confirmed: &ConfirmationDetail) -> StepResult {
+    let hwnd = HWND(target.hwnd as *mut _);
+    let Ok((mut reader, mut events, mut actions)) = NativeUi::for_window(hwnd) else {
+        return StepResult {
+            outcome: StepOutcome::Unmatched,
+            message: format!("Could not connect to \"{}\".", target.title),
+            clarification: None,
+            confirmation: None,
+            executed_any: false,
+        };
+    };
+    shell::execute_approved(
+        &mut reader,
+        &mut events,
+        &mut actions,
+        confirmed,
+        LIVE_TIMEOUT,
+    )
 }

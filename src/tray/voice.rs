@@ -40,9 +40,7 @@ pub(super) struct Update {
     pub detail: Option<String>,
     pub clarification: Option<PendingClarification>,
     pub confirmation: Option<ConfirmationDetail>,
-    pub transcript: Option<String>,
     pub target: Option<TargetWindow>,
-    pub pending: Option<PendingClarification>,
 }
 
 pub(super) struct Worker {
@@ -142,9 +140,7 @@ fn work(
         }
         let target = request.target.clone();
         let pending = request.pending.clone();
-        let (outcome, detail, clarification, confirmation, transcript) = if let Some(voice) =
-            &mut voice
-        {
+        let (outcome, detail, clarification, confirmation) = if let Some(voice) = &mut voice {
             let held = || {
                 !stopping.load(Ordering::Relaxed)
                     && match request.hold_mode {
@@ -160,9 +156,7 @@ fn work(
                         detail: None,
                         clarification: None,
                         confirmation: None,
-                        transcript: None,
                         target: target.clone(),
-                        pending: pending.clone(),
                     });
                 },
                 || {
@@ -171,22 +165,18 @@ fn work(
                         detail: None,
                         clarification: None,
                         confirmation: None,
-                        transcript: None,
                         target: target.clone(),
-                        pending: pending.clone(),
                     });
                 },
             ) {
                 Ok(Some(text)) if !stopping.load(Ordering::Relaxed) => {
                     if let Some(target) = &target {
-                        let result =
-                            live::run_on_window(target, &text, true, pending.as_ref(), false);
+                        let result = live::run_on_window(target, &text, true, pending.as_ref());
                         (
                             Some(result.outcome),
                             result.message,
                             result.clarification,
                             result.confirmation,
-                            Some(text),
                         )
                     } else {
                         (
@@ -194,7 +184,6 @@ fn work(
                             "No active app window found. Click an app window and try again.".into(),
                             None,
                             None,
-                            Some(text),
                         )
                     }
                 }
@@ -203,12 +192,10 @@ fn work(
                     "No speech captured. Hold Ctrl+Alt+Space until you finish speaking.".into(),
                     None,
                     None,
-                    None,
                 ),
                 Err(_) => (
                     None,
                     "Could not capture speech. Check your microphone and try again.".into(),
-                    None,
                     None,
                     None,
                 ),
@@ -220,7 +207,6 @@ fn work(
                     .into(),
                 None,
                 None,
-                None,
             )
         };
         if !post(Update {
@@ -228,9 +214,7 @@ fn work(
             detail: Some(detail),
             clarification,
             confirmation,
-            transcript,
             target,
-            pending,
         }) {
             break;
         }

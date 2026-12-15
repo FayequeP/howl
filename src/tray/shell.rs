@@ -84,6 +84,7 @@ pub fn save_preference(path: &Path, mode: BrainMode) -> io::Result<()> {
 pub struct PendingClarification {
     pub original_command: String,
     pub spoken: bool,
+    pub remaining: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,6 +92,9 @@ pub struct ConfirmationDetail {
     pub impact: Impact,
     pub target: String,
     pub operation: Operation,
+    pub clause: String,
+    pub remaining: String,
+    pub clarification: Option<PendingClarification>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,11 +103,24 @@ pub struct StepResult {
     pub message: String,
     pub clarification: Option<PendingClarification>,
     pub confirmation: Option<ConfirmationDetail>,
+    pub executed_any: bool,
+}
+
+impl StepResult {
+    fn simple(outcome: StepOutcome, message: impl Into<String>) -> Self {
+        Self {
+            outcome,
+            message: message.into(),
+            clarification: None,
+            confirmation: None,
+            executed_any: false,
+        }
+    }
 }
 
 /// Run a spoken voice command against a live (or test) UI driver.
 /// Sensitive actions return `StepOutcome::NeedsConfirmation` with `ConfirmationDetail`
-/// until the user explicitly approves them (`approved == true`).
+/// until the user explicitly approves that exact action via `execute_approved`.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_command(
     reader: &mut dyn UiReader,
@@ -112,17 +129,12 @@ pub fn execute_command(
     command: &str,
     _spoken: bool,
     pending: Option<&PendingClarification>,
-    approved: bool,
+    approved: Option<&ConfirmationDetail>,
     timeout: Duration,
 ) -> StepResult {
     let trimmed = command.trim();
     if trimmed.is_empty() {
-        return StepResult {
-            outcome: StepOutcome::Unmatched,
-            message: "No speech captured.".into(),
-            clarification: None,
-            confirmation: None,
-        };
+        return StepResult::simple(StepOutcome::Unmatched, "No speech captured.");
     }
 
     if let Some(pending) = pending {
@@ -130,10 +142,22 @@ pub fn execute_command(
         if let Some(resolution) =
             resolve_clarification(&pending.original_command, trimmed, &snapshot, true)
         {
-            return match resolution {
-                Resolution::Action(proposal) => {
-                    dispatch_proposal(&snapshot, proposal, approved, events, actions, timeout)
-                }
+            let mut result = match resolution {
+                Resolution::Action(proposal) => dispatch_proposal(
+                    &snapshot,
+                    proposal,
+                    trimmed,
+                    &pending.remaining,
+                    Some(PendingClarification {
+                        original_command: pending.original_command.clone(),
+                        spoken: true,
+                        remaining: String::new(),
+                    }),
+                    approved,
+                    events,
+                    actions,
+                    timeout,
+                ),
                 Resolution::Ambiguous => {
                     let message = clarifying_question(&pending.original_command, &snapshot, true)
                         .unwrap_or_else(|| {
@@ -144,19 +168,82 @@ pub fn execute_command(
                         message,
                         clarification: Some(pending.clone()),
                         confirmation: None,
+                        executed_any: false,
                     }
                 }
-                Resolution::Unmatched => StepResult {
-                    outcome: StepOutcome::Unmatched,
-                    message: "No matching control found in the active window.".into(),
-                    clarification: None,
-                    confirmation: None,
-                },
+                Resolution::Unmatched => StepResult::simple(
+                    StepOutcome::Unmatched,
+                    "No matching control found in the active window.",
+                ),
             };
+            if result.outcome == StepOutcome::Completed(Verification::Verified)
+                && !pending.remaining.trim().is_empty()
+            {
+                let mut rest =
+                    execute_spoken(reader, events, actions, &pending.remaining, None, timeout);
+                rest.executed_any = true;
+                return rest;
+            }
+            if matches!(result.outcome, StepOutcome::Completed(_)) {
+                result.executed_any = true;
+            }
+            return result;
         }
     }
 
     execute_spoken(reader, events, actions, trimmed, approved, timeout)
+}
+
+/// Run a single previously confirmed sensitive action, then resume any remaining
+/// spoken clauses without carrying approval forward.
+pub fn execute_approved(
+    reader: &mut dyn UiReader,
+    events: &mut dyn UiEvents,
+    actions: &mut dyn ActionExecutor,
+    confirmed: &ConfirmationDetail,
+    timeout: Duration,
+) -> StepResult {
+    let mut step = if let Some(pending) = &confirmed.clarification {
+        let single_pending = PendingClarification {
+            original_command: pending.original_command.clone(),
+            spoken: pending.spoken,
+            remaining: String::new(),
+        };
+        execute_command(
+            reader,
+            events,
+            actions,
+            &confirmed.clause,
+            true,
+            Some(&single_pending),
+            Some(confirmed),
+            timeout,
+        )
+    } else {
+        let snapshot = reader.snapshot();
+        let resolver = SpeechResolver::default();
+        execute_clause(
+            &snapshot,
+            &resolver,
+            &confirmed.clause,
+            &confirmed.remaining,
+            Some(confirmed),
+            events,
+            actions,
+            timeout,
+        )
+    };
+    if step.outcome == StepOutcome::Completed(Verification::Verified)
+        && !confirmed.remaining.trim().is_empty()
+    {
+        let mut rest = execute_spoken(reader, events, actions, &confirmed.remaining, None, timeout);
+        rest.executed_any = true;
+        return rest;
+    }
+    if matches!(step.outcome, StepOutcome::Completed(_)) {
+        step.executed_any = true;
+    }
+    step
 }
 
 fn execute_spoken(
@@ -164,23 +251,31 @@ fn execute_spoken(
     events: &mut dyn UiEvents,
     actions: &mut dyn ActionExecutor,
     transcript: &str,
-    approved: bool,
+    mut approved: Option<&ConfirmationDetail>,
     timeout: Duration,
 ) -> StepResult {
     let resolver = SpeechResolver::default();
     let mut remaining = transcript.trim();
-    let mut last = StepResult {
-        outcome: StepOutcome::Unmatched,
-        message: "No speech captured.".into(),
-        clarification: None,
-        confirmation: None,
-    };
+    let mut executed_any = false;
+    let mut last = StepResult::simple(StepOutcome::Unmatched, "No speech captured.");
     while !remaining.is_empty() {
         let snapshot = reader.snapshot();
         let (clause, tail) = next_clause(remaining, &snapshot);
+        let clause_approval = approved.take();
         last = execute_clause(
-            &snapshot, &resolver, clause, approved, events, actions, timeout,
+            &snapshot,
+            &resolver,
+            clause,
+            tail,
+            clause_approval,
+            events,
+            actions,
+            timeout,
         );
+        if matches!(last.outcome, StepOutcome::Completed(_)) {
+            executed_any = true;
+        }
+        last.executed_any = executed_any;
         if last.outcome != StepOutcome::Completed(Verification::Verified) {
             return last;
         }
@@ -189,19 +284,21 @@ fn execute_spoken(
     last
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_clause(
     snapshot: &Snapshot,
     resolver: &dyn CommandResolver,
     clause: &str,
-    approved: bool,
+    tail: &str,
+    approved: Option<&ConfirmationDetail>,
     events: &mut dyn UiEvents,
     actions: &mut dyn ActionExecutor,
     timeout: Duration,
 ) -> StepResult {
     match resolver.resolve(clause, snapshot) {
-        Resolution::Action(proposal) => {
-            dispatch_proposal(snapshot, proposal, approved, events, actions, timeout)
-        }
+        Resolution::Action(proposal) => dispatch_proposal(
+            snapshot, proposal, clause, tail, None, approved, events, actions, timeout,
+        ),
         Resolution::Ambiguous => {
             let message = clarifying_question(clause, snapshot, true)
                 .unwrap_or_else(|| "More than one target matched. Be more specific.".into());
@@ -211,23 +308,27 @@ fn execute_clause(
                 clarification: Some(PendingClarification {
                     original_command: clause.to_string(),
                     spoken: true,
+                    remaining: tail.trim().to_string(),
                 }),
                 confirmation: None,
+                executed_any: false,
             }
         }
-        Resolution::Unmatched => StepResult {
-            outcome: StepOutcome::Unmatched,
-            message: format!("Heard \"{clause}\". No matching control in the active window."),
-            clarification: None,
-            confirmation: None,
-        },
+        Resolution::Unmatched => StepResult::simple(
+            StepOutcome::Unmatched,
+            format!("Heard \"{clause}\". No matching control in the active window."),
+        ),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_proposal(
     snapshot: &Snapshot,
     proposal: Proposal,
-    approved: bool,
+    clause: &str,
+    remaining: &str,
+    clarification: Option<PendingClarification>,
+    approved: Option<&ConfirmationDetail>,
     events: &mut dyn UiEvents,
     actions: &mut dyn ActionExecutor,
     timeout: Duration,
@@ -236,50 +337,51 @@ fn dispatch_proposal(
         match assess_resolved_target(snapshot, proposal, !actions.is_simulated()) {
             Ok((proposal, element)) => (proposal, element.name.clone()),
             Err(error) => {
-                return StepResult {
-                    outcome: StepOutcome::ActionFailed(error),
-                    message: "The target changed before the action could run.".into(),
-                    clarification: None,
-                    confirmation: None,
-                };
+                return StepResult::simple(
+                    StepOutcome::ActionFailed(error),
+                    "The target changed before the action could run.",
+                );
             }
         };
 
     match FixedPolicy.assess(&proposal) {
         Decision::Allow => {}
         Decision::Block => {
-            return StepResult {
-                outcome: StepOutcome::Blocked,
-                message: "Blocked by the safety policy.".into(),
-                clarification: None,
-                confirmation: None,
-            };
+            return StepResult::simple(StepOutcome::Blocked, "Blocked by the safety policy.");
         }
-        Decision::Confirm(impact) if !approved => {
-            return StepResult {
-                outcome: StepOutcome::NeedsConfirmation(impact),
-                message: format!("Confirm \"{target_name}\" to run."),
-                clarification: None,
-                confirmation: Some(ConfirmationDetail {
-                    impact,
-                    target: target_name,
-                    operation: proposal.action.operation,
-                }),
-            };
+        Decision::Confirm(impact) => {
+            let matches_approval = approved.is_some_and(|confirmed| {
+                confirmed.impact == impact
+                    && confirmed.target == target_name
+                    && confirmed.operation == proposal.action.operation
+            });
+            if !matches_approval {
+                return StepResult {
+                    outcome: StepOutcome::NeedsConfirmation(impact),
+                    message: format!("Confirm \"{target_name}\" to run."),
+                    clarification: None,
+                    confirmation: Some(ConfirmationDetail {
+                        impact,
+                        target: target_name,
+                        operation: proposal.action.operation,
+                        clause: clause.to_string(),
+                        remaining: remaining.trim().to_string(),
+                        clarification,
+                    }),
+                    executed_any: false,
+                };
+            }
         }
-        Decision::Confirm(_) => {}
     }
 
     events.discard_pending();
     let receipt = match actions.execute(&proposal.action, Route::ForegroundAllowed) {
         Ok(receipt) => receipt,
         Err(error) => {
-            return StepResult {
-                outcome: StepOutcome::ActionFailed(error),
-                message: format!("Could not act on \"{target_name}\"."),
-                clarification: None,
-                confirmation: None,
-            };
+            return StepResult::simple(
+                StepOutcome::ActionFailed(error),
+                format!("Could not act on \"{target_name}\"."),
+            );
         }
     };
     let verification = EventVerifier.verify(receipt, events, timeout);
@@ -294,6 +396,7 @@ fn dispatch_proposal(
         message,
         clarification: None,
         confirmation: None,
+        executed_any: true,
     }
 }
 
@@ -339,7 +442,7 @@ mod tests {
         snapshot: Snapshot,
         command: &str,
         pending: Option<&PendingClarification>,
-        approved: bool,
+        approved: Option<&ConfirmationDetail>,
     ) -> StepResult {
         let mut reader = FixtureUi::new(snapshot.clone(), []);
         let mut events = FixtureUi::new(snapshot.clone(), []);
@@ -362,7 +465,7 @@ mod tests {
             (1, Role::Edit, "Search Wikipedia"),
             (2, Role::Button, "Save response"),
         ]);
-        let result = run_fixture(wiki, "search Rust", None, false);
+        let result = run_fixture(wiki, "search Rust", None, None);
         assert_eq!(
             result.outcome,
             StepOutcome::Completed(Verification::Verified)
@@ -373,31 +476,59 @@ mod tests {
         let ambiguous = fixture_snapshot(&[
             (1, Role::Edit, "Address and search bar"),
             (2, Role::Edit, "Search Wikipedia"),
+            (3, Role::Button, "Save"),
         ]);
-        let ask = run_fixture(ambiguous.clone(), "search Rust", None, false);
+        let ask = run_fixture(ambiguous.clone(), "search Rust", None, None);
         assert_eq!(ask.outcome, StepOutcome::Ambiguous);
         assert_eq!(
             ask.message,
             "Which one: \"Address and search bar\" or \"Search Wikipedia\"?"
         );
         let pending = ask.clarification.expect("stores pending clarification");
-
-        let resolved = run_fixture(ambiguous, "Wikipedia", Some(&pending), false);
+        let resolved = run_fixture(ambiguous, "Wikipedia", Some(&pending), None);
         assert_eq!(
             resolved.outcome,
             StepOutcome::Completed(Verification::Verified)
         );
         assert!(resolved.message.contains("Search Wikipedia"));
         assert!(resolved.clarification.is_none());
+
+        // Resuming remaining spoken clauses after clarifying an earlier ambiguous clause.
+        let chained = fixture_snapshot(&[
+            (1, Role::Button, "Search Wikipedia"),
+            (2, Role::Button, "Search docs"),
+            (3, Role::Button, "Save"),
+        ]);
+        let ask_chained = run_fixture(chained.clone(), "click Search and click Save", None, None);
+        assert_eq!(ask_chained.outcome, StepOutcome::Ambiguous);
+        let pending_chained = ask_chained
+            .clarification
+            .expect("stores pending clarification with remaining clause");
+        assert_eq!(pending_chained.remaining, "click Save");
+        let resumed = run_fixture(chained, "Wikipedia", Some(&pending_chained), None);
+        assert_eq!(
+            resumed.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+        assert!(resumed.message.contains("Save"));
+        assert!(resumed.executed_any);
+        assert!(resumed.clarification.is_none());
     }
 
     #[test]
     fn spoken_sensitive_actions_require_explicit_approval_and_blocked_stay_blocked() {
         let snap = fixture_snapshot(&[
-            (1, Role::Button, "Delete"),
-            (2, Role::Button, "Run as administrator"),
+            (1, Role::Button, "Delete draft"),
+            (2, Role::Button, "Delete all"),
+            (3, Role::Button, "Run as administrator"),
+            (4, Role::Button, "Save"),
         ]);
-        let unapproved = run_fixture(snap.clone(), "click delete", None, false);
+        let unapproved = run_fixture(
+            snap.clone(),
+            "click Delete draft and click Delete all",
+            None,
+            None,
+        );
         assert_eq!(
             unapproved.outcome,
             StepOutcome::NeedsConfirmation(Impact::Delete)
@@ -405,16 +536,37 @@ mod tests {
         let detail = unapproved
             .confirmation
             .expect("returns confirmation detail for spoken sensitive action");
-        assert_eq!(detail.target, "Delete");
+        assert_eq!(detail.target, "Delete draft");
         assert_eq!(detail.impact, Impact::Delete);
+        assert_eq!(detail.remaining, "click Delete all");
 
-        let approved = run_fixture(snap.clone(), "click delete", None, true);
-        assert_eq!(
-            approved.outcome,
-            StepOutcome::Completed(Verification::Verified)
+        // Approving the first sensitive action must NOT approve the second sensitive action.
+        let mut reader = FixtureUi::new(snap.clone(), []);
+        let mut events = FixtureUi::new(snap.clone(), []);
+        let mut actions = FixtureExecutor::new(snap.clone(), events.event_sink());
+        let after_first = execute_approved(
+            &mut reader,
+            &mut events,
+            &mut actions,
+            &detail,
+            Duration::from_millis(200),
         );
+        assert_eq!(
+            after_first.outcome,
+            StepOutcome::NeedsConfirmation(Impact::Delete)
+        );
+        assert!(after_first.executed_any);
+        let second = after_first
+            .confirmation
+            .expect("second sensitive clause asks for its own confirmation");
+        assert_eq!(second.target, "Delete all");
 
-        let blocked = run_fixture(snap, "click run as administrator", None, true);
+        // A later unmatched clause marks executed_any so callers do not retry earlier verified steps.
+        let partial_miss = run_fixture(snap.clone(), "click Save and click Missing", None, None);
+        assert_eq!(partial_miss.outcome, StepOutcome::Unmatched);
+        assert!(partial_miss.executed_any);
+
+        let blocked = run_fixture(snap, "click run as administrator", None, Some(&detail));
         assert_eq!(blocked.outcome, StepOutcome::Blocked);
     }
 
