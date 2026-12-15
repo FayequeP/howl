@@ -4,7 +4,7 @@ param([switch]$AllowUnavailable)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 . "$PSScriptRoot/assets.ps1"
-$cache = (New-Item -ItemType Directory -Force "$PSScriptRoot/../../target/voice-assets").FullName
+$cache = [IO.Directory]::CreateDirectory("$PSScriptRoot/../../target/voice-assets").FullName
 Import-VoiceAudioDevices $cache
 try {
     foreach ($service in 'AudioEndpointBuilder', 'Audiosrv') {
@@ -30,7 +30,7 @@ $directory = Join-Path $cache 'cable'
 Get-PinnedFile 'https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip' $archive 'bc44e8974191a5a2427d6c979e2dab08dbb09925f3f435dfa2f0ba3e45b6eb90'
 Expand-Archive -LiteralPath $archive -DestinationPath $directory -Force
 $setup = Join-Path $directory 'VBCABLE_Setup_x64.exe'
-if ((Get-AuthenticodeSignature $setup).Status -ne 'Valid') {
+if ((Get-AuthenticodeSignature -LiteralPath $setup).Status -ne 'Valid') {
     throw 'The vendor installer Authenticode signature is not valid.'
 }
 $process = Start-Process -FilePath $setup -WorkingDirectory $directory -ArgumentList '-i', '-h' -PassThru
