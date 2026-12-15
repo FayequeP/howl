@@ -1,4 +1,5 @@
 pub mod contract;
+pub mod ranker;
 pub mod speech;
 
 use crate::{
@@ -47,8 +48,8 @@ fn resolve(command: &str, snapshot: &Snapshot, fuzzy: bool) -> Resolution {
     let verb = verb.to_ascii_lowercase();
     let verb = verb.as_str();
 
-    if INVOKE_VERBS.contains(&verb) {
-        return targets.pick(rest, &[Role::Button, Role::Other], |_| Operation::Invoke);
+    if let Some((operation, roles)) = named_action(verb) {
+        return targets.pick(rest, roles, |_| operation);
     }
     if TYPE_VERBS.contains(&verb) {
         return resolve_type(targets, rest);
@@ -60,13 +61,22 @@ fn resolve(command: &str, snapshot: &Snapshot, fuzzy: bool) -> Resolution {
                 .map(|(field, text)| set_value(targets, field, text)),
         ),
         "clear" => set_value(targets, rest, ""),
-        "toggle" => targets.pick(rest, &[Role::Checkbox], |_| Operation::Toggle),
-        "select" => targets.pick(rest, &[Role::Other, Role::Button], |_| Operation::Select),
         "scroll" => resolve_scroll(targets, rest),
         _ if rest.is_empty() && BARE_BUTTONS.contains(&verb) => {
             targets.pick(verb, &[Role::Button], |_| Operation::Invoke)
         }
         _ => Resolution::Unmatched,
+    }
+}
+
+fn named_action(verb: &str) -> Option<(Operation, &'static [Role])> {
+    match verb {
+        _ if INVOKE_VERBS.contains(&verb) => {
+            Some((Operation::Invoke, &[Role::Button, Role::Other]))
+        }
+        "toggle" => Some((Operation::Toggle, &[Role::Checkbox])),
+        "select" => Some((Operation::Select, &[Role::Other, Role::Button])),
+        _ => None,
     }
 }
 
