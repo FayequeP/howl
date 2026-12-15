@@ -108,6 +108,10 @@ python3 assets/brand/wordmark.py --word Howl --font Poppins-BoldItalic.ttf
 python3 assets/brand/export.py
 ```
 
+`wordmark.py` sizes the wordmark and lockup boxes from the measured bounds of
+every glyph, so ascenders, descenders and i dots fit. Both scripts stop with an
+error if any ink would touch the edge of a wordmark or lockup.
+
 ## Regenerating the rasters
 
 `export.py` renders every PNG and ICO from the SVG masters with
