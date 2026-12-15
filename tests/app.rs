@@ -558,7 +558,10 @@ fn inspect_bounds_a_noisy_snapshot_and_navigation_clears_the_hint() {
         ],
         [],
     );
-    assert_eq!(session.run_repl(&mut io), std::process::ExitCode::SUCCESS);
+    assert_eq!(
+        session.run_script(std::mem::take(&mut io.inputs), &mut io),
+        std::process::ExitCode::SUCCESS
+    );
     assert_eq!(*hidden.borrow(), 2);
     assert!(
         io.stderr
