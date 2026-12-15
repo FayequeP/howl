@@ -1,6 +1,6 @@
 use super::{
     cli::{CliConfig, TargetSpec, parse_brain_spec, parse_byok_provider},
-    driver::{DriverEvents, UiDriver, connect_target, default_fixture_driver},
+    driver::{DriverEvents, UiDriver, connect_target},
 };
 use crate::{
     actions::contract::{ActionError, Operation, Route},
@@ -991,7 +991,7 @@ pub fn split_meta_args(line: &str) -> Result<Vec<String>, String> {
                 current.push(ch);
                 in_token = true;
             }
-            None if ch == '"' || ch == '\'' => {
+            None if (ch == '"' || ch == '\'') && (!in_token || current.ends_with('=')) => {
                 quote = Some(ch);
                 in_token = true;
             }
