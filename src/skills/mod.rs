@@ -125,6 +125,18 @@ pub fn encode_skills<'a>(skills: impl IntoIterator<Item = &'a Skill>) -> String 
                 SkillStep::SetFromParameter { anchor, parameter } => {
                     format!("param\t{}\t{}", encode_anchor(anchor), escape(parameter))
                 }
+                SkillStep::AppendFromParameter {
+                    anchor,
+                    parameter,
+                    spoken,
+                } => {
+                    let tag = if *spoken {
+                        "spoken-append-param"
+                    } else {
+                        "append-param"
+                    };
+                    format!("{tag}\t{}\t{}", encode_anchor(anchor), escape(parameter))
+                }
                 SkillStep::CheckPresent(anchor) => format!("check\t{}", encode_anchor(anchor)),
             };
             text.push_str(&line);
@@ -190,6 +202,16 @@ pub fn decode_skills(text: &str) -> Result<Vec<Skill>, DecodeError> {
                 anchor: decode_anchor(role, name).ok_or(error("unknown role"))?,
                 parameter: parameter.to_string(),
             },
+            [
+                tag @ ("append-param" | "spoken-append-param"),
+                role,
+                name,
+                parameter,
+            ] => SkillStep::AppendFromParameter {
+                anchor: decode_anchor(role, name).ok_or(error("unknown role"))?,
+                parameter: parameter.to_string(),
+                spoken: tag == "spoken-append-param",
+            },
             ["check", role, name] => {
                 SkillStep::CheckPresent(decode_anchor(role, name).ok_or(error("unknown role"))?)
             }
@@ -234,6 +256,8 @@ fn encode_operation(operation: &Operation) -> String {
     match operation {
         Operation::Invoke => "invoke".into(),
         Operation::SetValue(value) => format!("set\t{}", escape(value)),
+        Operation::Append(value) => format!("append\t{}", escape(value)),
+        Operation::AppendSpoken(value) => format!("spoken-append\t{}", escape(value)),
         Operation::Toggle => "toggle".into(),
         Operation::Select => "select".into(),
         Operation::Scroll { lines } => format!("scroll\t{lines}"),
@@ -244,6 +268,8 @@ fn decode_operation(fields: &[&str]) -> Option<Operation> {
     Some(match fields {
         ["invoke"] => Operation::Invoke,
         ["set", value] => Operation::SetValue(value.to_string()),
+        ["append", value] => Operation::Append(value.to_string()),
+        ["spoken-append", value] => Operation::AppendSpoken(value.to_string()),
         ["toggle"] => Operation::Toggle,
         ["select"] => Operation::Select,
         ["scroll", lines] => Operation::Scroll {
@@ -340,14 +366,21 @@ pub fn step_from_action(
         .iter()
         .find(|element| element.reference == action.target)?;
     let anchor = unique_anchor(element, snapshot)?;
-    if let Operation::SetValue(value) = &action.operation
+    if let Operation::SetValue(value) | Operation::Append(value) | Operation::AppendSpoken(value) =
+        &action.operation
         && let Some((parameter, _)) = parameters
             .iter()
             .find(|(_, parameter_value)| !parameter_value.is_empty() && parameter_value == value)
     {
-        return Some(SkillStep::SetFromParameter {
-            anchor,
-            parameter: parameter.to_string(),
+        let parameter = parameter.to_string();
+        return Some(if !matches!(action.operation, Operation::SetValue(_)) {
+            SkillStep::AppendFromParameter {
+                anchor,
+                parameter,
+                spoken: matches!(action.operation, Operation::AppendSpoken(_)),
+            }
+        } else {
+            SkillStep::SetFromParameter { anchor, parameter }
         });
     }
     Some(SkillStep::Act {
@@ -436,14 +469,26 @@ impl SkillReplayer for AnchorReplayer {
                 return ReplayResolution::Check(matching(anchor, snapshot).next().is_some());
             }
             SkillStep::Act { anchor, operation } => (anchor, operation.clone()),
-            SkillStep::SetFromParameter { anchor, parameter } => {
+            SkillStep::SetFromParameter { anchor, parameter }
+            | SkillStep::AppendFromParameter {
+                anchor, parameter, ..
+            } => {
                 let mut values = parameters
                     .iter()
                     .filter(|(name, _)| name == parameter)
                     .map(|(_, value)| *value);
                 match values.next() {
                     Some(value) if values.all(|other| other == value) => {
-                        (anchor, Operation::SetValue(value.to_string()))
+                        let operation = match step {
+                            SkillStep::AppendFromParameter { spoken: true, .. } => {
+                                Operation::AppendSpoken(value.to_string())
+                            }
+                            SkillStep::AppendFromParameter { spoken: false, .. } => {
+                                Operation::Append(value.to_string())
+                            }
+                            _ => Operation::SetValue(value.to_string()),
+                        };
+                        (anchor, operation)
                     }
                     _ => return ReplayResolution::Unresolved,
                 }

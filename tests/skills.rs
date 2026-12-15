@@ -164,6 +164,44 @@ fn replay(
 }
 
 #[test]
+fn verified_append_round_trips_and_replays_with_the_supplied_parameter() {
+    let snapshot = editor();
+    let target = snapshot.elements[0].reference;
+    let mut recorder = MemoryRecorder::default();
+    recorder.start("add note").unwrap();
+    assert_eq!(
+        capture_verified(
+            &mut recorder,
+            &Action {
+                target,
+                operation: Operation::Append(" milk".into())
+            },
+            Verification::Verified,
+            &snapshot,
+            &snapshot,
+            &[("suffix", " milk")],
+        ),
+        Ok(true)
+    );
+    let recorded = recorder.finish().unwrap();
+    let encoded = encode_skills([&recorded]);
+    assert!(!encoded.contains("milk"));
+    let decoded = decode_skills(&encoded).unwrap();
+    let step = &decoded[0].steps[0];
+    assert_eq!(
+        AnchorReplayer.resolve_step(step, &snapshot, &[("suffix", " eggs")]),
+        ReplayResolution::Action(Action {
+            target,
+            operation: Operation::Append(" eggs".into())
+        })
+    );
+    assert_eq!(
+        AnchorReplayer.resolve_step(step, &snapshot, &[]),
+        ReplayResolution::Unresolved
+    );
+}
+
+#[test]
 fn verified_steps_are_recorded_with_anchors_parameters_and_postconditions() {
     let before = editor();
     let after = saved();

@@ -78,6 +78,7 @@ impl AuditedPolicy {
         let operation = match &proposal.action.operation {
             Operation::Invoke => "invoke",
             Operation::SetValue(_) => "set_value",
+            Operation::Append(_) | Operation::AppendSpoken(_) => "append",
             Operation::Toggle => "toggle",
             Operation::Select => "select",
             Operation::Scroll { .. } => "scroll",

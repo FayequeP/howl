@@ -274,6 +274,13 @@ fn live_actions_require_confirmation_regardless_of_spoken_wording_or_operation()
         assert_eq!(io.confirm_prompts.len(), 1);
         assert!(io.confirm_prompts[0].contains(name));
     }
+    let mut io = ScriptedIo::new(Vec::<&str>::new(), [false]);
+    assert_eq!(
+        session.run_command("append \" for Thursday\" to Send", &mut io),
+        StepReport::NeedsConfirmation(Impact::Send)
+    );
+    assert!(io.confirm_prompts[0].contains("append to 'Send' with \" for Thursday\""));
+
     for transcript in ["shoot it over", "buy then install", "click scent"] {
         let mut io = ScriptedIo::new(Vec::<&str>::new(), [true]);
         assert!(matches!(
@@ -954,6 +961,34 @@ fn review_regressions_cover_negative_ocr_quotes_sanitization_overwrite_and_param
         session.run_command("unmatched phrasing", &mut decline_brain),
         StepReport::NeedsConfirmation(Impact::Unknown)
     );
+}
+
+#[test]
+fn unverified_action_tells_the_user_to_check_before_retrying() {
+    let dir = TestDir::new("unverified");
+    let overlay = RecordingOverlay::default();
+    let hints = overlay.hints.clone();
+    let mut session = AppSession::new(
+        fixture_driver_from_snapshot(form_snapshot()),
+        Box::new(AuditedPolicy::open(dir.0.join("audit.log")).unwrap()),
+        Box::new(overlay),
+        Box::new(zipline::ocr::NoOcr),
+        Box::new(zipline::brain::DisabledBrain),
+        CredentialStore::default(),
+        FileSkills::open(dir.0.join("skills.txt")).unwrap(),
+        Route::BackgroundOnly,
+        Duration::ZERO,
+    );
+    let mut io = ScriptedIo::new(["click Save", ":quit"], []);
+
+    assert_eq!(session.run_repl(&mut io), std::process::ExitCode::SUCCESS);
+
+    let result = "Could not verify: invoke 'Save'";
+    assert!(
+        io.stdout
+            .contains(&format!("{result}. Check the target before retrying."))
+    );
+    assert!(hints.borrow().contains(&(HintKind::Result, result.into())));
 }
 
 #[test]

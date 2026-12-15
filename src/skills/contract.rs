@@ -19,6 +19,11 @@ pub enum SkillStep {
         anchor: Anchor,
         parameter: String,
     },
+    AppendFromParameter {
+        anchor: Anchor,
+        parameter: String,
+        spoken: bool,
+    },
     CheckPresent(Anchor),
 }
 

@@ -5,6 +5,7 @@ use std::{
     io,
     sync::{Arc, Mutex, OnceLock, mpsc},
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
@@ -165,23 +166,31 @@ fn run(ready: &mpsc::SyncSender<io::Result<isize>>, pending: &Mutex<Option<Updat
             if message.message == UPDATE_HINT && message.hwnd == hwnd {
                 let update = pending.lock().ok().and_then(|mut pending| pending.take());
                 if let Some(update) = update {
-                    if let Some(id) = active_timer.take() {
+                    if let Some((id, _)) = active_timer.take() {
                         let _ = KillTimer(Some(hwnd), id);
                     }
                     let expiry = update.expiry_ms();
                     display(hwnd, update);
                     if let Some(expiry) = expiry {
+                        let deadline = Instant::now() + Duration::from_millis(u64::from(expiry));
                         timer_id = timer_id.wrapping_add(1).max(1);
                         if SetTimer(Some(hwnd), timer_id, expiry, None) != 0 {
-                            active_timer = Some(timer_id);
+                            active_timer = Some((timer_id, deadline));
                         }
                     }
                 }
             } else if message.message == WM_TIMER && message.hwnd == hwnd {
-                if active_timer == Some(message.wParam.0) {
-                    let _ = KillTimer(Some(hwnd), message.wParam.0);
-                    active_timer = None;
-                    display(hwnd, Update::Hide);
+                if let Some((id, deadline)) = active_timer
+                    && id == message.wParam.0
+                {
+                    let delay = result_timer_delay(deadline, Instant::now());
+                    if delay == 0 {
+                        let _ = KillTimer(Some(hwnd), id);
+                        active_timer = None;
+                        display(hwnd, Update::Hide);
+                    } else {
+                        SetTimer(Some(hwnd), id, delay, None);
+                    }
                 }
             } else {
                 DispatchMessageW(&message);
@@ -304,6 +313,11 @@ unsafe fn frame(hint: DisplayHint) -> Option<Frame> {
         )?;
         Some(Frame { hint, layout })
     }
+}
+
+fn result_timer_delay(deadline: Instant, now: Instant) -> u32 {
+    let nanos = deadline.saturating_duration_since(now).as_nanos();
+    nanos.div_ceil(1_000_000).min(u128::from(RESULT_EXPIRY_MS)) as u32
 }
 
 fn native_rect(rect: TargetRect, origin: TargetRect) -> RECT {
@@ -455,5 +469,16 @@ mod tests {
         assert_eq!(update(HintKind::ConfirmationRequired).expiry_ms(), None);
         assert_eq!(update(HintKind::Progress).expiry_ms(), None);
         assert_eq!(Update::Hide.expiry_ms(), None);
+    }
+
+    #[test]
+    fn an_early_timer_tick_rearms_for_only_the_remaining_time() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_millis(u64::from(RESULT_EXPIRY_MS));
+        assert_eq!(
+            result_timer_delay(deadline, deadline - Duration::from_micros(1)),
+            1
+        );
+        assert_eq!(result_timer_delay(deadline, deadline), 0);
     }
 }

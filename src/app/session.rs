@@ -220,7 +220,9 @@ impl AppSession {
             .cloned()
             .ok_or_else(|| format!("skill '{name}' not found"))?;
         for (index, step) in skill.steps.iter().enumerate() {
-            if let SkillStep::SetFromParameter { parameter, .. } = step {
+            if let SkillStep::SetFromParameter { parameter, .. }
+            | SkillStep::AppendFromParameter { parameter, .. } = step
+            {
                 let mut values = parameters
                     .iter()
                     .filter(|(key, _)| key == parameter)
@@ -840,7 +842,7 @@ impl AppSession {
 
         let result_hint = match verification {
             Verification::Verified => format!("Verified: {op_desc}"),
-            Verification::Unknown => format!("Unverified (Unknown): {op_desc}"),
+            Verification::Unknown => format!("Could not verify: {op_desc}"),
         };
         self.show_hint(HintKind::Result, &result_hint);
 
@@ -918,8 +920,8 @@ impl AppSession {
                 ..
             } => {
                 io.println(&format!(
-                    "Unverified (Unknown): {} — no matching post-action event observed within timeout.",
-                    describe_past_tense(operation, target_name)
+                    "Could not verify: {}. Check the target before retrying.",
+                    describe_operation(operation, target_name)
                 ));
             }
             StepReport::Unmatched { tree_quality } => {
@@ -1098,6 +1100,7 @@ fn describe_operation(operation: &Operation, target_name: &str) -> String {
         Operation::Invoke => format!("invoke '{target_name}'"),
         Operation::SetValue(value) if value.is_empty() => format!("clear '{target_name}'"),
         Operation::SetValue(_) => format!("set value in '{target_name}'"),
+        Operation::Append(_) | Operation::AppendSpoken(_) => format!("append to '{target_name}'"),
         Operation::Toggle => format!("toggle '{target_name}'"),
         Operation::Select => format!("select '{target_name}'"),
         Operation::Scroll { lines } => format!("scroll '{target_name}' by {lines} lines"),
@@ -1107,8 +1110,10 @@ fn describe_operation(operation: &Operation, target_name: &str) -> String {
 fn confirmation_value_preview(operation: &Operation) -> String {
     const MAX_VALUE_CHARS: usize = 80;
 
-    let Operation::SetValue(value) = operation else {
-        return String::new();
+    let (preposition, value) = match operation {
+        Operation::SetValue(value) => ("to", value),
+        Operation::Append(value) | Operation::AppendSpoken(value) => ("with", value),
+        _ => return String::new(),
     };
     if value.is_empty() {
         return String::new();
@@ -1121,7 +1126,7 @@ fn confirmation_value_preview(operation: &Operation) -> String {
         ""
     };
     let escaped = sanitize_for_terminal(&prefix.replace('\\', "\\\\").replace('"', "\\\""));
-    format!(" to \"{escaped}\"{marker}")
+    format!(" {preposition} \"{escaped}\"{marker}")
 }
 
 fn describe_past_tense(operation: &Operation, target_name: &str) -> String {
@@ -1130,6 +1135,7 @@ fn describe_past_tense(operation: &Operation, target_name: &str) -> String {
         Operation::Invoke => format!("invoked {target_name}"),
         Operation::SetValue(value) if value.is_empty() => format!("cleared {target_name}"),
         Operation::SetValue(_) => format!("updated {target_name}"),
+        Operation::Append(_) | Operation::AppendSpoken(_) => format!("appended to {target_name}"),
         Operation::Toggle => format!("toggled {target_name}"),
         Operation::Select => format!("selected {target_name}"),
         Operation::Scroll { lines } => format!("scrolled {target_name} ({lines} lines)"),
@@ -1180,7 +1186,8 @@ fn parse_kv_pairs(raw: &[&str]) -> Result<Vec<(String, String)>, String> {
 fn interactive_help() -> &'static str {
     "\
 Natural commands:
-  click <name> | type <text> into <field> | set <field> to <text> | clear <field>
+  click <name> | type <text> into <field> | append <text> to <field> | clear <field>
+  set <field> to <text>
   toggle <checkbox> | select <name> | scroll up|down [N] in <name>
 Meta commands:
   :inspect                                 List accessible controls in the current target
