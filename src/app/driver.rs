@@ -215,11 +215,18 @@ impl UiDriver for BrowserTarget {
         self.browser
             .navigate(url)
             .map_err(|_| format!("failed to navigate to {url}"))?;
-        let landed = self
-            .browser
-            .wait_for_url_change(&previous, NAV_TIMEOUT)
-            .or_else(|| self.browser.current_url().ok())
-            .unwrap_or_else(|| url.to_string());
+        let same_url = previous.trim_end_matches('/') == url.trim_end_matches('/');
+        let landed = if same_url {
+            self.browser
+                .current_url()
+                .ok()
+                .unwrap_or_else(|| url.to_string())
+        } else {
+            self.browser
+                .wait_for_url_change(&previous, NAV_TIMEOUT)
+                .or_else(|| self.browser.current_url().ok())
+                .unwrap_or_else(|| url.to_string())
+        };
         let _ = self
             .browser
             .wait_for_network_idle(NETWORK_QUIET, NAV_TIMEOUT);

@@ -13,13 +13,16 @@ use zipline::{
     app::{
         cli::{RunMode, TargetSpec, parse_args},
         driver::fixture_driver_from_snapshot,
-        session::{AppSession, StepReport, UserIo, redact_for_remote},
+        session::{
+            AppSession, StepReport, UserIo, redact_for_remote, sanitize_for_terminal,
+            split_meta_args,
+        },
     },
     brain::{
         ByokProvider, CredentialStore, LocalProvider, ProviderConfig,
         contract::{Brain, BrainMode, DecisionContext},
     },
-    core::contract::SkillOutcome,
+    core::contract::{SkillOutcome, SkillStop},
     ocr::contract::{OcrReader, OcrUnavailable, Region, TextLine},
     overlay::contract::{Hint, HintKind, Overlay},
     safety::{AuditedPolicy, contract::Impact},
@@ -453,10 +456,115 @@ fn run_skill_replays_saved_skill_directly() {
 
 #[test]
 fn redactor_masks_emails_keys_and_long_numbers() {
-    let redacted = redact_for_remote("Contact user@domain.com card 4111222233334444 key sk-abc999");
+    let redacted = redact_for_remote(
+        "Contact user@domain.com card 4111222233334444 key=sk-abc999 token:ghp_xyz123",
+    );
     assert_eq!(
         redacted,
-        "Contact [REDACTED_EMAIL] card [REDACTED_NUMBER] key [REDACTED_KEY]"
+        "Contact [REDACTED_EMAIL] card [REDACTED_NUMBER] key=[REDACTED_KEY] token:[REDACTED_KEY]"
+    );
+}
+
+#[test]
+fn review_regressions_cover_negative_ocr_quotes_sanitization_overwrite_and_params() {
+    // Negative OCR coordinates on multi-monitor Windows setups.
+    let neg_ocr = parse_args(["ocr", "-1920", "-50", "800", "200"]).unwrap();
+    assert_eq!(
+        neg_ocr.mode,
+        RunMode::Ocr {
+            x: -1920,
+            y: -50,
+            width: 800,
+            height: 200,
+        }
+    );
+
+    // Quoted arguments with spaces in meta commands.
+    let args =
+        split_meta_args(r#":skill run fill_form name="Alex Morgan" path='C:\My Shots\a.png'"#)
+            .unwrap();
+    assert_eq!(
+        args,
+        vec![
+            ":skill",
+            "run",
+            "fill_form",
+            "name=Alex Morgan",
+            r"path=C:\My Shots\a.png"
+        ]
+    );
+    assert!(split_meta_args(r#":screenshot "unterminated"#).is_err());
+
+    // Terminal control escape sanitization for untrusted UI labels.
+    let safe = sanitize_for_terminal("Save\x1b[31m\r\nFake");
+    assert!(!safe.contains('\x1b'));
+    assert!(!safe.contains('\r'));
+    assert!(!safe.contains('\n'));
+
+    // Missing skill parameter on a later step stops BEFORE executing earlier steps.
+    let dir = TestDir::new("review-regressions");
+    let audit_path = dir.0.join("audit.log");
+    let skills_path = dir.0.join("skills.txt");
+    fs::write(
+        &skills_path,
+        "zipline-skills 1\nskill\ttwo_step\nact\tbutton\tSave\tinvoke\nparam\tedit\tName\tuser\n",
+    )
+    .unwrap();
+
+    let mut session = AppSession::new(
+        fixture_driver_from_snapshot(form_snapshot()),
+        Box::new(AuditedPolicy::open(&audit_path).unwrap()),
+        Box::new(RecordingOverlay::default()),
+        Box::new(zipline::ocr::NoOcr),
+        Box::new(zipline::brain::DisabledBrain),
+        CredentialStore::default(),
+        FileSkills::open(&skills_path).unwrap(),
+        Route::BackgroundOnly,
+        Duration::from_secs(1),
+    );
+    let mut io = ScriptedIo::new(Vec::<&str>::new(), []);
+    assert_eq!(
+        session.run_skill("two_step", &[], &mut io).unwrap(),
+        SkillOutcome::Stopped {
+            step: 1,
+            reason: SkillStop::Unresolved
+        }
+    );
+    // Step 0 ("Save") must NOT have executed or logged an audit entry.
+    assert!(fs::read_to_string(&audit_path).unwrap().is_empty());
+
+    // Overwriting an existing skill requires confirmation; declining preserves original.
+    let mut overwrite_io = ScriptedIo::new(
+        [
+            ":record start two_step",
+            "toggle Agree",
+            ":record finish",
+            ":quit",
+        ],
+        [false],
+    );
+    assert_eq!(
+        session.run_repl(&mut overwrite_io),
+        std::process::ExitCode::SUCCESS
+    );
+    let saved = fs::read_to_string(&skills_path).unwrap();
+    assert!(saved.contains("act\tbutton\tSave\tinvoke"));
+    assert!(!saved.contains("toggle"));
+
+    // Brain-suggested routine actions still require confirmation (never auto-executed).
+    let brain = RecordingRemoteBrain {
+        seen_commands: Rc::new(RefCell::new(Vec::new())),
+        seen_elements: Rc::new(RefCell::new(Vec::new())),
+        suggestion: Some(Action {
+            target: ElementRef { snapshot: 1, id: 3 }, // "Save" (Routine)
+            operation: Operation::Invoke,
+        }),
+    };
+    session.set_brain(Box::new(brain));
+    let mut decline_brain = ScriptedIo::new(Vec::<&str>::new(), [false]);
+    assert_eq!(
+        session.run_command("unmatched phrasing", &mut decline_brain),
+        StepReport::NeedsConfirmation(Impact::Unknown)
     );
 }
 

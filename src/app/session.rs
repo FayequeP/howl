@@ -1,6 +1,6 @@
 use super::{
     cli::{CliConfig, TargetSpec, parse_brain_spec, parse_byok_provider},
-    driver::{DriverEvents, UiDriver, connect_target},
+    driver::{DriverEvents, UiDriver, connect_target, default_fixture_driver},
 };
 use crate::{
     actions::contract::{ActionError, Operation, Route},
@@ -211,6 +211,26 @@ impl AppSession {
             .find(name)
             .cloned()
             .ok_or_else(|| format!("skill '{name}' not found"))?;
+        for (index, step) in skill.steps.iter().enumerate() {
+            if let SkillStep::SetFromParameter { parameter, .. } = step {
+                let mut values = parameters
+                    .iter()
+                    .filter(|(key, _)| key == parameter)
+                    .map(|(_, value)| *value);
+                let valid =
+                    matches!(values.next(), Some(first) if values.all(|other| other == first));
+                if !valid {
+                    self.show_hint(
+                        HintKind::Result,
+                        &format!("Skill stopped: missing parameter '{parameter}'."),
+                    );
+                    return Ok(SkillOutcome::Stopped {
+                        step: index,
+                        reason: SkillStop::Unresolved,
+                    });
+                }
+            }
+        }
         let replayer = AnchorReplayer;
         for (index, step) in skill.steps.iter().enumerate() {
             let stop = |reason| {
@@ -344,12 +364,19 @@ impl AppSession {
     }
 
     fn handle_meta_command(&mut self, line: &str, io: &mut dyn UserIo) {
-        let parts: Vec<&str> = line.split_whitespace().collect();
+        let owned = match split_meta_args(line) {
+            Ok(parts) => parts,
+            Err(error) => {
+                io.eprintln(&error);
+                return;
+            }
+        };
+        let parts: Vec<&str> = owned.iter().map(String::as_str).collect();
         match parts.as_slice() {
             [":inspect"] | [":elements"] => self.cmd_inspect(io),
             [":target", kind, rest @ ..] => self.cmd_target(kind, rest, io),
             [":url", url] => match self.driver.navigate(url) {
-                Ok(landed) => io.println(&format!("Navigated to {landed}")),
+                Ok(landed) => io.println(&format!("Navigated to {}", sanitize_for_terminal(&landed))),
                 Err(error) => io.eprintln(&format!("Navigation failed: {error}")),
             },
             [":screenshot", path] => match self.driver.screenshot_png() {
@@ -365,8 +392,12 @@ impl AppSession {
                     Ok(lines) => {
                         for (rect, text) in lines {
                             io.println(&format!(
-                                "OCR [{},{},{}x{}]: {text}",
-                                rect.x, rect.y, rect.width, rect.height
+                                "OCR [{},{},{}x{}]: {}",
+                                rect.x,
+                                rect.y,
+                                rect.width,
+                                rect.height,
+                                sanitize_for_terminal(&text)
                             ));
                         }
                     }
@@ -399,6 +430,19 @@ impl AppSession {
                     let skill_name = skill.name.clone();
                     let steps = skill.steps.len();
                     self.record_params.clear();
+                    if self.skills.find(&skill_name).is_some() {
+                        let overwrite = io
+                            .confirm(&format!(
+                                "Skill '{skill_name}' already exists. Overwrite it?"
+                            ))
+                            .unwrap_or(false);
+                        if !overwrite {
+                            io.println(&format!(
+                                "Kept existing skill '{skill_name}'; discarded recording."
+                            ));
+                            return;
+                        }
+                    }
                     self.skills.save(skill);
                     if let Some(error) = self.skills.take_write_error() {
                         io.eprintln(&format!(
@@ -460,8 +504,9 @@ impl AppSession {
         let snapshot = self.driver.snapshot();
         if let Some(url) = self.driver.current_url() {
             io.println(&format!(
-                "Target: {} ({url}) | quality: {:?} | elements: {}",
+                "Target: {} ({}) | quality: {:?} | elements: {}",
                 self.driver.label(),
+                sanitize_for_terminal(&url),
                 snapshot.quality,
                 snapshot.elements.len()
             ));
@@ -478,13 +523,27 @@ impl AppSession {
                 "  {}. [{}] \"{}\"",
                 idx + 1,
                 role_label(element.role),
-                element.name
+                sanitize_for_terminal(&element.name)
             ));
         }
     }
 
     fn cmd_target(&mut self, kind: &str, rest: &[&str], io: &mut dyn UserIo) {
-        let spec = match kind.to_ascii_lowercase().as_str() {
+        let kind_lower = kind.to_ascii_lowercase();
+        if matches!(kind_lower.as_str(), "chrome" | "edge") && self.driver.label() == kind_lower {
+            if let Some(url) = rest.first() {
+                match self.driver.navigate(url) {
+                    Ok(landed) => {
+                        io.println(&format!("Navigated to {}", sanitize_for_terminal(&landed)));
+                    }
+                    Err(error) => io.eprintln(&format!("Navigation failed: {error}")),
+                }
+            } else {
+                io.println(&format!("Already using target {kind_lower}."));
+            }
+            return;
+        }
+        let spec = match kind_lower.as_str() {
             "fixture" => TargetSpec::Fixture,
             "chrome" => TargetSpec::Chrome {
                 url: rest.first().map(|s| (*s).to_string()),
@@ -526,6 +585,12 @@ impl AppSession {
                 return;
             }
         };
+        if matches!(spec, TargetSpec::Chrome { .. } | TargetSpec::Edge { .. })
+            && matches!(self.driver.label(), "chrome" | "edge")
+        {
+            // Release the previous browser process and profile lock before launching a new one.
+            self.driver = default_fixture_driver();
+        }
         match connect_target(&spec) {
             Ok(driver) => {
                 let label = driver.label().to_string();
@@ -596,12 +661,17 @@ impl AppSession {
                     Err(error) => io.eprintln(&error),
                 }
             }
-            ["key", "set", provider, key] => match parse_byok_provider(provider) {
-                Ok(parsed) => match self.credentials.set_api_key(parsed, key) {
-                    Ok(()) => io.println(&format!(
-                        "Stored API key for {provider} (provider stays disabled until enabled via :brain byok)."
+            ["key", "set", provider, env_var] => match parse_byok_provider(provider) {
+                Ok(parsed) => match std::env::var(env_var) {
+                    Ok(key) => match self.credentials.set_api_key(parsed, key.trim()) {
+                        Ok(()) => io.println(&format!(
+                            "Stored API key for {provider} from env {env_var} (provider stays disabled until enabled via :brain byok)."
+                        )),
+                        Err(error) => io.eprintln(&format!("Failed to store API key: {error:?}")),
+                    },
+                    Err(_) => io.eprintln(&format!(
+                        "Environment variable '{env_var}' is not set. Export the key in your shell so it is not echoed here."
                     )),
-                    Err(error) => io.eprintln(&format!("Failed to store API key: {error:?}")),
                 },
                 Err(error) => io.eprintln(&error),
             },
@@ -613,7 +683,7 @@ impl AppSession {
                 Err(error) => io.eprintln(&error),
             },
             _ => io.eprintln(
-                "Usage: :brain status | off | local <ollama|lmstudio> <model> [host:port] | byok <provider> <model> | key set|remove <provider> [key]",
+                "Usage: :brain status | off | local <ollama|lmstudio> <model> [host:port] | byok <provider> <model> | key set <provider> <ENV_VAR> | key remove <provider>",
             ),
         }
     }
@@ -653,7 +723,13 @@ impl AppSession {
             .elements
             .iter()
             .find(|element| element.reference == action.target)?;
-        let impact = impact_for(&element.name, &action.operation);
+        // Model suggestions may have been influenced by untrusted on-screen labels:
+        // never auto-approve them as Routine; require at least Impact::Unknown confirmation
+        // (while preserving stricter impacts such as Send/Delete/Pay/AdminOrUac).
+        let impact = match impact_for(&element.name, &action.operation) {
+            Impact::Routine => Impact::Unknown,
+            higher => higher,
+        };
         Some(Proposal { action, impact })
     }
 
@@ -848,25 +924,102 @@ impl AppSession {
 pub fn redact_for_remote(input: &str) -> String {
     input
         .split_whitespace()
-        .map(|token| {
-            let trimmed = token.trim_matches(|c: char| {
-                !c.is_alphanumeric() && c != '@' && c != '-' && c != '_' && c != '.'
-            });
-            if trimmed.contains('@') && trimmed.contains('.') {
-                "[REDACTED_EMAIL]"
-            } else if trimmed.starts_with("sk-")
-                || trimmed.starts_with("AIza")
-                || trimmed.starts_with("ghp_")
-            {
-                "[REDACTED_KEY]"
-            } else if trimmed.chars().filter(|c| c.is_ascii_digit()).count() >= 12 {
-                "[REDACTED_NUMBER]"
-            } else {
-                token
-            }
-        })
+        .map(redact_token)
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn redact_token(token: &str) -> String {
+    if let Some((prefix, value)) = token.split_once('=') {
+        let redacted_value = redact_atom(value);
+        if redacted_value != value {
+            return format!("{prefix}={redacted_value}");
+        }
+    }
+    if let Some((prefix, value)) = token.split_once(':') {
+        let redacted_value = redact_atom(value);
+        if redacted_value != value {
+            return format!("{prefix}:{redacted_value}");
+        }
+    }
+    redact_atom(token).to_string()
+}
+
+fn redact_atom(token: &str) -> &str {
+    let trimmed = token.trim_matches(|c: char| {
+        !c.is_alphanumeric() && c != '@' && c != '-' && c != '_' && c != '.'
+    });
+    if trimmed.contains('@') && trimmed.contains('.') {
+        "[REDACTED_EMAIL]"
+    } else if trimmed.starts_with("sk-")
+        || trimmed.starts_with("AIza")
+        || trimmed.starts_with("ghp_")
+        || trimmed.starts_with("xoxb-")
+        || trimmed.contains("sk-")
+        || trimmed.contains("AIza")
+        || trimmed.contains("ghp_")
+    {
+        "[REDACTED_KEY]"
+    } else if trimmed.chars().filter(|c| c.is_ascii_digit()).count() >= 12 {
+        "[REDACTED_NUMBER]"
+    } else {
+        token
+    }
+}
+
+/// Escapes terminal control characters in untrusted UI labels, URLs, or OCR output.
+pub fn sanitize_for_terminal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_control() {
+            for escaped in ch.escape_default() {
+                out.push(escaped);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Splits a meta-command line while respecting single- and double-quoted arguments.
+pub fn split_meta_args(line: &str) -> Result<Vec<String>, String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    for ch in line.chars() {
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+            }
+            Some(_) => {
+                current.push(ch);
+                in_token = true;
+            }
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+                in_token = true;
+            }
+            None if ch.is_whitespace() => {
+                if in_token {
+                    args.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            None => {
+                current.push(ch);
+                in_token = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        return Err("unterminated quote in command".into());
+    }
+    if in_token {
+        args.push(current);
+    }
+    Ok(args)
 }
 
 pub fn build_provider_brain(
@@ -886,6 +1039,7 @@ pub fn build_provider_brain(
 }
 
 fn describe_operation(operation: &Operation, target_name: &str) -> String {
+    let target_name = sanitize_for_terminal(target_name);
     match operation {
         Operation::Invoke => format!("invoke '{target_name}'"),
         Operation::SetValue(value) if value.is_empty() => format!("clear '{target_name}'"),
@@ -897,6 +1051,7 @@ fn describe_operation(operation: &Operation, target_name: &str) -> String {
 }
 
 fn describe_past_tense(operation: &Operation, target_name: &str) -> String {
+    let target_name = sanitize_for_terminal(target_name);
     match operation {
         Operation::Invoke => format!("invoked {target_name}"),
         Operation::SetValue(value) if value.is_empty() => format!("cleared {target_name}"),
