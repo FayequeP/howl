@@ -25,7 +25,7 @@ $dataDir = Join-Path $env:LOCALAPPDATA $product.DataDir
 $credential = "$($product.CredentialPrefix)installer-test"
 $trayName = [IO.Path]::GetFileNameWithoutExtension($product.TrayExe)
 $silent = '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
-New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+$LogDir = (New-Item -ItemType Directory -Force -Path $LogDir).FullName
 
 Add-Type -TypeDefinition @'
 using System;
