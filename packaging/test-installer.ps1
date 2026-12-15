@@ -24,8 +24,9 @@ try {
         throw 'Setup did not install the executable and Start menu shortcut.'
     }
     $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
-    if ($link.TargetPath -ne $exe) {
-        throw "The Start menu shortcut targets '$($link.TargetPath)' instead of '$exe'."
+    $cmd = Join-Path $env:SystemRoot 'System32\cmd.exe'
+    if ($link.TargetPath -ne $cmd -or $link.Arguments -ne '/D /K .\zipline.exe' -or $link.WorkingDirectory -ne $installDir) {
+        throw 'The Start menu shortcut does not launch Zipline in a console that stays open.'
     }
     $output = & $exe
     if ($LASTEXITCODE -ne 0 -or $output -ne 'Usage: zipline click save') {

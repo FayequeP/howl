@@ -20,4 +20,4 @@ OutputBaseFilename=Zipline-{#ZiplineVersion}-windows-x64-setup
 Source: "..\target\release\zipline.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{userprograms}\Zipline"; Filename: "{app}\zipline.exe"; WorkingDir: "{%USERPROFILE}"
+Name: "{userprograms}\Zipline"; Filename: "{cmd}"; Parameters: "/D /K .\zipline.exe"; WorkingDir: "{app}"; IconFilename: "{app}\zipline.exe"
