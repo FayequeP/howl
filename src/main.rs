@@ -16,7 +16,10 @@ use zipline::{
 };
 #[cfg(windows)]
 use zipline::{
-    commands::contract::{CommandResolver, Resolution},
+    commands::{
+        contract::{CommandResolver, Resolution},
+        speech::{SpeechResolver, clauses},
+    },
     voice::windows::listen_once,
 };
 
@@ -47,9 +50,9 @@ fn main() -> ExitCode {
         }],
     };
     #[cfg(windows)]
-    let input = if args[0] == "--voice" {
+    let transcript = if args[0] == "--voice" {
         match voice_command(&args[1..], &snapshot) {
-            Ok(Some(command)) => command,
+            Ok(Some(command)) => Some(command),
             Ok(None) => return ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("Voice input: {error}");
@@ -57,10 +60,8 @@ fn main() -> ExitCode {
             }
         }
     } else {
-        args.join(" ")
+        None
     };
-    #[cfg(not(windows))]
-    let input = args.join(" ");
 
     let mut events = FixtureUi::new(snapshot.clone(), []);
     let mut actions = FixtureExecutor::new(snapshot.clone(), events.event_sink());
@@ -72,13 +73,25 @@ fn main() -> ExitCode {
         actions: &mut actions,
         verifier: &mut EventVerifier,
     };
-    match engine.run_step(&input, Duration::from_millis(200)) {
+    let timeout = Duration::from_millis(200);
+    #[cfg(windows)]
+    if let Some(transcript) = transcript {
+        for outcome in engine.run_spoken_request(&transcript, &SpeechResolver::default(), timeout) {
+            report(outcome);
+        }
+        return ExitCode::SUCCESS;
+    }
+    report(engine.run_step(&args.join(" "), timeout));
+    ExitCode::SUCCESS
+}
+
+fn report(outcome: StepOutcome) {
+    match outcome {
         StepOutcome::Completed(Verification::Verified) => {
             println!("Verified: invoked Save (simulated; no desktop changes).");
         }
         result => println!("Demo outcome: {result:?}"),
     }
-    ExitCode::SUCCESS
 }
 
 #[cfg(windows)]
@@ -87,7 +100,12 @@ fn voice_command(args: &[String], snapshot: &Snapshot) -> Result<Option<String>,
         return Err("usage: zipline --voice <libvosk.dll> <model-directory>".into());
     };
     listen_once(Path::new(dll), Path::new(model), |partial| {
-        if matches!(Grammar.resolve(partial, snapshot), Resolution::Action(_)) {
+        if clauses(partial).next().is_some_and(|clause| {
+            matches!(
+                SpeechResolver::default().resolve(clause, snapshot),
+                Resolution::Action(_)
+            )
+        }) {
             eprintln!("Planning a possible command; awaiting final transcript.");
         }
     })
