@@ -65,6 +65,8 @@ pub struct ExplorerChange {
     pub(crate) source: Option<std::path::PathBuf>,
     pub(crate) destination: std::path::PathBuf,
     pub(crate) collision: bool,
+    #[cfg(windows)]
+    destination_identity: Option<explorer::FileIdentity>,
 }
 
 #[cfg(windows)]
@@ -142,12 +144,43 @@ impl ExplorerChange {
             return Err(ActionError::Unavailable);
         }
         Ok(Self {
+            destination_identity: if existing.is_some() {
+                Some(explorer::file_identity(&destination)?)
+            } else {
+                None
+            },
             directory,
             command,
             source,
             destination,
             collision: existing.is_some(),
         })
+    }
+}
+
+#[cfg(all(windows, test))]
+mod explorer_change_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn overwrite_plan_changes_if_the_destination_is_replaced() {
+        let root = std::env::temp_dir().join(format!("zipline-overwrite-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("source.txt"), "source").unwrap();
+        fs::write(root.join("target.txt"), "before").unwrap();
+        fs::write(root.join("replacement.txt"), "after!").unwrap();
+        let command = ExplorerCommand::Rename {
+            item: "source.txt".into(),
+            name: "target.txt".into(),
+        };
+        let approved = ExplorerChange::prepare(root.clone(), command.clone()).unwrap();
+        fs::rename(root.join("target.txt"), root.join("original.txt")).unwrap();
+        fs::rename(root.join("replacement.txt"), root.join("target.txt")).unwrap();
+        let current = ExplorerChange::prepare(root.clone(), command).unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(approved.collision && current.collision);
+        assert_ne!(approved, current);
     }
 }
 
