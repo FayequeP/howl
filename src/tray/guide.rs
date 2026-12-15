@@ -1,71 +1,211 @@
 //! Guide mode in the tray: "where is X" outlines the control and says where it is.
-//! It reads the window and never acts on it; only "open it" after a menu answer opens
-//! that menu, through the normal instruction loop.
+//! It reads the window and never acts on it. Only "open it", after an answer that
+//! outlined a menu, opens that same menu, through the normal instruction loop.
 
 use crate::shell::{PendingClarification, StepResult};
 use zipline::{
-    commands::guide::{self, Located},
+    commands::guide::{self, GuideRequest, Located},
     core::contract::{Scope, StepOutcome},
+    safety::contract::Proposal,
+    uia::contract::{Bounds, Element, Snapshot},
     verification::contract::Verification,
 };
+
+/// What a guide answer waits for from the user next.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum GuideFollowUp {
+    /// The answer outlined the opener of the menu holding `item`. "open it" opens that
+    /// opener: the one with this name that still opens a menu at these bounds.
+    OpenMenu {
+        menu: String,
+        item: String,
+        bounds: Bounds,
+    },
+    /// Several controls matched `target`; the reply says which one to point at.
+    Choose { target: String },
+}
 
 pub(crate) enum Guided {
     /// The answer to show, with the control to outline. Nothing was acted on.
     Shown(Box<StepResult>),
-    /// The user asked to open the menu `menu` that holds `item`.
-    OpenMenu { menu: String, item: String },
+    /// Open the menu the answer outlined: `proposal` clicks its opener in `snapshot`.
+    OpenMenu {
+        snapshot: Snapshot,
+        proposal: Proposal,
+        menu: String,
+        item: String,
+    },
 }
 
-/// Answer a guide-mode instruction, or an "open it" reply to a guide answer that named a
-/// menu. Returns `None` for anything else, so the instruction runs as usual.
+/// Answer a guide-mode instruction, or the user's reply to a guide answer. Returns
+/// `None` for anything else, so the instruction runs as usual.
 pub(crate) fn intercept(
     scope: &mut dyn Scope,
     command: &str,
     spoken: bool,
     pending: Option<&PendingClarification>,
 ) -> Option<Guided> {
-    let (request, original) = match guide::parse(command) {
-        Some(request) => (request, command),
-        None => {
-            let pending = pending.filter(|_| guide::is_open_reply(command))?;
-            let request = guide::parse(&pending.original_command)?;
-            (
-                guide::GuideRequest {
-                    open_menu: true,
-                    ..request
-                },
-                pending.original_command.as_str(),
-            )
-        }
-    };
-    let snapshot = scope.snapshot();
-    let located = guide::locate(&request.target, &snapshot);
-    if let Located::InMenu { menu } = &located
-        && request.open_menu
-    {
-        return Some(Guided::OpenMenu {
-            menu: menu.name.trim().to_string(),
-            item: request.target,
-        });
+    if let Some(request) = guide::parse(command) {
+        return Some(answer(scope, command, spoken, request));
     }
-    let shown = StepOutcome::Completed(Verification::Verified);
-    let (outcome, outlined, clarification) = match &located {
-        Located::Here(element) => (shown, Some(element.reference), None),
-        Located::InMenu { menu } => (
-            shown,
-            Some(menu.reference),
-            Some(PendingClarification {
-                original_command: original.to_string(),
-                spoken,
-                remaining: String::new(),
-            }),
-        ),
-        Located::Several(_) => (StepOutcome::Ambiguous, None, None),
-        Located::Missing(_) | Located::Unreadable => (StepOutcome::Unmatched, None, None),
+    match pending.and_then(|pending| pending.guide.as_deref())? {
+        GuideFollowUp::OpenMenu { menu, item, bounds } if guide::is_open_reply(command) => {
+            Some(reopen(scope, menu, item, *bounds))
+        }
+        GuideFollowUp::OpenMenu { .. } => None,
+        GuideFollowUp::Choose { target } => Some(choose(scope, command, spoken, target)),
+    }
+}
+
+fn answer(scope: &mut dyn Scope, command: &str, spoken: bool, request: GuideRequest) -> Guided {
+    let snapshot = scope.snapshot();
+    let located = guide::locate(&request.target, &snapshot, |element| {
+        scope.opens_menu(element)
+    });
+    let found = match &located {
+        Located::Here(element) | Located::InMenu { menu: element } => Some((*element).clone()),
+        _ => None,
+    };
+    let Some(found) = found else {
+        let (outcome, guide) = match &located {
+            Located::Several(_) => (
+                StepOutcome::Ambiguous,
+                Some(GuideFollowUp::Choose {
+                    target: request.target.clone(),
+                }),
+            ),
+            _ => (StepOutcome::Unmatched, None),
+        };
+        return shown(
+            outcome,
+            guide::message(&request.target, &located),
+            None,
+            follow_up(command, spoken, guide),
+        );
+    };
+    let Some(bounds) = scope.bounds(found.reference) else {
+        return shown(
+            StepOutcome::Unmatched,
+            guide::not_visible_message(&found),
+            None,
+            None,
+        );
     };
     let message = guide::message(&request.target, &located);
-    let bounds = outlined.and_then(|element| scope.bounds(element));
-    Some(Guided::Shown(Box::new(StepResult {
+    if !matches!(located, Located::InMenu { .. }) {
+        return shown(SHOWN, message, Some(bounds), None);
+    }
+    if request.open_menu {
+        return Guided::OpenMenu {
+            proposal: guide::open_menu_proposal(&found),
+            snapshot,
+            menu: found.name.trim().to_string(),
+            item: request.target,
+        };
+    }
+    let guide = GuideFollowUp::OpenMenu {
+        menu: found.name.clone(),
+        item: request.target,
+        bounds,
+    };
+    shown(
+        SHOWN,
+        message,
+        Some(bounds),
+        follow_up(command, spoken, Some(guide)),
+    )
+}
+
+/// "open it": open exactly the opener the answer outlined, or nothing.
+fn reopen(scope: &mut dyn Scope, menu: &str, item: &str, bounds: Bounds) -> Guided {
+    let snapshot = scope.snapshot();
+    let same: Vec<Element> = snapshot
+        .elements
+        .iter()
+        .filter(|element| {
+            element.name == menu
+                && scope.bounds(element.reference) == Some(bounds)
+                && scope.opens_menu(element)
+        })
+        .cloned()
+        .collect();
+    match same.as_slice() {
+        [opener] => Guided::OpenMenu {
+            proposal: guide::open_menu_proposal(opener),
+            snapshot,
+            menu: menu.trim().to_string(),
+            item: item.to_string(),
+        },
+        _ => shown(
+            StepOutcome::Unmatched,
+            format!(
+                "The {} menu is no longer where I pointed, so nothing was opened.",
+                menu.trim().replace('&', "")
+            ),
+            None,
+            None,
+        ),
+    }
+}
+
+/// The reply to "Say which one.": point at the control it names. It is never run as a
+/// command.
+fn choose(scope: &mut dyn Scope, reply: &str, spoken: bool, target: &str) -> Guided {
+    let reply = guide::parse(reply).map_or_else(|| reply.trim().to_string(), |r| r.target);
+    let snapshot = scope.snapshot();
+    let picked = match guide::locate(target, &snapshot, |element| scope.opens_menu(element)) {
+        Located::Several(candidates) => match guide::pick(&reply, &candidates).as_slice() {
+            [one] => Some((*one).clone()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(picked) = picked else {
+        let request = GuideRequest {
+            target: reply.clone(),
+            open_menu: false,
+        };
+        return answer(scope, &format!("where is {reply}"), spoken, request);
+    };
+    match scope.bounds(picked.reference) {
+        Some(bounds) => shown(
+            SHOWN,
+            guide::message(&reply, &Located::Here(&picked)),
+            Some(bounds),
+            None,
+        ),
+        None => shown(
+            StepOutcome::Unmatched,
+            guide::not_visible_message(&picked),
+            None,
+            None,
+        ),
+    }
+}
+
+/// A guide answer that outlined its control. It ran nothing, so nothing was executed.
+const SHOWN: StepOutcome = StepOutcome::Completed(Verification::Verified);
+
+fn follow_up(
+    command: &str,
+    spoken: bool,
+    guide: Option<GuideFollowUp>,
+) -> Option<PendingClarification> {
+    guide.map(|guide| PendingClarification {
+        original_command: command.to_string(),
+        spoken,
+        remaining: String::new(),
+        guide: Some(Box::new(guide)),
+    })
+}
+
+fn shown(
+    outcome: StepOutcome,
+    message: String,
+    bounds: Option<Bounds>,
+    clarification: Option<PendingClarification>,
+) -> Guided {
+    Guided::Shown(Box::new(StepResult {
         outcome,
         message,
         clarification,
@@ -73,12 +213,14 @@ pub(crate) fn intercept(
         executed_any: false,
         bounds,
         dialog: None,
-    })))
+    }))
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::shell::{Presenter, Preview, StepResult, execute_command_in_window};
+    use crate::shell::{
+        PendingClarification, Presenter, Preview, StepResult, execute_command_in_window,
+    };
     use std::time::Duration;
     use zipline::{
         actions::contract::{Action, ActionError, Operation, Receipt, Route},
@@ -103,36 +245,78 @@ mod tests {
         }
     }
 
-    /// A Notepad-like window that records everything done to it.
-    #[derive(Default)]
+    /// A window that records everything done to it. Controls are `(id, role, name)`;
+    /// `openers` open menus, `hidden` have no area on screen, and a control is placed by
+    /// `place` of its id unless `moved`.
     struct Window {
+        controls: Vec<(u64, Role, &'static str)>,
+        openers: Vec<u64>,
+        hidden: Vec<u64>,
+        moved: Vec<u64>,
         executed: Vec<Action>,
         event: Option<UiEvent>,
     }
 
+    impl Default for Window {
+        fn default() -> Self {
+            Self::with(
+                &[
+                    (FILE, Role::Other, "File"),
+                    (2, Role::Other, "Edit"),
+                    (3, Role::Other, "View"),
+                    (4, Role::Edit, "Text editor"),
+                    (SETTINGS, Role::Button, "Settings"),
+                    (6, Role::Button, "Delete draft"),
+                ],
+                &[FILE, 2, 3],
+            )
+        }
+    }
+
+    impl Window {
+        fn with(controls: &[(u64, Role, &'static str)], openers: &[u64]) -> Self {
+            Self {
+                controls: controls.to_vec(),
+                openers: openers.to_vec(),
+                hidden: Vec::new(),
+                moved: Vec::new(),
+                executed: Vec::new(),
+                event: None,
+            }
+        }
+
+        fn element(&self, id: u64) -> Option<&(u64, Role, &'static str)> {
+            self.controls.iter().find(|(known, _, _)| *known == id)
+        }
+    }
+
     impl UiReader for Window {
         fn snapshot(&mut self) -> Snapshot {
-            let item = |id, role, name: &str| Element {
-                reference: ElementRef { snapshot: 1, id },
-                role,
-                name: name.into(),
-            };
             Snapshot {
                 version: 1,
                 quality: TreeQuality::Usable,
-                elements: vec![
-                    item(FILE, Role::Other, "File"),
-                    item(2, Role::Other, "Edit"),
-                    item(3, Role::Other, "View"),
-                    item(4, Role::Edit, "Text editor"),
-                    item(SETTINGS, Role::Button, "Settings"),
-                    item(6, Role::Button, "Delete draft"),
-                ],
+                elements: self
+                    .controls
+                    .iter()
+                    .map(|&(id, role, name)| Element {
+                        reference: ElementRef { snapshot: 1, id },
+                        role,
+                        name: name.into(),
+                    })
+                    .collect(),
             }
         }
 
         fn bounds(&mut self, element: ElementRef) -> Option<Bounds> {
-            Some(place(element.id))
+            let (id, _, _) = *self.element(element.id)?;
+            if self.hidden.contains(&id) {
+                return None;
+            }
+            Some(if self.moved.contains(&id) {
+                place(id + 50)
+            } else {
+                place(id)
+            })
         }
     }
 
@@ -154,6 +338,10 @@ mod tests {
             self.event = Some(expected);
             Ok(Receipt { expected })
         }
+
+        fn opens_menu(&mut self, element: &Element) -> bool {
+            self.openers.contains(&element.reference.id)
+        }
     }
 
     #[derive(Default)]
@@ -168,13 +356,12 @@ mod tests {
 
     fn run(
         window: &mut Window,
-        shown: &mut Shown,
         command: &str,
-        pending: Option<&crate::shell::PendingClarification>,
+        pending: Option<&PendingClarification>,
     ) -> StepResult {
         execute_command_in_window(
             window,
-            shown,
+            &mut Shown::default(),
             command,
             false,
             pending,
@@ -184,14 +371,29 @@ mod tests {
         )
     }
 
+    fn clicked(window: &Window) -> Vec<u64> {
+        window
+            .executed
+            .iter()
+            .map(|action| {
+                assert_eq!(action.operation, Operation::Invoke);
+                action.target.id
+            })
+            .collect()
+    }
+
     #[test]
     fn where_is_outlines_the_control_and_acts_on_nothing() {
         let (mut window, mut shown) = (Window::default(), Shown::default());
-        let result = run(
+        let result = execute_command_in_window(
             &mut window,
             &mut shown,
             "where is the Settings button?",
+            false,
             None,
+            None,
+            None,
+            Duration::from_millis(50),
         );
         assert_eq!(result.message, "Here is \"Settings\".");
         assert_eq!(result.bounds, Some(place(SETTINGS)));
@@ -210,13 +412,8 @@ mod tests {
 
     #[test]
     fn pointing_at_a_risky_control_neither_asks_nor_acts() {
-        let (mut window, mut shown) = (Window::default(), Shown::default());
-        let result = run(
-            &mut window,
-            &mut shown,
-            "show me where Delete draft is",
-            None,
-        );
+        let mut window = Window::default();
+        let result = run(&mut window, "show me where Delete draft is", None);
         assert_eq!(result.message, "Here is \"Delete draft\".");
         assert_eq!(result.bounds, Some(place(6)));
         assert!(result.confirmation.is_none());
@@ -225,8 +422,8 @@ mod tests {
 
     #[test]
     fn a_closed_menu_item_names_its_menu_and_opens_it_only_when_asked() {
-        let (mut window, mut shown) = (Window::default(), Shown::default());
-        let result = run(&mut window, &mut shown, "show me where Save as is", None);
+        let mut window = Window::default();
+        let result = run(&mut window, "show me where Save as is", None);
         assert_eq!(
             result.message,
             "\"Save as\" is in the File menu. Say \"open it\" to open File."
@@ -237,43 +434,32 @@ mod tests {
             .clarification
             .expect("an open-it follow-up is remembered");
 
-        let opened = run(&mut window, &mut shown, "open it", Some(&pending));
-        assert_eq!(opened.message, "Opened File. \"Save as\" is in this menu.");
-        assert_eq!(
-            window.executed,
-            [Action {
-                target: ElementRef {
-                    snapshot: 1,
-                    id: FILE
-                },
-                operation: Operation::Invoke,
-            }],
-            "only the menu opener is clicked"
+        let mut shown = Shown::default();
+        let opened = execute_command_in_window(
+            &mut window,
+            &mut shown,
+            "open it",
+            false,
+            Some(&pending),
+            None,
+            None,
+            Duration::from_millis(50),
         );
+        assert_eq!(opened.message, "Opened File. \"Save as\" is in this menu.");
+        assert_eq!(clicked(&window), [FILE], "only the menu opener is clicked");
         assert_eq!(shown.0.len(), 1, "opening the menu is outlined first");
         assert_eq!(shown.0[0].bounds, Some(place(FILE)));
     }
 
     #[test]
     fn where_is_and_open_it_opens_only_the_menu() {
-        let (mut window, mut shown) = (Window::default(), Shown::default());
-        let result = run(
-            &mut window,
-            &mut shown,
-            "where is Save as and open it",
-            None,
-        );
+        let mut window = Window::default();
+        let result = run(&mut window, "where is Save as and open it", None);
         assert_eq!(result.message, "Opened File. \"Save as\" is in this menu.");
-        assert_eq!(window.executed.len(), 1);
-        assert_eq!(window.executed[0].target.id, FILE);
+        assert_eq!(clicked(&window), [FILE]);
 
-        let (mut window, mut shown) = (Window::default(), Shown::default());
-        let result = run(
-            &mut window,
-            &mut shown,
-            "where is Settings and open it",
-            None,
-        );
+        let mut window = Window::default();
+        let result = run(&mut window, "where is Settings and open it", None);
         assert_eq!(result.message, "Here is \"Settings\".");
         assert!(
             window.executed.is_empty(),
@@ -283,22 +469,136 @@ mod tests {
 
     #[test]
     fn open_it_without_a_guide_answer_is_an_ordinary_command() {
-        let (mut window, mut shown) = (Window::default(), Shown::default());
-        let result = run(&mut window, &mut shown, "open it", None);
+        let mut window = Window::default();
+        let result = run(&mut window, "open it", None);
         assert_eq!(result.outcome, StepOutcome::Unmatched);
         assert!(window.executed.is_empty());
     }
 
     #[test]
     fn no_match_says_so_with_the_closest_names_and_acts_on_nothing() {
-        let (mut window, mut shown) = (Window::default(), Shown::default());
-        let result = run(&mut window, &mut shown, "where is Setings", None);
+        let mut window = Window::default();
+        let result = run(&mut window, "where is Setings", None);
         assert_eq!(result.outcome, StepOutcome::Unmatched);
         assert_eq!(
             result.message,
             "No \"Setings\" here. Closest: \"Settings\"."
         );
         assert_eq!(result.bounds, None);
+        assert!(window.executed.is_empty());
+    }
+
+    #[test]
+    fn a_plain_button_or_link_named_like_a_menu_is_not_a_menu() {
+        let mut window = Window::with(
+            &[
+                (1, Role::Button, "Edit"),
+                (2, Role::Other, "Help"),
+                (3, Role::Button, "Settings"),
+            ],
+            &[],
+        );
+        let result = run(&mut window, "where is Copy and open it", None);
+        assert_eq!(result.message, "No \"Copy\" in this window.");
+        assert!(result.clarification.is_none());
+        let result = run(&mut window, "where is About and open it", None);
+        assert_eq!(result.outcome, StepOutcome::Unmatched);
+        assert!(window.executed.is_empty());
+    }
+
+    #[test]
+    fn open_it_clicks_the_outlined_opener_not_another_control_of_that_name() {
+        let mut window = Window::with(&[(1, Role::Button, "Edit"), (2, Role::Other, "Edit")], &[2]);
+        let result = run(&mut window, "where is Copy", None);
+        assert_eq!(result.bounds, Some(place(2)));
+        let pending = result.clarification.expect("open-it follow-up");
+        run(&mut window, "open it", Some(&pending));
+        assert_eq!(clicked(&window), [2]);
+    }
+
+    #[test]
+    fn open_it_refuses_when_the_outlined_opener_is_gone_or_moved() {
+        let mut window = Window::default();
+        let pending = run(&mut window, "where is Save as", None)
+            .clarification
+            .expect("open-it follow-up");
+
+        window.controls[0] = (FILE, Role::Other, "Choose file");
+        let result = run(&mut window, "open it", Some(&pending));
+        assert_eq!(
+            result.message,
+            "The File menu is no longer where I pointed, so nothing was opened."
+        );
+        assert!(window.executed.is_empty());
+
+        window.controls[0] = (FILE, Role::Other, "File");
+        window.moved.push(FILE);
+        run(&mut window, "open it", Some(&pending));
+        assert!(window.executed.is_empty());
+
+        let mut window = Window::with(
+            &[(1, Role::Other, "File"), (2, Role::Other, "File")],
+            &[1, 2],
+        );
+        let result = run(&mut window, "where is Save as", None);
+        assert_eq!(result.outcome, StepOutcome::Ambiguous);
+        assert!(window.executed.is_empty());
+    }
+
+    #[test]
+    fn the_reply_to_which_one_only_points_and_never_acts() {
+        let mut window = Window::with(
+            &[
+                (1, Role::Button, "Save draft"),
+                (2, Role::Button, "Save copy"),
+                (3, Role::Edit, "Search"),
+            ],
+            &[],
+        );
+        let result = run(&mut window, "where is save", None);
+        assert_eq!(result.outcome, StepOutcome::Ambiguous);
+        let pending = result.clarification.expect("the choice is remembered");
+
+        let result = run(&mut window, "Save copy", Some(&pending));
+        assert_eq!(result.message, "Here is \"Save copy\".");
+        assert_eq!(result.bounds, Some(place(2)));
+
+        let result = run(&mut window, "Search history", Some(&pending));
+        assert_eq!(result.outcome, StepOutcome::Unmatched);
+
+        let result = run(&mut window, "Save", Some(&pending));
+        assert_eq!(result.outcome, StepOutcome::Ambiguous);
+
+        run(&mut window, "click Save copy", Some(&pending));
+
+        assert!(
+            window.executed.is_empty(),
+            "a reply to a guide answer never acts"
+        );
+    }
+
+    #[test]
+    fn a_control_off_screen_is_reported_as_not_visible_and_never_opened() {
+        let mut window = Window::default();
+        window.hidden.push(SETTINGS);
+        let result = run(&mut window, "where is Settings", None);
+        assert_eq!(
+            result.message,
+            "\"Settings\" is in this window but not visible. Scroll or resize the window to find it."
+        );
+        assert_eq!(result.bounds, None);
+        assert_ne!(
+            result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+
+        window.hidden.push(FILE);
+        let result = run(&mut window, "where is Save as and open it", None);
+        assert_eq!(result.bounds, None);
+        assert!(
+            result.clarification.is_none(),
+            "nothing to open later either"
+        );
         assert!(window.executed.is_empty());
     }
 }

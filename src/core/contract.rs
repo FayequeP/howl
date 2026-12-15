@@ -75,6 +75,12 @@ pub trait Scope: UiReader + UiEvents {
     fn follow_dialog(&mut self) -> Option<String> {
         None
     }
+
+    /// True when `element` of the latest snapshot opens a menu: a menu bar or menu item,
+    /// or a menu button, that can expand.
+    fn opens_menu(&mut self, _element: &Element) -> bool {
+        false
+    }
 }
 
 /// What a resolver found for one step.

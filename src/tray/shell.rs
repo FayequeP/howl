@@ -1,4 +1,4 @@
-use crate::guide::{self, Guided};
+use crate::guide::{self, GuideFollowUp, Guided};
 use std::{fs, io, path::Path, time::Duration};
 use zipline::{
     actions::contract::{Operation, Route},
@@ -12,7 +12,10 @@ use zipline::{
     core::contract::{
         InstructionLoop, Operator, Planned, Report, Resolved, Scope, Settings, Step, StepOutcome,
     },
-    safety::{FixedPolicy, contract::Impact},
+    safety::{
+        FixedPolicy,
+        contract::{Impact, Proposal},
+    },
     uia::contract::{Bounds, Snapshot},
     verification::{EventVerifier, contract::Verification},
 };
@@ -82,6 +85,8 @@ pub struct PendingClarification {
     pub original_command: String,
     pub spoken: bool,
     pub remaining: String,
+    /// Set when this follows a guide answer ("where is X"), whose reply is a guide reply.
+    pub guide: Option<Box<GuideFollowUp>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -191,8 +196,13 @@ pub fn execute_command_in_window(
 
     match guide::intercept(scope, trimmed, spoken, pending) {
         Some(Guided::Shown(result)) => return *result,
-        Some(Guided::OpenMenu { menu, item }) => {
-            return open_guided_menu(scope, presenter, &menu, &item, window_title, timeout);
+        Some(Guided::OpenMenu {
+            snapshot,
+            proposal,
+            menu,
+            item,
+        }) => {
+            return open_guided_menu(scope, presenter, snapshot, proposal, &menu, &item, timeout);
         }
         None => {}
     }
@@ -221,6 +231,7 @@ pub fn execute_command_in_window(
                             original_command: pending.original_command.clone(),
                             spoken: true,
                             remaining: String::new(),
+                            guide: None,
                         }),
                     )
                 }
@@ -264,24 +275,35 @@ pub fn execute_command_in_window(
     execute_spoken(scope, presenter, trimmed, approved, window_title, timeout)
 }
 
-/// Open the menu a guide answer named, through the instruction loop: it is outlined
+/// Open the menu a guide answer outlined, through the instruction loop: it is outlined
 /// and safety-checked like any click. The item inside it is never chosen.
 fn open_guided_menu(
     scope: &mut dyn Scope,
     presenter: &mut dyn Presenter,
+    snapshot: Snapshot,
+    proposal: Proposal,
     menu: &str,
     item: &str,
-    window_title: Option<&str>,
     timeout: Duration,
 ) -> StepResult {
-    let open = format!("click \"{}\"", menu.replace('"', ""));
-    let mut result = execute_spoken(scope, presenter, &open, None, window_title, timeout);
+    let report = run_step(
+        scope,
+        presenter,
+        snapshot,
+        Step::new(move |_: &Snapshot| Resolved::Proposal(proposal.clone())),
+        None,
+        timeout,
+    );
+    let mut result = action_result(report, &format!("open {menu}"), "", None);
     if result.outcome == StepOutcome::Completed(Verification::Verified) {
         result.message = format!(
             "Opened {}. \"{}\" is in this menu.",
-            brief(menu, NAME_LIMIT),
+            brief(menu, NAME_LIMIT).replace('&', ""),
             brief(item, NAME_LIMIT)
         );
+    }
+    if matches!(result.outcome, StepOutcome::Completed(_)) {
+        result.executed_any = true;
     }
     result
 }
@@ -311,6 +333,7 @@ pub fn execute_approved_in_window(
             original_command: pending.original_command.clone(),
             spoken: pending.spoken,
             remaining: String::new(),
+            guide: None,
         };
         execute_command_in_window(
             scope,
@@ -440,6 +463,7 @@ fn execute_clause(
                     original_command: clause.to_string(),
                     spoken: true,
                     remaining: tail.trim().to_string(),
+                    guide: None,
                 }),
                 ..StepResult::simple(StepOutcome::Ambiguous, message)
             }
