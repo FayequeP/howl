@@ -5,6 +5,7 @@ resolver = "3"
 name = "zipline"
 version = "0.1.0"
 edition = "2024"
+license = "Apache-2.0"
 default-run = "zipline"
 publish = false
 

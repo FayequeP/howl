@@ -35,8 +35,9 @@ version with a hyphen (`0.2.0-beta.1`) is published as a pre-release.
 
 - Installs for the current Windows account only, without administrator
   rights, into `%LOCALAPPDATA%\Programs\Zipline`: the tray app
-  `zipline-tray.exe`, the voice CLI `zipline.exe`, the app icon and the
-  clean-up script used by the uninstaller.
+  `zipline-tray.exe`, the voice CLI `zipline.exe`, the app icon, the
+  clean-up script used by the uninstaller, and `LICENSE.txt` and
+  `THIRD-PARTY-NOTICES.txt`.
 - Adds a **Zipline** Start menu entry that starts the tray app, with the wolf
   icon.
 - Offers **Start with Windows**, ticked by default. It adds a `Zipline` value
