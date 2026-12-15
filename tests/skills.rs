@@ -407,5 +407,22 @@ fn skills_round_trip_through_text_and_file_storage() {
     for skill in &skills {
         assert_eq!(reopened.find(&skill.name), Some(skill));
     }
+
+    let mut first = FileSkills::open(&path).unwrap();
+    let mut second = FileSkills::open(&path).unwrap();
+    let mut extra = note_skill();
+    extra.name = "from first".into();
+    first.save(extra.clone());
+    extra.name = "from second".into();
+    second.save(extra);
+    let merged = FileSkills::open(&path).unwrap();
+    assert!(merged.find("from first").is_some());
+    assert!(merged.find("from second").is_some());
+    assert_eq!(merged.find("save note"), Some(&skills[0]));
+
+    std::fs::write(&path, "corrupt").unwrap();
+    second.save(note_skill());
+    assert!(second.take_write_error().is_some());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "corrupt");
     std::fs::remove_dir_all(&dir).unwrap();
 }
