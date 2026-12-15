@@ -8,9 +8,14 @@ $cache = (New-Item -ItemType Directory -Force "$PSScriptRoot/../../target/voice-
 Import-VoiceAudioDevices $cache
 try {
     foreach ($service in 'AudioEndpointBuilder', 'Audiosrv') {
-        if ((Get-Service $service).Status -ne 'Running') {
-            Set-Service $service -StartupType Manual
+        $audioService = Get-Service $service
+        if ($audioService.Status -eq 'Running') { continue }
+        $wasDisabled = $audioService.StartType -eq 'Disabled'
+        if ($wasDisabled) { Set-Service $service -StartupType Manual }
+        try {
             Start-Service $service
+        } finally {
+            if ($wasDisabled) { Set-Service $service -StartupType Disabled }
         }
     }
 } catch {
