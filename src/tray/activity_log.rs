@@ -1,0 +1,592 @@
+//! A local, text-only record of what Zipline did: when, the instruction, the control,
+//! the action, the result and any approval. It holds no screenshots and never the text
+//! Zipline typed: a typed value is hidden from the instruction too, so a password or
+//! other secret typed through Zipline never reaches the file.
+
+use crate::shell::ConfirmationDetail;
+use std::{
+    fs::{self, OpenOptions},
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use zipline::{
+    actions::contract::Operation,
+    core::contract::{Report, StepOutcome},
+    verification::contract::Verification,
+};
+
+pub const HEADER: &str = "Zipline activity log. Text only: no screenshots, and text Zipline types is never written here.";
+/// Shown in place of a typed value inside an instruction.
+pub const HIDDEN_TEXT: &str = "[typed text hidden]";
+/// Shown in place of an instruction that may hold typed text Zipline could not pick out.
+pub const HIDDEN_INSTRUCTION: &str = "[instruction hidden: it may contain typed text]";
+/// Words that introduce text to type. An instruction that uses one but resolved to no
+/// typing action is hidden, since the text in it cannot be told apart.
+const TYPING_WORDS: &[&str] = &[
+    "type",
+    "enter",
+    "write",
+    "input",
+    "paste",
+    "fill",
+    "put",
+    "add",
+    "append",
+    "set",
+    "password",
+    "passcode",
+    "passphrase",
+    "pin",
+    "secret",
+];
+const FIELD_LIMIT: usize = 160;
+/// When the file grows past this, the oldest half is dropped.
+const MAX_BYTES: u64 = 512 * 1024;
+
+/// What the user answered when Zipline asked before an action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Approved,
+    Declined,
+    /// Nobody answered in time, which counts as no.
+    TimedOut,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub at: SystemTime,
+    pub instruction: String,
+    pub control: String,
+    pub action: String,
+    pub result: String,
+    pub approval: String,
+}
+
+impl Entry {
+    /// One step the instruction loop ran, or tried to.
+    pub fn step(clause: &str, report: &Report) -> Self {
+        let operation = report.operation.as_ref();
+        let approval = match (report.outcome, report.approved) {
+            (_, true) => "approved by you".to_string(),
+            (StepOutcome::NeedsConfirmation(impact), _) => format!("asked first ({impact:?})"),
+            _ => "not needed".to_string(),
+        };
+        Self {
+            at: SystemTime::now(),
+            instruction: instruction_text(clause, operation),
+            control: report
+                .target
+                .as_ref()
+                .map_or_else(|| "-".to_string(), |target| target.name.clone()),
+            action: operation.map_or_else(|| "-".to_string(), action_text),
+            result: outcome_text(report.outcome).to_string(),
+            approval,
+        }
+    }
+
+    /// The user's answer to a confirmation box.
+    pub fn answer(detail: &ConfirmationDetail, answer: Answer, limit_seconds: u64) -> Self {
+        let approval = match answer {
+            Answer::Approved => "approved by you".to_string(),
+            Answer::Declined => "declined by you".to_string(),
+            Answer::TimedOut => format!("no answer in {limit_seconds} s, counted as no"),
+        };
+        Self {
+            at: SystemTime::now(),
+            instruction: instruction_text(&detail.clause, Some(&detail.operation)),
+            control: detail.target.clone(),
+            action: action_text(&detail.operation),
+            result: match answer {
+                Answer::Approved => "will run",
+                Answer::Declined | Answer::TimedOut => "canceled, nothing was run",
+            }
+            .to_string(),
+            approval,
+        }
+    }
+
+    /// Something the user did to a running command, such as stopping or pausing it.
+    pub fn note(result: &str) -> Self {
+        Self {
+            at: SystemTime::now(),
+            instruction: "-".into(),
+            control: "-".into(),
+            action: "-".into(),
+            result: result.into(),
+            approval: "-".into(),
+        }
+    }
+
+    pub fn line(&self) -> String {
+        format!(
+            "{} | instruction: {} | control: {} | action: {} | result: {} | approval: {}",
+            timestamp(self.at),
+            field(&self.instruction),
+            field(&self.control),
+            field(&self.action),
+            field(&self.result),
+            field(&self.approval),
+        )
+    }
+}
+
+/// The instruction as it may be written down: any value Zipline was asked to type is
+/// replaced, and an instruction whose typed text cannot be picked out is hidden whole.
+pub fn instruction_text(clause: &str, operation: Option<&Operation>) -> String {
+    let clause = clause.trim();
+    match operation.and_then(typed_text) {
+        Some(value) if !value.trim().is_empty() => {
+            hide(clause, value.trim()).unwrap_or_else(|| HIDDEN_INSTRUCTION.to_string())
+        }
+        Some(_) => clause.to_string(),
+        None if operation.is_none() && mentions_typing(clause) => HIDDEN_INSTRUCTION.to_string(),
+        None => clause.to_string(),
+    }
+}
+
+fn typed_text(operation: &Operation) -> Option<&str> {
+    match operation {
+        Operation::SetValue(text) | Operation::Append(text) | Operation::AppendSpoken(text) => {
+            Some(text)
+        }
+        _ => None,
+    }
+}
+
+fn mentions_typing(clause: &str) -> bool {
+    clause.split(|c: char| !c.is_alphanumeric()).any(|word| {
+        TYPING_WORDS
+            .iter()
+            .any(|typing| word.eq_ignore_ascii_case(typing))
+    })
+}
+
+/// Replace every case-insensitive occurrence of `value` in `clause`; `None` when it
+/// does not occur, so the caller hides the whole instruction.
+fn hide(clause: &str, value: &str) -> Option<String> {
+    let mut hidden = String::with_capacity(clause.len());
+    let mut found = false;
+    let mut rest = clause;
+    while !rest.is_empty() {
+        if let Some(length) = prefix_match(rest, value) {
+            hidden.push_str(HIDDEN_TEXT);
+            rest = &rest[length..];
+            found = true;
+            continue;
+        }
+        let next = rest.chars().next().map_or(1, char::len_utf8);
+        hidden.push_str(&rest[..next]);
+        rest = &rest[next..];
+    }
+    found.then_some(hidden)
+}
+
+/// The byte length of the start of `haystack` that equals `needle`, ignoring case.
+fn prefix_match(haystack: &str, needle: &str) -> Option<usize> {
+    let mut wanted = needle.chars().flat_map(char::to_lowercase).peekable();
+    let mut length = 0;
+    for character in haystack.chars() {
+        if wanted.peek().is_none() {
+            break;
+        }
+        for lower in character.to_lowercase() {
+            if wanted.next() != Some(lower) {
+                return None;
+            }
+        }
+        length += character.len_utf8();
+    }
+    wanted.peek().is_none().then_some(length)
+}
+
+/// What the action was, never with the text it typed.
+pub fn action_text(operation: &Operation) -> String {
+    match operation {
+        Operation::Invoke => "click".into(),
+        Operation::SetValue(text) if text.is_empty() => "clear".into(),
+        Operation::SetValue(text) => format!("type {} (text not logged)", characters(text)),
+        Operation::Append(text) | Operation::AppendSpoken(text) => {
+            format!("add {} (text not logged)", characters(text))
+        }
+        Operation::Toggle => "toggle".into(),
+        Operation::Select => "select".into(),
+        Operation::Scroll { .. } => "scroll".into(),
+        Operation::Explorer(_) => "change folder".into(),
+    }
+}
+
+fn characters(text: &str) -> String {
+    match text.chars().count() {
+        1 => "1 character".into(),
+        count => format!("{count} characters"),
+    }
+}
+
+fn outcome_text(outcome: StepOutcome) -> &'static str {
+    match outcome {
+        StepOutcome::Unmatched => "no matching control",
+        StepOutcome::Ambiguous => "more than one control matched, asked which",
+        StepOutcome::NeedsConfirmation(_) => "waiting for your approval",
+        StepOutcome::Blocked => "blocked",
+        StepOutcome::ActionFailed(_) => "could not act",
+        StepOutcome::Completed(Verification::Verified) => "done",
+        StepOutcome::Completed(Verification::Unknown) => "sent, no change confirmed",
+        StepOutcome::Stopped => "stopped before acting",
+    }
+}
+
+/// One line per entry: no line breaks, tabs or separators from the text itself, and a
+/// bounded length.
+fn field(text: &str) -> String {
+    let clean: String = text
+        .chars()
+        .map(|c| if c.is_control() || c == '|' { ' ' } else { c })
+        .collect();
+    let clean = clean.trim();
+    if clean.is_empty() {
+        return "-".into();
+    }
+    if clean.chars().count() > FIELD_LIMIT {
+        let head: String = clean.chars().take(FIELD_LIMIT - 1).collect();
+        format!("{}…", head.trim_end())
+    } else {
+        clean.to_string()
+    }
+}
+
+/// UTC, to the second: `2026-12-16T05:12:03Z`.
+pub fn timestamp(at: SystemTime) -> String {
+    let seconds = at
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let (days, time) = (seconds / 86_400, seconds % 86_400);
+    let (year, month, day) = civil_from_days(days as i64);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        time / 3_600,
+        time % 3_600 / 60,
+        time % 60
+    )
+}
+
+/// Days since 1970-01-01 to a proleptic Gregorian date (Howard Hinnant's algorithm).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
+/// The log file. The tray's window thread and its command thread both write to it.
+pub struct ActivityLog {
+    path: Option<PathBuf>,
+    lock: Mutex<()>,
+}
+
+impl ActivityLog {
+    pub fn new(path: Option<PathBuf>) -> Self {
+        Self {
+            path,
+            lock: Mutex::new(()),
+        }
+    }
+
+    /// `%LOCALAPPDATA%\Zipline\activity.log`.
+    pub fn default_path() -> Option<PathBuf> {
+        std::env::var_os("LOCALAPPDATA")
+            .map(|root| PathBuf::from(root).join("Zipline").join("activity.log"))
+    }
+
+    pub fn append(&self, entry: &Entry) -> io::Result<()> {
+        let path = self.require_path()?;
+        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let fresh = fs::metadata(path).map_or(true, |meta| meta.len() == 0);
+        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+        if fresh {
+            writeln!(file, "{HEADER}")?;
+        }
+        writeln!(file, "{}", entry.line())?;
+        let length = file.metadata()?.len();
+        drop(file);
+        if length > MAX_BYTES {
+            trim(path)?;
+        }
+        Ok(())
+    }
+
+    /// Record an entry; a log that cannot be written never stops a command.
+    pub fn record(&self, entry: Entry) {
+        let _ = self.append(&entry);
+    }
+
+    /// Ensure the file exists, so it can be opened even before anything ran.
+    pub fn ensure(&self) -> io::Result<&Path> {
+        let path = self.require_path()?;
+        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if fs::metadata(path).is_err() {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(path, format!("{HEADER}\n"))?;
+        }
+        Ok(path)
+    }
+
+    /// Empty the log, leaving only its header.
+    pub fn clear(&self) -> io::Result<()> {
+        let path = self.require_path()?;
+        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, format!("{HEADER}\n"))
+    }
+
+    fn require_path(&self) -> io::Result<&Path> {
+        self.path.as_deref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "local settings folder unavailable")
+        })
+    }
+}
+
+/// Keep the header and the newer half of the entries.
+fn trim(path: &Path) -> io::Result<()> {
+    let text = fs::read_to_string(path)?;
+    let body = text
+        .strip_prefix(HEADER)
+        .unwrap_or(&text)
+        .trim_start_matches('\n');
+    let keep_from = body.len() / 2;
+    let start = body[keep_from..]
+        .find('\n')
+        .map_or(body.len(), |offset| keep_from + offset + 1);
+    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+    let result = fs::write(&temporary, format!("{HEADER}\n{}", &body[start..]))
+        .and_then(|()| fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use zipline::{
+        safety::contract::Impact,
+        uia::contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
+    };
+
+    fn temp_log(name: &str) -> (ActivityLog, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "zipline-activity-{name}-{}-{:?}",
+            std::process::id(),
+            SystemTime::now()
+        ));
+        let path = dir.join("activity.log");
+        (ActivityLog::new(Some(path.clone())), path)
+    }
+
+    fn report(outcome: StepOutcome, name: &str, operation: Operation, approved: bool) -> Report {
+        Report {
+            outcome,
+            before: Snapshot {
+                version: 1,
+                quality: TreeQuality::Usable,
+                elements: Vec::new(),
+            },
+            target: Some(Element {
+                reference: ElementRef { snapshot: 1, id: 2 },
+                role: Role::Edit,
+                name: name.into(),
+            }),
+            operation: Some(operation),
+            impact: Some(Impact::Routine),
+            bounds: None,
+            approved,
+            suggested: false,
+            dialog: None,
+        }
+    }
+
+    #[test]
+    fn a_typed_password_never_reaches_the_log_file() {
+        let (log, path) = temp_log("secret");
+        let secret = "Hunter2-Correct-Horse";
+        let typed = report(
+            StepOutcome::Completed(Verification::Verified),
+            "Password",
+            Operation::SetValue(secret.into()),
+            false,
+        );
+        log.append(&Entry::step(
+            &format!("type {secret} into the password box"),
+            &typed,
+        ))
+        .unwrap();
+        let shouted = report(
+            StepOutcome::ActionFailed(zipline::actions::contract::ActionError::Unavailable),
+            "PIN",
+            Operation::Append(secret.to_lowercase()),
+            false,
+        );
+        log.append(&Entry::step(
+            &format!("ADD {} TO PIN", secret.to_uppercase()),
+            &shouted,
+        ))
+        .unwrap();
+        // The resolver changed the text, so it cannot be found in the instruction.
+        let normalized = report(
+            StepOutcome::Completed(Verification::Verified),
+            "Password",
+            Operation::SetValue("hunter 2".into()),
+            false,
+        );
+        log.append(&Entry::step("type hunter two in password", &normalized))
+            .unwrap();
+        // Nothing resolved, so the typed text cannot be told apart from the rest.
+        let mut unmatched = report(StepOutcome::Unmatched, "", Operation::Invoke, false);
+        unmatched.target = None;
+        unmatched.operation = None;
+        log.append(&Entry::step(
+            &format!("enter {secret} in the vault"),
+            &unmatched,
+        ))
+        .unwrap();
+        let detail = ConfirmationDetail {
+            impact: Impact::Send,
+            target: "Message".into(),
+            operation: Operation::SetValue(secret.into()),
+            clause: format!("write {secret} in message"),
+            remaining: String::new(),
+            clarification: None,
+        };
+        log.append(&Entry::answer(&detail, Answer::TimedOut, 30))
+            .unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        let lower = text.to_lowercase();
+        for leak in [secret.to_lowercase(), "hunter".into(), "horse".into()] {
+            assert!(!lower.contains(&leak), "{leak} leaked into:\n{text}");
+        }
+        assert!(text.contains("type [typed text hidden] into the password box"));
+        assert!(text.contains("action: type 21 characters (text not logged)"));
+        assert!(text.contains(HIDDEN_INSTRUCTION));
+        assert!(text.contains("no answer in 30 s, counted as no"));
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn each_entry_is_one_line_with_time_instruction_control_action_result_and_approval() {
+        let approved = report(
+            StepOutcome::Completed(Verification::Verified),
+            "Delete draft",
+            Operation::Invoke,
+            true,
+        );
+        let mut entry = Entry::step("click Delete draft\nand | more", &approved);
+        entry.at = UNIX_EPOCH + Duration::from_secs(1_797_397_923);
+        assert_eq!(
+            entry.line(),
+            "2026-12-16T05:12:03Z | instruction: click Delete draft and   more | control: Delete draft \
+             | action: click | result: done | approval: approved by you"
+        );
+        let asked = report(
+            StepOutcome::NeedsConfirmation(Impact::Delete),
+            "Delete draft",
+            Operation::Invoke,
+            false,
+        );
+        assert_eq!(
+            Entry::step("click delete draft", &asked).approval,
+            "asked first (Delete)"
+        );
+        assert_eq!(
+            Entry::step(
+                "click save",
+                &report(StepOutcome::Stopped, "Save", Operation::Invoke, false)
+            )
+            .result,
+            "stopped before acting"
+        );
+    }
+
+    #[test]
+    fn an_instruction_with_no_typing_is_kept_as_is() {
+        assert_eq!(
+            instruction_text("click Save", Some(&Operation::Invoke)),
+            "click Save"
+        );
+        assert_eq!(
+            instruction_text("open the file menu", None),
+            "open the file menu"
+        );
+        assert_eq!(
+            instruction_text(
+                "type Grüße into note",
+                Some(&Operation::SetValue("GRÜSSE".into()))
+            ),
+            HIDDEN_INSTRUCTION
+        );
+        assert_eq!(
+            instruction_text(
+                "type Ärger into note",
+                Some(&Operation::SetValue("ärger".into()))
+            ),
+            "type [typed text hidden] into note"
+        );
+    }
+
+    #[test]
+    fn the_log_can_be_cleared_and_stays_bounded() {
+        let (log, path) = temp_log("clear");
+        log.record(Entry::note("stopped by you"));
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("stopped by you")
+        );
+        log.clear().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{HEADER}\n"));
+
+        let long = "x".repeat(FIELD_LIMIT);
+        for index in 0..4_000 {
+            log.record(Entry::note(&format!("{index} {long}")));
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.len() as u64 <= MAX_BYTES);
+        assert!(text.starts_with(HEADER));
+        assert!(text.contains("3999 "));
+        assert!(!text.contains("| result: 0 x"));
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_missing_settings_folder_is_reported_not_panicked() {
+        let log = ActivityLog::new(None);
+        assert!(log.append(&Entry::note("x")).is_err());
+        assert!(log.clear().is_err());
+        log.record(Entry::note("ignored"));
+    }
+
+    #[test]
+    fn dates_are_proleptic_gregorian_utc() {
+        assert_eq!(timestamp(UNIX_EPOCH), "1970-01-01T00:00:00Z");
+        assert_eq!(
+            timestamp(UNIX_EPOCH + Duration::from_secs(951_782_400)),
+            "2000-02-29T00:00:00Z"
+        );
+    }
+}

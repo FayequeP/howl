@@ -1,0 +1,678 @@
+//! Controls that let the user take back a running command: a Stop button, a pause when
+//! they touch the mouse or keyboard, a confirmation box that counts silence as no, and
+//! the activity log. This part holds the decisions; [`native`] puts them on screen.
+
+use crate::{
+    activity_log::{ActivityLog, Answer, Entry},
+    shell::{Presenter, Preview},
+};
+use std::{
+    sync::atomic::{AtomicU8, Ordering},
+    thread,
+    time::{Duration, Instant},
+};
+use zipline::core::contract::Report;
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod native;
+
+/// A confirmation box not answered within this time counts as no.
+pub const CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
+/// Input this soon after a command starts acting is the end of the user's own request,
+/// such as letting go of the talk button, not a reach for the controls.
+pub const TOUCH_GRACE_MS: u32 = 400;
+/// After Continue, the hand that clicked it needs a moment to leave the mouse.
+pub const RESUME_GRACE_MS: u32 = 1_500;
+/// The pointer must move this far, in pixels, before it counts as the user's hand.
+pub const TOUCH_DISTANCE: i32 = 16;
+/// The Stop bar's text while a command is paused, and the overlay label's.
+pub const PAUSED_TEXT: &str = "Paused: you used the mouse or keyboard.";
+pub const PAUSED_HINT: &str = "Paused. Continue or Stop?";
+pub const WORKING_TEXT: &str = "Working. Esc twice also stops.";
+
+/// What a running command shares with the window thread: whether it is paused, and the
+/// log it writes each step to.
+pub struct TaskControls {
+    pub pause: PauseLatch,
+    pub log: ActivityLog,
+}
+
+impl TaskControls {
+    pub fn new(log: ActivityLog) -> Self {
+        Self {
+            pause: PauseLatch::default(),
+            log,
+        }
+    }
+}
+
+const OFF: u8 = 0;
+const ARMED: u8 = 1;
+const PAUSED: u8 = 2;
+
+/// Off while nothing runs; armed while a command acts; paused once the user touched the
+/// mouse or keyboard, until they choose Continue or Stop.
+#[derive(Debug, Default)]
+pub struct PauseLatch(AtomicU8);
+
+impl PauseLatch {
+    pub fn arm(&self) {
+        let _ = self
+            .0
+            .compare_exchange(OFF, ARMED, Ordering::SeqCst, Ordering::SeqCst);
+    }
+
+    pub fn disarm(&self) {
+        self.0.store(OFF, Ordering::SeqCst);
+    }
+
+    /// The user touched the mouse or keyboard. True when this paused the command.
+    pub fn touched(&self) -> bool {
+        self.0
+            .compare_exchange(ARMED, PAUSED, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    /// The user chose Continue. True when the command was paused.
+    pub fn resume(&self) -> bool {
+        self.0
+            .compare_exchange(PAUSED, ARMED, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    #[cfg(test)]
+    pub fn is_armed(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == ARMED
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == PAUSED
+    }
+
+    /// Wait while paused. False when the command was stopped meanwhile.
+    pub fn hold(&self, stopped: &dyn Fn() -> bool, poll: Duration) -> bool {
+        while self.is_paused() {
+            if stopped() {
+                return false;
+            }
+            thread::sleep(poll);
+        }
+        !stopped()
+    }
+}
+
+/// Show the action that is about to run for `dwell`, then let it run, unless the command
+/// is stopped first. A pause holds the action; after Continue it is shown for the full
+/// time again, so the user sees what is about to happen before it does.
+pub fn show_then_wait(
+    show: &dyn Fn(),
+    stopped: &dyn Fn() -> bool,
+    pause: &PauseLatch,
+    dwell: Duration,
+    poll: Duration,
+) -> bool {
+    'shown: loop {
+        if !pause.hold(stopped, poll) {
+            return false;
+        }
+        show();
+        let shown = Instant::now();
+        while shown.elapsed() < dwell {
+            if stopped() {
+                return false;
+            }
+            if pause.is_paused() {
+                continue 'shown;
+            }
+            thread::sleep(poll);
+        }
+        if pause.is_paused() {
+            continue;
+        }
+        return !stopped();
+    }
+}
+
+/// The tray's presenter with the safety controls on: each action waits out a pause, can
+/// be stopped while shown, and is written to the activity log when its step ends.
+pub struct GuardedPresenter<'a> {
+    pub show: &'a dyn Fn(Preview),
+    pub stopped: &'a dyn Fn() -> bool,
+    pub controls: &'a TaskControls,
+    pub dwell: Duration,
+    pub poll: Duration,
+}
+
+impl Presenter for GuardedPresenter<'_> {
+    fn about_to_act(&mut self, preview: &Preview) -> bool {
+        show_then_wait(
+            &|| (self.show)(preview.clone()),
+            self.stopped,
+            &self.controls.pause,
+            self.dwell,
+            self.poll,
+        )
+    }
+
+    fn step_done(&mut self, clause: &str, report: &Report) {
+        self.controls.log.record(Entry::step(clause, report));
+    }
+}
+
+/// One input event the user's mouse or keyboard produced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Input {
+    MouseMove { x: i32, y: i32 },
+    MouseButton,
+    Wheel,
+    KeyDown(u32),
+}
+
+pub const VK_ESCAPE: u32 = 0x1B;
+
+/// Tells input from the user's hand apart from Zipline's own input and from noise.
+#[derive(Clone, Copy, Debug)]
+pub struct InputWatch {
+    armed_at: u32,
+    anchor: Option<(i32, i32)>,
+    grace: u32,
+}
+
+impl InputWatch {
+    /// Start watching at `at` milliseconds, with the pointer at `cursor` when known.
+    pub fn new(at: u32, cursor: Option<(i32, i32)>) -> Self {
+        Self {
+            armed_at: at,
+            anchor: cursor,
+            grace: TOUCH_GRACE_MS,
+        }
+    }
+
+    /// Start watching again after the user chose Continue.
+    pub fn after_continue(at: u32, cursor: Option<(i32, i32)>) -> Self {
+        Self {
+            grace: RESUME_GRACE_MS,
+            ..Self::new(at, cursor)
+        }
+    }
+
+    /// True when `input` at `at` milliseconds is the user touching the mouse or keyboard.
+    /// Injected input is Zipline's own (or another program's), and Esc belongs to the
+    /// double-Esc stop, so neither pauses.
+    pub fn touched(&mut self, input: Input, at: u32, injected: bool) -> bool {
+        if injected {
+            return false;
+        }
+        let settling = at.wrapping_sub(self.armed_at) < self.grace;
+        match input {
+            Input::MouseMove { x, y } => {
+                let Some((left, top)) = self.anchor else {
+                    self.anchor = Some((x, y));
+                    return false;
+                };
+                if settling {
+                    self.anchor = Some((x, y));
+                    return false;
+                }
+                let (dx, dy) = (i64::from(x - left), i64::from(y - top));
+                dx * dx + dy * dy > i64::from(TOUCH_DISTANCE * TOUCH_DISTANCE)
+            }
+            Input::KeyDown(VK_ESCAPE) => false,
+            Input::MouseButton | Input::Wheel | Input::KeyDown(_) => !settling,
+        }
+    }
+}
+
+/// A key or mouse button down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Held {
+    Key(u32),
+    Button(MouseButton),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+/// The keys and buttons Zipline's own input pressed and has not let go yet. When a
+/// command is stopped, paused or ends, these are released, so nothing stays held.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeldInputs(Vec<Held>);
+
+impl HeldInputs {
+    /// A key or button went down or up. Only injected downs are tracked; any up,
+    /// injected or the user's own, means it is no longer held.
+    pub fn observe(&mut self, held: Held, down: bool, injected: bool) {
+        self.0.retain(|&known| known != held);
+        if down && injected {
+            self.0.push(held);
+        }
+    }
+
+    /// Everything still held, newest first, to be released in that order.
+    pub fn take(&mut self) -> Vec<Held> {
+        let mut held = std::mem::take(&mut self.0);
+        held.reverse();
+        held
+    }
+}
+
+/// How the user answered a timed confirmation box. Only OK clicked before the time ran
+/// out approves; the box closing on its own, Cancel, or a late click are all no.
+pub fn timed_answer(clicked_ok: bool, waited: Duration, limit: Duration) -> Answer {
+    if waited >= limit {
+        Answer::TimedOut
+    } else if clicked_ok {
+        Answer::Approved
+    } else {
+        Answer::Declined
+    }
+}
+
+/// Whole seconds left to answer, rounded up, so the box shows 30 down to 1.
+pub fn seconds_left(waited: Duration, limit: Duration) -> u64 {
+    let left = limit.saturating_sub(waited);
+    left.as_secs() + u64::from(left.subsec_nanos() > 0)
+}
+
+pub fn confirm_caption(left: u64) -> String {
+    format!("Zipline · Confirm action · {left} s left, then Cancel")
+}
+
+pub fn confirm_note(limit: Duration) -> String {
+    format!(
+        "If you do not answer within {} seconds, Zipline cancels this. It never runs it on its own.",
+        limit.as_secs()
+    )
+}
+
+/// Where the Stop bar goes: the bottom-right corner of the work area, above the tray,
+/// kept inside the work area even on a small screen.
+pub fn bar_origin(work: [i32; 4], size: (i32, i32), margin: i32) -> (i32, i32) {
+    let [left, top, right, bottom] = work;
+    let x = (right - margin - size.0).max(left);
+    let y = (bottom - margin - size.1).max(top);
+    (x, y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shell::{
+        ConfirmationDetail, StepResult, execute_approved_in_window, execute_command_in_window,
+    };
+    use std::{
+        cell::RefCell,
+        rc::Rc,
+        sync::{Arc, atomic::AtomicBool},
+    };
+    use zipline::{
+        actions::{
+            FixtureExecutor,
+            contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route},
+        },
+        core::contract::{SplitScope, StepOutcome},
+        safety::contract::Impact,
+        uia::{
+            FixtureUi,
+            contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
+        },
+        verification::contract::Verification,
+    };
+
+    const POLL: Duration = Duration::from_millis(2);
+    const DWELL: Duration = Duration::from_millis(40);
+
+    #[test]
+    fn the_pause_latch_pauses_only_a_running_command_and_resumes_on_continue() {
+        let latch = PauseLatch::default();
+        assert!(!latch.touched(), "nothing runs, so nothing pauses");
+        latch.arm();
+        assert!(latch.touched());
+        assert!(!latch.touched(), "a second touch does not pause again");
+        latch.arm();
+        assert!(latch.is_paused(), "arming again does not undo a pause");
+        assert!(latch.resume());
+        assert!(latch.is_armed());
+        latch.disarm();
+        assert!(!latch.resume());
+    }
+
+    #[test]
+    fn a_pause_holds_the_next_action_until_continue() {
+        let latch = Arc::new(PauseLatch::default());
+        latch.arm();
+        latch.touched();
+        let shown = AtomicBool::new(false);
+        let resumer = {
+            let latch = latch.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(60));
+                assert!(latch.resume());
+            })
+        };
+        let started = Instant::now();
+        let go = show_then_wait(
+            &|| shown.store(true, Ordering::SeqCst),
+            &|| false,
+            &latch,
+            DWELL,
+            POLL,
+        );
+        resumer.join().unwrap();
+        assert!(go);
+        assert!(shown.load(Ordering::SeqCst));
+        assert!(started.elapsed() >= Duration::from_millis(60) + DWELL);
+    }
+
+    #[test]
+    fn stop_while_paused_cancels_the_action() {
+        let latch = PauseLatch::default();
+        latch.arm();
+        latch.touched();
+        let started = Instant::now();
+        let stopped = || started.elapsed() >= Duration::from_millis(30);
+        let shows = RefCell::new(0);
+        assert!(!show_then_wait(
+            &|| *shows.borrow_mut() += 1,
+            &stopped,
+            &latch,
+            DWELL,
+            POLL
+        ));
+        assert_eq!(
+            *shows.borrow(),
+            0,
+            "a paused action is not shown as about to run"
+        );
+    }
+
+    #[test]
+    fn a_touch_during_the_outline_holds_the_action_and_shows_it_again_after_continue() {
+        let latch = Arc::new(PauseLatch::default());
+        latch.arm();
+        let shows = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let toucher = {
+            let latch = latch.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(10));
+                assert!(latch.touched());
+                thread::sleep(Duration::from_millis(30));
+                assert!(latch.resume());
+            })
+        };
+        let counter = shows.clone();
+        assert!(show_then_wait(
+            &move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+            },
+            &|| false,
+            &latch,
+            DWELL,
+            POLL,
+        ));
+        toucher.join().unwrap();
+        assert_eq!(shows.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn only_the_users_own_mouse_and_keys_count_as_a_touch() {
+        let mut watch = InputWatch::new(1_000, Some((100, 100)));
+        // Letting go of the talk button and settling the hand.
+        assert!(!watch.touched(Input::MouseButton, 1_100, false));
+        assert!(!watch.touched(Input::MouseMove { x: 140, y: 100 }, 1_200, false));
+        // Zipline's own clicks and keys.
+        assert!(!watch.touched(Input::MouseButton, 2_000, true));
+        assert!(!watch.touched(Input::KeyDown(0x41), 2_000, true));
+        assert!(!watch.touched(Input::MouseMove { x: 900, y: 900 }, 2_000, true));
+        // A tremor, and Esc, which belongs to the double-Esc stop.
+        assert!(!watch.touched(Input::MouseMove { x: 150, y: 108 }, 2_000, false));
+        assert!(!watch.touched(Input::KeyDown(VK_ESCAPE), 2_000, false));
+        // The user reaching for the mouse or typing.
+        assert!(watch.touched(Input::MouseMove { x: 170, y: 100 }, 2_000, false));
+        assert!(watch.touched(Input::KeyDown(0x41), 2_000, false));
+        assert!(watch.touched(Input::Wheel, 2_000, false));
+        assert!(watch.touched(Input::MouseButton, 2_000, false));
+    }
+
+    #[test]
+    fn the_first_pointer_position_is_the_anchor_when_the_cursor_was_unknown() {
+        let mut watch = InputWatch::new(0, None);
+        assert!(!watch.touched(Input::MouseMove { x: 500, y: 500 }, 5_000, false));
+        assert!(watch.touched(Input::MouseMove { x: 500, y: 520 }, 5_010, false));
+        let mut wrapped = InputWatch::new(u32::MAX - 100, None);
+        assert!(!wrapped.touched(Input::KeyDown(0x41), 100, false));
+        assert!(wrapped.touched(Input::KeyDown(0x41), 400, false));
+    }
+
+    #[test]
+    fn the_click_on_continue_and_the_hand_leaving_the_mouse_do_not_pause_again() {
+        let mut watch = InputWatch::after_continue(10_000, Some((700, 900)));
+        assert!(!watch.touched(Input::MouseButton, 10_050, false));
+        assert!(!watch.touched(Input::MouseMove { x: 760, y: 860 }, 11_000, false));
+        assert!(!watch.touched(Input::MouseMove { x: 762, y: 860 }, 11_600, false));
+        assert!(watch.touched(Input::MouseMove { x: 800, y: 860 }, 11_700, false));
+    }
+
+    #[test]
+    fn keys_and_buttons_zipline_pressed_are_released_newest_first() {
+        let mut held = HeldInputs::default();
+        held.observe(Held::Key(0x11), true, true);
+        held.observe(Held::Button(MouseButton::Left), true, true);
+        held.observe(Held::Key(0x10), true, false);
+        held.observe(Held::Key(0x41), true, true);
+        held.observe(Held::Key(0x41), false, true);
+        assert_eq!(
+            held.take(),
+            vec![Held::Button(MouseButton::Left), Held::Key(0x11)]
+        );
+        assert!(held.take().is_empty());
+        held.observe(Held::Key(0x11), true, true);
+        held.observe(Held::Key(0x11), false, false);
+        assert!(held.take().is_empty(), "the user let go of it");
+    }
+
+    #[test]
+    fn a_confirmation_never_approves_on_its_own() {
+        let limit = CONFIRM_TIMEOUT;
+        assert_eq!(
+            timed_answer(true, Duration::from_secs(3), limit),
+            Answer::Approved
+        );
+        assert_eq!(
+            timed_answer(false, Duration::from_secs(3), limit),
+            Answer::Declined
+        );
+        assert_eq!(timed_answer(false, limit, limit), Answer::TimedOut);
+        assert_eq!(
+            timed_answer(true, limit + Duration::from_millis(1), limit),
+            Answer::TimedOut,
+            "OK clicked after the time ran out is still no"
+        );
+        assert_eq!(seconds_left(Duration::ZERO, limit), 30);
+        assert_eq!(seconds_left(Duration::from_millis(29_001), limit), 1);
+        assert_eq!(seconds_left(limit, limit), 0);
+        assert_eq!(
+            confirm_caption(7),
+            "Zipline · Confirm action · 7 s left, then Cancel"
+        );
+        assert!(confirm_note(limit).contains("30 seconds"));
+    }
+
+    #[test]
+    fn the_stop_bar_stays_in_the_work_area() {
+        assert_eq!(bar_origin([0, 0, 1920, 1040], (320, 44), 12), (1588, 984));
+        assert_eq!(bar_origin([-1280, 0, 0, 1000], (320, 44), 12), (-332, 944));
+        assert_eq!(bar_origin([0, 0, 200, 30], (320, 44), 12), (0, 0));
+    }
+
+    // The tray's shared instruction path, with the guarded presenter in front of a live-like
+    // window: stopping or pausing cancels before anything runs, and each step is logged.
+
+    type Acted = Rc<RefCell<Vec<Operation>>>;
+
+    struct LiveLike {
+        inner: FixtureExecutor,
+        acted: Acted,
+    }
+
+    impl ActionExecutor for LiveLike {
+        fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError> {
+            self.acted.borrow_mut().push(action.operation.clone());
+            self.inner.execute(action, route)
+        }
+    }
+
+    fn form() -> Snapshot {
+        let element = |id, role, name: &str| Element {
+            reference: ElementRef { snapshot: 1, id },
+            role,
+            name: name.into(),
+        };
+        Snapshot {
+            version: 1,
+            quality: TreeQuality::Usable,
+            elements: vec![
+                element(1, Role::Button, "Save"),
+                element(2, Role::Edit, "File name"),
+                element(3, Role::Button, "Delete draft"),
+            ],
+        }
+    }
+
+    fn controls(name: &str) -> (TaskControls, std::path::PathBuf) {
+        let path = std::env::temp_dir()
+            .join(format!(
+                "zipline-safety-{name}-{}-{:?}",
+                std::process::id(),
+                std::time::SystemTime::now()
+            ))
+            .join("activity.log");
+        (
+            TaskControls::new(ActivityLog::new(Some(path.clone()))),
+            path,
+        )
+    }
+
+    fn run(
+        controls: &TaskControls,
+        command: &str,
+        approved: Option<&ConfirmationDetail>,
+        stopped: &dyn Fn() -> bool,
+    ) -> (StepResult, Vec<Operation>) {
+        let snapshot = form();
+        let acted = Acted::default();
+        let mut reader = FixtureUi::new(snapshot.clone(), []);
+        let mut events = FixtureUi::new(snapshot.clone(), []);
+        let mut actions = LiveLike {
+            inner: FixtureExecutor::new(snapshot, events.event_sink()),
+            acted: acted.clone(),
+        };
+        let mut scope = SplitScope {
+            reader: &mut reader,
+            events: &mut events,
+            actions: &mut actions,
+        };
+        let mut presenter = GuardedPresenter {
+            show: &|_| {},
+            stopped,
+            controls,
+            dwell: DWELL,
+            poll: POLL,
+        };
+        let timeout = Duration::from_millis(50);
+        let result = match approved {
+            Some(confirmed) => {
+                execute_approved_in_window(&mut scope, &mut presenter, confirmed, None, timeout)
+            }
+            None => execute_command_in_window(
+                &mut scope,
+                &mut presenter,
+                command,
+                false,
+                None,
+                None,
+                None,
+                timeout,
+            ),
+        };
+        let acted = acted.borrow().clone();
+        (result, acted)
+    }
+
+    #[test]
+    fn stop_while_paused_ends_the_instruction_before_its_next_action() {
+        let (controls, path) = controls("stop");
+        controls.pause.arm();
+        controls.pause.touched();
+        let started = Instant::now();
+        let stopped = || started.elapsed() >= Duration::from_millis(20);
+        let (result, acted) = run(
+            &controls,
+            "click save and click delete draft",
+            None,
+            &stopped,
+        );
+        assert_eq!(result.outcome, StepOutcome::Stopped);
+        assert!(acted.is_empty(), "nothing ran: {acted:?}");
+        assert!(!result.executed_any);
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert!(log.contains("instruction: click save | control: Save | action: click | result: stopped before acting"));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn continue_after_a_pause_runs_the_action_and_logs_it() {
+        let (controls, path) = controls("continue");
+        let controls = Arc::new(controls);
+        controls.pause.arm();
+        controls.pause.touched();
+        let resumer = {
+            let controls = controls.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(30));
+                controls.pause.resume();
+            })
+        };
+        let (result, acted) = run(&controls, "type report.txt into file name", None, &|| false);
+        resumer.join().unwrap();
+        assert_eq!(
+            result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+        assert_eq!(acted, vec![Operation::SetValue("report.txt".into())]);
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            log.contains("type [typed text hidden] into file name"),
+            "{log}"
+        );
+        assert!(!log.contains("report.txt"));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_sensitive_step_is_logged_as_asked_and_its_approval_as_approved() {
+        let (controls, path) = controls("approval");
+        let (result, acted) = run(&controls, "click delete draft", None, &|| false);
+        assert_eq!(
+            result.outcome,
+            StepOutcome::NeedsConfirmation(Impact::Delete)
+        );
+        assert!(acted.is_empty());
+        let detail = result.confirmation.expect("asks before deleting");
+        let (approved, acted) = run(&controls, "", Some(&detail), &|| false);
+        assert_eq!(
+            approved.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+        assert_eq!(acted, vec![Operation::Invoke]);
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert!(log.contains("result: waiting for your approval | approval: asked first (Delete)"));
+        assert!(log.contains("result: done | approval: approved by you"));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+}
