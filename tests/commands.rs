@@ -339,6 +339,8 @@ fn invoke_commands_match_buttons_by_normalized_name() {
         "click save",
         "Click Save.",
         "please press the save button",
+        "Zipline, press the save button",
+        "Please, Zipline, press the save button",
         "tap \"Save\"",
         "save",
         "SAVE",
