@@ -50,7 +50,8 @@ at the screen again and gives the model another turn.
 | `ask`, `done` | ask, done | Text, 1 to 300 characters |
 
 Text fields hold 1 to 300 characters, except `app` and `option` (1 to 100).
-Unknown keys are refused.
+Keys come in the order the examples and the grammar show, each at most
+once. Unknown keys are refused.
 
 ### Actions
 
@@ -84,7 +85,8 @@ Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
 6. `ask` and `done` end the reply. Nothing may follow them; Howl stops
    reading at them.
 7. Blank lines and lines that are only a Markdown fence (``` or ```json)
-   are ignored. Anything else that is not a valid record is an error.
+   are ignored. Anything else that is not a valid record is an error, and
+   so is a reply with no records at all.
 
 ## What Howl does with a reply
 
@@ -94,10 +96,14 @@ Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
 - **Proof.** After an action plays, Howl asks its observer for evidence that
   the screen changed as the action intended. The executor saying "done" is
   not proof. An action with no evidence is **unverified**.
-- **Holds.** A step is done only when every action in it has evidence. A
-  step that failed, is unverified, was declined, or has no actions yet holds
-  every step behind it: nothing later plays until the model replaces or
-  cancels it.
+- **Holds.** A step is done only when every action in it has evidence and
+  the reply has moved past it: a line for another step, a `cancel`, `ask`
+  or `done`, or the end of the reply. Until then more actions may still join
+  it, so it holds the steps behind it, even when its actions so far are
+  confirmed. A step that failed, is unverified, was declined, or has no
+  actions yet also holds every step behind it: nothing later plays until the
+  model replaces or cancels it. A reply that is cut off or rejected leaves
+  the step it was writing open for the next reply.
 - **Done.** `done` is accepted only when every step is done or cancelled and
   nothing is queued. Otherwise Howl refuses it and tells the model which
   steps are open.
@@ -110,22 +116,33 @@ Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
   first.
 - **Safety, in trusted code.** Every action passes Howl's classifier before
   it plays. Anything that sends, deletes, pays, installs or changes
-  permissions asks the user, whatever the reply says. An action on a control
-  that is gone or disabled fails without playing.
+  permissions asks the user, whatever the reply says. `confirm` only adds a
+  question to a routine action. The approval names the action from Howl's own
+  data; the model's question is shown as a note. An action on a control that
+  is gone or disabled fails without playing.
+- **What counts as sensitive.** The control's name, judged by the planner's
+  word lists and by the product's own command classifier, so the planner is
+  never less strict than the rest of Howl. A generic button (OK, Yes,
+  Continue, Confirm, Apply, Finish and the like) takes the impact of its
+  window title, so OK in "Delete File" asks. A switch or checkbox for access,
+  microphone, camera, location or contacts is a permission change. Opening
+  an installer (a name containing setup or install, msiexec, winget, choco)
+  or a shell or system tool (cmd, PowerShell, Windows Terminal, regedit and
+  the like) asks.
 - **Key presses.** A `press` is judged by the control its keys reach: the
   one it names, else the focused control the observer reports. Enter, Delete,
   Ctrl+D and Alt+S ask wherever they go. Navigation keys (Tab, arrows, Home,
   End, Page Up/Down, Esc, with Shift or Ctrl) and Ctrl+A/C/X/V/Z/Y/S never
   ask. Any other key asks when that control is unknown, or when it is not a
-  text field and its name is sensitive. Chords with Alt or Win always ask,
+  text field and activating it would ask. Chords with Alt or Win always ask,
   because they can reach controls other than the focused one. So Tab then
-  Space onto a focused Send button asks, just as naming the button does. `confirm` only adds a
-  question to a routine action. The approval names the action from Howl's own
-  data; the model's question is shown as a note.
+  Space onto a focused Send button asks, just as naming the button does.
 - **Limits.** A task stops and asks the user when it reaches its turn, step,
-  action or time limit, when the same action is tried a third time on an
-  unchanged screen, or when two replies in a row are invalid. Defaults per
-  instruction: 8 replies, 16 steps, 48 actions and 180 seconds.
+  action or time limit, when an action that changed nothing is tried a third
+  time on an unchanged screen, or when two replies in a row are invalid.
+  Limits are per instruction: every new instruction, including a correction
+  mid-task, starts them again and lets an action that changed nothing be
+  tried again. Defaults: 8 replies, 16 new steps, 48 actions and 180 seconds.
 
 ## Errors
 
@@ -144,9 +161,12 @@ Problems, in the words Howl uses (`<...>` is filled in):
 |---|---|
 | `it is not one JSON object` | The line does not parse as a JSON object |
 | `it is longer than 1000 bytes` | Line too long |
+| `the reply is empty; write at least one line` | No records at all (reported as line 1) |
 | `it must start with "step", "act", "cancel", "ask" or "done"` | No kind key |
 | `"<key>" is not allowed in a <kind> line` (or `an act`, `an ask`) | Unknown key, or a field another kind uses |
 | `"<field>" is missing` | A required field is absent |
+| `"<key>" appears twice` | A key written more than once |
+| `keys must come in this order: "<key>", "<key>", ...` | Keys out of the prescribed order |
 | `"<field>" must be a whole number from 1 to 9999` | Bad id |
 | `"lines" must be a whole number from -99 to 99, not 0` | Bad scroll |
 | `"<field>" must be text` | Not a string |

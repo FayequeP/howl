@@ -75,6 +75,10 @@ pub struct StepQueue {
     steps: Vec<Step>,
     acts: Vec<Act>,
     last_act: ActId,
+    /// The step the reply being read is writing. More actions may still join
+    /// it, so it does not count as complete and holds the steps behind it
+    /// until the reply moves past it.
+    open: Option<StepId>,
 }
 
 impl StepQueue {
@@ -122,6 +126,23 @@ impl StepQueue {
     /// Apply a step, act or cancel record. `table` is the controls table the
     /// model was shown. The error text is written for the model.
     pub fn apply(&mut self, record: &Record, table: &Snapshot) -> Result<(), String> {
+        let result = self.apply_record(record, table);
+        if result.is_ok() {
+            self.open = match record {
+                Record::Step { id, .. } => Some(*id),
+                Record::Act(action) => Some(action.step),
+                Record::Cancel(_) | Record::Ask(_) | Record::Done(_) => None,
+            };
+        }
+        result
+    }
+
+    /// The reply has ended: no step is still being written.
+    pub fn close(&mut self) {
+        self.open = None;
+    }
+
+    fn apply_record(&mut self, record: &Record, table: &Snapshot) -> Result<(), String> {
         match record {
             Record::Step { id, goal } => {
                 match self.step(*id).map(|step| step.state.clone()) {
@@ -208,6 +229,7 @@ impl StepQueue {
 
     fn complete(&self, step: &Step) -> bool {
         step.state == StepState::Queued
+            && self.open != Some(step.id)
             && !step.acts.is_empty()
             && step.acts.iter().all(|id| {
                 matches!(
@@ -233,6 +255,9 @@ impl StepQueue {
                     .is_some_and(|act| act.state == ActState::Queued)
             }) {
                 return Next::Run(*id);
+            }
+            if self.open == Some(step.id) {
+                return Next::Waiting(step.id);
             }
         }
         Next::Idle
@@ -412,6 +437,12 @@ mod tests {
         .unwrap();
         assert_eq!(queue.next(), Next::Run(3));
         queue.record(3, ActState::Verified("value is x".into()));
+        assert_eq!(
+            queue.next(),
+            Next::Waiting(1),
+            "more actions may still join step 1"
+        );
+        queue.close();
         assert_eq!(queue.next(), Next::Run(2));
         queue.seal_before(2);
         assert_eq!(queue.step(1).unwrap().state, StepState::Done);
