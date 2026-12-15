@@ -1163,7 +1163,22 @@ fn enter_or_space_asks_unless_the_window_is_a_known_editor() {
         classify_press("Enter", &window("Downloads", "explorer.exe")),
         Impact::Unknown
     );
+    for (title, process) in [
+        ("main.rs - zipline - Visual Studio Code", "Code.exe"),
+        ("Report.docx - Word", "WINWORD.EXE"),
+        ("Budget.xlsx - Excel", "EXCEL.EXE"),
+    ] {
+        assert_eq!(
+            classify_press("Enter", &window(title, process)),
+            Impact::Unknown,
+            "{process}"
+        );
+    }
     assert_eq!(classify_press("Enter", &notepad()), Impact::Routine);
+    assert_eq!(
+        classify_press("Enter", &window("Calculator", "CalculatorApp.exe")),
+        Impact::Routine
+    );
     assert_eq!(classify_press("Shift+Enter", &notepad()), Impact::Routine);
     assert_eq!(classify_press("Tab", &slack()), Impact::Routine);
 
