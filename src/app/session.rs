@@ -11,6 +11,7 @@ use crate::{
     commands::{
         Grammar,
         contract::{CommandResolver, Resolution},
+        normalize_name,
         speech::{SpeechResolver, next_clause},
     },
     core::contract::{SkillOutcome, SkillStop},
@@ -279,6 +280,10 @@ impl AppSession {
     }
 
     pub fn run_spoken_request(&mut self, transcript: &str, io: &mut dyn UserIo) -> ExitCode {
+        if let Some(request) = spoken_skill_request(transcript) {
+            let outcome = self.run_spoken_skill(request, io);
+            return self.finish_one_shot(outcome);
+        }
         let resolver = SpeechResolver::default();
         let mut remaining = transcript.trim();
         while !remaining.is_empty() {
@@ -292,6 +297,110 @@ impl AppSession {
             remaining = tail;
         }
         self.finish_one_shot(true)
+    }
+
+    fn run_spoken_skill(&mut self, request: &str, io: &mut dyn UserIo) -> bool {
+        let Some((name, mut rest)) = split_spoken_keyword(request, "with") else {
+            return self.replay_spoken_skill(request, &[], io);
+        };
+        let mut parameters = Vec::new();
+        loop {
+            let next = split_spoken_keyword(rest, "with");
+            let parameter = next.map_or(rest, |(parameter, _)| parameter);
+            let Some((key, value)) = split_spoken_keyword(parameter, "as") else {
+                io.eprintln("Say “run skill <name> with <parameter> as <value>”.");
+                return false;
+            };
+            if key.is_empty() || value.is_empty() {
+                io.eprintln("Say “run skill <name> with <parameter> as <value>”.");
+                return false;
+            }
+            parameters.push((key, value));
+            match next {
+                Some((_, tail)) => rest = tail,
+                None => break,
+            }
+        }
+        self.replay_spoken_skill(name, &parameters, io)
+    }
+
+    fn replay_spoken_skill(
+        &mut self,
+        spoken_name: &str,
+        spoken_parameters: &[(&str, &str)],
+        io: &mut dyn UserIo,
+    ) -> bool {
+        let name = spoken_identifier(spoken_name);
+        let names = self.skills.names();
+        let mut matches = names
+            .into_iter()
+            .filter(|saved| spoken_identifier(saved) == name);
+        let Some(saved_name) = matches.next() else {
+            io.eprintln("No saved skill matches that name.");
+            return false;
+        };
+        if matches.next().is_some() {
+            io.eprintln("More than one saved skill matches that name.");
+            return false;
+        }
+        let saved_name = saved_name.to_owned();
+        let skill = self
+            .skills
+            .find(&saved_name)
+            .expect("name from skills store");
+        let mut parameters = Vec::new();
+        for (key, value) in spoken_parameters {
+            let normalized = spoken_identifier(key);
+            let mut matching = skill.steps.iter().filter_map(|step| match step {
+                SkillStep::SetFromParameter { parameter, .. }
+                | SkillStep::AppendFromParameter { parameter, .. }
+                    if spoken_identifier(parameter) == normalized =>
+                {
+                    Some(parameter)
+                }
+                _ => None,
+            });
+            let Some(parameter) = matching.next() else {
+                io.eprintln("No parameter in the saved skill matches that name.");
+                return false;
+            };
+            if matching.any(|other| other != parameter) {
+                io.eprintln("More than one parameter matches that name.");
+                return false;
+            }
+            parameters.push((parameter.clone(), *value));
+        }
+        let parameters: Vec<_> = parameters
+            .iter()
+            .map(|(key, value)| (key.as_str(), *value))
+            .collect();
+        self.report_skill_replay(&saved_name, &parameters, io)
+    }
+
+    fn report_skill_replay(
+        &mut self,
+        name: &str,
+        parameters: &[(&str, &str)],
+        io: &mut dyn UserIo,
+    ) -> bool {
+        let name_label = sanitize_for_terminal(name);
+        match self.run_skill(name, parameters, io) {
+            Ok(SkillOutcome::Completed) => {
+                io.println(&format!("Skill '{name_label}' completed."));
+                true
+            }
+            Ok(SkillOutcome::Stopped { step, reason }) => {
+                io.eprintln(&format!(
+                    "Skill '{name_label}' stopped at step {}: {reason:?}",
+                    step + 1
+                ));
+                false
+            }
+            Err(error) => {
+                io.eprintln(&sanitize_for_terminal(&error));
+                false
+            }
+        }
     }
 
     fn finish_one_shot(&mut self, verified: bool) -> ExitCode {
@@ -449,22 +558,11 @@ impl AppSession {
                     .iter()
                     .map(|(k, v)| (k.as_str(), v.as_str()))
                     .collect();
-                match self.run_skill(name, &refs, io) {
-                    Ok(SkillOutcome::Completed) => {
-                        io.println(&format!("Skill '{name}' completed."));
-                    }
-                    Ok(SkillOutcome::Stopped { step, reason }) => {
-                        io.eprintln(&format!(
-                            "Skill '{name}' stopped at step {}: {reason:?}",
-                            step + 1
-                        ));
-                    }
-                    Err(error) => io.eprintln(&error),
-                }
+                self.report_skill_replay(name, &refs, io);
             }
             [":brain", rest @ ..] => self.cmd_brain(rest, io),
             _ => io.eprintln(&format!(
-                "Unknown command '{line}'. Type :help for available commands."
+                "Unknown script command '{line}'."
             )),
         }
     }
@@ -907,6 +1005,29 @@ impl AppSession {
             }
         }
     }
+}
+
+pub(super) fn spoken_skill_request(transcript: &str) -> Option<&str> {
+    let (run, rest) = transcript.trim().split_once(char::is_whitespace)?;
+    let rest = rest.trim_start();
+    let (skill, request) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    (run.eq_ignore_ascii_case("run") && skill.eq_ignore_ascii_case("skill"))
+        .then_some(request.trim())
+}
+
+fn split_spoken_keyword<'a>(text: &'a str, keyword: &str) -> Option<(&'a str, &'a str)> {
+    let mut start = 0;
+    for part in text.split_inclusive(char::is_whitespace) {
+        if part.trim_end().eq_ignore_ascii_case(keyword) {
+            return Some((text[..start].trim(), text[start + part.len()..].trim()));
+        }
+        start += part.len();
+    }
+    None
+}
+
+fn spoken_identifier(name: &str) -> String {
+    normalize_name(&name.replace(['_', '-'], " "))
 }
 
 fn is_verified(report: &StepReport) -> bool {

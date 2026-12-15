@@ -182,16 +182,17 @@ fn form_snapshot() -> Snapshot {
     }
 }
 
+struct ObservedExecutor(FixtureExecutor, Rc<RefCell<Vec<Action>>>);
+
+impl ActionExecutor for ObservedExecutor {
+    fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError> {
+        self.1.borrow_mut().push(action.clone());
+        self.0.execute(action, route)
+    }
+}
+
 #[test]
 fn live_actions_require_confirmation_regardless_of_spoken_wording_or_operation() {
-    struct ObservedExecutor(FixtureExecutor, Rc<RefCell<Vec<Action>>>);
-    impl ActionExecutor for ObservedExecutor {
-        fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError> {
-            self.1.borrow_mut().push(action.clone());
-            self.0.execute(action, route)
-        }
-    }
-
     let cases = [
         (
             "Shoot it over",
@@ -861,6 +862,59 @@ fn run_skill_replays_saved_skill_directly() {
         session.run_skill("quick_save", &[], &mut io).unwrap(),
         SkillOutcome::Completed
     );
+    assert_eq!(
+        session.run_spoken_request("Run skill quick save", &mut io),
+        std::process::ExitCode::SUCCESS
+    );
+    assert_eq!(io.stdout, ["Skill 'quick_save' completed."]);
+}
+
+#[test]
+fn spoken_skill_replay_passes_parameters_and_does_not_guess() {
+    let dir = TestDir::new("spoken-skill");
+    let audit = dir.0.join("audit.log");
+    let skills = dir.0.join("skills.txt");
+    fs::write(
+        &skills,
+        "zipline-skills 1\nskill\tfill_form\nappend-param\tedit\tName\tfirst_name\n\
+         skill\tquick_save\nact\tbutton\tSave\tinvoke\n\
+         skill\tquick-save\nact\tbutton\tSave\tinvoke\n",
+    )
+    .unwrap();
+    let snapshot = form_snapshot();
+    let events = FixtureUi::new(snapshot.clone(), []);
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let executor = ObservedExecutor(
+        FixtureExecutor::new(snapshot.clone(), events.event_sink()),
+        actions.clone(),
+    );
+    let driver =
+        SplitDriver::new("fixture", FixtureUi::new(snapshot, []), events, executor).simulated();
+    let mut session = AppSession::new(
+        Box::new(driver),
+        Box::new(AuditedPolicy::open(&audit).unwrap()),
+        Box::new(RecordingOverlay::default()),
+        Box::new(zipline::ocr::NoOcr),
+        Box::new(zipline::brain::DisabledBrain),
+        CredentialStore::default(),
+        FileSkills::open(&skills).unwrap(),
+        Route::BackgroundOnly,
+        Duration::from_secs(1),
+    );
+    let mut io = ScriptedIo::new(Vec::<&str>::new(), []);
+
+    session.run_spoken_request("Run skill quick save", &mut io);
+    session.run_spoken_request("Run skill fill form", &mut io);
+    assert!(actions.borrow().is_empty());
+    assert!(io.stderr[0].contains("More than one saved skill"));
+    assert!(io.stderr[1].contains("Unresolved"));
+
+    session.run_spoken_request("Run skill fill form with first name as Alex Smith", &mut io);
+    assert!(matches!(
+        &actions.borrow()[..],
+        [Action { operation: Operation::Append(value), .. }] if value == "Alex Smith"
+    ));
+    assert_eq!(io.stdout, ["Skill 'fill_form' completed."]);
 }
 
 #[test]
