@@ -10,16 +10,26 @@ texts are reproduced.
 Not included in the installer
 -----------------------------
 
-The setup wizard downloads these files from their publishers on first use;
-the installer does not contain them.
+The setup wizard downloads these files on first use, directly from the
+servers of their distributor, Alpha Cephei; the installer does not contain
+them. The runtime archive holds no licence files, so their licences are named
+here.
 
-- Vosk API 0.3.45 Windows runtime (libvosk.dll with libstdc++-6.dll,
-  libgcc_s_seh-1.dll and libwinpthread-1.dll), from
-  https://github.com/alphacep/vosk-api. Vosk is licensed under the Apache
-  License 2.0; the bundled MinGW runtime DLLs carry their own licences (GCC
-  Runtime Library Exception, MinGW-w64), included in that download.
+- Vosk API 0.3.45 Windows runtime, vosk-win64-0.3.45.zip, from
+  https://github.com/alphacep/vosk-api/releases/tag/v0.3.45:
+  - libvosk.dll: Vosk API, Apache License 2.0
+    (https://github.com/alphacep/vosk-api/blob/master/COPYING).
+  - libstdc++-6.dll and libgcc_s_seh-1.dll: the GCC C++ and support runtime
+    libraries, GNU General Public License version 3 with the GCC Runtime
+    Library Exception version 3.1
+    (https://www.gnu.org/licenses/gpl-3.0.txt,
+    https://www.gnu.org/licenses/gcc-exception-3.1.html). The source is
+    available from https://gcc.gnu.org/.
+  - libwinpthread-1.dll: mingw-w64 winpthreads, MIT licence with parts under
+    a BSD 3-clause licence (Lockless Inc.)
+    (https://github.com/mingw-w64/mingw-w64/blob/master/mingw-w64-libraries/winpthreads/COPYING).
 - vosk-model-small-en-us-0.15, from https://alphacephei.com/vosk/models,
-  licensed under the Apache License 2.0.
+  Apache License 2.0.
 
 The installer and uninstaller are built with Inno Setup
 (https://jrsoftware.org/isinfo.php), Copyright (C) 1997-2026 Jordan Russell,
