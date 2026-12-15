@@ -1554,7 +1554,11 @@ fn the_cli_follows_a_dialog_its_click_opened_and_asks_for_its_risky_ok() {
     );
     let mut io = ScriptedIo::new(Vec::<&str>::new(), [false]);
 
-    session.run_spoken_request("click Clean up then click OK", &mut io);
+    assert_eq!(
+        session.run_spoken_request("click Clean up then click OK", &mut io),
+        std::process::ExitCode::SUCCESS,
+        "a simulated target exits cleanly"
+    );
 
     assert_eq!(
         io.stdout,
