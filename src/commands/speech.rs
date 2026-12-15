@@ -100,11 +100,12 @@ fn clean_start(mut clause: &str) -> &str {
 
 fn trim_politeness(rest: &str) -> &str {
     let body = rest.trim_end_matches(['.', '!', '?']).trim_end();
-    for suffix in [" please", " for me", " thanks", " thank you"] {
+    for suffix in ["please", "for me", "thanks", "thank you"] {
         if let Some((head, tail)) = body.split_at_checked(body.len().saturating_sub(suffix.len()))
             && tail.eq_ignore_ascii_case(suffix)
+            && (head.is_empty() || head.ends_with(char::is_whitespace))
         {
-            return head.trim_end_matches([',', ' ']);
+            return head.trim_end().trim_end_matches(',').trim_end();
         }
     }
     rest
