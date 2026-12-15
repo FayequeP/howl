@@ -154,6 +154,16 @@ try {
             throw 'Windows did not select VB-CABLE as the default capture and playback endpoints.'
         }
         Write-Host "Default mic: $($cable.Mic.Name); default playback: $($cable.Speaker.Name)"
+        if ($AllowUnavailable) {
+            $openStatus = Get-DefaultWaveInputOpenStatus
+            if ($openStatus -in 1, 2, 3, 4, 6, 32) {
+                $reason = "The default VB-CABLE recording endpoint is present but unavailable to WinMM (waveInOpen MMRESULT $openStatus)."
+                Write-Warning $reason
+                Write-StatusReport 'skipped' $reason
+                return
+            }
+            if ($openStatus -ne 0) { throw "Unexpected WinMM input probe result: $openStatus" }
+        }
         & cargo @test default_microphone_voice_tasks -- --ignored --nocapture
         if ($LASTEXITCODE -ne 0) { throw "Live voice harness exited with code $LASTEXITCODE" }
     } finally {
