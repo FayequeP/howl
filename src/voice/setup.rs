@@ -723,6 +723,20 @@ mod tests {
             detect_voice_install_with_overrides(Some(&non_ascii), Some(&custom_dll), Some(&model),),
             VoiceInstallStatus::Ready(VoicePaths {
                 dll: custom_dll,
+                model: model.clone(),
+            })
+        );
+
+        let missing_dll = root.join("missing-libvosk.dll");
+        let missing_model = root.join("missing-model");
+        assert_eq!(
+            detect_voice_install_with_overrides(
+                Some(&root),
+                Some(&missing_dll),
+                Some(&missing_model),
+            ),
+            VoiceInstallStatus::Ready(VoicePaths {
+                dll: root.join("libvosk.dll"),
                 model,
             })
         );
