@@ -84,9 +84,10 @@ and position of the Skydive companion in the reference screenshot. The
 In the overlay the companion sits beside the hint label, on the side away from
 the target, and moves above or below the label when neither side has room in
 the work area. If none of those spots is free, it takes the free spot nearest
-the label, and it is left out only when the label and target leave no room. It is drawn without anti-aliased edges, because the overlay
-window uses a colour key for transparency; the cream keyline hides the hard
-edge.
+the label, keeping a 4 px gap when that costs no distance, and it is left out
+only when the label and target leave no room. It is drawn without anti-aliased
+edges, because the overlay window uses a colour key for transparency; the cream
+keyline hides the hard edge.
 
 ## Cursor hotspot
 
