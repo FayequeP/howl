@@ -8,10 +8,11 @@ use std::{
     rc::Rc,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
-    time::Duration,
+    thread,
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
@@ -22,17 +23,17 @@ use windows::{
                 CoUninitialize, SAFEARRAY,
             },
             Ole::{SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound},
-            Variant::{VARIANT, VT_ARRAY, VT_BSTR, VT_I4, VariantClear},
+            Variant::{VARIANT, VT_ARRAY, VT_BOOL, VT_BSTR, VT_I4, VariantClear},
         },
         UI::{
             Accessibility::*,
             WindowsAndMessaging::{
                 GA_ROOT, GW_HWNDNEXT, GetAncestor, GetForegroundWindow, GetTopWindow, GetWindow,
-                GetWindowThreadProcessId, IsWindowVisible,
+                GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
             },
         },
     },
-    core::{Error, Interface, Ref, Result, implement},
+    core::{AgileReference, Error, Interface, Ref, Result, implement},
 };
 
 const MAX_ELEMENTS: i32 = 8_192;
@@ -40,6 +41,7 @@ static GENERATION: AtomicU64 = AtomicU64::new(1);
 type RuntimeId = Vec<i32>;
 type EventIndex = Arc<Mutex<HashMap<RuntimeId, ElementRef>>>;
 type InputWatch = Arc<Mutex<Option<InputEvidence>>>;
+const INVOKE_POLL: Duration = Duration::from_millis(50);
 
 #[derive(Clone)]
 struct InputEvidence {
@@ -55,9 +57,11 @@ pub struct NativeUi {
 }
 
 pub struct NativeUiEvents {
-    pending: Receiver<UiEvent>,
+    pending: Receiver<NativeEvent>,
+    send: SyncSender<NativeEvent>,
+    probes: Option<SyncSender<InvokeProbe>>,
     index: EventIndex,
-    _session: Rc<Session>,
+    session: Rc<Session>,
 }
 
 pub(crate) struct Session {
@@ -67,8 +71,113 @@ pub(crate) struct Session {
     cache: IUIAutomationCacheRequest,
     index: EventIndex,
     input: InputWatch,
+    bound_owner: Option<(u32, u32)>,
+    invoke_evidence: RefCell<Option<InvokeEvidence>>,
     elements: RefCell<(u64, Vec<IUIAutomationElement>)>,
     _apartment: Apartment,
+}
+
+pub(crate) struct InvokeEvidence {
+    element: Option<AgileReference<IUIAutomationElement>>,
+    before: Arc<InvokeState>,
+    cancelled: Arc<AtomicBool>,
+    event: UiEvent,
+}
+
+impl Drop for InvokeEvidence {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+enum NativeEvent {
+    Uia(UiEvent),
+    InvokeChanged(Arc<InvokeState>),
+}
+
+struct InvokeProbe {
+    element: AgileReference<IUIAutomationElement>,
+    window: isize,
+    owner: (u32, u32),
+    before: Arc<InvokeState>,
+    cancelled: Arc<AtomicBool>,
+    started: Instant,
+    timeout: Duration,
+}
+
+impl InvokeProbe {
+    fn sample(self, send: &SyncSender<NativeEvent>) {
+        let active =
+            || self.started.elapsed() < self.timeout && !self.cancelled.load(Ordering::Relaxed);
+        let window = HWND(self.window as _);
+        let mut reference = Some(self.element);
+        let mut element = None;
+        while active() {
+            if window_owner(window) != Some(self.owner) {
+                return;
+            }
+            let mut after = InvokeState {
+                caption: window_caption(window),
+                ..InvokeState::default()
+            };
+            if active() && !self.before.changed_to(&after) {
+                if let Some(reference) = reference.take() {
+                    element = reference.resolve().ok();
+                }
+                if let Some(element) = &element
+                    && let Some(control) = invoke_control_state(self.owner.1, element, active)
+                {
+                    after.name = control.name;
+                    after.enabled = control.enabled;
+                }
+            }
+            if self.before.changed_to(&after)
+                && active()
+                && window_owner(window) == Some(self.owner)
+            {
+                let _ = send.try_send(NativeEvent::InvokeChanged(self.before));
+                return;
+            }
+            thread::sleep(INVOKE_POLL.min(self.timeout.saturating_sub(self.started.elapsed())));
+        }
+    }
+}
+
+fn start_invoke_worker(send: SyncSender<NativeEvent>) -> Option<SyncSender<InvokeProbe>> {
+    let (requests, pending) = mpsc::sync_channel::<InvokeProbe>(1);
+    thread::Builder::new()
+        .spawn(move || {
+            if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
+                .ok()
+                .is_err()
+            {
+                return;
+            }
+            let _apartment = Apartment;
+            while let Ok(probe) = pending.recv() {
+                probe.sample(&send);
+            }
+        })
+        .ok()?;
+    Some(requests)
+}
+
+#[derive(Default)]
+struct InvokeState {
+    caption: Option<Vec<u16>>,
+    name: Option<Vec<u16>>,
+    enabled: Option<bool>,
+}
+
+impl InvokeState {
+    fn changed_to(&self, after: &Self) -> bool {
+        fn changed<T: PartialEq>(before: &Option<T>, after: &Option<T>) -> bool {
+            matches!((before, after), (Some(before), Some(after)) if before != after)
+        }
+        changed(&self.caption, &after.caption)
+            || changed(&self.name, &after.name)
+            || changed(&self.enabled, &after.enabled)
+    }
 }
 
 struct Apartment;
@@ -102,7 +211,10 @@ impl NativeUi {
                 GetWindowThreadProcessId(window, Some(&mut owner));
             }
             if owner == process_id && unsafe { IsWindowVisible(window) }.as_bool() {
-                return Self::for_window(window);
+                let owner = window_owner(window)
+                    .filter(|&(_, pid)| pid == process_id)
+                    .ok_or_else(|| Error::from_hresult(E_FAIL))?;
+                return Self::attach(window, Some(owner));
             }
             candidate = unsafe { GetWindow(window, GW_HWNDNEXT) };
         }
@@ -110,6 +222,13 @@ impl NativeUi {
     }
 
     pub fn for_window(window: HWND) -> Result<(Self, NativeUiEvents, NativeExecutor)> {
+        Self::attach(window, None)
+    }
+
+    fn attach(
+        window: HWND,
+        bound_owner: Option<(u32, u32)>,
+    ) -> Result<(Self, NativeUiEvents, NativeExecutor)> {
         if window.is_invalid() || unsafe { GetAncestor(window, GA_ROOT) } != window {
             return Err(Error::from_hresult(E_INVALIDARG));
         }
@@ -129,6 +248,8 @@ impl NativeUi {
             cache.AddProperty(UIA_RuntimeIdPropertyId)?;
             cache.AddProperty(UIA_NamePropertyId)?;
             cache.AddProperty(UIA_ControlTypePropertyId)?;
+            cache.AddProperty(UIA_IsValuePatternAvailablePropertyId)?;
+            cache.AddProperty(UIA_ValueIsReadOnlyPropertyId)?;
         }
         let shared = Rc::new(Session {
             automation,
@@ -137,12 +258,14 @@ impl NativeUi {
             cache,
             index: index.clone(),
             input: InputWatch::default(),
+            bound_owner,
+            invoke_evidence: RefCell::default(),
             elements: RefCell::default(),
             _apartment: apartment,
         });
         let (send, pending) = mpsc::sync_channel(512);
         shared.subscribe(Events {
-            send,
+            send: send.clone(),
             index: index.clone(),
             input: shared.input.clone(),
         })?;
@@ -152,8 +275,10 @@ impl NativeUi {
             },
             NativeUiEvents {
                 pending,
+                send,
+                probes: None,
                 index,
-                _session: shared.clone(),
+                session: shared.clone(),
             },
             NativeExecutor::new(shared),
         ))
@@ -175,6 +300,33 @@ const PROPERTIES: [UIA_PROPERTY_ID; 5] = [
 ];
 
 impl Session {
+    pub(crate) fn prepare_invoke_evidence(
+        &self,
+        element: &IUIAutomationElement,
+        event: UiEvent,
+    ) -> Option<InvokeEvidence> {
+        self.invoke_evidence.borrow_mut().take();
+        let owner = self.bound_owner?;
+        if window_owner(self.window) != Some(owner) {
+            return None;
+        }
+        let mut before = invoke_control_state(owner.1, element, || true)?;
+        before.caption = window_caption(self.window);
+        if window_owner(self.window) != Some(owner) {
+            return None;
+        }
+        Some(InvokeEvidence {
+            before: Arc::new(before),
+            element: Some(AgileReference::new(element).ok()?),
+            cancelled: Arc::default(),
+            event,
+        })
+    }
+
+    pub(crate) fn watch_invoke(&self, evidence: InvokeEvidence) {
+        *self.invoke_evidence.borrow_mut() = Some(evidence);
+    }
+
     pub(crate) fn watch_input(&self, expected: UiEvent, value: Option<Vec<u16>>) -> Receiver<()> {
         let (send, receive) = mpsc::sync_channel(1);
         *self.input.lock().unwrap() = Some(InputEvidence {
@@ -275,6 +427,7 @@ impl Session {
             let role = match control {
                 UIA_ButtonControlTypeId => Role::Button,
                 UIA_EditControlTypeId | UIA_DocumentControlTypeId => Role::Edit,
+                UIA_ComboBoxControlTypeId if is_editable_combo(&handle) => Role::Edit,
                 UIA_CheckBoxControlTypeId => Role::Checkbox,
                 _ => Role::Other,
             };
@@ -318,12 +471,131 @@ impl UiReader for NativeUi {
 
 impl UiEvents for NativeUiEvents {
     fn discard_pending(&mut self) {
+        self.session.invoke_evidence.borrow_mut().take();
         let _guard = self.index.lock().unwrap();
         while self.pending.try_recv().is_ok() {}
     }
 
     fn next_event(&mut self, timeout: Duration) -> Option<UiEvent> {
-        self.pending.recv_timeout(timeout).ok()
+        let started = Instant::now();
+        let mut watch = self.session.invoke_evidence.borrow_mut();
+        if !timeout.is_zero()
+            && let Some(owner) = self.session.bound_owner
+            && let Some(evidence) = watch.as_mut()
+            && let Some(element) = evidence.element.take()
+        {
+            if self.probes.is_none() {
+                self.probes = start_invoke_worker(self.send.clone());
+            }
+            if let Some(probes) = &self.probes {
+                let _ = probes.try_send(InvokeProbe {
+                    window: self.session.window.0 as isize,
+                    owner,
+                    element,
+                    before: evidence.before.clone(),
+                    cancelled: evidence.cancelled.clone(),
+                    started,
+                    timeout,
+                });
+            }
+        }
+        loop {
+            let remaining = timeout.saturating_sub(started.elapsed());
+            let Some(message) = (!remaining.is_zero())
+                .then(|| self.pending.recv_timeout(remaining).ok())
+                .flatten()
+                .filter(|_| started.elapsed() < timeout)
+            else {
+                watch.take();
+                return None;
+            };
+            match message {
+                NativeEvent::Uia(event) => {
+                    if watch
+                        .as_ref()
+                        .is_some_and(|evidence| evidence.event == event)
+                    {
+                        watch.take();
+                    }
+                    return Some(event);
+                }
+                NativeEvent::InvokeChanged(before) => {
+                    if watch
+                        .as_ref()
+                        .is_some_and(|evidence| Arc::ptr_eq(&evidence.before, &before))
+                    {
+                        return watch.take().map(|evidence| evidence.event);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn invoke_control_state(
+    pid: u32,
+    element: &IUIAutomationElement,
+    active: impl Fn() -> bool,
+) -> Option<InvokeState> {
+    if !active() || unsafe { element.CurrentProcessId() }.ok()? as u32 != pid {
+        return None;
+    }
+    let name = active()
+        .then(|| {
+            unsafe { element.CurrentName() }
+                .ok()
+                .map(|name| name.to_vec())
+        })
+        .flatten();
+    let enabled = active()
+        .then(|| {
+            unsafe { element.CurrentIsEnabled() }
+                .ok()
+                .map(|enabled| enabled.as_bool())
+        })
+        .flatten();
+    active().then_some(InvokeState {
+        name,
+        enabled,
+        ..InvokeState::default()
+    })
+}
+
+fn window_owner(window: HWND) -> Option<(u32, u32)> {
+    let mut pid = 0;
+    let thread = unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+    (thread != 0 && pid != 0).then_some((thread, pid))
+}
+
+fn window_caption(window: HWND) -> Option<Vec<u16>> {
+    let mut buffer = [0; 4096];
+    let len = unsafe { GetWindowTextW(window, &mut buffer) } as usize;
+    (len > 0 && len < buffer.len() - 1).then(|| buffer[..len].to_vec())
+}
+
+#[cfg(test)]
+mod invoke_tests {
+    use super::InvokeState;
+
+    fn button_fixture(caption: &str, enabled: bool) -> InvokeState {
+        InvokeState {
+            caption: Some(caption.encode_utf16().collect()),
+            name: Some("Apply".encode_utf16().collect()),
+            enabled: Some(enabled),
+        }
+    }
+
+    #[test]
+    fn invoke_diff_requires_an_observed_transition() {
+        let before = button_fixture("Settings", true);
+        assert!(!before.changed_to(&button_fixture("Settings", true)));
+        assert!(!before.changed_to(&InvokeState::default()));
+        assert!(!InvokeState::default().changed_to(&before));
+        assert!(before.changed_to(&button_fixture("Settings applied", true)));
+        assert!(before.changed_to(&button_fixture("Settings", false)));
+        let mut renamed = button_fixture("Settings", true);
+        renamed.name = Some("Applied".encode_utf16().collect());
+        assert!(before.changed_to(&renamed));
     }
 }
 
@@ -364,7 +636,7 @@ fn read_runtime_id(array: *const SAFEARRAY) -> Result<RuntimeId> {
     IUIAutomationFocusChangedEventHandler
 )]
 struct Events {
-    send: SyncSender<UiEvent>,
+    send: SyncSender<NativeEvent>,
     index: EventIndex,
     input: InputWatch,
 }
@@ -383,7 +655,7 @@ impl Events {
                 return;
             };
             let event = UiEvent { source, kind };
-            let _ = self.send.try_send(event);
+            let _ = self.send.try_send(NativeEvent::Uia(event));
             self.input.lock().ok().and_then(|watch| {
                 watch
                     .as_ref()
@@ -498,4 +770,18 @@ impl IUIAutomationFocusChangedEventHandler_Impl for Events_Impl {
         self.emit(sender, ChangeKind::FocusChanged, None);
         Ok(())
     }
+}
+
+fn is_editable_combo(element: &IUIAutomationElement) -> bool {
+    let has_value = cached_bool(element, UIA_IsValuePatternAvailablePropertyId).unwrap_or(false);
+    let read_only = cached_bool(element, UIA_ValueIsReadOnlyPropertyId).unwrap_or(false);
+    has_value && !read_only
+}
+
+fn cached_bool(element: &IUIAutomationElement, property: UIA_PROPERTY_ID) -> Option<bool> {
+    let mut value = unsafe { element.GetCachedPropertyValue(property) }.ok()?;
+    let stored = unsafe { &*value.Anonymous.Anonymous };
+    let result = (stored.vt == VT_BOOL).then(|| unsafe { stored.Anonymous.boolVal.as_bool() });
+    let _ = unsafe { VariantClear(&mut value) };
+    result
 }

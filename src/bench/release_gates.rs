@@ -62,6 +62,7 @@ pub struct Config<'a> {
     pub model: &'a Path,
     pub pcm: &'a Path,
     pub last_spoken_sample: usize,
+    pub release_sample: Option<usize>,
     pub warmup_runs: usize,
     pub runs: usize,
     pub limits: Limits,
@@ -76,11 +77,15 @@ pub struct Report {
     sample_rate_hz: u32,
     audio_samples: usize,
     last_spoken_sample: usize,
+    release_sample: usize,
     warmup_runs: usize,
     failed_warmups: usize,
     measured_runs: usize,
     dispatch: Distribution,
     verified: Distribution,
+    speech_to_release: Distribution,
+    release_to_dispatch: Distribution,
+    release_to_verified: Distribution,
     samples: Vec<Sample>,
     memory: Memory,
     limits: Limits,
@@ -92,6 +97,9 @@ pub struct Report {
 struct Sample {
     dispatch_us: Option<u128>,
     verified_us: Option<u128>,
+    speech_to_release_us: Option<u128>,
+    release_to_dispatch_us: Option<u128>,
+    release_to_verified_us: Option<u128>,
     failure: Option<String>,
 }
 
@@ -137,6 +145,12 @@ impl Report {
     ) -> Self {
         let dispatch = Distribution::new(samples.iter().filter_map(|s| s.dispatch_us));
         let verified = Distribution::new(samples.iter().filter_map(|s| s.verified_us));
+        let speech_to_release =
+            Distribution::new(samples.iter().filter_map(|s| s.speech_to_release_us));
+        let release_to_dispatch =
+            Distribution::new(samples.iter().filter_map(|s| s.release_to_dispatch_us));
+        let release_to_verified =
+            Distribution::new(samples.iter().filter_map(|s| s.release_to_verified_us));
         let limits = config.limits;
         let gates = Gates {
             all_runs_verified: failed_warmups == 0 && verified.count == config.runs,
@@ -151,18 +165,22 @@ impl Report {
             && gates.peak_working_set
             && gates.peak_private;
         Self {
-            schema_version: 1,
+            schema_version: 2,
             os: env::consts::OS,
             arch: env::consts::ARCH,
             workload: "click_save_fixture",
             sample_rate_hz: SAMPLE_RATE,
             audio_samples,
             last_spoken_sample: config.last_spoken_sample,
+            release_sample: config.release_sample.unwrap_or(audio_samples),
             warmup_runs: config.warmup_runs,
             failed_warmups,
             measured_runs: samples.len(),
             dispatch,
             verified,
+            speech_to_release,
+            release_to_dispatch,
+            release_to_verified,
             samples,
             memory,
             limits,
@@ -180,16 +198,21 @@ pub fn run(config: Config<'_>) -> Result<Report, Box<dyn std::error::Error>> {
     if !(1..=pcm.len()).contains(&config.last_spoken_sample) {
         return Err("last spoken sample must be a 1-based index within the PCM file".into());
     }
+    let end = config.release_sample.unwrap_or(pcm.len());
+    if !(config.last_spoken_sample..=pcm.len()).contains(&end) {
+        return Err(
+            "release sample must be between the last spoken sample and the end of the PCM file"
+                .into(),
+        );
+    }
     let decoder = Vosk::load(config.dll, config.model)?;
-    let mut voice = PushToTalk::new(Replay::new(&pcm), decoder);
-    let measure = || sample(&mut voice, pcm.len(), config.last_spoken_sample);
-    let failed_warmups = std::iter::repeat_with(measure)
+    let mut voice = PushToTalk::new(Replay::new(&pcm[..end]), decoder);
+    let mut measure = || sample(&mut voice, end, config.last_spoken_sample);
+    let failed_warmups = std::iter::repeat_with(&mut measure)
         .take(config.warmup_runs)
         .filter(|sample| sample.failure.is_some())
         .count();
-    let samples = (0..config.runs)
-        .map(|_| sample(&mut voice, pcm.len(), config.last_spoken_sample))
-        .collect();
+    let samples = std::iter::repeat_with(measure).take(config.runs).collect();
     Ok(Report::new(
         config,
         pcm.len(),
@@ -270,34 +293,40 @@ fn sample(
     end_sample: usize,
     last_spoken_sample: usize,
 ) -> Sample {
-    // Release at the end of the replay; input ingress and chunk scheduling are distinct.
-    let transcript = (|| {
-        voice.press_to_talk()?;
-        let start = Instant::now();
-        for offset in (CHUNK_SAMPLES..end_sample).step_by(CHUNK_SAMPLES) {
-            wait_until(start + audio_time(offset));
-            voice.poll_partial()?;
-        }
-        wait_until(start + audio_time(end_sample));
-        let text = voice.release_and_transcribe()?;
-        Ok::<_, VoiceUnavailable>((start + audio_time(last_spoken_sample), text))
-    })();
-    match transcript {
-        Ok((last_spoken, Some(text))) => execute(&text, last_spoken),
-        Ok((_, None)) => no_action("no final transcript".into()),
-        Err(error) => no_action(error.to_string()),
+    if let Err(error) = voice.press_to_talk() {
+        return no_action(error.to_string());
     }
+    let start = Instant::now();
+    for offset in (CHUNK_SAMPLES..end_sample).step_by(CHUNK_SAMPLES) {
+        wait_until(start + audio_time(offset));
+        if let Err(error) = voice.poll_partial() {
+            return no_action(error.to_string());
+        }
+    }
+    wait_until(start + audio_time(end_sample));
+    let last_spoken = start + audio_time(last_spoken_sample);
+    let released = Instant::now();
+    let mut sample = match voice.release_and_transcribe() {
+        Ok(Some(text)) => execute(&text, last_spoken, released),
+        Ok(None) => no_action("no final transcript".into()),
+        Err(error) => no_action(error.to_string()),
+    };
+    sample.speech_to_release_us = Some((released - last_spoken).as_micros());
+    sample
 }
 
 fn no_action(failure: String) -> Sample {
     Sample {
         dispatch_us: None,
         verified_us: None,
+        speech_to_release_us: None,
+        release_to_dispatch_us: None,
+        release_to_verified_us: None,
         failure: Some(failure),
     }
 }
 
-fn execute(text: &str, last_spoken: Instant) -> Sample {
+fn execute(text: &str, last_spoken: Instant, released: Instant) -> Sample {
     let snapshot = Snapshot {
         version: TARGET.snapshot,
         quality: TreeQuality::Usable,
@@ -330,6 +359,9 @@ fn execute(text: &str, last_spoken: Instant) -> Sample {
             .first_dispatch
             .map(|at| (at - last_spoken).as_micros()),
         verified_us: verified.then(|| (finished - last_spoken).as_micros()),
+        speech_to_release_us: Some((released - last_spoken).as_micros()),
+        release_to_dispatch_us: actions.first_dispatch.map(|at| (at - released).as_micros()),
+        release_to_verified_us: verified.then(|| (finished - released).as_micros()),
         failure: (!verified).then(|| {
             if !actions.intended_action && actions.first_dispatch.is_some() {
                 "dispatched an action other than Invoke Save".into()
@@ -380,6 +412,7 @@ mod tests {
                 model: Path::new(""),
                 pcm: Path::new(""),
                 last_spoken_sample: 8_000,
+                release_sample: Some(8_800),
                 warmup_runs: 5,
                 runs: 1,
                 limits,
@@ -400,6 +433,9 @@ mod tests {
         Sample {
             dispatch_us: Some(10),
             verified_us: Some(20),
+            speech_to_release_us: Some(8),
+            release_to_dispatch_us: Some(2),
+            release_to_verified_us: Some(12),
             failure: None,
         }
     }
@@ -432,12 +468,16 @@ mod tests {
             0,
         );
         let json = serde_json::to_value(&report).unwrap();
-        assert_eq!(json["schema_version"], 1);
+        assert_eq!(json["schema_version"], 2);
         assert_eq!(json["warmup_runs"], 5);
         assert_eq!(json["measured_runs"], 1);
         assert_eq!(json["last_spoken_sample"], 8_000);
+        assert_eq!(json["release_sample"], 8_800);
         assert_eq!(json["dispatch"]["p95_us"], 10);
         assert_eq!(json["verified"]["p95_us"], 20);
+        assert_eq!(json["speech_to_release"]["p95_us"], 8);
+        assert_eq!(json["release_to_dispatch"]["p95_us"], 2);
+        assert_eq!(json["release_to_verified"]["p95_us"], 12);
         assert_eq!(json["memory"]["peak_working_set_bytes"], 2);
         assert_eq!(json["memory"]["peak_private_bytes"], 4);
         assert_eq!(json["samples"][0]["dispatch_us"], 10);
@@ -473,12 +513,25 @@ mod tests {
 
     #[test]
     fn finished_fixture_action_is_verified_and_unmatched_input_never_dispatches() {
-        let saved = execute("click save", Instant::now());
+        let released = Instant::now();
+        let last_spoken = released - Duration::from_millis(150);
+        let saved = execute("click save", last_spoken, released);
         assert!(saved.failure.is_none());
         assert!(saved.verified_us.unwrap() >= saved.dispatch_us.unwrap());
-        let unmatched = execute("click missing", Instant::now());
+        assert_eq!(saved.speech_to_release_us, Some(150_000));
+        assert_eq!(
+            saved.dispatch_us.unwrap() - saved.release_to_dispatch_us.unwrap(),
+            150_000
+        );
+        assert_eq!(
+            saved.verified_us.unwrap() - saved.release_to_verified_us.unwrap(),
+            150_000
+        );
+        let unmatched = execute("click missing", last_spoken, released);
         assert_eq!(unmatched.dispatch_us, None);
         assert_eq!(unmatched.verified_us, None);
+        assert_eq!(unmatched.release_to_dispatch_us, None);
+        assert_eq!(unmatched.release_to_verified_us, None);
         assert_eq!(unmatched.failure.as_deref(), Some("Unmatched"));
     }
 

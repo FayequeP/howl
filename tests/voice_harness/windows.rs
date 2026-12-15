@@ -251,13 +251,13 @@ struct RecordedExecutor {
 }
 
 impl ActionExecutor for RecordedExecutor {
+    fn is_simulated(&self) -> bool {
+        self.fixture.is_simulated()
+    }
+
     fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError> {
         self.action = Some(action.clone());
         self.fixture.execute(action, route)
-    }
-
-    fn is_simulated(&self) -> bool {
-        self.fixture.is_simulated()
     }
 }
 

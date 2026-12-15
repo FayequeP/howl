@@ -6,7 +6,10 @@ use std::{
 };
 use zipline::{
     actions::contract::{Action, ActionError, ActionExecutor, Operation, Route},
-    browser::{CdpBrowser, contract::BrowserUnavailable},
+    browser::{
+        CdpBrowser,
+        contract::{BrowserUnavailable, NavigateError},
+    },
     uia::contract::{ChangeKind, ElementRef, Role, TreeQuality, UiEvents, UiReader},
     verification::{
         EventVerifier,
@@ -204,8 +207,11 @@ fn handles_screenshot_and_missing_or_invalid_data() {
     assert_eq!(browser.capture_screenshot_png(), Err(BrowserUnavailable));
     assert_eq!(browser.capture_screenshot_png(), Err(BrowserUnavailable));
     assert_eq!(
-        browser.navigate("http://test/error"),
-        Err(BrowserUnavailable)
+        browser
+            .navigate("http://test/error")
+            .unwrap_err()
+            .to_string(),
+        "Page.navigate errorText: ERR_FAILED"
     );
     browser.navigate("http://test/empty").unwrap();
     let snapshot = browser.snapshot();
@@ -215,6 +221,19 @@ fn handles_screenshot_and_missing_or_invalid_data() {
     assert_eq!(browser.snapshot().quality, TreeQuality::Unavailable);
     assert!(browser.wait_for_network_idle(QUIET, WAIT));
     drop(browser);
+    server.join().unwrap();
+}
+
+#[test]
+fn navigation_distinguishes_rejection_and_transport_failure() {
+    let (mut browser, server) = mock(false);
+    let rejected = browser.navigate("http://test/rejected").unwrap_err();
+    assert!(matches!(&rejected, NavigateError::Rejected(_)));
+    assert!(rejected.to_string().contains("Invalid URL"));
+    assert!(rejected.to_string().contains("-32602"));
+    let disconnected = browser.navigate("http://test/disconnect").unwrap_err();
+    assert!(matches!(&disconnected, NavigateError::Transport(error)
+        if error.kind() == std::io::ErrorKind::UnexpectedEof));
     server.join().unwrap();
 }
 
@@ -482,6 +501,13 @@ fn serve_cdp(mut stream: BufReader<TcpStream>, changed_label: bool) {
                 r#"{"result":{"type":"boolean","value":true}}"#
             }
             "Runtime.releaseObject" => "{}",
+            "Page.navigate" if command.contains("http://test/rejected") => {
+                let response =
+                    format!(r#"{{"id":{id},"error":{{"code":-32602,"message":"Invalid URL"}}}}"#);
+                send_frame(stream.get_mut(), 0x81, response.as_bytes());
+                continue;
+            }
+            "Page.navigate" if command.contains("http://test/disconnect") => return,
             "Page.navigate" => navigation(&command, stream.get_mut(), &mut ax),
             "Page.captureScreenshot" => {
                 assert!(command.contains(r#""format":"png""#));

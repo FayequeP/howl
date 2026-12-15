@@ -63,16 +63,26 @@ impl NativeExecutor {
         {
             return Err(ActionError::Unavailable);
         }
-
+        let receipt = receipt_for(action);
+        let invoke_evidence = if matches!(action.operation, Operation::Invoke) {
+            self.session
+                .prepare_invoke_evidence(&element, receipt.expected)
+        } else {
+            None
+        };
         match dispatch(&element, &action.operation) {
-            Ok(true) => {}
+            Ok(true) => {
+                if let Some(evidence) = invoke_evidence {
+                    self.session.watch_invoke(evidence);
+                }
+            }
             Ok(false) if route == Route::ForegroundAllowed => {
-                self.foreground(&element, &action.operation, receipt_for(action).expected)?
+                self.foreground(&element, &action.operation, receipt.expected)?
             }
             Ok(false) => return Err(ActionError::Unavailable),
             Err(error) => return Err(action_error(error)),
         }
-        Ok(receipt_for(action))
+        Ok(receipt)
     }
 }
 
@@ -171,7 +181,9 @@ impl NativeExecutor {
         }
         if let Operation::SetValue(text) = operation {
             let control = unsafe { element.CurrentControlType() }.map_err(action_error)?;
-            if (control != UIA_EditControlTypeId && control != UIA_DocumentControlTypeId)
+            if (control != UIA_EditControlTypeId
+                && control != UIA_DocumentControlTypeId
+                && control != UIA_ComboBoxControlTypeId)
                 || unsafe { element.CurrentIsPassword() }
                     .map_err(action_error)?
                     .as_bool()
