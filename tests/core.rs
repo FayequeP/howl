@@ -441,11 +441,14 @@ fn voice_file_requires_voice_configuration_and_rejects_text_commands() {
 fn voice_file_rejects_invalid_recordings_without_opening_the_microphone() {
     let dir = TestDirectory::new("voice-file-format");
     let audio = dir.0.join("clip.pcm");
-    for data in [
-        Vec::new(),
-        vec![0],
-        b"RIFF\0\0\0\0WAVE".to_vec(),
-        vec![0; 16_000 * 2 * 30 + 2],
+    for (data, error) in [
+        (Vec::new(), "expected up to 30 s of 16 kHz mono"),
+        (vec![0], "expected up to 30 s of 16 kHz mono"),
+        (b"RIFF\0\0\0\0WAVE".to_vec(), "malformed RIFF/WAV"),
+        (
+            vec![0; 16_000 * 2 * 30 + 2],
+            "expected up to 30 s of 16 kHz mono",
+        ),
     ] {
         fs::write(&audio, data).unwrap();
         for (flag, dll) in [
@@ -461,10 +464,7 @@ fn voice_file_rejects_invalid_recordings_without_opening_the_microphone() {
             assert!(!output.status.success());
             assert!(output.stdout.is_empty());
             let stderr = String::from_utf8(output.stderr).unwrap();
-            assert!(
-                stderr.contains("expected up to 30 s of headerless 16 kHz mono"),
-                "{stderr}"
-            );
+            assert!(stderr.contains(error), "{stderr}");
         }
         assert_eq!(fs::read(dir.0.join("zipline-audit.log")).unwrap(), b"");
     }

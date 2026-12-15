@@ -294,7 +294,8 @@ mod tests {
     #[test]
     fn missing_microphone_is_reported_without_loading_the_model() {
         let missing = Path::new("not-a-valid-vosk-path");
-        let result = DesktopVoice::load_after_probe(missing, missing, &[], || Err(VoiceUnavailable));
+        let result =
+            DesktopVoice::load_after_probe(missing, missing, &[], || Err(VoiceUnavailable));
         assert!(matches!(result, Err(error) if error.is::<VoiceUnavailable>()));
     }
 
