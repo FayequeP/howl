@@ -348,18 +348,21 @@ fn models(value: serde_json::Value) -> Result<Vec<ChatGptModel>, BrainError> {
         .collect()
 }
 
+fn inference_request(model: &str, prompt: &str) -> serde_json::Value {
+    json!({
+        "model": model,
+        "input": [{ "role": "user", "content": prompt }],
+        "store": false, "stream": true,
+    })
+}
+
 pub(super) fn infer(
     agent: &ureq::Agent,
     token: &str,
     model: &str,
     prompt: &str,
-    limit: u32,
 ) -> Result<String, BrainError> {
-    let request = json!({
-        "model": model,
-        "input": [{ "role": "user", "content": prompt }],
-        "store": false, "stream": true, "max_output_tokens": limit,
-    });
+    let request = inference_request(model, prompt);
     let mut body = transport::send(
         agent,
         "POST",
@@ -464,6 +467,18 @@ fn lock_accounts() -> Result<AccountsLock, BrainError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chatgpt_plan_request_only_uses_supported_fields() {
+        assert_eq!(
+            inference_request("test-model", "prompt"),
+            json!({
+                "model": "test-model",
+                "input": [{ "role": "user", "content": "prompt" }],
+                "store": false, "stream": true,
+            })
+        );
+    }
 
     #[test]
     fn catalog_keeps_only_listed_models_in_provider_order() {
