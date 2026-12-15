@@ -280,7 +280,7 @@ mod tests {
 
     #[test]
     fn only_two_separate_presses_within_a_second_stop() {
-        let mut tap = DoubleTap::default();
+        let mut tap = DoubleTap::new();
         assert!(!tap.key_down(10_000));
         tap.key_up();
         assert!(tap.key_down(10_400));
