@@ -10,6 +10,7 @@ mod live;
 #[cfg(any(windows, test))]
 mod push_to_talk;
 #[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod shell;
 #[cfg(any(windows, test))]
 mod target_filter;
@@ -20,6 +21,7 @@ mod voice;
 #[allow(unsafe_code)]
 mod windows;
 #[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod wizard;
 
 #[cfg(windows)]
