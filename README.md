@@ -62,6 +62,19 @@ Notepad window in the foreground. It leaves Notepad open without saving.
 timeout, even if the change is visible. Notepad versions that redirect launches
 to a different process are not supported by this demo.
 
+Run the live task suite on an unlocked, English-language Windows desktop with
+Google Chrome installed. The tests use temporary files and a fresh browser
+profile; the form is served over loopback. Leave the desktop idle while they run.
+
+```sh
+cargo test --locked --test windows_tasks -- --ignored --test-threads=1 --nocapture
+```
+
+The suite checks Notepad's saved text, Calculator's UI Automation display,
+Explorer's new directory on disk, and the browser's submitted form values.
+The Windows CI job runs these tests serially and uploads `windows-tasks-log`,
+including on failure.
+
 Run the offline fixture benchmark with `cargo run --release --locked --bin
 zipline-bench -- --iterations 20`. Use `--format json` for individual step
 samples or `--output PATH` to save a report. See [the first baseline](benchmarks/RESULTS.md)
