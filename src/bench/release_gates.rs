@@ -25,7 +25,7 @@ use crate::{
     verification::{EventVerifier, contract::Verification},
     voice::{
         PushToTalk, SAMPLE_RATE,
-        contract::{VoiceInput, VoiceUnavailable},
+        contract::VoiceInput,
         file::{PCM_CHUNK_SAMPLES as CHUNK_SAMPLES, PcmReplay, read_pcm},
         windows::Vosk,
     },
