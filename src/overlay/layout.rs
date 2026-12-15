@@ -6,10 +6,16 @@ pub(super) const BORDER: i32 = 3;
 pub(super) const LABEL_WIDTH: i32 = 340;
 /// Text that would need a wider label than this is shortened with an ellipsis.
 pub(super) const MAX_LABEL_WIDTH: i32 = 720;
+/// The wolf companion is drawn at this size, in physical pixels.
+pub(super) const WOLF_SIZE: i32 = 48;
+/// Space between the wolf and the label.
+const WOLF_GAP: i32 = 4;
 
 pub(super) struct Layout {
     pub target: Option<TargetRect>,
     pub label: TargetRect,
+    /// Absent when no spot next to the label stays in the work area and off the target.
+    pub wolf: Option<TargetRect>,
     pub window: TargetRect,
 }
 
@@ -86,10 +92,50 @@ pub(super) fn layout(
         right: left + width,
         bottom: top + height,
     };
+    let wolf = wolf_rect(label, target, area);
+    let window = [target, wolf]
+        .into_iter()
+        .flatten()
+        .fold(label, TargetRect::union);
     Some(Layout {
         target,
         label,
-        window: target.map_or(label, |rect| rect.union(label)),
+        wolf,
+        window,
+    })
+}
+
+/// Beside the label, else above or below it: the first spot that fits in the
+/// work area without covering the target.
+fn wolf_rect(
+    label: TargetRect,
+    target: Option<TargetRect>,
+    area: TargetRect,
+) -> Option<TargetRect> {
+    if area.width() < WOLF_SIZE || area.height() < WOLF_SIZE {
+        return None;
+    }
+    let middle = label.top + (label.height() - WOLF_SIZE) / 2;
+    [
+        (label.left - WOLF_GAP - WOLF_SIZE, middle),
+        (label.right + WOLF_GAP, middle),
+        (label.left, label.top - WOLF_GAP - WOLF_SIZE),
+        (label.left, label.bottom + WOLF_GAP),
+    ]
+    .into_iter()
+    .map(|(left, top)| {
+        let left = left.clamp(area.left, area.right - WOLF_SIZE);
+        let top = top.clamp(area.top, area.bottom - WOLF_SIZE);
+        TargetRect {
+            left,
+            top,
+            right: left + WOLF_SIZE,
+            bottom: top + WOLF_SIZE,
+        }
+    })
+    .find(|wolf| {
+        wolf.intersection(label).is_none()
+            && target.is_none_or(|target| wolf.intersection(target).is_none())
     })
 }
 
@@ -113,7 +159,8 @@ mod tests {
         let layout = layout(Some(target), desktop, desktop, LABEL_WIDTH).unwrap();
         assert_eq!(layout.target, Some(target));
         assert_eq!(layout.label, rect(400, 334, 740, 372));
-        assert_eq!(layout.window, rect(400, 334, 740, 420));
+        assert_eq!(layout.wolf, Some(rect(348, 329, 396, 377)));
+        assert_eq!(layout.window, rect(348, 329, 740, 420));
     }
 
     #[test]
@@ -123,7 +170,8 @@ mod tests {
         let layout = layout(Some(rect(-810, -10, -650, 20)), desktop, work, LABEL_WIDTH).unwrap();
         assert_eq!(layout.target, Some(rect(-800, 0, -650, 20)));
         assert_eq!(layout.label, rect(-800, 28, -460, 66));
-        assert_eq!(layout.window, rect(-800, 0, -460, 66));
+        assert_eq!(layout.wolf, Some(rect(-456, 23, -408, 71)));
+        assert_eq!(layout.window, rect(-800, 0, -408, 71));
     }
 
     #[test]
@@ -150,7 +198,8 @@ mod tests {
             let layout = layout(target, desktop, desktop, LABEL_WIDTH).unwrap();
             assert_eq!(layout.target, None);
             assert_eq!(layout.label, rect(452, 8, 792, 46));
-            assert_eq!(layout.window, layout.label);
+            assert_eq!(layout.wolf, Some(rect(400, 3, 448, 51)));
+            assert_eq!(layout.window, rect(400, 3, 792, 51));
         }
     }
 
@@ -169,5 +218,104 @@ mod tests {
         let narrow = rect(0, 0, 500, 600);
         let squeezed = layout(Some(rect(100, 300, 200, 330)), narrow, narrow, 5_000).unwrap();
         assert_eq!(squeezed.label, rect(0, 254, 500, 292));
+    }
+
+    fn assert_wolf_placed(layout: &Layout, target: Option<TargetRect>, work: TargetRect) {
+        let wolf = layout.wolf.expect("the wolf has room");
+        assert_eq!((wolf.width(), wolf.height()), (WOLF_SIZE, WOLF_SIZE));
+        assert_eq!(
+            wolf.intersection(work),
+            Some(wolf),
+            "wolf {wolf:?} leaves {work:?}"
+        );
+        assert_eq!(wolf.intersection(layout.label), None);
+        if let Some(target) = target {
+            assert_eq!(wolf.intersection(target), None, "wolf covers {target:?}");
+        }
+        assert_eq!(layout.window.union(wolf), layout.window);
+    }
+
+    #[test]
+    fn wolf_moves_to_the_free_side_of_the_label_at_screen_edges() {
+        let desktop = rect(0, 0, 1200, 600);
+        for (target, expected_label, expected_wolf) in [
+            (
+                rect(0, 300, 100, 330),
+                rect(0, 254, 340, 292),
+                rect(344, 249, 392, 297),
+            ),
+            (
+                rect(1100, 300, 1200, 330),
+                rect(860, 254, 1200, 292),
+                rect(808, 249, 856, 297),
+            ),
+            (
+                rect(600, 0, 700, 30),
+                rect(600, 38, 940, 76),
+                rect(548, 33, 596, 81),
+            ),
+            (
+                rect(600, 570, 700, 600),
+                rect(600, 524, 940, 562),
+                rect(548, 519, 596, 567),
+            ),
+        ] {
+            let placed = layout(Some(target), desktop, desktop, LABEL_WIDTH).unwrap();
+            assert_eq!(placed.label, expected_label);
+            assert_eq!(placed.wolf, Some(expected_wolf));
+            assert_wolf_placed(&placed, Some(target), desktop);
+        }
+    }
+
+    #[test]
+    fn wolf_stays_off_a_tall_target_on_either_side() {
+        let desktop = rect(0, 0, 1200, 600);
+        for (target, expected_wolf) in [
+            (rect(400, 10, 700, 590), rect(1052, 5, 1100, 53)),
+            (rect(700, 10, 1000, 590), rect(300, 5, 348, 53)),
+        ] {
+            let layout = layout(Some(target), desktop, desktop, LABEL_WIDTH).unwrap();
+            assert_eq!(layout.wolf, Some(expected_wolf));
+            assert_wolf_placed(&layout, Some(target), desktop);
+        }
+    }
+
+    #[test]
+    fn wolf_goes_above_or_below_a_label_as_wide_as_the_work_area() {
+        let narrow = rect(0, 0, 500, 600);
+        let target = rect(100, 300, 200, 330);
+        let layout = layout(Some(target), narrow, narrow, 5_000).unwrap();
+        assert_eq!(layout.label, rect(0, 254, 500, 292));
+        assert_eq!(layout.wolf, Some(rect(0, 202, 48, 250)));
+        assert_wolf_placed(&layout, Some(target), narrow);
+    }
+
+    #[test]
+    fn wolf_is_left_out_rather_than_covering_a_target_that_fills_the_screen() {
+        let desktop = rect(0, 0, 800, 600);
+        let target = rect(0, 0, 800, 600);
+        let layout = layout(Some(target), desktop, desktop, LABEL_WIDTH).unwrap();
+        assert_eq!(layout.wolf, None);
+        assert_eq!(layout.window, target);
+    }
+
+    #[test]
+    fn wolf_stays_in_the_work_area_and_off_the_target_across_a_monitor() {
+        let desktop = rect(-1920, 0, 1920, 1080);
+        let work = rect(-1920, 40, 0, 1040);
+        for left in (-1960..40).step_by(37) {
+            for top in (0..1080).step_by(29) {
+                for (width, height) in [(24, 24), (160, 32), (60, 700), (900, 120)] {
+                    let target = rect(left, top, left + width, top + height);
+                    let placed = layout(Some(target), desktop, work, LABEL_WIDTH).unwrap();
+                    if width < 200 && height < 200 {
+                        assert!(placed.wolf.is_some(), "no wolf beside {target:?}");
+                    }
+                    if placed.wolf.is_some() {
+                        assert_wolf_placed(&placed, placed.target, work);
+                    }
+                }
+            }
+        }
     }
 }

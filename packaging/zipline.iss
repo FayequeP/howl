@@ -33,6 +33,8 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 WizardStyle=modern
 SetupIconFile=..\assets\brand\windows\{#AppIcon}
+WizardImageFile=..\assets\brand\windows\installer\wizard-image-*.bmp
+WizardSmallImageFile=..\assets\brand\windows\installer\wizard-small-image-*.bmp
 UninstallDisplayIcon={app}\{#AppIcon}
 UninstallDisplayName={#AppName}
 OutputDir=..\target\installer
@@ -45,6 +47,7 @@ Name: autostart; Description: "Start {#AppName} with Windows"
 Source: "..\target\release\{#CliExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\release\{#TrayExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\assets\brand\windows\{#AppIcon}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\assets\brand\windows\tray-*.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "remove-user-data.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 Source: "..\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion

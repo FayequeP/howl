@@ -6,8 +6,9 @@ ICO files are exported from those masters by `export.py` and must not be edited
 by hand. File names never contain the product name, so nothing needs renaming
 if the name changes.
 
-Nothing in the app uses these files yet. Wiring them into the tray, overlay,
-installer or top-level README is separate work.
+The overlay draws the companion states from `windows/companion/`, and the
+installer uses `windows/installer/` for its wizard images, the app icon and the
+tray icons. The tray app does not load `tray-*.ico` yet.
 
 ## Files
 
@@ -15,7 +16,7 @@ installer or top-level README is separate work.
 | --- | --- |
 | `svg/wolf-mark.svg` | Master wolf head for light backgrounds (512 × 512). |
 | `svg/wolf-mark-on-dark.svg` | The same head with a cream keyline, for dark or busy backgrounds. The app icon uses this art from 48 px up. |
-| `svg/companion/companion-<state>.svg` | On-screen companion: `idle`, `listening`, `working`, `asking`, `done`, `error`. Keyline included so it reads over any wallpaper. |
+| `svg/companion/companion-<state>.svg` | On-screen companion: `idle`, `listening`, `working`, `targeting`, `asking`, `done`, `not-confirmed`, `stopped`, `error`. Keyline included so it reads over any wallpaper. |
 | `svg/icon/wolf-16px.svg`, `wolf-20px.svg`, `wolf-24px.svg` | Hand-placed pixel masters (one square per pixel), slate fur. Export at exactly their own size. |
 | `svg/icon/wolf-16px-ink.svg`, `wolf-20px-ink.svg`, `wolf-24px-ink.svg` | The same pixel masters with ink fur, for light taskbars. |
 | `svg/icon/wolf-small.svg`, `wolf-small-ink.svg` | Simplified head for 32 and 40 px: plain inner ears, heavier mouth, bigger eye highlights, no keyline. |
@@ -28,6 +29,8 @@ installer or top-level README is separate work.
 | `windows/cursor-32.png`, `cursor-48.png`, `cursor-64.png` | Target cursor rasters. |
 | `windows/app-icon/`, `windows/tray/` | Each ICO frame as a PNG, for review and for code that loads PNGs. |
 | `png/companion/companion-<state>-<size>.png` | Companion states at 48, 72 and 96 px (100, 150 and 200% scaling). |
+| `windows/companion/companion-<state>-48.rgba` | The 48 px companion states as raw straight RGBA rows, top row first, which the overlay embeds so it needs no image decoder. |
+| `windows/installer/wizard-image-<w>x<h>.bmp`, `wizard-small-image-<w>x<h>.bmp` | Inno Setup wizard images at 100, 125, 150 and 200% scaling: the head with keyline on ink for the side panel, the plain head on white for the header. 24-bit BMP. |
 | `png/` | Large PNG copies of the marks, wordmark and lockups. |
 
 ## Palette
@@ -66,14 +69,23 @@ lower right. The badge glyph alone tells the states apart at 48 px.
 | `idle` | Default smirk | None |
 | `listening` | Brows raised, larger eye highlights | Orange, three sound bars |
 | `working` | Brows lowered and focused, flat mouth | Ink, open ring |
+| `targeting` | As `working` | Cream, ink crosshair with an orange centre |
 | `asking` | One brow raised, small open mouth | Amber, question mark |
 | `done` | Closed happy eyes, wide smile | Green, check mark |
+| `not-confirmed` | Default brows, flat mouth | Slate, cross |
+| `stopped` | As `working` | Ink, square |
 | `error` | Worried brows, wavy mouth | Red, exclamation mark |
 
 At 100% scaling the companion is 48 px and sits about 8 px below the top edge
 of the screen, centred, above a 28 px tall status pill. That matches the size
 and position of the Skydive companion in the reference screenshot. The
 `asking` badge is a hint, not an approval control.
+
+In the overlay the companion sits beside the hint label, on the side away from
+the target, and moves above or below the label when neither side has room in
+the work area. It is drawn without anti-aliased edges, because the overlay
+window uses a colour key for transparency; the cream keyline hides the hard
+edge.
 
 ## Cursor hotspot
 
