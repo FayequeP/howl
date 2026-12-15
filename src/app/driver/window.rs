@@ -208,6 +208,21 @@ impl WindowScope {
     pub fn window_title(&self) -> &str {
         &self.title
     }
+
+    /// See [`NativeUi::runtime_id`].
+    pub fn runtime_id(&self, element: ElementRef) -> Option<Vec<i32>> {
+        self.reader.runtime_id(element)
+    }
+
+    /// See [`NativeUi::is_password`].
+    pub fn is_password(&self, element: ElementRef) -> Option<bool> {
+        self.reader.is_password(element)
+    }
+
+    /// See [`NativeUi::focused_is_password`].
+    pub fn focused_is_password(&self) -> Option<bool> {
+        self.reader.focused_is_password()
+    }
 }
 
 impl UiReader for WindowScope {
