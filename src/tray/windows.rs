@@ -689,10 +689,7 @@ impl App {
     }
 
     fn pending_for(&self, hwnd: isize) -> Option<PendingClarification> {
-        self.pending_clarification
-            .as_ref()
-            .filter(|(saved_hwnd, _)| *saved_hwnd == hwnd)
-            .map(|(_, pending)| pending.clone())
+        pending_for(self.pending_clarification.as_ref(), hwnd)
     }
 
     /// Give the worker a new request and make it the one whose updates are shown.
@@ -932,10 +929,13 @@ impl App {
         }
         unsafe { set_text(self.result, &finished.detail) };
         self.hint_target = finished.bounds.map(target_rect);
-        self.pending_clarification = finished
-            .clarification
-            .zip(finished.target.as_ref())
-            .map(|(clarification, target)| (target.hwnd, clarification));
+        remember_finished(
+            &mut self.target,
+            &mut self.pending_clarification,
+            finished.target.as_ref(),
+            finished.clarification,
+        );
+        self.update_target_label();
         if let (Some(detail), Some(target)) = (finished.confirmation, finished.target) {
             self.voice_hint_detail = Some(finished.detail);
             self.render_voice_status();
@@ -2054,9 +2054,74 @@ fn control_notification(wparam: WPARAM) -> Option<usize> {
     }
 }
 
+/// After a request ends, the window it ended in (a dialog an action opened, or the
+/// window it started in) is where the typed box's clarification or retry goes next, and
+/// a clarifying question is kept for that window.
+fn remember_finished(
+    target: &mut Option<TargetWindow>,
+    pending: &mut Option<(isize, PendingClarification)>,
+    ended_in: Option<&TargetWindow>,
+    clarification: Option<PendingClarification>,
+) {
+    if let Some(ended_in) = ended_in {
+        *target = Some(ended_in.clone());
+    }
+    *pending = clarification
+        .zip(ended_in)
+        .map(|(clarification, window)| (window.hwnd, clarification));
+}
+
+fn pending_for(
+    pending: Option<&(isize, PendingClarification)>,
+    hwnd: isize,
+) -> Option<PendingClarification> {
+    pending
+        .filter(|(saved_hwnd, _)| *saved_hwnd == hwnd)
+        .map(|(_, pending)| pending.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clarification_asked_inside_a_followed_dialog_is_answered_in_that_dialog() {
+        let parent = TargetWindow {
+            hwnd: 100,
+            title: "Files".into(),
+        };
+        let dialog = TargetWindow {
+            hwnd: 200,
+            title: "Clean up".into(),
+        };
+        let question = PendingClarification {
+            original_command: "click Delete".into(),
+            spoken: false,
+            remaining: String::new(),
+        };
+        let mut target = Some(parent.clone());
+        let mut pending = None;
+
+        // The instruction started on the parent and ended asking a question inside the
+        // dialog its click opened.
+        remember_finished(
+            &mut target,
+            &mut pending,
+            Some(&dialog),
+            Some(question.clone()),
+        );
+
+        // The typed answer goes to the dialog, and finds the question waiting there.
+        let next = target.clone().expect("a window for the typed box");
+        assert_eq!(next, dialog);
+        assert_eq!(pending_for(pending.as_ref(), next.hwnd), Some(question));
+        assert_eq!(pending_for(pending.as_ref(), parent.hwnd), None);
+
+        // A request that ends with no window keeps the last one.
+        remember_finished(&mut target, &mut pending, None, None);
+        assert_eq!(target, Some(dialog));
+        assert_eq!(pending, None);
+    }
 
     #[test]
     fn provider_selection_does_not_trigger_save() {
