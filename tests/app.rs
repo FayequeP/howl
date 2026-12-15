@@ -495,7 +495,8 @@ fn review_regressions_cover_negative_ocr_quotes_sanitization_overwrite_and_param
     );
     assert!(split_meta_args(r#":screenshot "unterminated"#).is_err());
     let apostrophe_args =
-        split_meta_args(":skill run fill_form name=O'Neill band=Rock'n'Roll").unwrap();
+        split_meta_args(r#":skill run fill_form name=O'Neill band=Rock'n'Roll ./"My Shots"/a.png"#)
+            .unwrap();
     assert_eq!(
         apostrophe_args,
         vec![
@@ -504,6 +505,7 @@ fn review_regressions_cover_negative_ocr_quotes_sanitization_overwrite_and_param
             "fill_form",
             "name=O'Neill",
             "band=Rock'n'Roll",
+            "./My Shots/a.png",
         ]
     );
 
