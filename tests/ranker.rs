@@ -1,6 +1,7 @@
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener},
+    process::Command,
     thread,
     time::Duration,
 };
@@ -44,7 +45,11 @@ fn reply(body: Value) -> (LayaResolver, thread::JoinHandle<Value>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let resolver =
         LayaResolver::new(listener.local_addr().unwrap(), Duration::from_secs(2)).unwrap();
-    let server = thread::spawn(move || {
+    (resolver, reply_once(listener, body))
+}
+
+fn reply_once(listener: TcpListener, body: Value) -> thread::JoinHandle<Value> {
+    thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
@@ -76,8 +81,7 @@ fn reply(body: Value) -> (LayaResolver, thread::JoinHandle<Value>) {
         )
         .unwrap();
         serde_json::from_slice(&request).unwrap()
-    });
-    (resolver, server)
+    })
 }
 
 fn choice(key: &str, first: f64, second: f64, none: f64) -> Value {
@@ -208,4 +212,33 @@ fn high_model_scores_cannot_override_missing_target_words() {
         );
         server.join().unwrap();
     }
+}
+
+#[test]
+fn benchmark_aborts_if_the_model_fails_after_a_valid_abstention() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = reply_once(
+        listener,
+        json!({
+            "answers": {"target": {
+                "choice": "none",
+                "probabilities": {"target_0": 0.03, "target_1": 0.03, "target_2": 0.04, "none": 0.90}
+            }}
+        }),
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_zipline-rank-bench"))
+        .args([address.to_string().as_str(), "1"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("First Laya-path call"), "{stdout}");
+    assert!(!stdout.contains("grammar + Laya"), "{stdout}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("request to local Ollama failed"),
+        "{stderr}"
+    );
+    server.join().unwrap();
 }

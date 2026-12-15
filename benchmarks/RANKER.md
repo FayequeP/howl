@@ -58,7 +58,9 @@ resolver calls and for grammar misses only. The separately timed first
 Laya-path call measures cold loading if the checkpoint was not loaded. These
 are resolver timings, including local HTTP but not native UIA capture, action
 dispatch, or verification. Repeated iterations measure latency spread; they
-do not add independent accuracy examples.
+do not add independent accuracy examples. If any model request fails or
+returns an invalid response, the benchmark exits nonzero without reporting
+Laya accuracy or latency percentiles.
 
 ## Measured result
 
