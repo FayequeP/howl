@@ -26,6 +26,7 @@ pub const HOST: Ipv4Addr = Ipv4Addr::LOCALHOST;
 /// out of the process list.
 pub const API_KEY_ENV: &str = "LLAMA_API_KEY";
 const HEALTH_POLL: Duration = Duration::from_millis(100);
+const EXIT_GRACE: Duration = Duration::from_secs(1);
 const LOG_FILE: &str = "llama-server.log";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,6 +117,19 @@ impl Server {
             Ok(None) => None,
             Ok(Some(status)) => Some(crash_detail(&status.to_string(), &self.log)),
             Err(err) => Some(err.to_string()),
+        }
+    }
+
+    /// Like [\`Server::exited\`], but gives a dying process a moment: its
+    /// socket can close before the operating system reports it gone.
+    fn exited_soon(&mut self) -> Option<String> {
+        let started = Instant::now();
+        loop {
+            let exited = self.exited();
+            if exited.is_some() || started.elapsed() >= EXIT_GRACE {
+                return exited;
+            }
+            thread::sleep(Duration::from_millis(20));
         }
     }
 
@@ -331,7 +345,7 @@ impl Iterator for ReplyStream<'_> {
             let read = self.reader.read_line(&mut line);
             let error = match read {
                 Ok(0) => {
-                    let error = match self.server.as_mut().and_then(Server::exited) {
+                    let error = match self.server.as_mut().and_then(Server::exited_soon) {
                         Some(detail) => LocalModelError::Crashed(detail),
                         None => LocalModelError::Server("the reply ended without [DONE]".into()),
                     };
@@ -435,13 +449,16 @@ fn classify(
     timed_out: bool,
     limit: Duration,
 ) -> LocalModelError {
-    if let Some(exit) = server.exited() {
-        return LocalModelError::Crashed(exit);
-    }
     if timed_out {
-        return LocalModelError::ReplyTimeout(limit);
+        return match server.exited() {
+            Some(exit) => LocalModelError::Crashed(exit),
+            None => LocalModelError::ReplyTimeout(limit),
+        };
     }
-    LocalModelError::Server(detail.to_owned())
+    match server.exited_soon() {
+        Some(exit) => LocalModelError::Crashed(exit),
+        None => LocalModelError::Server(detail.to_owned()),
+    }
 }
 
 fn is_timeout(error: &ureq::Error) -> bool {
