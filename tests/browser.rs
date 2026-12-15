@@ -160,6 +160,19 @@ fn observes_idle_and_main_frame_url_changes() {
 }
 
 #[test]
+fn navigation_stops_waiting_for_requests_abandoned_by_the_previous_document() {
+    let (mut browser, server) = mock(false);
+    browser.navigate("http://test/next").unwrap();
+    assert!(!browser.wait_for_network_idle(QUIET, SHORT));
+    browser.navigate("http://test/replacement").unwrap();
+    assert!(!browser.wait_for_network_idle(QUIET, SHORT));
+    browser.navigate("http://test/replacement-done").unwrap();
+    assert!(browser.wait_for_network_idle(QUIET, WAIT));
+    drop(browser);
+    server.join().unwrap();
+}
+
+#[test]
 fn handles_screenshot_and_missing_or_invalid_data() {
     let (mut browser, server) = mock(false);
     assert_eq!(
@@ -309,6 +322,7 @@ const AX: &str = r#"{"nodes":[
     {"backendDOMNodeId":43,"role":{"value":"checkbox"},"name":{"value":"Agree"}},
     {"backendDOMNodeId":44,"role":{"value":"option"},"name":{"value":"Item"}},
     {"backendDOMNodeId":45,"ignored":true,"role":{"value":"button"}},
+    {"backendDOMNodeId":47,"role":{"value":"StaticText"},"name":{"value":"Item"}},
     {"role":{"value":"button"},"name":{"value":"no DOM ref"}}
 ]}"#;
 
@@ -443,19 +457,19 @@ fn navigation(command: &str, stream: &mut TcpStream, ax: &mut &'static str) -> &
     if command.contains("http://test/next") {
         send(
             stream,
-            r#"{"method":"Network.requestWillBeSent","params":{"requestId":"1"}}"#,
+            r#"{"method":"Network.requestWillBeSent","params":{"requestId":"1","loaderId":"old"}}"#,
         );
         send(
             stream,
-            r#"{"method":"Network.requestWillBeSent","params":{"requestId":"2"}}"#,
+            r#"{"method":"Network.requestWillBeSent","params":{"requestId":"2","loaderId":"old"}}"#,
         );
         send(
             stream,
-            r#"{"method":"Network.requestWillBeSent","params":{"requestId":"2"}}"#,
+            r#"{"method":"Network.requestWillBeSent","params":{"requestId":"2","loaderId":"old"}}"#,
         );
         send(
             stream,
-            r#"{"method":"Page.frameNavigated","params":{"frame":{"id":"main","url":"http://test/next"}}}"#,
+            r#"{"method":"Page.frameNavigated","params":{"frame":{"id":"main","url":"http://test/next","loaderId":"old"}}}"#,
         );
     } else if command.contains("http://test/finish") {
         send(
@@ -478,6 +492,20 @@ fn navigation(command: &str, stream: &mut TcpStream, ax: &mut &'static str) -> &
         send(
             stream,
             r#"{"method":"Page.navigatedWithinDocument","params":{"frameId":"main","url":"http://test/next#hash"}}"#,
+        );
+    } else if command.contains("http://test/replacement-done") {
+        send(
+            stream,
+            r#"{"method":"Network.loadingFinished","params":{"requestId":"3"}}"#,
+        );
+    } else if command.contains("http://test/replacement") {
+        send(
+            stream,
+            r#"{"method":"Network.requestWillBeSent","params":{"requestId":"3","loaderId":"new"}}"#,
+        );
+        send(
+            stream,
+            r#"{"method":"Page.frameNavigated","params":{"frame":{"id":"main","url":"http://test/replacement","loaderId":"new"}}}"#,
         );
     } else if command.contains("http://test/error") {
         return r#"{"errorText":"ERR_FAILED"}"#;

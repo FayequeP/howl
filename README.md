@@ -86,6 +86,9 @@ Explorer's new directory on disk, and the browser's submitted form values.
 The Windows CI job runs these tests serially and uploads `windows-tasks-log`,
 including on failure.
 
+For 20 offline browser workflows measured in both installed Chrome and Edge, see
+[the browser workflow evidence](benchmarks/BROWSER-WORKFLOWS.md).
+
 Run the offline fixture benchmark with `cargo run --release --locked --bin
 zipline-bench -- --iterations 20`. Use `--format json` for individual step
 samples or `--output PATH` to save a report. See [the first baseline](benchmarks/RESULTS.md)
