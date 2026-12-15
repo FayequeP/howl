@@ -48,6 +48,12 @@ where
         });
     }
 
+    #[cfg(not(windows))]
+    if matches!(config.mode, RunMode::Voice { .. }) {
+        eprintln!("Voice input: --voice requires Windows");
+        return ExitCode::FAILURE;
+    }
+
     let interactive = matches!(config.mode, RunMode::Interactive);
     let mut io = StdIo::new(interactive);
     run_with_config(config, &mut io)
