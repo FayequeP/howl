@@ -99,6 +99,10 @@ struct ScriptedDesktop {
 }
 
 impl ActionExecutor for ScriptedDesktop {
+    fn is_simulated(&self) -> bool {
+        true
+    }
+
     fn execute(&mut self, action: &Action, _route: Route) -> Result<Receipt, ActionError> {
         let current = self.current.borrow().clone();
         let Some(target) = current

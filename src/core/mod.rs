@@ -4,10 +4,12 @@ use crate::{
     actions::contract::Route,
     commands::{
         contract::{CommandResolver, Resolution},
-        impact_for,
         speech::{SpeechResolver, next_clause},
     },
-    safety::contract::{Decision, Proposal},
+    safety::{
+        assess_resolved_target,
+        contract::{Decision, Impact, Proposal},
+    },
     skills::contract::{ReplayResolution, Skill, SkillReplayer, SkillStep},
     uia::contract::Snapshot,
     verification::contract::Verification,
@@ -58,7 +60,7 @@ impl Engine<'_> {
             Resolution::Unmatched => return StepOutcome::Unmatched,
             Resolution::Ambiguous => return StepOutcome::Ambiguous,
         };
-        self.dispatch(proposal, timeout)
+        self.dispatch(snapshot, proposal, timeout)
     }
 
     /// Replay a saved skill with no model: every action passes safety and must verify,
@@ -75,20 +77,25 @@ impl Engine<'_> {
                 step: index,
                 reason,
             };
-            let action = match self.resolve_skill_step(replayer, step, parameters, timeout) {
+            let (snapshot, resolution) =
+                self.resolve_skill_step(replayer, step, parameters, timeout);
+            let action = match resolution {
                 ReplayResolution::Check(true) => continue,
                 ReplayResolution::Check(false) => return stop(SkillStop::PostconditionFailed),
                 ReplayResolution::Unresolved => return stop(SkillStop::Unresolved),
+                ReplayResolution::Action(_) if matches!(step, SkillStep::CheckPresent(_)) => {
+                    return stop(SkillStop::Unresolved);
+                }
                 ReplayResolution::Action(action) => action,
             };
-            let anchor = match step {
-                SkillStep::Act { anchor, .. } | SkillStep::SetFromParameter { anchor, .. } => {
-                    anchor
-                }
-                SkillStep::CheckPresent(_) => return stop(SkillStop::Unresolved),
-            };
-            let impact = impact_for(&anchor.name, &action.operation);
-            let reason = match self.dispatch(Proposal { action, impact }, timeout) {
+            let reason = match self.dispatch(
+                &snapshot,
+                Proposal {
+                    action,
+                    impact: Impact::Routine,
+                },
+                timeout,
+            ) {
                 StepOutcome::Completed(Verification::Verified) => continue,
                 StepOutcome::Completed(Verification::Unknown) => SkillStop::Unverified,
                 StepOutcome::NeedsConfirmation(impact) => SkillStop::NeedsConfirmation(impact),
@@ -107,20 +114,30 @@ impl Engine<'_> {
         step: &SkillStep,
         parameters: &[(&str, &str)],
         timeout: Duration,
-    ) -> ReplayResolution {
+    ) -> (Snapshot, ReplayResolution) {
         let deadline = Instant::now() + timeout;
         loop {
             let snapshot = self.reader.snapshot();
             let resolution = replayer.resolve_step(step, &snapshot, parameters);
             let now = Instant::now();
             if resolution != ReplayResolution::Check(false) || now >= deadline {
-                return resolution;
+                return (snapshot, resolution);
             }
             std::thread::sleep(POSTCONDITION_POLL.min(deadline - now));
         }
     }
 
-    fn dispatch(&mut self, proposal: Proposal, timeout: Duration) -> StepOutcome {
+    fn dispatch(
+        &mut self,
+        snapshot: &Snapshot,
+        proposal: Proposal,
+        timeout: Duration,
+    ) -> StepOutcome {
+        let proposal =
+            match assess_resolved_target(snapshot, proposal, !self.actions.is_simulated()) {
+                Ok((proposal, _)) => proposal,
+                Err(error) => return StepOutcome::ActionFailed(error),
+            };
         match self.safety.assess(&proposal) {
             Decision::Allow => {}
             Decision::Confirm(impact) => return StepOutcome::NeedsConfirmation(impact),

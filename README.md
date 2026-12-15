@@ -114,6 +114,10 @@ selection after a grammar miss and includes a labeled accuracy and latency bench
 
 ### Spoken release gates (Windows)
 
+To benchmark transcription and task success through the real Windows default
+microphone (rather than PCM injection), run the
+[virtual microphone voice harness](docs/voice-harness.md).
+
 Install the [CPU-only Vosk DLL and small English model](src/voice/README.md).
 Record or locally synthesize the phrase **click save** as headerless 16 kHz
 mono signed 16-bit little-endian PCM (up to 30 seconds). Mark the 1-based
@@ -222,6 +226,10 @@ The CLI demo appends safety decisions to `zipline-audit.log` in the working dire
 `AuditedPolicy::open` accepts a caller-chosen trusted local path. Each record
 stores the time, numeric target reference, operation kind, impact, and decision,
 not the command, UI label, or typed value. The gate blocks if it cannot record a
-decision. The log records assessments, not action results. A confirmation-required
-outcome stops execution in the CLI, which does not offer an approval UI. Elevation
-proposals classified as `AdminOrUac` are blocked, not confirmable.
+decision. The log records assessments, not action results. Desktop and browser
+control actions always require approval, including each step of a saved skill:
+an unfamiliar or harmless-looking label is not proof that a control is safe.
+Model-suggested actions also always require approval, even in the fixture.
+Approve the specific action in an interactive terminal (including after a final
+voice transcript); piped input and one-shot text commands cannot approve.
+Elevation proposals classified as `AdminOrUac` are blocked, not confirmable.

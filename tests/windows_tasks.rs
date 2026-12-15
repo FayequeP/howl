@@ -26,7 +26,10 @@ use zipline::{
     },
     commands::{Grammar, same_name},
     core::contract::{Engine, StepOutcome},
-    safety::FixedPolicy,
+    safety::{
+        FixedPolicy,
+        contract::{Decision, Impact, Proposal, SafetyGate},
+    },
     uia::{
         NativeUi, NativeUiEvents,
         contract::{Element, Role, Snapshot, UiEvent, UiEvents, UiReader},
@@ -177,11 +180,22 @@ fn run_step(
     actions: &mut dyn ActionExecutor,
     command: &str,
 ) -> StepOutcome {
+    struct ApproveIsolatedTestStep;
+
+    impl SafetyGate for ApproveIsolatedTestStep {
+        fn assess(&self, proposal: &Proposal) -> Decision {
+            match FixedPolicy.assess(proposal) {
+                Decision::Confirm(Impact::Unknown) => Decision::Allow,
+                decision => decision,
+            }
+        }
+    }
+
     let outcome = Engine {
         reader,
         events,
         commands: &Grammar,
-        safety: &FixedPolicy,
+        safety: &ApproveIsolatedTestStep,
         actions,
         verifier: &mut EventVerifier,
     }

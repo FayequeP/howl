@@ -108,8 +108,8 @@ impl<F: Fn(Confirmation<'_>) -> bool> SafetyGate for ConfirmingGate<'_, F> {
     }
 }
 
-pub fn run_demo(command: &str, confirm: impl Fn(Confirmation<'_>) -> bool) -> StepOutcome {
-    let snapshot = Snapshot {
+fn demo_snapshot() -> Snapshot {
+    Snapshot {
         version: 1,
         quality: TreeQuality::Usable,
         elements: [(1, "Save"), (2, "Delete"), (3, "Run as administrator")]
@@ -120,7 +120,17 @@ pub fn run_demo(command: &str, confirm: impl Fn(Confirmation<'_>) -> bool) -> St
                 name: name.into(),
             })
             .collect(),
-    };
+    }
+}
+
+/// Words the demo's spoken commands can use, for biasing speech recognition.
+#[cfg(windows)]
+pub fn demo_vocabulary() -> Vec<String> {
+    zipline::commands::vocabulary(&demo_snapshot())
+}
+
+pub fn run_demo(command: &str, confirm: impl Fn(Confirmation<'_>) -> bool) -> StepOutcome {
+    let snapshot = demo_snapshot();
     let mut reader = FixtureUi::new(snapshot.clone(), []);
     let mut events = FixtureUi::new(snapshot.clone(), []);
     let mut actions = FixtureExecutor::new(snapshot.clone(), events.event_sink());
@@ -140,7 +150,24 @@ pub fn run_demo(command: &str, confirm: impl Fn(Confirmation<'_>) -> bool) -> St
     .run_step(command, Duration::from_millis(200))
 }
 
-pub fn step_status(outcome: StepOutcome) -> &'static str {
+const ECHO_LIMIT: usize = 40;
+
+/// The result line names the command it answers, so repeating a command (or a misheard
+/// one) still shows what ran.
+pub fn step_status(command: &str, outcome: StepOutcome) -> String {
+    echo(command, outcome_status(outcome))
+}
+
+fn echo(command: &str, status: &str) -> String {
+    let command = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    let command = match command.char_indices().nth(ECHO_LIMIT) {
+        Some((end, _)) => format!("{}…", command[..end].trim_end()),
+        None => command,
+    };
+    format!("“{command}”: {status}")
+}
+
+fn outcome_status(outcome: StepOutcome) -> &'static str {
     match outcome {
         StepOutcome::Completed(Verification::Verified) => "Verified — no desktop changes.",
         StepOutcome::Completed(Verification::Unknown) => "No evidence that the action succeeded.",
@@ -153,12 +180,13 @@ pub fn step_status(outcome: StepOutcome) -> &'static str {
 }
 
 #[cfg(windows)]
-pub fn voice_status(outcome: StepOutcome) -> &'static str {
+pub fn voice_status(heard: &str, outcome: StepOutcome) -> String {
     match outcome {
-        StepOutcome::NeedsConfirmation(_) => {
-            "This needs confirmation. Type the command to review it."
-        }
-        _ => step_status(outcome),
+        StepOutcome::NeedsConfirmation(_) => echo(
+            heard,
+            "This needs confirmation. Type the command to review it.",
+        ),
+        _ => step_status(heard, outcome),
     }
 }
 
@@ -201,6 +229,40 @@ mod tests {
             run_demo("click delete", |_| false),
             StepOutcome::NeedsConfirmation(Impact::Delete)
         );
+    }
+
+    #[test]
+    fn result_line_echoes_the_command_it_answers() {
+        assert_eq!(
+            step_status(
+                "  click   save ",
+                StepOutcome::Completed(Verification::Verified)
+            ),
+            "“click save”: Verified — no desktop changes."
+        );
+        assert_eq!(
+            step_status("click to leave", StepOutcome::Unmatched),
+            "“click to leave”: No match. Try click save or click delete."
+        );
+        let long = step_status(&"click ".repeat(20), StepOutcome::Unmatched);
+        assert!(long.starts_with("“click click click"), "{long}");
+        assert!(long.contains("…”: No match."), "{long}");
+        assert!(long.chars().count() < 100, "{long}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn spoken_result_names_what_was_heard() {
+        assert_eq!(
+            voice_status("click save", StepOutcome::Completed(Verification::Verified)),
+            "“click save”: Verified — no desktop changes."
+        );
+        let delete = run_demo("click delete", |_| false);
+        assert_eq!(
+            voice_status("click delete", delete),
+            "“click delete”: This needs confirmation. Type the command to review it."
+        );
+        assert!(demo_vocabulary().iter().any(|word| word == "delete"));
     }
 
     #[test]

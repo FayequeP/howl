@@ -648,7 +648,7 @@ impl App {
                 Ok(update) => {
                     if self.voice_status.update(update.event) {
                         if let Some(detail) = update.detail {
-                            unsafe { set_text(self.result, detail) };
+                            unsafe { set_text(self.result, &detail) };
                         }
                         self.render_voice_status();
                         let duration = match self.voice_status {
@@ -873,7 +873,9 @@ impl App {
                 return;
             }
             let outcome = shell::run_demo(&command, |prompt| confirm(self.command, prompt));
-            set_text(self.result, shell::step_status(outcome));
+            set_text(self.result, &shell::step_status(&command, outcome));
+            let _ = SetFocus(Some(self.input));
+            SendMessageW(self.input, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
         }
     }
 
@@ -995,7 +997,7 @@ impl App {
                             transcript: "click save (typed)".into(),
                         }
                     } else {
-                        PracticeState::Error(shell::step_status(outcome).into())
+                        PracticeState::Error(shell::step_status("click save", outcome))
                     };
                     drop(wiz);
                     self.render_wizard();
@@ -1292,13 +1294,7 @@ impl App {
                                 let outcome = shell::run_demo(&transcript, |prompt| {
                                     confirm(self.command, prompt)
                                 });
-                                set_text(
-                                    self.result,
-                                    &format!(
-                                        "Heard \"{transcript}\" · {}",
-                                        shell::step_status(outcome)
-                                    ),
-                                );
+                                set_text(self.result, &shell::step_status(&transcript, outcome));
                             }
                             Ok(None) => {
                                 set_text(

@@ -9,10 +9,13 @@ use std::{
     time::Duration,
 };
 use zipline::{
-    actions::contract::{Action, Operation, Route},
+    actions::{
+        FixtureExecutor,
+        contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route},
+    },
     app::{
         cli::{RunMode, TargetSpec, parse_args},
-        driver::fixture_driver_from_snapshot,
+        driver::{SplitDriver, fixture_driver_from_snapshot},
         session::{
             AppSession, StepReport, UserIo, redact_for_remote, sanitize_for_terminal,
             split_meta_args,
@@ -25,9 +28,12 @@ use zipline::{
     core::contract::{SkillOutcome, SkillStop},
     ocr::contract::{OcrReader, OcrUnavailable, Region, TextLine},
     overlay::contract::{Hint, HintKind, Overlay},
-    safety::{AuditedPolicy, contract::Impact},
+    safety::{AuditedPolicy, FixedPolicy, contract::Impact},
     skills::FileSkills,
-    uia::contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
+    uia::{
+        FixtureUi,
+        contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
+    },
     verification::contract::Verification,
 };
 
@@ -178,6 +184,224 @@ fn form_snapshot() -> Snapshot {
             },
         ],
     }
+}
+
+#[test]
+fn live_actions_require_confirmation_regardless_of_spoken_wording_or_operation() {
+    struct ObservedExecutor(FixtureExecutor, Rc<RefCell<Vec<Action>>>);
+    impl ActionExecutor for ObservedExecutor {
+        fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError> {
+            self.1.borrow_mut().push(action.clone());
+            self.0.execute(action, route)
+        }
+    }
+
+    let cases = [
+        (
+            "Shoot it over",
+            Role::Button,
+            "please hit shoot it over",
+            Impact::Send,
+        ),
+        (
+            "Get rid of it",
+            Role::Button,
+            "PRESS get rid of it",
+            Impact::Delete,
+        ),
+        ("Buy", Role::Button, "choose buy", Impact::Pay),
+        ("Set it up", Role::Button, "tap set it up", Impact::Unknown),
+        ("Continue", Role::Button, "continue", Impact::Unknown),
+        ("Ｓｅｎｄ", Role::Button, "click Ｓｅｎｄ", Impact::Unknown),
+        ("Send", Role::Edit, "type draft into send", Impact::Send),
+        ("Pay", Role::Checkbox, "toggle pay", Impact::Pay),
+        (
+            "Install",
+            Role::Other,
+            "scroll down in install",
+            Impact::Install,
+        ),
+        ("Done", Role::Other, "select done", Impact::Unknown),
+    ];
+    let snapshot = Snapshot {
+        version: 1,
+        quality: TreeQuality::Usable,
+        elements: cases
+            .iter()
+            .enumerate()
+            .map(|(index, (name, role, _, _))| Element {
+                reference: ElementRef {
+                    snapshot: 1,
+                    id: index as u64 + 1,
+                },
+                role: *role,
+                name: (*name).into(),
+            })
+            .collect(),
+    };
+    let dir = TestDir::new("live-actions");
+    let skills_path = dir.0.join("skills.txt");
+    fs::write(&skills_path, "zipline-skills 1\nskill\tsequence\nact\tbutton\tContinue\tinvoke\nact\tbutton\tSet it up\tinvoke\n").unwrap();
+    let executed = Rc::new(RefCell::new(Vec::new()));
+    let events = FixtureUi::default();
+    let executor = ObservedExecutor(
+        FixtureExecutor::new(snapshot.clone(), events.event_sink()),
+        executed.clone(),
+    );
+    let mut session = AppSession::new(
+        Box::new(SplitDriver::new(
+            "live-like",
+            FixtureUi::new(snapshot, []),
+            events,
+            executor,
+        )),
+        Box::new(FixedPolicy),
+        Box::new(RecordingOverlay::default()),
+        Box::new(zipline::ocr::NoOcr),
+        Box::new(zipline::brain::DisabledBrain),
+        CredentialStore::default(),
+        FileSkills::open(&skills_path).unwrap(),
+        Route::BackgroundOnly,
+        Duration::from_millis(100),
+    );
+    for (name, _, transcript, impact) in cases {
+        let mut io = ScriptedIo::new(Vec::<&str>::new(), [false]);
+        assert_eq!(
+            session.run_command(transcript, &mut io),
+            StepReport::NeedsConfirmation(impact),
+            "{transcript}"
+        );
+        assert_eq!(io.confirm_prompts.len(), 1);
+        assert!(io.confirm_prompts[0].contains(name));
+    }
+    for transcript in ["shoot it over", "buy then install", "click scent"] {
+        let mut io = ScriptedIo::new(Vec::<&str>::new(), [true]);
+        assert!(matches!(
+            session.run_command(transcript, &mut io),
+            StepReport::Unmatched { .. }
+        ));
+        assert!(io.confirm_prompts.is_empty());
+    }
+    assert!(executed.borrow().is_empty());
+
+    let mut io = ScriptedIo::new(Vec::<&str>::new(), [true, false]);
+    assert_eq!(
+        session.run_skill("sequence", &[], &mut io).unwrap(),
+        SkillOutcome::Stopped {
+            step: 1,
+            reason: SkillStop::NeedsConfirmation(Impact::Unknown),
+        }
+    );
+    assert_eq!(io.confirm_prompts.len(), 2);
+    assert!(io.confirm_prompts[0].contains("Continue"));
+    assert!(io.confirm_prompts[1].contains("Set it up"));
+    assert_eq!(executed.borrow().len(), 1);
+    assert_eq!(executed.borrow()[0].target.id, 5);
+
+    executed.borrow_mut().clear();
+    let mut io = ScriptedIo::new(Vec::<&str>::new(), [true, false]);
+    assert_eq!(
+        session.run_spoken_request(
+            "Um, can you tap Continue then tap Set it up then tap Buy",
+            &mut io
+        ),
+        std::process::ExitCode::FAILURE
+    );
+    assert_eq!(io.confirm_prompts.len(), 2);
+    assert!(io.confirm_prompts[1].contains("Set it up"));
+    assert_eq!(executed.borrow().len(), 1);
+    assert_eq!(executed.borrow()[0].target.id, 5);
+}
+
+#[test]
+fn provider_operations_use_the_resolved_label_and_reject_stale_targets() {
+    let dir = TestDir::new("provider-actions");
+    let mut snapshot = form_snapshot();
+    snapshot.elements[0].name = "Send".into();
+    snapshot.elements[2].name = "Continue\u{202e}".into();
+    let mut session = AppSession::new(
+        fixture_driver_from_snapshot(snapshot),
+        Box::new(FixedPolicy),
+        Box::new(RecordingOverlay::default()),
+        Box::new(zipline::ocr::NoOcr),
+        Box::new(zipline::brain::DisabledBrain),
+        CredentialStore::default(),
+        FileSkills::open(dir.0.join("skills.txt")).unwrap(),
+        Route::BackgroundOnly,
+        Duration::from_millis(100),
+    );
+    for (target, operation, expected, label) in [
+        (
+            ElementRef { snapshot: 1, id: 1 },
+            Operation::SetValue("draft \"body\"\u{202e}\n".into()),
+            StepReport::NeedsConfirmation(Impact::Send),
+            Some(r#"set value in 'Send' to "draft \"body\"\u{202e}\n""#),
+        ),
+        (
+            ElementRef { snapshot: 1, id: 1 },
+            Operation::SetValue(format!("{:80}not displayed", "draft")),
+            StepReport::NeedsConfirmation(Impact::Send),
+            Some("\" [truncated]. Proceed?"),
+        ),
+        (
+            ElementRef { snapshot: 1, id: 3 },
+            Operation::Invoke,
+            StepReport::NeedsConfirmation(Impact::Unknown),
+            Some("invoke 'Continue\\u{202e}'"),
+        ),
+        (
+            ElementRef { snapshot: 0, id: 1 },
+            Operation::Invoke,
+            StepReport::ActionFailed(ActionError::StaleTarget),
+            None,
+        ),
+    ] {
+        session.set_brain(Box::new(RecordingRemoteBrain {
+            seen_commands: Rc::new(RefCell::new(Vec::new())),
+            seen_elements: Rc::new(RefCell::new(Vec::new())),
+            suggestion: Some(Action { target, operation }),
+        }));
+        let mut io = ScriptedIo::new(Vec::<&str>::new(), [false]);
+        assert_eq!(
+            session.run_command("please process this", &mut io),
+            expected
+        );
+        if let Some(label) = label {
+            assert_eq!(io.confirm_prompts.len(), 1);
+            assert!(io.confirm_prompts[0].contains(label));
+            assert!(!io.confirm_prompts[0].contains("not displayed"));
+        } else {
+            assert!(io.confirm_prompts.is_empty());
+        }
+    }
+}
+
+#[test]
+fn piped_yes_is_not_approval() {
+    use std::io::Write;
+
+    let dir = TestDir::new("piped-confirmation");
+    let skills = "zipline-skills 1\nskill\tquick_save\ncheck\tbutton\tSave\n";
+    let path = dir.0.join("skills.txt");
+    fs::write(&path, skills).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zipline"))
+        .args(["--skills", "skills.txt"])
+        .current_dir(&dir.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    write!(
+        stdin,
+        ":record start quick_save\nclick Save\n:record finish\nyes\n:quit\n"
+    )
+    .unwrap();
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Kept existing skill"));
+    assert_eq!(fs::read_to_string(path).unwrap(), skills);
 }
 
 #[test]

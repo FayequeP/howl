@@ -1,0 +1,45 @@
+[
+  {
+    "id": "england-window",
+    "dataset": "MushanW/GLOBE_V3",
+    "revision": "0eb6d96fca5ef8fc01d0bb4dc1721d0c193f1e72",
+    "config": "default",
+    "split": "test",
+    "row": 547,
+    "file_id": "common_voice_en_18301586.mp3",
+    "license": "CC0-1.0",
+    "sha256": "ebb18cf69f245a5879a0673559ddfb7491fb62cab706631d1d199ff5142bb54e",
+    "accent": "England English (self-reported)",
+    "reference": "Open the window.",
+    "target": "the window"
+  },
+  {
+    "id": "us-terminal",
+    "dataset": "MushanW/GLOBE_V3",
+    "revision": "0eb6d96fca5ef8fc01d0bb4dc1721d0c193f1e72",
+    "config": "default",
+    "split": "test",
+    "row": 9032,
+    "file_id": "common_voice_en_1607529.mp3",
+    "license": "CC0-1.0",
+    "sha256": "621e46497553bb7407c034ee407de5ff0f6946946d5187e0e4a81c4b039f3afd",
+    "accent": "United States English (dataset-predicted)",
+    "reference": "Open a terminal.",
+    "target": "a terminal",
+    "trim_end_seconds": "1.47"
+  },
+  {
+    "id": "ireland-terminal",
+    "dataset": "danielrosehill/Voice-Command-Sentences",
+    "revision": "08478df724b6aaa0fcbab58f07f9f38d7ea63e08",
+    "config": "takes",
+    "split": "test",
+    "row": 2,
+    "file_id": "20261102T204154Z_4k7q6h",
+    "license": "CC-BY-4.0",
+    "sha256": "21083d24073f25e34e7ec72d4568a9d9b8bb332a98d46d2cc9597b97662b51f1",
+    "accent": "Irish English (self-described)",
+    "reference": "Open the terminal.",
+    "target": "the terminal"
+  }
+]
