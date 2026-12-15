@@ -616,11 +616,11 @@ fn key_name(token: &str) -> Option<String> {
             let mut characters = other.chars();
             return match (characters.next(), characters.as_str()) {
                 (Some('a'..='z' | '0'..='9'), "") => Some(other.to_owned()),
-                (Some('f'), number)
-                    if number.parse::<u8>().is_ok_and(|n| (1..=24).contains(&n)) =>
-                {
-                    Some(other.to_owned())
-                }
+                (Some('f'), number) => number
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|n| (1..=24).contains(n))
+                    .map(|n| format!("f{n}")),
                 _ => None,
             };
         }
@@ -672,7 +672,8 @@ pub fn classify_press(chord: &str, window: &WindowView) -> Impact {
     };
     let title = named_impact(&window.title);
     let presses_focus = matches!(key, "enter" | "space") && !ctrl && !alt;
-    if window.class.trim() == DIALOG_CLASS && (presses_focus || (alt && key.chars().count() == 1)) {
+    let presses_button = matches!(key, "enter" | "space") || (alt && key.chars().count() == 1);
+    if window.class.trim() == DIALOG_CLASS && presses_button {
         let dialog = if title == Impact::Routine {
             Impact::Unknown
         } else {

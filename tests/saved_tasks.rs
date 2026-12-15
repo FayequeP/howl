@@ -1134,6 +1134,28 @@ fn keys_are_classed_the_same_whatever_their_spelling() {
         assert_ne!(classes[0], Impact::Routine, "{same:?}");
     }
     assert_eq!(classify_press("Enter+Ctrl", &notepad()), Impact::Send);
+    for chord in ["Alt+F04", "f04+alt", "Ctrl+F04"] {
+        assert_eq!(
+            classify_press(chord, &notepad()),
+            Impact::Unknown,
+            "{chord}"
+        );
+    }
+    assert_eq!(classify_press("F01", &notepad()), Impact::Routine);
+    let delete_file = dialog("Delete File");
+    for chord in [
+        "Space",
+        "Ctrl+Space",
+        "Shift+Enter",
+        "Ctrl+Shift+Space",
+        "Alt+Y",
+    ] {
+        assert_eq!(
+            classify_press(chord, &delete_file),
+            Impact::Delete,
+            "{chord}"
+        );
+    }
     assert_eq!(classify_press("Win+R", &notepad()), Impact::Unknown);
     assert_eq!(classify_press("Ctrl+Ctrl+S", &notepad()), Impact::Unknown);
     assert_eq!(classify_press("S+Ctrl", &notepad()), Impact::Routine);
@@ -1146,6 +1168,23 @@ fn keys_are_classed_the_same_whatever_their_spelling() {
     replay_task(&task, &[], &mut desktop, TIMEOUT);
     assert_eq!(desktop.asked.len(), 1);
     assert_eq!(desktop.asked[0].impact, Impact::Send);
+
+    let confirm_delete = Task {
+        name: "confirm delete".into(),
+        home: None,
+        steps: vec![TaskStep::Press {
+            chord: "Ctrl+Space".into(),
+            impact: Impact::Routine,
+        }],
+    };
+    let mut desktop = Desktop::new(vec![delete_file]);
+    desktop.approve = false;
+    let outcome = replay_task(&confirm_delete, &[], &mut desktop, TIMEOUT);
+    assert!(matches!(
+        outcome,
+        ReplayOutcome::Stopped(stop) if stop.reason == StopReason::Declined(Impact::Delete)
+    ));
+    assert!(desktop.desktop.is_empty());
 }
 
 #[test]
