@@ -27,6 +27,24 @@ pub trait SpeechDecoder {
     fn discard(&mut self);
 }
 
+impl<D: SpeechDecoder> SpeechDecoder for &mut D {
+    fn start(&mut self) -> Result<(), VoiceUnavailable> {
+        (**self).start()
+    }
+
+    fn accept(&mut self, pcm: &[i16]) -> Result<DecodeUpdate, VoiceUnavailable> {
+        (**self).accept(pcm)
+    }
+
+    fn finish(&mut self) -> Result<String, VoiceUnavailable> {
+        (**self).finish()
+    }
+
+    fn discard(&mut self) {
+        (**self).discard();
+    }
+}
+
 /// Decodes the same audio with a phrase-limited recognizer and an open-vocabulary one.
 /// Short commands come from the limited reading, which cannot drift to similar-sounding
 /// words. Dictation (as judged by `dictation`) and anything the limited reading could

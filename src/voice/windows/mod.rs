@@ -5,6 +5,7 @@ mod vosk;
 use std::{
     error::Error,
     path::Path,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
@@ -15,7 +16,7 @@ use windows::Win32::{
             CONSOLE_MODE, FOCUS_EVENT, GetConsoleMode, GetStdHandle, INPUT_RECORD, KEY_EVENT,
             ReadConsoleInputW, STD_INPUT_HANDLE,
         },
-        Threading::{INFINITE, WaitForMultipleObjects},
+        Threading::{INFINITE, WaitForMultipleObjects, WaitForSingleObject},
     },
     UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_SPACE},
 };
@@ -25,7 +26,7 @@ use crate::commands::speech::is_dictation;
 use super::{
     PhraseBiased, PushToTalk, SpeechDecoder, contract::VoiceInput, streaming::MAX_SECONDS,
 };
-pub use mic::Microphone;
+pub use mic::{Microphone, probe_microphone, test_microphone_levels};
 pub use sherpa::Zipformer;
 pub use vosk::Vosk;
 
@@ -181,6 +182,79 @@ pub fn listen_once<D: SpeechDecoder>(
                     }
                     SpaceAction::Release => return Ok(voice.release_and_transcribe()?),
                     SpaceAction::Wait => {}
+                }
+            }
+        }
+    }
+}
+
+/// Listen for one push-to-talk utterance from a GUI window until `release` is set,
+/// `cancel` is set, or the 30-second limit is reached.
+pub fn listen_until_released(
+    dll: &Path,
+    model: &Path,
+    release: &AtomicBool,
+    cancel: &AtomicBool,
+    mut on_started: impl FnMut(),
+    mut on_partial: impl FnMut(&str),
+) -> Result<Option<String>, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let mic_status = probe_microphone();
+    if !mic_status.is_ready() {
+        return Err(format!(
+            "{} {}",
+            mic_status.summary(),
+            mic_status.recovery_hint()
+        ));
+    }
+    let decoder = Vosk::load(dll, model)
+        .map_err(|err| format!("Could not load the offline voice engine: {err}"))?;
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let mic =
+        Microphone::new().map_err(|_| "Could not open the Windows microphone.".to_string())?;
+    let event = mic.event();
+    let mut voice = PushToTalk::new(mic, decoder);
+    voice
+        .press_to_talk()
+        .map_err(|_| "Could not start listening on your microphone.".to_string())?;
+    on_started();
+    let deadline = Instant::now() + Duration::from_secs(MAX_SECONDS);
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            voice.cancel();
+            return Ok(None);
+        }
+        if release.load(Ordering::Relaxed) {
+            return voice
+                .release_and_transcribe()
+                .map_err(|_| "Could not finish transcribing your speech.".to_string());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            voice.cancel();
+            return Err("Listening stopped at the 30-second limit. Try a shorter command.".into());
+        }
+        let wait_ms = (remaining.as_millis().max(1) as u32).min(RELEASE_POLL_MS);
+        let ready = unsafe { WaitForSingleObject(event, wait_ms) };
+        if ready == WAIT_TIMEOUT {
+            continue;
+        }
+        if ready != WAIT_OBJECT_0 {
+            voice.cancel();
+            return Err("Microphone input was interrupted.".into());
+        }
+        for _ in 0..mic::BUFFER_COUNT {
+            match voice.poll_partial() {
+                Ok(Some(partial)) => on_partial(&partial),
+                Ok(None) => break,
+                Err(_) => {
+                    voice.cancel();
+                    return Err("Could not process audio from your microphone.".into());
                 }
             }
         }

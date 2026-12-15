@@ -19,8 +19,23 @@ The installer is unsigned. If SmartScreen warns you, verify that the file came
 from this repository's `main` branch CI before choosing **More info → Run
 anyway**, if offered.
 
-Choose **Zipline Tray** to launch the tray app, then press **Ctrl+Alt+Space**
-or use the notification area icon to open the command bar. To try the CLI, run
+Choose **Zipline Tray** (or keep **Launch Zipline to finish first-run setup**
+checked at the end of Setup) to open the guided 4-step first-run wizard:
+
+1. **Offline voice setup** — one-click download of the free CPU-only Vosk
+   runtime and small English model (~54 MB, verified by SHA-256 before
+   unpacking).
+2. **Microphone check** — detects your Windows default microphone and privacy
+   permissions, links directly to Windows Sound / Microphone privacy settings
+   if blocked, and provides a live level meter.
+3. **Quick guide** — explains the global push-to-talk shortcut
+   (**Ctrl+Alt+Space**), speaking commands, and safety confirmations.
+4. **First spoken task** — lets you safely try saying **click save** against
+   the built-in simulation.
+
+After setup, hold **Ctrl+Alt+Space** from any app to speak, or choose
+**Setup guide & voice...** from the notification area icon (or run
+`zipline-tray.exe --setup`) to revisit the wizard anytime. To try the CLI, run
 `"%LOCALAPPDATA%\Programs\Zipline\zipline.exe" click save` from Command Prompt
 (use the chosen install path if you changed it during setup).
 To remove Zipline, quit the tray app from its notification area menu, then

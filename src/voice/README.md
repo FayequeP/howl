@@ -6,9 +6,17 @@ Zipformer is available with `--voice-sherpa`. Neither needs an account, API
 key, or GPU. The tray command bar and `zipline click save` work without voice
 assets.
 
+## Guided setup (recommended)
+
+Launch **Zipline Tray** (`cargo run --locked --bin zipline-tray -- --setup`, or
+automatically on first run after installing). Step 1 downloads the official
+CPU-only Vosk 0.3.45 Windows runtime and small English model into
+`%LOCALAPPDATA%\Zipline\voice`, verifies both SHA-256 checksums before
+unpacking, and lets you test your microphone and try your first spoken command.
+
 ## Tray app
 
-For the tray app, place `libvosk.dll` and its companion DLLs directly under
+For manual tray setup, place `libvosk.dll` and its companion DLLs directly under
 `%LOCALAPPDATA%\Zipline\voice`, next to the extracted model directory
 `vosk-model-small-en-us-0.15`. If your profile path contains non-ASCII
 characters, move the model to an ASCII path and set `VOSK_MODEL` to its
@@ -17,11 +25,11 @@ full directory path. Set `VOSK_DLL` to the full path of a trusted
 only its own path. Set the variables before starting Zipline Tray; if it's
 already running, quit it from the tray menu and restart it.
 
-There is no automatic download. Start Zipline Tray and hold
-**Ctrl+Alt+Space**. The model loads on first use; wait for
-**Listening** before speaking, then release the shortcut. Subsequent holds
-reuse the loaded model until you quit Zipline. Without a working model or
-microphone, use **Type instead** in the tray menu.
+Once voice is installed, start Zipline Tray and hold **Ctrl+Alt+Space**. The
+model loads on first use; wait for **Listening** before speaking, then release
+the shortcut. Subsequent holds reuse the loaded model until you quit Zipline.
+If voice or your microphone isn't working, choose **Setup guide & voice...**
+from the tray menu to repair it.
 
 ## Console demo
 
