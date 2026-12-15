@@ -30,7 +30,7 @@ tray icons. The tray app does not load `tray-*.ico` yet.
 | `windows/app-icon/`, `windows/tray/` | Each ICO frame as a PNG, for review and for code that loads PNGs. |
 | `png/companion/companion-<state>-<size>.png` | Companion states at 48, 72 and 96 px (100, 150 and 200% scaling). |
 | `windows/companion/companion-<state>-48.rgba` | The 48 px companion states as raw straight RGBA rows, top row first, which the overlay embeds so it needs no image decoder. |
-| `windows/installer/wizard-image-<w>x<h>.bmp`, `wizard-small-image-<w>x<h>.bmp` | Inno Setup wizard images at 100, 125, 150 and 200% scaling: the head with keyline on ink for the side panel, the plain head on white for the header. 24-bit BMP. |
+| `windows/installer/wizard-image-<w>x<h>.bmp`, `wizard-small-image-<w>x<h>.bmp` | Inno Setup 6.7 wizard images in four sizes; Inno picks the one closest to the display's scaling. The side panel (202 × 386 to 430 × 824, Inno's 164:314 shape) has the head with keyline on ink; the square header (58 to 124 px) has the plain head on white. 24-bit BMP. |
 | `png/` | Large PNG copies of the marks, wordmark and lockups. |
 
 ## Palette
@@ -83,9 +83,11 @@ and position of the Skydive companion in the reference screenshot. The
 
 In the overlay the companion sits beside the hint label, on the side away from
 the target, and moves above or below the label when neither side has room in
-the work area. It is drawn without anti-aliased edges, because the overlay
-window uses a colour key for transparency; the cream keyline hides the hard
-edge.
+the work area. If none of those spots is free, it takes the free spot nearest
+the label, keeping a 4 px gap when that costs no distance, and it is left out
+only when the label and target leave no room. It is drawn without anti-aliased
+edges, because the overlay window uses a colour key for transparency; the cream
+keyline hides the hard edge.
 
 ## Cursor hotspot
 
