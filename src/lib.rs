@@ -9,6 +9,7 @@ pub mod commands;
 pub mod core;
 pub mod ocr;
 pub mod overlay;
+pub mod planner;
 pub mod safety;
 pub mod skills;
 pub mod uia;

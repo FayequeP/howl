@@ -26,7 +26,8 @@ saved multi-step skill.
 **What does not exist**
 
 - No planner and no model in the loop. A request such as "fill this form"
-  cannot be expressed.
+  cannot be expressed. The planner core in `src/planner/` exists only as
+  tested logic: no binary calls it and no model runs it yet.
 - Key presses and shortcuts, opening or switching apps and waiting for a
   window exist only in the action layer (`DesktopExecutor` in
   `src/actions/`). No command, tray or engine path uses them yet.
@@ -229,6 +230,7 @@ different features: `core::Engine` (tests and benchmarks only),
 | Verification | `src/verification/` | Match expected post-action events via `Verifier`; lack of evidence is `Unknown`. |
 | Browser | `src/browser/` | Adapt CDP for a separate Edge or Chrome automation profile via `BrowserDriver`. Voice CLI only. |
 | Commands | `src/commands/` | Resolve common commands (click, type into, append, set, clear, toggle, select, scroll, bare button words) against the accessible UI via `CommandResolver` (`Grammar`) and assign trusted impact; no model, and no guessing between ambiguous matches. |
+| Planner | `src/planner/` | Turn a streamed model reply ([format](docs/planner-reply-format.md)) into a steerable queue of steps via `Task::run`: actions start before the reply ends, a step counts only on observer evidence, failures hold later steps, and trusted code decides what needs approval. Portable logic with scripted fakes; not wired into any binary. |
 | Skills | `src/skills/` | Saved tasks: the app and window a task runs in, control steps as role/name anchors, open/switch/key/wait-for-window steps, `{parameter}` text filled at replay, and the impact class recorded with each step. `record_task` turns an engine's journal of verified steps into a task, dropping failures and corrections; `replay_task` drives a `ReplayHost`, opening or switching to the app first, asking only for steps whose recorded or live class is not routine, and stopping at the first step it cannot find or confirm. The store reads version 1 and 2 files, writes version 1 while every task fits it, and lists, renames and deletes. Not yet wired to the tray or CLI: the CLI still records from tests only and replays through the older skill path. |
 | Brain | `src/brain/` | Suggest one typed action for an unmatched step via `Brain`; providers never dispatch actions. Not wired into the tray; see [Status](#status). |
 | Voice | `src/voice/` | CPU-only push-to-talk transcription with Vosk via `VoiceInput`. |
