@@ -1,4 +1,5 @@
 pub mod contract;
+pub mod ranker;
 
 use crate::{
     actions::contract::{Action, Operation},
@@ -40,10 +41,8 @@ impl CommandResolver for Grammar {
         let verb = verb.to_ascii_lowercase();
         let verb = verb.as_str();
 
-        if INVOKE_VERBS.contains(&verb) {
-            return pick(snapshot, rest, &[Role::Button, Role::Other], |_| {
-                Operation::Invoke
-            });
+        if let Some((operation, roles)) = named_action(verb) {
+            return pick(snapshot, rest, roles, |_| operation);
         }
         if TYPE_VERBS.contains(&verb) {
             return resolve_type(snapshot, rest);
@@ -55,16 +54,23 @@ impl CommandResolver for Grammar {
                     .map(|(field, text)| set_value(snapshot, field, text)),
             ),
             "clear" => set_value(snapshot, rest, ""),
-            "toggle" => pick(snapshot, rest, &[Role::Checkbox], |_| Operation::Toggle),
-            "select" => pick(snapshot, rest, &[Role::Other, Role::Button], |_| {
-                Operation::Select
-            }),
             "scroll" => resolve_scroll(snapshot, rest),
             _ if rest.is_empty() && BARE_BUTTONS.contains(&verb) => {
                 pick(snapshot, verb, &[Role::Button], |_| Operation::Invoke)
             }
             _ => Resolution::Unmatched,
         }
+    }
+}
+
+fn named_action(verb: &str) -> Option<(Operation, &'static [Role])> {
+    match verb {
+        _ if INVOKE_VERBS.contains(&verb) => {
+            Some((Operation::Invoke, &[Role::Button, Role::Other]))
+        }
+        "toggle" => Some((Operation::Toggle, &[Role::Checkbox])),
+        "select" => Some((Operation::Select, &[Role::Other, Role::Button])),
+        _ => None,
     }
 }
 
