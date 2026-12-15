@@ -220,7 +220,7 @@ where
                     .map_err(|_| format!("invalid --brain-addr (expected HOST:PORT): {value}"))?;
                 brain_addr = Some(addr);
             }
-            other if other.starts_with('-') => {
+            other if other.starts_with('-') && !is_negative_integer(other) => {
                 return Err(format!("unknown flag: {other} (use --help for usage)"));
             }
             _ => {
@@ -389,4 +389,11 @@ fn next_value(items: &[String], index: &mut usize, flag: &str) -> Result<String,
     };
     *index += 2;
     Ok(value.clone())
+}
+
+fn is_negative_integer(arg: &str) -> bool {
+    let Some(rest) = arg.strip_prefix('-') else {
+        return false;
+    };
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
 }
