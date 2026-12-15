@@ -26,7 +26,17 @@ $form.Height = 200
 $edit = New-Object Windows.Forms.TextBox
 $edit.AccessibleName = 'Zipline test editor'
 $edit.Dock = 'Top'
+$button = New-Object Windows.Forms.Button
+$button.Text = 'Apply'
+$button.Dock = 'Bottom'
+$button.Add_Click({ $form.Text = 'Zipline applied' })
+$remove = New-Object Windows.Forms.Button
+$remove.Text = 'Remove'
+$remove.Dock = 'Bottom'
+$remove.Add_Click({ $remove.Dispose(); $form.Text = 'Zipline removed control' })
 $form.Controls.Add($edit)
+$form.Controls.Add($button)
+$form.Controls.Add($remove)
 [Windows.Forms.Application]::Run($form)
 "#;
 
@@ -37,6 +47,57 @@ impl Drop for TestWindow {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+#[test]
+fn native_invoke_verifies_a_window_title_transition_but_not_an_unchanged_window() {
+    let window = TestWindow(
+        Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", FIXTURE])
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("launch a separate native Windows Forms fixture"),
+    );
+    let pid = window.0.id();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let (mut reader, mut events, mut executor) = loop {
+        match NativeUi::for_process(pid) {
+            Ok(adapters) => break adapters,
+            Err(error) if Instant::now() >= deadline => {
+                panic!("fixture window is unavailable: {error}")
+            }
+            Err(_) => thread::sleep(Duration::from_millis(100)),
+        }
+    };
+    let mut run = |name, timeout| {
+        let target = reader
+            .snapshot()
+            .elements
+            .into_iter()
+            .find(|element| element.role == Role::Button && element.name == name)
+            .expect("the real UIA tree exposes the fixture button")
+            .reference;
+        events.discard_pending();
+        let receipt = executor
+            .execute(
+                &Action {
+                    target,
+                    operation: Operation::Invoke,
+                },
+                Route::BackgroundOnly,
+            )
+            .expect("dispatch InvokePattern");
+        EventVerifier.verify(receipt, &mut events, timeout)
+    };
+    let timeout = Duration::from_secs(2);
+    let start = Instant::now();
+    assert_eq!(run("Apply", timeout), Verification::Verified);
+    assert!(start.elapsed() < timeout, "elapsed: {:?}", start.elapsed());
+    assert_eq!(
+        run("Apply", Duration::from_millis(300)),
+        Verification::Unknown
+    );
+    assert_eq!(run("Remove", timeout), Verification::Verified);
 }
 
 #[test]

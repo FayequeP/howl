@@ -1,8 +1,9 @@
 use crate::{
     instance::Instance,
+    live::{self, TargetWindow},
     push_to_talk::{Event, Status},
-    shell::{self, Confirmation, MODES},
-    voice::Worker,
+    shell::{self, ConfirmationDetail, MODES, PendingClarification},
+    voice::{HoldMode, Request, Worker},
     wizard::{
         self, LaunchOptions, MicTestOutcome, PracticeState, VoiceDownloadState, WizardState,
         WizardStep,
@@ -32,13 +33,13 @@ use windows::{
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Controls::{
-                EM_SETLIMITTEXT, EM_SETSEL, ICC_PROGRESS_CLASS, INITCOMMONCONTROLSEX,
-                InitCommonControlsEx, PBM_SETPOS, PBM_SETRANGE32, PROGRESS_CLASSW,
+                ICC_PROGRESS_CLASS, INITCOMMONCONTROLSEX, InitCommonControlsEx, PBM_SETPOS,
+                PBM_SETRANGE32, PROGRESS_CLASSW,
             },
             HiDpi::GetDpiForSystem,
             Input::KeyboardAndMouse::{
                 EnableWindow, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, SetFocus,
-                UnregisterHotKey, VK_ESCAPE, VK_RETURN, VK_SPACE,
+                UnregisterHotKey, VK_ESCAPE, VK_SPACE,
             },
             Shell::{
                 NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION,
@@ -51,9 +52,13 @@ use windows::{
     core::{Error, PCWSTR, Result, w},
 };
 use zipline::{
-    actions::contract::Operation,
+    actions::{FixtureExecutor, contract::Operation},
     core::contract::StepOutcome,
     overlay::{WindowsOverlay, contract::Overlay},
+    uia::{
+        FixtureUi,
+        contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
+    },
     verification::contract::Verification,
     voice::{
         mic_check::{MicStatus, SPEECH_LEVEL_THRESHOLD},
@@ -67,7 +72,7 @@ use zipline::{
 
 const INSTANCE_NAME: &str = "Local\\Zipline.Tray";
 const CLASS: PCWSTR = w!("ZiplineTrayInstanceWindow");
-const COMMAND_TITLE: PCWSTR = w!("Zipline · Command bar");
+const COMMAND_TITLE: PCWSTR = w!("Zipline");
 const WIZARD_TITLE: PCWSTR = w!("Zipline · First-run setup");
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
 const STARTUP_POLL: Duration = Duration::from_millis(25);
@@ -76,17 +81,16 @@ const TRAY_CALLBACK: u32 = WM_APP + 1;
 const TRAY_EVENT: u32 = WM_APP + 2;
 const CONTROL_EVENT: u32 = WM_APP + 3;
 const RESTORE_TRAY: u32 = WM_APP + 4;
-const WORKER_EVENT: u32 = WM_APP + 5;
+const COMMAND_DONE: u32 = WM_APP + 5;
+const WORKER_EVENT: u32 = WM_APP + 6;
 const HOTKEY: i32 = 1;
 const VOICE_TIMER: usize = 1;
-const INPUT_LIMIT: usize = 1024;
-const RUN: usize = 101;
 const SETTINGS: usize = 102;
 const SAVE: usize = 103;
 const OPEN: usize = 104;
 const EXIT: usize = 105;
-const SETUP: usize = 106;
-const SPEAK: usize = 107;
+const TALK: usize = 106;
+const SETUP: usize = 107;
 const WINDOW_CLOSED: usize = 108;
 const WIZ_PRIMARY: usize = 201;
 const WIZ_SECONDARY: usize = 202;
@@ -107,9 +111,6 @@ enum WorkerEvent {
     PracticeStarted,
     PracticePartial(String),
     PracticeFinished(std::result::Result<Option<String>, String>),
-    CommandStarted,
-    CommandPartial(String),
-    CommandFinished(std::result::Result<Option<String>, String>),
 }
 
 pub fn run() {
@@ -213,12 +214,17 @@ struct WizardUi {
     layout: Layout,
 }
 
+struct ApprovedReply {
+    target: TargetWindow,
+    result: shell::StepResult,
+}
+
 struct App {
     command: HWND,
     settings: HWND,
     wizard_ui: WizardUi,
-    input: HWND,
-    speak: HWND,
+    target_label: HWND,
+    talk_button: HWND,
     result: HWND,
     provider: HWND,
     settings_status: HWND,
@@ -226,7 +232,6 @@ struct App {
     first_run_marker: Option<PathBuf>,
     voice_root: Option<PathBuf>,
     wizard: RefCell<WizardState>,
-    command_listening: RefCell<bool>,
     mic_cancel: RefCell<Arc<AtomicBool>>,
     voice_release: RefCell<Arc<AtomicBool>>,
     voice_cancel: RefCell<Arc<AtomicBool>>,
@@ -237,7 +242,11 @@ struct App {
     voice: Option<Worker>,
     overlay: Option<WindowsOverlay>,
     voice_status: Status,
+    voice_hint_detail: Option<String>,
     hide_hint_at: Option<Instant>,
+    target: Option<TargetWindow>,
+    pending_clarification: Option<(isize, PendingClarification)>,
+    approved_rx: Option<Receiver<ApprovedReply>>,
     _fonts: Fonts,
 }
 
@@ -270,7 +279,7 @@ impl App {
                 heading: layout.font(25, FW_SEMIBOLD.0 as i32),
             };
             let (command, settings, wizard_win) = (
-                layout.window(COMMAND_TITLE, 520, 256)?,
+                layout.window(COMMAND_TITLE, 520, 224)?,
                 layout.window(w!("Zipline · Provider settings"), 520, 270)?,
                 layout.window(WIZARD_TITLE, 560, 398)?,
             );
@@ -282,58 +291,37 @@ impl App {
             )
             .is_ok();
 
-            // Command bar controls
-            layout.label(command, w!("Command bar"), [24, 18, 472, 34], fonts.heading)?;
-            layout.label(
+            layout.label(command, w!("Zipline"), [24, 16, 472, 34], fonts.heading)?;
+            let target_label = layout.label(
                 command,
-                w!("Simulation · Speak or type a command (no desktop changes)."),
-                [24, 58, 472, 21],
+                w!("Target: active desktop window"),
+                [24, 54, 472, 22],
                 fonts.body,
             )?;
-            layout.label(
+            let talk_button = layout.button(
                 command,
-                w!("&Command (try click save or click delete)"),
-                [24, 90, 472, 21],
-                fonts.body,
-            )?;
-            let input = layout.control(
-                command,
-                w!("EDIT"),
-                w!(""),
-                WS_EX_CLIENTEDGE,
-                WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-                [24, 116, 278, 30],
-                0,
-                fonts.body,
-            )?;
-            SendMessageW(input, EM_SETLIMITTEXT, Some(WPARAM(INPUT_LIMIT)), None);
-            layout.button(
-                command,
-                w!("&Run"),
-                [310, 116, 74, 30],
-                RUN,
+                w!("&Push to talk (Ctrl+Alt+Space)"),
+                [24, 86, 472, 36],
+                TALK,
                 fonts.body,
                 true,
             )?;
-            let speak = layout.button(
+            let result = layout.label(
                 command,
-                w!("&Speak"),
-                [392, 116, 104, 30],
-                SPEAK,
+                w!("Hold Ctrl+Alt+Space or click Push to talk, then speak a command."),
+                [24, 132, 472, 42],
                 fonts.body,
-                false,
             )?;
-            let result = layout.label(command, w!("Ready."), [24, 158, 472, 42], fonts.body)?;
             let shortcut = if hotkey {
-                w!("Hold Ctrl+Alt+Space to talk.")
+                w!("Hold Ctrl+Alt+Space anywhere to talk.")
             } else {
-                w!("Use the tray icon to open Zipline.")
+                w!("Shortcut unavailable. Use Push to talk.")
             };
-            layout.label(command, shortcut, [24, 217, 230, 21], fonts.body)?;
+            layout.label(command, shortcut, [24, 188, 230, 21], fonts.body)?;
             layout.button(
                 command,
                 w!("&Setup guide"),
-                [260, 211, 98, 28],
+                [260, 182, 98, 28],
                 SETUP,
                 fonts.body,
                 false,
@@ -341,7 +329,7 @@ impl App {
             layout.button(
                 command,
                 w!("&Provider settings"),
-                [366, 211, 130, 28],
+                [366, 182, 130, 28],
                 SETTINGS,
                 fonts.body,
                 false,
@@ -523,8 +511,8 @@ impl App {
                 command,
                 settings,
                 wizard_ui,
-                input,
-                speak,
+                target_label,
+                talk_button,
                 result,
                 provider,
                 settings_status,
@@ -533,14 +521,17 @@ impl App {
                 voice: None,
                 overlay: None,
                 voice_status: Status::default(),
+                voice_hint_detail: None,
                 hide_hint_at: None,
+                target: None,
+                pending_clarification: None,
+                approved_rx: None,
                 _fonts: fonts,
                 preference_path: env::var_os("LOCALAPPDATA")
                     .map(|root| PathBuf::from(root).join("Zipline").join("provider")),
                 first_run_marker,
                 voice_root,
                 wizard: RefCell::new(wizard_state),
-                command_listening: RefCell::new(false),
                 mic_cancel: RefCell::new(Arc::new(AtomicBool::new(false))),
                 voice_release: RefCell::new(Arc::new(AtomicBool::new(false))),
                 voice_cancel: RefCell::new(Arc::new(AtomicBool::new(false))),
@@ -553,7 +544,6 @@ impl App {
                     "Could not add the notification area icon.",
                 ));
             }
-            app.refresh_command_voice_button();
             app.render_wizard();
             if launch.open_setup || wizard::is_first_run(app.first_run_marker.as_deref()) {
                 app.open_wizard(launch.setup_step);
@@ -580,7 +570,7 @@ impl App {
                 }
                 match msg.message {
                     WM_HOTKEY if msg.hwnd == self.command && msg.wParam.0 == HOTKEY as usize => {
-                        self.start_voice();
+                        self.start_voice(HoldMode::Hotkey);
                     }
                     WM_TIMER if msg.hwnd == self.command && msg.wParam.0 == VOICE_TIMER => {
                         self.poll_voice();
@@ -601,6 +591,9 @@ impl App {
                     RESTORE_TRAY if msg.hwnd == self.command => {
                         self.add_tray();
                     }
+                    COMMAND_DONE if msg.hwnd == self.command => {
+                        self.finish_approved();
+                    }
                     WORKER_EVENT => self.drain_worker_events(),
                     CONTROL_EVENT => self.control_event(msg.wParam.0, msg.lParam.0),
                     _ if self.keyboard(&msg) => {}
@@ -613,11 +606,73 @@ impl App {
         }
     }
 
-    fn start_voice(&mut self) {
+    fn capture_target(&mut self) -> Option<TargetWindow> {
+        let fresh = live::find_target_window(std::process::id());
+        if let Some(target) = fresh {
+            if self
+                .pending_clarification
+                .as_ref()
+                .is_some_and(|(hwnd, _)| *hwnd != target.hwnd)
+            {
+                self.pending_clarification = None;
+            }
+            self.target = Some(target.clone());
+            self.update_target_label();
+            return Some(target);
+        }
+        if let Some(existing) = &mut self.target
+            && existing.is_alive()
+        {
+            existing.title = existing.refreshed_title();
+            let target = existing.clone();
+            self.update_target_label();
+            return Some(target);
+        }
+        self.target = None;
+        self.pending_clarification = None;
+        self.update_target_label();
+        None
+    }
+
+    fn update_target_label(&self) {
+        let text = match &self.target {
+            Some(target) => format!("Target: {}", target.title),
+            None => "Target: No active app window found.".into(),
+        };
+        unsafe { set_text(self.target_label, &text) };
+    }
+
+    fn pending_for(&self, hwnd: isize) -> Option<PendingClarification> {
+        self.pending_clarification
+            .as_ref()
+            .filter(|(saved_hwnd, _)| *saved_hwnd == hwnd)
+            .map(|(_, pending)| pending.clone())
+    }
+
+    fn start_voice(&mut self, hold_mode: HoldMode) {
+        if hold_mode == HoldMode::Button && self.voice_status == Status::Listening {
+            if let Some(voice) = &self.voice {
+                voice.release_button();
+            }
+            return;
+        }
         if !self.voice_status.update(Event::Pressed) {
             return;
         }
+        let target = if hold_mode == HoldMode::Hotkey {
+            self.capture_target()
+        } else {
+            self.target
+                .clone()
+                .filter(TargetWindow::is_alive)
+                .or_else(|| self.capture_target())
+        };
+        let pending = target
+            .as_ref()
+            .and_then(|target| self.pending_for(target.hwnd));
+
         self.hide_hint_at = None;
+        self.voice_hint_detail = None;
         if self.overlay.is_none() {
             self.overlay = WindowsOverlay::new().ok();
         }
@@ -627,7 +682,14 @@ impl App {
             self.voice = Worker::new().ok();
         }
         let timer = unsafe { SetTimer(Some(self.command), VOICE_TIMER, 15, None) } != 0;
-        if !timer || !self.voice.as_ref().is_some_and(Worker::start) {
+        let started = self.voice.as_ref().is_some_and(|worker| {
+            worker.start(Request {
+                target,
+                pending,
+                hold_mode,
+            })
+        });
+        if !timer || !started {
             self.finish_voice_unavailable();
         }
     }
@@ -638,6 +700,7 @@ impl App {
                 self.hide_hint_at = None;
                 let _ = unsafe { KillTimer(Some(self.command), VOICE_TIMER) };
                 if self.voice_status.update(Event::Dismissed) {
+                    self.voice_hint_detail = None;
                     self.render_voice_status();
                 }
             }
@@ -649,6 +712,27 @@ impl App {
                     if self.voice_status.update(update.event) {
                         if let Some(detail) = update.detail {
                             unsafe { set_text(self.result, &detail) };
+                            self.voice_hint_detail = Some(detail);
+                        }
+                        if let Some(clarification) = update.clarification {
+                            if let Some(target) = &update.target {
+                                self.pending_clarification = Some((target.hwnd, clarification));
+                            }
+                        } else if matches!(self.voice_status, Status::Done | Status::NeedsInput) {
+                            self.pending_clarification = None;
+                        }
+                        if let (Some(detail), Some(target)) = (update.confirmation, update.target) {
+                            self.render_voice_status();
+                            if unsafe { confirm(self.command, &target.title, &detail) } {
+                                self.spawn_approved(target, detail);
+                            } else {
+                                let canceled = format!("Canceled \"{}\".", detail.target);
+                                unsafe { set_text(self.result, &canceled) };
+                                self.voice_hint_detail = Some(canceled);
+                                self.render_voice_status();
+                                self.schedule_hide(4);
+                            }
+                            return;
                         }
                         self.render_voice_status();
                         let duration = match self.voice_status {
@@ -656,15 +740,7 @@ impl App {
                             Status::NeedsInput => 6,
                             _ => return,
                         };
-                        self.hide_hint_at = Some(Instant::now() + Duration::from_secs(duration));
-                        let _ = unsafe {
-                            SetTimer(
-                                Some(self.command),
-                                VOICE_TIMER,
-                                duration as u32 * 1000,
-                                None,
-                            )
-                        };
+                        self.schedule_hide(duration);
                     }
                 }
                 Err(TryRecvError::Disconnected) => {
@@ -676,18 +752,85 @@ impl App {
         }
     }
 
+    fn schedule_hide(&mut self, seconds: u64) {
+        self.hide_hint_at = Some(Instant::now() + Duration::from_secs(seconds));
+        let _ = unsafe { SetTimer(Some(self.command), VOICE_TIMER, seconds as u32 * 1000, None) };
+    }
+
+    fn spawn_approved(&mut self, target: TargetWindow, confirmed: ConfirmationDetail) {
+        if self.approved_rx.is_some() {
+            return;
+        }
+        unsafe { set_text(self.result, "Working...") };
+        let (tx, rx) = mpsc::channel();
+        let notify = self.command.0 as isize;
+        self.approved_rx = Some(rx);
+        thread::spawn(move || {
+            let result = live::run_approved(&target, &confirmed);
+            let _ = tx.send(ApprovedReply { target, result });
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(notify as *mut _)),
+                    COMMAND_DONE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+    }
+
+    fn finish_approved(&mut self) {
+        let Some(rx) = self.approved_rx.take() else {
+            return;
+        };
+        let Ok(reply) = rx.try_recv() else {
+            return;
+        };
+        if let Some(clarification) = reply.result.clarification {
+            self.pending_clarification = Some((reply.target.hwnd, clarification));
+        } else {
+            self.pending_clarification = None;
+        }
+        if let Some(next_detail) = reply.result.confirmation {
+            unsafe { set_text(self.result, &reply.result.message) };
+            self.voice_hint_detail = Some(reply.result.message);
+            self.render_voice_status();
+            if unsafe { confirm(self.command, &reply.target.title, &next_detail) } {
+                self.spawn_approved(reply.target, next_detail);
+            } else {
+                let canceled = format!("Canceled \"{}\".", next_detail.target);
+                unsafe { set_text(self.result, &canceled) };
+                self.voice_hint_detail = Some(canceled);
+                self.render_voice_status();
+                self.schedule_hide(4);
+            }
+            return;
+        }
+        unsafe { set_text(self.result, &reply.result.message) };
+        self.voice_hint_detail = Some(reply.result.message);
+        self.render_voice_status();
+        self.schedule_hide(3);
+    }
+
     fn finish_voice_unavailable(&mut self) {
         if self.voice_status.update(Event::Finished(None)) {
-            unsafe { set_text(self.result, "Voice unavailable. Type instead.") };
+            let detail = "Voice capture unavailable. Check your microphone and Vosk setup.";
+            unsafe { set_text(self.result, detail) };
+            self.voice_hint_detail = Some(detail.into());
             self.render_voice_status();
-            self.hide_hint_at = Some(Instant::now() + Duration::from_secs(6));
-            let _ = unsafe { SetTimer(Some(self.command), VOICE_TIMER, 6000, None) };
+            self.schedule_hide(6);
         }
     }
 
     fn render_voice_status(&mut self) {
+        let button_label = match self.voice_status {
+            Status::Listening => "Stop &listening (click when done)",
+            Status::Working => "&Working...",
+            _ => "&Push to talk (Ctrl+Alt+Space)",
+        };
+        unsafe { set_text(self.talk_button, button_label) };
         if let Some(overlay) = &mut self.overlay {
-            if let Some(hint) = self.voice_status.hint() {
+            if let Some(hint) = self.voice_status.hint(self.voice_hint_detail.as_deref()) {
                 overlay.show(hint);
             } else {
                 overlay.hide();
@@ -695,7 +838,7 @@ impl App {
         }
     }
 
-    unsafe fn keyboard(&self, msg: &MSG) -> bool {
+    unsafe fn keyboard(&mut self, msg: &MSG) -> bool {
         unsafe {
             let foreground = GetForegroundWindow();
             if foreground != self.command
@@ -710,12 +853,6 @@ impl App {
                 if !combo_open && msg.wParam.0 == VK_ESCAPE.0 as usize {
                     self.stop_active_audio();
                     let _ = ShowWindow(foreground, SW_HIDE);
-                    return true;
-                }
-                if msg.hwnd == self.input && msg.wParam.0 == VK_RETURN.0 as usize {
-                    if (msg.lParam.0 & (1 << 30)) == 0 {
-                        self.run_command();
-                    }
                     return true;
                 }
                 if foreground == self.wizard_ui.window
@@ -752,11 +889,13 @@ impl App {
         }
     }
 
-    unsafe fn menu(&self, at: POINT) -> Result<()> {
+    unsafe fn menu(&mut self, at: POINT) -> Result<()> {
         unsafe {
+            self.capture_target();
             let menu = CreatePopupMenu()?;
             let selection: Result<usize> = (|| {
-                AppendMenuW(menu, MF_STRING, OPEN, w!("Open command bar"))?;
+                AppendMenuW(menu, MF_STRING, TALK, w!("Push to talk (Ctrl+Alt+Space)"))?;
+                AppendMenuW(menu, MF_STRING, OPEN, w!("Open Zipline"))?;
                 AppendMenuW(menu, MF_STRING, SETUP, w!("Setup guide && voice..."))?;
                 AppendMenuW(menu, MF_STRING, SETTINGS, w!("Provider settings"))?;
                 AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
@@ -780,14 +919,13 @@ impl App {
         }
     }
 
-    unsafe fn control_event(&self, id: usize, param: isize) {
+    unsafe fn control_event(&mut self, id: usize, param: isize) {
         unsafe {
             match id {
+                TALK => self.start_voice(HoldMode::Button),
                 OPEN => self.open_command(),
                 SETTINGS => self.open_settings(),
                 SETUP => self.open_wizard(decode_setup_step(param)),
-                RUN => self.run_command(),
-                SPEAK => self.toggle_command_voice(),
                 SAVE => self.save_settings(),
                 WIZ_PRIMARY => self.wizard_primary_action(),
                 WIZ_SECONDARY => self.wizard_secondary_action(),
@@ -805,12 +943,10 @@ impl App {
         }
     }
 
-    unsafe fn open_command(&self) {
+    unsafe fn open_command(&mut self) {
         unsafe {
-            self.refresh_voice_status();
-            self.refresh_command_voice_button();
-            show(self.command, self.input);
-            SendMessageW(self.input, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+            self.capture_target();
+            show(self.command, self.talk_button);
         }
     }
 
@@ -859,79 +995,6 @@ impl App {
                 "Could not save preference."
             };
             set_text(self.settings_status, status);
-        }
-    }
-
-    unsafe fn run_command(&self) {
-        unsafe {
-            let mut input = [0; INPUT_LIMIT + 1];
-            let len = GetWindowTextW(self.input, &mut input) as usize;
-            let command = String::from_utf16_lossy(&input[..len]);
-            if command.trim().is_empty() {
-                set_text(self.result, "Enter a command first, or click Speak.");
-                let _ = SetFocus(Some(self.input));
-                return;
-            }
-            let outcome = shell::run_demo(&command, |prompt| confirm(self.command, prompt));
-            set_text(self.result, &shell::step_status(&command, outcome));
-            let _ = SetFocus(Some(self.input));
-            SendMessageW(self.input, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
-        }
-    }
-
-    unsafe fn toggle_command_voice(&self) {
-        unsafe {
-            if *self.command_listening.borrow() {
-                self.voice_release.borrow().store(true, Ordering::Relaxed);
-                return;
-            }
-            self.refresh_voice_status();
-            let ready_paths = match &self.wizard.borrow().voice_status {
-                VoiceInstallStatus::Ready(paths) => Some(paths.clone()),
-                _ => None,
-            };
-            let Some(paths) = ready_paths else {
-                self.open_wizard(Some(WizardStep::VoiceModel));
-                return;
-            };
-            let mic_status = probe_microphone();
-            if !mic_status.is_ready() {
-                set_text(
-                    self.result,
-                    &format!("{} Open Setup guide to fix.", mic_status.summary()),
-                );
-                return;
-            }
-            *self.command_listening.borrow_mut() = true;
-            self.refresh_command_voice_button();
-            set_text(
-                self.result,
-                "Starting voice engine... Wait for Listening before speaking.",
-            );
-            let release = Arc::new(AtomicBool::new(false));
-            let cancel = Arc::new(AtomicBool::new(false));
-            *self.voice_release.borrow_mut() = Arc::clone(&release);
-            *self.voice_cancel.borrow_mut() = Arc::clone(&cancel);
-            let tx = self.worker_tx.clone();
-            let notify_hwnd = self.command.0 as usize;
-            thread::spawn(move || {
-                let outcome = listen_until_released(
-                    &paths.dll,
-                    &paths.model,
-                    &release,
-                    &cancel,
-                    || {
-                        let _ = tx.send(WorkerEvent::CommandStarted);
-                        post_worker_event(notify_hwnd);
-                    },
-                    |partial| {
-                        let _ = tx.send(WorkerEvent::CommandPartial(partial.to_string()));
-                        post_worker_event(notify_hwnd);
-                    },
-                );
-                let _ = tx.send(WorkerEvent::CommandFinished(outcome));
-                post_worker_event(notify_hwnd);
-            });
         }
     }
 
@@ -1155,19 +1218,6 @@ impl App {
         self.wizard.borrow_mut().voice_status = status;
     }
 
-    unsafe fn refresh_command_voice_button(&self) {
-        unsafe {
-            let label = if *self.command_listening.borrow() {
-                "&Stop && run"
-            } else if self.wizard.borrow().voice_ready() {
-                "&Speak"
-            } else {
-                "&Set up voice"
-            };
-            set_text(self.speak, label);
-        }
-    }
-
     unsafe fn drain_worker_events(&self) {
         unsafe {
             let mut wizard_dirty = false;
@@ -1191,7 +1241,6 @@ impl App {
                                 }
                             }
                         }
-                        self.refresh_command_voice_button();
                         wizard_dirty = true;
                     }
                     WorkerEvent::MicLevel(level) => {
@@ -1233,9 +1282,7 @@ impl App {
                     WorkerEvent::PracticeFinished(result) => {
                         let next_state = match result {
                             Ok(Some(transcript)) => {
-                                let outcome = shell::run_demo(&transcript, |prompt| {
-                                    confirm(self.wizard_ui.window, prompt)
-                                });
+                                let outcome = run_practice_demo(&transcript);
                                 if outcome == StepOutcome::Completed(Verification::Verified) {
                                     PracticeState::Succeeded { transcript }
                                 } else {
@@ -1249,42 +1296,6 @@ impl App {
                         };
                         self.wizard.borrow_mut().practice = next_state;
                         wizard_dirty = true;
-                    }
-                    WorkerEvent::CommandStarted => {
-                        set_text(
-                            self.result,
-                            "Listening... Say a command (e.g. \"click save\"), then click Stop & run.",
-                        );
-                    }
-                    WorkerEvent::CommandPartial(partial) => {
-                        if partial.is_empty() {
-                            set_text(
-                                self.result,
-                                "Listening... Say a command, then click Stop & run.",
-                            );
-                        } else {
-                            set_text(self.result, &format!("Listening... Hearing: \"{partial}\""));
-                        }
-                    }
-                    WorkerEvent::CommandFinished(result) => {
-                        *self.command_listening.borrow_mut() = false;
-                        self.refresh_command_voice_button();
-                        match result {
-                            Ok(Some(transcript)) => {
-                                set_text(self.input, &transcript);
-                                let outcome = shell::run_demo(&transcript, |prompt| {
-                                    confirm(self.command, prompt)
-                                });
-                                set_text(self.result, &shell::step_status(&transcript, outcome));
-                            }
-                            Ok(None) => {
-                                set_text(
-                                    self.result,
-                                    "No speech heard. Hold Ctrl+Alt+Space or click Speak to try again.",
-                                );
-                            }
-                            Err(message) => set_text(self.result, &message),
-                        }
                     }
                 }
             }
@@ -1373,6 +1384,39 @@ impl App {
             }
         }
     }
+}
+
+fn run_practice_demo(transcript: &str) -> StepOutcome {
+    let snapshot = Snapshot {
+        version: 1,
+        quality: TreeQuality::Usable,
+        elements: vec![
+            Element {
+                reference: ElementRef { snapshot: 1, id: 1 },
+                role: Role::Button,
+                name: "Save".into(),
+            },
+            Element {
+                reference: ElementRef { snapshot: 1, id: 2 },
+                role: Role::Button,
+                name: "Cancel".into(),
+            },
+        ],
+    };
+    let mut reader = FixtureUi::new(snapshot.clone(), []);
+    let mut events = FixtureUi::new(snapshot.clone(), []);
+    let mut actions = FixtureExecutor::new(snapshot, events.event_sink());
+    shell::execute_command(
+        &mut reader,
+        &mut events,
+        &mut actions,
+        transcript,
+        true,
+        None,
+        None,
+        Duration::from_millis(200),
+    )
+    .outcome
 }
 
 impl Drop for App {
@@ -1630,7 +1674,7 @@ unsafe fn show(window: HWND, focus: HWND) {
     }
 }
 
-unsafe fn confirm(owner: HWND, prompt: Confirmation<'_>) -> bool {
+unsafe fn confirm(owner: HWND, window_title: &str, prompt: &ConfirmationDetail) -> bool {
     unsafe {
         let operation = match prompt.operation {
             Operation::Invoke => "Activate",
@@ -1640,7 +1684,7 @@ unsafe fn confirm(owner: HWND, prompt: Confirmation<'_>) -> bool {
             Operation::Scroll { .. } => "Scroll",
         };
         let message = wide(&format!(
-            "{operation} “{}”?\r\n\r\nSafety category: {:?}. This is a simulation; no desktop changes will be made.",
+            "{operation} “{}” in “{window_title}”?\r\n\r\nSafety category: {:?}. This will act on the live window.",
             prompt.target, prompt.impact
         ));
         MessageBoxW(
