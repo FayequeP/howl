@@ -241,6 +241,35 @@ fn voice_demo_checks_the_audit_log_before_starting_voice_input() {
     assert!(stderr.starts_with("Demo blocked:"), "{stderr}");
 }
 
+#[cfg(windows)]
+#[test]
+fn sherpa_voice_setup_failure_points_to_a_working_typed_command() {
+    let dir = TestDirectory::new("sherpa-typed-fallback");
+    let zipline = env!("CARGO_BIN_EXE_zipline");
+    let output = Command::new(zipline)
+        .arg("--voice-sherpa")
+        .current_dir(&dir.0)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("expected a runtime DLL and a model directory"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("zipline click save"), "{stderr}");
+
+    let typed = Command::new(zipline)
+        .args(["click", "save"])
+        .current_dir(&dir.0)
+        .output()
+        .unwrap();
+    assert!(typed.status.success());
+    let stdout = String::from_utf8(typed.stdout).unwrap();
+    assert!(stdout.starts_with("Verified: invoked Save"), "{stdout}");
+}
+
 #[test]
 fn unrelated_event_does_not_verify_the_action() {
     let snapshot = save_snapshot();

@@ -17,7 +17,7 @@ use zipline::{
 #[cfg(windows)]
 use zipline::{
     commands::contract::{CommandResolver, Resolution},
-    voice::windows::listen_once,
+    voice::windows::{Vosk, Zipformer, listen_once},
 };
 
 fn main() -> ExitCode {
@@ -25,7 +25,10 @@ fn main() -> ExitCode {
     if args.is_empty() {
         println!("Usage: zipline click save");
         #[cfg(windows)]
-        println!("       zipline --voice <libvosk.dll> <model-directory>");
+        {
+            println!("       zipline --voice <libvosk.dll> <model-directory>");
+            println!("       zipline --voice-sherpa <sherpa-onnx-c-api.dll> <model-directory>");
+        }
         return ExitCode::SUCCESS;
     }
 
@@ -47,12 +50,13 @@ fn main() -> ExitCode {
         }],
     };
     #[cfg(windows)]
-    let input = if args[0] == "--voice" {
-        match voice_command(&args[1..], &snapshot) {
+    let input = if matches!(args[0].as_str(), "--voice" | "--voice-sherpa") {
+        match voice_command(&args, &snapshot) {
             Ok(Some(command)) => command,
             Ok(None) => return ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("Voice input: {error}");
+                eprintln!("Use the typed command bar or run `zipline click save` without voice.");
                 return ExitCode::FAILURE;
             }
         }
@@ -83,12 +87,18 @@ fn main() -> ExitCode {
 
 #[cfg(windows)]
 fn voice_command(args: &[String], snapshot: &Snapshot) -> Result<Option<String>, Box<dyn Error>> {
-    let [dll, model] = args else {
-        return Err("usage: zipline --voice <libvosk.dll> <model-directory>".into());
+    let [mode, dll, model] = args else {
+        return Err("expected a runtime DLL and a model directory (see `zipline` usage)".into());
     };
-    listen_once(Path::new(dll), Path::new(model), |partial| {
+    let (dll, model) = (Path::new(dll), Path::new(model));
+    let on_partial = |partial: &str| {
         if matches!(Grammar.resolve(partial, snapshot), Resolution::Action(_)) {
             eprintln!("Planning a possible command; awaiting final transcript.");
         }
-    })
+    };
+    if mode == "--voice-sherpa" {
+        listen_once(|| Zipformer::load(dll, model), on_partial)
+    } else {
+        listen_once(|| Vosk::load(dll, model), on_partial)
+    }
 }
