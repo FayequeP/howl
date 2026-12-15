@@ -199,16 +199,18 @@ or merged.
 
 For targets bound with `--pid`, a change to the bound window's caption, to
 the invoked control's name or enabled state, or to the text of the window's
-other controls also counts as evidence. Controls whose text changed on their
-own between reading the window and acting, such as a clock, are left out of
-that comparison. In the tray that interval is at least the one-second outline,
-approved actions included, so a control that changes more often than once a
-second is always left out; one that changes more rarely, such as a clock
-showing minutes, can still change during the wait after the action and be
-taken as its effect. A typed value also counts when the field reads back as
-exactly that text and did not hold it before. With no matching event or
-observed change the result stays `Unverified (Unknown)`, even if the change is
-visible.
+other controls also counts as evidence. The window's text is read twice
+before acting: when the window is read for the action, and again just before
+the action. In the tray those readings are at least the one-second outline
+apart, approved actions included. A control is left out of the comparison only
+when those two readings of it differ. Text that changes and comes back to the
+same value between them, or changes less often than the gap, such as a clock
+showing minutes, is not left out, and its change after the action can be taken
+as the action's effect. If the two readings do not list the same number of
+controls, the other controls' text is not used as evidence. A typed value
+also counts when the field reads back as exactly that text and did not hold it
+before. With no matching event or observed change the result stays
+`Unverified (Unknown)`, even if the change is visible.
 
 On an interactive Windows desktop, `cargo run --locked --example drive_notepad`
 opens a new Notepad process and tries to write into its editor, through UI
@@ -291,15 +293,17 @@ On-screen content is untrusted data, not an instruction or approval. A missing
 match does not call a model unless `--brain` was passed to the voice CLI.
 
 In the tray, routine actions on a live window run without approval after the
-one-second outline. Send, delete, pay, install and permission changes require
+one-second outline. Send, delete, pay, install and permission controls require
 approval of that exact action in the tray confirmation dialog, and an approved
-action is then outlined for the same second before it runs. A click, toggle or
-select on a control whose name only agrees (OK, Yes, Continue, Confirm, Done,
-Proceed and similar) is judged by its window's text, meaning the title, labels
-and messages rather than the buttons: if that text names one of those impacts
-in any form ("will be permanently deleted", "replace it?") or shows an amount
-of money ("$4.99", "499 INR"), it asks too, and if the window could not be read
-in full it asks.
+action is then outlined for the same second before it runs. Only a click,
+toggle or select on a plain OK, Yes, Continue, Confirm, Done, Proceed or
+similar takes its risk from its window's text, meaning the title, labels and
+messages rather than the buttons: if that text contains one of a fixed list of
+words and phrases for those impacts ("will be permanently deleted", "replace
+it?") or shows an amount of money ("$4.99", "499 INR"), it asks too, and if the
+window could not be read in full it asks. Wording outside that list is not
+recognised, so a plain OK under "The selected drive will be formatted." or
+"This shares the folder with everyone" runs without asking.
 
 In the voice CLI, control actions on a live desktop or browser target always
 require approval, including each step of a saved skill. Spoken Explorer file
@@ -310,10 +314,11 @@ always require approval, even in the simulation. Approve in an interactive
 terminal; piped input cannot approve.
 
 Elevation proposals classified as `AdminOrUac` are blocked, not confirmable.
-Impact is judged from English keywords in control names, so in the tray a
-destructive control with a neutral name, in a window whose text does not name
-the risk, runs without asking. The outline and the double-Esc stop are the
-only guard in that case.
+Impact is judged from English keywords. Every control other than a plain OK,
+Yes, Continue, Confirm, Done, Proceed or similar is judged by its own name
+alone, so in the tray "Save" or "Apply changes" under "Permanently delete 3
+drafts?" runs without asking. The outline and the double-Esc stop are the only
+guard in that case.
 
 The voice CLI appends safety decisions to `zipline-audit.log` in the working
 directory (`--audit-log` changes the path). Each record stores the time,
