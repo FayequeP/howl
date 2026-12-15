@@ -223,6 +223,15 @@ On-screen content is untrusted data, not an instruction or approval. A missing
 match does not call a planning model. Future cloud providers must be opt-in with
 a privacy warning and minimized, redacted inputs. Local CPU planning models are
 optional, not part of the 4 GB baseline.
+
+With Windows Explorer open to a filesystem folder, use the desktop voice target and say
+`create folder Receipts`, `rename Invoice to Invoice 2026`, or
+`move Invoice to Archive`. Move destinations are existing subfolders of the
+current Explorer folder. Use the full filename if a name without an extension
+matches more than one file. Replacing an existing file requires interactive
+confirmation and cannot be undone in Explorer. Existing destination folders
+are not replaced or merged.
+
 Optional ChatGPT plan usage and BYOK are future brain adapters, not prerequisites.
 The fixture benchmark does not validate the plan's desktop latency, memory,
 or minimum-spec targets.

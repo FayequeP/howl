@@ -9,6 +9,14 @@ pub enum Operation {
     Toggle,
     Select,
     Scroll { lines: i32 },
+    Explorer(ExplorerCommand),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExplorerCommand {
+    CreateFolder(String),
+    Rename { item: String, name: String },
+    Move { item: String, folder: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

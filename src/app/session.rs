@@ -3,7 +3,7 @@ use super::{
     driver::{DriverEvents, UiDriver, connect_target},
 };
 use crate::{
-    actions::contract::{Action, ActionError, Operation, Route},
+    actions::contract::{Action, ActionError, ExplorerCommand, Operation, Route},
     brain::{
         CredentialStore, ProviderBrain, ProviderConfig,
         contract::{Brain, BrainMode, DecisionContext},
@@ -161,6 +161,83 @@ impl AppSession {
         self.run_with_resolver(command, &Grammar, &before, io)
     }
 
+    fn run_explorer(
+        &mut self,
+        command: ExplorerCommand,
+        before: &Snapshot,
+        io: &mut dyn UserIo,
+    ) -> StepReport {
+        #[cfg(windows)]
+        {
+            use super::driver::ExplorerChange;
+
+            let result = self
+                .driver
+                .explorer_folder()
+                .ok_or(ActionError::Unavailable)
+                .and_then(|folder| ExplorerChange::prepare(folder, command.clone()));
+            let change = match result {
+                Ok(change) => change,
+                Err(error) => return StepReport::ActionFailed(error),
+            };
+            let operation = Operation::Explorer(command);
+            let target_name = change.destination.display().to_string();
+            let impact = if change.collision {
+                Impact::Delete
+            } else {
+                Impact::Routine
+            };
+            let proposal = Proposal {
+                action: Action {
+                    target: crate::uia::contract::ElementRef {
+                        snapshot: before.version,
+                        id: 0,
+                    },
+                    operation,
+                },
+                impact,
+            };
+            let description = describe_operation(&proposal.action.operation, &target_name);
+            match self.safety.assess(&proposal) {
+                Decision::Allow if !change.collision => {}
+                Decision::Allow | Decision::Block => return StepReport::Blocked,
+                Decision::Confirm(impact) => {
+                    self.show_hint(
+                        HintKind::ConfirmationRequired,
+                        "Confirm Explorer file operation.",
+                    );
+                    let replacement = if change.collision {
+                        " This replaces the existing file and cannot be undone in Explorer."
+                    } else {
+                        ""
+                    };
+                    if !io.confirm(&format!("Safety confirmation required ({impact:?}) to {description}.{replacement} Proceed?")).unwrap_or(false) {
+                        self.show_hint(HintKind::Result, "Action cancelled.");
+                        return StepReport::NeedsConfirmation(impact);
+                    }
+                }
+            }
+            let verification = match self.driver.execute_explorer(&change) {
+                Ok(true) => Verification::Verified,
+                Ok(false) => Verification::Unknown,
+                Err(error) => return StepReport::ActionFailed(error),
+            };
+            StepReport::Completed {
+                verification,
+                target_name,
+                operation: proposal.action.operation,
+                simulated: false,
+                recorded: false,
+                used_brain: false,
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (command, before, io);
+            StepReport::ActionFailed(ActionError::Unavailable)
+        }
+    }
+
     fn run_with_resolver(
         &mut self,
         command: &str,
@@ -289,7 +366,11 @@ impl AppSession {
         while !remaining.is_empty() {
             let before = self.driver.snapshot();
             let (clause, tail) = next_clause(remaining, &before);
-            let report = self.run_with_resolver(clause, &resolver, &before, io);
+            let report = if let Some(command) = crate::commands::explorer::parse_spoken(clause) {
+                self.run_explorer(command, &before, io)
+            } else {
+                self.run_with_resolver(clause, &resolver, &before, io)
+            };
             self.print_report(&report, io);
             if !is_verified(&report) {
                 return self.finish_one_shot(false);
@@ -1197,6 +1278,16 @@ fn expected_explorer_folder(folder: &std::path::Path, target: &str) -> Option<st
 fn describe_operation(operation: &Operation, target_name: &str) -> String {
     let target_name = sanitize_for_terminal(target_name);
     match operation {
+        Operation::Explorer(ExplorerCommand::CreateFolder(_)) => {
+            format!("create folder '{target_name}'")
+        }
+        Operation::Explorer(ExplorerCommand::Rename { item, .. }) => format!(
+            "rename '{}' to '{target_name}'",
+            sanitize_for_terminal(item)
+        ),
+        Operation::Explorer(ExplorerCommand::Move { item, .. }) => {
+            format!("move '{}' to '{target_name}'", sanitize_for_terminal(item))
+        }
         Operation::Invoke => format!("invoke '{target_name}'"),
         Operation::SetValue(value) if value.is_empty() => format!("clear '{target_name}'"),
         Operation::SetValue(_) => format!("set value in '{target_name}'"),
@@ -1232,6 +1323,13 @@ fn confirmation_value_preview(operation: &Operation) -> String {
 fn describe_past_tense(operation: &Operation, target_name: &str) -> String {
     let target_name = sanitize_for_terminal(target_name);
     match operation {
+        Operation::Explorer(ExplorerCommand::CreateFolder(_)) => {
+            format!("created folder {target_name}")
+        }
+        Operation::Explorer(ExplorerCommand::Rename { .. }) => {
+            format!("renamed item to {target_name}")
+        }
+        Operation::Explorer(ExplorerCommand::Move { .. }) => format!("moved item to {target_name}"),
         Operation::Invoke => format!("invoked {target_name}"),
         Operation::SetValue(value) if value.is_empty() => format!("cleared {target_name}"),
         Operation::SetValue(_) => format!("updated {target_name}"),

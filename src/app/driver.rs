@@ -2,7 +2,7 @@ use super::{cli::TargetSpec, session::sanitize_for_terminal};
 use crate::{
     actions::{
         FixtureExecutor,
-        contract::{Action, ActionError, ActionExecutor, Receipt, Route},
+        contract::{Action, ActionError, ActionExecutor, ExplorerCommand, Receipt, Route},
     },
     browser::{
         CdpBrowser, CdpConfig,
@@ -40,6 +40,10 @@ pub trait UiDriver {
         None
     }
 
+    fn execute_explorer(&mut self, _change: &ExplorerChange) -> Result<bool, ActionError> {
+        Err(ActionError::Unavailable)
+    }
+
     fn navigate(&mut self, _url: &str) -> Result<String, String> {
         Err("navigation is only supported on browser targets".into())
     }
@@ -50,6 +54,100 @@ pub trait UiDriver {
 
     fn screenshot_png(&mut self) -> Result<Vec<u8>, String> {
         Err("screenshots are only supported on browser targets".into())
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
+pub struct ExplorerChange {
+    pub(crate) directory: std::path::PathBuf,
+    pub(crate) command: ExplorerCommand,
+    pub(crate) source: Option<std::path::PathBuf>,
+    pub(crate) destination: std::path::PathBuf,
+    pub(crate) collision: bool,
+}
+
+#[cfg(windows)]
+impl ExplorerChange {
+    pub(crate) fn prepare(
+        directory: std::path::PathBuf,
+        command: ExplorerCommand,
+    ) -> Result<Self, ActionError> {
+        use std::{fs, io::ErrorKind, os::windows::fs::MetadataExt};
+
+        let read = |path: &std::path::Path| match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_attributes() & 0x400 == 0 => Ok(Some(metadata)),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            _ => Err(ActionError::Unavailable),
+        };
+        let item_path = |name: &str| -> Result<_, ActionError> {
+            let direct = directory.join(name);
+            if read(&direct)?.is_some() {
+                return Ok(direct);
+            }
+            let mut found = None;
+            for entry in fs::read_dir(&directory).map_err(|_| ActionError::Unavailable)? {
+                let path = entry.map_err(|_| ActionError::Unavailable)?.path();
+                if path
+                    .file_stem()
+                    .is_some_and(|stem| stem.to_string_lossy().eq_ignore_ascii_case(name))
+                    && read(&path)?.is_some_and(|metadata| metadata.is_file())
+                    && found.replace(path).is_some()
+                {
+                    return Err(ActionError::Unavailable);
+                }
+            }
+            found.ok_or(ActionError::Unavailable)
+        };
+        if !read(&directory)?.is_some_and(|metadata| metadata.is_dir()) {
+            return Err(ActionError::Unavailable);
+        }
+        let (source, destination) = match &command {
+            ExplorerCommand::CreateFolder(name) => (None, directory.join(name)),
+            ExplorerCommand::Rename { item, name } => {
+                let source = item_path(item)?;
+                let mut destination = directory.join(name);
+                if source.is_file()
+                    && destination.extension().is_none()
+                    && let Some(extension) = source.extension()
+                {
+                    destination.set_extension(extension);
+                }
+                (Some(source), destination)
+            }
+            ExplorerCommand::Move { item, folder } => {
+                let source = item_path(item)?;
+                let folder = directory.join(folder);
+                if !read(&folder)?.is_some_and(|metadata| metadata.is_dir()) || source == folder {
+                    return Err(ActionError::Unavailable);
+                }
+                let destination = folder.join(source.file_name().ok_or(ActionError::Unavailable)?);
+                (Some(source), destination)
+            }
+        };
+        let existing = read(&destination)?;
+        if source.as_ref().is_some_and(|source| {
+            source
+                .as_os_str()
+                .eq_ignore_ascii_case(destination.as_os_str())
+        }) || (source.is_none() && existing.is_some())
+            || (existing.is_some()
+                && source.as_ref().is_some_and(|source| {
+                    !source.is_file()
+                        || existing
+                            .as_ref()
+                            .is_some_and(|metadata| !metadata.is_file())
+                }))
+        {
+            return Err(ActionError::Unavailable);
+        }
+        Ok(Self {
+            directory,
+            command,
+            source,
+            destination,
+            collision: existing.is_some(),
+        })
     }
 }
 
