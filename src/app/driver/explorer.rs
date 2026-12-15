@@ -181,29 +181,6 @@ pub(super) fn file_identity(path: &Path) -> Result<FileIdentity, ActionError> {
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn identity_does_not_require_read_access_to_file_contents() {
-        let path =
-            std::env::temp_dir().join(format!("zipline-file-identity-{}", std::process::id()));
-        let writer = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .share_mode(0)
-            .open(&path)
-            .unwrap();
-        let cannot_read = fs::File::open(&path).is_err();
-        let identity = file_identity(&path);
-        drop(writer);
-        fs::remove_file(path).unwrap();
-        assert!(cannot_read);
-        assert!(identity.is_ok());
-    }
-}
-
 #[allow(unsafe_code)]
 fn replace_file(source: &Path, destination: &Path) -> Result<(), ActionError> {
     let (source, destination) = (wide(source.as_os_str()), wide(destination.as_os_str()));
@@ -298,4 +275,27 @@ fn folder(window: HWND) -> Option<PathBuf> {
         }
     }
     path
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_does_not_require_read_access_to_file_contents() {
+        let path =
+            std::env::temp_dir().join(format!("zipline-file-identity-{}", std::process::id()));
+        let writer = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        let cannot_read = fs::File::open(&path).is_err();
+        let identity = file_identity(&path);
+        drop(writer);
+        fs::remove_file(path).unwrap();
+        assert!(cannot_read);
+        assert!(identity.is_ok());
+    }
 }
