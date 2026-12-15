@@ -267,6 +267,8 @@ struct App {
     hide_hint_at: Option<Instant>,
     target: Option<TargetWindow>,
     pending_clarification: Option<(isize, PendingClarification)>,
+    /// The window where the planner's model asked a question, and when.
+    task_question: Option<(isize, Instant)>,
     /// The request whose updates are shown. Updates from any other request are dropped.
     active_request: u64,
     last_request: u64,
@@ -617,6 +619,7 @@ impl App {
                 hide_hint_at: None,
                 target: None,
                 pending_clarification: None,
+                task_question: None,
                 active_request: 0,
                 last_request: 0,
                 shortcut_pressed_at: None,
@@ -758,6 +761,7 @@ impl App {
         let pending = target
             .as_ref()
             .and_then(|target| self.pending_for(target.hwnd));
+        let answer = planner_answer(self.task_question.take(), target.as_ref());
         let timer = unsafe { SetTimer(Some(self.command), VOICE_TIMER, 15, None) } != 0;
         timer
             && self.voice.as_ref().is_some_and(|worker| {
@@ -765,6 +769,7 @@ impl App {
                     id: self.active_request,
                     target,
                     pending,
+                    answer,
                     job,
                 })
             })
@@ -851,6 +856,7 @@ impl App {
     }
 
     fn close_typing(&mut self) {
+        self.task_question = None;
         if self.voice_status == Status::Typing && self.voice_status.update(Event::Dismissed) {
             self.render_voice_status();
         }
@@ -1002,6 +1008,15 @@ impl App {
         self.wolf = None;
         unsafe { set_text(self.result, &finished.detail) };
         self.hint_target = finished.bounds.map(target_rect);
+        self.task_question = finished
+            .question
+            .then(|| {
+                finished
+                    .target
+                    .as_ref()
+                    .map(|window| (window.hwnd, Instant::now()))
+            })
+            .flatten();
         remember_finished(
             &mut self.target,
             &mut self.pending_clarification,
@@ -1084,6 +1099,7 @@ impl App {
     /// The stop key: cancel what is listening or running. A command that is already
     /// working reports back what it had done, so the result shown stays true.
     fn stop_command(&mut self) {
+        self.task_question = None;
         if self.voice_status.is_active() {
             self.safety.stopping();
             self.controls.log.record(Entry::note("stopped by you"));
@@ -2345,6 +2361,13 @@ fn remember_finished(
     *pending = clarification
         .zip(ended_in)
         .map(|(clarification, window)| (window.hwnd, clarification));
+}
+
+/// Whether a request to `target` answers the planner's open question.
+fn planner_answer(question: Option<(isize, Instant)>, target: Option<&TargetWindow>) -> bool {
+    question.zip(target).is_some_and(|((hwnd, at), target)| {
+        hwnd == target.hwnd && at.elapsed() < planner::ANSWER_WINDOW
+    })
 }
 
 fn pending_for(

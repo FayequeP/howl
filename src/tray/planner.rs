@@ -5,9 +5,16 @@
 //! a model can add a question but never remove one.
 
 use crate::shell::{self, Presenter, Preview, StepResult};
-use std::{cell::RefCell, collections::HashMap, time::Duration};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 use zipline::{
-    actions::contract::{Action as UiAction, Operation, Route},
+    actions::{
+        contract::{Action as UiAction, Operation, Route},
+        desktop::Chord,
+    },
     brain::models::{ModelFailure, ModelSettings},
     core::contract::{
         InstructionLoop, Operator, Planned, Report, Resolved, Scope, Settings, Step, StepOutcome,
@@ -21,6 +28,7 @@ use zipline::{
     safety::{
         FixedPolicy,
         contract::{Impact as ProductImpact, Proposal},
+        secret_field,
     },
     uia::contract::{ElementRef, Role, Snapshot, TreeQuality},
     verification::{EventVerifier, contract::Verification},
@@ -88,6 +96,13 @@ pub trait Desk {
     /// Press keys in the scope's window, wherever its focus is; `true` when a change
     /// was seen.
     fn press(&mut self, keys: &str) -> Result<bool, String>;
+    /// What identifies an element of the latest snapshot across snapshots (UI
+    /// Automation's runtime id), when it can be read.
+    fn identity(&mut self, element: ElementRef) -> Option<Vec<i32>>;
+    /// Whether an element of the latest snapshot is a password field.
+    fn is_password(&mut self, element: ElementRef) -> Option<bool>;
+    /// Whether the control with keyboard focus is a password field.
+    fn focused_is_password(&mut self) -> Option<bool>;
 }
 
 /// A question for the user before a step runs. Zipline builds it from the action and
@@ -131,40 +146,44 @@ pub struct People<'a> {
 enum Halt {
     Declined(String),
     Blocked(String),
+    Password,
 }
 
-/// Control ids that hold for the whole task: a control keeps its id while it stays in
-/// the same window, and an id is never given to another control. The loop's own
-/// element ids are positions in the tree, which shift when the window changes.
+/// Control ids for the whole task. An id is bound to the control's identity (UI
+/// Automation's runtime id), so it never moves to another control: when its control
+/// is gone the id is gone, and an action on it is refused. A control whose identity
+/// cannot be read gets a new id at every read, so no earlier id can reach it.
 #[derive(Default)]
 struct Ids {
-    window: u32,
-    known: HashMap<(u32, &'static str, String, usize), u32>,
+    known: HashMap<Vec<i32>, u32>,
     last: u32,
 }
 
 impl Ids {
-    fn assign(&mut self, snapshot: &Snapshot) -> Vec<(ElementRef, Control)> {
+    fn assign(
+        &mut self,
+        snapshot: &Snapshot,
+        identity: &mut dyn FnMut(ElementRef) -> Option<Vec<i32>>,
+    ) -> Vec<(ElementRef, Control)> {
         if snapshot.quality == TreeQuality::Unavailable {
             return Vec::new();
         }
-        let mut seen: HashMap<(&'static str, &str), usize> = HashMap::new();
         let mut rows = Vec::new();
         for element in &snapshot.elements {
-            let role = role_name(element.role);
-            let count = seen.entry((role, element.name.as_str())).or_default();
-            let key = (self.window, role, element.name.clone(), *count);
-            *count += 1;
             let last = &mut self.last;
-            let id = *self.known.entry(key).or_insert_with(|| {
+            let mut fresh = || {
                 *last += 1;
                 *last
-            });
+            };
+            let id = match identity(element.reference) {
+                Some(key) => *self.known.entry(key).or_insert_with(fresh),
+                None => fresh(),
+            };
             rows.push((
                 element.reference,
                 Control {
                     id,
-                    role: role.into(),
+                    role: role_name(element.role).into(),
                     name: element.name.clone(),
                     value: String::new(),
                     enabled: true,
@@ -172,10 +191,6 @@ impl Ids {
             ));
         }
         rows
-    }
-
-    fn new_window(&mut self) {
-        self.window += 1;
     }
 }
 
@@ -245,7 +260,10 @@ impl State<'_, '_> {
         let scope = self.desk.scope();
         let snapshot = scope.snapshot();
         let window = scope.title().unwrap_or_default();
-        let rows = self.ids.assign(&snapshot);
+        let desk = &mut *self.desk;
+        let rows = self
+            .ids
+            .assign(&snapshot, &mut |element| desk.identity(element));
         self.version += 1;
         let refs = rows
             .iter()
@@ -293,7 +311,6 @@ impl State<'_, '_> {
                 }
                 match self.desk.open(app) {
                     Ok(seen) => {
-                        self.ids.new_window();
                         self.seen = seen.then(|| format!("{app} is open"));
                         Execution::Performed
                     }
@@ -309,6 +326,14 @@ impl State<'_, '_> {
                 control: None,
                 keys,
             } => {
+                let Ok(chord) = keys.parse::<Chord>() else {
+                    return Execution::Failed(format!("Zipline cannot press {keys}"));
+                };
+                let focused = self.desk.focused_is_password();
+                if secret_field::check_chord_into_focus(&chord, focused).is_err() {
+                    self.halt = Some(Halt::Password);
+                    return Execution::Failed(secret_field::PASSWORD_REFUSAL.into());
+                }
                 if !self.show(format!("Pressing {keys}")) {
                     return Execution::Failed(STOPPED_BY_USER.into());
                 }
@@ -351,24 +376,22 @@ impl State<'_, '_> {
             Op::Toggle { .. } => (target, Operation::Toggle),
             Op::Scroll { lines, .. } => (target, Operation::Scroll { lines: *lines }),
             Op::Select { option, .. } => {
-                let mut options = read
-                    .snapshot
-                    .elements
-                    .iter()
-                    .filter(|element| element.name.trim().eq_ignore_ascii_case(option.trim()));
-                match (options.next(), options.next()) {
-                    (Some(element), None) => (element.reference, Operation::Select),
-                    _ => {
-                        return Execution::Failed(format!(
-                            "the option \"{option}\" is not on screen exactly once; open the list first"
-                        ));
-                    }
+                let named = table.control(control).map(|row| row.name.trim());
+                if !named.is_some_and(|name| name.eq_ignore_ascii_case(option.trim())) {
+                    return Execution::Failed(format!(
+                        "select acts only on the list item itself: open the list, then select the control named \"{option}\""
+                    ));
                 }
+                (target, Operation::Select)
             }
             Op::Open { .. } | Op::Press { .. } => {
                 return Execution::Failed("not a control action".into());
             }
         };
+        if secret_field::check_secret_field(self.desk.is_password(target), &operation).is_err() {
+            self.halt = Some(Halt::Password);
+            return Execution::Failed(secret_field::PASSWORD_REFUSAL.into());
+        }
         let proposal = Proposal {
             action: UiAction { target, operation },
             impact: product_impact(safety::classify(action, table)),
@@ -410,9 +433,6 @@ impl State<'_, '_> {
     }
 
     fn outcome(&mut self, report: Report) -> Execution {
-        if report.dialog.is_some() {
-            self.ids.new_window();
-        }
         let name = report
             .target
             .as_ref()
@@ -512,15 +532,13 @@ impl Observer for Bridge<'_, '_, '_> {
         self.0.borrow_mut().snapshot()
     }
 
-    fn evidence(&mut self, _action: &Action, before: &Table) -> Evidence {
-        let mut state = self.0.borrow_mut();
-        if let Some(seen) = state.seen.take() {
-            return Evidence::Changed(seen);
-        }
-        if state.snapshot().fingerprint() != before.fingerprint() {
-            Evidence::Changed("the window changed".into())
-        } else {
-            Evidence::NoChange
+    fn evidence(&mut self, _action: &Action, _before: &Table) -> Evidence {
+        // Only the change the action should cause counts: an event from the acted
+        // control, a dialog it opened, or a window it opened. Anything else on the
+        // screen, such as a clock, is no proof.
+        match self.0.borrow_mut().seen.take() {
+            Some(seen) => Evidence::Changed(seen),
+            None => Evidence::NoChange,
         }
     }
 }
@@ -548,6 +566,29 @@ impl Inbox for Bridge<'_, '_, '_> {
     fn stopped(&mut self) -> bool {
         let state = self.0.borrow();
         state.stopped() || state.halt.is_some()
+    }
+}
+
+/// How long a model's question waits for its answer.
+pub const ANSWER_WINDOW: Duration = Duration::from_secs(300);
+
+/// A task waiting for the answer to the model's question. Only the next request to
+/// the same window, sent as the answer while the question is still open, continues
+/// it; any other request drops it.
+#[derive(Default)]
+pub struct Asked {
+    waiting: Option<(isize, Instant, Task)>,
+}
+
+impl Asked {
+    pub fn keep(&mut self, window: isize, task: Task, now: Instant) {
+        self.waiting = Some((window, now, task));
+    }
+
+    pub fn take(&mut self, window: isize, answer: bool, now: Instant) -> Option<Task> {
+        let (asked_in, at, task) = self.waiting.take()?;
+        (answer && asked_in == window && now.saturating_duration_since(at) < ANSWER_WINDOW)
+            .then_some(task)
     }
 }
 
@@ -623,6 +664,11 @@ fn ended(task: &Task, outcome: Outcome, halt: Option<Halt>, stopped: bool) -> En
             ),
             false,
         ),
+        (_, Some(Halt::Password)) => (
+            StepOutcome::Blocked,
+            format!("{} {progress}", secret_field::PASSWORD_REFUSAL),
+            false,
+        ),
         (_, Some(Halt::Declined(description)))
         | (Outcome::Declined(ApprovalRequest { description, .. }), None) => stop(format!(
             "Stopped: you declined to {}. {progress}",
@@ -694,40 +740,75 @@ mod tests {
     type Log = Rc<RefCell<Vec<String>>>;
 
     /// A window that changes what it is told to and reports each change as an event.
+    /// Its element references are positions in the latest read, as UI Automation's are;
+    /// each control also has an identity that stays with it.
     struct Window {
         title: String,
-        controls: Vec<(Role, &'static str)>,
+        /// Identity, role and name of each control, in tree order.
+        controls: Vec<(i32, Role, String)>,
+        version: u64,
         pending: Vec<UiEvent>,
         log: Log,
+        /// Report no event for any action.
+        silent: bool,
+        /// A label that changes at every read, like a clock.
+        clock: Option<u32>,
+        /// Remove the first control after the first action.
+        remove_first_after_action: bool,
     }
 
     impl Window {
         fn new(title: &str, controls: &[(Role, &'static str)], log: &Log) -> Self {
+            let base = title.len() as i32 * 100;
             Self {
                 title: title.into(),
-                controls: controls.to_vec(),
+                controls: controls
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (role, name))| (base + index as i32, *role, (*name).into()))
+                    .collect(),
+                version: 0,
                 pending: Vec::new(),
                 log: log.clone(),
+                silent: false,
+                clock: None,
+                remove_first_after_action: false,
             }
+        }
+
+        fn at(&self, reference: ElementRef) -> Option<&(i32, Role, String)> {
+            if reference.snapshot != self.version {
+                return None;
+            }
+            self.controls.get(reference.id as usize - 1)
         }
     }
 
     impl UiReader for Window {
         fn snapshot(&mut self) -> Snapshot {
+            self.version += 1;
+            if let Some(tick) = &mut self.clock {
+                *tick += 1;
+                let label = format!("12:{tick:02}");
+                match self.controls.iter_mut().find(|(id, ..)| *id == -1) {
+                    Some(control) => control.2 = label,
+                    None => self.controls.push((-1, Role::Other, label)),
+                }
+            }
             Snapshot {
-                version: 7,
+                version: self.version,
                 quality: TreeQuality::Usable,
                 elements: self
                     .controls
                     .iter()
                     .enumerate()
-                    .map(|(index, (role, name))| Element {
+                    .map(|(index, (_, role, name))| Element {
                         reference: ElementRef {
-                            snapshot: 7,
+                            snapshot: self.version,
                             id: index as u64 + 1,
                         },
                         role: *role,
-                        name: (*name).into(),
+                        name: name.clone(),
                     })
                     .collect(),
             }
@@ -746,10 +827,10 @@ mod tests {
 
     impl Scope for Window {
         fn execute(&mut self, action: &UiAction, _route: Route) -> Result<Receipt, ActionError> {
-            let (_, name) = self
-                .controls
-                .get(action.target.id as usize - 1)
-                .ok_or(ActionError::StaleTarget)?;
+            let (_, _, name) = self
+                .at(action.target)
+                .ok_or(ActionError::StaleTarget)?
+                .clone();
             let (verb, kind) = match &action.operation {
                 Operation::Invoke => ("click".to_owned(), ChangeKind::Invoked),
                 Operation::SetValue(text) => {
@@ -758,11 +839,16 @@ mod tests {
                 other => (format!("{other:?}"), ChangeKind::StateChanged),
             };
             self.log.borrow_mut().push(format!("{verb} {name}"));
+            if std::mem::take(&mut self.remove_first_after_action) {
+                self.controls.remove(0);
+            }
             let expected = UiEvent {
                 source: action.target,
                 kind,
             };
-            self.pending.push(expected);
+            if !self.silent {
+                self.pending.push(expected);
+            }
             Ok(Receipt { expected })
         }
 
@@ -775,6 +861,13 @@ mod tests {
         windows: Vec<Window>,
         current: usize,
         log: Log,
+        focused_password: bool,
+    }
+
+    impl FakeDesk {
+        fn window(&self) -> &Window {
+            &self.windows[self.current]
+        }
     }
 
     impl Desk for FakeDesk {
@@ -796,6 +889,20 @@ mod tests {
         fn press(&mut self, keys: &str) -> Result<bool, String> {
             self.log.borrow_mut().push(format!("press {keys}"));
             Ok(false)
+        }
+
+        fn identity(&mut self, element: ElementRef) -> Option<Vec<i32>> {
+            self.window().at(element).map(|(id, ..)| vec![*id])
+        }
+
+        fn is_password(&mut self, element: ElementRef) -> Option<bool> {
+            self.window()
+                .at(element)
+                .map(|(_, _, name)| name.contains("Password"))
+        }
+
+        fn focused_is_password(&mut self) -> Option<bool> {
+            Some(self.focused_password)
         }
     }
 
@@ -827,6 +934,7 @@ mod tests {
                 ],
                 current: 0,
                 log: log.clone(),
+                focused_password: false,
             };
             Self {
                 log,
@@ -1075,6 +1183,168 @@ mod tests {
         assert_eq!(rig.questions[0].reason, Impact::Delete.reason());
         assert!(rig.actions().is_empty());
         assert_eq!(ended.result.outcome, StepOutcome::Stopped);
+    }
+
+    #[test]
+    fn select_acts_only_on_the_judged_control_and_toggle_gets_the_click_rules() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Replace files",
+            &[
+                (Role::Other, "Colour"),
+                (Role::Button, "Yes to All"),
+                (Role::Checkbox, "Location"),
+            ],
+            &rig.log,
+        );
+        let mut first = model(&[&[
+            r#"{"step":1,"goal":"Colour is chosen"}"#,
+            r#"{"act":1,"step":1,"do":"select","control":1,"option":"Yes to All"}"#,
+        ]]);
+        let ended = rig.run(&mut task("pick a colour"), &mut first, true, usize::MAX);
+        assert!(rig.actions().is_empty(), "{:?}", rig.actions());
+        assert!(!ended.result.executed_any);
+
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new("Settings", &[(Role::Checkbox, "Location")], &rig.log);
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"Location is on"}"#,
+            r#"{"act":1,"step":1,"do":"toggle","control":1}"#,
+            r#"{"done":"Done."}"#,
+        ]]);
+        rig.run(&mut task("turn on location"), &mut model, false, usize::MAX);
+        assert_eq!(rig.questions.len(), 1);
+        assert_eq!(rig.questions[0].reason, Impact::Permissions.reason());
+        assert!(rig.actions().is_empty());
+    }
+
+    #[test]
+    fn a_model_cannot_type_or_paste_into_a_password_field() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Sign in",
+            &[(Role::Edit, "User name"), (Role::Edit, "Password")],
+            &rig.log,
+        );
+        let mut first = model(&[&[
+            r#"{"step":1,"goal":"The password is filled in"}"#,
+            r#"{"act":1,"step":1,"do":"type","control":2,"text":"hunter2"}"#,
+            r#"{"done":"Done."}"#,
+        ]]);
+        let ended = rig.run(&mut task("sign me in"), &mut first, true, usize::MAX);
+        assert!(rig.actions().is_empty());
+        assert!(rig.previews.is_empty(), "nothing is even outlined");
+        assert!(
+            ended
+                .result
+                .message
+                .starts_with(secret_field::PASSWORD_REFUSAL)
+        );
+
+        let mut rig = Rig::new();
+        rig.desk.focused_password = true;
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"The password is pasted"}"#,
+            r#"{"act":1,"step":1,"do":"press","keys":"ctrl+v"}"#,
+            r#"{"done":"Done."}"#,
+        ]]);
+        let ended = rig.run(&mut task("paste my password"), &mut model, true, usize::MAX);
+        assert!(rig.actions().is_empty(), "{:?}", rig.actions());
+        assert!(
+            ended
+                .result
+                .message
+                .starts_with(secret_field::PASSWORD_REFUSAL)
+        );
+    }
+
+    #[test]
+    fn a_clock_ticking_is_no_proof_that_an_action_worked() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0].silent = true;
+        rig.desk.windows[0].clock = Some(0);
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"Name is Asha"}"#,
+            r#"{"act":1,"step":1,"do":"type","control":1,"text":"Asha"}"#,
+            r#"{"done":"Filled in the name."}"#,
+        ]]);
+        let mut task = task("fill in my name");
+        let ended = rig.run(&mut task, &mut model, true, usize::MAX);
+        assert_eq!(rig.actions(), ["type \"Asha\" into Name"]);
+        assert_eq!(task.queue().steps()[0].state, StepState::Unverified);
+        assert_ne!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+    }
+
+    #[test]
+    fn an_id_never_moves_to_another_control() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Two names",
+            &[
+                (Role::Edit, "Name"),
+                (Role::Edit, "Name"),
+                (Role::Button, "Remove first"),
+            ],
+            &rig.log,
+        );
+        rig.desk.windows[0].remove_first_after_action = true;
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"The first row is removed"}"#,
+            r#"{"act":1,"step":1,"do":"click","control":3}"#,
+            r#"{"step":2,"goal":"The first name is Asha"}"#,
+            r#"{"act":2,"step":2,"do":"type","control":1,"text":"Asha"}"#,
+            r#"{"done":"Done."}"#,
+        ]]);
+        let mut task = task("remove the first row then name it Asha");
+        rig.run(&mut task, &mut model, true, usize::MAX);
+        assert_eq!(rig.actions(), ["click Remove first"], "control 1 is gone");
+        assert!(matches!(
+            task.queue().act(2).map(|act| &act.state),
+            Some(ActState::Failed(problem)) if problem.contains("no longer on screen")
+        ));
+    }
+
+    #[test]
+    fn opening_a_system_program_asks_first() {
+        for app in ["logoff", "shutdown", "tsdiscon"] {
+            let mut rig = Rig::new();
+            let line = format!(r#"{{"act":1,"step":1,"do":"open","app":"{app}"}}"#);
+            let mut model = model(&[&[r#"{"step":1,"goal":"Done"}"#, &line]]);
+            rig.run(&mut task(app), &mut model, false, usize::MAX);
+            assert_eq!(rig.questions.len(), 1, "{app}");
+            assert!(rig.actions().is_empty(), "{app}");
+        }
+    }
+
+    #[test]
+    fn only_the_answer_in_the_same_window_continues_a_question() {
+        let now = Instant::now();
+        let mut asked = Asked::default();
+        asked.keep(7, task("fill in my email"), now);
+        assert!(asked.take(7, true, now).is_some());
+        assert!(asked.take(7, true, now).is_none(), "used once");
+
+        asked.keep(7, task("fill in my email"), now);
+        assert!(
+            asked.take(7, false, now).is_none(),
+            "a new instruction drops it"
+        );
+        assert!(asked.take(7, true, now).is_none());
+
+        asked.keep(7, task("fill in my email"), now);
+        assert!(
+            asked.take(8, true, now).is_none(),
+            "another window drops it"
+        );
+
+        asked.keep(7, task("fill in my email"), now);
+        assert!(
+            asked.take(7, true, now + ANSWER_WINDOW).is_none(),
+            "it expires"
+        );
     }
 
     struct Failing(ModelFailure);
@@ -1336,21 +1606,35 @@ mod tray {
                 Err(error) => Err(format!("could not press {keys}: {error}")),
             }
         }
+
+        fn identity(&mut self, element: ElementRef) -> Option<Vec<i32>> {
+            self.scope.runtime_id(element)
+        }
+
+        fn is_password(&mut self, element: ElementRef) -> Option<bool> {
+            self.scope.is_password(element)
+        }
+
+        fn focused_is_password(&mut self) -> Option<bool> {
+            self.scope.focused_is_password()
+        }
     }
 
     /// The tray's multi-step tasks. Kept on the worker thread between requests.
     #[derive(Default)]
     pub struct Tasks {
-        /// The window a model's question was asked in, and its task.
-        asked: Option<(isize, Task)>,
+        asked: Asked,
         /// The local model stays loaded between tasks.
         local: Option<LocalModel>,
     }
 
     impl Tasks {
-        /// Run a typed or spoken instruction: an answer to the model's question
-        /// continues its task; otherwise the fixed grammar runs it, and when the
-        /// grammar finds nothing to do and nothing ran, the planner takes over.
+        /// Run a typed or spoken instruction. The fixed grammar runs it first, so a
+        /// single command always runs as itself. When the grammar finds nothing to do
+        /// and nothing ran, the planner takes over: `answer` continues the task whose
+        /// question the user is answering in this window; otherwise a new task starts.
+        /// Returns the window the request ended in, its result, and whether the model
+        /// asked a question.
         #[allow(clippy::too_many_arguments)]
         pub fn run(
             &mut self,
@@ -1358,26 +1642,28 @@ mod tray {
             text: &str,
             spoken: bool,
             pending: Option<&PendingClarification>,
+            answer: bool,
             presenter: &mut dyn Presenter,
             ask: &mut dyn FnMut(&Question) -> bool,
             stopped: &dyn Fn() -> bool,
-        ) -> (TargetWindow, StepResult) {
-            if let Some((hwnd, mut task)) = self.asked.take()
-                && hwnd == target.hwnd
-                && pending.is_none()
-            {
-                task.instruct(text);
-                return self.plan(target, task, None, presenter, ask, stopped);
-            }
+        ) -> (TargetWindow, StepResult, bool) {
+            let waiting = self.asked.take(target.hwnd, answer, Instant::now());
             let (window, result) = live::run_on_window(target, text, spoken, pending, presenter);
             if result.outcome != StepOutcome::Unmatched
                 || result.executed_any
                 || pending.is_some()
                 || stopped()
             {
-                return (window, result);
+                return (window, result, false);
             }
-            self.plan(&window, task(text), Some(result), presenter, ask, stopped)
+            let (task, grammar) = match waiting {
+                Some(mut task) => {
+                    task.instruct(text);
+                    (task, None)
+                }
+                None => (task(text), Some(result)),
+            };
+            self.plan(&window, task, grammar, presenter, ask, stopped)
         }
 
         fn plan(
@@ -1388,7 +1674,7 @@ mod tray {
             presenter: &mut dyn Presenter,
             ask: &mut dyn FnMut(&Question) -> bool,
             stopped: &dyn Fn() -> bool,
-        ) -> (TargetWindow, StepResult) {
+        ) -> (TargetWindow, StepResult, bool) {
             let not_run = |message: String| {
                 let mut result = grammar.clone().unwrap_or_else(|| StepResult {
                     outcome: StepOutcome::Unmatched,
@@ -1400,7 +1686,7 @@ mod tray {
                     dialog: None,
                 });
                 result.message = format!("{} {message}", result.message).trim().to_owned();
-                (target.clone(), result)
+                (target.clone(), result, false)
             };
             let cloud =
                 SettingsFile::default_location().map_or(Ok(ModelSettings::Off), |file| file.load());
@@ -1463,9 +1749,9 @@ mod tray {
             );
             let window = desk.window();
             if ended.asked {
-                self.asked = Some((window.hwnd, task));
+                self.asked.keep(window.hwnd, task, Instant::now());
             }
-            (window, ended.result)
+            (window, ended.result, ended.asked)
         }
     }
 }

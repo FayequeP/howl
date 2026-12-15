@@ -53,6 +53,8 @@ pub(super) struct Request {
     pub id: u64,
     pub target: Option<TargetWindow>,
     pub pending: Option<PendingClarification>,
+    /// The instruction answers the planner's open question in this window.
+    pub answer: bool,
     pub job: Job,
 }
 
@@ -86,6 +88,8 @@ pub(super) struct Finished {
     pub voice_unavailable: bool,
     /// The wolf to show with the result, when the hint alone does not say.
     pub wolf: Option<WolfState>,
+    /// The planner's model asked the user a question in `target`.
+    pub question: bool,
 }
 
 impl Finished {
@@ -99,6 +103,7 @@ impl Finished {
             target,
             voice_unavailable: false,
             wolf: None,
+            question: false,
         }
     }
 
@@ -112,6 +117,14 @@ impl Finished {
             target: Some(target),
             voice_unavailable: false,
             wolf: None,
+            question: false,
+        }
+    }
+
+    fn from_task(target: TargetWindow, result: StepResult, question: bool) -> Self {
+        Self {
+            question,
+            ..Self::from_step(target, result)
         }
     }
 }
@@ -342,16 +355,17 @@ fn work(
                     None => match target {
                         Some(target) => {
                             journal.begin(Instant::now());
-                            let (target, result) = tasks.run(
+                            let (target, result, question) = tasks.run(
                                 &target,
                                 &text,
                                 false,
                                 request.pending.as_ref(),
+                                request.answer,
                                 &mut Recorder::new(&mut presenter, &mut journal),
                                 &mut ask,
                                 &stopped,
                             );
-                            Finished::from_step(target, result)
+                            Finished::from_task(target, result, question)
                         }
                         None => Finished::without_action(None, NO_TARGET),
                     },
@@ -419,16 +433,17 @@ fn work(
                         None => match target {
                             Some(target) => {
                                 journal.begin(Instant::now());
-                                let (target, result) = tasks.run(
+                                let (target, result, question) = tasks.run(
                                     &target,
                                     &text,
                                     true,
                                     request.pending.as_ref(),
+                                    request.answer,
                                     &mut Recorder::new(&mut presenter, &mut journal),
                                     &mut ask,
                                     &stopped,
                                 );
-                                Finished::from_step(target, result)
+                                Finished::from_task(target, result, question)
                             }
                             None => Finished::without_action(None, NO_TARGET),
                         },
