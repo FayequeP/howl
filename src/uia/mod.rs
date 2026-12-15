@@ -1,5 +1,11 @@
 pub mod contract;
 
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub(crate) mod native;
+#[cfg(windows)]
+pub use native::{NativeUi, NativeUiEvents};
+
 use contract::{Snapshot, TreeQuality, UiEvent, UiEvents, UiReader};
 use std::{cell::RefCell, collections::VecDeque, rc::Rc, time::Duration};
 
