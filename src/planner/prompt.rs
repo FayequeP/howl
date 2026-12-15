@@ -147,6 +147,7 @@ mod tests {
                     enabled: false,
                 },
             ],
+            focus: None,
         };
         let instructions = vec![
             "Fill this form".to_owned(),

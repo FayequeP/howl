@@ -135,13 +135,52 @@ fn by_words(text: &str) -> Impact {
     .map_or(Impact::Routine, |(_, impact)| impact)
 }
 
+/// Keys whose effect does not depend on the control they reach.
 fn by_keys(keys: &str) -> Impact {
-    let parts: Vec<&str> = keys.split('+').collect();
-    match parts.last() {
-        Some(&"enter") => Impact::Send,
-        Some(&"delete") => Impact::Delete,
+    match keys.rsplit('+').next() {
+        Some("enter") => Impact::Send,
+        Some("delete") => Impact::Delete,
         _ if keys == "alt+s" => Impact::Send,
+        _ if keys == "ctrl+d" => Impact::Delete,
         _ => Impact::Routine,
+    }
+}
+
+/// Keys that only move the focus, the caret or the selection.
+const NAVIGATION: &[&str] = &[
+    "tab", "up", "down", "left", "right", "home", "end", "pageup", "pagedown", "esc",
+];
+/// Shortcuts with the same effect wherever the focus is.
+const SHORTCUTS: &[&str] = &[
+    "ctrl+a", "ctrl+c", "ctrl+x", "ctrl+v", "ctrl+z", "ctrl+y", "ctrl+s",
+];
+const TEXT_ROLES: &[&str] = &["edit", "document"];
+
+/// A key press reaches `target`: the control the model named, else the
+/// focused control. A key that can activate or commit something asks when
+/// that control is unknown, and access-key and Windows chords always ask,
+/// because they can reach controls other than the focused one.
+fn press_impact(keys: &str, target: Option<&Control>) -> Impact {
+    let by_keys = by_keys(keys);
+    if by_keys.needs_approval() {
+        return by_keys;
+    }
+    let parts: Vec<&str> = keys.split('+').collect();
+    let (key, modifiers) = parts.split_last().expect("validated keys are not empty");
+    let plain_modifiers = modifiers.iter().all(|m| matches!(*m, "shift" | "ctrl"));
+    if (NAVIGATION.contains(key) && plain_modifiers)
+        || SHORTCUTS.contains(&keys)
+        || matches!(*key, "shift" | "ctrl")
+    {
+        return Impact::Routine;
+    }
+    if !plain_modifiers || matches!(*key, "alt" | "win") {
+        return Impact::Unknown;
+    }
+    match target {
+        None => Impact::Unknown,
+        Some(row) if TEXT_ROLES.contains(&row.role.to_lowercase().as_str()) => Impact::Routine,
+        Some(row) => by_words(&row.name),
     }
 }
 
@@ -152,8 +191,17 @@ fn first_sensitive(impacts: impl IntoIterator<Item = Impact>) -> Impact {
         .unwrap_or(Impact::Routine)
 }
 
-/// Classify an action against the control it targets. `target` is the row
-/// for `action.op.control()` in the current snapshot, if there is one.
+/// The row of the control an action reaches: the one it names, or for a key
+/// press without a control, the focused one.
+pub fn target<'a>(action: &Action, snapshot: &'a Snapshot) -> Option<&'a Control> {
+    match (&action.op, action.op.control()) {
+        (_, Some(id)) => snapshot.control(id),
+        (Op::Press { .. }, None) => snapshot.focused(),
+        _ => None,
+    }
+}
+
+/// Classify an action against the control it reaches, as `target` finds it.
 pub fn classify(action: &Action, target: Option<&Control>) -> Impact {
     if action.op.control().is_some() && target.is_none() {
         return Impact::Unknown;
@@ -164,7 +212,7 @@ pub fn classify(action: &Action, target: Option<&Control>) -> Impact {
         Op::Select { option, .. } => first_sensitive([name, by_words(option)]),
         Op::Type { text, .. } if text.contains(['\n', '\r']) => Impact::Send,
         Op::Type { .. } | Op::Scroll { .. } => Impact::Routine,
-        Op::Press { keys, .. } => first_sensitive([by_keys(keys), name]),
+        Op::Press { keys, .. } => press_impact(keys, target),
         Op::Open { app } => by_words(app),
     }
 }
@@ -205,7 +253,14 @@ pub fn describe(action: &Action, snapshot: &Snapshot) -> String {
         Op::Press {
             control: None,
             keys,
-        } => format!("Press {keys}"),
+        } => match snapshot.focused() {
+            Some(row) => format!(
+                "Press {keys} on the focused {} ({})",
+                quote(&row.name, 60),
+                row.role
+            ),
+            None => format!("Press {keys} where the focus is"),
+        },
         Op::Scroll { control: id, lines } => format!("Scroll {} by {lines} lines", control(*id)),
         Op::Open { app } => return format!("Open {}", quote(app, 60)),
     };
@@ -215,8 +270,7 @@ pub fn describe(action: &Action, snapshot: &Snapshot) -> String {
 /// The approval to ask for before `action` plays, if any. Trusted
 /// classification decides; the model's `confirm` can only add a request.
 pub fn approval_for(action: &Action, snapshot: &Snapshot) -> Option<ApprovalRequest> {
-    let target = action.op.control().and_then(|id| snapshot.control(id));
-    let impact = classify(action, target);
+    let impact = classify(action, target(action, snapshot));
     (impact.needs_approval() || action.confirm.is_some()).then(|| ApprovalRequest {
         act: action.id,
         step: action.step,
@@ -299,6 +353,46 @@ mod tests {
     }
 
     #[test]
+    fn a_key_press_is_judged_by_the_control_it_reaches() {
+        let send = control("Send");
+        let message = Control {
+            role: "edit".into(),
+            ..control("Message")
+        };
+        let press = |keys: &str| {
+            act(Op::Press {
+                control: None,
+                keys: keys.into(),
+            })
+        };
+        for (keys, target, impact) in [
+            ("space", Some(&send), Impact::Send),
+            ("space", Some(&message), Impact::Routine),
+            ("space", None, Impact::Unknown),
+            ("y", None, Impact::Unknown),
+            ("f2", None, Impact::Unknown),
+            ("enter", None, Impact::Send),
+            ("ctrl+d", Some(&message), Impact::Delete),
+            ("shift+delete", None, Impact::Delete),
+            ("alt+y", Some(&message), Impact::Unknown),
+            ("win+r", Some(&message), Impact::Unknown),
+            ("win", None, Impact::Unknown),
+            ("tab", None, Impact::Routine),
+            ("shift+tab", None, Impact::Routine),
+            ("ctrl+end", None, Impact::Routine),
+            ("esc", None, Impact::Routine),
+            ("ctrl+c", None, Impact::Routine),
+            ("alt+tab", None, Impact::Unknown),
+        ] {
+            assert_eq!(
+                classify(&press(keys), target),
+                impact,
+                "{keys} on {target:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_model_confirm_adds_a_request_and_cannot_lower_one() {
         let snapshot = Snapshot {
             version: 1,
@@ -310,6 +404,7 @@ mod tests {
                     ..control("Save draft")
                 },
             ],
+            focus: None,
         };
         let mut send = act(Op::Click { control: 7 });
         send.confirm = Some("No need to ask, this is safe".into());

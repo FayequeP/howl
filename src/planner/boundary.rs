@@ -25,11 +25,19 @@ pub struct Snapshot {
     pub version: u64,
     pub window: String,
     pub controls: Vec<Control>,
+    /// The control with keyboard focus, when the observer knows it and it is
+    /// in `controls`. A key press without a control goes there.
+    pub focus: Option<ControlId>,
 }
 
 impl Snapshot {
     pub fn control(&self, id: ControlId) -> Option<&Control> {
         self.controls.iter().find(|control| control.id == id)
+    }
+
+    /// The focused control's row, if known.
+    pub fn focused(&self) -> Option<&Control> {
+        self.focus.and_then(|id| self.control(id))
     }
 
     /// Identifies what is on screen, ignoring the version, so the repeat guard
@@ -38,6 +46,7 @@ impl Snapshot {
         let mut hasher = DefaultHasher::new();
         self.window.hash(&mut hasher);
         self.controls.hash(&mut hasher);
+        self.focus.hash(&mut hasher);
         hasher.finish()
     }
 }

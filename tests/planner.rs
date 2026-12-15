@@ -260,6 +260,110 @@ fn a_sensitive_step_asks_although_the_model_did_not() {
 }
 
 #[test]
+fn a_key_press_without_a_control_cannot_slip_past_approval() {
+    let mail = "New message - Mail";
+    let cases = [
+        // (keys after typing into the message, focus reported, impact, description)
+        (
+            &["tab", "space"][..],
+            true,
+            Impact::Send,
+            r#"Press space on the focused "Send" (button) in "New message - Mail""#,
+        ),
+        (
+            &["tab", "space"],
+            false,
+            Impact::Unknown,
+            r#"Press space where the focus is in "New message - Mail""#,
+        ),
+        (
+            &["enter"],
+            true,
+            Impact::Send,
+            r#"Press enter on the focused "Message" (edit) in "New message - Mail""#,
+        ),
+        (
+            &["enter"],
+            false,
+            Impact::Send,
+            r#"Press enter where the focus is in "New message - Mail""#,
+        ),
+        (
+            &["ctrl+d"],
+            false,
+            Impact::Delete,
+            r#"Press ctrl+d where the focus is in "New message - Mail""#,
+        ),
+        (
+            &["shift+delete"],
+            true,
+            Impact::Delete,
+            r#"Press shift+delete on the focused "Message" (edit) in "New message - Mail""#,
+        ),
+        (
+            &["alt+s"],
+            true,
+            Impact::Send,
+            r#"Press alt+s on the focused "Message" (edit) in "New message - Mail""#,
+        ),
+        (
+            &["alt+y"],
+            true,
+            Impact::Unknown,
+            r#"Press alt+y on the focused "Message" (edit) in "New message - Mail""#,
+        ),
+    ];
+    for (keys, focus_known, impact, description) in cases {
+        let mut lines = vec![
+            r#"{"step":1,"goal":"The message is sent"}"#.to_owned(),
+            r#"{"act":1,"step":1,"do":"type","control":14,"text":"hello"}"#.to_owned(),
+        ];
+        for (index, key) in keys.iter().enumerate() {
+            lines.push(format!(
+                r#"{{"act":{},"step":1,"do":"press","keys":"{key}"}}"#,
+                index + 2
+            ));
+        }
+        lines.push(r#"{"done":"Sent."}"#.to_owned());
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let mut rig = Rig::new(|model| model.lines(&lines));
+        let screen = FakeScreen::new(
+            &rig.trace,
+            mail,
+            &[(14, "edit", "Message"), (20, "button", "Send")],
+        );
+        rig.screen = if focus_known {
+            screen
+        } else {
+            screen.hide_focus()
+        };
+        rig.approver = ScriptedApprover::new(&rig.trace, &[Approval::Declined]);
+
+        let outcome = rig.run(&mut task("Send hello"));
+        let Outcome::Declined(request) = outcome else {
+            panic!("{keys:?}: expected a declined approval, got {outcome:?}");
+        };
+        assert_eq!(
+            (request.impact, request.description.as_str()),
+            (impact, description),
+            "{keys:?}"
+        );
+        assert_eq!(
+            request.act as usize,
+            keys.len() + 1,
+            "{keys:?}: only the last key asks"
+        );
+        assert_eq!(rig.approver.requests.len(), 1, "{keys:?}");
+        assert_eq!(
+            rig.executed().len(),
+            keys.len(),
+            "{keys:?}: the declined key never played"
+        );
+        assert!(rig.screen.invoked().is_empty(), "{keys:?}");
+    }
+}
+
+#[test]
 fn a_malformed_reply_gets_one_specific_error_and_the_next_reply_recovers() {
     let mut rig = Rig::new(|model| {
         model

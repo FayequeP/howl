@@ -60,7 +60,7 @@ Unknown keys are refused.
 | `type` | `control`, `text` | | Set an edit box or document to `text` |
 | `toggle` | `control` | | Flip a checkbox or switch |
 | `select` | `control`, `option` | | Choose an option in a combo box or list |
-| `press` | `keys` | `control` | Press keys, on `control` if given, else where the focus is |
+| `press` | `keys` | `control` | Press keys on `control` if given, else on the focused control |
 | `scroll` | `control`, `lines` | | Scroll a list, document or pane |
 | `open` | `app` | | Start or switch to an app by name |
 
@@ -111,7 +111,15 @@ Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
 - **Safety, in trusted code.** Every action passes Howl's classifier before
   it plays. Anything that sends, deletes, pays, installs or changes
   permissions asks the user, whatever the reply says. An action on a control
-  that is gone or disabled fails without playing. `confirm` only adds a
+  that is gone or disabled fails without playing.
+- **Key presses.** A `press` is judged by the control its keys reach: the
+  one it names, else the focused control the observer reports. Enter, Delete,
+  Ctrl+D and Alt+S ask wherever they go. Navigation keys (Tab, arrows, Home,
+  End, Page Up/Down, Esc, with Shift or Ctrl) and Ctrl+A/C/X/V/Z/Y/S never
+  ask. Any other key asks when that control is unknown, or when it is not a
+  text field and its name is sensitive. Chords with Alt or Win always ask,
+  because they can reach controls other than the focused one. So Tab then
+  Space onto a focused Send button asks, just as naming the button does. `confirm` only adds a
   question to a routine action. The approval names the action from Howl's own
   data; the model's question is shown as a note.
 - **Limits.** A task stops and asks the user when it reaches its turn, step,
