@@ -11,6 +11,7 @@ use std::{
 
 use windows::Win32::{
     Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+    Media::Audio::waveInGetNumDevs,
     System::{
         Console::{
             CONSOLE_MODE, FOCUS_EVENT, GetConsoleMode, GetStdHandle, INPUT_RECORD, KEY_EVENT,
@@ -138,6 +139,7 @@ pub fn listen_once<D: SpeechDecoder>(
     load_decoder: impl FnOnce() -> Result<D, Box<dyn Error>>,
     mut on_partial: impl FnMut(&str),
 ) -> Result<Option<String>, Box<dyn Error>> {
+    check_microphone(unsafe { waveInGetNumDevs() })?;
     let console = unsafe { GetStdHandle(STD_INPUT_HANDLE)? };
     unsafe { GetConsoleMode(console, &mut CONSOLE_MODE::default()) }
         .map_err(|_| "push-to-talk requires an interactive Windows console")?;
@@ -287,9 +289,28 @@ pub fn listen_until_released(
     }
 }
 
+fn check_microphone(devices: u32) -> Result<(), &'static str> {
+    if devices == 0 {
+        Err("No microphone was found. Use --voice-file <path> with --voice.")
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{DesktopVoice, Path, SpaceAction, VoiceUnavailable, space_action};
+    use super::{
+        DesktopVoice, Path, SpaceAction, VoiceUnavailable, check_microphone, space_action,
+    };
+
+    #[test]
+    fn missing_microphone_suggests_file_input() {
+        assert_eq!(
+            check_microphone(0),
+            Err("No microphone was found. Use --voice-file <path> with --voice.")
+        );
+        assert_eq!(check_microphone(1), Ok(()));
+    }
 
     #[test]
     fn missing_microphone_is_reported_without_loading_the_model() {

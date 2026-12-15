@@ -209,6 +209,7 @@ fn encode_anchor(anchor: &Anchor) -> String {
         Role::Button => "button",
         Role::Edit => "edit",
         Role::Checkbox => "checkbox",
+        Role::Document => "document",
         Role::Other => "other",
     };
     format!("{role}\t{}", escape(&anchor.name))
@@ -219,6 +220,7 @@ fn decode_anchor(role: &str, name: &str) -> Option<Anchor> {
         "button" => Role::Button,
         "edit" => Role::Edit,
         "checkbox" => Role::Checkbox,
+        "document" => Role::Document,
         "other" => Role::Other,
         _ => return None,
     };

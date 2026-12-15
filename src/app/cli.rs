@@ -258,7 +258,7 @@ where
                             "usage: zipline --voice <libvosk.dll> <model-directory>"
                         }
                         VoiceBackend::Zipformer => {
-                            "expected a runtime DLL and a model directory for --voice-sherpa (see --help); use the typed command bar or run `zipline click save` without voice"
+                            "expected a runtime DLL and a model directory for --voice-sherpa (see --help); run `zipline click save` without voice"
                         }
                     }
                     .into());
@@ -269,6 +269,11 @@ where
                 voice = Some((backend, dll, model));
             }
             "--voice-file" => {
+                if voice_file.is_some()
+                    || items.get(i + 1).is_none_or(|value| value.starts_with("--"))
+                {
+                    return Err("specify --voice-file <path> once".into());
+                }
                 voice_file = Some(PathBuf::from(next_value(&items, &mut i, "--voice-file")?));
             }
             other if other.starts_with('-') && !is_negative_integer(other) => {

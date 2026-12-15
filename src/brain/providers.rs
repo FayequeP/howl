@@ -204,6 +204,7 @@ fn prompt(command: &str, elements: &[crate::uia::contract::Element]) -> String {
                 Role::Button => "button",
                 Role::Edit => "edit",
                 Role::Checkbox => "checkbox",
+                Role::Document => "document",
                 Role::Other => "other",
             };
             let name: String = element
