@@ -12,7 +12,7 @@ use windows::Win32::{
         IsIconic, IsWindow, IsWindowVisible,
     },
 };
-use zipline::{core::contract::StepOutcome, uia::NativeUi};
+use zipline::{app::driver::window::WindowScope, core::contract::StepOutcome};
 
 const LIVE_TIMEOUT: Duration = Duration::from_millis(750);
 const CHROME_LAZY_UIA_RETRY: Duration = Duration::from_millis(150);
@@ -126,49 +126,46 @@ fn window_class(hwnd: HWND) -> String {
 }
 
 /// Execute `command` against a live top-level Windows window via UI Automation.
-/// Must be called on a non-UI worker thread (initializes COM as MTA).
+/// Must be called on a non-UI worker thread (initializes COM as MTA). Returns the window
+/// the instruction ended in: a dialog an action opened, or `target` itself.
 pub fn run_on_window(
     target: &TargetWindow,
     command: &str,
     spoken: bool,
     pending: Option<&PendingClarification>,
     presenter: &mut dyn Presenter,
-) -> StepResult {
-    let hwnd = HWND(target.hwnd as *mut _);
-    let Ok((mut reader, mut events, mut actions)) = NativeUi::for_window(hwnd) else {
-        return unreachable_window(target);
+) -> (TargetWindow, StepResult) {
+    let Ok(mut scope) = WindowScope::attach(HWND(target.hwnd as *mut _), target.title.clone())
+    else {
+        return (target.clone(), unreachable_window(target));
     };
 
-    let first = shell::execute_command_in_window(
-        &mut reader,
-        &mut events,
-        &mut actions,
+    let mut result = shell::execute_command_in_window(
+        &mut scope,
         presenter,
         command,
         spoken,
         pending,
         None,
-        Some(&target.title),
+        None,
         LIVE_TIMEOUT,
     );
-    if first.outcome == StepOutcome::Unmatched && !first.executed_any {
+    if result.outcome == StepOutcome::Unmatched && !result.executed_any {
         // Browsers like Chrome lazily enable their web accessibility tree on the first
         // UIA query; wait briefly and retry once before reporting unmatched.
         thread::sleep(CHROME_LAZY_UIA_RETRY);
-        return shell::execute_command_in_window(
-            &mut reader,
-            &mut events,
-            &mut actions,
+        result = shell::execute_command_in_window(
+            &mut scope,
             presenter,
             command,
             spoken,
             pending,
             None,
-            Some(&target.title),
+            None,
             LIVE_TIMEOUT,
         );
     }
-    first
+    (scope_window(&scope), result)
 }
 
 /// Execute a single previously confirmed sensitive action against `target`, then
@@ -177,20 +174,21 @@ pub fn run_approved(
     target: &TargetWindow,
     confirmed: &ConfirmationDetail,
     presenter: &mut dyn Presenter,
-) -> StepResult {
-    let hwnd = HWND(target.hwnd as *mut _);
-    let Ok((mut reader, mut events, mut actions)) = NativeUi::for_window(hwnd) else {
-        return unreachable_window(target);
+) -> (TargetWindow, StepResult) {
+    let Ok(mut scope) = WindowScope::attach(HWND(target.hwnd as *mut _), target.title.clone())
+    else {
+        return (target.clone(), unreachable_window(target));
     };
-    shell::execute_approved_in_window(
-        &mut reader,
-        &mut events,
-        &mut actions,
-        presenter,
-        confirmed,
-        Some(&target.title),
-        LIVE_TIMEOUT,
-    )
+    let result =
+        shell::execute_approved_in_window(&mut scope, presenter, confirmed, None, LIVE_TIMEOUT);
+    (scope_window(&scope), result)
+}
+
+fn scope_window(scope: &WindowScope) -> TargetWindow {
+    TargetWindow {
+        hwnd: scope.window().0 as isize,
+        title: scope.window_title().to_string(),
+    }
 }
 
 fn unreachable_window(target: &TargetWindow) -> StepResult {
@@ -201,6 +199,7 @@ fn unreachable_window(target: &TargetWindow) -> StepResult {
         confirmation: None,
         executed_any: false,
         bounds: None,
+        dialog: None,
     }
 }
 
@@ -229,10 +228,10 @@ $form.SetBounds(80, 80, 420, 280)
 $edit = New-Object Windows.Forms.TextBox
 $edit.AccessibleName = 'File name'
 $edit.SetBounds(16, 24, 260, 24)
-$clicks = @{ saved = 0; deleted = 0; admin = 0 }
+$clicks = @{ saved = 0; deleted = 0; admin = 0; cleaned = 0 }
 $report = {
     $r = $form.RectangleToScreen($edit.Bounds)
-    $form.Text = "Zipline tray fixture name=[$($edit.Text)] saved=$($clicks.saved) deleted=$($clicks.deleted) admin=$($clicks.admin) edit=$($r.Left),$($r.Top),$($r.Right),$($r.Bottom)"
+    $form.Text = "Zipline tray fixture name=[$($edit.Text)] saved=$($clicks.saved) deleted=$($clicks.deleted) admin=$($clicks.admin) cleaned=$($clicks.cleaned) edit=$($r.Left),$($r.Top),$($r.Right),$($r.Bottom)"
 }
 $edit.Add_TextChanged($report)
 $form.Controls.Add($edit)
@@ -256,6 +255,15 @@ $export.Text = 'Export'
 $export.SetBounds(230, 104, 160, 30)
 $export.Add_Click({ $status.Text = 'Exported' })
 $form.Controls.Add($export)
+$clean = New-Object Windows.Forms.Button
+$clean.Text = 'Clean up'
+$clean.SetBounds(230, 144, 160, 30)
+$clean.Add_Click({
+    $answer = [Windows.Forms.MessageBox]::Show($form, 'These 3 files will be permanently deleted.', 'Clean up', 'OKCancel')
+    if ($answer -eq 'OK') { $clicks.cleaned++ }
+    & $report
+})
+$form.Controls.Add($clean)
 $form.Add_Shown($report)
 [Windows.Forms.Application]::Run($form)
 "#;
@@ -392,7 +400,8 @@ $form.Add_Shown($report)
             false,
             None,
             &mut watcher,
-        );
+        )
+        .1;
         assert_eq!(
             typed.outcome,
             StepOutcome::Completed(Verification::Verified),
@@ -430,7 +439,7 @@ $form.Add_Shown($report)
         assert_eq!(typed.bounds, preview.bounds);
 
         // Clicking a plain button is routine too, and Done because the window changed.
-        let clicked = run_on_window(&form.target, "click Save", false, None, &mut watcher);
+        let clicked = run_on_window(&form.target, "click Save", false, None, &mut watcher).1;
         assert_eq!(
             clicked.outcome,
             StepOutcome::Completed(Verification::Verified),
@@ -451,7 +460,7 @@ $form.Add_Shown($report)
         );
 
         // A click that changes nothing is reported as sent, never as done.
-        let unconfirmed = run_on_window(&form.target, "click Refresh", false, None, &mut watcher);
+        let unconfirmed = run_on_window(&form.target, "click Refresh", false, None, &mut watcher).1;
         assert_eq!(
             unconfirmed.outcome,
             StepOutcome::Completed(Verification::Unknown)
@@ -462,7 +471,7 @@ $form.Add_Shown($report)
         );
 
         // A click whose only effect is new text elsewhere in the window is Done too.
-        let exported = run_on_window(&form.target, "click Export", false, None, &mut watcher);
+        let exported = run_on_window(&form.target, "click Export", false, None, &mut watcher).1;
         assert_eq!(
             exported.outcome,
             StepOutcome::Completed(Verification::Verified),
@@ -473,7 +482,7 @@ $form.Add_Shown($report)
 
         // The stop key while the outline is up: the click never happens.
         watcher.stop = true;
-        let stopped = run_on_window(&form.target, "click Save", false, None, &mut watcher);
+        let stopped = run_on_window(&form.target, "click Save", false, None, &mut watcher).1;
         assert_eq!(stopped.outcome, StepOutcome::Stopped);
         assert_eq!(stopped.message, "Stopped before acting on \"Save\".");
         watcher.stop = false;
@@ -486,7 +495,8 @@ $form.Add_Shown($report)
             false,
             None,
             &mut watcher,
-        );
+        )
+        .1;
         assert_eq!(
             asked.outcome,
             StepOutcome::NeedsConfirmation(Impact::Delete)
@@ -506,7 +516,8 @@ $form.Add_Shown($report)
             false,
             None,
             &mut watcher,
-        );
+        )
+        .1;
         assert_eq!(blocked.outcome, StepOutcome::Blocked);
         assert!(watcher.shown.is_empty());
         thread::sleep(Duration::from_millis(300));
@@ -514,7 +525,7 @@ $form.Add_Shown($report)
         assert_eq!(form.field("deleted"), "0");
         assert_eq!(form.field("admin"), "0");
 
-        let approved = run_approved(&form.target, &detail, &mut watcher);
+        let approved = run_approved(&form.target, &detail, &mut watcher).1;
         assert_eq!(
             approved.outcome,
             StepOutcome::Completed(Verification::Verified),
@@ -526,5 +537,48 @@ $form.Add_Shown($report)
         let (preview, _) = watcher.shown.pop().expect("a preview before the delete");
         assert!(preview.approved);
         assert_eq!(form.field("admin"), "0");
+    }
+
+    #[test]
+    fn a_dialog_an_action_opens_is_followed_and_its_risk_applies() {
+        let form = Form::open();
+        let mut watcher = Watcher {
+            form: &form,
+            shown: Vec::new(),
+            stop: false,
+        };
+
+        // Clicking Clean up opens a message box. The next clause is resolved inside it, and
+        // its OK carries the message's Delete, so it asks instead of running.
+        let (scope, asked) = run_on_window(
+            &form.target,
+            "click Clean up and click OK",
+            false,
+            None,
+            &mut watcher,
+        );
+        assert_eq!(
+            asked.outcome,
+            StepOutcome::NeedsConfirmation(Impact::Delete),
+            "{}",
+            asked.message
+        );
+        assert!(asked.executed_any);
+        assert_eq!(asked.dialog.as_deref(), Some("Clean up"));
+        assert_ne!(scope.hwnd, form.target.hwnd, "the loop moved to the dialog");
+        assert_eq!(scope.title, "Clean up");
+        let detail = asked.confirmation.expect("OK in the dialog asks first");
+        assert_eq!(detail.target, "OK");
+        assert_eq!(form.field("cleaned"), "0");
+
+        // Approving that exact action runs it in the dialog.
+        let (_, approved) = run_approved(&scope, &detail, &mut watcher);
+        assert_eq!(
+            approved.outcome,
+            StepOutcome::Completed(Verification::Verified),
+            "{}",
+            approved.message
+        );
+        form.wait_for("cleaned", "1");
     }
 }

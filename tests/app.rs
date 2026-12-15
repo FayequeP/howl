@@ -1442,3 +1442,135 @@ fn binary_cli_voice_reports_invalid_desktop_target() {
         "expected Windows UIA error in stderr:\n{stderr}"
     );
 }
+
+/// A CLI target whose "Clean up" button opens a standard delete-confirmation dialog.
+struct CleanUpDriver {
+    in_dialog: bool,
+    opening: bool,
+    pending: VecDeque<UiEvent>,
+    calls: Rc<RefCell<Vec<String>>>,
+}
+
+impl UiDriver for CleanUpDriver {
+    fn label(&self) -> &str {
+        "clean-up"
+    }
+
+    fn is_simulated(&self) -> bool {
+        true
+    }
+
+    fn snapshot(&mut self) -> Snapshot {
+        let (version, items): (u64, &[(Role, &str)]) = if self.in_dialog {
+            (
+                2,
+                &[
+                    (Role::Other, "These 3 files will be permanently deleted."),
+                    (Role::Button, "OK"),
+                    (Role::Button, "Cancel"),
+                ],
+            )
+        } else {
+            (1, &[(Role::Button, "Clean up"), (Role::Button, "Save")])
+        };
+        Snapshot {
+            version,
+            quality: TreeQuality::Usable,
+            elements: items
+                .iter()
+                .zip(1..)
+                .map(|(&(role, name), id)| Element {
+                    reference: ElementRef {
+                        snapshot: version,
+                        id,
+                    },
+                    role,
+                    name: name.into(),
+                })
+                .collect(),
+        }
+    }
+
+    fn discard_pending(&mut self) {
+        self.pending.clear();
+    }
+
+    fn next_event(&mut self, _: Duration) -> Option<UiEvent> {
+        self.pending.pop_front()
+    }
+
+    fn execute(&mut self, action: &Action, _: Route) -> Result<Receipt, ActionError> {
+        let current = self.snapshot();
+        let element = current
+            .elements
+            .iter()
+            .find(|element| element.reference == action.target)
+            .ok_or(ActionError::StaleTarget)?;
+        self.calls
+            .borrow_mut()
+            .push(format!("execute {}", element.name));
+        self.opening = !self.in_dialog && element.name == "Clean up";
+        let expected = UiEvent {
+            source: action.target,
+            kind: ChangeKind::Invoked,
+        };
+        self.pending.push_back(expected);
+        Ok(Receipt { expected })
+    }
+
+    fn before_action(&mut self, _: &Action) {
+        self.calls.borrow_mut().push("before_action".into());
+    }
+
+    fn follow_dialog(&mut self) -> Option<String> {
+        self.calls.borrow_mut().push("follow_dialog".into());
+        if std::mem::take(&mut self.opening) {
+            self.in_dialog = true;
+            return Some("Clean up".into());
+        }
+        None
+    }
+}
+
+#[test]
+fn the_cli_follows_a_dialog_its_click_opened_and_asks_for_its_risky_ok() {
+    let dir = TestDir::new("cli-dialog");
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let mut session = AppSession::new(
+        Box::new(CleanUpDriver {
+            in_dialog: false,
+            opening: false,
+            pending: VecDeque::new(),
+            calls: calls.clone(),
+        }),
+        Box::new(FixedPolicy),
+        Box::new(RecordingOverlay::default()),
+        Box::new(zipline::ocr::NoOcr),
+        Box::new(zipline::brain::DisabledBrain),
+        CredentialStore::default(),
+        FileSkills::open(dir.0.join("skills.txt")).unwrap(),
+        Route::BackgroundOnly,
+        Duration::from_secs(1),
+    );
+    let mut io = ScriptedIo::new(Vec::<&str>::new(), [false]);
+
+    session.run_spoken_request("click Clean up then click OK", &mut io);
+
+    assert_eq!(
+        io.stdout,
+        [
+            "Verified: invoked Clean up (simulated; no desktop changes).",
+            "Stopped: confirmation required (Delete) and not approved.",
+        ]
+    );
+    assert_eq!(io.confirm_prompts.len(), 1);
+    assert!(
+        io.confirm_prompts[0].contains("invoke 'OK'"),
+        "{:?}",
+        io.confirm_prompts
+    );
+    assert_eq!(
+        calls.borrow().as_slice(),
+        ["before_action", "execute Clean up", "follow_dialog"]
+    );
+}

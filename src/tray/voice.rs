@@ -304,7 +304,7 @@ fn work(
         let finished = match request.job {
             Job::Typed(text) => match target {
                 Some(target) => {
-                    let result = live::run_on_window(
+                    let (target, result) = live::run_on_window(
                         &target,
                         &text,
                         false,
@@ -317,7 +317,7 @@ fn work(
             },
             Job::Approved(confirmed) => match target {
                 Some(target) => {
-                    let result = live::run_approved(&target, &confirmed, &mut presenter);
+                    let (target, result) = live::run_approved(&target, &confirmed, &mut presenter);
                     Finished::from_step(target, result)
                 }
                 None => Finished::without_action(None, NO_TARGET),
@@ -361,7 +361,7 @@ fn work(
                     },
                     Ok(Some(text)) => match target {
                         Some(target) => {
-                            let result = live::run_on_window(
+                            let (target, result) = live::run_on_window(
                                 &target,
                                 &text,
                                 true,
