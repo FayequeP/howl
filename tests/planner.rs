@@ -364,6 +364,57 @@ fn a_key_press_without_a_control_cannot_slip_past_approval() {
 }
 
 #[test]
+fn an_access_key_in_a_dialog_or_menu_asks() {
+    type Controls<'a> = &'a [(u32, &'a str, &'a str)];
+    let cases: [(&str, Controls, u32, &[&str]); 2] = [
+        (
+            "Delete File",
+            &[(30, "button", "Yes"), (31, "button", "No")],
+            31,
+            &["y"],
+        ),
+        (
+            "Documents - File Explorer",
+            &[(40, "listitem", "Report.docx"), (41, "menuitem", "Open")],
+            40,
+            &["shift+f10", "d"],
+        ),
+    ];
+    for (window, controls, focus, keys) in cases {
+        let mut lines = vec![
+            r#"{"step":1,"goal":"The key is pressed"}"#.to_owned(),
+            format!(r#"{{"act":1,"step":1,"do":"click","control":{focus}}}"#),
+        ];
+        for (index, key) in keys.iter().enumerate() {
+            lines.push(format!(
+                r#"{{"act":{},"step":1,"do":"press","keys":"{key}"}}"#,
+                index + 2
+            ));
+        }
+        lines.push(r#"{"done":"Pressed."}"#.to_owned());
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let mut rig = Rig::new(|model| model.lines(&lines));
+        rig.screen = FakeScreen::new(&rig.trace, window, controls);
+        rig.approver = ScriptedApprover::new(&rig.trace, &[Approval::Declined]);
+
+        let outcome = rig.run(&mut task("Press it"));
+        let Outcome::Declined(request) = outcome else {
+            panic!("{window}: expected a declined approval, got {outcome:?}");
+        };
+        assert_eq!(
+            (request.act, request.impact),
+            (2, Impact::Unknown),
+            "{window}"
+        );
+        assert_eq!(
+            rig.executed().len(),
+            1,
+            "{window}: only the focusing click ran"
+        );
+    }
+}
+
+#[test]
 fn a_malformed_reply_gets_one_specific_error_and_the_next_reply_recovers() {
     let mut rig = Rig::new(|model| {
         model

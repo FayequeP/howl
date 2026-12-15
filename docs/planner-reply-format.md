@@ -133,9 +133,13 @@ Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
   one it names, else the focused control the observer reports. Enter, Delete,
   Ctrl+D and Alt+S ask wherever they go. Navigation keys (Tab, arrows, Home,
   End, Page Up/Down, Esc, with Shift or Ctrl) and Ctrl+A/C/X/V/Z/Y/S never
-  ask. Any other key asks when that control is unknown, or when it is not a
-  text field and activating it would ask. Chords with Alt or Win always ask,
-  because they can reach controls other than the focused one. So Tab then
+  ask. Function keys always ask, since they can open a menu or run a
+  command. A letter or digit (with or without Shift) asks unless it types
+  into a text field, because in a dialog or an open menu it is the access key
+  of another control. Any other key asks when that control is unknown, or
+  when it is not a text field and activating it would ask. Chords with Alt
+  or Win always ask, because they can reach controls other than the focused
+  one. So Tab then
   Space onto a focused Send button asks, just as naming the button does.
 - **Limits.** A task stops and asks the user when it reaches its turn, step,
   action or time limit, when an action that changed nothing is tried a third
