@@ -22,8 +22,10 @@ no suggestion.
   billing disabled. The adapters do not switch providers or models on error.
 - **ChatGPT plan:** after an explicit sign-in request, call
   `ChatGptSignIn::sign_in` with a callback that opens the URL in the system
-  browser. List the account's models with `list_models` and select an
-  account and model in `ProviderConfig::ChatGpt`. This uses OpenAI's
+  browser. If `plan_usage_enabled` is false, offer `enable_plan_usage`
+  only when the user explicitly asks to grant that permission. Otherwise,
+  list the account's models with `list_models` and select an account and
+  model in `ProviderConfig::ChatGpt`. This uses OpenAI's
   [public-client flow for open-source/local apps](https://developers.openai.com/siwc/token-sharing-open-source),
   not a Codex client ID or API key, and requires an eligible ChatGPT plan
   with plan-usage permission. Quota and access are controlled in
