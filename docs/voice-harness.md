@@ -138,13 +138,23 @@ rather than silently replacing the pinned clip.
 
 ## Results so far
 
-These are single runs, not distributions.
+These are a handful of single runs, not distributions.
 
-The first hosted-runner run that captured audio (GitHub `windows-latest`,
-2026-12-15) had 9/10 exact transcripts, 1 word error in 26 (3.8%), and 9/10
-intended tasks verified; the gating clean "Click Save" clip passed. The miss
-was the Irish speaker with added noise ("Open the terminal" heard as "opened
-the terminal"). The harness process peaked at 151 MiB working set.
+The first three hosted-runner runs that captured audio (GitHub
+`windows-latest`, 2026-12-15, same ten clips each time):
+
+| Run | Exact transcripts | Word errors | Intended tasks verified | Gating "Click Save" clip |
+| --- | ---: | ---: | ---: | --- |
+| 1 | 9/10 | 1/26 (3.8%) | 9/10 | Passed |
+| 2 | 8/10 | 2/26 (7.7%) | 8/10 | Passed |
+| 3 | 6/10 | 5/26 (19.2%) | 6/10 | Passed |
+
+Recognition through the virtual cable on the hosted runner varies from run to
+run. The misses were mostly the human recordings ("Open the terminal" heard
+as "open a terminal" or "open determine"), and in run 3 the clean synthetic
+"Click Cancel" was heard as "click castle". Only the clean "Click Save" clip
+decides the job, so the job passed all three times; a mishearing of that one
+clip would fail it. The harness process peaked at 150 to 157 MiB working set.
 
 One earlier local run on an x64 Windows Server 2022 VM, with VB-CABLE Pack 46,
 Vosk 0.3.45 and FFmpeg 9.0.2:
