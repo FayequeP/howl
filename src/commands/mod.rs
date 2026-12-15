@@ -352,13 +352,30 @@ fn set_value(targets: Targets<'_>, field: &str, text: &str) -> Resolution {
 }
 
 fn resolve_type(targets: Targets<'_>, rest: &str) -> Resolution {
-    let destinations = splits(rest, &[" into ", " in "]);
+    let mut destinations = splits(rest, &[" into ", " in "]);
     if !destinations.is_empty() {
-        return one_of(
-            destinations
-                .into_iter()
-                .map(|(text, field)| set_value(targets, field, text)),
-        );
+        if targets.fuzzy {
+            for (_, field) in &mut destinations {
+                *field = speech::trim_politeness(field);
+            }
+        }
+        let resolve_destinations = |targets| {
+            one_of(
+                destinations
+                    .iter()
+                    .map(|(text, field)| set_value(targets, field, text)),
+            )
+        };
+        if targets.fuzzy {
+            let exact = resolve_destinations(Targets {
+                fuzzy: false,
+                ..targets
+            });
+            if exact != Resolution::Unmatched {
+                return exact;
+            }
+        }
+        return resolve_destinations(targets);
     }
     if rest.is_empty() {
         return Resolution::Unmatched;

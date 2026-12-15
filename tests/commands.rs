@@ -104,6 +104,37 @@ fn spoken_polite_search_invokes_the_button_without_dictating_politeness() {
 }
 
 #[test]
+fn spoken_dictation_trims_politeness_from_the_explicit_destination_only() {
+    let mut snapshot = dialog();
+    assert_eq!(
+        spoken_action("type hello into Search please", &snapshot),
+        (4, Operation::SetValue("hello".into()), Impact::Routine)
+    );
+    assert_eq!(
+        spoken_action(r#"type "Hello please" into Serach please"#, &snapshot).1,
+        Operation::SetValue("Hello please".into())
+    );
+    assert_eq!(
+        Grammar.resolve("type hello into Search please", &snapshot),
+        Resolution::Unmatched
+    );
+    snapshot
+        .elements
+        .push(element(11, Role::Edit, "Search please"));
+    assert_eq!(
+        spoken_action("type hello into Search please", &snapshot).0,
+        11
+    );
+    snapshot
+        .elements
+        .retain(|element| element.reference.id == 4);
+    assert_eq!(
+        spoken_action("type hello please", &snapshot).1,
+        Operation::SetValue("hello please".into())
+    );
+}
+
+#[test]
 fn spoken_compound_recognizes_polite_bare_buttons_at_clause_boundaries() {
     let snapshot = dialog();
     for transcript in [

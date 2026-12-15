@@ -98,7 +98,7 @@ fn clean_start(mut clause: &str) -> &str {
     }
 }
 
-fn trim_politeness(rest: &str) -> &str {
+pub(super) fn trim_politeness(rest: &str) -> &str {
     let body = rest.trim_end_matches(['.', '!', '?']).trim_end();
     for suffix in ["please", "for me", "thanks", "thank you"] {
         if let Some((head, tail)) = body.split_at_checked(body.len().saturating_sub(suffix.len()))
