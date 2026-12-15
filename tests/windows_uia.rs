@@ -1,0 +1,87 @@
+#![cfg(windows)]
+
+use std::{
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+use zipline::{
+    actions::contract::{Action, ActionError, ActionExecutor, Operation, Route},
+    uia::{
+        NativeUi,
+        contract::{Role, TreeQuality, UiEvents, UiReader},
+    },
+    verification::{
+        EventVerifier,
+        contract::{Verification, Verifier},
+    },
+};
+
+const FIXTURE: &str = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$form = New-Object Windows.Forms.Form
+$form.Text = 'Zipline UIA integration fixture'
+$form.Width = 400
+$form.Height = 200
+$edit = New-Object Windows.Forms.TextBox
+$edit.AccessibleName = 'Zipline test editor'
+$edit.Dock = 'Top'
+$form.Controls.Add($edit)
+[Windows.Forms.Application]::Run($form)
+"#;
+
+struct TestWindow(Child);
+
+impl Drop for TestWindow {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn native_value_pattern_produces_verifiable_evidence_and_invalidates_old_refs() {
+    let window = TestWindow(
+        Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", FIXTURE])
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("launch a separate native Windows Forms fixture"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let (mut reader, mut events, mut executor) = loop {
+        match NativeUi::for_process(window.0.id()) {
+            Ok(adapters) => break adapters,
+            Err(error) if Instant::now() >= deadline => {
+                panic!("fixture window is unavailable: {error}")
+            }
+            Err(_) => thread::sleep(Duration::from_millis(100)),
+        }
+    };
+
+    let snapshot = reader.snapshot();
+    assert_eq!(snapshot.quality, TreeQuality::Usable);
+    let target = snapshot
+        .elements
+        .iter()
+        .find(|element| element.role == Role::Edit && element.name == "Zipline test editor")
+        .expect("the real UIA tree exposes the fixture's text box")
+        .reference;
+    let action = Action {
+        target,
+        operation: Operation::SetValue("Zipline native value".into()),
+    };
+    events.discard_pending();
+    let receipt = executor
+        .execute(&action, Route::BackgroundOnly)
+        .expect("dispatch ValuePattern");
+    assert_eq!(
+        EventVerifier.verify(receipt, &mut events, Duration::from_secs(3)),
+        Verification::Verified
+    );
+    assert_ne!(reader.snapshot().version, snapshot.version);
+    assert_eq!(
+        executor.execute(&action, Route::ForegroundAllowed),
+        Err(ActionError::StaleTarget)
+    );
+}
