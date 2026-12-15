@@ -486,6 +486,7 @@ fn anthropic_streams_text_with_the_system_message_and_key_header() {
 #[test]
 fn anthropic_maps_each_error_to_a_typed_failure() {
     let err = |kind: &str| json!({"type":"error","error":{"type":kind,"message":"details"}});
+    let invalid = |message: &str| json!({"type":"error","error":{"type":"invalid_request_error","message":message}});
     let mut refusal = vec![anthropic_text("partial")];
     refusal.extend(anthropic_stop("refusal"));
     let mut cut = vec![anthropic_text("partial")];
@@ -500,8 +501,40 @@ fn anthropic_maps_each_error_to_a_typed_failure() {
             ModelFailure::Quota,
         ),
         (
-            error("400 Bad Request", err("billing_error")),
+            error("402 Payment Required", err("billing_error")),
             ModelFailure::Quota,
+        ),
+        (
+            error(
+                "400 Bad Request",
+                invalid(
+                    "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.",
+                ),
+            ),
+            ModelFailure::Quota,
+        ),
+        (
+            error(
+                "400 Bad Request",
+                invalid(
+                    "You have reached your specified workspace API usage limits. You will regain access on 2027-01-01 at 00:00 UTC.",
+                ),
+            ),
+            ModelFailure::Quota,
+        ),
+        (
+            error(
+                "400 Bad Request",
+                invalid("Your organization has reached its monthly spend limit."),
+            ),
+            ModelFailure::Quota,
+        ),
+        (
+            error(
+                "400 Bad Request",
+                invalid("messages: text content blocks must be non-empty"),
+            ),
+            ModelFailure::Refused,
         ),
         (
             error("403 Forbidden", err("permission_error")),

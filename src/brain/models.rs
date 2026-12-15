@@ -652,10 +652,29 @@ fn code_failure(code: &str) -> Option<ModelFailure> {
     })
 }
 
+/// Anthropic answers an empty credit balance or a reached spend limit with a
+/// 400 `invalid_request_error`; only its message tells it apart.
+fn anthropic_out_of_credit(value: &Value) -> bool {
+    let error = &value["error"];
+    let message = error["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    error["type"] == "invalid_request_error"
+        && ["credit balance", "spend limit", "usage limit"]
+            .iter()
+            .any(|phrase| message.contains(phrase))
+}
+
 fn status_failure(status: u16, detail: &[u8], protocol: Protocol) -> ModelFailure {
-    let coded = serde_json::from_slice::<Value>(detail)
-        .ok()
-        .and_then(|value| error_code(&value));
+    let value = serde_json::from_slice::<Value>(detail).ok();
+    if protocol == Protocol::Anthropic
+        && status == 400
+        && value.as_ref().is_some_and(anthropic_out_of_credit)
+    {
+        return ModelFailure::Quota;
+    }
+    let coded = value.as_ref().and_then(error_code);
     let failure = coded.unwrap_or(match status {
         401 => ModelFailure::WrongKey,
         402 | 429 => ModelFailure::Quota,
