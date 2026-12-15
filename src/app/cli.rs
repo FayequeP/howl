@@ -110,7 +110,7 @@ Target options:
   --pid <PID>                             Bind desktop UIA target to a process ID
 
 Runtime options:
-  --voice-file <PCM>                     Decode 16 kHz mono s16le once (with --voice or --voice-sherpa)
+  --voice-file <AUDIO>                   Decode 16 kHz mono 16-bit PCM (WAV or raw) with either voice backend
   --audit-log <PATH>                      Safety audit log path (default: zipline-audit.log)
   --skills <PATH>                         Skills store file path (default: zipline-skills.txt)
   --timeout-ms <MS>                       Verification timeout in ms (default: 2000)
