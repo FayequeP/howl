@@ -25,7 +25,7 @@ use crate::{
 };
 
 /// How long the outline and label stay up before a routine action runs.
-const PREVIEW_DWELL: Duration = Duration::from_millis(700);
+const PREVIEW_DWELL: Duration = Duration::from_millis(1_000);
 const STOP_POLL: Duration = Duration::from_millis(15);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,7 +60,7 @@ pub(super) enum UpdateKind {
     CaptureStarted,
     Released,
     Preview(Preview),
-    Finished(Finished),
+    Finished(Box<Finished>),
 }
 
 pub(super) struct Finished {
@@ -101,7 +101,7 @@ impl Finished {
 }
 
 enum WorkerMessage {
-    Start(Request),
+    Start(Box<Request>),
     Unload(mpsc::SyncSender<()>),
 }
 
@@ -139,7 +139,9 @@ impl Worker {
 
     pub fn start(&self, request: Request) -> bool {
         self.release_button.store(false, Ordering::Relaxed);
-        self.start.send(WorkerMessage::Start(request)).is_ok()
+        self.start
+            .send(WorkerMessage::Start(Box::new(request)))
+            .is_ok()
     }
 
     pub fn release_button(&self) {
@@ -285,7 +287,7 @@ fn work(
                 let _ = done.send(());
                 continue;
             }
-            WorkerMessage::Start(request) => request,
+            WorkerMessage::Start(request) => *request,
         };
         let id = request.id;
         let post = |kind| updates.send(Update { id, kind }).is_ok();
@@ -326,10 +328,10 @@ fn work(
                     slot @ None => match load() {
                         Ok(voice) => slot.insert(voice),
                         Err(detail) => {
-                            if !post(UpdateKind::Finished(Finished {
+                            if !post(UpdateKind::Finished(Box::new(Finished {
                                 voice_unavailable: true,
                                 ..Finished::without_action(target, detail)
-                            })) {
+                            }))) {
                                 break;
                             }
                             continue;
@@ -381,7 +383,7 @@ fn work(
                 }
             }
         };
-        if !post(UpdateKind::Finished(finished)) {
+        if !post(UpdateKind::Finished(Box::new(finished))) {
             break;
         }
     }

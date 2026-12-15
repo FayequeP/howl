@@ -78,7 +78,7 @@ impl WizardStep {
             Self::QuickGuide => concat!(
                 "1. Talk anytime: hold Ctrl+Alt+Space from any app to speak, without switching windows.\r\n\r\n",
                 "2. Say a command: wait for Listening, say a command like \"click save\", then release the shortcut.\r\n\r\n",
-                "3. Stay in control: Zipline outlines the control first, and Esc stops it. Routine actions then run right away. ",
+                "3. Stay in control: Zipline outlines the control first, and pressing Esc twice stops it. Routine actions then run right away. ",
                 "Send, Delete, Pay, Install and permission changes always ask first. Admin prompts are blocked."
             ),
             Self::TryVoice => concat!(
