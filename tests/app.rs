@@ -583,7 +583,7 @@ fn review_regressions_cover_negative_ocr_quotes_sanitization_overwrite_and_param
 }
 
 #[test]
-fn binary_cli_supports_help_interactive_stdin_and_desktop_seam() {
+fn binary_cli_supports_help_interactive_stdin_and_desktop_target() {
     let dir = TestDir::new("cli-bin");
 
     let help = Command::new(env!("CARGO_BIN_EXE_zipline"))
@@ -617,13 +617,16 @@ fn binary_cli_supports_help_interactive_stdin_and_desktop_seam() {
     assert!(stdout.contains("[button] \"Save\""));
     assert!(stdout.contains("Verified: invoked Save (simulated; no desktop changes)."));
 
-    // Desktop target seam reports clearly until PR #5 NativeUi lands.
+    // Desktop target attaches via NativeUi on Windows and reports a clear error for an invalid PID.
     let desktop = Command::new(env!("CARGO_BIN_EXE_zipline"))
-        .args(["--target", "desktop", "click", "Save"])
+        .args(["--target", "desktop", "--pid", "0", "click", "Save"])
         .current_dir(&dir.0)
         .output()
         .unwrap();
     assert!(!desktop.status.success());
     let stderr = String::from_utf8(desktop.stderr).unwrap();
-    assert!(stderr.contains("PR #5"), "stderr:\n{stderr}");
+    assert!(
+        stderr.contains("Windows UIA"),
+        "expected Windows UIA error in stderr:\n{stderr}"
+    );
 }

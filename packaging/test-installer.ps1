@@ -28,9 +28,13 @@ try {
     if ($link.TargetPath -ne $cmd -or $link.Arguments -ne '/D /K .\zipline.exe' -or $link.WorkingDirectory -ne $installDir) {
         throw 'The Start menu shortcut does not launch Zipline in a console that stays open.'
     }
-    $output = & $exe
-    if ($LASTEXITCODE -ne 0 -or $output -ne 'Usage: zipline click save') {
+    $output = & $exe --help
+    if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -notmatch 'Usage:') {
         throw "The installed executable did not print its usage successfully: $output"
+    }
+    $step = & $exe click save
+    if ($LASTEXITCODE -ne 0 -or ($step -join "`n") -notmatch 'Verified: invoked Save') {
+        throw "The installed executable did not run the fixture step successfully: $step"
     }
     Write-Host 'Installed executable and Start menu shortcut verified.'
 }

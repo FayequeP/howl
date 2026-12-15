@@ -20,7 +20,7 @@ const NETWORK_QUIET: Duration = Duration::from_millis(100);
 
 /// Unified runtime driver for desktop UIA, browser CDP, and offline fixture targets.
 ///
-/// Split adapters (such as the fixture or PR #5's `(NativeUi, NativeUiEvents, NativeExecutor)`)
+/// Split adapters (such as the fixture or native Windows `(NativeUi, NativeUiEvents, NativeExecutor)`)
 /// integrate via [`SplitDriver`]. Single-struct drivers (such as [`CdpBrowser`]) implement this
 /// trait directly without interior-mutability overhead.
 pub trait UiDriver {
@@ -61,8 +61,8 @@ impl UiEvents for DriverEvents<'_> {
 
 /// Composes separate `UiReader`, `UiEvents`, and `ActionExecutor` adapters into one [`UiDriver`].
 ///
-/// This is the direct integration seam for the native Windows UIA driver in PR #5
-/// (`NativeUi`, `NativeUiEvents`, `NativeExecutor`).
+/// Wraps separate `UiReader`, `UiEvents`, and `ActionExecutor` adapters (such as the fixture
+/// or native Windows `NativeUi`, `NativeUiEvents`, `NativeExecutor`).
 pub struct SplitDriver<R, E, A> {
     label: String,
     simulated: bool,
@@ -244,18 +244,36 @@ impl UiDriver for BrowserTarget {
     }
 }
 
-/// Connects to the native Windows UI Automation driver.
-///
-/// PR #5 (`NativeUi::foreground` / `NativeUi::for_process`) supplies the concrete Windows
-/// implementation of `(UiReader, UiEvents, ActionExecutor)`. Once PR #5 is merged into `main`,
-/// this function instantiates `SplitDriver::new("desktop", reader, events, executor)`.
+/// Connects to the native Windows UI Automation driver (`NativeUi::foreground` or
+/// `NativeUi::for_process`) and wraps `(NativeUi, NativeUiEvents, NativeExecutor)` in
+/// [`SplitDriver`].
+#[cfg(windows)]
+pub fn connect_desktop(pid: Option<u32>) -> Result<Box<dyn UiDriver>, String> {
+    let (label, adapters) = match pid {
+        Some(pid) => (
+            format!("desktop(pid:{pid})"),
+            crate::uia::NativeUi::for_process(pid)
+                .map_err(|error| format!("could not attach Windows UIA to PID {pid}: {error}"))?,
+        ),
+        None => (
+            "desktop".to_string(),
+            crate::uia::NativeUi::foreground().map_err(|error| {
+                format!("could not attach Windows UIA to foreground window: {error}")
+            })?,
+        ),
+    };
+    let (reader, events, executor) = adapters;
+    Ok(Box::new(SplitDriver::new(label, reader, events, executor)))
+}
+
+#[cfg(not(windows))]
 pub fn connect_desktop(pid: Option<u32>) -> Result<Box<dyn UiDriver>, String> {
     let target = match pid {
         Some(pid) => format!("PID {pid}"),
         None => "foreground window".into(),
     };
     Err(format!(
-        "native Windows UIA driver for {target} is not merged yet (waiting on PR #5 `NativeUi`); use `--target chrome`, `--target edge`, `--cdp <URL>`, or `--target fixture` for now"
+        "native Windows UIA driver for {target} requires Windows; use `--target chrome`, `--target edge`, `--cdp <URL>`, or `--target fixture`"
     ))
 }
 
