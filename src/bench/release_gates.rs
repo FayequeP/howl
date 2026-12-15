@@ -50,9 +50,9 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             dispatch_p95_us: 500_000,
-            verified_p95_us: 1_000_000,
-            peak_working_set_bytes: 512 * 1024 * 1024,
-            peak_private_bytes: 512 * 1024 * 1024,
+            verified_p95_us: 800_000,
+            peak_working_set_bytes: 360 * 1024 * 1024,
+            peak_private_bytes: 450 * 1024 * 1024,
         }
     }
 }
@@ -398,6 +398,21 @@ mod tests {
             verified_us: Some(20),
             failure: None,
         }
+    }
+
+    #[test]
+    fn default_report_limits_match_the_release_budgets() {
+        let report = report(Limits::default(), verified_sample(), 0);
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            json["limits"],
+            serde_json::json!({
+                "dispatch_p95_us": 500_000,
+                "verified_p95_us": 800_000,
+                "peak_working_set_bytes": 377_487_360,
+                "peak_private_bytes": 471_859_200,
+            })
+        );
     }
 
     #[test]
