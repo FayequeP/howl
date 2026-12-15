@@ -1,5 +1,7 @@
 use super::action::{ActId, Action, ControlId, Op, StepId, valid_keys};
+use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::{Map, Value};
+use std::fmt;
 
 /// Longest line the parser accepts, in bytes.
 pub const MAX_LINE_BYTES: usize = 1000;
@@ -63,6 +65,7 @@ pub struct ReplyParser {
     finished: bool,
     stopped: bool,
     ended_by: Option<&'static str>,
+    records: usize,
 }
 
 impl ReplyParser {
@@ -98,6 +101,11 @@ impl ReplyParser {
                 None if self.finished && !self.pending.is_empty() => {
                     std::mem::take(&mut self.pending)
                 }
+                None if self.finished && self.records == 0 => {
+                    return Some(
+                        self.fail(1, "the reply is empty; write at least one line".into()),
+                    );
+                }
                 None => return None,
             };
             self.line += 1;
@@ -113,6 +121,7 @@ impl ReplyParser {
             }
             return Some(match parse_line(text) {
                 Ok(record) => {
+                    self.records += 1;
                     self.ended_by = record.ends_reply();
                     Ok(Parsed {
                         line: self.line,
@@ -147,12 +156,76 @@ fn is_fence(text: &str) -> bool {
     matches!(text, "```" | "```json" | "```jsonl" | "```jsonlines")
 }
 
+/// A JSON object's members in the order written, duplicates included.
+struct Members(Vec<(String, Value)>);
+
+impl<'de> Deserialize<'de> for Members {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MembersVisitor;
+        impl<'de> Visitor<'de> for MembersVisitor {
+            type Value = Members;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Members, A::Error> {
+                let mut members = Vec::new();
+                while let Some(member) = map.next_entry::<String, Value>()? {
+                    members.push(member);
+                }
+                Ok(Members(members))
+            }
+        }
+        deserializer.deserialize_map(MembersVisitor)
+    }
+}
+
 /// Parse one non-blank line. The problem text is written for the model.
 pub fn parse_line(text: &str) -> Result<Record, String> {
-    let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(text) else {
+    let Ok(Members(members)) = serde_json::from_str::<Members>(text) else {
         return Err("it is not one JSON object".into());
     };
-    let line = Line { fields: &fields };
+    let mut order = Vec::new();
+    let mut fields = Map::new();
+    for (key, value) in members {
+        if fields.contains_key(&key) {
+            return Err(format!("\"{key}\" appears twice"));
+        }
+        order.push(key.clone());
+        fields.insert(key, value);
+    }
+    let record = parse_fields(&fields)?;
+    let expected = key_order(&record, &fields);
+    if order != expected {
+        let expected: Vec<String> = expected.iter().map(|key| format!("\"{key}\"")).collect();
+        return Err(format!(
+            "keys must come in this order: {}",
+            expected.join(", ")
+        ));
+    }
+    Ok(record)
+}
+
+/// The key order the specification and grammar prescribe for a record.
+fn key_order(record: &Record, fields: &Map<String, Value>) -> Vec<&'static str> {
+    match record {
+        Record::Step { .. } => vec!["step", "goal"],
+        Record::Act(_) => {
+            let mut order = vec!["act", "step", "do"];
+            order.extend(
+                ACT_KEYS[3..]
+                    .iter()
+                    .filter(|key| fields.contains_key(**key)),
+            );
+            order
+        }
+        Record::Cancel(_) => vec!["cancel"],
+        Record::Ask(_) => vec!["ask"],
+        Record::Done(_) => vec!["done"],
+    }
+}
+
+fn parse_fields(fields: &Map<String, Value>) -> Result<Record, String> {
+    let line = Line { fields };
     if fields.contains_key("act") {
         line.only("an act", &ACT_KEYS)?;
         return line.act().map(Record::Act);
@@ -454,6 +527,56 @@ mod tests {
             r#"Line 4 was rejected: "step" is missing. Lines before it were kept; nothing after it was read. Reply again from that line."#
         );
         assert_eq!(parser.next_record(), None);
+    }
+
+    #[test]
+    fn keys_out_of_order_or_written_twice_are_refused() {
+        for (line, expected) in [
+            (
+                r#"{"goal":"x","step":1}"#,
+                r#"keys must come in this order: "step", "goal""#,
+            ),
+            (
+                r#"{"act":1,"do":"click","step":1,"control":3}"#,
+                r#"keys must come in this order: "act", "step", "do", "control""#,
+            ),
+            (
+                r#"{"act":1,"step":1,"do":"press","keys":"tab","control":3}"#,
+                r#"keys must come in this order: "act", "step", "do", "control", "keys""#,
+            ),
+            (
+                r#"{"act":1,"step":1,"do":"click","confirm":"Sure?","control":3}"#,
+                r#"keys must come in this order: "act", "step", "do", "control", "confirm""#,
+            ),
+            (
+                r#"{"act":1,"step":1,"do":"click","control":1,"control":3}"#,
+                r#""control" appears twice"#,
+            ),
+            (
+                r#"{"step":1,"goal":"a","goal":"b"}"#,
+                r#""goal" appears twice"#,
+            ),
+        ] {
+            assert_eq!(problem(line), expected, "{line}");
+        }
+        assert!(
+            parse_line(
+                r#"{"act":1,"step":1,"do":"press","control":3,"keys":"tab","confirm":"Sure?"}"#
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn an_empty_reply_is_an_error() {
+        for reply in ["", "\n\n", "```json\n```\n"] {
+            let error = parse_reply(reply).unwrap_err();
+            assert_eq!(
+                (error.line, error.problem.as_str()),
+                (1, "the reply is empty; write at least one line"),
+                "{reply:?}"
+            );
+        }
     }
 
     #[test]

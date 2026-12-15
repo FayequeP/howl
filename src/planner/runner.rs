@@ -106,7 +106,6 @@ struct Hands<'h> {
     approver: &'h mut dyn Approver,
     inbox: &'h mut dyn Inbox,
     clock: &'h dyn Clock,
-    started: Duration,
 }
 
 /// One task: its instructions, its plan and its budget. `run` drives it until
@@ -118,8 +117,11 @@ pub struct Task {
     limits: Limits,
     turns: u32,
     actions: usize,
+    /// Steps added since the latest instruction.
+    new_steps: usize,
     invalid_in_row: u32,
     feedback: Option<String>,
+    /// Attempts that changed nothing, by action and screen.
     attempts: HashMap<(String, u64), u32>,
     started: Option<Duration>,
     /// Set by a new instruction: nothing plays until the next reply has ended,
@@ -135,6 +137,7 @@ impl Task {
             limits,
             turns: 0,
             actions: 0,
+            new_steps: 0,
             invalid_in_row: 0,
             feedback: None,
             attempts: HashMap::new(),
@@ -151,24 +154,28 @@ impl Task {
         &self.instructions
     }
 
-    /// Model replies so far for the current instruction.
+    /// Model replies so far for the latest instruction.
     pub fn turns(&self) -> u32 {
         self.turns
     }
 
-    /// Add the user's answer or a new instruction after `run` returned. The
-    /// turn, action and time budgets start again; done steps stay done.
+    /// Add the user's answer or a new instruction after `run` returned. Done
+    /// steps stay done.
     pub fn instruct(&mut self, text: impl Into<String>) {
         self.add_instruction(text.into());
-        self.turns = 0;
-        self.actions = 0;
-        self.invalid_in_row = 0;
-        self.started = None;
     }
 
+    /// Every new instruction, including a correction mid-task, starts the
+    /// limits again and lets an action that changed nothing be tried again.
     fn add_instruction(&mut self, text: String) {
         self.instructions.push(text);
         self.hold = true;
+        self.turns = 0;
+        self.actions = 0;
+        self.new_steps = 0;
+        self.invalid_in_row = 0;
+        self.attempts.clear();
+        self.started = None;
     }
 
     pub fn run(&mut self, boundaries: &mut Boundaries<'_>) -> Outcome {
@@ -180,20 +187,18 @@ impl Task {
             inbox,
             clock,
         } = boundaries;
-        let started = *self.started.get_or_insert_with(|| clock.now());
         let mut hands = Hands {
             executor: &mut **executor,
             observer: &mut **observer,
             approver: &mut **approver,
             inbox: &mut **inbox,
             clock: *clock,
-            started,
         };
         loop {
             if self.turns >= self.limits.max_turns {
                 return Outcome::Stuck(Stuck::TurnLimit(self.turns));
             }
-            if let Err(Interrupt::Stop(outcome)) = self.check_time(&hands) {
+            if let Err(Interrupt::Stop(outcome)) = self.check_time(hands.clock) {
                 return outcome;
             }
             if let Some(text) = hands.inbox.poll() {
@@ -237,10 +242,8 @@ impl Task {
                             break 'reading;
                         }
                         record => {
-                            if let Record::Step { id, .. } = record
-                                && self.queue.step(id).is_none()
-                                && self.queue.steps().len() >= self.limits.max_steps
-                            {
+                            let new_step = matches!(record, Record::Step { id, .. } if self.queue.step(id).is_none());
+                            if new_step && self.new_steps >= self.limits.max_steps {
                                 return Outcome::Stuck(Stuck::StepLimit(self.limits.max_steps));
                             }
                             if let Err(problem) = self.queue.apply(&record, &table) {
@@ -249,6 +252,9 @@ impl Task {
                                     problem,
                                 });
                                 break 'reading;
+                            }
+                            if new_step {
+                                self.new_steps += 1;
                             }
                         }
                     }
@@ -274,11 +280,13 @@ impl Task {
                         stream_ended = true;
                     }
                 }
-                if let Err(Interrupt::Stop(outcome)) = self.check_time(&hands) {
+                if let Err(Interrupt::Stop(outcome)) = self.check_time(hands.clock) {
                     return outcome;
                 }
             }
             drop(stream);
+            // A cut-off or rejected reply leaves the step it was writing open,
+            // so the next reply can still add to it; steps before it are done.
             self.queue.seal_all();
 
             if corrected {
@@ -293,16 +301,16 @@ impl Task {
                 continue;
             }
             self.invalid_in_row = 0;
+            self.queue.close();
             if let Some(End::Ask(question)) = end {
+                self.queue.seal_all();
                 return Outcome::Asked(question);
             }
-            if self.hold {
-                self.hold = false;
-                match self.play_ready(&mut hands) {
-                    Ok(()) => {}
-                    Err(Interrupt::Stop(outcome)) => return outcome,
-                    Err(Interrupt::Correction) => continue,
-                }
+            self.hold = false;
+            match self.play_ready(&mut hands) {
+                Ok(()) => {}
+                Err(Interrupt::Stop(outcome)) => return outcome,
+                Err(Interrupt::Correction) => continue,
             }
             self.queue.seal_all();
             if let Some(End::Done(summary)) = end {
@@ -314,8 +322,10 @@ impl Task {
         }
     }
 
-    fn check_time(&self, hands: &Hands<'_>) -> Result<(), Interrupt> {
-        if hands.clock.now().saturating_sub(hands.started) >= self.limits.max_time {
+    fn check_time(&mut self, clock: &dyn Clock) -> Result<(), Interrupt> {
+        let now = clock.now();
+        let started = *self.started.get_or_insert(now);
+        if now.saturating_sub(started) >= self.limits.max_time {
             return Err(Interrupt::Stop(Outcome::Stuck(Stuck::TimeLimit(
                 self.limits.max_time,
             ))));
@@ -331,7 +341,7 @@ impl Task {
                 self.add_instruction(text);
                 return Err(Interrupt::Correction);
             }
-            self.check_time(hands)?;
+            self.check_time(hands.clock)?;
             if self.actions >= self.limits.max_actions {
                 return Err(Interrupt::Stop(Outcome::Stuck(Stuck::ActionLimit(
                     self.limits.max_actions,
@@ -357,12 +367,8 @@ impl Task {
             return Ok(());
         }
 
-        let tries = self
-            .attempts
-            .entry((action.op.signature(), before.fingerprint()))
-            .or_default();
-        *tries += 1;
-        if *tries > self.limits.max_repeats {
+        let attempt = (action.op.signature(), before.fingerprint());
+        if self.attempts.get(&attempt).copied().unwrap_or_default() >= self.limits.max_repeats {
             return Err(Interrupt::Stop(Outcome::Stuck(Stuck::Repeated {
                 act,
                 description: safety::describe(&action, &before),
@@ -394,6 +400,9 @@ impl Task {
                 Evidence::NoChange | Evidence::Unknown => ActState::Unverified,
             },
         };
+        if !matches!(state, ActState::Verified(_)) {
+            *self.attempts.entry(attempt).or_default() += 1;
+        }
         self.queue.record(act, state);
         Ok(())
     }

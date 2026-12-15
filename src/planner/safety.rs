@@ -2,6 +2,7 @@ use super::{
     action::{ActId, Action, Op, StepId},
     boundary::{Control, Snapshot},
 };
+use crate::{commands::named_impact, safety::contract::Impact as ProductImpact};
 
 /// Impact classes assigned by trusted code from the action and the screen,
 /// never from the model's words.
@@ -67,13 +68,43 @@ const PERMISSIONS: &[&str] = &[
     "trust",
     "elevate",
     "make public",
+];
+/// Words that make a switch or checkbox a permission setting.
+const PERMISSION_SWITCHES: &[&str] = &["access", "microphone", "camera", "location", "contacts"];
+const SWITCH_ROLES: &[&str] = &["checkbox", "togglebutton", "switch"];
+/// Button names that only confirm whatever the window asks about.
+const GENERIC: &[&str] = &[
+    "ok",
+    "okay",
+    "yes",
+    "yes to all",
+    "continue",
+    "continue anyway",
+    "confirm",
+    "proceed",
+    "apply",
+    "finish",
+    "done",
+    "agree",
+    "i agree",
+    "go",
+];
+/// Parts of an app name that start an installer.
+const INSTALLERS: &[&str] = &["setup", "install", "msiexec", "winget", "choco"];
+/// Apps that can change anything on the PC.
+const SHELLS: &[&str] = &[
+    "cmd",
+    "pwsh",
+    "powershell",
+    "wt",
+    "terminal",
+    "bash",
+    "wsl",
     "regedit",
     "registry editor",
-    "powershell",
-    "cmd",
     "command prompt",
-    "terminal",
     "gpedit",
+    "mmc",
 ];
 const PAY: &[&str] = &[
     "pay",
@@ -121,7 +152,25 @@ fn mentions(words: &[String], phrases: &[&str]) -> bool {
     })
 }
 
+/// The product's own trusted classifier (`commands::named_impact`), so the
+/// planner is never less strict than the rest of the product.
+fn by_product_words(text: &str) -> Impact {
+    match named_impact(text) {
+        ProductImpact::Routine => Impact::Routine,
+        ProductImpact::Send => Impact::Send,
+        ProductImpact::Delete => Impact::Delete,
+        ProductImpact::Pay => Impact::Pay,
+        ProductImpact::Install => Impact::Install,
+        ProductImpact::Permissions | ProductImpact::AdminOrUac => Impact::Permissions,
+        ProductImpact::Unknown => Impact::Unknown,
+    }
+}
+
 fn by_words(text: &str) -> Impact {
+    first_sensitive([by_own_words(text), by_product_words(text)])
+}
+
+fn by_own_words(text: &str) -> Impact {
     let words = words(text);
     [
         (INSTALL, Impact::Install),
@@ -160,7 +209,7 @@ const TEXT_ROLES: &[&str] = &["edit", "document"];
 /// focused control. A key that can activate or commit something asks when
 /// that control is unknown, and access-key and Windows chords always ask,
 /// because they can reach controls other than the focused one.
-fn press_impact(keys: &str, target: Option<&Control>) -> Impact {
+fn press_impact(keys: &str, target: Option<&Control>, window: &str) -> Impact {
     let by_keys = by_keys(keys);
     if by_keys.needs_approval() {
         return by_keys;
@@ -180,8 +229,50 @@ fn press_impact(keys: &str, target: Option<&Control>) -> Impact {
     match target {
         None => Impact::Unknown,
         Some(row) if TEXT_ROLES.contains(&row.role.to_lowercase().as_str()) => Impact::Routine,
-        Some(row) => by_words(&row.name),
+        Some(row) => activation(row, window),
     }
+}
+
+/// Activating `row`: its own name decides; a permission switch asks; and a
+/// generic button such as OK or Yes takes the impact of what its window is
+/// about, such as "Delete File" or "Confirm purchase".
+fn activation(row: &Control, window: &str) -> Impact {
+    let name = by_words(&row.name);
+    if name.needs_approval() {
+        return name;
+    }
+    if SWITCH_ROLES.contains(&row.role.to_lowercase().as_str()) {
+        let switch = switch_impact(&row.name);
+        if switch.needs_approval() {
+            return switch;
+        }
+    }
+    if GENERIC.contains(&words(&row.name).join(" ").as_str()) {
+        return by_words(window);
+    }
+    Impact::Routine
+}
+
+fn switch_impact(name: &str) -> Impact {
+    match mentions(&words(name), PERMISSION_SWITCHES) {
+        true => Impact::Permissions,
+        false => Impact::Routine,
+    }
+}
+
+fn app_impact(app: &str) -> Impact {
+    let compact: String = app
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect();
+    if INSTALLERS.iter().any(|part| compact.contains(part)) {
+        return Impact::Install;
+    }
+    if mentions(&words(app), SHELLS) {
+        return Impact::Permissions;
+    }
+    by_words(app)
 }
 
 fn first_sensitive(impacts: impl IntoIterator<Item = Impact>) -> Impact {
@@ -201,19 +292,26 @@ pub fn target<'a>(action: &Action, snapshot: &'a Snapshot) -> Option<&'a Control
     }
 }
 
-/// Classify an action against the control it reaches, as `target` finds it.
-pub fn classify(action: &Action, target: Option<&Control>) -> Impact {
+/// Classify an action against the control it reaches in `snapshot` and the
+/// window it is in.
+pub fn classify(action: &Action, snapshot: &Snapshot) -> Impact {
+    let target = target(action, snapshot);
     if action.op.control().is_some() && target.is_none() {
         return Impact::Unknown;
     }
-    let name = target.map_or(Impact::Routine, |control| by_words(&control.name));
+    let window = snapshot.window.as_str();
+    let name = target.map_or(Impact::Routine, |row| by_words(&row.name));
     match &action.op {
-        Op::Click { .. } | Op::Toggle { .. } => name,
+        Op::Click { .. } => target.map_or(Impact::Routine, |row| activation(row, window)),
+        Op::Toggle { .. } => first_sensitive([
+            name,
+            target.map_or(Impact::Routine, |row| switch_impact(&row.name)),
+        ]),
         Op::Select { option, .. } => first_sensitive([name, by_words(option)]),
         Op::Type { text, .. } if text.contains(['\n', '\r']) => Impact::Send,
         Op::Type { .. } | Op::Scroll { .. } => Impact::Routine,
-        Op::Press { keys, .. } => press_impact(keys, target),
-        Op::Open { app } => by_words(app),
+        Op::Press { keys, .. } => press_impact(keys, target, window),
+        Op::Open { app } => app_impact(app),
     }
 }
 
@@ -270,7 +368,7 @@ pub fn describe(action: &Action, snapshot: &Snapshot) -> String {
 /// The approval to ask for before `action` plays, if any. Trusted
 /// classification decides; the model's `confirm` can only add a request.
 pub fn approval_for(action: &Action, snapshot: &Snapshot) -> Option<ApprovalRequest> {
-    let impact = classify(action, target(action, snapshot));
+    let impact = classify(action, snapshot);
     (impact.needs_approval() || action.confirm.is_some()).then(|| ApprovalRequest {
         act: action.id,
         step: action.step,
@@ -292,6 +390,21 @@ mod tests {
             value: String::new(),
             enabled: true,
         }
+    }
+
+    fn judge(action: &Action, row: Option<&Control>) -> Impact {
+        judge_in(action, row, "Form")
+    }
+
+    /// Classify with `row` as the only control, focused, in `window`.
+    fn judge_in(action: &Action, row: Option<&Control>, window: &str) -> Impact {
+        let snapshot = Snapshot {
+            version: 1,
+            window: window.into(),
+            controls: row.into_iter().cloned().collect(),
+            focus: row.map(|row| row.id),
+        };
+        classify(action, &snapshot)
     }
 
     fn act(op: Op) -> Action {
@@ -316,9 +429,9 @@ mod tests {
             ("Allow access", Impact::Permissions),
             ("Save", Impact::Routine),
             ("Sender", Impact::Routine),
-            ("Display order", Impact::Routine),
+            ("Display order", Impact::Pay),
         ] {
-            assert_eq!(classify(&click, Some(&control(name))), impact, "{name}");
+            assert_eq!(judge(&click, Some(&control(name))), impact, "{name}");
         }
     }
 
@@ -331,25 +444,22 @@ mod tests {
                 keys: keys.into(),
             })
         };
-        assert_eq!(classify(&press("ctrl+enter"), Some(&row)), Impact::Send);
-        assert_eq!(classify(&press("shift+delete"), Some(&row)), Impact::Delete);
-        assert_eq!(classify(&press("ctrl+s"), Some(&row)), Impact::Routine);
+        assert_eq!(judge(&press("ctrl+enter"), Some(&row)), Impact::Send);
+        assert_eq!(judge(&press("shift+delete"), Some(&row)), Impact::Delete);
+        assert_eq!(judge(&press("ctrl+s"), Some(&row)), Impact::Routine);
         let typed = |text: &str| {
             act(Op::Type {
                 control: 7,
                 text: text.into(),
             })
         };
-        assert_eq!(classify(&typed("hello"), Some(&row)), Impact::Routine);
-        assert_eq!(classify(&typed("hello\n"), Some(&row)), Impact::Send);
+        assert_eq!(judge(&typed("hello"), Some(&row)), Impact::Routine);
+        assert_eq!(judge(&typed("hello\n"), Some(&row)), Impact::Send);
         let open = |app: &str| act(Op::Open { app: app.into() });
-        assert_eq!(classify(&open("Notepad"), None), Impact::Routine);
-        assert_eq!(classify(&open("PowerShell"), None), Impact::Permissions);
-        assert_eq!(classify(&open("zoom_setup.exe"), None), Impact::Install);
-        assert_eq!(
-            classify(&act(Op::Click { control: 7 }), None),
-            Impact::Unknown
-        );
+        assert_eq!(judge(&open("Notepad"), None), Impact::Routine);
+        assert_eq!(judge(&open("PowerShell"), None), Impact::Permissions);
+        assert_eq!(judge(&open("zoom_setup.exe"), None), Impact::Install);
+        assert_eq!(judge(&act(Op::Click { control: 7 }), None), Impact::Unknown);
     }
 
     #[test]
@@ -384,12 +494,119 @@ mod tests {
             ("ctrl+c", None, Impact::Routine),
             ("alt+tab", None, Impact::Unknown),
         ] {
-            assert_eq!(
-                classify(&press(keys), target),
-                impact,
-                "{keys} on {target:?}"
+            assert_eq!(judge(&press(keys), target), impact, "{keys} on {target:?}");
+        }
+    }
+
+    #[test]
+    fn the_planner_is_never_less_strict_than_the_product_classifier() {
+        let click = act(Op::Click { control: 7 });
+        for (name, impact) in [
+            ("Order", Impact::Pay),
+            ("Confirm order", Impact::Pay),
+            ("Reset this PC", Impact::Delete),
+            ("Format", Impact::Delete),
+            ("Empty", Impact::Delete),
+            ("Overwrite", Impact::Delete),
+            ("Accept", Impact::Permissions),
+            ("Authorize", Impact::Permissions),
+            ("Sign in", Impact::Permissions),
+            ("Restart now", Impact::Install),
+            ("Run as administrator", Impact::Permissions),
+        ] {
+            assert_eq!(judge(&click, Some(&control(name))), impact, "{name}");
+            assert_ne!(
+                named_impact(name),
+                ProductImpact::Routine,
+                "{name} is sensitive to the product classifier too"
             );
         }
+        let open = |app: &str| act(Op::Open { app: app.into() });
+        for (app, impact) in [
+            ("ChromeSetup.exe", Impact::Install),
+            ("VSCodeUserSetup-x64.exe", Impact::Install),
+            ("msiexec", Impact::Install),
+            ("winget", Impact::Install),
+            ("pwsh", Impact::Permissions),
+            ("wt", Impact::Permissions),
+            ("cmd", Impact::Permissions),
+            ("Notepad", Impact::Routine),
+        ] {
+            assert_eq!(judge(&open(app), None), impact, "{app}");
+        }
+    }
+
+    #[test]
+    fn a_generic_button_takes_the_impact_of_its_window() {
+        let click = act(Op::Click { control: 7 });
+        let press = act(Op::Press {
+            control: None,
+            keys: "space".into(),
+        });
+        for (button, window, impact) in [
+            ("OK", "Delete File", Impact::Delete),
+            ("Yes", "Confirm purchase", Impact::Pay),
+            ("OK", "Install update", Impact::Install),
+            ("Continue", "Send this message?", Impact::Send),
+            ("OK", "Notepad", Impact::Routine),
+            ("Open", "Delete File", Impact::Routine),
+        ] {
+            let row = control(button);
+            assert_eq!(
+                judge_in(&click, Some(&row), window),
+                impact,
+                "{button} in {window}"
+            );
+            assert_eq!(
+                judge_in(&press, Some(&row), window),
+                impact,
+                "space on {button} in {window}"
+            );
+        }
+    }
+
+    #[test]
+    fn delete_chords_and_permission_switches_ask() {
+        let item = Control {
+            role: "listitem".into(),
+            ..control("Report.docx")
+        };
+        let press = |keys: &str| {
+            act(Op::Press {
+                control: Some(7),
+                keys: keys.into(),
+            })
+        };
+        assert_eq!(judge(&press("ctrl+d"), Some(&item)), Impact::Delete);
+        assert_eq!(judge(&press("delete"), Some(&item)), Impact::Delete);
+        for name in [
+            "Microphone access",
+            "Let apps access your location",
+            "Camera",
+        ] {
+            let switch = Control {
+                role: "togglebutton".into(),
+                ..control(name)
+            };
+            assert_eq!(
+                judge(&act(Op::Toggle { control: 7 }), Some(&switch)),
+                Impact::Permissions,
+                "{name}"
+            );
+            assert_eq!(
+                judge(&act(Op::Click { control: 7 }), Some(&switch)),
+                Impact::Permissions,
+                "{name}"
+            );
+        }
+        let link = Control {
+            role: "link".into(),
+            ..control("Quick access")
+        };
+        assert_eq!(
+            judge(&act(Op::Click { control: 7 }), Some(&link)),
+            Impact::Routine
+        );
     }
 
     #[test]
