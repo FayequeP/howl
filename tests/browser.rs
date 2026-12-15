@@ -8,6 +8,10 @@ use zipline::{
     actions::contract::{Action, ActionError, ActionExecutor, Operation, Route},
     browser::{CdpBrowser, contract::BrowserUnavailable},
     uia::contract::{ChangeKind, ElementRef, Role, TreeQuality, UiEvents, UiReader},
+    verification::{
+        EventVerifier,
+        contract::{Verification, Verifier},
+    },
 };
 
 const WAIT: Duration = Duration::from_secs(2);
@@ -81,6 +85,25 @@ fn reads_ax_tree_and_dispatches_actions_against_current_refs() {
         Err(ActionError::StaleTarget)
     );
     assert_eq!(browser.next_event(Duration::ZERO), None);
+    drop(browser);
+    server.join().unwrap();
+}
+
+#[test]
+fn cancelled_toggle_returns_a_receipt_without_state_change_evidence() {
+    let (mut browser, server) = mock(false);
+    let target = browser.snapshot().elements[2].reference;
+    let action = Action {
+        target,
+        operation: Operation::Toggle,
+    };
+    let receipt = browser.execute(&action, Route::BackgroundOnly).unwrap();
+    assert_eq!(receipt.expected.source, target);
+    assert_eq!(receipt.expected.kind, ChangeKind::StateChanged);
+    assert_eq!(
+        EventVerifier.verify(receipt, &mut browser, SHORT),
+        Verification::Unknown
+    );
     drop(browser);
     server.join().unwrap();
 }
@@ -318,9 +341,20 @@ fn serve_cdp(mut stream: BufReader<TcpStream>) {
                 send_frame(stream.get_mut(), 0x81, rejected.as_bytes());
                 continue;
             }
+            "DOM.resolveNode" if command.contains(r#""backendNodeId":43"#) => {
+                r#"{"object":{"objectId":"cancelled-toggle"}}"#
+            }
             "DOM.resolveNode" => {
                 assert!(command.contains(r#""backendNodeId":41"#));
                 r#"{"object":{"objectId":"resolved-id"}}"#
+            }
+            "Runtime.callFunctionOn" if command.contains(r#""objectId":"cancelled-toggle""#) => {
+                assert!(command.contains("this.checked"));
+                assert!(command.contains("this.getAttribute('aria-checked')"));
+                assert!(command.contains("const before = state();"));
+                assert!(command.contains("this.click();"));
+                assert!(command.contains("return state() !== before;"));
+                r#"{"result":{"type":"boolean","value":false}}"#
             }
             "Runtime.callFunctionOn" => {
                 assert!(command.contains(r#""objectId":"resolved-id""#));

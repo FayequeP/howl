@@ -452,16 +452,19 @@ impl ActionExecutor for CdpBrowser {
         if result.get("exceptionDetails").is_some() {
             return Err(ActionError::Unavailable);
         }
-        match result.get("result").and_then(|result| result.get("value")) {
-            Some(Json::Bool(true)) => {}
+        let emit_evidence = match result.get("result").and_then(|result| result.get("value")) {
+            Some(Json::Bool(true)) => true,
+            Some(Json::Bool(false)) if matches!(action.operation, Operation::Toggle) => false,
             Some(Json::Null) => return Err(ActionError::StaleTarget),
             _ => return Err(ActionError::Unavailable),
-        }
+        };
         let expected = UiEvent {
             source: action.target,
             kind,
         };
-        self.evidence.push_back(expected);
+        if emit_evidence {
+            self.evidence.push_back(expected);
+        }
         Ok(Receipt { expected })
     }
 }
@@ -502,9 +505,13 @@ fn script(operation: &Operation) -> (ChangeKind, &'static str, Vec<Json>) {
             ChangeKind::StateChanged,
             r#"
             if (!this.matches('input[type=checkbox], [role=checkbox], [role=switch], [aria-pressed]')
-                || typeof this.click !== 'function' || this.matches(':disabled, [aria-disabled=true]')) return false;
+                || typeof this.click !== 'function' || this.matches(':disabled, [aria-disabled=true]')) return;
+            const state = this.matches('input[type=checkbox]')
+                ? () => this.checked
+                : () => this.getAttribute('aria-checked') ?? this.getAttribute('aria-pressed');
+            const before = state();
             this.click();
-            return true;
+            return state() !== before;
         "#,
             vec![],
         ),
