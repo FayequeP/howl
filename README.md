@@ -44,7 +44,7 @@ through traits. Host-wide wiring lives in `src/main.rs`.
 | Brain | `src/brain/` | Suggest a typed action for unmatched steps via `Brain`; providers never dispatch actions. |
 | Voice | `src/voice/` | CPU-only push-to-talk transcription via `VoiceInput`. |
 | Overlay | `src/overlay/` | Non-blocking progress, confirmation, and result hints via `Overlay`. |
-| Safety | `src/safety/` | Require confirmation for send, delete, pay, permissions, installers, and unknown effects; veto admin/UAC via `SafetyGate`. |
+| Safety | `src/safety/` | Require confirmation for send, delete, pay, permissions, installers, and unknown effects; veto admin/UAC and audit decisions via `SafetyGate`. |
 | Benchmarks | `src/bench/`, `benchmarks/RESULTS.md` | Time and report verification, latency, and working set across five offline Windows task fixtures, with optional Freefall comparison. |
 | Distribution | `packaging/` | Own MSIX packaging and Store signing; no runtime interface. |
 
@@ -56,3 +56,11 @@ redacted inputs. Local CPU models are optional, not part of the 4 GB baseline.
 Optional ChatGPT plan usage and BYOK are future brain adapters, not prerequisites.
 The scaffold does not implement native Windows automation; the fixture benchmark
 does not validate the plan's desktop latency, memory, or minimum-spec targets.
+
+The demo appends safety decisions to `zipline-audit.log` in the working directory.
+`AuditedPolicy::open` accepts a caller-chosen trusted local path. Each record
+stores the time, numeric target reference, operation kind, impact, and decision,
+not the command, UI label, or typed value. The gate blocks if it cannot record a
+decision. The log records assessments, not action results. A confirmation-required
+outcome stops execution; the fixture demo does not offer an approval UI. Elevation
+proposals classified as `AdminOrUac` are blocked, not confirmable.
