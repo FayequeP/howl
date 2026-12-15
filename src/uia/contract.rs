@@ -44,6 +44,7 @@ pub enum ChangeKind {
     SelectionChanged,
     Scrolled,
     StructureChanged,
+    FocusChanged,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
