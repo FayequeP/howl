@@ -39,7 +39,7 @@ try {
         throw 'The Zipline Tray shortcut does not launch the tray app directly.'
     }
     $output = & $exe
-    if ($LASTEXITCODE -ne 0 -or $output -ne 'Usage: zipline click save') {
+    if ($LASTEXITCODE -ne 0 -or $output -notcontains 'Usage: zipline click save') {
         throw "The installed executable did not print its usage successfully: $output"
     }
     Write-Host 'Installed executable and Start menu shortcut verified.'
