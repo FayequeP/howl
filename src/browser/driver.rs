@@ -551,6 +551,7 @@ impl ActionExecutor for CdpBrowser {
 fn script(operation: &Operation) -> (ChangeKind, &'static str, Vec<Json>) {
     let argument = |value| vec![Json::object([("value", value)])];
     match operation {
+        Operation::Explorer(_) => (ChangeKind::StructureChanged, "return false;", vec![]),
         Operation::Invoke => (
             ChangeKind::Invoked,
             r#"

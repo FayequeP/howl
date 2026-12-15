@@ -82,6 +82,13 @@ impl AuditedPolicy {
             Operation::Toggle => "toggle",
             Operation::Select => "select",
             Operation::Scroll { .. } => "scroll",
+            Operation::Explorer(crate::actions::contract::ExplorerCommand::CreateFolder(_)) => {
+                "create_folder"
+            }
+            Operation::Explorer(crate::actions::contract::ExplorerCommand::Rename { .. }) => {
+                "rename"
+            }
+            Operation::Explorer(crate::actions::contract::ExplorerCommand::Move { .. }) => "move",
         };
         let record = format!(
             "unix_ms={time} snapshot={} target={} operation={operation} impact={:?} decision={decision:?}\n",

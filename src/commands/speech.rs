@@ -136,7 +136,7 @@ pub(super) fn resolve_spoken_detailed<'s>(
     DetailedResolution::Unmatched
 }
 
-fn clean_start(mut clause: &str) -> &str {
+pub(super) fn clean_start(mut clause: &str) -> &str {
     loop {
         clause = clause.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
         let Some((word, rest)) = split_verb(clause) else {
@@ -224,7 +224,8 @@ fn before_then(rest: &str) -> &str {
 }
 
 fn is_payload(verb: &str) -> bool {
-    TYPE_VERBS.contains(&verb) || matches!(verb, "ty" | "append" | "set" | "search")
+    TYPE_VERBS.contains(&verb)
+        || matches!(verb, "ty" | "append" | "set" | "search" | "create" | "rename" | "move")
 }
 
 /// Select the next clause from the current snapshot, without splitting an

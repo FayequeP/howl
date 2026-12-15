@@ -38,6 +38,9 @@ impl NativeExecutor {
 
 impl ActionExecutor for NativeExecutor {
     fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError> {
+        if matches!(action.operation, Operation::Explorer(_)) {
+            return Err(ActionError::Unavailable);
+        }
         self.execute_with(action, route, background)
     }
 }
@@ -190,6 +193,7 @@ fn background(
     operation: &Operation,
 ) -> windows::core::Result<bool> {
     match operation {
+        Operation::Explorer(_) => return Ok(false),
         Operation::Invoke => {
             let Some(pattern) =
                 pattern::<IUIAutomationInvokePattern>(element, UIA_InvokePatternId)?

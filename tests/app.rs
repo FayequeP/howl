@@ -39,6 +39,99 @@ use zipline::{
 
 static DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(windows)]
+#[test]
+fn explorer_commands_are_audited_and_overwrites_require_confirmation() {
+    use zipline::app::driver::ExplorerChange;
+
+    struct Explorer(PathBuf, Rc<RefCell<Vec<String>>>);
+
+    impl UiDriver for Explorer {
+        fn label(&self) -> &str {
+            "explorer-test"
+        }
+
+        fn snapshot(&mut self) -> Snapshot {
+            Snapshot {
+                version: 1,
+                quality: TreeQuality::Partial,
+                elements: vec![],
+            }
+        }
+
+        fn discard_pending(&mut self) {}
+
+        fn next_event(&mut self, _: Duration) -> Option<UiEvent> {
+            None
+        }
+
+        fn execute(&mut self, _: &Action, _: Route) -> Result<Receipt, ActionError> {
+            panic!("Explorer commands must not dispatch a generic UI action");
+        }
+
+        fn explorer_folder(&mut self) -> Option<PathBuf> {
+            Some(self.0.clone())
+        }
+
+        fn execute_explorer(&mut self, change: &ExplorerChange) -> Result<bool, ActionError> {
+            self.1.borrow_mut().push(format!("{change:?}"));
+            Ok(true)
+        }
+    }
+
+    let dir = TestDir::new("explorer-dispatch");
+    let audit_path = dir.0.join("audit");
+    fs::create_dir(dir.0.join("Archive")).unwrap();
+    fs::write(dir.0.join("Invoice.txt"), "source").unwrap();
+    fs::write(dir.0.join("Duplicate.txt"), "original").unwrap();
+    fs::write(dir.0.join("Archive").join("Invoice.txt"), "original").unwrap();
+    let dispatched = Rc::new(RefCell::new(Vec::new()));
+    let mut session = AppSession::new(
+        Box::new(Explorer(dir.0.clone(), dispatched.clone())),
+        Box::new(AuditedPolicy::open(&audit_path).unwrap()),
+        Box::new(RecordingOverlay::default()),
+        Box::new(zipline::ocr::NoOcr),
+        Box::new(zipline::brain::DisabledBrain),
+        CredentialStore::default(),
+        FileSkills::open(&dir.0.join("skills")).unwrap(),
+        Route::BackgroundOnly,
+        Duration::from_millis(1),
+    );
+    let mut io = ScriptedIo::new(Vec::<&str>::new(), [false, false, true]);
+    assert_eq!(
+        session.run_spoken_request(
+            "please create folder Receipts then rename Invoice to Invoice 2026",
+            &mut io
+        ),
+        std::process::ExitCode::SUCCESS
+    );
+    assert_eq!(
+        session.run_spoken_request("rename Invoice to Duplicate", &mut io),
+        std::process::ExitCode::FAILURE
+    );
+    assert_eq!(
+        session.run_spoken_request("move Invoice to Archive", &mut io),
+        std::process::ExitCode::FAILURE
+    );
+    assert_eq!(dispatched.borrow().len(), 2);
+    assert_eq!(
+        session.run_spoken_request("move Invoice to Archive", &mut io),
+        std::process::ExitCode::SUCCESS
+    );
+    assert_eq!(dispatched.borrow().len(), 3);
+    assert_eq!(io.confirm_prompts.len(), 3);
+    assert!(
+        io.confirm_prompts
+            .iter()
+            .all(|prompt| prompt.contains("replaces the existing file"))
+    );
+    let audit = fs::read_to_string(audit_path).unwrap();
+    assert!(audit.contains("operation=create_folder impact=Routine decision=Allow"));
+    assert!(audit.contains("operation=rename impact=Delete decision=Confirm(Delete)"));
+    assert!(audit.contains("operation=move impact=Delete decision=Confirm(Delete)"));
+    assert!(!audit.contains("Invoice"));
+}
+
 #[test]
 fn missing_invoke_event_requires_the_expected_explorer_folder_change() {
     struct Explorer {

@@ -1,25 +1,36 @@
-use super::{SplitDriver, UiDriver};
+use super::{ExplorerChange, SplitDriver, UiDriver};
 use crate::{
     actions::{
         NativeExecutor,
-        contract::{Action, ActionError, Receipt, Route},
+        contract::{Action, ActionError, ExplorerCommand, Receipt, Route},
     },
     uia::{
         NativeUi, NativeUiEvents,
         contract::{Snapshot, UiEvent},
     },
 };
-use std::{path::PathBuf, time::Duration};
+use std::{
+    fs,
+    os::windows::ffi::OsStrExt,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use windows::{
     Win32::{
         Foundation::HWND,
-        System::Com::{CLSCTX_LOCAL_SERVER, CoCreateInstance},
+        Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW},
+        System::Com::{CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, CoCreateInstance},
         UI::{
-            Shell::{Folder2, IShellFolderViewDual, IShellWindows, IWebBrowserApp, ShellWindows},
+            Shell::{
+                FOF_ALLOWUNDO, FOF_NO_CONNECTED_ELEMENTS, FOF_NOERRORUI, FOFX_ADDUNDORECORD,
+                FOFX_EARLYFAILURE, FileOperation, Folder2, IFileOperation, IShellFolderViewDual,
+                IShellItem, IShellWindows, IWebBrowserApp, SHCreateItemFromParsingName,
+                ShellWindows,
+            },
             WindowsAndMessaging::GetClassNameW,
         },
     },
-    core::Interface,
+    core::{Interface, PCWSTR},
 };
 
 pub(super) struct Desktop {
@@ -50,6 +61,89 @@ impl UiDriver for Desktop {
 
     fn explorer_folder(&mut self) -> Option<PathBuf> {
         folder(self.window)
+    }
+
+    fn execute_explorer(&mut self, change: &ExplorerChange) -> Result<bool, ActionError> {
+        if self.explorer_folder().as_ref() != Some(&change.directory)
+            || ExplorerChange::prepare(change.directory.clone(), change.command.clone())? != *change
+        {
+            return Err(ActionError::StaleTarget);
+        }
+        if change.collision {
+            replace_file(
+                change.source.as_deref().ok_or(ActionError::Unavailable)?,
+                &change.destination,
+            )?;
+        } else if !shell_change(self.window, change).map_err(|_| ActionError::Unavailable)? {
+            return Ok(false);
+        }
+        if let Some(source) = &change.source {
+            Ok(
+                matches!(fs::symlink_metadata(source), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+                    && fs::symlink_metadata(&change.destination).is_ok(),
+            )
+        } else {
+            Ok(change.destination.is_dir())
+        }
+    }
+}
+
+fn wide(value: &std::ffi::OsStr) -> Vec<u16> {
+    value.encode_wide().chain([0]).collect()
+}
+
+#[allow(unsafe_code)]
+fn replace_file(source: &Path, destination: &Path) -> Result<(), ActionError> {
+    let (source, destination) = (wide(source.as_os_str()), wide(destination.as_os_str()));
+    unsafe {
+        MoveFileExW(
+            PCWSTR(source.as_ptr()),
+            PCWSTR(destination.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING,
+        )
+    }
+    .map_err(|_| ActionError::Unavailable)
+}
+
+#[allow(unsafe_code)]
+fn shell_change(window: HWND, change: &ExplorerChange) -> windows::core::Result<bool> {
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+    let item = |path: &Path| {
+        let path = wide(path.as_os_str());
+        unsafe { SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(path.as_ptr()), None) }
+    };
+    let parent = item(change.destination.parent().unwrap())?;
+    let name = wide(change.destination.file_name().unwrap());
+    let name = PCWSTR(name.as_ptr());
+    unsafe {
+        let operation: IFileOperation =
+            CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
+        operation.SetOwnerWindow(window)?;
+        operation.SetOperationFlags(
+            FOF_ALLOWUNDO
+                | FOFX_ADDUNDORECORD
+                | FOF_NO_CONNECTED_ELEMENTS
+                | FOF_NOERRORUI
+                | FOFX_EARLYFAILURE,
+        )?;
+        match (&change.command, &change.source) {
+            (ExplorerCommand::CreateFolder(_), None) => operation.NewItem(
+                &parent,
+                FILE_ATTRIBUTE_DIRECTORY.0,
+                name,
+                PCWSTR::null(),
+                None,
+            )?,
+            (ExplorerCommand::Rename { .. }, Some(source)) => {
+                operation.RenameItem(&item(source)?, name, None)?
+            }
+            (ExplorerCommand::Move { .. }, Some(source)) => {
+                operation.MoveItem(&item(source)?, &parent, name, None)?
+            }
+            _ => return Ok(false),
+        }
+        operation.PerformOperations()?;
+        Ok(!operation.GetAnyOperationsAborted()?.as_bool())
     }
 }
 

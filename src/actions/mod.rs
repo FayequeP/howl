@@ -46,6 +46,9 @@ impl ActionExecutor for FixtureExecutor {
     }
 
     fn execute(&mut self, action: &Action, _route: Route) -> Result<Receipt, ActionError> {
+        if matches!(action.operation, Operation::Explorer(_)) {
+            return Err(ActionError::Unavailable);
+        }
         if action.target.snapshot != self.snapshot.version
             || !self
                 .snapshot
@@ -70,6 +73,7 @@ fn receipt_for(action: &Action) -> Receipt {
         Operation::Toggle => ChangeKind::StateChanged,
         Operation::Select => ChangeKind::SelectionChanged,
         Operation::Scroll { .. } => ChangeKind::Scrolled,
+        Operation::Explorer(_) => ChangeKind::StructureChanged,
     };
     Receipt {
         expected: UiEvent {
