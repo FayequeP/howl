@@ -24,17 +24,17 @@ checked at the end of Setup) to open the guided 4-step first-run wizard:
 
 1. **Offline voice setup** — one-click download of the free CPU-only Vosk
    runtime and small English model (~54 MB, verified by SHA-256 before
-   unpacking), or skip to use typing only.
+   unpacking).
 2. **Microphone check** — detects your Windows default microphone and privacy
    permissions, links directly to Windows Sound / Microphone privacy settings
    if blocked, and provides a live level meter.
-3. **Quick guide** — explains the global shortcut (**Ctrl+Alt+Space**),
-   speaking/typing commands, and safety confirmations.
+3. **Quick guide** — explains the global push-to-talk shortcut
+   (**Ctrl+Alt+Space**), speaking commands, and safety confirmations.
 4. **First spoken task** — lets you safely try saying **click save** against
-   the built-in simulation (with a typing fallback).
+   the built-in simulation.
 
-After setup, press **Ctrl+Alt+Space** or use the notification area icon to open
-the command bar, or choose **Setup guide & voice...** (or run
+After setup, hold **Ctrl+Alt+Space** from any app to speak, or choose
+**Setup guide & voice...** from the notification area icon (or run
 `zipline-tray.exe --setup`) to revisit the wizard anytime. To try the CLI, run
 `"%LOCALAPPDATA%\Programs\Zipline\zipline.exe" click save` from Command Prompt
 (use the chosen install path if you changed it during setup).

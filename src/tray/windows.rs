@@ -898,10 +898,7 @@ impl App {
             if !mic_status.is_ready() {
                 set_text(
                     self.result,
-                    &format!(
-                        "{} Open Setup guide to fix, or type below.",
-                        mic_status.summary()
-                    ),
+                    &format!("{} Open Setup guide to fix.", mic_status.summary()),
                 );
                 return;
             }
@@ -977,32 +974,14 @@ impl App {
     unsafe fn wizard_secondary_action(&self) {
         unsafe {
             let step = self.wizard.borrow().step;
-            match step {
-                WizardStep::MicCheck => {
-                    self.stop_active_audio();
-                    {
-                        let mut wiz = self.wizard.borrow_mut();
-                        wiz.mic_status = probe_microphone();
-                        wiz.mic_test = MicTestOutcome::NotRun;
-                    }
-                    self.render_wizard();
-                }
-                WizardStep::TryVoice => {
-                    let outcome = shell::run_demo("click save", |prompt| {
-                        confirm(self.wizard_ui.window, prompt)
-                    });
+            if step == WizardStep::MicCheck {
+                self.stop_active_audio();
+                {
                     let mut wiz = self.wizard.borrow_mut();
-                    wiz.practice = if outcome == StepOutcome::Completed(Verification::Verified) {
-                        PracticeState::Succeeded {
-                            transcript: "click save (typed)".into(),
-                        }
-                    } else {
-                        PracticeState::Error(shell::step_status("click save", outcome))
-                    };
-                    drop(wiz);
-                    self.render_wizard();
+                    wiz.mic_status = probe_microphone();
+                    wiz.mic_test = MicTestOutcome::NotRun;
                 }
-                _ => {}
+                self.render_wizard();
             }
         }
     }
@@ -1059,7 +1038,6 @@ impl App {
                 let _ = wizard::mark_first_run_complete(marker);
             }
             let _ = ShowWindow(self.wizard_ui.window, SW_HIDE);
-            self.open_command();
         }
     }
 
@@ -1302,7 +1280,7 @@ impl App {
                             Ok(None) => {
                                 set_text(
                                     self.result,
-                                    "No speech heard. Try again or type a command.",
+                                    "No speech heard. Hold Ctrl+Alt+Space or click Speak to try again.",
                                 );
                             }
                             Err(message) => set_text(self.result, &message),
