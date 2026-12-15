@@ -1,7 +1,7 @@
 use super::{
-    BARE_BUTTONS, Grammar, INVOKE_VERBS, TYPE_VERBS, Targets,
+    BARE_BUTTONS, DetailedResolution, Grammar, INVOKE_VERBS, MatchMode, TYPE_VERBS, Targets,
     contract::{CommandResolver, Resolution},
-    normalize_name, resolve, split_verb, unquote,
+    normalize_name, resolve_detailed, split_verb, target_words, unquote,
 };
 use crate::{
     actions::contract::Operation,
@@ -34,46 +34,61 @@ impl CommandResolver for SpeechResolver<'_> {
         if snapshot.quality == TreeQuality::Unavailable {
             return Resolution::Unmatched;
         }
+        let detailed = resolve_spoken_detailed(clause, snapshot);
+        if !matches!(detailed, DetailedResolution::Unmatched) {
+            return detailed.into_resolution();
+        }
         let clause = clean_start(clause);
-        let Some((verb, rest)) = spoken_verb(clause) else {
-            return Resolution::Unmatched;
-        };
-        let rest = if is_payload(&verb) {
-            rest
-        } else {
-            let exact = Grammar.resolve(&format!("{verb} {rest}"), snapshot);
-            if exact != Resolution::Unmatched {
-                return exact;
-            }
-            trim_politeness(rest)
-        };
-        let command = format!("{verb} {rest}");
-        let exact = if verb == "search" && !rest.is_empty() {
-            Targets {
-                snapshot,
-                fuzzy: false,
-            }
-            .pick("Search", &[Role::Edit], |_| {
-                Operation::SetValue(unquote(rest).into())
-            })
-        } else {
-            Grammar.resolve(&command, snapshot)
-        };
-        if exact != Resolution::Unmatched {
-            return exact;
-        }
-        if verb != "search" || rest.is_empty() {
-            let fuzzy = resolve(&command, snapshot, true);
-            if fuzzy != Resolution::Unmatched {
-                return fuzzy;
-            }
-        }
         self.fallback
             .and_then(|fallback| fallback.suggest_command(clause, snapshot))
             .map_or(Resolution::Unmatched, |suggestion| {
                 Grammar.resolve(&suggestion, snapshot)
             })
     }
+}
+
+pub(super) fn resolve_spoken_detailed<'s>(
+    clause: &str,
+    snapshot: &'s Snapshot,
+) -> DetailedResolution<'s> {
+    if snapshot.quality == TreeQuality::Unavailable {
+        return DetailedResolution::Unmatched;
+    }
+    let clause = clean_start(clause);
+    let Some((verb, rest)) = spoken_verb(clause) else {
+        return DetailedResolution::Unmatched;
+    };
+    let rest = if is_payload(&verb) {
+        rest
+    } else {
+        let exact = resolve_detailed(&format!("{verb} {rest}"), snapshot, MatchMode::Partial);
+        if !matches!(exact, DetailedResolution::Unmatched) {
+            return exact;
+        }
+        trim_politeness(rest)
+    };
+    let command = format!("{verb} {rest}");
+    let matched = if verb == "search" && !rest.is_empty() {
+        Targets {
+            snapshot,
+            mode: MatchMode::Partial,
+        }
+        .pick_detailed("Search", &[Role::Edit], |_| {
+            Operation::SetValue(unquote(rest).into())
+        })
+    } else {
+        resolve_detailed(&command, snapshot, MatchMode::Partial)
+    };
+    if !matches!(matched, DetailedResolution::Unmatched) {
+        return matched;
+    }
+    if verb != "search" || rest.is_empty() {
+        let fuzzy = resolve_detailed(&command, snapshot, MatchMode::Fuzzy);
+        if !matches!(fuzzy, DetailedResolution::Unmatched) {
+            return fuzzy;
+        }
+    }
+    DetailedResolution::Unmatched
 }
 
 fn clean_start(mut clause: &str) -> &str {
@@ -331,14 +346,14 @@ pub(super) fn number_words(count: &str) -> Option<i32> {
     }
 }
 
-pub(super) fn fuzzy_target<'a>(
+pub(super) fn fuzzy_targets<'a>(
     snapshot: &'a Snapshot,
     targets: &[String],
     roles: &[Role],
-) -> Result<&'a Element, Resolution> {
+) -> Result<&'a Element, Vec<&'a Element>> {
     let targets: Vec<_> = targets.iter().map(|target| target_words(target)).collect();
-    let mut best = None;
-    let mut tied = false;
+    let mut best_score = None;
+    let mut best_elements = Vec::new();
     for element in snapshot.elements.iter().filter(|e| roles.contains(&e.role)) {
         let name = normalize_name(&element.name);
         let name = target_words(&name);
@@ -349,26 +364,21 @@ pub(super) fn fuzzy_target<'a>(
         else {
             continue;
         };
-        match best {
-            Some((previous, _)) if score > previous => {}
-            Some((previous, _)) if score == previous => tied = true,
+        match best_score {
+            Some(previous) if score > previous => {}
+            Some(previous) if score == previous => best_elements.push(element),
             _ => {
-                best = Some((score, element));
-                tied = false;
+                best_score = Some(score);
+                best_elements.clear();
+                best_elements.push(element);
             }
         }
     }
-    match best {
-        Some(_) if tied => Err(Resolution::Ambiguous),
-        Some((_, element)) => Ok(element),
-        None => Err(Resolution::Unmatched),
+    match best_elements.as_slice() {
+        [only] => Ok(only),
+        [] => Err(Vec::new()),
+        _ => Err(best_elements),
     }
-}
-
-fn target_words(name: &str) -> Vec<&str> {
-    name.split(|c: char| !c.is_alphanumeric() && !matches!(c, '\'' | '’'))
-        .filter(|word| !word.is_empty())
-        .collect()
 }
 
 fn distance(target: &[&str], name: &[&str]) -> Option<u8> {

@@ -171,7 +171,9 @@ impl NativeExecutor {
         }
         if let Operation::SetValue(text) = operation {
             let control = unsafe { element.CurrentControlType() }.map_err(action_error)?;
-            if (control != UIA_EditControlTypeId && control != UIA_DocumentControlTypeId)
+            if (control != UIA_EditControlTypeId
+                && control != UIA_DocumentControlTypeId
+                && control != UIA_ComboBoxControlTypeId)
                 || unsafe { element.CurrentIsPassword() }
                     .map_err(action_error)?
                     .as_bool()
