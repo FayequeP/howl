@@ -114,7 +114,8 @@ ffmpeg -i .\recording.wav -ar 16000 -ac 1 -c:a pcm_s16le .\click-save.wav
 
 The file is decoded locally without opening the microphone. The transcript
 uses the same speech resolver and safety checks as console push-to-talk.
-Actions that require confirmation do not run.
+When stdin and stdout are interactive terminals, Zipline prompts for approval
+before running a sensitive action. Redirected input cannot approve an action.
 
 ## CPU benchmark
 

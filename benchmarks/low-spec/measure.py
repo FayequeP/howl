@@ -164,10 +164,14 @@ def run_desktop(desk, evidence, exe, args, measure):
             if line == (expected(i) if callable(expected) else expected)
         ]
 
-    measure("cli ready", [exe], input=b":quit\n", marker=b"zipline> ")
+    measure("CLI help", [exe, "--help"], marker=b"Usage:")
     measure("tray idle", [str(args.install_dir / "zipline-tray.exe")], steady=5, times=3)
-    measure("UIA inspect", native, input=b":inspect\n:quit\n",
-            marker=b'"Query"', expect=r"quality: Usable")
+    if args.uia_adapter:
+        measure("UIA inspect", [str(args.uia_adapter.resolve()), str(desk.pid), "inspect"],
+                marker=b'"Query"', expect=r"quality: Usable")
+    elif args.legacy_cli_actions:
+        measure("UIA inspect", native, input=b":inspect\n:quit\n",
+                marker=b'"Query"', expect=r"quality: Usable")
     if args.uia_adapter or args.legacy_cli_actions:
         action_target = [str(args.uia_adapter.resolve()), str(desk.pid)] if args.uia_adapter else native
         suffix = [] if args.uia_adapter else ["into", "Query"]

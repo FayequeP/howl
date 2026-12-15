@@ -22,15 +22,10 @@ if ($setup.ExitCode -ne 0) {
 }
 
 try {
-    if (!(Test-Path $exe) -or !(Test-Path $shortcut)) {
-        throw 'Setup did not install the executable and Start menu shortcut.'
+    if (!(Test-Path $exe) -or (Test-Path $shortcut)) {
+        throw 'Setup must install the voice CLI without a console shortcut.'
     }
     $shell = New-Object -ComObject WScript.Shell
-    $link = $shell.CreateShortcut($shortcut)
-    $cmd = Join-Path $env:SystemRoot 'System32\cmd.exe'
-    if ($link.TargetPath -ne $cmd -or $link.Arguments -ne '/D /K .\zipline.exe' -or $link.WorkingDirectory -ne $installDir) {
-        throw 'The Start menu shortcut does not launch Zipline in a console that stays open.'
-    }
     if (!(Test-Path $tray) -or !(Test-Path $trayShortcut)) {
         throw 'Setup did not install the tray executable and Start menu shortcut.'
     }
@@ -39,14 +34,10 @@ try {
         throw 'The Zipline Tray shortcut does not launch the tray app directly.'
     }
     $output = & $exe --help
-    if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -notmatch 'Usage:') {
+    if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -notmatch '--voice-file') {
         throw "The installed executable did not print its usage successfully: $output"
     }
-    $step = & $exe click save
-    if ($LASTEXITCODE -ne 0 -or ($step -join "`n") -notmatch 'Verified: invoked Save') {
-        throw "The installed executable did not run the fixture step successfully: $step"
-    }
-    Write-Host 'Installed executable and Start menu shortcut verified.'
+    Write-Host 'Installed voice CLI verified.'
     Write-Host 'Installed tray executable and Start menu shortcut verified.'
 }
 finally {

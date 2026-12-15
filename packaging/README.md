@@ -2,7 +2,7 @@
 
 The CI workflow uses Inno Setup 6 to build an unsigned, per-user installer
 for Zipline on x64 Windows. No signing certificate or Store account is needed.
-Setup installs the CLI and tray app with separate Start menu entries.
+Setup installs the voice CLI and tray app, with a Start menu entry for Zipline Tray.
 Download the `zipline-windows-x64-installer` artifact only from a successful CI
 push run on the `main` branch, not from a pull-request run.
 

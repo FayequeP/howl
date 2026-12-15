@@ -213,24 +213,6 @@ fn spoken_compound_does_not_continue_after_unverified_action() {
 }
 
 #[test]
-fn demo_verifies_the_fixture_end_to_end() {
-    let dir = TestDirectory::new("demo");
-    let output = Command::new(env!("CARGO_BIN_EXE_zipline"))
-        .args(["click", "save"])
-        .current_dir(&dir.0)
-        .output()
-        .unwrap();
-
-    assert!(output.status.success());
-    assert_eq!(
-        String::from_utf8(output.stdout).unwrap().trim(),
-        "Verified: invoked Save (simulated; no desktop changes).",
-    );
-    let log = fs::read_to_string(dir.0.join("zipline-audit.log")).unwrap();
-    assert!(log.ends_with("snapshot=1 target=1 operation=invoke impact=Routine decision=Allow\n"));
-}
-
-#[test]
 fn audited_gate_stops_sensitive_dispatch_and_appends_metadata_only() {
     let dir = TestDirectory::new("safety");
     let path = dir.0.join("audit.log");
@@ -302,24 +284,6 @@ fn audited_gate_stops_sensitive_dispatch_and_appends_metadata_only() {
     assert_eq!(entries.next(), None);
 }
 
-#[test]
-fn demo_refuses_to_run_when_audit_log_cannot_be_opened() {
-    let dir = TestDirectory::new("demo-audit-blocked");
-    fs::create_dir(dir.0.join("zipline-audit.log")).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_zipline"))
-        .args(["click", "save"])
-        .current_dir(&dir.0)
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
-    assert!(
-        String::from_utf8(output.stderr)
-            .unwrap()
-            .starts_with("Demo blocked:")
-    );
-}
-
 #[cfg(windows)]
 #[test]
 fn voice_demo_checks_the_audit_log_before_starting_voice_input() {
@@ -338,8 +302,8 @@ fn voice_demo_checks_the_audit_log_before_starting_voice_input() {
 
 #[cfg(windows)]
 #[test]
-fn sherpa_voice_setup_failure_points_to_a_working_typed_command() {
-    let dir = TestDirectory::new("sherpa-typed-fallback");
+fn sherpa_voice_setup_failure_points_to_voice_setup_help() {
+    let dir = TestDirectory::new("sherpa-setup");
     let zipline = env!("CARGO_BIN_EXE_zipline");
     let output = Command::new(zipline)
         .arg("--voice-sherpa")
@@ -353,16 +317,7 @@ fn sherpa_voice_setup_failure_points_to_a_working_typed_command() {
         stderr.contains("expected a runtime DLL and a model directory"),
         "{stderr}"
     );
-    assert!(stderr.contains("zipline click save"), "{stderr}");
-
-    let typed = Command::new(zipline)
-        .args(["click", "save"])
-        .current_dir(&dir.0)
-        .output()
-        .unwrap();
-    assert!(typed.status.success());
-    let stdout = String::from_utf8(typed.stdout).unwrap();
-    assert!(stdout.starts_with("Verified: invoked Save"), "{stdout}");
+    assert!(stderr.contains("--help"), "{stderr}");
 }
 
 #[cfg(windows)]

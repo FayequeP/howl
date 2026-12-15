@@ -12,8 +12,8 @@ On 64-bit Windows 10 or 11, download and extract the
 `zipline-windows-x64-installer` artifact from a successful **CI** push run on
 the `main` branch in GitHub **Actions**. Do not use artifacts from pull-request
 runs. Run `Zipline-<version>-windows-x64-setup.exe`. Setup installs Zipline for
-the current user without administrator rights and adds **Zipline** (CLI) and
-**Zipline Tray** to the Start menu.
+the current user without administrator rights and adds **Zipline Tray**
+to the Start menu.
 
 The installer is unsigned. If SmartScreen warns you, verify that the file came
 from this repository's `main` branch CI before choosing **More info → Run
@@ -35,9 +35,8 @@ checked at the end of Setup) to open the guided 4-step first-run wizard:
 
 After setup, hold **Ctrl+Alt+Space** from any app to speak, or choose
 **Setup guide & voice...** from the notification area icon (or run
-`zipline-tray.exe --setup`) to revisit the wizard anytime. To try the CLI, run
-`"%LOCALAPPDATA%\Programs\Zipline\zipline.exe" click save` from Command Prompt
-(use the chosen install path if you changed it during setup).
+`zipline-tray.exe --setup`) to revisit the wizard anytime. For console
+push-to-talk or an audio recording, see the [offline voice guide](src/voice/README.md).
 To remove Zipline, quit the tray app from its notification area menu, then
 search for Zipline in **Settings → Apps** and select **Uninstall**.
 
@@ -48,8 +47,6 @@ Windows SDK for the default Rust toolchain).
 
 ```sh
 rustup component add rustfmt clippy
-cargo run --locked -- click save
-# Verified: invoked Save (simulated; no desktop changes).
 cargo run --locked --bin zipline-tray
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -65,6 +62,8 @@ confirmation before they run.
 
 Use **Open Zipline** from the notification area icon (check the hidden icons
 menu if needed) to open the voice controls, or **Quit Zipline** to exit.
+Say “append next steps to Body” to add text without replacing what's there.
+Omit the field name only when there is one editable element.
 
 **Provider settings** saves a per-user preference in
 `%LOCALAPPDATA%\Zipline\provider`. The tray runs with deterministic
@@ -184,7 +183,7 @@ point is `src/tray/main.rs`.
 | Module | Path | Responsibility and key interface |
 | --- | --- | --- |
 | Core | `src/core/` | Compose snapshot, command, safety, action, and verification via `Engine::run_step`. |
-| App | `src/app/` | Host CLI, interactive prompt, target drivers (`fixture`, `chrome`, `edge`, `cdp`, and native Windows `desktop` UIA), safety confirmation, skill recording/replay, overlay, OCR, and optional brain wiring. |
+| App | `src/app/` | Host the voice CLI, target drivers (`fixture`, `chrome`, `edge`, `cdp`, and native Windows `desktop` UIA), safety confirmation, skill recording/replay, overlay, OCR, and optional brain wiring. |
 | UI Automation | `src/uia/` | Bulk UIA snapshots, tree quality, versioned references, and event subscriptions via `UiReader` / `UiEvents`. |
 | OCR | `src/ocr/` | Recognize text in changed regions with Windows OCR via `OcrReader`. |
 | Actions | `src/actions/` | Route semantic actions through native patterns, then messages or a bounded foreground lease via `ActionExecutor`. |
@@ -196,7 +195,7 @@ point is `src/tray/main.rs`.
 | Brain | `src/brain/` | Suggest a typed action for unmatched steps via `Brain`; providers never dispatch actions. |
 | Voice | `src/voice/` | CPU-only push-to-talk transcription via `VoiceInput`. |
 | Overlay | `src/overlay/` | Non-blocking progress, confirmation, and result hints via `Overlay`. |
-| Tray | `src/tray/` | Native Windows notification icon, global push-to-talk shortcut and status, and provider preferences. |
+| Tray | `src/tray/` | Native Windows notification icon, global push-to-talk shortcut and status, voice setup, and provider preferences. |
 | Safety | `src/safety/` | Require confirmation for send, delete, pay, permissions, installers, and unknown effects; veto admin/UAC and audit decisions via `SafetyGate`. |
 | Benchmarks | `src/bench/`, `benchmarks/RESULTS.md` | Measure offline task fixtures (with optional Freefall comparison) and run Windows spoken latency and memory gates. |
 | Distribution | `packaging/` | Build and test the unsigned Windows installer; no runtime interface. |
@@ -231,11 +230,11 @@ or minimum-spec targets.
 The CLI demo appends safety decisions to `zipline-audit.log` in the working directory.
 `AuditedPolicy::open` accepts a caller-chosen trusted local path. Each record
 stores the time, numeric target reference, operation kind, impact, and decision,
-not the command, UI label, or typed value. The gate blocks if it cannot record a
+not the command, UI label, or field value. The gate blocks if it cannot record a
 decision. The log records assessments, not action results. Desktop and browser
 control actions always require approval, including each step of a saved skill:
 an unfamiliar or harmless-looking label is not proof that a control is safe.
 Model-suggested actions also always require approval, even in the fixture.
-Approve the specific action in an interactive terminal (including after a final
-voice transcript); piped input and one-shot text commands cannot approve.
+Approve the specific action in the tray confirmation dialog or in an interactive
+terminal when using the voice CLI. Piped input cannot approve.
 Elevation proposals classified as `AdminOrUac` are blocked, not confirmable.

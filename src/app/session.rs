@@ -45,37 +45,16 @@ const INSPECT_LIMIT: usize = 60;
 const REMOTE_PRIVACY_WARNING: &str = "Privacy warning: remote providers receive redacted commands and accessible element names, and BYOK providers may bill your account.";
 
 pub trait UserIo {
-    fn read_line(&mut self, prompt: &str) -> io::Result<Option<String>>;
     fn confirm(&mut self, prompt: &str) -> io::Result<bool>;
     fn println(&mut self, line: &str);
     fn eprintln(&mut self, line: &str);
 }
 
-pub struct StdIo {
-    interactive: bool,
-}
-
-impl StdIo {
-    pub fn new(interactive: bool) -> Self {
-        Self { interactive }
-    }
-}
+pub struct StdIo;
 
 impl UserIo for StdIo {
-    fn read_line(&mut self, prompt: &str) -> io::Result<Option<String>> {
-        let mut stdout = io::stdout();
-        write!(stdout, "{prompt}")?;
-        stdout.flush()?;
-        let mut line = String::new();
-        let read = io::stdin().lock().read_line(&mut line)?;
-        if read == 0 {
-            return Ok(None);
-        }
-        Ok(Some(line.trim_end_matches(['\r', '\n']).to_string()))
-    }
-
     fn confirm(&mut self, prompt: &str) -> io::Result<bool> {
-        if !self.interactive || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             return Ok(false);
         }
         let mut stdout = io::stdout();
@@ -299,12 +278,6 @@ impl AppSession {
             })
     }
 
-    pub fn run_one_shot(&mut self, command: &str, io: &mut dyn UserIo) -> ExitCode {
-        let report = self.run_command(command, io);
-        self.print_report(&report, io);
-        self.finish_one_shot(is_verified(&report))
-    }
-
     pub fn run_spoken_request(&mut self, transcript: &str, io: &mut dyn UserIo) -> ExitCode {
         let resolver = SpeechResolver::default();
         let mut remaining = transcript.trim();
@@ -330,37 +303,18 @@ impl AppSession {
         }
     }
 
-    pub fn run_repl(&mut self, io: &mut dyn UserIo) -> ExitCode {
-        io.println(&format!(
-            "Zipline ready [target: {} | brain: {:?}]. Type a command, or :help for options.",
-            self.driver.label(),
-            self.brain.mode()
-        ));
-        loop {
-            let prompt = if self.recorder.is_recording() {
-                "zipline(rec)> "
-            } else {
-                "zipline> "
-            };
-            let line = match io.read_line(prompt) {
-                Ok(Some(line)) => line,
-                Ok(None) => break,
-                Err(error) => {
-                    io.eprintln(&format!("Input error: {error}"));
-                    self.overlay.hide();
-                    return ExitCode::FAILURE;
-                }
-            };
-            let trimmed = line.trim();
+    pub fn run_script(
+        &mut self,
+        lines: impl IntoIterator<Item = impl AsRef<str>>,
+        io: &mut dyn UserIo,
+    ) -> ExitCode {
+        for line in lines {
+            let trimmed = line.as_ref().trim();
             if trimmed.is_empty() {
                 continue;
             }
             if matches!(trimmed, ":quit" | ":exit" | "quit" | "exit") {
                 break;
-            }
-            if trimmed == ":help" || trimmed == "help" {
-                io.println(interactive_help());
-                continue;
             }
             if trimmed.starts_with(':') {
                 self.handle_meta_command(trimmed, io);
@@ -1181,24 +1135,4 @@ fn parse_kv_pairs(raw: &[&str]) -> Result<Vec<(String, String)>, String> {
         pairs.push((key.trim().to_string(), value.to_string()));
     }
     Ok(pairs)
-}
-
-fn interactive_help() -> &'static str {
-    "\
-Natural commands:
-  click <name> | type <text> into <field> | append <text> to <field> | clear <field>
-  set <field> to <text>
-  toggle <checkbox> | select <name> | scroll up|down [N] in <name>
-Meta commands:
-  :inspect                                 List accessible controls in the current target
-  :target fixture|chrome|edge|desktop|cdp  Switch active target (e.g. :target chrome https://...)
-  :url <URL>                               Navigate the active browser target
-  :screenshot <PATH>                       Save a PNG screenshot from the active browser target
-  :ocr <x> <y> <w> <h>                     Read text in a desktop rectangle via Windows OCR
-  :record start <name> [k=v ...]           Record verified steps into a reusable skill
-  :record finish                           Save the recorded skill to disk
-  :skills                                  List saved skills
-  :skill run <name> [k=v ...]              Replay a saved skill with verification & safety
-  :brain status|off|local|byok|key         Inspect or configure optional Brain providers
-  :quit                                    Exit Zipline"
 }
