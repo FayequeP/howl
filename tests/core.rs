@@ -225,6 +225,22 @@ fn demo_refuses_to_run_when_audit_log_cannot_be_opened() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn voice_demo_checks_the_audit_log_before_starting_voice_input() {
+    let dir = TestDirectory::new("voice-audit-blocked");
+    fs::create_dir(dir.0.join("zipline-audit.log")).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_zipline"))
+        .args(["--voice", "libvosk.dll", "model"])
+        .current_dir(&dir.0)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.starts_with("Demo blocked:"), "{stderr}");
+}
+
 #[test]
 fn unrelated_event_does_not_verify_the_action() {
     let snapshot = save_snapshot();
