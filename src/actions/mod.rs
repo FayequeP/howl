@@ -24,6 +24,10 @@ impl FixtureExecutor {
 }
 
 impl ActionExecutor for FixtureExecutor {
+    fn is_simulated(&self) -> bool {
+        true
+    }
+
     fn execute(&mut self, action: &Action, _route: Route) -> Result<Receipt, ActionError> {
         if action.target.snapshot != self.snapshot.version
             || !self

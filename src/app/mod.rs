@@ -54,8 +54,8 @@ where
         return ExitCode::FAILURE;
     }
 
-    let interactive = matches!(config.mode, RunMode::Interactive);
-    let mut io = StdIo::new(interactive);
+    let can_prompt = matches!(config.mode, RunMode::Interactive | RunMode::Voice { .. });
+    let mut io = StdIo::new(can_prompt);
     run_with_config(config, &mut io)
 }
 

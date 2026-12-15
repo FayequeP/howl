@@ -104,9 +104,16 @@ pub fn same_name(a: &str, b: &str) -> bool {
     !a.is_empty() && a == b
 }
 
-/// Trusted impact for an operation on a named target. Text can only raise caution:
-/// an unrecognized name stays routine, and any risky keyword requires confirmation.
+/// Initial impact hint for a grammar match. Dispatch independently assesses the
+/// resolved action, including effects that cannot be inferred from its name.
 pub fn impact_for(name: &str, operation: &Operation) -> Impact {
+    if matches!(operation, Operation::SetValue(_) | Operation::Scroll { .. }) {
+        return Impact::Routine;
+    }
+    named_impact(name)
+}
+
+pub(crate) fn named_impact(name: &str) -> Impact {
     const RULES: &[(Impact, &[&str])] = &[
         (
             Impact::AdminOrUac,
@@ -118,7 +125,14 @@ pub fn impact_for(name: &str, operation: &Operation) -> Impact {
         ),
         (
             Impact::Install,
-            &["install", "uninstall", "setup", "update now", "restart now"],
+            &[
+                "install",
+                "uninstall",
+                "setup",
+                "set up",
+                "update now",
+                "restart now",
+            ],
         ),
         (
             Impact::Pay,
@@ -145,12 +159,21 @@ pub fn impact_for(name: &str, operation: &Operation) -> Impact {
                 "wipe",
                 "reset",
                 "overwrite",
+                "get rid of",
             ],
         ),
         (
             Impact::Send,
             &[
-                "send", "post", "publish", "share", "submit", "reply", "forward", "upload",
+                "send",
+                "post",
+                "publish",
+                "share",
+                "submit",
+                "reply",
+                "forward",
+                "upload",
+                "shoot it over",
             ],
         ),
         (
@@ -166,9 +189,6 @@ pub fn impact_for(name: &str, operation: &Operation) -> Impact {
             ],
         ),
     ];
-    if matches!(operation, Operation::SetValue(_) | Operation::Scroll { .. }) {
-        return Impact::Routine;
-    }
     let name = normalize_name(name);
     let words: Vec<&str> = name
         .split(|c: char| !c.is_alphanumeric())
