@@ -704,11 +704,7 @@ mod tests {
         let non_ascii = PathBuf::from("C:\\Users\\José\\Zipline\\voice");
         let custom_dll = root.join("libvosk.dll");
         assert_eq!(
-            detect_voice_install_with_overrides(
-                Some(&non_ascii),
-                Some(&custom_dll),
-                Some(&model),
-            ),
+            detect_voice_install_with_overrides(Some(&non_ascii), Some(&custom_dll), Some(&model),),
             VoiceInstallStatus::Ready(VoicePaths {
                 dll: custom_dll,
                 model,
