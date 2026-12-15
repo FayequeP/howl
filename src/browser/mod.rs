@@ -1,4 +1,12 @@
+mod cdp;
 pub mod contract;
+mod driver;
+mod json;
+mod profile;
+mod ws;
+
+pub use driver::CdpBrowser;
+pub use profile::CdpConfig;
 
 use crate::{
     actions::contract::{Action, ActionError, ActionExecutor, Receipt, Route},
