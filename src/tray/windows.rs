@@ -2,7 +2,7 @@ use crate::{
     activity_log::{ActivityLog, Answer, Entry},
     instance::Instance,
     live::{self, TargetWindow},
-    models_window,
+    models_window, planner,
     push_to_talk::{DoubleTap, Event, Status},
     safety_controls::{
         CONFIRM_TIMEOUT, PAUSED_HINT, TaskControls,
@@ -973,6 +973,7 @@ impl App {
                     }
                 }
                 UpdateKind::Confirm(question) => self.confirm_saved_step(*question),
+                UpdateKind::Ask(ask) => self.answer_step(ask),
                 UpdateKind::Finished(finished) => {
                     self.finish(*finished);
                     return;
@@ -1052,6 +1053,14 @@ impl App {
         } else {
             6
         });
+    }
+
+    /// A multi-step task waits for a yes or no before a step runs.
+    fn answer_step(&mut self, ask: planner::Ask) {
+        self.voice_hint_detail = Some("Waiting for your answer".into());
+        self.render_voice_status();
+        let yes = unsafe { planner::ask_box(self.command, &ask.question) };
+        ask.answer(yes);
     }
 
     fn schedule_hide(&mut self, seconds: u64) {
