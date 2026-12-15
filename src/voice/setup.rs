@@ -683,7 +683,7 @@ mod tests {
 
     #[test]
     fn detects_flat_runtime_layout_and_env_overrides() {
-        let root = temp_dir("flat-and-override");
+        let root = unique_temp_dir("flat-and-override");
         let model = root.join(VOSK_MODEL_DIR);
         fs::create_dir_all(model.join("am")).unwrap();
         fs::create_dir_all(model.join("conf")).unwrap();
