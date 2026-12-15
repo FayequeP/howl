@@ -1682,6 +1682,7 @@ unsafe fn confirm(owner: HWND, window_title: &str, prompt: &ConfirmationDetail) 
             Operation::Toggle => "Toggle",
             Operation::Select => "Select",
             Operation::Scroll { .. } => "Scroll",
+            Operation::Explorer(_) => return false,
         };
         let message = wide(&format!(
             "{operation} “{}” in “{window_title}”?\r\n\r\nSafety category: {:?}. This will act on the live window.",

@@ -411,6 +411,7 @@ fn verified_summary(target: &str, operation: &Operation) -> String {
         Operation::Toggle => format!("Done: toggled \"{target}\"."),
         Operation::Select => format!("Done: selected \"{target}\"."),
         Operation::Scroll { .. } => format!("Done: scrolled \"{target}\"."),
+        Operation::Explorer(_) => format!("Done: changed \"{target}\"."),
     }
 }
 
@@ -460,6 +461,22 @@ mod tests {
             approved,
             Duration::from_millis(200),
         )
+    }
+
+    #[test]
+    fn tray_dictation_keeps_explorer_phrases_in_the_value() {
+        let snapshot = fixture_snapshot(&[(1, Role::Edit, "Notes")]);
+        for text in [
+            "meeting notes then create a checklist",
+            "meeting notes then create folder Receipts",
+        ] {
+            let result = run_fixture(snapshot.clone(), &format!("type {text}"), None, None);
+            assert_eq!(
+                result.outcome,
+                StepOutcome::Completed(Verification::Verified)
+            );
+            assert_eq!(next_clause(&format!("type {text}"), &snapshot).1, "");
+        }
     }
 
     #[test]

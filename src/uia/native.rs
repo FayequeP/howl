@@ -30,6 +30,7 @@ use windows::{
         },
         UI::{
             Accessibility::*,
+            Controls::TOOLTIPS_CLASSW,
             WindowsAndMessaging::{
                 GA_ROOT, GW_HWNDNEXT, GW_OWNER, GetAncestor, GetClassNameW, GetDlgItem,
                 GetForegroundWindow, GetTopWindow, GetWindow, GetWindowTextW,
@@ -284,28 +285,22 @@ impl Drop for Session {
 }
 
 impl NativeUi {
+    pub(crate) fn window(&self) -> HWND {
+        self.shared.window
+    }
+
     /// Bind the reader, events and executor to the foreground window at open.
     pub fn foreground() -> Result<(Self, NativeUiEvents, NativeExecutor)> {
         Self::for_window(unsafe { GetForegroundWindow() })
     }
 
-    /// Bind to the first visible top-level window owned by this PID.
+    /// Bind to the first visible top-level window owned by this PID, ignoring tooltips.
     pub fn for_process(process_id: u32) -> Result<(Self, NativeUiEvents, NativeExecutor)> {
-        let mut candidate = unsafe { GetTopWindow(None) };
-        while let Ok(window) = candidate {
-            let mut owner = 0;
-            unsafe {
-                GetWindowThreadProcessId(window, Some(&mut owner));
-            }
-            if owner == process_id && unsafe { IsWindowVisible(window) }.as_bool() {
-                let owner = window_owner(window)
-                    .filter(|&(_, pid)| pid == process_id)
-                    .ok_or_else(|| Error::from_hresult(E_FAIL))?;
-                return Self::attach(window, Some(owner));
-            }
-            candidate = unsafe { GetWindow(window, GW_HWNDNEXT) };
-        }
-        Err(Error::from_hresult(E_FAIL))
+        let window = window_for_process(process_id)?;
+        let owner = window_owner(window)
+            .filter(|&(_, pid)| pid == process_id)
+            .ok_or_else(|| Error::from_hresult(E_FAIL))?;
+        Self::attach(window, Some(owner))
     }
 
     pub fn for_window(window: HWND) -> Result<(Self, NativeUiEvents, NativeExecutor)> {
@@ -371,6 +366,70 @@ impl NativeUi {
             NativeExecutor::new(shared),
         ))
     }
+}
+
+fn window_for_process(process_id: u32) -> Result<HWND> {
+    let mut candidate = unsafe { GetTopWindow(None) };
+    while let Ok(window) = candidate {
+        let mut owner = 0;
+        unsafe { GetWindowThreadProcessId(window, Some(&mut owner)) };
+        if owner == process_id
+            && unsafe { IsWindowVisible(window) }.as_bool()
+            && !is_tooltip(window)
+        {
+            return Ok(window);
+        }
+        candidate = unsafe { GetWindow(window, GW_HWNDNEXT) };
+    }
+    Err(Error::from_hresult(E_FAIL))
+}
+
+fn is_tooltip(window: HWND) -> bool {
+    let mut class = [0; 32];
+    let length = unsafe { GetClassNameW(window, &mut class) } as usize;
+    class.get(..length) == Some(unsafe { TOOLTIPS_CLASSW.as_wide() })
+}
+
+#[cfg(test)]
+#[test]
+fn pid_binding_ignores_visible_topmost_tooltips() -> Result<()> {
+    use windows::Win32::UI::{
+        Controls::InitCommonControls,
+        WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, HWND_TOPMOST, SWP_NOACTIVATE, SetWindowPos,
+            WINDOW_EX_STYLE, WS_POPUP, WS_VISIBLE,
+        },
+    };
+    use windows::core::w;
+
+    unsafe {
+        InitCommonControls();
+        let create = |class, owner| {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class,
+                w!(""),
+                WS_POPUP | WS_VISIBLE,
+                20,
+                20,
+                120,
+                24,
+                owner,
+                None,
+                None,
+                None,
+            )
+        };
+        let main = create(w!("STATIC"), None)?;
+        let tooltip = create(TOOLTIPS_CLASSW, Some(main))?;
+        SetWindowPos(tooltip, Some(HWND_TOPMOST), 20, 20, 120, 24, SWP_NOACTIVATE)?;
+        assert!(IsWindowVisible(tooltip).as_bool());
+        let selected = window_for_process(std::process::id());
+        DestroyWindow(tooltip)?;
+        DestroyWindow(main)?;
+        assert_eq!(selected?, main);
+    }
+    Ok(())
 }
 
 const AUTOMATION_EVENTS: [UIA_EVENT_ID; 4] = [

@@ -113,6 +113,7 @@ impl ActionExecutor for ScriptedDesktop {
             return Err(ActionError::StaleTarget);
         };
         let kind = match action.operation {
+            Operation::Explorer(_) => return Err(ActionError::Unavailable),
             Operation::SetValue(_) => ChangeKind::ValueChanged,
             _ => ChangeKind::Invoked,
         };

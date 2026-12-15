@@ -2,7 +2,7 @@ use super::{cli::TargetSpec, session::sanitize_for_terminal};
 use crate::{
     actions::{
         FixtureExecutor,
-        contract::{Action, ActionError, ActionExecutor, Receipt, Route},
+        contract::{Action, ActionError, ActionExecutor, ExplorerCommand, Receipt, Route},
     },
     browser::{
         CdpBrowser, CdpConfig,
@@ -14,6 +14,9 @@ use crate::{
     },
 };
 use std::time::Duration;
+
+#[cfg(windows)]
+mod explorer;
 
 const NAV_TIMEOUT: Duration = Duration::from_secs(10);
 const NETWORK_QUIET: Duration = Duration::from_millis(100);
@@ -33,6 +36,14 @@ pub trait UiDriver {
     fn next_event(&mut self, timeout: Duration) -> Option<UiEvent>;
     fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError>;
 
+    fn explorer_folder(&mut self) -> Option<std::path::PathBuf> {
+        None
+    }
+
+    fn execute_explorer(&mut self, _change: &ExplorerChange) -> Result<bool, ActionError> {
+        Err(ActionError::Unavailable)
+    }
+
     fn navigate(&mut self, _url: &str) -> Result<String, String> {
         Err("navigation is only supported on browser targets".into())
     }
@@ -43,6 +54,201 @@ pub trait UiDriver {
 
     fn screenshot_png(&mut self) -> Result<Vec<u8>, String> {
         Err("screenshots are only supported on browser targets".into())
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
+pub struct ExplorerChange {
+    pub(crate) directory: std::path::PathBuf,
+    pub(crate) command: ExplorerCommand,
+    pub(crate) source: Option<std::path::PathBuf>,
+    pub(crate) destination: std::path::PathBuf,
+    pub(crate) collision: bool,
+    pub(crate) case_only_rename: bool,
+    #[cfg(windows)]
+    destination_identity: Option<explorer::FileIdentity>,
+}
+
+#[cfg(windows)]
+impl ExplorerChange {
+    pub(crate) fn prepare(
+        directory: std::path::PathBuf,
+        command: ExplorerCommand,
+    ) -> Result<Self, ActionError> {
+        use std::{fs, io::ErrorKind, os::windows::fs::MetadataExt};
+
+        let read = |path: &std::path::Path| match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_attributes() & 0x400 == 0 => Ok(Some(metadata)),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            _ => Err(ActionError::Unavailable),
+        };
+        let item_path = |name: &str| -> Result<_, ActionError> {
+            let direct = directory.join(name);
+            if read(&direct)?.is_some() {
+                return Ok(directory.join(explorer::stored_name(&direct)?));
+            }
+            let mut found = None;
+            for entry in fs::read_dir(&directory).map_err(|_| ActionError::Unavailable)? {
+                let path = entry.map_err(|_| ActionError::Unavailable)?.path();
+                if path
+                    .file_stem()
+                    .is_some_and(|stem| stem.to_string_lossy().eq_ignore_ascii_case(name))
+                    && read(&path)?.is_some_and(|metadata| metadata.is_file())
+                    && found.replace(path).is_some()
+                {
+                    return Err(ActionError::Unavailable);
+                }
+            }
+            found.ok_or(ActionError::Unavailable)
+        };
+        if !read(&directory)?.is_some_and(|metadata| metadata.is_dir()) {
+            return Err(ActionError::Unavailable);
+        }
+        let (source, destination) = match &command {
+            ExplorerCommand::CreateFolder(name) => (None, directory.join(name)),
+            ExplorerCommand::Rename { item, name } => {
+                let source = item_path(item)?;
+                let mut destination = directory.join(name);
+                if source.is_file()
+                    && destination.extension().is_none()
+                    && let Some(extension) = source.extension()
+                {
+                    destination.set_extension(extension);
+                }
+                (Some(source), destination)
+            }
+            ExplorerCommand::Move { item, folder } => {
+                let source = item_path(item)?;
+                let folder = directory.join(folder);
+                if !read(&folder)?.is_some_and(|metadata| metadata.is_dir()) || source == folder {
+                    return Err(ActionError::Unavailable);
+                }
+                let destination = folder.join(source.file_name().ok_or(ActionError::Unavailable)?);
+                (Some(source), destination)
+            }
+        };
+        let existing = read(&destination)?;
+        let case_only_rename = if let (ExplorerCommand::Rename { .. }, Some(source), Some(_)) =
+            (&command, &source, &existing)
+        {
+            source != &destination
+                && source.file_name() == Some(explorer::stored_name(&destination)?.as_os_str())
+                && explorer::file_identity(source)? == explorer::file_identity(&destination)?
+        } else {
+            false
+        };
+        let collision = existing.is_some() && !case_only_rename;
+        if source.as_ref() == Some(&destination)
+            || (source.is_none() && collision)
+            || (collision
+                && source.as_ref().is_some_and(|source| {
+                    !source.is_file()
+                        || existing
+                            .as_ref()
+                            .is_some_and(|metadata| !metadata.is_file())
+                }))
+        {
+            return Err(ActionError::Unavailable);
+        }
+        Ok(Self {
+            destination_identity: if collision {
+                Some(explorer::file_identity(&destination)?)
+            } else {
+                None
+            },
+            directory,
+            command,
+            source,
+            destination,
+            collision,
+            case_only_rename,
+        })
+    }
+}
+
+#[cfg(all(windows, test))]
+mod explorer_change_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn unicode_case_only_renames_work_for_files_and_folders() {
+        let root =
+            std::env::temp_dir().join(format!("zipline-unicode-case-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("Équipe.txt"), "source").unwrap();
+        fs::create_dir(root.join("Équipe")).unwrap();
+        let plans = [("Équipe.txt", "équipe.txt"), ("Équipe", "équipe")].map(|(item, name)| {
+            ExplorerChange::prepare(
+                root.clone(),
+                ExplorerCommand::Rename {
+                    item: item.into(),
+                    name: name.into(),
+                },
+            )
+        });
+        fs::remove_dir_all(root).unwrap();
+        for plan in plans {
+            let plan = plan.unwrap();
+            assert!(plan.case_only_rename);
+            assert!(!plan.collision);
+        }
+    }
+
+    #[test]
+    fn case_only_rename_is_not_an_overwrite_or_a_no_op() {
+        let root = std::env::temp_dir().join(format!("zipline-rename-case-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("report.txt"), "source").unwrap();
+        let command = |name: &str| ExplorerCommand::Rename {
+            item: "report.txt".into(),
+            name: name.into(),
+        };
+        let plan = ExplorerChange::prepare(root.clone(), command("Report.txt")).unwrap();
+        let no_op = ExplorerChange::prepare(root.clone(), command("report.txt"));
+        fs::remove_dir_all(root).unwrap();
+        assert!(plan.case_only_rename);
+        assert!(!plan.collision);
+        assert_eq!(no_op, Err(ActionError::Unavailable));
+    }
+
+    #[test]
+    fn move_keeps_the_actual_filename_when_the_command_uses_different_case() {
+        let root = std::env::temp_dir().join(format!("zipline-move-case-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join("Archive")).unwrap();
+        fs::write(root.join("Report.TXT"), "source").unwrap();
+        let plan = ExplorerChange::prepare(
+            root.clone(),
+            ExplorerCommand::Move {
+                item: "report.txt".into(),
+                folder: "Archive".into(),
+            },
+        )
+        .unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(plan.destination, root.join("Archive").join("Report.TXT"));
+    }
+
+    #[test]
+    fn overwrite_plan_changes_if_the_destination_is_replaced() {
+        let root = std::env::temp_dir().join(format!("zipline-overwrite-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("source.txt"), "source").unwrap();
+        fs::write(root.join("target.txt"), "before").unwrap();
+        fs::write(root.join("replacement.txt"), "after!").unwrap();
+        let command = ExplorerCommand::Rename {
+            item: "source.txt".into(),
+            name: "target.txt".into(),
+        };
+        let approved = ExplorerChange::prepare(root.clone(), command.clone()).unwrap();
+        fs::rename(root.join("target.txt"), root.join("original.txt")).unwrap();
+        fs::rename(root.join("replacement.txt"), root.join("target.txt")).unwrap();
+        let current = ExplorerChange::prepare(root.clone(), command).unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(approved.collision && current.collision);
+        assert_ne!(approved, current);
     }
 }
 
@@ -267,7 +473,11 @@ pub fn connect_desktop(pid: Option<u32>) -> Result<Box<dyn UiDriver>, String> {
         ),
     };
     let (reader, events, executor) = adapters;
-    Ok(Box::new(SplitDriver::new(label, reader, events, executor)))
+    let window = reader.window();
+    Ok(Box::new(explorer::Desktop {
+        inner: SplitDriver::new(label, reader, events, executor),
+        window,
+    }))
 }
 
 #[cfg(not(windows))]
