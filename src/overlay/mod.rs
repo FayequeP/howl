@@ -1,6 +1,7 @@
 pub mod contract;
 
 #[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod layout;
 #[cfg(windows)]
 mod windows;
