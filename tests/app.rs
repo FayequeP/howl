@@ -93,7 +93,7 @@ fn explorer_commands_are_audited_and_overwrites_require_confirmation() {
         Box::new(zipline::ocr::NoOcr),
         Box::new(zipline::brain::DisabledBrain),
         CredentialStore::default(),
-        FileSkills::open(&dir.0.join("skills")).unwrap(),
+        FileSkills::open(dir.0.join("skills")).unwrap(),
         Route::BackgroundOnly,
         Duration::from_millis(1),
     );
@@ -219,7 +219,7 @@ fn missing_invoke_event_requires_the_expected_explorer_folder_change() {
             Box::new(zipline::ocr::NoOcr),
             Box::new(zipline::brain::DisabledBrain),
             CredentialStore::default(),
-            FileSkills::open(&dir.0.join("skills")).unwrap(),
+            FileSkills::open(dir.0.join("skills")).unwrap(),
             Route::BackgroundOnly,
             Duration::from_millis(1),
         );
