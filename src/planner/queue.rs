@@ -1,0 +1,514 @@
+use super::{
+    action::{ActId, Action, StepId},
+    boundary::Snapshot,
+    reply::Record,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StepState {
+    /// Waiting for, or running, its actions.
+    Queued,
+    /// Every action in it has evidence and the run has moved past it.
+    Done,
+    Failed(String),
+    /// An action reported success but the observer saw no change.
+    Unverified,
+    Declined,
+    Cancelled,
+}
+
+impl StepState {
+    fn finished(&self) -> bool {
+        matches!(self, StepState::Done | StepState::Cancelled)
+    }
+
+    fn holds(&self) -> bool {
+        matches!(
+            self,
+            StepState::Failed(_) | StepState::Unverified | StepState::Declined
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActState {
+    Queued,
+    /// What the observer saw change.
+    Verified(String),
+    Failed(String),
+    Unverified,
+    Declined,
+    /// Removed by a replace or cancel before it played.
+    Dropped,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Step {
+    pub id: StepId,
+    pub goal: String,
+    pub state: StepState,
+    /// The step's current actions, in the order they play.
+    pub acts: Vec<ActId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Act {
+    pub action: Action,
+    pub state: ActState,
+}
+
+/// What may happen next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Next {
+    Run(ActId),
+    /// A failed, unverified or declined step holds everything behind it.
+    Held(StepId),
+    /// The first open step has no actions yet.
+    Waiting(StepId),
+    Idle,
+}
+
+/// The plan: numbered steps in order, each with its actions. Steps that are
+/// not done can be replaced or cancelled while earlier ones run.
+#[derive(Clone, Debug, Default)]
+pub struct StepQueue {
+    steps: Vec<Step>,
+    acts: Vec<Act>,
+    last_act: ActId,
+    /// The step the reply being read is writing. More actions may still join
+    /// it, so it does not count as complete and holds the steps behind it
+    /// until the reply moves past it.
+    open: Option<StepId>,
+}
+
+impl StepQueue {
+    pub fn steps(&self) -> &[Step] {
+        &self.steps
+    }
+
+    pub fn step(&self, id: StepId) -> Option<&Step> {
+        self.steps.iter().find(|step| step.id == id)
+    }
+
+    /// Every action ever queued, including dropped ones.
+    pub fn acts(&self) -> &[Act] {
+        &self.acts
+    }
+
+    pub fn act(&self, id: ActId) -> Option<&Act> {
+        self.acts.iter().find(|act| act.action.id == id)
+    }
+
+    pub fn next_step_id(&self) -> StepId {
+        self.steps.iter().map(|step| step.id).max().unwrap_or(0) + 1
+    }
+
+    pub fn next_act_id(&self) -> ActId {
+        self.last_act + 1
+    }
+
+    fn step_mut(&mut self, id: StepId) -> Option<&mut Step> {
+        self.steps.iter_mut().find(|step| step.id == id)
+    }
+
+    fn act_mut(&mut self, id: ActId) -> Option<&mut Act> {
+        self.acts.iter_mut().find(|act| act.action.id == id)
+    }
+
+    fn drop_queued(&mut self, step: StepId) {
+        for act in &mut self.acts {
+            if act.action.step == step && act.state == ActState::Queued {
+                act.state = ActState::Dropped;
+            }
+        }
+    }
+
+    /// Apply a step, act or cancel record. `table` is the controls table the
+    /// model was shown. The error text is written for the model.
+    pub fn apply(&mut self, record: &Record, table: &Snapshot) -> Result<(), String> {
+        let result = self.apply_record(record, table);
+        if result.is_ok() {
+            self.open = match record {
+                Record::Step { id, .. } => Some(*id),
+                Record::Act(action) => Some(action.step),
+                Record::Cancel(_) | Record::Ask(_) | Record::Done(_) => None,
+            };
+        }
+        result
+    }
+
+    /// The reply has ended: no step is still being written.
+    pub fn close(&mut self) {
+        self.open = None;
+    }
+
+    fn apply_record(&mut self, record: &Record, table: &Snapshot) -> Result<(), String> {
+        match record {
+            Record::Step { id, goal } => {
+                match self.step(*id).map(|step| step.state.clone()) {
+                    Some(StepState::Done) => {
+                        return Err(format!("step {id} is done and cannot change"));
+                    }
+                    Some(_) => {
+                        self.drop_queued(*id);
+                        let step = self.step_mut(*id).expect("step exists");
+                        step.goal.clone_from(goal);
+                        step.state = StepState::Queued;
+                        step.acts.clear();
+                    }
+                    None => self.steps.push(Step {
+                        id: *id,
+                        goal: goal.clone(),
+                        state: StepState::Queued,
+                        acts: Vec::new(),
+                    }),
+                }
+                Ok(())
+            }
+            Record::Act(action) => {
+                if action.id <= self.last_act {
+                    return Err(format!(
+                        "act {} is used already; the next act id is {}",
+                        action.id,
+                        self.next_act_id()
+                    ));
+                }
+                let step = action.step;
+                match self.step(step).map(|step| &step.state) {
+                    None => {
+                        return Err(format!(
+                            "step {step} is not in the plan; write its step line first"
+                        ));
+                    }
+                    Some(StepState::Done) => {
+                        return Err(format!("step {step} is done and cannot change"));
+                    }
+                    Some(StepState::Cancelled) => {
+                        return Err(format!(
+                            "step {step} is cancelled; write its step line again to reuse it"
+                        ));
+                    }
+                    Some(state) if state.holds() => {
+                        return Err(format!(
+                            "step {step} did not finish; write its step line again to retry it"
+                        ));
+                    }
+                    Some(_) => {}
+                }
+                if let Some(control) = action.op.control()
+                    && table.control(control).is_none()
+                {
+                    return Err(format!("control {control} is not in the controls table"));
+                }
+                self.last_act = action.id;
+                self.step_mut(step)
+                    .expect("step exists")
+                    .acts
+                    .push(action.id);
+                self.acts.push(Act {
+                    action: action.clone(),
+                    state: ActState::Queued,
+                });
+                Ok(())
+            }
+            Record::Cancel(id) => {
+                match self.step(*id).map(|step| &step.state) {
+                    None => return Err(format!("step {id} is not in the plan")),
+                    Some(StepState::Done) => {
+                        return Err(format!("step {id} is done and cannot change"));
+                    }
+                    Some(_) => {}
+                }
+                self.drop_queued(*id);
+                self.step_mut(*id).expect("step exists").state = StepState::Cancelled;
+                Ok(())
+            }
+            Record::Ask(_) | Record::Done(_) => Ok(()),
+        }
+    }
+
+    fn complete(&self, step: &Step) -> bool {
+        step.state == StepState::Queued
+            && self.open != Some(step.id)
+            && !step.acts.is_empty()
+            && step.acts.iter().all(|id| {
+                matches!(
+                    self.act(*id).map(|act| &act.state),
+                    Some(ActState::Verified(_))
+                )
+            })
+    }
+
+    pub fn next(&self) -> Next {
+        for step in &self.steps {
+            if step.state.finished() {
+                continue;
+            }
+            if step.state.holds() {
+                return Next::Held(step.id);
+            }
+            if step.acts.is_empty() {
+                return Next::Waiting(step.id);
+            }
+            if let Some(id) = step.acts.iter().find(|id| {
+                self.act(**id)
+                    .is_some_and(|act| act.state == ActState::Queued)
+            }) {
+                return Next::Run(*id);
+            }
+            if self.open == Some(step.id) {
+                return Next::Waiting(step.id);
+            }
+        }
+        Next::Idle
+    }
+
+    /// Mark complete steps before `step` done: the run has moved past them,
+    /// so no more actions can join them.
+    pub fn seal_before(&mut self, step: StepId) {
+        let position = self.steps.iter().position(|s| s.id == step).unwrap_or(0);
+        self.seal(position);
+    }
+
+    /// Mark every complete step done, at the end of a reply.
+    pub fn seal_all(&mut self) {
+        self.seal(self.steps.len());
+    }
+
+    fn seal(&mut self, until: usize) {
+        let complete: Vec<bool> = self.steps[..until]
+            .iter()
+            .map(|s| self.complete(s))
+            .collect();
+        for (step, complete) in self.steps.iter_mut().zip(complete) {
+            if complete {
+                step.state = StepState::Done;
+            }
+        }
+    }
+
+    /// Record what happened to an action that was tried.
+    pub fn record(&mut self, id: ActId, state: ActState) {
+        let Some(act) = self.act_mut(id) else {
+            return;
+        };
+        act.state = state.clone();
+        let step = act.action.step;
+        let step_state = match state {
+            ActState::Failed(reason) => StepState::Failed(reason),
+            ActState::Unverified => StepState::Unverified,
+            ActState::Declined => StepState::Declined,
+            ActState::Queued | ActState::Verified(_) | ActState::Dropped => return,
+        };
+        if let Some(step) = self.step_mut(step) {
+            step.state = step_state;
+        }
+    }
+
+    /// Why `done` cannot be accepted yet, or `None` when every step is done
+    /// or cancelled.
+    pub fn done_refusal(&self) -> Option<String> {
+        let mut blocked = false;
+        let mut open = Vec::new();
+        for step in &self.steps {
+            if step.state.finished() {
+                continue;
+            }
+            let status = match &step.state {
+                StepState::Failed(_) => "failed",
+                StepState::Unverified => "was not confirmed",
+                StepState::Declined => "was declined",
+                _ if step.acts.is_empty() => "has no actions",
+                _ if blocked => "is held",
+                _ => "is queued",
+            };
+            blocked |= step.state.holds() || step.acts.is_empty();
+            open.push(format!("step {} {:?} {status}", step.id, step.goal));
+        }
+        (!open.is_empty()).then(|| {
+            format!(
+                "Not done yet: {}. Finish or cancel these steps, then say done.",
+                open.join("; ")
+            )
+        })
+    }
+
+    /// The plan as the model sees it on the next turn.
+    pub fn summary(&self) -> String {
+        if self.steps.is_empty() {
+            return "Plan: empty".into();
+        }
+        let mut lines = vec!["Plan:".to_owned()];
+        for step in &self.steps {
+            let last = step.acts.last().and_then(|id| self.act(*id));
+            let status = match (&step.state, last) {
+                (StepState::Done, _) => "done".to_owned(),
+                (StepState::Cancelled, _) => "cancelled".to_owned(),
+                (StepState::Declined, _) => "declined by the user".to_owned(),
+                (StepState::Failed(reason), _) => {
+                    let act = step.acts.iter().rev().find(|id| {
+                        matches!(self.act(**id).map(|a| &a.state), Some(ActState::Failed(_)))
+                    });
+                    match act {
+                        Some(act) => format!("failed (act {act}: {reason})"),
+                        None => format!("failed ({reason})"),
+                    }
+                }
+                (StepState::Unverified, _) => {
+                    let act = step.acts.iter().rev().find(|id| {
+                        matches!(self.act(**id).map(|a| &a.state), Some(ActState::Unverified))
+                    });
+                    format!(
+                        "unverified (act {} showed no change)",
+                        act.copied().unwrap_or_default()
+                    )
+                }
+                (StepState::Queued, None) => "queued, no actions yet".to_owned(),
+                (StepState::Queued, Some(_)) => {
+                    let queued: Vec<String> = step
+                        .acts
+                        .iter()
+                        .filter(|id| self.act(**id).is_some_and(|a| a.state == ActState::Queued))
+                        .map(ToString::to_string)
+                        .collect();
+                    match queued.len() {
+                        0 => "queued, actions confirmed".to_owned(),
+                        1 => format!("queued (act {} to play)", queued[0]),
+                        _ => format!("queued (acts {} to play)", queued.join(", ")),
+                    }
+                }
+            };
+            lines.push(format!("step {} {status}: {}", step.id, step.goal));
+        }
+        lines.join("\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::planner::{action::Op, boundary::Control, reply::parse_line};
+
+    fn table() -> Snapshot {
+        Snapshot {
+            version: 1,
+            window: "Form".into(),
+            controls: (1..=5)
+                .map(|id| Control {
+                    id,
+                    role: "edit".into(),
+                    name: format!("Field {id}"),
+                    value: String::new(),
+                    enabled: true,
+                })
+                .collect(),
+            focus: None,
+        }
+    }
+
+    fn apply(queue: &mut StepQueue, line: &str) -> Result<(), String> {
+        queue.apply(&parse_line(line).unwrap(), &table())
+    }
+
+    #[test]
+    fn steps_run_in_order_and_holds_stop_everything_behind_them() {
+        let mut queue = StepQueue::default();
+        for line in [
+            r#"{"step":1,"goal":"A"}"#,
+            r#"{"act":1,"step":1,"do":"click","control":1}"#,
+            r#"{"step":2,"goal":"B"}"#,
+            r#"{"act":2,"step":2,"do":"click","control":2}"#,
+        ] {
+            apply(&mut queue, line).unwrap();
+        }
+        assert_eq!(queue.next(), Next::Run(1));
+        queue.record(1, ActState::Unverified);
+        assert_eq!(queue.next(), Next::Held(1));
+        assert_eq!(
+            apply(&mut queue, r#"{"act":3,"step":1,"do":"click","control":1}"#),
+            Err("step 1 did not finish; write its step line again to retry it".into())
+        );
+        apply(&mut queue, r#"{"step":1,"goal":"A again"}"#).unwrap();
+        assert_eq!(queue.next(), Next::Waiting(1));
+        apply(
+            &mut queue,
+            r#"{"act":3,"step":1,"do":"type","control":1,"text":"x"}"#,
+        )
+        .unwrap();
+        assert_eq!(queue.next(), Next::Run(3));
+        queue.record(3, ActState::Verified("value is x".into()));
+        assert_eq!(
+            queue.next(),
+            Next::Waiting(1),
+            "more actions may still join step 1"
+        );
+        queue.close();
+        assert_eq!(queue.next(), Next::Run(2));
+        queue.seal_before(2);
+        assert_eq!(queue.step(1).unwrap().state, StepState::Done);
+        assert_eq!(
+            apply(&mut queue, r#"{"step":1,"goal":"A"}"#),
+            Err("step 1 is done and cannot change".into())
+        );
+    }
+
+    #[test]
+    fn edits_name_the_problem() {
+        let mut queue = StepQueue::default();
+        apply(&mut queue, r#"{"step":1,"goal":"A"}"#).unwrap();
+        apply(&mut queue, r#"{"act":4,"step":1,"do":"click","control":1}"#).unwrap();
+        for (line, problem) in [
+            (
+                r#"{"act":4,"step":1,"do":"click","control":1}"#,
+                "act 4 is used already; the next act id is 5",
+            ),
+            (
+                r#"{"act":5,"step":2,"do":"click","control":1}"#,
+                "step 2 is not in the plan; write its step line first",
+            ),
+            (
+                r#"{"act":5,"step":1,"do":"click","control":9}"#,
+                "control 9 is not in the controls table",
+            ),
+            (r#"{"cancel":3}"#, "step 3 is not in the plan"),
+        ] {
+            assert_eq!(apply(&mut queue, line), Err(problem.into()), "{line}");
+        }
+        apply(&mut queue, r#"{"cancel":1}"#).unwrap();
+        assert_eq!(queue.act(4).unwrap().state, ActState::Dropped);
+        assert_eq!(
+            apply(&mut queue, r#"{"act":5,"step":1,"do":"click","control":1}"#),
+            Err("step 1 is cancelled; write its step line again to reuse it".into())
+        );
+        assert_eq!(queue.next(), Next::Idle);
+        assert_eq!(queue.done_refusal(), None);
+    }
+
+    #[test]
+    fn done_is_refused_while_any_step_is_open() {
+        let mut queue = StepQueue::default();
+        for line in [
+            r#"{"step":1,"goal":"A"}"#,
+            r#"{"act":1,"step":1,"do":"click","control":1}"#,
+            r#"{"step":2,"goal":"B"}"#,
+            r#"{"step":3,"goal":"C"}"#,
+            r#"{"act":2,"step":3,"do":"click","control":3}"#,
+        ] {
+            apply(&mut queue, line).unwrap();
+        }
+        queue.record(1, ActState::Verified("clicked".into()));
+        queue.seal_all();
+        assert_eq!(
+            queue.done_refusal().unwrap(),
+            r#"Not done yet: step 2 "B" has no actions; step 3 "C" is held. Finish or cancel these steps, then say done."#
+        );
+        assert_eq!(
+            queue.summary(),
+            "Plan:\nstep 1 done: A\nstep 2 queued, no actions yet: B\nstep 3 queued (act 2 to play): C"
+        );
+        assert!(matches!(
+            queue.act(2).unwrap().action.op,
+            Op::Click { control: 3 }
+        ));
+    }
+}

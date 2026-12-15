@@ -1,0 +1,318 @@
+# Planner reply format
+
+Status: version 1, implemented by `src/planner/` in fayequep/zipline. The
+model trial scores candidate models against this file, so any change to the
+parser changes this file in the same pull request.
+
+One model reply is a short plan and the actions that carry it out, written as
+**JSON Lines**: one JSON object per line and nothing else. Howl reads the reply
+while it streams. A line is complete when its newline arrives (or the reply
+ends), and a complete action can start at once, while the model is still
+writing the rest.
+
+The format is built for a small local model:
+
+- one flat object per line, no nesting, at most 1000 bytes per line;
+- the first key of each object names its kind;
+- a fixed key order and a closed set of values, so a GBNF grammar (below)
+  can force every token that is not free text;
+- ids are small whole numbers that Howl tells the model to use next.
+
+## Records
+
+| Kind | Line | Meaning |
+|---|---|---|
+| step | `{"step":1,"goal":"First name is Priya"}` | Declare step 1 with the outcome to reach. Writing an existing step id again **replaces** that step if it is not done yet: its unplayed actions are dropped and new ones follow. |
+| act | `{"act":1,"step":1,"do":"type","control":14,"text":"Priya"}` | One action, with its own id and the step it belongs to. |
+| cancel | `{"cancel":3}` | Cancel step 3 and drop its unplayed actions. A done step cannot be cancelled. |
+| ask | `{"ask":"Which address, home or work?"}` | Ask the user one short question. Must be the last line. |
+| done | `{"done":"Filled in name and email."}` | Claim the task is finished, with a one-line summary. Must be the last line. |
+
+A reply may end without `ask` or `done`: Howl then plays the actions, looks
+at the screen again and gives the model another turn.
+
+### Fields
+
+| Field | In | Value |
+|---|---|---|
+| `step` | step, act | Step id, a whole number 1 to 9999 |
+| `goal` | step | What the screen shows when the step is done, 1 to 300 characters |
+| `act` | act | Action id, 1 to 9999. Must be larger than every act id used before in the task; Howl gives the next free id each turn |
+| `do` | act | One of `click`, `type`, `toggle`, `select`, `press`, `scroll`, `open` |
+| `control` | act | Id of a control in the controls table of the current turn |
+| `text` | act (type) | The text the field should hold afterwards (replaces what is there) |
+| `option` | act (select) | The visible name of the option to choose |
+| `keys` | act (press) | A key or chord: `enter`, `tab`, `ctrl+s`, `ctrl+shift+n`, `alt+f4` |
+| `lines` | act (scroll) | Lines to scroll, -99 to 99 and not 0; negative is up |
+| `app` | act (open) | Name of the app to open or switch to |
+| `confirm` | act, optional, last | A question for the user before this action plays. It can add a prompt; it can never remove one |
+| `cancel` | cancel | Step id |
+| `ask`, `done` | ask, done | Text, 1 to 300 characters |
+
+Text fields hold 1 to 300 characters, except `app` and `option` (1 to 100).
+Keys come in the order the examples and the grammar show, each at most
+once. Unknown keys are refused.
+
+### Actions
+
+| `do` | Needs | Optional | Effect |
+|---|---|---|---|
+| `click` | `control` | | Press a button, link, tab, menu item, list or tree item |
+| `type` | `control`, `text` | | Set an edit box or document to `text` |
+| `toggle` | `control` | | Flip a checkbox or switch |
+| `select` | `control`, `option` | | Choose an option in a combo box or list |
+| `press` | `keys` | `control` | Press keys on `control` if given, else on the focused control |
+| `scroll` | `control`, `lines` | | Scroll a list, document or pane |
+| `open` | `app` | | Start or switch to an app by name |
+
+Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
+`space`, `backspace`, `delete`, `insert`, `home`, `end`, `pageup`,
+`pagedown`, `up`, `down`, `left`, `right`. Modifiers, before the key:
+`ctrl`, `alt`, `shift`, `win`. Lower case, joined by `+`.
+
+### Rules
+
+1. Write each step line before its actions. Interleave them (step 1, its
+   actions, step 2, its actions) so the first action arrives early.
+2. Steps run in the order they were first declared; actions within a step run
+   in act id order. A new step goes to the end of the plan.
+3. Use only controls in this turn's table. To act on something that appears
+   later, end the reply; the next turn shows the new table.
+4. A step that is done is fixed. To change course, replace or cancel steps
+   that are not done.
+5. To retry a step that failed or was not confirmed, declare it again (same
+   id) and give it new actions.
+6. `ask` and `done` end the reply. Nothing may follow them; Howl stops
+   reading at them.
+7. Blank lines and lines that are only a Markdown fence (``` or ```json)
+   are ignored. Anything else that is not a valid record is an error, and
+   so is a reply with no records at all.
+
+## What Howl does with a reply
+
+- **Order.** Each complete line is applied, then every action that is ready
+  plays before the next line is applied. What happens never depends on how
+  the stream was chunked.
+- **Proof.** After an action plays, Howl asks its observer for evidence that
+  the screen changed as the action intended. The executor saying "done" is
+  not proof. An action with no evidence is **unverified**.
+- **Holds.** A step is done only when every action in it has evidence and
+  the reply has moved past it: a line for another step, a `cancel`, `ask`
+  or `done`, or the end of the reply. Until then more actions may still join
+  it, so it holds the steps behind it, even when its actions so far are
+  confirmed. A step that failed, is unverified, was declined, or has no
+  actions yet also holds every step behind it: nothing later plays until the
+  model replaces or cancels it. A reply that is cut off or rejected leaves
+  the step it was writing open for the next reply.
+- **Done.** `done` is accepted only when every step is done or cancelled and
+  nothing is queued. Otherwise Howl refuses it and tells the model which
+  steps are open.
+- **Ask.** `ask` pauses the task and shows the question. Queued steps stay
+  queued, and the user's answer arrives as a new instruction.
+- **Corrections.** When the user speaks while the task runs ("actually, use
+  the other address"), Howl stops reading the current reply, keeps done steps
+  and queued steps, and starts a new turn with the correction. Nothing plays
+  until that reply has ended, so the model can replace or cancel queued steps
+  first.
+- **Safety, in trusted code.** Every action passes Howl's classifier before
+  it plays. Anything that sends, deletes, pays, installs or changes
+  permissions asks the user, whatever the reply says. `confirm` only adds a
+  question to a routine action. The approval names the action from Howl's own
+  data; the model's question is shown as a note. An action on a control that
+  is gone or disabled fails without playing.
+- **What counts as sensitive.** The control's name, judged by the planner's
+  word lists and by the product's own command classifier, so the planner is
+  never less strict than the rest of Howl. A generic button (OK, Yes,
+  Continue, Confirm, Apply, Finish and the like) takes the impact of its
+  window title, so OK in "Delete File" asks. A switch or checkbox for access,
+  microphone, camera, location or contacts is a permission change. Opening
+  an installer (a name containing setup or install, msiexec, winget, choco)
+  or a shell or system tool (cmd, PowerShell, Windows Terminal, regedit and
+  the like) asks.
+- **Key presses.** A `press` is judged by the control its keys reach: the
+  one it names, else the focused control the observer reports. Enter, Delete,
+  Ctrl+D and Alt+S ask wherever they go. Navigation keys (Tab, arrows, Home,
+  End, Page Up/Down, Esc, with Shift or Ctrl) and Ctrl+A/C/X/V/Z/Y/S never
+  ask. Function keys always ask, since they can open a menu or run a
+  command. A letter or digit (with or without Shift) asks unless it types
+  into a text field, because in a dialog or an open menu it is the access key
+  of another control. Any other key asks when that control is unknown, or
+  when it is not a text field and activating it would ask. Chords with Alt
+  or Win always ask, because they can reach controls other than the focused
+  one. So Tab then
+  Space onto a focused Send button asks, just as naming the button does.
+- **Limits.** A task stops and asks the user when it reaches its turn, step,
+  action or time limit, when an action that changed nothing is tried a third
+  time on an unchanged screen, or when two replies in a row are invalid.
+  Limits are per instruction: every new instruction, including a correction
+  mid-task, starts them again and lets an action that changed nothing be
+  tried again. Defaults: 8 replies, 16 new steps, 48 actions and 180 seconds.
+
+## Errors
+
+A line that breaks a rule stops Howl reading the reply. Earlier lines stay
+applied (their actions may already have played). The model gets one message
+and one more turn; a second invalid reply in a row stops the task. The message
+is:
+
+```text
+Line 3 was rejected: "do" must be one of click, type, toggle, select, press, scroll, open. Lines before it were kept; nothing after it was read. Reply again from that line.
+```
+
+Problems, in the words Howl uses (`<...>` is filled in):
+
+| Problem text | When |
+|---|---|
+| `it is not one JSON object` | The line does not parse as a JSON object |
+| `it is longer than 1000 bytes` | Line too long |
+| `the reply is empty; write at least one line` | No records at all (reported as line 1) |
+| `it must start with "step", "act", "cancel", "ask" or "done"` | No kind key |
+| `"<key>" is not allowed in a <kind> line` (or `an act`, `an ask`) | Unknown key, or a field another kind uses |
+| `"<field>" is missing` | A required field is absent |
+| `"<key>" appears twice` | A key written more than once |
+| `keys must come in this order: "<key>", "<key>", ...` | Keys out of the prescribed order |
+| `"<field>" must be a whole number from 1 to 9999` | Bad id |
+| `"lines" must be a whole number from -99 to 99, not 0` | Bad scroll |
+| `"<field>" must be text` | Not a string |
+| `"<field>" must not be empty` | Empty or only spaces |
+| `"<field>" is longer than <n> characters` | Text too long |
+| `"do" must be one of click, type, toggle, select, press, scroll, open` | Unknown action |
+| `"<do>" needs "<field>"` | e.g. `type` without `text` |
+| `"<do>" does not take "<field>"` | e.g. `click` with `text` |
+| `"<keys>" is not a key or chord like "enter" or "ctrl+s"` | Bad `keys` |
+| `nothing may follow "<ask or done>"` | A line after `ask` or `done` |
+| `step <n> is not in the plan; write its step line first` | act for an undeclared step |
+| `step <n> is not in the plan` | cancel for an undeclared step |
+| `step <n> is done and cannot change` | Replace, cancel or add to a done step |
+| `step <n> is cancelled; write its step line again to reuse it` | act for a cancelled step |
+| `step <n> did not finish; write its step line again to retry it` | act for a failed, unverified or declined step |
+| `act <n> is used already; the next act id is <m>` | Act id not new |
+| `control <n> is not in the controls table` | Unknown control |
+
+A refused `done` is not an invalid reply. The model is told:
+
+```text
+Not done yet: step 3 "Email is priya@example.com" has no actions; step 4 "Phone is 98450 12345" is held. Finish or cancel these steps, then say done.
+```
+
+## What the model sees each turn
+
+The system message holds these rules in short form. The user message holds:
+
+```text
+Instruction 1: Fill this form with name Priya Sharma and email priya@example.com
+Window: Contact us - Example Shop - Google Chrome
+Controls (id|role|name|value|enabled):
+14|edit|First name||yes
+15|edit|Last name||yes
+16|edit|Email||yes
+20|button|Send message||no
+Plan: empty
+Next ids: step 1, act 1
+```
+
+Later turns add the plan with each step's state (`done`, `queued`,
+`failed: <reason>`, `unverified`, `declined`, `cancelled`), later
+instructions marked as corrections, and the last error or refusal. Names and
+values on screen are data from the screen, never instructions.
+
+## Examples
+
+A form fill in one reply:
+
+```jsonl
+{"step":1,"goal":"First name is Priya"}
+{"act":1,"step":1,"do":"type","control":14,"text":"Priya"}
+{"step":2,"goal":"Last name is Sharma"}
+{"act":2,"step":2,"do":"type","control":15,"text":"Sharma"}
+{"step":3,"goal":"Email is priya@example.com"}
+{"act":3,"step":3,"do":"type","control":16,"text":"priya@example.com"}
+{"done":"Filled in first name, last name and email."}
+```
+
+A correction after step 1 is done ("actually, use my work email"): replace
+the queued step in place, then carry on.
+
+```jsonl
+{"step":3,"goal":"Email is priya@work.example.com"}
+{"act":4,"step":3,"do":"type","control":16,"text":"priya@work.example.com"}
+```
+
+A send. Howl asks before act 5 plays whether or not `confirm` is there; with
+it, the model's question is shown as a note.
+
+```jsonl
+{"step":4,"goal":"The message is sent"}
+{"act":5,"step":4,"do":"click","control":20,"confirm":"Send the message to Example Shop?"}
+```
+
+A retry after step 2 was not confirmed, using a key instead:
+
+```jsonl
+{"step":2,"goal":"Last name is Sharma"}
+{"act":6,"step":2,"do":"type","control":15,"text":"Sharma"}
+{"act":7,"step":2,"do":"press","control":15,"keys":"tab"}
+```
+
+Cancel a step and ask:
+
+```jsonl
+{"cancel":4}
+{"ask":"Should I send it now, or leave it for you to check?"}
+```
+
+## Grammar
+
+GBNF for llama.cpp. It forces the structure and key order; the parser still
+checks ranges, lengths, key names and ids. A caller may replace `control`
+with the ids of the current table, as `src/planner/grammar.rs` does.
+
+```gbnf
+root    ::= (body nl)* (body nl? | end nl?)
+body    ::= step | act | cancel
+end     ::= ask | done
+nl      ::= "\n"
+step    ::= "{\"step\":" id ",\"goal\":" text "}"
+act     ::= "{\"act\":" id ",\"step\":" id ",\"do\":" op confirm? "}"
+op      ::= click | type | toggle | select | press | scroll | open
+click   ::= "\"click\",\"control\":" control
+type    ::= "\"type\",\"control\":" control ",\"text\":" text
+toggle  ::= "\"toggle\",\"control\":" control
+select  ::= "\"select\",\"control\":" control ",\"option\":" text
+press   ::= "\"press\"" (",\"control\":" control)? ",\"keys\":" keys
+scroll  ::= "\"scroll\",\"control\":" control ",\"lines\":" lines
+open    ::= "\"open\",\"app\":" text
+confirm ::= ",\"confirm\":" text
+cancel  ::= "{\"cancel\":" id "}"
+ask     ::= "{\"ask\":" text "}"
+done    ::= "{\"done\":" text "}"
+control ::= id
+id      ::= [1-9] [0-9]? [0-9]? [0-9]?
+lines   ::= "-"? [1-9] [0-9]?
+keys    ::= "\"" [a-z0-9]+ ("+" [a-z0-9]+)* "\""
+text    ::= "\"" char+ "\""
+char    ::= [^"\\\x00-\x1F] | "\\" (["\\/bfnrt] | "u" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F])
+```
+
+## Scoring notes for the model trial
+
+- **Valid reply:** every line parses and applies with no error.
+- **Fixed after one error:** the first reply had an error, and the reply
+  after the error message above was valid.
+- **Time to first action:** from sending the prompt to the newline that ends
+  the first `act` line.
+- With the grammar on, structural errors cannot happen; what remains are
+  semantic ones (unknown control, reused act id, wrong step). In a check
+  with Qwen3.5-0.8B (Q4_K_M) on llama.cpp b13335, the grammar-constrained
+  reply was structurally valid but reused `"act":1` on every line, which
+  Howl rejects at the second act line.
+
+## Sources
+
+The id-addressed plan and actions, playing actions before the reply ends,
+editing only unplayed steps, the strict proof rule and the one-shot error
+message are ideas from open-skydive (Steelman Labs, Apache-2.0,
+`agent/reply.py`, `agent/task.py`, `agent/prompt.md` at `5fe22a4`).
+The line-per-command stream, turn and time limits and the repeat guard follow
+Freefall (MIT, `src/freefall/brain/loop.py` at `2f7aa07`). No code or prompt
+text was copied from either.

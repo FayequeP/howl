@@ -1,0 +1,781 @@
+use std::time::Duration;
+use zipline::planner::{
+    ActState, Approval, Boundaries, Clock, Impact, Inbox, Limits, Outcome, StepState, Stuck, Task,
+    fakes::{FakeClock, FakeScreen, ScriptedApprover, ScriptedInbox, ScriptedModel, Trace, trace},
+    grammar::GRAMMAR,
+    reply::parse_line,
+};
+
+const FORM: &str = "Contact us - Example Shop";
+
+fn form(trace: &Trace) -> FakeScreen {
+    FakeScreen::new(
+        trace,
+        FORM,
+        &[
+            (14, "edit", "First name"),
+            (15, "edit", "Last name"),
+            (16, "edit", "Email"),
+            (17, "edit", "Address"),
+            (20, "button", "Send message"),
+            (21, "button", "Refresh"),
+        ],
+    )
+}
+
+struct Rig {
+    trace: Trace,
+    model: ScriptedModel,
+    screen: FakeScreen,
+    approver: ScriptedApprover,
+    inbox: Box<dyn Inbox>,
+    clock: FakeClock,
+}
+
+impl Rig {
+    fn new(model: impl FnOnce(ScriptedModel) -> ScriptedModel) -> Self {
+        let trace = trace();
+        Self {
+            model: model(ScriptedModel::new(&trace)),
+            screen: form(&trace),
+            approver: ScriptedApprover::new(&trace, &[]),
+            inbox: Box::new(()),
+            clock: FakeClock::default(),
+            trace,
+        }
+    }
+
+    fn run(&mut self, task: &mut Task) -> Outcome {
+        let mut executor = self.screen.clone();
+        let mut observer = self.screen.clone();
+        let clock: &dyn Clock = &self.clock;
+        task.run(&mut Boundaries {
+            model: &mut self.model,
+            executor: &mut executor,
+            observer: &mut observer,
+            approver: &mut self.approver,
+            inbox: self.inbox.as_mut(),
+            clock,
+        })
+    }
+
+    fn position(&self, entry: &str) -> usize {
+        let trace = self.trace.borrow();
+        trace
+            .iter()
+            .position(|line| line.starts_with(entry))
+            .unwrap_or_else(|| panic!("{entry:?} not in {trace:#?}"))
+    }
+
+    fn executed(&self) -> Vec<String> {
+        self.trace
+            .borrow()
+            .iter()
+            .filter(|line| line.starts_with("exec "))
+            .cloned()
+            .collect()
+    }
+
+    fn prompt(&self, turn: usize) -> &str {
+        &self.model.prompts[turn - 1].user
+    }
+}
+
+fn task(instruction: &str) -> Task {
+    Task::new(instruction, Limits::default())
+}
+
+const FILL: [&str; 7] = [
+    r#"{"step":1,"goal":"First name is Priya"}"#,
+    r#"{"act":1,"step":1,"do":"type","control":14,"text":"Priya"}"#,
+    r#"{"step":2,"goal":"Last name is Sharma"}"#,
+    r#"{"act":2,"step":2,"do":"type","control":15,"text":"Sharma"}"#,
+    r#"{"step":3,"goal":"Email is priya@example.com"}"#,
+    r#"{"act":3,"step":3,"do":"type","control":16,"text":"priya@example.com"}"#,
+    r#"{"done":"Filled in first name, last name and email."}"#,
+];
+
+#[test]
+fn a_multi_step_form_fill_runs_to_done() {
+    let mut rig = Rig::new(|model| model.lines(&FILL));
+    let mut task = task("Fill this form with Priya Sharma, priya@example.com");
+
+    assert_eq!(
+        rig.run(&mut task),
+        Outcome::Done("Filled in first name, last name and email.".into())
+    );
+    assert_eq!(rig.screen.value(14), "Priya");
+    assert_eq!(rig.screen.value(15), "Sharma");
+    assert_eq!(rig.screen.value(16), "priya@example.com");
+    assert_eq!(task.turns(), 1);
+    assert!(
+        task.queue()
+            .steps()
+            .iter()
+            .all(|step| step.state == StepState::Done)
+    );
+    assert!(rig.prompt(1).contains("14|edit|First name||yes"));
+    assert!(
+        rig.prompt(1)
+            .ends_with("Plan: empty\nNext ids: step 1, act 1")
+    );
+}
+
+#[test]
+fn the_first_action_starts_before_the_reply_has_ended() {
+    let mut rig = Rig::new(|model| model.lines(&FILL));
+    rig.run(&mut task("Fill this form"));
+
+    // Lines arrive in two chunks each: chunk 4 completes the first act line.
+    assert_eq!(
+        rig.position("exec act 1"),
+        rig.position("model 1: chunk 4") + 1
+    );
+    assert!(rig.position("exec act 1") < rig.position("model 1: chunk 5"));
+    assert!(rig.position("exec act 2") < rig.position("model 1: chunk 13"));
+}
+
+#[test]
+fn a_correction_mid_task_changes_queued_steps_and_keeps_done_ones() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"First name is Priya"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":14,"text":"Priya"}"#,
+                r#"{"step":2,"goal":"Last name is Sharma"}"#,
+                r#"{"act":2,"step":2,"do":"type","control":15,"text":"Sharma"}"#,
+                r#"{"step":3,"goal":"Address is 12 Old Road"}"#,
+                r#"{"act":3,"step":3,"do":"type","control":17,"text":"12 Old Road"}"#,
+                r#"{"done":"Filled in the form."}"#,
+            ])
+            .lines(&[
+                r#"{"step":3,"goal":"Address is 5 New Street"}"#,
+                r#"{"act":4,"step":3,"do":"type","control":17,"text":"5 New Street"}"#,
+                r#"{"done":"Filled in the form with the new address."}"#,
+            ])
+    });
+    // Polls: turn start, then before acts 1, 2 and 3. The user speaks just
+    // before act 3 would play.
+    rig.inbox = Box::new(ScriptedInbox::new(
+        &rig.trace,
+        &[(4, "Actually, use the other address: 5 New Street")],
+    ));
+    let mut task = task("Fill this form with Priya Sharma, 12 Old Road");
+
+    assert_eq!(
+        rig.run(&mut task),
+        Outcome::Done("Filled in the form with the new address.".into())
+    );
+    assert_eq!(rig.screen.value(17), "5 New Street");
+    assert_eq!(
+        rig.executed(),
+        [
+            r#"exec act 1: type 14 "Priya""#,
+            r#"exec act 2: type 15 "Sharma""#,
+            r#"exec act 4: type 17 "5 New Street""#,
+        ]
+    );
+    assert!(rig.position("model 1: cancelled") > rig.position("user: Actually"));
+    // Nothing played while the model was still answering the correction.
+    assert!(rig.position("exec act 4") > rig.position("model 2: chunk 6"));
+    let second = rig.prompt(2);
+    assert!(
+        second.contains("Instruction 2 (later): Actually, use the other address: 5 New Street")
+    );
+    assert!(second.contains("step 1 done: First name is Priya"));
+    assert!(second.contains("step 2 done: Last name is Sharma"));
+    assert!(second.contains("step 3 queued (act 3 to play): Address is 12 Old Road"));
+    assert_eq!(task.queue().act(3).unwrap().state, ActState::Dropped);
+}
+
+#[test]
+fn a_step_that_reports_success_without_evidence_holds_the_queue() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&FILL)
+            .lines(&[r#"{"ask":"The last name did not change. Should I skip it?"}"#])
+            .lines(&[
+                r#"{"cancel":2}"#,
+                r#"{"done":"Filled in first name and email."}"#,
+            ])
+    });
+    rig.screen = rig.screen.clone().ignore(15);
+    let mut task = task("Fill this form");
+
+    assert_eq!(
+        rig.run(&mut task),
+        Outcome::Asked("The last name did not change. Should I skip it?".into())
+    );
+    assert_eq!(rig.executed().len(), 2, "act 3 must not play behind act 2");
+    assert_eq!(task.queue().step(2).unwrap().state, StepState::Unverified);
+    assert_eq!(task.queue().step(3).unwrap().state, StepState::Queued);
+    let second = rig.prompt(2);
+    assert!(second.contains("step 2 unverified (act 2 showed no change): Last name is Sharma"));
+    assert!(second.contains(
+        r#"Last reply: Not done yet: step 2 "Last name is Sharma" was not confirmed; step 3 "Email is priya@example.com" is held."#
+    ));
+
+    task.instruct("Yes, skip it");
+    assert_eq!(
+        rig.run(&mut task),
+        Outcome::Done("Filled in first name and email.".into())
+    );
+    assert_eq!(rig.screen.value(16), "priya@example.com");
+    assert_eq!(task.queue().step(2).unwrap().state, StepState::Cancelled);
+}
+
+#[test]
+fn a_sensitive_step_asks_although_the_model_did_not() {
+    let reply = [
+        r#"{"step":1,"goal":"Message is typed"}"#,
+        r#"{"act":1,"step":1,"do":"type","control":16,"text":"priya@example.com","confirm":"Use this email?"}"#,
+        r#"{"step":2,"goal":"The message is sent"}"#,
+        r#"{"act":2,"step":2,"do":"click","control":20}"#,
+        r#"{"done":"Sent."}"#,
+    ];
+    let mut rig = Rig::new(|model| model.lines(&reply));
+    assert_eq!(rig.run(&mut task("Send it")), Outcome::Done("Sent.".into()));
+    let requests = &rig.approver.requests;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].impact, Impact::Routine);
+    assert_eq!(requests[0].model_note.as_deref(), Some("Use this email?"));
+    assert_eq!(requests[1].impact, Impact::Send);
+    assert_eq!(requests[1].model_note, None);
+    assert_eq!(
+        requests[1].description,
+        format!(r#"Click "Send message" (button) in "{FORM}""#)
+    );
+    assert!(rig.position("approval act 2 Send") < rig.position("exec act 2"));
+
+    let mut declined = Rig::new(|model| model.lines(&reply));
+    declined.approver =
+        ScriptedApprover::new(&declined.trace, &[Approval::Approved, Approval::Declined]);
+    let mut task = task("Send it");
+    let Outcome::Declined(request) = declined.run(&mut task) else {
+        panic!("expected a decline");
+    };
+    assert_eq!((request.act, request.impact), (2, Impact::Send));
+    assert_eq!(declined.executed().len(), 1);
+    assert_eq!(task.queue().step(2).unwrap().state, StepState::Declined);
+}
+
+#[test]
+fn a_key_press_without_a_control_cannot_slip_past_approval() {
+    let mail = "New message - Mail";
+    let cases = [
+        // (keys after typing into the message, focus reported, impact, description)
+        (
+            &["tab", "space"][..],
+            true,
+            Impact::Send,
+            r#"Press space on the focused "Send" (button) in "New message - Mail""#,
+        ),
+        (
+            &["tab", "space"],
+            false,
+            Impact::Unknown,
+            r#"Press space where the focus is in "New message - Mail""#,
+        ),
+        (
+            &["enter"],
+            true,
+            Impact::Send,
+            r#"Press enter on the focused "Message" (edit) in "New message - Mail""#,
+        ),
+        (
+            &["enter"],
+            false,
+            Impact::Send,
+            r#"Press enter where the focus is in "New message - Mail""#,
+        ),
+        (
+            &["ctrl+d"],
+            false,
+            Impact::Delete,
+            r#"Press ctrl+d where the focus is in "New message - Mail""#,
+        ),
+        (
+            &["shift+delete"],
+            true,
+            Impact::Delete,
+            r#"Press shift+delete on the focused "Message" (edit) in "New message - Mail""#,
+        ),
+        (
+            &["alt+s"],
+            true,
+            Impact::Send,
+            r#"Press alt+s on the focused "Message" (edit) in "New message - Mail""#,
+        ),
+        (
+            &["alt+y"],
+            true,
+            Impact::Unknown,
+            r#"Press alt+y on the focused "Message" (edit) in "New message - Mail""#,
+        ),
+    ];
+    for (keys, focus_known, impact, description) in cases {
+        let mut lines = vec![
+            r#"{"step":1,"goal":"The message is sent"}"#.to_owned(),
+            r#"{"act":1,"step":1,"do":"type","control":14,"text":"hello"}"#.to_owned(),
+        ];
+        for (index, key) in keys.iter().enumerate() {
+            lines.push(format!(
+                r#"{{"act":{},"step":1,"do":"press","keys":"{key}"}}"#,
+                index + 2
+            ));
+        }
+        lines.push(r#"{"done":"Sent."}"#.to_owned());
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let mut rig = Rig::new(|model| model.lines(&lines));
+        let screen = FakeScreen::new(
+            &rig.trace,
+            mail,
+            &[(14, "edit", "Message"), (20, "button", "Send")],
+        );
+        rig.screen = if focus_known {
+            screen
+        } else {
+            screen.hide_focus()
+        };
+        rig.approver = ScriptedApprover::new(&rig.trace, &[Approval::Declined]);
+
+        let outcome = rig.run(&mut task("Send hello"));
+        let Outcome::Declined(request) = outcome else {
+            panic!("{keys:?}: expected a declined approval, got {outcome:?}");
+        };
+        assert_eq!(
+            (request.impact, request.description.as_str()),
+            (impact, description),
+            "{keys:?}"
+        );
+        assert_eq!(
+            request.act as usize,
+            keys.len() + 1,
+            "{keys:?}: only the last key asks"
+        );
+        assert_eq!(rig.approver.requests.len(), 1, "{keys:?}");
+        assert_eq!(
+            rig.executed().len(),
+            keys.len(),
+            "{keys:?}: the declined key never played"
+        );
+        assert!(rig.screen.invoked().is_empty(), "{keys:?}");
+    }
+}
+
+#[test]
+fn an_access_key_in_a_dialog_or_menu_asks() {
+    type Controls<'a> = &'a [(u32, &'a str, &'a str)];
+    let cases: [(&str, Controls, u32, &[&str]); 2] = [
+        (
+            "Delete File",
+            &[(30, "button", "Yes"), (31, "button", "No")],
+            31,
+            &["y"],
+        ),
+        (
+            "Documents - File Explorer",
+            &[(40, "listitem", "Report.docx"), (41, "menuitem", "Open")],
+            40,
+            &["shift+f10", "d"],
+        ),
+    ];
+    for (window, controls, focus, keys) in cases {
+        let mut lines = vec![
+            r#"{"step":1,"goal":"The key is pressed"}"#.to_owned(),
+            format!(r#"{{"act":1,"step":1,"do":"click","control":{focus}}}"#),
+        ];
+        for (index, key) in keys.iter().enumerate() {
+            lines.push(format!(
+                r#"{{"act":{},"step":1,"do":"press","keys":"{key}"}}"#,
+                index + 2
+            ));
+        }
+        lines.push(r#"{"done":"Pressed."}"#.to_owned());
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let mut rig = Rig::new(|model| model.lines(&lines));
+        rig.screen = FakeScreen::new(&rig.trace, window, controls);
+        rig.approver = ScriptedApprover::new(&rig.trace, &[Approval::Declined]);
+
+        let outcome = rig.run(&mut task("Press it"));
+        let Outcome::Declined(request) = outcome else {
+            panic!("{window}: expected a declined approval, got {outcome:?}");
+        };
+        assert_eq!(
+            (request.act, request.impact),
+            (2, Impact::Unknown),
+            "{window}"
+        );
+        assert_eq!(
+            rig.executed().len(),
+            1,
+            "{window}: only the focusing click ran"
+        );
+    }
+}
+
+#[test]
+fn a_malformed_reply_gets_one_specific_error_and_the_next_reply_recovers() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"First name is Priya"}"#,
+                r#"{"act":1,"step":1,"do":"tap","control":14}"#,
+                r#"{"done":"Never read."}"#,
+            ])
+            .lines(&[
+                r#"{"act":1,"step":1,"do":"type","control":14,"text":"Priya"}"#,
+                r#"{"done":"Filled in the first name."}"#,
+            ])
+    });
+    let mut task = task("Put Priya in the first name");
+
+    assert_eq!(
+        rig.run(&mut task),
+        Outcome::Done("Filled in the first name.".into())
+    );
+    assert!(rig.position("model 1: cancelled") < rig.position("model 2: chunk 1"));
+    let second = rig.prompt(2);
+    assert!(second.contains(
+        r#"Last reply: Line 2 was rejected: "do" must be one of click, type, toggle, select, press, scroll, open. Lines before it were kept; nothing after it was read. Reply again from that line."#
+    ));
+    assert!(second.contains("step 1 queued, no actions yet: First name is Priya"));
+}
+
+#[test]
+fn a_second_malformed_reply_in_a_row_stops_the_task() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[r#"{"step":1,"goal":"A"}"#, "Sure! Here is the plan:"])
+            .lines(&[r#"{"act":1,"step":1,"do":"type","control":99,"text":"x"}"#])
+    });
+    assert_eq!(
+        rig.run(&mut task("Do it")),
+        Outcome::Stuck(Stuck::InvalidReplies(
+            "control 99 is not in the controls table".into()
+        ))
+    );
+    assert!(rig.executed().is_empty());
+}
+
+#[test]
+fn done_with_steps_still_open_is_refused() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"First name is Priya"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":14,"text":"Priya"}"#,
+                r#"{"step":2,"goal":"Last name is Sharma"}"#,
+                r#"{"step":3,"goal":"Email is priya@example.com"}"#,
+                r#"{"act":2,"step":3,"do":"type","control":16,"text":"priya@example.com"}"#,
+                r#"{"done":"All filled in."}"#,
+            ])
+            .lines(&[
+                r#"{"act":3,"step":2,"do":"type","control":15,"text":"Sharma"}"#,
+                r#"{"done":"All filled in."}"#,
+            ])
+    });
+    let mut task = task("Fill this form");
+
+    assert_eq!(rig.run(&mut task), Outcome::Done("All filled in.".into()));
+    assert!(rig.prompt(2).contains(
+        r#"Last reply: Not done yet: step 2 "Last name is Sharma" has no actions; step 3 "Email is priya@example.com" is held. Finish or cancel these steps, then say done."#
+    ));
+    let order: Vec<String> = rig
+        .executed()
+        .iter()
+        .map(|line| line[..10].to_owned())
+        .collect();
+    assert_eq!(order, ["exec act 1", "exec act 3", "exec act 2"]);
+    assert_eq!(task.turns(), 2);
+}
+
+#[test]
+fn turn_and_step_limits_stop_a_task_that_does_not_finish() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[r#"{"step":1,"goal":"A"}"#])
+            .lines(&[r#"{"step":2,"goal":"B"}"#])
+            .lines(&[r#"{"step":3,"goal":"C"}"#])
+            .lines(&[r#"{"step":4,"goal":"D"}"#])
+    });
+    let limits = Limits {
+        max_turns: 3,
+        ..Limits::default()
+    };
+    let mut looping = Task::new("Do it", limits);
+    assert_eq!(rig.run(&mut looping), Outcome::Stuck(Stuck::TurnLimit(3)));
+    assert_eq!(rig.model.prompts.len(), 3);
+
+    let mut rig = Rig::new(|model| {
+        model.lines(&[
+            r#"{"step":1,"goal":"A"}"#,
+            r#"{"step":2,"goal":"B"}"#,
+            r#"{"step":3,"goal":"C"}"#,
+        ])
+    });
+    let limits = Limits {
+        max_steps: 2,
+        ..Limits::default()
+    };
+    assert_eq!(
+        rig.run(&mut Task::new("Do it", limits)),
+        Outcome::Stuck(Stuck::StepLimit(2))
+    );
+}
+
+#[test]
+fn time_and_action_limits_stop_a_long_task() {
+    let reply = [
+        r#"{"step":1,"goal":"All four fields are filled"}"#,
+        r#"{"act":1,"step":1,"do":"type","control":14,"text":"a"}"#,
+        r#"{"act":2,"step":1,"do":"type","control":15,"text":"b"}"#,
+        r#"{"act":3,"step":1,"do":"type","control":16,"text":"c"}"#,
+        r#"{"act":4,"step":1,"do":"type","control":17,"text":"d"}"#,
+    ];
+    let mut rig = Rig::new(|model| model.lines(&reply));
+    rig.screen = rig
+        .screen
+        .clone()
+        .costing(&rig.clock, Duration::from_secs(40));
+    let limits = Limits {
+        max_time: Duration::from_secs(100),
+        ..Limits::default()
+    };
+    assert_eq!(
+        rig.run(&mut Task::new("Fill it", limits)),
+        Outcome::Stuck(Stuck::TimeLimit(Duration::from_secs(100)))
+    );
+    assert_eq!(rig.executed().len(), 3);
+
+    let mut rig = Rig::new(|model| model.lines(&reply));
+    let limits = Limits {
+        max_actions: 2,
+        ..Limits::default()
+    };
+    assert_eq!(
+        rig.run(&mut Task::new("Fill it", limits)),
+        Outcome::Stuck(Stuck::ActionLimit(2))
+    );
+    assert_eq!(rig.executed().len(), 2);
+}
+
+#[test]
+fn the_repeat_guard_stops_the_same_action_on_an_unchanged_screen() {
+    let retry = |act: u32| format!(r#"{{"act":{act},"step":1,"do":"click","control":21}}"#);
+    let (one, two, three) = (retry(1), retry(2), retry(3));
+    let step = r#"{"step":1,"goal":"The list is refreshed"}"#;
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[step, &one])
+            .lines(&[step, &two])
+            .lines(&[step, &three])
+    });
+    rig.screen = rig.screen.clone().ignore(21);
+    let mut task = task("Refresh the list");
+
+    assert_eq!(
+        rig.run(&mut task),
+        Outcome::Stuck(Stuck::Repeated {
+            act: 3,
+            description: format!(r#"Click "Refresh" (button) in "{FORM}""#),
+        })
+    );
+    assert_eq!(rig.executed().len(), 2);
+    assert_eq!(
+        Stuck::Repeated {
+            act: 3,
+            description: "Click".into()
+        }
+        .to_string(),
+        "The same action keeps changing nothing: Click."
+    );
+}
+
+#[test]
+fn a_new_instruction_lets_an_action_that_changed_nothing_run_again() {
+    let retry = |act: u32| format!(r#"{{"act":{act},"step":1,"do":"click","control":21}}"#);
+    let (one, two, three, four) = (retry(1), retry(2), retry(3), retry(4));
+    let step = r#"{"step":1,"goal":"The list is refreshed"}"#;
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[step, &one])
+            .lines(&[step, &two])
+            .lines(&[step, &three])
+            .lines(&[step, &four])
+            .lines(&[r#"{"ask":"Refresh still does nothing. What should I do?"}"#])
+    });
+    rig.screen = rig.screen.clone().ignore(21);
+    let mut task = task("Refresh the list");
+    assert!(matches!(
+        rig.run(&mut task),
+        Outcome::Stuck(Stuck::Repeated { act: 3, .. })
+    ));
+
+    task.instruct("Try once more");
+    assert_eq!(
+        rig.run(&mut task),
+        Outcome::Asked("Refresh still does nothing. What should I do?".into())
+    );
+    assert_eq!(
+        rig.executed().len(),
+        3,
+        "act 4 ran after the new instruction"
+    );
+}
+
+#[test]
+fn the_repeat_guard_does_not_count_attempts_that_changed_something() {
+    let mut rig = Rig::new(|model| {
+        model.lines(&[
+            r#"{"step":1,"goal":"The focus is on the third control"}"#,
+            r#"{"act":1,"step":1,"do":"press","keys":"tab"}"#,
+            r#"{"act":2,"step":1,"do":"press","keys":"tab"}"#,
+            r#"{"act":3,"step":1,"do":"press","keys":"tab"}"#,
+            r#"{"done":"Moved the focus."}"#,
+        ])
+    });
+    // The snapshot looks the same after each Tab, but each one is confirmed.
+    rig.screen = rig.screen.clone().hide_focus();
+    assert_eq!(
+        rig.run(&mut task("Tab three times")),
+        Outcome::Done("Moved the focus.".into())
+    );
+    assert_eq!(rig.executed().len(), 3);
+}
+
+#[test]
+fn a_retry_holds_later_steps_until_the_replacement_step_is_written() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"Last name is Sharma"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":15,"text":"Sharma"}"#,
+                r#"{"step":2,"goal":"The list is refreshed"}"#,
+                r#"{"act":2,"step":2,"do":"click","control":21}"#,
+            ])
+            .lines(&[
+                r#"{"step":1,"goal":"Last name is Sharma"}"#,
+                r#"{"act":3,"step":1,"do":"type","control":14,"text":"Sharma"}"#,
+                r#"{"act":4,"step":1,"do":"press","control":14,"keys":"tab"}"#,
+                r#"{"done":"Filled in the name and refreshed."}"#,
+            ])
+    });
+    rig.screen = rig.screen.clone().ignore(15);
+    let mut task = task("Fill in the last name, then refresh");
+
+    assert_eq!(
+        rig.run(&mut task),
+        Outcome::Done("Filled in the name and refreshed.".into())
+    );
+    let order: Vec<String> = rig
+        .executed()
+        .iter()
+        .map(|line| line[..10].to_owned())
+        .collect();
+    assert_eq!(
+        order,
+        ["exec act 1", "exec act 3", "exec act 4", "exec act 2"]
+    );
+}
+
+#[test]
+fn an_empty_reply_after_a_correction_keeps_the_held_action_held() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"First name is Priya"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":14,"text":"Priya"}"#,
+                r#"{"step":2,"goal":"The list is refreshed"}"#,
+                r#"{"act":2,"step":2,"do":"click","control":21}"#,
+                r#"{"done":"Done."}"#,
+            ])
+            .chunks(&["\n", "\n"])
+            .lines(&[r#"{"cancel":2}"#, r#"{"done":"Filled in the name only."}"#])
+    });
+    // Polls: turn start, before act 1, before act 2.
+    rig.inbox = Box::new(ScriptedInbox::new(&rig.trace, &[(3, "Cancel this")]));
+    let mut task = task("Fill in Priya and refresh");
+
+    assert_eq!(
+        rig.run(&mut task),
+        Outcome::Done("Filled in the name only.".into())
+    );
+    assert_eq!(rig.executed(), [r#"exec act 1: type 14 "Priya""#]);
+    assert!(
+        rig.prompt(3).contains(
+            "Last reply: Line 1 was rejected: the reply is empty; write at least one line."
+        )
+    );
+}
+
+#[test]
+fn the_step_limit_applies_to_each_instruction() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"First name is Priya"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":14,"text":"Priya"}"#,
+                r#"{"step":2,"goal":"Last name is Sharma"}"#,
+                r#"{"act":2,"step":2,"do":"type","control":15,"text":"Sharma"}"#,
+                r#"{"done":"Filled in the name."}"#,
+            ])
+            .lines(&[
+                r#"{"step":3,"goal":"Email is priya@example.com"}"#,
+                r#"{"act":3,"step":3,"do":"type","control":16,"text":"priya@example.com"}"#,
+                r#"{"done":"Filled in the email."}"#,
+            ])
+    });
+    let limits = Limits {
+        max_steps: 2,
+        ..Limits::default()
+    };
+    let mut task = Task::new("Fill in Priya Sharma", limits);
+    assert_eq!(
+        rig.run(&mut task),
+        Outcome::Done("Filled in the name.".into())
+    );
+    task.instruct("Also fill in priya@example.com");
+    assert_eq!(
+        rig.run(&mut task),
+        Outcome::Done("Filled in the email.".into())
+    );
+}
+
+#[test]
+fn a_model_that_stops_answering_leaves_the_task_stuck() {
+    let mut rig = Rig::new(|model| model);
+    assert_eq!(
+        rig.run(&mut task("Do it")),
+        Outcome::Stuck(Stuck::Model("no scripted reply left".into()))
+    );
+}
+
+#[test]
+fn the_specification_matches_the_code() {
+    let spec = include_str!("../docs/planner-reply-format.md");
+    let block = |fence: &str| -> Vec<String> {
+        let mut blocks = Vec::new();
+        let mut current: Option<Vec<&str>> = None;
+        for line in spec.lines() {
+            match (&mut current, line) {
+                (None, line) if line == format!("```{fence}") => current = Some(Vec::new()),
+                (Some(lines), "```") => {
+                    blocks.push(lines.join("\n") + "\n");
+                    current = None;
+                }
+                (Some(lines), line) => lines.push(line),
+                (None, _) => {}
+            }
+        }
+        blocks
+    };
+    assert_eq!(block("gbnf"), [GRAMMAR.to_owned()]);
+    let examples = block("jsonl");
+    assert_eq!(examples.len(), 5);
+    for example in examples {
+        for line in example.lines() {
+            assert!(parse_line(line).is_ok(), "{line}");
+        }
+    }
+}
