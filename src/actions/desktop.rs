@@ -662,14 +662,15 @@ pub fn window_changes(
         }),
         Some(_) => {}
     }
-    let opened = after
+    let opened_by_target = |window: &WindowInfo| {
+        !before.iter().any(|old| old.window == window.window)
+            && window.window != target.window
+            && (window.window.process_id == target.window.process_id
+                || window.owner == Some(target.window.handle))
+    };
+    let mut opened = after
         .iter()
-        .filter(|window| {
-            !before.iter().any(|old| old.window == window.window)
-                && window.window != target.window
-                && (window.window.process_id == target.window.process_id
-                    || window.owner == Some(target.window.handle))
-        })
+        .filter(|window| opened_by_target(window))
         .cloned()
         .collect::<Vec<_>>();
     if let Some(foreground) = foreground
@@ -678,7 +679,11 @@ pub fn window_changes(
             .iter()
             .any(|window| window.window == foreground.window)
     {
-        changes.push(WindowChange::Foreground(foreground.clone()));
+        if opened_by_target(foreground) {
+            opened.insert(0, foreground.clone());
+        } else {
+            changes.push(WindowChange::Foreground(foreground.clone()));
+        }
     }
     changes.extend(opened.into_iter().map(WindowChange::Opened));
     changes

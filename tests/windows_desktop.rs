@@ -305,19 +305,16 @@ fn ctrl_s_opens_save_as_and_refusals_hold_until_escape_and_switch() {
         Some(notepad.window.handle),
         "the dialog belongs to this Notepad"
     );
-    if let Some(opened) = report.changes.iter().find_map(|change| match change {
-        WindowChange::Opened(window) => Some(window),
-        _ => None,
-    }) {
-        assert_eq!(
-            opened.window, dialog.window,
-            "the press reported the dialog it opened"
-        );
-        assert_eq!(
-            DesktopReport::Pressed(report.clone()).verification(),
-            Verification::Verified
-        );
-    }
+    assert!(
+        report
+            .changes
+            .contains(&WindowChange::Opened(dialog.clone())),
+        "the press reported the dialog it opened: {report:?}"
+    );
+    assert_eq!(
+        DesktopReport::Pressed(report).verification(),
+        Verification::Verified
+    );
 
     assert_eq!(
         press(&mut desktop, notepad.window, "Ctrl+S").map(|_| ()),
