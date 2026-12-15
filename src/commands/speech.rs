@@ -171,7 +171,7 @@ pub fn next_clause<'a>(transcript: &'a str, snapshot: &Snapshot) -> (&'a str, &'
         let Some((explicit, tail)) = conjunction(word, tail) else {
             continue;
         };
-        if (!payload || explicit) && starts_command(tail, explicit) {
+        if (!payload || explicit) && starts_command(tail) {
             let clause = transcript[..index].trim_end_matches([',', ' ']);
             if split.is_none() || exact_target(clause, snapshot) {
                 split = Some((clause, tail));
@@ -214,34 +214,46 @@ fn conjunction<'a>(word: &str, tail: &'a str) -> Option<(bool, &'a str)> {
     }
 }
 
-fn starts_command(tail: &str, explicit: bool) -> bool {
-    spoken_verb(clean_start(tail)).is_some_and(|(verb, rest)| {
-        let bare = explicit && BARE_BUTTONS.contains(&verb.as_str()) && ends_bare_command(rest);
-        bare || !rest.is_empty()
+fn starts_command(mut tail: &str) -> bool {
+    while let Some((verb, rest)) = spoken_verb(clean_start(tail)) {
+        if !rest.is_empty()
             && (INVOKE_VERBS.contains(&verb.as_str())
                 || is_payload(&verb)
                 || matches!(verb.as_str(), "clear" | "scroll" | "toggle" | "select"))
-    })
+        {
+            return true;
+        }
+        if !BARE_BUTTONS.contains(&verb.as_str()) {
+            return false;
+        }
+        if trim_politeness(rest).is_empty() {
+            return true;
+        }
+        let Some((explicit, next)) = bare_continuation(rest) else {
+            return false;
+        };
+        if explicit {
+            return true;
+        }
+        tail = next;
+    }
+    false
 }
 
-fn ends_bare_command(rest: &str) -> bool {
-    if trim_politeness(rest).is_empty() {
-        return true;
-    }
+fn bare_continuation(rest: &str) -> Option<(bool, &str)> {
     std::iter::once(0)
         .chain(
             rest.match_indices(char::is_whitespace)
                 .map(|(index, _)| index),
         )
-        .filter_map(|index| {
+        .find_map(|index| {
             let (before, after) = rest.split_at(index);
             if !trim_politeness(before.trim_end()).is_empty() {
                 return None;
             }
             let (word, tail) = split_verb(after.trim_start())?;
-            conjunction(word, tail)
+            conjunction(word, tail).filter(|(_, tail)| !tail.is_empty())
         })
-        .any(|(then, tail)| !tail.is_empty() && (then || starts_command(tail, false)))
 }
 
 pub(super) fn number_words(count: &str) -> Option<i32> {

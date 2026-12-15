@@ -162,6 +162,22 @@ fn spoken_conjunction_prefers_an_exact_control_name() {
 }
 
 #[test]
+fn spoken_and_accepts_bare_button_follow_ups() {
+    let mut snapshot = dialog();
+    snapshot.elements.push(element(11, Role::Button, "Close"));
+    for (transcript, expected) in [
+        ("click Save and close", vec![1, 11]),
+        ("click Save and close and cancel please", vec![1, 11, 10]),
+        ("click Save then save", vec![1, 1]),
+    ] {
+        let targets: Vec<_> = clauses(transcript, &snapshot)
+            .map(|clause| spoken_action(clause, &snapshot).0)
+            .collect();
+        assert_eq!(targets, expected, "{transcript}");
+    }
+}
+
+#[test]
 fn spoken_clauses_normalize_without_changing_written_commands() {
     let mut snapshot = dialog();
     snapshot.elements.extend([
