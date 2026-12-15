@@ -7,6 +7,7 @@ pub mod brain;
 pub mod browser;
 pub mod commands;
 pub mod core;
+pub mod llm;
 pub mod ocr;
 pub mod overlay;
 pub mod planner;

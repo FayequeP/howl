@@ -779,3 +779,42 @@ fn the_specification_matches_the_code() {
         }
     }
 }
+
+#[test]
+fn each_prompt_carries_the_grammar_for_its_table() {
+    let mut rig = Rig::new(|model| model.lines(&FILL));
+    rig.run(&mut task(
+        "Fill this form with Priya Sharma, priya@example.com",
+    ));
+    let grammar = &rig.model.prompts[0].grammar;
+    assert!(
+        grammar.contains(r#"control ::= "14" | "15" | "16" | "17" | "20" | "21""#),
+        "{grammar}"
+    );
+    assert!(grammar.starts_with("root    ::= (body nl)* (body | end | step nl end) nl?"));
+}
+
+#[test]
+fn the_specification_examples_never_end_or_stop_after_a_step_line() {
+    let spec = include_str!("../docs/planner-reply-format.md");
+    let mut in_example = false;
+    let mut previous_was_step = false;
+    for line in spec.lines() {
+        match line {
+            "```jsonl" => in_example = true,
+            "```" if in_example => {
+                assert!(
+                    !previous_was_step,
+                    "an example ends right after a step line"
+                );
+                in_example = false;
+            }
+            line if in_example => {
+                let is_step = line.starts_with(r#"{"step":"#);
+                assert!(!(previous_was_step && is_step), "{line}");
+                previous_was_step = is_step;
+            }
+            _ => {}
+        }
+    }
+}

@@ -1,0 +1,143 @@
+//! Pinned downloads: the llama.cpp runtime and the models it can run.
+
+pub const MIB: u64 = 1024 * 1024;
+pub const GIB: u64 = 1024 * MIB;
+
+/// llama.cpp release b13335, the official Windows x64 CPU build. It picks the
+/// best CPU kernels at run time, from SSE4.2 up to AVX-512.
+pub const RUNTIME_TAG: &str = "b13335";
+pub const RUNTIME_URL: &str = "https://github.com/ggml-org/llama.cpp/releases/download/b13335/llama-b13335-bin-win-cpu-x64.zip";
+pub const RUNTIME_SHA256: &str = "aca0b3e0b4869932c8ff912c44b581c607361711c81a82dac134d93301b63c49";
+pub const RUNTIME_BYTES: u64 = 27_314_733;
+/// Folder under the local model root that holds the unpacked runtime.
+pub const RUNTIME_DIR: &str = "llama-b13335";
+
+/// Files the server needs from the runtime archive.
+#[cfg(windows)]
+pub const RUNTIME_FILES: &[&str] = &[
+    "llama-server.exe",
+    "llama-server-impl.dll",
+    "llama-common.dll",
+    "llama.dll",
+    "ggml.dll",
+    "ggml-base.dll",
+    "ggml-cpu-x64.dll",
+];
+#[cfg(not(windows))]
+pub const RUNTIME_FILES: &[&str] = &["llama-server"];
+
+/// The server executable inside [`RUNTIME_DIR`].
+pub const SERVER_EXE: &str = RUNTIME_FILES[0];
+
+/// A GGUF model file pinned by repository revision, size and SHA-256.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelSpec {
+    pub name: &'static str,
+    pub file: &'static str,
+    pub url: &'static str,
+    pub bytes: u64,
+    pub sha256: &'static str,
+    pub license: &'static str,
+    /// Free physical memory needed to start: the peak resident memory measured
+    /// in use with `--no-repack` and a 4096-token context, plus headroom.
+    pub min_available: u64,
+}
+
+/// Best planner in the local model trial (26/38 tasks); peaks at 3.1-3.3 GiB.
+pub const QWEN3_5_4B: ModelSpec = ModelSpec {
+    name: "Qwen3.5-4B",
+    file: "Qwen3.5-4B-Q3_K_M.gguf",
+    url: "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q3_K_M.gguf",
+    bytes: 2_293_388_448,
+    sha256: "d6981ab4d77ba712b48ef69d69042d75b5e39b9dce5fb5a5b054fd08e06afb95",
+    license: "Apache-2.0",
+    min_available: 3584 * MIB,
+};
+
+/// Half the accuracy of Qwen3.5-4B (14/38) at 2.6 GiB peak.
+pub const MINISTRAL_3_3B: ModelSpec = ModelSpec {
+    name: "Ministral-3-3B-Instruct-2512",
+    file: "Ministral-3-3B-Instruct-2512-Q4_K_M.gguf",
+    url: "https://huggingface.co/mistralai/Ministral-3-3B-Instruct-2512-GGUF/resolve/eb599d408350ea2bb60452cb86be7c7b2fc28227/Ministral-3-3B-Instruct-2512-Q4_K_M.gguf",
+    bytes: 2_147_023_008,
+    sha256: "9ed150d4367e68df0ac8e1540f6ddc65b42d0ee26378329d1ecbca60f93fc5f8",
+    license: "Apache-2.0",
+    min_available: 2944 * MIB,
+};
+
+/// Fits easily (1.7 GiB peak) but reached the goal on only 6/38 tasks.
+pub const QWEN3_5_2B: ModelSpec = ModelSpec {
+    name: "Qwen3.5-2B",
+    file: "Qwen3.5-2B-Q4_K_M.gguf",
+    url: "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q4_K_M.gguf",
+    bytes: 1_280_835_840,
+    sha256: "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223",
+    license: "Apache-2.0",
+    min_available: 1984 * MIB,
+};
+
+/// Every model the user can choose, best first.
+pub const CATALOG: [&ModelSpec; 3] = [&QWEN3_5_4B, &MINISTRAL_3_3B, &QWEN3_5_2B];
+
+impl ModelSpec {
+    pub fn by_name(name: &str) -> Option<&'static ModelSpec> {
+        CATALOG
+            .into_iter()
+            .find(|spec| spec.name.eq_ignore_ascii_case(name))
+    }
+}
+
+/// A PC sold as 8 GB reports a little less after hardware reservations, so
+/// anything from 7 GiB up counts as 8 GB.
+const EIGHT_GB_PC: u64 = 7 * GIB;
+
+/// The local planner is off unless the user turns it on, except on PCs with
+/// 8 GB of memory or more.
+pub fn enabled_by_default(total_memory: u64) -> bool {
+    total_memory >= EIGHT_GB_PC
+}
+
+/// Qwen3.5-4B where memory allows; on a smaller PC the lighter
+/// Ministral-3-3B. The user can choose any model in [`CATALOG`].
+pub fn default_model(total_memory: u64) -> &'static ModelSpec {
+    if total_memory >= EIGHT_GB_PC {
+        &QWEN3_5_4B
+    } else {
+        &MINISTRAL_3_3B
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_local_planner_is_off_by_default_below_8_gb() {
+        assert!(!enabled_by_default(4 * GIB));
+        assert!(!enabled_by_default(6 * GIB));
+        assert!(enabled_by_default(7 * GIB + 800 * MIB));
+        assert!(enabled_by_default(16 * GIB));
+    }
+
+    #[test]
+    fn qwen_4b_is_the_default_where_memory_allows() {
+        assert_eq!(default_model(16 * GIB).name, "Qwen3.5-4B");
+        assert_eq!(default_model(4 * GIB).name, "Ministral-3-3B-Instruct-2512");
+        assert_eq!(ModelSpec::by_name("qwen3.5-2b"), Some(&QWEN3_5_2B));
+        assert_eq!(ModelSpec::by_name("unknown"), None);
+    }
+
+    #[test]
+    fn every_download_is_pinned() {
+        assert!(RUNTIME_URL.contains(RUNTIME_TAG));
+        for spec in CATALOG {
+            assert!(spec.url.starts_with("https://huggingface.co/"));
+            assert!(spec.url.ends_with(spec.file));
+            let revision = spec.url.split("/resolve/").nth(1).unwrap();
+            let revision = revision.split('/').next().unwrap();
+            assert_eq!(revision.len(), 40, "{} is pinned to a commit", spec.name);
+            assert_eq!(spec.sha256.len(), 64);
+            assert!(spec.min_available > spec.bytes);
+        }
+    }
+}
