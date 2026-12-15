@@ -3,9 +3,8 @@
 `commands::ranker::LayaResolver` is an opt-in `CommandResolver` for hosts that
 want to try [Laya](https://ollama.com/library/laya) on a grammar miss. Construct
 it with a trusted loopback Ollama address and a request deadline, then pass
-`commands: &resolver` to the existing `Engine`. The CLI and tray demos still
-use `Grammar`; the benchmark exercises the experimental resolver without
-dispatching any action.
+`commands: &resolver` to the existing `Engine`. The resolver is not enabled
+in the CLI or tray; the benchmark exercises it without dispatching any action.
 
 The exact grammar has priority, including existing ambiguous outcomes. The
 ranker only handles explicit invoke, toggle, and select verbs on usable
@@ -13,8 +12,11 @@ snapshots. It scores up to eight named, role-compatible elements from the
 current snapshot plus an explicit “none” option. It abstains on oversized or
 unavailable inputs, transport or response errors, or a “none” result. A
 candidate must receive at least 0.75 probability and lead every other option
-by at least 0.55; these are conservative operating thresholds, not calibrated
-UIA error probabilities. A duplicate selected label is still ambiguous.
+by at least 0.55. It must also independently match at least two-thirds of the
+distinct requested target words, either exactly or as a prefix of at least
+four characters in either direction. These are conservative operating
+thresholds, not calibrated UIA error probabilities. A duplicate selected
+label is still ambiguous.
 Laya cannot supply an action, element reference, or impact level: the parsed
 verb and chosen snapshot element supply those. The fixed policy still blocks
 or confirms known sensitive actions, and also requires confirmation for an
@@ -63,16 +65,20 @@ do not add independent accuracy examples.
 Windows Server 2022 x64 VM, Intel Xeon Platinum 8559C, 8 logical CPUs and
 32 GiB RAM; Ollama 0.40.22, model ID `1f196b378202`. Ollama reported
 `100% CPU` and an 873 MB loaded model. The first resolver call after
-unloading the model took 1,442 ms. Workspace checks ran concurrently with
-this benchmark; these timings are indicative, not minimum-spec validation.
+unloading the model took 743 ms. These timings are indicative, not
+minimum-spec validation.
 
 | Resolver | Accuracy | Selective accuracy | Coverage | False accepts | All p50 / p95 | Grammar-miss p50 / p95 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Grammar | 80/120 | 35/35 | 35/120 | 0/45 | 0.002 / 0.014 ms | 0.002 / 0.004 ms |
-| Grammar + Laya | 80/120 | 40/50 | 50/120 | 5/45 | 322 / 730 ms | 379 / 747 ms |
+| Grammar | 80/120 | 35/35 | 35/120 | 0/45 | 0.002 / 0.010 ms | 0.001 / 0.010 ms |
+| Grammar + Laya | 85/120 | 40/40 | 40/120 | 0/45 | 222 / 289 ms | 242 / 295 ms |
 
-The ranker resolved one additional paraphrase correctly, but chose Save
-instead of Save As for “save a copy” and chose Cancel when “cancel printing”
-had no matching control. It did not improve overall accuracy and should
-remain off by default. The examples are synthetic and do not establish
-accuracy or latency on real UIA trees or 4 GB PCs.
+Before lexical corroboration, Laya ranked Save above Save As for “save a
+copy” (0.912 probability) and chose Cancel for “cancel printing” (0.964).
+Both scores and margins exceeded those of the correct fuzzy pick (0.862
+probability), so raising the model thresholds alone would also have removed
+that pick. The corroboration check rejects both errors and still resolves
+“show filename suffixes” to Show file extensions. It reduced coverage from
+50/120 to 40/120 while retaining all 40 correct picks. This same synthetic
+set informed tuning; zero false accepts here does not establish safety on an
+independent corpus or performance on real UIA trees or 4 GB PCs.

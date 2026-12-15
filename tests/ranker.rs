@@ -105,7 +105,7 @@ fn selects_only_an_existing_role_compatible_candidate_and_keeps_safety() {
         actions: &mut actions,
         verifier: &mut EventVerifier,
     }
-    .run_step("click permanently erase", Duration::ZERO);
+    .run_step("click delete permanent", Duration::ZERO);
     assert_eq!(outcome, StepOutcome::NeedsConfirmation(Impact::Delete));
     let request = server.join().unwrap();
     let options = request["questions"]["target"]["criteria"]
@@ -176,7 +176,7 @@ fn exact_and_unrankable_requests_do_not_connect_to_the_model() {
 fn model_cannot_break_a_duplicate_name_tie() {
     let (resolver, server) = reply(choice("target_0", 0.9, 0.06, 0.04));
     assert_eq!(
-        resolver.resolve("click persist", &snapshot(&["Save", "&Save"])),
+        resolver.resolve("click saved file", &snapshot(&["Save file", "&Save file"])),
         Resolution::Ambiguous
     );
     server.join().unwrap();
@@ -186,11 +186,26 @@ fn model_cannot_break_a_duplicate_name_tie() {
 fn fuzzy_matches_to_routine_controls_are_not_auto_approved() {
     let (resolver, server) = reply(choice("target_0", 0.90, 0.05, 0.05));
     let Resolution::Action(proposal) =
-        resolver.resolve("click persist", &snapshot(&["Save", "Cancel"]))
+        resolver.resolve("click save files", &snapshot(&["Save file", "Cancel"]))
     else {
         panic!("expected a proposal for an existing target");
     };
     assert_eq!(proposal.action.target.id, 1);
     assert_eq!(proposal.impact, Impact::Unknown);
     server.join().unwrap();
+}
+
+#[test]
+fn high_model_scores_cannot_override_missing_target_words() {
+    for (command, labels) in [
+        ("click cancel printing", ["Cancel", "Save"]),
+        ("click save a copy", ["Save", "Save As"]),
+    ] {
+        let (resolver, server) = reply(choice("target_0", 0.98, 0.01, 0.01));
+        assert_eq!(
+            resolver.resolve(command, &snapshot(&labels)),
+            Resolution::Unmatched
+        );
+        server.join().unwrap();
+    }
 }

@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::SocketAddr,
+    time::Duration,
+};
 
 use serde::Deserialize;
 use serde_json::json;
@@ -7,7 +11,7 @@ use ureq::Agent;
 use super::{
     Grammar,
     contract::{CommandResolver, Resolution},
-    named_action, normalize_name, propose, split_verb, trim_command,
+    named_action, normalize_name, propose, split_verb, strip_target, trim_command,
 };
 use crate::{
     safety::contract::Impact,
@@ -144,6 +148,9 @@ impl CommandResolver for LayaResolver {
         };
         let selected = candidates[index];
         let name = normalize_name(&selected.name);
+        if !corroborates(target, &name) {
+            return exact;
+        }
         if candidates
             .iter()
             .enumerate()
@@ -159,6 +166,27 @@ impl CommandResolver for LayaResolver {
         }
         result
     }
+}
+
+fn corroborates(target: &str, name: &str) -> bool {
+    let target = normalize_name(strip_target(target));
+    let words = |c: char| !c.is_alphanumeric();
+    let requested: BTreeSet<_> = target
+        .split(words)
+        .filter(|word| !word.is_empty())
+        .collect();
+    let supported = requested
+        .iter()
+        .filter(|&&word| {
+            name.split(words).any(|label| {
+                word == label
+                    || (word.chars().take(4).count() == 4
+                        && label.chars().take(4).count() == 4
+                        && (word.starts_with(label) || label.starts_with(word)))
+            })
+        })
+        .count();
+    supported > 0 && supported * 3 >= requested.len() * 2
 }
 
 #[derive(Deserialize)]
