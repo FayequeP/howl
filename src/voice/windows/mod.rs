@@ -25,7 +25,7 @@ use crate::commands::speech::is_dictation;
 
 use super::{
     PhraseBiased, PushToTalk, SpeechDecoder,
-    contract::VoiceInput,
+    contract::{VoiceInput, VoiceUnavailable},
     file::{PcmReplay, read_pcm},
     streaming::MAX_SECONDS,
 };
@@ -44,9 +44,19 @@ pub struct DesktopVoice {
 impl DesktopVoice {
     /// Recognition prefers `phrases` and falls back to open vocabulary for other speech.
     pub fn load(dll: &Path, model: &Path, phrases: &[String]) -> Result<Self, Box<dyn Error>> {
+        Self::load_after_probe(dll, model, phrases, Microphone::probe)
+    }
+
+    fn load_after_probe(
+        dll: &Path,
+        model: &Path,
+        phrases: &[String],
+        probe: impl FnOnce() -> Result<(), VoiceUnavailable>,
+    ) -> Result<Self, Box<dyn Error>> {
+        probe()?;
+        let mic = Microphone::new()?;
         let open = Vosk::load(dll, model)?;
         let decoder = PhraseBiased::new(open.with_phrases(phrases)?, open, is_dictation);
-        let mic = Microphone::new()?;
         let event = mic.event();
         Ok(Self {
             voice: PushToTalk::new(mic, decoder),
@@ -279,7 +289,14 @@ pub fn listen_until_released(
 
 #[cfg(test)]
 mod tests {
-    use super::{SpaceAction, space_action};
+    use super::{DesktopVoice, Path, SpaceAction, VoiceUnavailable, space_action};
+
+    #[test]
+    fn missing_microphone_is_reported_without_loading_the_model() {
+        let missing = Path::new("not-a-valid-vosk-path");
+        let result = DesktopVoice::load_after_probe(missing, missing, &[], || Err(VoiceUnavailable));
+        assert!(matches!(result, Err(error) if error.is::<VoiceUnavailable>()));
+    }
 
     #[test]
     fn synthesized_key_up_does_not_stop_a_physical_hold() {
