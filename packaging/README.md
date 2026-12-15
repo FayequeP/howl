@@ -2,7 +2,8 @@
 
 The CI workflow uses Inno Setup 6 to build an unsigned, per-user installer
 for Zipline on x64 Windows. No signing certificate or Store account is needed.
-The installer is uploaded as the `zipline-windows-x64-installer` CI artifact.
+Download the `zipline-windows-x64-installer` artifact only from a successful CI
+push run on the `main` branch, not from a pull-request run.
 
 To build and smoke-test the installer locally on Windows with Inno Setup 6 and
 the Rust toolchain installed, run from the repository root in PowerShell:
