@@ -1049,6 +1049,7 @@ impl App {
                 self.render_wizard();
                 return;
             };
+            let reinstall = self.wizard.borrow().voice_ready();
             {
                 let mut wiz = self.wizard.borrow_mut();
                 wiz.download = VoiceDownloadState::Downloading(DownloadProgress {
@@ -1061,10 +1062,15 @@ impl App {
             let tx = self.worker_tx.clone();
             let notify_hwnd = self.command.0 as usize;
             thread::spawn(move || {
-                let outcome = setup::install_default_voice(&root, |progress| {
+                let report = |progress| {
                     let _ = tx.send(WorkerEvent::DownloadProgress(progress));
                     post_worker_event(notify_hwnd);
-                });
+                };
+                let outcome = if reinstall {
+                    setup::reinstall_default_voice(&root, report)
+                } else {
+                    setup::install_default_voice(&root, report)
+                };
                 let _ = tx.send(WorkerEvent::DownloadFinished(outcome));
                 post_worker_event(notify_hwnd);
             });
