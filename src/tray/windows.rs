@@ -2,6 +2,7 @@ use crate::{
     activity_log::{ActivityLog, Answer, Entry},
     instance::Instance,
     live::{self, TargetWindow},
+    models_window,
     push_to_talk::{DoubleTap, Event, Status},
     safety_controls::{
         CONFIRM_TIMEOUT, PAUSED_HINT, TaskControls,
@@ -1161,6 +1162,9 @@ impl App {
     }
 
     unsafe fn keyboard(&mut self, msg: &MSG) -> bool {
+        if models_window::dialog_message(msg) {
+            return true;
+        }
         unsafe {
             let foreground = GetForegroundWindow();
             if foreground != self.command
@@ -1222,7 +1226,7 @@ impl App {
                 AppendMenuW(menu, MF_STRING, OPEN, w!("Type a command..."))?;
                 AppendMenuW(menu, MF_STRING, TALK, w!("Push to talk"))?;
                 AppendMenuW(menu, MF_STRING, SETUP, w!("Setup guide && voice..."))?;
-                AppendMenuW(menu, MF_STRING, SETTINGS, w!("Provider settings"))?;
+                AppendMenuW(menu, MF_STRING, SETTINGS, w!("Models..."))?;
                 AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
                 let stop_state = if self.voice_status.is_active() {
                     MF_STRING
@@ -1342,6 +1346,11 @@ impl App {
     }
 
     unsafe fn open_settings(&self) {
+        models_window::open();
+    }
+
+    #[allow(dead_code)]
+    unsafe fn open_provider_preference(&self) {
         unsafe {
             let Some((mode, status)) = shell::preference_on_open(
                 IsWindowVisible(self.settings).as_bool(),
