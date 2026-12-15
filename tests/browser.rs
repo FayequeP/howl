@@ -1,0 +1,557 @@
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::{Ipv4Addr, TcpListener, TcpStream},
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+use zipline::{
+    actions::contract::{Action, ActionError, ActionExecutor, Operation, Route},
+    browser::{CdpBrowser, contract::BrowserUnavailable},
+    uia::contract::{ChangeKind, ElementRef, Role, TreeQuality, UiEvents, UiReader},
+    verification::{
+        EventVerifier,
+        contract::{Verification, Verifier},
+    },
+};
+
+const WAIT: Duration = Duration::from_secs(2);
+const SHORT: Duration = Duration::from_millis(25);
+const QUIET: Duration = Duration::from_millis(15);
+
+#[test]
+fn reads_ax_tree_and_dispatches_actions_against_current_refs() {
+    let (mut browser, server) = mock(false);
+    let snapshot = browser.snapshot();
+    assert_eq!(snapshot.quality, TreeQuality::Usable);
+    assert_eq!(
+        snapshot
+            .elements
+            .iter()
+            .map(|node| (node.role, node.name.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (Role::Button, "Submit 🚀"),
+            (Role::Edit, "E-mail \"address\""),
+            (Role::Checkbox, "Agree"),
+            (Role::Other, "Item"),
+        ]
+    );
+    let target = snapshot.elements[0].reference;
+    assert_eq!(browser.next_event(Duration::ZERO), None);
+    for (operation, kind) in [
+        (Operation::Invoke, ChangeKind::Invoked),
+        (
+            Operation::SetValue("hi\n\"Ω".into()),
+            ChangeKind::ValueChanged,
+        ),
+        (Operation::Toggle, ChangeKind::StateChanged),
+        (Operation::Select, ChangeKind::SelectionChanged),
+        (Operation::Scroll { lines: -3 }, ChangeKind::Scrolled),
+    ] {
+        let receipt = browser
+            .execute(&Action { target, operation }, Route::BackgroundOnly)
+            .unwrap();
+        assert_eq!(receipt.expected.source, target);
+        assert_eq!(receipt.expected.kind, kind);
+        assert_eq!(browser.next_event(Duration::ZERO), Some(receipt.expected));
+    }
+    let action = Action {
+        target,
+        operation: Operation::Invoke,
+    };
+    let unknown = Action {
+        target: ElementRef { id: 99, ..target },
+        ..action.clone()
+    };
+    assert_eq!(
+        browser.execute(&unknown, Route::BackgroundOnly),
+        Err(ActionError::StaleTarget)
+    );
+    browser.execute(&action, Route::ForegroundAllowed).unwrap();
+    browser.discard_pending();
+    assert_eq!(browser.next_event(SHORT), None);
+    let next = browser.snapshot();
+    assert!(next.version > snapshot.version);
+    assert_eq!(
+        browser.execute(&action, Route::BackgroundOnly),
+        Err(ActionError::StaleTarget)
+    );
+    let removed = Action {
+        target: next.elements[3].reference,
+        operation: Operation::Invoke,
+    };
+    assert_eq!(
+        browser.execute(&removed, Route::BackgroundOnly),
+        Err(ActionError::StaleTarget)
+    );
+    assert_eq!(browser.next_event(Duration::ZERO), None);
+    drop(browser);
+    server.join().unwrap();
+}
+
+#[test]
+fn cancelled_toggle_returns_a_receipt_without_state_change_evidence() {
+    let (mut browser, server) = mock(false);
+    let target = browser.snapshot().elements[2].reference;
+    let action = Action {
+        target,
+        operation: Operation::Toggle,
+    };
+    let receipt = browser.execute(&action, Route::BackgroundOnly).unwrap();
+    assert_eq!(receipt.expected.source, target);
+    assert_eq!(receipt.expected.kind, ChangeKind::StateChanged);
+    assert_eq!(
+        EventVerifier.verify(receipt, &mut browser, SHORT),
+        Verification::Unknown
+    );
+    drop(browser);
+    server.join().unwrap();
+}
+
+#[test]
+fn scrolls_a_document_target_from_the_ax_root() {
+    let (mut browser, server) = mock(false);
+    browser.navigate("http://test/document").unwrap();
+    let snapshot = browser.snapshot();
+    assert_eq!(snapshot.elements[0].name, "Scrollable page");
+    let target = snapshot.elements[0].reference;
+    let receipt = browser
+        .execute(
+            &Action {
+                target,
+                operation: Operation::Scroll { lines: 3 },
+            },
+            Route::BackgroundOnly,
+        )
+        .unwrap();
+    assert_eq!(receipt.expected.kind, ChangeKind::Scrolled);
+    assert_eq!(receipt.expected.source, target);
+    assert_eq!(browser.next_event(Duration::ZERO), Some(receipt.expected));
+    drop(browser);
+    server.join().unwrap();
+}
+
+#[test]
+fn observes_idle_and_main_frame_url_changes() {
+    let (mut browser, server) = mock(true);
+    assert_eq!(browser.current_url().unwrap(), "about:blank");
+    browser.navigate("http://test/next").unwrap();
+    assert_eq!(
+        browser.wait_for_url_change("about:blank", WAIT).as_deref(),
+        Some("http://test/next")
+    );
+    assert!(!browser.wait_for_network_idle(QUIET, SHORT));
+    browser.navigate("http://test/finish").unwrap();
+    assert!(browser.wait_for_network_idle(QUIET, WAIT));
+    assert_eq!(browser.wait_for_url_change("http://test/next", SHORT), None);
+    browser.navigate("http://test/fragment").unwrap();
+    assert_eq!(
+        browser
+            .wait_for_url_change("http://test/next", WAIT)
+            .as_deref(),
+        Some("http://test/next#hash")
+    );
+    assert_eq!(
+        browser.wait_for_url_change("http://test/next#hash", SHORT),
+        None
+    );
+    drop(browser);
+    server.join().unwrap();
+}
+
+#[test]
+fn handles_screenshot_and_missing_or_invalid_data() {
+    let (mut browser, server) = mock(false);
+    assert_eq!(
+        browser.capture_screenshot_png().unwrap(),
+        b"\x89PNG\r\n\x1a\n"
+    );
+    assert_eq!(browser.capture_screenshot_png(), Err(BrowserUnavailable));
+    assert_eq!(browser.capture_screenshot_png(), Err(BrowserUnavailable));
+    assert_eq!(
+        browser.navigate("http://test/error"),
+        Err(BrowserUnavailable)
+    );
+    browser.navigate("http://test/empty").unwrap();
+    let snapshot = browser.snapshot();
+    assert_eq!(snapshot.quality, TreeQuality::Usable);
+    assert!(snapshot.elements.is_empty());
+    browser.navigate("http://test/bad-tree").unwrap();
+    assert_eq!(browser.snapshot().quality, TreeQuality::Unavailable);
+    assert!(browser.wait_for_network_idle(QUIET, WAIT));
+    drop(browser);
+    server.join().unwrap();
+}
+
+#[test]
+fn reports_unavailable_when_not_connected() {
+    assert!(matches!(
+        CdpBrowser::connect_http_endpoint("https://localhost:9222"),
+        Err(BrowserUnavailable)
+    ));
+    let mut browser = CdpBrowser::default();
+    assert_eq!(browser.current_url(), Err(BrowserUnavailable));
+    assert_eq!(browser.snapshot().quality, TreeQuality::Unavailable);
+    let action = Action {
+        target: ElementRef { snapshot: 0, id: 0 },
+        operation: Operation::Invoke,
+    };
+    assert_eq!(
+        browser.execute(&action, Route::BackgroundOnly),
+        Err(ActionError::Unavailable)
+    );
+    assert!(!browser.wait_for_network_idle(QUIET, WAIT));
+}
+
+fn mock(new_target: bool) -> (CdpBrowser, JoinHandle<()>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let target = format!(
+            r#"{{"type":"page","webSocketDebuggerUrl":"ws://{address}/devtools/page/test"}}"#
+        );
+        let mut list = accept(&listener);
+        assert_eq!(request(&mut list)[0], "GET /json/list HTTP/1.1");
+        if new_target {
+            respond(list.get_mut(), r#"[{"type":"worker"}]"#);
+            let mut new = accept(&listener);
+            assert_eq!(request(&mut new)[0], "PUT /json/new?about:blank HTTP/1.1");
+            let body = format!("{:x}\r\n{target}\r\n0\r\n\r\n", target.len());
+            write!(
+                new.get_mut(),
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{body}"
+            )
+            .unwrap();
+        } else {
+            respond(list.get_mut(), &format!("[{target}]"));
+        }
+        let mut websocket = accept(&listener);
+        let headers = request(&mut websocket);
+        assert_eq!(headers[0], "GET /devtools/page/test HTTP/1.1");
+        let key = headers
+            .iter()
+            .find_map(|header| header.strip_prefix("Sec-WebSocket-Key: "))
+            .unwrap();
+        let accept_key = websocket_accept(key);
+        write!(websocket.get_mut(), "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept_key}\r\n\r\n").unwrap();
+        serve_cdp(websocket);
+    });
+    (
+        CdpBrowser::connect_http_endpoint(&format!("http://{address}")).unwrap(),
+        server,
+    )
+}
+
+fn accept(listener: &TcpListener) -> BufReader<TcpStream> {
+    let (stream, _) = listener.accept().unwrap();
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    stream.set_nodelay(true).unwrap();
+    BufReader::new(stream)
+}
+
+fn request(stream: &mut BufReader<TcpStream>) -> Vec<String> {
+    stream
+        .lines()
+        .map(Result::unwrap)
+        .take_while(|line| !line.is_empty())
+        .collect()
+}
+
+fn respond(stream: &mut TcpStream, body: &str) {
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+}
+
+fn read_frame(stream: &mut BufReader<TcpStream>) -> Option<(u8, Vec<u8>)> {
+    let mut first = [0; 2];
+    if let Err(error) = stream.read_exact(&mut first) {
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+        return None;
+    }
+    assert_eq!(first[0] & 0xf0, 0x80);
+    assert_eq!(first[1] & 0x80, 0x80);
+    let mut length = u64::from(first[1] & 127);
+    if length > 125 {
+        let mut extended = [0; 8];
+        let start = if length == 126 { 6 } else { 0 };
+        stream.read_exact(&mut extended[start..]).unwrap();
+        length = u64::from_be_bytes(extended);
+    }
+    let mut mask = [0; 4];
+    stream.read_exact(&mut mask).unwrap();
+    let mut payload = vec![0; length as usize];
+    stream.read_exact(&mut payload).unwrap();
+    for (index, byte) in payload.iter_mut().enumerate() {
+        *byte ^= mask[index % 4];
+    }
+    Some((first[0] & 15, payload))
+}
+
+fn send_frame(stream: &mut TcpStream, first: u8, payload: &[u8]) {
+    if payload.len() <= 125 {
+        stream.write_all(&[first, payload.len() as u8]).unwrap();
+    } else {
+        stream.write_all(&[first, 126]).unwrap();
+        stream
+            .write_all(&(payload.len() as u16).to_be_bytes())
+            .unwrap();
+    }
+    stream.write_all(payload).unwrap();
+}
+
+const AX: &str = r#"{"nodes":[
+    {"backendDOMNodeId":41,"role":{"value":"button"},"name":{"value":"Submit \ud83d\ude80"}},
+    {"backendDOMNodeId":42,"role":{"value":"textbox"},"name":{"value":"E-mail \"address\""}},
+    {"backendDOMNodeId":43,"role":{"value":"checkbox"},"name":{"value":"Agree"}},
+    {"backendDOMNodeId":44,"role":{"value":"option"},"name":{"value":"Item"}},
+    {"backendDOMNodeId":45,"ignored":true,"role":{"value":"button"}},
+    {"role":{"value":"button"},"name":{"value":"no DOM ref"}}
+]}"#;
+
+fn serve_cdp(mut stream: BufReader<TcpStream>) {
+    let enable = [
+        "Page.enable",
+        "DOM.enable",
+        "Accessibility.enable",
+        "Network.enable",
+        "Runtime.enable",
+    ];
+    let mut commands = 0;
+    let mut actions = 0;
+    let mut screenshots = 0;
+    let mut ax = AX;
+    while let Some((opcode, data)) = read_frame(&mut stream) {
+        assert_eq!(opcode, 1);
+        let command = String::from_utf8(data).unwrap();
+        let id = command
+            .split_once(r#""id":"#)
+            .unwrap()
+            .1
+            .split(',')
+            .next()
+            .unwrap();
+        let method = command
+            .split_once(r#""method":""#)
+            .unwrap()
+            .1
+            .split('"')
+            .next()
+            .unwrap();
+        if commands < enable.len() {
+            assert_eq!(method, enable[commands]);
+        }
+        commands += 1;
+        let mut fragmented = false;
+        let result = match method {
+            "Page.enable"
+            | "DOM.enable"
+            | "Accessibility.enable"
+            | "Network.enable"
+            | "Runtime.enable" => "{}",
+            "Page.getFrameTree" => r#"{"frameTree":{"frame":{"id":"main","url":"about:blank"}}}"#,
+            "Accessibility.getFullAXTree" => {
+                fragmented = ax == AX;
+                ax
+            }
+            "DOM.resolveNode" if command.contains(r#""backendNodeId":44"#) => {
+                let rejected = format!(
+                    r#"{{"id":{id},"error":{{"code":-32000,"message":"No node with given id found"}}}}"#
+                );
+                send_frame(stream.get_mut(), 0x81, rejected.as_bytes());
+                continue;
+            }
+            "DOM.resolveNode" if command.contains(r#""backendNodeId":43"#) => {
+                r#"{"object":{"objectId":"cancelled-toggle"}}"#
+            }
+            "DOM.resolveNode" if command.contains(r#""backendNodeId":46"#) => {
+                r#"{"object":{"objectId":"document"}}"#
+            }
+            "DOM.resolveNode" => {
+                assert!(command.contains(r#""backendNodeId":41"#));
+                r#"{"object":{"objectId":"resolved-id"}}"#
+            }
+            "Runtime.callFunctionOn" if command.contains(r#""objectId":"cancelled-toggle""#) => {
+                assert!(command.contains("this.checked"));
+                assert!(command.contains("this.getAttribute('aria-checked')"));
+                assert!(command.contains("const before = state();"));
+                assert!(command.contains("this.click();"));
+                assert!(command.contains("return state() !== before;"));
+                r#"{"result":{"type":"boolean","value":false}}"#
+            }
+            "Runtime.callFunctionOn" if command.contains(r#""objectId":"document""#) => {
+                assert!(command.contains("const doc = this.ownerDocument || this;"));
+                assert!(command.contains("const win = doc.defaultView || window;"));
+                assert!(command.contains("this.nodeType === 9"));
+                assert!(command.contains("doc.scrollingElement"));
+                assert!(command.contains("target.scrollBy"));
+                assert!(command.contains(r#"{"value":3}"#));
+                r#"{"result":{"type":"boolean","value":true}}"#
+            }
+            "Runtime.callFunctionOn" => {
+                assert!(command.contains(r#""objectId":"resolved-id""#));
+                assert!(command.contains(r#""userGesture":false"#));
+                match actions {
+                    0 | 5 => assert!(command.contains("this.click()")),
+                    1 => {
+                        assert!(command.contains("dispatchEvent"));
+                        assert!(command.contains(r#"{"value":"hi\u000a\"Ω"}"#));
+                    }
+                    2 => assert!(command.contains("input[type=checkbox]")),
+                    3 => assert!(command.contains("this.selected = true")),
+                    4 => {
+                        assert!(command.contains("target.scrollBy"));
+                        assert!(command.contains(r#"{"value":-3}"#));
+                    }
+                    _ => panic!("unexpected action"),
+                }
+                actions += 1;
+                r#"{"result":{"type":"boolean","value":true}}"#
+            }
+            "Runtime.releaseObject" => "{}",
+            "Page.navigate" => navigation(&command, stream.get_mut(), &mut ax),
+            "Page.captureScreenshot" => {
+                assert!(command.contains(r#""format":"png""#));
+                screenshots += 1;
+                match screenshots {
+                    1 => r#"{"data":"iVBORw0KGgo="}"#,
+                    2 => r#"{"data":"invalid="}"#,
+                    _ => "{}",
+                }
+            }
+            _ => panic!("unexpected command {command}"),
+        };
+        let response = format!(r#"{{"id":{id},"result":{result}}}"#);
+        if fragmented {
+            let (first, rest) = response.as_bytes().split_at(25);
+            send_frame(stream.get_mut(), 0x01, first);
+            send_frame(stream.get_mut(), 0x89, b"ping");
+            send_frame(stream.get_mut(), 0x80, rest);
+            assert_eq!(read_frame(&mut stream), Some((10, b"ping".to_vec())));
+        } else {
+            send_frame(stream.get_mut(), 0x81, response.as_bytes());
+        }
+    }
+    assert!(commands >= enable.len());
+}
+
+fn navigation(command: &str, stream: &mut TcpStream, ax: &mut &'static str) -> &'static str {
+    let send = |stream: &mut TcpStream, event: &str| send_frame(stream, 0x81, event.as_bytes());
+    if command.contains("http://test/next") {
+        send(
+            stream,
+            r#"{"method":"Network.requestWillBeSent","params":{"requestId":"1"}}"#,
+        );
+        send(
+            stream,
+            r#"{"method":"Network.requestWillBeSent","params":{"requestId":"2"}}"#,
+        );
+        send(
+            stream,
+            r#"{"method":"Network.requestWillBeSent","params":{"requestId":"2"}}"#,
+        );
+        send(
+            stream,
+            r#"{"method":"Page.frameNavigated","params":{"frame":{"id":"main","url":"http://test/next"}}}"#,
+        );
+    } else if command.contains("http://test/finish") {
+        send(
+            stream,
+            r#"{"method":"Network.loadingFinished","params":{"requestId":"1"}}"#,
+        );
+        send(
+            stream,
+            r#"{"method":"Network.loadingFailed","params":{"requestId":"2"}}"#,
+        );
+        send(
+            stream,
+            r#"{"method":"Page.frameNavigated","params":{"frame":{"id":"child","parentId":"main","url":"http://test/subframe"}}}"#,
+        );
+        send(
+            stream,
+            r#"{"method":"Page.navigatedWithinDocument","params":{"frameId":"child","url":"http://test/subframe#hash"}}"#,
+        );
+    } else if command.contains("http://test/fragment") {
+        send(
+            stream,
+            r#"{"method":"Page.navigatedWithinDocument","params":{"frameId":"main","url":"http://test/next#hash"}}"#,
+        );
+    } else if command.contains("http://test/error") {
+        return r#"{"errorText":"ERR_FAILED"}"#;
+    } else if command.contains("http://test/empty") {
+        *ax = r#"{"nodes":[]}"#;
+    } else if command.contains("http://test/bad-tree") {
+        *ax = "{}";
+    } else if command.contains("http://test/document") {
+        *ax = r#"{"nodes":[{"backendDOMNodeId":46,"role":{"value":"RootWebArea"},"name":{"value":"Scrollable page"}}]}"#;
+    }
+    r#"{"frameId":"main"}"#
+}
+
+fn websocket_accept(client_key: &str) -> String {
+    let mut block = format!("{client_key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").into_bytes();
+    // The 60-byte input leaves no room for length in that first block.
+    let bit_length = (block.len() as u64) * 8;
+    block.push(0x80);
+    block.resize(120, 0);
+    block.extend_from_slice(&bit_length.to_be_bytes());
+    let mut digest = [
+        0x67452301_u32,
+        0xefcdab89,
+        0x98badcfe,
+        0x10325476,
+        0xc3d2e1f0,
+    ];
+    for chunk in block.as_chunks::<64>().0 {
+        let mut schedule = [0_u32; 80];
+        for (index, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            schedule[index] = u32::from_be_bytes(*word);
+        }
+        for i in 16..80 {
+            schedule[i] = (schedule[i - 16] ^ schedule[i - 14] ^ schedule[i - 8] ^ schedule[i - 3])
+                .rotate_left(1);
+        }
+        let mut state = digest;
+        for (i, word) in schedule.into_iter().enumerate() {
+            let [a, b, c, d, e] = state;
+            let (f, k) = match i / 20 {
+                0 => ((b & c) | (!b & d), 0x5a827999),
+                1 => (b ^ c ^ d, 0x6ed9eba1),
+                2 => ((b & c) | (b & d) | (c & d), 0x8f1bbcdc),
+                _ => (b ^ c ^ d, 0xca62c1d6),
+            };
+            state = [
+                a.rotate_left(5)
+                    .wrapping_add(f)
+                    .wrapping_add(e)
+                    .wrapping_add(k)
+                    .wrapping_add(word),
+                a,
+                b.rotate_left(30),
+                c,
+                d,
+            ];
+        }
+        for (target, value) in digest.iter_mut().zip(state) {
+            *target = target.wrapping_add(value);
+        }
+    }
+    let capacity = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".as_bytes();
+    let mut buffer = 0_u32;
+    let mut bits = 0;
+    let mut output = String::new();
+    for byte in digest.into_iter().flat_map(u32::to_be_bytes) {
+        buffer = (buffer << 8) | u32::from(byte);
+        bits += 8;
+        while bits >= 6 {
+            bits -= 6;
+            output.push(capacity[((buffer >> bits) & 63) as usize] as char);
+        }
+    }
+    output.push(capacity[((buffer << (6 - bits)) & 63) as usize] as char);
+    output.push('=');
+    output
+}
