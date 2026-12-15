@@ -59,7 +59,7 @@ use zipline::{
         mic_check::{MicStatus, SPEECH_LEVEL_THRESHOLD},
         setup::{
             self, DownloadProgress, SetupError, VoiceInstallStatus, VoicePaths, default_voice_root,
-            detect_voice_install,
+            detect_configured_voice_install,
         },
         windows::{listen_until_released, probe_microphone, test_microphone_levels},
     },
@@ -491,10 +491,7 @@ impl App {
             tray.Anonymous.uVersion = NOTIFYICON_VERSION_4;
 
             let voice_root = default_voice_root();
-            let voice_status = voice_root
-                .as_deref()
-                .map(detect_voice_install)
-                .unwrap_or(VoiceInstallStatus::NotInstalled);
+            let voice_status = detect_configured_voice_install(voice_root.as_deref());
             let mic_status = probe_microphone();
             let mut wizard_state = WizardState::new(voice_status, mic_status);
             if let Some(step) = launch.setup_step {
@@ -1147,11 +1144,7 @@ impl App {
     }
 
     fn refresh_voice_status(&self) {
-        let status = self
-            .voice_root
-            .as_deref()
-            .map(detect_voice_install)
-            .unwrap_or(VoiceInstallStatus::NotInstalled);
+        let status = detect_configured_voice_install(self.voice_root.as_deref());
         self.wizard.borrow_mut().voice_status = status;
     }
 

@@ -147,22 +147,65 @@ pub fn is_ascii_path(path: &Path) -> bool {
 }
 
 pub fn detect_voice_install(root: &Path) -> VoiceInstallStatus {
-    if !is_ascii_path(root) {
-        return VoiceInstallStatus::NonAsciiPath(root.to_path_buf());
-    }
-    let runtime_dir = root.join(VOSK_RUNTIME_DIR);
-    let model_dir = root.join(VOSK_MODEL_DIR);
+    detect_voice_install_with_overrides(Some(root), None, None)
+}
 
-    let runtime_ok = has_runtime_files(&runtime_dir);
+pub fn detect_configured_voice_install(root: Option<&Path>) -> VoiceInstallStatus {
+    let dll = std::env::var_os("VOSK_DLL").map(PathBuf::from);
+    let model = std::env::var_os("VOSK_MODEL").map(PathBuf::from);
+    detect_voice_install_with_overrides(root, dll.as_deref(), model.as_deref())
+}
+
+pub fn detect_voice_install_with_overrides(
+    root: Option<&Path>,
+    dll_override: Option<&Path>,
+    model_override: Option<&Path>,
+) -> VoiceInstallStatus {
+    let model_dir = match model_override {
+        Some(path) => path.to_path_buf(),
+        None => match root {
+            Some(r) => r.join(VOSK_MODEL_DIR),
+            None => return VoiceInstallStatus::NotInstalled,
+        },
+    };
+    if !is_ascii_path(&model_dir) {
+        return VoiceInstallStatus::NonAsciiPath(
+            model_override
+                .map(Path::to_path_buf)
+                .or_else(|| root.map(Path::to_path_buf))
+                .unwrap_or(model_dir),
+        );
+    }
+
+    let (dll_path, runtime_ok, runtime_exists) = match dll_override {
+        Some(path) => (path.to_path_buf(), path.is_file(), path.exists()),
+        None => match root {
+            Some(r) => {
+                let nested = r.join(VOSK_RUNTIME_DIR);
+                if has_runtime_files(&nested) {
+                    (nested.join("libvosk.dll"), true, true)
+                } else if has_runtime_files(r) {
+                    (r.join("libvosk.dll"), true, true)
+                } else {
+                    (
+                        nested.join("libvosk.dll"),
+                        false,
+                        nested.exists() || r.join("libvosk.dll").exists(),
+                    )
+                }
+            }
+            None => return VoiceInstallStatus::NotInstalled,
+        },
+    };
     let model_ok = has_model_files(&model_dir);
 
     match (runtime_ok, model_ok) {
         (true, true) => VoiceInstallStatus::Ready(VoicePaths {
-            dll: runtime_dir.join("libvosk.dll"),
+            dll: dll_path,
             model: model_dir,
         }),
         (false, false) => {
-            if runtime_dir.exists() || model_dir.exists() {
+            if runtime_exists || model_dir.exists() {
                 VoiceInstallStatus::Incomplete(
                     "Voice files are partially installed. Click Download to repair them.".into(),
                 )
@@ -586,6 +629,42 @@ mod tests {
             detect_voice_install(&root),
             VoiceInstallStatus::Ready(VoicePaths {
                 dll: runtime.join("libvosk.dll"),
+                model,
+            })
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn detects_flat_runtime_layout_and_env_overrides() {
+        let root = temp_dir("flat-and-override");
+        let model = root.join(VOSK_MODEL_DIR);
+        fs::create_dir_all(model.join("am")).unwrap();
+        fs::create_dir_all(model.join("conf")).unwrap();
+        fs::write(model.join("am/final.mdl"), b"mdl").unwrap();
+        fs::write(model.join("conf/model.conf"), b"conf").unwrap();
+        for dll in REQUIRED_RUNTIME_DLLS {
+            fs::write(root.join(dll), b"dll").unwrap();
+        }
+
+        assert_eq!(
+            detect_voice_install(&root),
+            VoiceInstallStatus::Ready(VoicePaths {
+                dll: root.join("libvosk.dll"),
+                model: model.clone(),
+            })
+        );
+
+        let non_ascii = PathBuf::from("C:\\Users\\José\\Zipline\\voice");
+        let custom_dll = root.join("libvosk.dll");
+        assert_eq!(
+            detect_voice_install_with_overrides(
+                Some(&non_ascii),
+                Some(&custom_dll),
+                Some(&model),
+            ),
+            VoiceInstallStatus::Ready(VoicePaths {
+                dll: custom_dll,
                 model,
             })
         );
