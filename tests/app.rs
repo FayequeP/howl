@@ -616,6 +616,53 @@ fn voice_file_requires_runtime_and_excludes_typed_commands() {
 }
 
 #[test]
+fn byok_key_cli_accepts_only_a_provider_and_an_environment_variable_for_setup() {
+    assert_eq!(
+        parse_args(["byok-key", "set", "openai", "ZIPLINE_TEST_KEY"])
+            .unwrap()
+            .mode,
+        RunMode::ByokKey {
+            provider: ByokProvider::OpenAi,
+            from_env: Some("ZIPLINE_TEST_KEY".into()),
+        }
+    );
+    assert_eq!(
+        parse_args(["byok-key", "remove", "gemini"]).unwrap().mode,
+        RunMode::ByokKey {
+            provider: ByokProvider::Gemini,
+            from_env: None,
+        }
+    );
+    assert!(parse_args(["byok-key", "set", "openai"]).is_err());
+    assert!(parse_args(["byok-key", "remove", "openai", "extra"]).is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn byok_key_cli_requires_a_valid_environment_value_without_echoing_it() {
+    let dir = TestDir::new("byok-setup");
+    let cli = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_zipline"));
+        cmd.args(["byok-key", "set", "openai", "ZIPLINE_TEST_KEY"])
+            .current_dir(&dir.0);
+        cmd
+    };
+    let missing = cli().env_remove("ZIPLINE_TEST_KEY").output().unwrap();
+    assert!(!missing.status.success());
+    assert!(missing.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("Could not read the BYOK key"));
+
+    let invalid_key = "dummy value with internal spaces";
+    let invalid = cli().env("ZIPLINE_TEST_KEY", invalid_key).output().unwrap();
+    assert!(!invalid.status.success());
+    assert!(invalid.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&invalid.stderr);
+    assert!(stderr.contains("InvalidConfig"));
+    assert!(!stderr.contains(invalid_key));
+    assert!(!dir.0.join("zipline-audit.log").exists());
+}
+
+#[test]
 fn repl_records_replays_skills_enforces_safety_and_drives_overlay_and_ocr() {
     let dir = TestDir::new("repl");
     let audit_path = dir.0.join("audit.log");
@@ -903,13 +950,16 @@ fn spoken_skill_replay_passes_parameters_and_does_not_guess() {
     );
     let mut io = ScriptedIo::new(Vec::<&str>::new(), []);
 
-    session.run_spoken_request("Run skill quick save", &mut io);
-    session.run_spoken_request("Run skill fill form", &mut io);
+    let _ = session.run_spoken_request("Run skill quick save", &mut io);
+    let _ = session.run_spoken_request("Run skill fill form", &mut io);
     assert!(actions.borrow().is_empty());
     assert!(io.stderr[0].contains("More than one saved skill"));
     assert!(io.stderr[1].contains("Unresolved"));
 
-    session.run_spoken_request("Run skill fill form with first name as Alex Smith", &mut io);
+    assert_eq!(
+        session.run_spoken_request("Run skill fill form with first name as Alex Smith", &mut io),
+        std::process::ExitCode::SUCCESS
+    );
     assert!(matches!(
         &actions.borrow()[..],
         [Action { operation: Operation::Append(value), .. }] if value == "Alex Smith"

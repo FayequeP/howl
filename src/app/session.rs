@@ -1,5 +1,5 @@
 use super::{
-    cli::{CliConfig, TargetSpec, parse_brain_spec, parse_byok_provider},
+    cli::{CliConfig, TargetSpec, parse_brain_spec},
     driver::{DriverEvents, UiDriver, connect_target},
 };
 use crate::{
@@ -749,29 +749,8 @@ impl AppSession {
                     Err(error) => io.eprintln(&error),
                 }
             }
-            ["key", "set", provider, env_var] => match parse_byok_provider(provider) {
-                Ok(parsed) => match std::env::var(env_var) {
-                    Ok(key) => match self.credentials.set_api_key(parsed, key.trim()) {
-                        Ok(()) => io.println(&format!(
-                            "Stored API key for {provider} from env {env_var} (provider stays disabled until enabled via :brain byok)."
-                        )),
-                        Err(error) => io.eprintln(&format!("Failed to store API key: {error:?}")),
-                    },
-                    Err(_) => io.eprintln(&format!(
-                        "Environment variable '{env_var}' is not set. Export the key in your shell so it is not echoed here."
-                    )),
-                },
-                Err(error) => io.eprintln(&error),
-            },
-            ["key", "remove", provider] => match parse_byok_provider(provider) {
-                Ok(parsed) => match self.credentials.remove_api_key(parsed) {
-                    Ok(()) => io.println(&format!("Removed API key for {provider}.")),
-                    Err(error) => io.eprintln(&format!("Failed to remove API key: {error:?}")),
-                },
-                Err(error) => io.eprintln(&error),
-            },
             _ => io.eprintln(
-                "Usage: :brain status | off | local <ollama|lmstudio> <model> [host:port] | byok <provider> <model> | key set <provider> <ENV_VAR> | key remove <provider>",
+                "Usage: :brain status | off | local <ollama|lmstudio> <model> [host:port] | byok <provider> <model>",
             ),
         }
     }

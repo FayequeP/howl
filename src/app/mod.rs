@@ -4,7 +4,7 @@ pub mod session;
 
 use crate::{
     actions::contract::Route,
-    brain::CredentialStore,
+    brain::{ByokProvider, CredentialStore},
     ocr::contract::{OcrReader, Region},
     overlay::{NoOverlay, contract::Overlay},
     safety::AuditedPolicy,
@@ -33,6 +33,10 @@ where
         return ExitCode::SUCCESS;
     }
 
+    if let RunMode::ByokKey { provider, from_env } = &config.mode {
+        return manage_byok_key(*provider, from_env.as_deref());
+    }
+
     if let RunMode::Ocr {
         x,
         y,
@@ -56,6 +60,40 @@ where
 
     let mut io = StdIo;
     run_with_config(config, &mut io)
+}
+
+fn manage_byok_key(provider: ByokProvider, from_env: Option<&str>) -> ExitCode {
+    if !cfg!(windows) {
+        eprintln!("BYOK key setup requires Windows Credential Manager.");
+        return ExitCode::FAILURE;
+    }
+    let store = CredentialStore::default();
+    let result = if let Some(variable) = from_env {
+        let Ok(key) = std::env::var(variable) else {
+            eprintln!("Could not read the BYOK key from the named environment variable.");
+            return ExitCode::FAILURE;
+        };
+        store.set_api_key(provider, key.trim())
+    } else {
+        store.remove_api_key(provider)
+    };
+    match result {
+        Ok(()) => {
+            println!(
+                "{} API key for {provider:?}.",
+                if from_env.is_some() {
+                    "Stored"
+                } else {
+                    "Removed"
+                }
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("Could not update the BYOK key: {error:?}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn run_ocr_cli(region: Region) -> ExitCode {
@@ -189,7 +227,7 @@ fn run_with_config(config: CliConfig, io: &mut dyn UserIo) -> ExitCode {
                 ExitCode::SUCCESS
             }
         }
-        RunMode::Help | RunMode::Ocr { .. } => ExitCode::SUCCESS,
+        RunMode::Help | RunMode::Ocr { .. } | RunMode::ByokKey { .. } => ExitCode::SUCCESS,
     }
 }
 
