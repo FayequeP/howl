@@ -104,6 +104,8 @@ pub fn llama_command(
 
 struct Server {
     child: Child,
+    /// Kills the server when Zipline exits in any way, even without unwinding.
+    _job: job::KillOnClose,
     base: String,
     api_key: String,
     log: PathBuf,
@@ -228,10 +230,22 @@ impl LocalModel {
             .stdout(log_file)
             .stderr(log_err);
         hide_console_window(&mut command);
-        let child = command
+        let mut child = command
             .spawn()
             .map_err(|err| LocalModelError::StartFailed(err.to_string()))?;
+        let job = match job::KillOnClose::assign(&child) {
+            Ok(job) => job,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(LocalModelError::StartFailed(format!(
+                    "could not tie the server to Zipline: {err}"
+                )));
+            }
+        };
         let agent: Agent = Agent::config_builder()
+            .proxy(None)
+            .max_redirects(0)
             .http_status_as_error(false)
             .timeout_connect(Some(Duration::from_secs(2)))
             .timeout_global(Some(self.config.reply_timeout))
@@ -239,6 +253,7 @@ impl LocalModel {
             .into();
         let mut server = Server {
             child,
+            _job: job,
             base: format!("http://{HOST}:{port}"),
             api_key,
             log,
@@ -492,6 +507,73 @@ fn wait_healthy(server: &mut Server, limit: Duration) -> Result<(), LocalModelEr
             return Err(LocalModelError::StartTimeout(limit));
         }
         thread::sleep(HEALTH_POLL);
+    }
+}
+
+#[cfg(windows)]
+mod job {
+    use std::{ffi::c_void, io, os::windows::io::AsRawHandle, process::Child};
+    use windows::{
+        Win32::{
+            Foundation::{CloseHandle, HANDLE},
+            System::JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+                SetInformationJobObject,
+            },
+        },
+        core::PCWSTR,
+    };
+
+    /// A job object that kills its processes when its last handle closes,
+    /// which Windows does when Zipline exits, crashes or is killed.
+    pub struct KillOnClose(HANDLE);
+
+    impl KillOnClose {
+        #[allow(unsafe_code)]
+        pub fn assign(child: &Child) -> io::Result<Self> {
+            // SAFETY: no security attributes and no name; the handle is owned
+            // by the returned value and closed on drop.
+            let job = Self(unsafe { CreateJobObjectW(None, PCWSTR::null()) }?);
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // SAFETY: `limits` is a valid JOBOBJECT_EXTENDED_LIMIT_INFORMATION of
+            // the given size, and `job.0` is a valid job handle.
+            unsafe {
+                SetInformationJobObject(
+                    job.0,
+                    JobObjectExtendedLimitInformation,
+                    (&raw const limits).cast::<c_void>(),
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            }?;
+            // SAFETY: both handles are valid; the child's handle is owned by
+            // `child`, which outlives this call.
+            unsafe { AssignProcessToJobObject(job.0, HANDLE(child.as_raw_handle())) }?;
+            Ok(job)
+        }
+    }
+
+    impl Drop for KillOnClose {
+        #[allow(unsafe_code)]
+        fn drop(&mut self) {
+            // SAFETY: the handle came from CreateJobObjectW and is closed once.
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+/// Elsewhere the server is stopped only by [`LocalModel::stop`] and drop.
+#[cfg(not(windows))]
+mod job {
+    use std::{io, process::Child};
+
+    pub struct KillOnClose;
+
+    impl KillOnClose {
+        pub fn assign(_: &Child) -> io::Result<Self> {
+            Ok(Self)
+        }
     }
 }
 
