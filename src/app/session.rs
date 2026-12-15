@@ -822,6 +822,12 @@ impl AppSession {
         self.show_hint(HintKind::Progress, &format!("Running: {op_desc}"));
 
         self.driver.discard_pending();
+        let navigation = (proposal.action.operation == Operation::Invoke)
+            .then(|| self.driver.explorer_folder())
+            .flatten()
+            .and_then(|folder| {
+                expected_explorer_folder(&folder, &target_name).map(|next| (folder, next))
+            });
         let receipt = match self.driver.execute(&proposal.action, self.route) {
             Ok(receipt) => receipt,
             Err(error) => {
@@ -829,11 +835,19 @@ impl AppSession {
                 return StepReport::ActionFailed(error);
             }
         };
-        let verification = EventVerifier.verify(
+        let mut verification = EventVerifier.verify(
             receipt,
             &mut DriverEvents(self.driver.as_mut()),
             self.timeout,
         );
+        if verification == Verification::Unknown
+            && let Some((before, expected)) = navigation
+            && let Some(after) = self.driver.explorer_folder()
+            && after != before
+            && after == expected
+        {
+            verification = Verification::Verified;
+        }
 
         let recorded = if verification == Verification::Verified && self.recorder.is_recording() {
             let after = self.driver.snapshot();
@@ -1165,6 +1179,19 @@ pub fn build_provider_brain(
     ProviderBrain::new(config.brain.clone(), credentials)
         .map(|brain| Box::new(brain) as Box<dyn Brain>)
         .map_err(|error| format!("invalid brain configuration: {error:?}"))
+}
+
+fn expected_explorer_folder(folder: &std::path::Path, target: &str) -> Option<std::path::PathBuf> {
+    let name = std::path::Path::new(target);
+    if !matches!(
+        name.components().collect::<Vec<_>>().as_slice(),
+        [std::path::Component::Normal(_)]
+    ) || name.as_os_str() != target
+    {
+        return None;
+    }
+    let next = folder.join(name);
+    next.is_dir().then_some(next)
 }
 
 fn describe_operation(operation: &Operation, target_name: &str) -> String {

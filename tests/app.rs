@@ -15,7 +15,7 @@ use zipline::{
     },
     app::{
         cli::{RunMode, TargetSpec, parse_args},
-        driver::{SplitDriver, default_fixture_driver, fixture_driver_from_snapshot},
+        driver::{SplitDriver, UiDriver, default_fixture_driver, fixture_driver_from_snapshot},
         session::{
             AppSession, StdIo, StepReport, UserIo, redact_for_remote, sanitize_for_terminal,
             split_meta_args,
@@ -32,12 +32,113 @@ use zipline::{
     skills::FileSkills,
     uia::{
         FixtureUi,
-        contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
+        contract::{ChangeKind, Element, ElementRef, Role, Snapshot, TreeQuality, UiEvent},
     },
     verification::contract::Verification,
 };
 
 static DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+#[test]
+fn missing_invoke_event_requires_the_expected_explorer_folder_change() {
+    struct Explorer {
+        before: PathBuf,
+        after: PathBuf,
+        dispatched: bool,
+    }
+
+    impl UiDriver for Explorer {
+        fn label(&self) -> &str {
+            "explorer-test"
+        }
+
+        fn snapshot(&mut self) -> Snapshot {
+            Snapshot {
+                version: 1,
+                quality: TreeQuality::Partial,
+                elements: vec![Element {
+                    reference: ElementRef { snapshot: 1, id: 1 },
+                    role: Role::Other,
+                    name: "Inbox".into(),
+                }],
+            }
+        }
+
+        fn discard_pending(&mut self) {}
+
+        fn next_event(&mut self, _: Duration) -> Option<UiEvent> {
+            None
+        }
+
+        fn execute(&mut self, action: &Action, _: Route) -> Result<Receipt, ActionError> {
+            self.dispatched = true;
+            Ok(Receipt {
+                expected: UiEvent {
+                    source: action.target,
+                    kind: ChangeKind::Invoked,
+                },
+            })
+        }
+
+        fn explorer_folder(&mut self) -> Option<PathBuf> {
+            Some(
+                if self.dispatched {
+                    &self.after
+                } else {
+                    &self.before
+                }
+                .clone(),
+            )
+        }
+    }
+
+    let dir = TestDir::new("explorer-verification");
+    let inbox = dir.0.join("Inbox");
+    let unrelated = dir.0.join("Unrelated");
+    fs::create_dir(&inbox).unwrap();
+    fs::create_dir(&unrelated).unwrap();
+
+    for (after, expected_exit, expected_text) in [
+        (
+            inbox,
+            std::process::ExitCode::SUCCESS,
+            "Verified: invoked Inbox.",
+        ),
+        (
+            dir.0.clone(),
+            std::process::ExitCode::FAILURE,
+            "Unverified (Unknown)",
+        ),
+        (
+            unrelated,
+            std::process::ExitCode::FAILURE,
+            "Unverified (Unknown)",
+        ),
+    ] {
+        let mut session = AppSession::new(
+            Box::new(Explorer {
+                before: dir.0.clone(),
+                after,
+                dispatched: false,
+            }),
+            Box::new(FixedPolicy),
+            Box::new(RecordingOverlay::default()),
+            Box::new(zipline::ocr::NoOcr),
+            Box::new(zipline::brain::DisabledBrain),
+            CredentialStore::default(),
+            FileSkills::open(&dir.0.join("skills")).unwrap(),
+            Route::BackgroundOnly,
+            Duration::from_millis(1),
+        );
+        let mut io = ScriptedIo::new(Vec::<&str>::new(), [true]);
+        assert_eq!(session.run_spoken_request("open Inbox", &mut io), expected_exit);
+        assert!(
+            io.stdout.iter().any(|line| line.starts_with(expected_text)),
+            "{:?}",
+            io.stdout
+        );
+    }
+}
 
 struct TestDir(PathBuf);
 

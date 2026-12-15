@@ -285,6 +285,10 @@ impl Drop for Session {
 }
 
 impl NativeUi {
+    pub(crate) fn window(&self) -> HWND {
+        self.shared.window
+    }
+
     /// Bind the reader, events and executor to the foreground window at open.
     pub fn foreground() -> Result<(Self, NativeUiEvents, NativeExecutor)> {
         Self::for_window(unsafe { GetForegroundWindow() })
