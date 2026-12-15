@@ -681,6 +681,25 @@ impl GestureFixture {
     }
 }
 
+impl Drop for GestureFixture {
+    /// Windows lets a process bring a window to the front only while it owns the last
+    /// input. A test that acted through UI Automation patterns alone leaves that with the
+    /// fixture it is about to kill, so the next test's own window could not come forward.
+    /// A motionless mouse event takes it back.
+    fn drop(&mut self) {
+        let still = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dwFlags: MOUSEEVENTF_MOVE,
+                    ..Default::default()
+                },
+            },
+        };
+        unsafe { SendInput(&[still], size_of::<INPUT>() as i32) };
+    }
+}
+
 fn named(snapshot: &Snapshot, name: &str) -> zipline::uia::contract::ElementRef {
     snapshot
         .elements
