@@ -244,7 +244,12 @@ impl NativeExecutor {
         )
     }
 
+    /// A combo box's list stays in the tree when it closes, so only its expanded state
+    /// tells whether it is open.
     fn menu_shown(&self, opener: &IUIAutomationElement, context: bool) -> bool {
+        if !context && control_type(opener) == Some(UIA_ComboBoxControlTypeId) {
+            return expanded(opener);
+        }
         (!context && expanded(opener))
             || !self
                 .session
@@ -465,15 +470,16 @@ impl GestureExecutor for NativeExecutor {
             }
         };
         let took_effect = || {
-            if combo {
-                pattern::<IUIAutomationSelectionItemPattern>(&element, UIA_SelectionItemPatternId)
-                    .ok()
-                    .flatten()
-                    .and_then(|select| unsafe { select.CurrentIsSelected() }.ok())
-                    .is_some_and(|selected| selected.as_bool())
-            } else {
-                before.changed_to(&self.session.observe())
-            }
+            (combo
+                && pattern::<IUIAutomationSelectionItemPattern>(
+                    &element,
+                    UIA_SelectionItemPatternId,
+                )
+                .ok()
+                .flatten()
+                .and_then(|select| unsafe { select.CurrentIsSelected() }.ok())
+                .is_some_and(|selected| selected.as_bool()))
+                || before.changed_to(&self.session.observe())
         };
         let observed = wait_for(EFFECT_TIMEOUT, stop, || {
             !self.menu_shown(&opener, context) && took_effect()

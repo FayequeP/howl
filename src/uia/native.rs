@@ -873,8 +873,9 @@ impl Session {
     }
 
     /// The items of an open menu or drop-down list of this window's process, with their
-    /// names (accelerator text after a tab dropped). With an opener, its own menu or list
-    /// items count too, including ones scrolled out of view when \`hidden\` is set.
+    /// names (accelerator text after a tab dropped): visible items of a menu inside the
+    /// window (a Win32 menu bar's drop-down) or of a top-level popup menu. With an opener,
+    /// its own menu or list items count too, including hidden ones when \`hidden\` is set.
     pub(crate) fn menu_items(
         &self,
         opener: Option<&IUIAutomationElement>,
@@ -921,6 +922,17 @@ impl Session {
                 unsafe { opener.FindAll(TreeScope_Descendants, &items) },
                 hidden,
             );
+        }
+        if let Ok(menus) = unsafe { self.root.FindAll(TreeScope_Descendants, &menu) } {
+            let count = unsafe { menus.Length() }.unwrap_or(0).min(MAX_MENU_ITEMS);
+            for i in 0..count {
+                if let Ok(popup) = unsafe { menus.GetElement(i) } {
+                    add(
+                        unsafe { popup.FindAll(TreeScope_Children, &menu_item) },
+                        false,
+                    );
+                }
+            }
         }
         if let Some(pid) = self.process_id()
             && let Ok(process) = unsafe {
