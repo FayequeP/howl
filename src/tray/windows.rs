@@ -2238,6 +2238,7 @@ mod tests {
             original_command: "click Delete".into(),
             spoken: false,
             remaining: String::new(),
+            guide: None,
         };
         let mut target = Some(parent.clone());
         let mut pending = None;

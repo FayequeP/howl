@@ -6,6 +6,7 @@ use crate::{
         NativeExecutor,
         contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route},
     },
+    commands::same_name,
     core::contract::Scope,
     uia::{
         NativeUi, NativeUiEvents,
@@ -17,7 +18,13 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::Win32::{
-    Foundation::HWND,
+    Foundation::{HWND, POINT},
+    System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
+    UI::Accessibility::{
+        CUIAutomation8, IUIAutomation, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
+        UIA_ButtonControlTypeId, UIA_ExpandCollapsePatternId, UIA_MenuItemControlTypeId,
+        UIA_SplitButtonControlTypeId,
+    },
     UI::WindowsAndMessaging::{
         GA_ROOT, GW_HWNDNEXT, GW_OWNER, GWL_STYLE, GetAncestor, GetClassNameW, GetTopWindow,
         GetWindow, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
@@ -117,6 +124,59 @@ pub fn can_open_dialog(operation: &Operation) -> bool {
     )
 }
 
+/// True when the control at the middle of `bounds`, or one of its two nearest ancestors,
+/// is named `name` and opens a menu: a menu bar or menu item, or a menu button, that can
+/// expand. A control's own text block is often what lies under the point.
+#[allow(unsafe_code)]
+fn menu_opener_at(bounds: Bounds, name: &str) -> bool {
+    let point = POINT {
+        x: bounds.left + (bounds.right - bounds.left) / 2,
+        y: bounds.top + (bounds.bottom - bounds.top) / 2,
+    };
+    let Ok(automation) = (unsafe {
+        CoCreateInstance::<_, IUIAutomation>(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+    }) else {
+        return false;
+    };
+    let (Ok(mut current), Ok(walker)) = (unsafe { automation.ElementFromPoint(point) }, unsafe {
+        automation.ControlViewWalker()
+    }) else {
+        return false;
+    };
+    for _ in 0..3 {
+        if is_menu_opener(&current, name) {
+            return true;
+        }
+        match unsafe { walker.GetParentElement(&current) } {
+            Ok(parent) => current = parent,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+#[allow(unsafe_code)]
+fn is_menu_opener(element: &IUIAutomationElement, name: &str) -> bool {
+    let named =
+        unsafe { element.CurrentName() }.is_ok_and(|current| same_name(&current.to_string(), name));
+    let opener = unsafe { element.CurrentControlType() }.is_ok_and(|control| {
+        [
+            UIA_MenuItemControlTypeId,
+            UIA_ButtonControlTypeId,
+            UIA_SplitButtonControlTypeId,
+        ]
+        .contains(&control)
+    });
+    named
+        && opener
+        && unsafe {
+            element.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
+                UIA_ExpandCollapsePatternId,
+            )
+        }
+        .is_ok()
+}
+
 /// One top-level window read and driven through UI Automation. When an action opens a
 /// dialog of this window, the scope moves to the dialog.
 pub struct WindowScope {
@@ -182,6 +242,12 @@ impl Scope for WindowScope {
 
     fn before_action(&mut self, action: &Action, _target: &Element) {
         self.dialogs_before = can_open_dialog(&action.operation).then(|| dialogs_of(self.window));
+    }
+
+    fn opens_menu(&mut self, element: &Element) -> bool {
+        self.reader
+            .bounds(element.reference)
+            .is_some_and(|bounds| menu_opener_at(bounds, &element.name))
     }
 
     fn follow_dialog(&mut self) -> Option<String> {
