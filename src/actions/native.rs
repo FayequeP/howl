@@ -73,6 +73,9 @@ impl ActionExecutor for NativeExecutor {
         if matches!(action.operation, Operation::Explorer(_)) {
             return Err(ActionError::Unavailable);
         }
+        if self.session.element(action.target).is_none() {
+            return Err(ActionError::StaleTarget);
+        }
         let session = self.session.clone();
         let probe = move |target| {
             session

@@ -475,31 +475,32 @@ impl GestureExecutor for NativeExecutor {
         let shows_item = || combo_shows(&opener, &name);
         let method = match (invoke, select) {
             (_, Some(select)) if combo => {
-                unsafe { select.Select() }.map_err(failed)?;
-                // A list item selected through UI Automation can leave the combo box
-                // itself unaware; then pick the item the way a user would.
-                if wait_for(EFFECT_TIMEOUT / 4, stop, shows_item) {
-                    if expanded(&opener)
-                        && let Ok(Some(expand)) = pattern::<IUIAutomationExpandCollapsePattern>(
+                // Selecting a list item through UI Automation can leave a Win32 combo box
+                // unaware of the change (no CBN_SELCHANGE), so pick the item the way a
+                // user would, and fall back to SelectionItem only when that is refused.
+                if !expanded(&opener)
+                    && let Ok(Some(expand)) = pattern::<IUIAutomationExpandCollapsePattern>(
+                        &opener,
+                        UIA_ExpandCollapsePatternId,
+                    )
+                {
+                    let _ = unsafe { expand.Expand() };
+                    wait_for(EFFECT_TIMEOUT / 2, stop, || expanded(&opener));
+                }
+                match self.input_click(&element, Button::Left, 1, true, stop) {
+                    Ok(()) => Method::Input,
+                    Err(GestureError::Unavailable) => {
+                        unsafe { select.Select() }.map_err(failed)?;
+                        if let Ok(Some(expand)) = pattern::<IUIAutomationExpandCollapsePattern>(
                             &opener,
                             UIA_ExpandCollapsePatternId,
-                        )
-                    {
-                        let _ = unsafe { expand.Collapse() };
+                        ) && expanded(&opener)
+                        {
+                            let _ = unsafe { expand.Collapse() };
+                        }
+                        Method::SelectionItem
                     }
-                    Method::SelectionItem
-                } else {
-                    if !expanded(&opener)
-                        && let Ok(Some(expand)) = pattern::<IUIAutomationExpandCollapsePattern>(
-                            &opener,
-                            UIA_ExpandCollapsePatternId,
-                        )
-                    {
-                        let _ = unsafe { expand.Expand() };
-                        wait_for(EFFECT_TIMEOUT / 2, stop, || expanded(&opener));
-                    }
-                    self.input_click(&element, Button::Left, 1, true, stop)?;
-                    Method::Input
+                    Err(error) => return Err(error),
                 }
             }
             (_, Some(select)) if list_item => {
@@ -521,7 +522,7 @@ impl GestureExecutor for NativeExecutor {
         };
         let took_effect = || {
             if combo {
-                shows_item()
+                shows_item() && before.changed_to(&self.session.observe())
             } else {
                 before.changed_to(&self.session.observe())
             }
