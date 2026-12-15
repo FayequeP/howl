@@ -14,7 +14,7 @@ const WOLF_GAP: i32 = 4;
 pub(super) struct Layout {
     pub target: Option<TargetRect>,
     pub label: TargetRect,
-    /// Absent when no spot next to the label stays in the work area and off the target.
+    /// Absent only when no spot in the work area stays off the label and the target.
     pub wolf: Option<TargetRect>,
     pub window: TargetRect,
 }
@@ -107,7 +107,7 @@ pub(super) fn layout(
 
 /// Beside the label, else above or below it: the first of those spots that fits
 /// in the work area without covering the label or the target. When none does,
-/// the free spot closest to the label, if there is one.
+/// the free spot nearest the label, if there is one.
 fn wolf_rect(
     label: TargetRect,
     target: Option<TargetRect>,
@@ -146,29 +146,38 @@ fn wolf_rect(
     }
     // Any free spot can slide left and up until it meets an edge of the work
     // area, the label or the target, so trying every pair of those edges finds
-    // one whenever one exists. Spots that keep the gap to the label and target
-    // come first.
-    [WOLF_GAP, 0].into_iter().find_map(|spacing| {
-        let clear = |wolf: &TargetRect| {
+    // one whenever one exists. The nearest spot to the label wins, counting the
+    // gap as free space, so a spot that keeps the gap beats one that touches
+    // the label or target at the same distance.
+    [WOLF_GAP, 0]
+        .into_iter()
+        .flat_map(|spacing| {
+            let mut lefts = vec![area.left, area.right - WOLF_SIZE];
+            let mut tops = vec![area.top, area.bottom - WOLF_SIZE];
+            for rect in [Some(label), target].into_iter().flatten() {
+                lefts.extend([rect.right + spacing, rect.left - spacing - WOLF_SIZE]);
+                tops.extend([rect.bottom + spacing, rect.top - spacing - WOLF_SIZE]);
+            }
+            tops.into_iter()
+                .flat_map(move |top| lefts.clone().into_iter().map(move |left| (left, top)))
+                .map(move |(left, top)| (place(left, top), spacing))
+        })
+        .filter(|&(wolf, spacing)| {
             let around = TargetRect {
                 left: wolf.left - spacing,
                 top: wolf.top - spacing,
                 right: wolf.right + spacing,
                 bottom: wolf.bottom + spacing,
             };
-            free(&around) && free(wolf)
-        };
-        let mut lefts = vec![area.left, area.right - WOLF_SIZE];
-        let mut tops = vec![area.top, area.bottom - WOLF_SIZE];
-        for rect in [Some(label), target].into_iter().flatten() {
-            lefts.extend([rect.right + spacing, rect.left - spacing - WOLF_SIZE]);
-            tops.extend([rect.bottom + spacing, rect.top - spacing - WOLF_SIZE]);
-        }
-        tops.iter()
-            .flat_map(|&top| lefts.iter().map(move |&left| place(left, top)))
-            .filter(clear)
-            .min_by_key(|wolf| distance(*wolf, label))
-    })
+            free(&around) && free(&wolf)
+        })
+        .min_by_key(|&(wolf, spacing)| {
+            (
+                (distance(wolf, label) - spacing).max(0),
+                spacing != WOLF_GAP,
+            )
+        })
+        .map(|(wolf, _)| wolf)
 }
 
 /// Manhattan distance between the nearest edges of two rectangles.
@@ -382,6 +391,21 @@ mod tests {
         let placed = layout(Some(target), desktop, work, 700).unwrap();
         assert_eq!(placed.label, rect(100, 40, 800, 78));
         assert_wolf_placed(&placed, Some(target), work);
+    }
+
+    #[test]
+    fn wolf_takes_the_nearest_free_spot_even_without_the_gap() {
+        let desktop = rect(0, 0, 800, 600);
+        for (target, expected_wolf) in [
+            (rect(40, 46, 748, 546), rect(752, 42, 800, 90)),
+            (rect(40, 46, 749, 546), rect(752, 38, 800, 86)),
+            (rect(40, 46, 750, 500), rect(752, 38, 800, 86)),
+        ] {
+            let placed = layout(Some(target), desktop, desktop, MAX_LABEL_WIDTH).unwrap();
+            assert_eq!(placed.label, rect(40, 0, 760, 38));
+            assert_eq!(placed.wolf, Some(expected_wolf), "beside {target:?}");
+            assert_wolf_placed(&placed, Some(target), desktop);
+        }
     }
 
     /// Whether any spot in the work area leaves the label and target uncovered.
