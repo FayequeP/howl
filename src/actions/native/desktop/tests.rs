@@ -131,10 +131,17 @@ impl Drop for Notepad {
     }
 }
 
+/// Activate a window from the test. A fresh test process has no foreground rights, so this
+/// taps Alt first, as the native lease test does: Windows then allows activation.
 fn bring_to_front(window: HWND) {
     let start = Instant::now();
     while unsafe { GetForegroundWindow() } != window {
+        let alt = [
+            key(VK_MENU, 0, KEYBD_EVENT_FLAGS(0)),
+            key(VK_MENU, 0, KEYEVENTF_KEYUP),
+        ];
         unsafe {
+            SendInput(&alt, size_of::<INPUT>() as i32);
             let _ = SetForegroundWindow(window);
         }
         assert!(
