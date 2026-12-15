@@ -158,6 +158,10 @@ struct Screen {
     /// What each act really changed, as the observer would see it.
     changes: Vec<(u32, String)>,
     cost: Duration,
+    focus: Option<ControlId>,
+    reports_focus: bool,
+    /// Names of controls that were really invoked, by a click or a key.
+    invoked: Vec<String>,
 }
 
 /// A small simulated window. One clone is the executor and another the
@@ -189,6 +193,9 @@ impl FakeScreen {
                 ignored: Vec::new(),
                 changes: Vec::new(),
                 cost: Duration::ZERO,
+                focus: None,
+                reports_focus: true,
+                invoked: Vec::new(),
             })),
             trace: trace.clone(),
             clock: None,
@@ -199,6 +206,17 @@ impl FakeScreen {
     pub fn ignore(self, control: ControlId) -> Self {
         self.screen.borrow_mut().ignored.push(control);
         self
+    }
+
+    /// The observer never reports which control has the focus.
+    pub fn hide_focus(self) -> Self {
+        self.screen.borrow_mut().reports_focus = false;
+        self
+    }
+
+    /// Names of the controls that were really invoked, in order.
+    pub fn invoked(&self) -> Vec<String> {
+        self.screen.borrow().invoked.clone()
     }
 
     /// Each action the executor plays advances `clock` by `cost`.
@@ -236,6 +254,15 @@ impl Executor for FakeScreen {
         {
             return Execution::Performed;
         }
+        if let Some(id) = action.op.control() {
+            screen.focus = Some(id);
+        }
+        if let Op::Press { keys, .. } = &action.op {
+            let change = press(&mut screen, keys);
+            screen.version += 1;
+            screen.changes.push((action.id, change));
+            return Execution::Performed;
+        }
         let row = action
             .op
             .control()
@@ -254,14 +281,56 @@ impl Executor for FakeScreen {
                 format!("{} is {}", row.name, row.value)
             }
             (Op::Click { .. }, Some(row)) => format!("{} was invoked", row.name),
-            (Op::Press { keys, .. }, _) => format!("{keys} was pressed"),
             (Op::Scroll { .. }, Some(row)) => format!("{} scrolled", row.name),
             (Op::Open { app }, _) => format!("{app} is in front"),
+            (Op::Press { .. }, _) => unreachable!("presses are handled above"),
             (_, None) => return Execution::Failed("no such control".into()),
         };
+        if let Some(name) = change.strip_suffix(" was invoked") {
+            screen.invoked.push(name.to_owned());
+        }
         screen.version += 1;
         screen.changes.push((action.id, change));
         Execution::Performed
+    }
+}
+
+/// Tab and Shift+Tab move the focus through enabled controls in table order;
+/// Space and Enter invoke a focused control that is not a text field.
+fn press(screen: &mut Screen, keys: &str) -> String {
+    let enabled: Vec<ControlId> = screen
+        .controls
+        .iter()
+        .filter(|row| row.enabled)
+        .map(|row| row.id)
+        .collect();
+    let position = screen
+        .focus
+        .and_then(|id| enabled.iter().position(|other| *other == id));
+    let moved = match (keys, position) {
+        ("tab", Some(at)) => enabled.get((at + 1) % enabled.len()).copied(),
+        ("tab", None) => enabled.first().copied(),
+        ("shift+tab", Some(at)) => enabled
+            .get((at + enabled.len() - 1) % enabled.len())
+            .copied(),
+        ("shift+tab", None) => enabled.last().copied(),
+        _ => None,
+    };
+    if let Some(id) = moved {
+        screen.focus = Some(id);
+        return format!("focus moved to {id}");
+    }
+    let focused = screen
+        .focus
+        .and_then(|id| screen.controls.iter().find(|row| row.id == id))
+        .filter(|row| !matches!(row.role.as_str(), "edit" | "document"))
+        .map(|row| row.name.clone());
+    match (keys, focused) {
+        ("space" | "enter", Some(name)) => {
+            screen.invoked.push(name.clone());
+            format!("{name} was invoked")
+        }
+        _ => format!("{keys} was pressed"),
     }
 }
 
@@ -272,6 +341,7 @@ impl Observer for FakeScreen {
             version: screen.version,
             window: screen.window.clone(),
             controls: screen.controls.clone(),
+            focus: screen.focus.filter(|_| screen.reports_focus),
         }
     }
 

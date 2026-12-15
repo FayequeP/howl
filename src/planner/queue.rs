@@ -377,6 +377,7 @@ mod tests {
                     enabled: true,
                 })
                 .collect(),
+            focus: None,
         }
     }
 
