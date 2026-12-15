@@ -192,7 +192,8 @@ fn pattern<T: Interface>(
     match unsafe { element.GetCurrentPatternAs(id) } {
         Ok(pattern) => Ok(Some(pattern)),
         Err(error)
-            if error.code() == E_NOINTERFACE
+            if error.code().is_ok()
+                || error.code() == E_NOINTERFACE
                 || error.code() == HRESULT(UIA_E_NOTSUPPORTED as i32)
                 || error.code() == windows::Win32::Foundation::E_POINTER =>
         {
