@@ -19,7 +19,10 @@ use windows::{
     Win32::{
         Foundation::HWND,
         Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW},
-        System::Com::{CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, CoCreateInstance},
+        System::Com::{
+            CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance,
+            CoInitializeEx, CoUninitialize,
+        },
         UI::{
             Shell::{
                 FOF_ALLOWUNDO, FOF_NO_CONNECTED_ELEMENTS, FOF_NOERRORUI, FOFX_ADDUNDORECORD,
@@ -74,7 +77,7 @@ impl UiDriver for Desktop {
                 change.source.as_deref().ok_or(ActionError::Unavailable)?,
                 &change.destination,
             )?;
-        } else if !shell_change(self.window, change).map_err(|_| ActionError::Unavailable)? {
+        } else if !run_shell_change(self.window, change)? {
             return Ok(false);
         }
         if let Some(source) = &change.source {
@@ -85,6 +88,39 @@ impl UiDriver for Desktop {
         } else {
             Ok(change.destination.is_dir())
         }
+    }
+}
+
+fn run_shell_change(window: HWND, change: &ExplorerChange) -> Result<bool, ActionError> {
+    let window = window.0 as isize;
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .spawn_scoped(scope, move || {
+                let _apartment = ShellApartment::initialize()?;
+                shell_change(HWND(window as *mut _), change).map_err(|_| ActionError::Unavailable)
+            })
+            .map_err(|_| ActionError::Unavailable)?
+            .join()
+            .map_err(|_| ActionError::Unavailable)?
+    })
+}
+
+struct ShellApartment;
+
+#[allow(unsafe_code)]
+impl ShellApartment {
+    fn initialize() -> Result<Self, ActionError> {
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+            .ok()
+            .map_err(|_| ActionError::Unavailable)?;
+        Ok(Self)
+    }
+}
+
+#[allow(unsafe_code)]
+impl Drop for ShellApartment {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
     }
 }
 
