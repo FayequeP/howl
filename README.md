@@ -1,7 +1,7 @@
 # Zipline
 
 Zipline is a local-first Windows desktop assistant designed for a $0 setup on
-a 4 GB PC with no GPU or NPU. The default binary acts on an in-memory
+a 4 GB PC with no GPU or NPU. The default CLI and tray app act on an in-memory
 fixture, not on your desktop. The native adapters use Windows system APIs
 and require no model files, accounts, or network calls at runtime.
 
@@ -14,10 +14,22 @@ Windows SDK for the default Rust toolchain).
 rustup component add rustfmt clippy
 cargo run --locked -- click save
 # Verified: invoked Save (simulated; no desktop changes).
+cargo run --locked --bin zipline-tray
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
+
+On Windows, press **Ctrl+Alt+Space** or open **Open command bar** from the
+Zipline notification area icon (check the hidden icons menu if needed).
+Type `click save` and press Enter for a routine step, or try `click delete`
+to see the safety confirmation. Cancel or press Esc at the prompt to keep the
+step from running. Use **Quit Zipline** in the tray menu to exit.
+
+**Provider settings** saves a per-user preference in
+`%LOCALAPPDATA%\Zipline\provider`. The tray demo still runs with deterministic
+rules: local CPU and remote providers are not connected to the tray, and
+saving a preference does not allow data to be sent anywhere.
 
 On an interactive Windows desktop, try the native demo:
 
@@ -42,7 +54,8 @@ for timing and memory methodology and Freefall availability.
 Each runtime module owns its directory, its `contract.rs`, and its adapters.
 Coordinate changes to a contract with its consumers. Keep native APIs and
 provider dependencies in their owning module; the core composes adapters
-through traits. Host-wide wiring lives in `src/main.rs`.
+through traits. The CLI entry point is `src/main.rs`; the tray app entry
+point is `src/tray/main.rs`.
 
 | Module | Path | Responsibility and key interface |
 | --- | --- | --- |
@@ -57,6 +70,7 @@ through traits. Host-wide wiring lives in `src/main.rs`.
 | Brain | `src/brain/` | Suggest a typed action for unmatched steps via `Brain`; providers never dispatch actions. |
 | Voice | `src/voice/` | CPU-only push-to-talk transcription via `VoiceInput`. |
 | Overlay | `src/overlay/` | Non-blocking progress, confirmation, and result hints via `Overlay`. |
+| Tray | `src/tray/` | Native Windows notification icon, global shortcut, command bar, and provider preferences around the demo Engine. |
 | Safety | `src/safety/` | Require confirmation for send, delete, pay, permissions, installers, and unknown effects; veto admin/UAC and audit decisions via `SafetyGate`. |
 | Benchmarks | `src/bench/`, `benchmarks/RESULTS.md` | Time and report verification, latency, and working set across five offline Windows task fixtures, with optional Freefall comparison. |
 | Distribution | `packaging/` | Own MSIX packaging and Store signing; no runtime interface. |
@@ -81,10 +95,10 @@ Optional ChatGPT plan usage and BYOK are future brain adapters, not prerequisite
 The fixture benchmark does not validate the plan's desktop latency, memory,
 or minimum-spec targets.
 
-The demo appends safety decisions to `zipline-audit.log` in the working directory.
+The CLI demo appends safety decisions to `zipline-audit.log` in the working directory.
 `AuditedPolicy::open` accepts a caller-chosen trusted local path. Each record
 stores the time, numeric target reference, operation kind, impact, and decision,
 not the command, UI label, or typed value. The gate blocks if it cannot record a
 decision. The log records assessments, not action results. A confirmation-required
-outcome stops execution; the fixture demo does not offer an approval UI. Elevation
+outcome stops execution in the CLI, which does not offer an approval UI. Elevation
 proposals classified as `AdminOrUac` are blocked, not confirmable.
