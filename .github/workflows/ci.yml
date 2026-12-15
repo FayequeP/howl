@@ -59,7 +59,29 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
       - name: Score playback through Zipline's default microphone
-        run: ./scripts/voice-harness/run.ps1 -AllowUnavailable
+        run: |
+          $consentKey = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone'
+          $previous = (Get-ItemProperty -LiteralPath $consentKey -Name Value -ErrorAction SilentlyContinue).Value
+          $changed = $previous -eq 'Deny'
+          try {
+            if ($changed) {
+              Write-Host 'Temporarily allowing microphone access for the hosted runner account.'
+              Set-ItemProperty -LiteralPath $consentKey -Name Value -Value Allow
+            }
+            ./scripts/voice-harness/run.ps1 -AllowUnavailable
+          } finally {
+            if ($changed) {
+              Set-ItemProperty -LiteralPath $consentKey -Name Value -Value $previous
+            }
+          }
+      - name: Print the uploaded report summary
+        if: always()
+        run: |
+          if (Test-Path -LiteralPath target/voice-harness.json) {
+            $report = Get-Content -LiteralPath target/voice-harness.json -Raw | ConvertFrom-Json
+            $report.PSObject.Properties.Remove('samples')
+            $report | ConvertTo-Json -Compress
+          }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
