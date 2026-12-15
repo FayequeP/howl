@@ -1,6 +1,7 @@
 use super::{
     action::{ActId, StepId},
     boundary::{Prompt, Snapshot},
+    grammar,
 };
 
 /// Everything one turn's prompt is built from.
@@ -36,7 +37,7 @@ Reply with JSON Lines only: one JSON object per line, no other text. Each line i
 - done: {"done":"..."} says in one sentence that the whole task is finished. It is the last line.
 
 Rules:
-- Write a step line, then its actions, then the next step. Keep each step small: one field or one click.
+- Write a step line, then its actions, then the next step. Never end a reply right after a step line. Keep each step small: one field or one click.
 - Use only control ids from the Controls table. To use a control that appears later, end your reply; the next turn shows the new table.
 - Use the next ids given. Act ids are never reused.
 - Howl checks every action. A step that failed or was not confirmed holds the steps after it: write its step line again with new actions to retry it, or cancel it.
@@ -104,6 +105,7 @@ pub fn build(input: &TurnInput<'_>) -> Prompt {
     Prompt {
         system: SYSTEM.to_owned(),
         user: user.join("\n"),
+        grammar: grammar::for_table(input.snapshot),
     }
 }
 
