@@ -192,13 +192,12 @@ fn listen_for_voice(
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
     use crate::commands::{
         contract::{CommandResolver, Resolution},
-        speech::{SpeechResolver, clauses},
+        speech::{SpeechResolver, next_clause},
     };
     let resolver = SpeechResolver::default();
     crate::voice::windows::listen_once(dll, model, |partial| {
-        if clauses(partial).next().is_some_and(|clause| {
-            matches!(resolver.resolve(clause, snapshot), Resolution::Action(_))
-        }) {
+        let (clause, _) = next_clause(partial, snapshot);
+        if matches!(resolver.resolve(clause, snapshot), Resolution::Action(_)) {
             io.eprintln("Planning a possible command; awaiting final transcript.");
         }
     })

@@ -133,23 +133,14 @@ fn is_payload(verb: &str) -> bool {
     TYPE_VERBS.contains(&verb) || matches!(verb, "set" | "search")
 }
 
-/// Split spoken clauses only before a recognized command, never inside quotes.
+/// Select the next clause from the current snapshot, without splitting an
+/// exact target name at a bare "and" or looking inside quotes.
 /// A bare "and" in dictation or a search query remains literal; say "then"
 /// or "and then" to follow those clauses with another command.
-pub fn clauses(mut transcript: &str) -> impl Iterator<Item = &str> {
-    std::iter::from_fn(move || {
-        transcript = transcript.trim();
-        if transcript.is_empty() {
-            return None;
-        }
-        let (clause, tail) = split_clause(transcript);
-        transcript = tail;
-        Some(clause)
-    })
-}
-
-fn split_clause(transcript: &str) -> (&str, &str) {
+pub fn next_clause<'a>(transcript: &'a str, snapshot: &Snapshot) -> (&'a str, &'a str) {
+    let transcript = transcript.trim();
     let payload = spoken_verb(clean_start(transcript)).is_some_and(|(verb, _)| is_payload(&verb));
+    let mut split = None;
     let mut quote = None;
     let mut start = true;
     for (index, ch) in transcript.char_indices() {
@@ -178,10 +169,30 @@ fn split_clause(transcript: &str) -> (&str, &str) {
             continue;
         };
         if (!payload || explicit) && starts_command(tail, explicit) {
-            return (transcript[..index].trim_end_matches([',', ' ']), tail);
+            let clause = transcript[..index].trim_end_matches([',', ' ']);
+            if split.is_none() || exact_target(clause, snapshot) {
+                split = Some((clause, tail));
+            }
+            if explicit {
+                return split.unwrap_or((clause, tail));
+            }
         }
     }
+    if let Some(split) = split
+        && !exact_target(transcript, snapshot)
+    {
+        return split;
+    }
     (transcript, "")
+}
+
+fn exact_target(clause: &str, snapshot: &Snapshot) -> bool {
+    spoken_verb(clean_start(clause)).is_some_and(|(verb, rest)| {
+        !is_payload(&verb)
+            && [rest, trim_politeness(rest)].iter().any(|rest| {
+                Grammar.resolve(&format!("{verb} {rest}"), snapshot) != Resolution::Unmatched
+            })
+    })
 }
 
 fn conjunction<'a>(word: &str, tail: &'a str) -> Option<(bool, &'a str)> {

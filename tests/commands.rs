@@ -5,7 +5,7 @@ use zipline::{
         Grammar,
         contract::{CommandResolver, Resolution},
         impact_for, normalize_name,
-        speech::{LocalSpeechFallback, SpeechResolver, clauses},
+        speech::{LocalSpeechFallback, SpeechResolver, next_clause},
     },
     safety::contract::{Impact, Proposal},
     uia::contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
@@ -57,6 +57,18 @@ fn spoken_action(clause: &str, snapshot: &Snapshot) -> (u64, Operation, Impact) 
     }
 }
 
+fn clauses<'a>(transcript: &'a str, snapshot: &'a Snapshot) -> impl Iterator<Item = &'a str> {
+    let mut remaining = transcript.trim();
+    std::iter::from_fn(move || {
+        if remaining.is_empty() {
+            return None;
+        }
+        let (clause, tail) = next_clause(remaining, snapshot);
+        remaining = tail;
+        Some(clause)
+    })
+}
+
 #[test]
 fn spoken_bare_buttons_accept_trailing_politeness() {
     let snapshot = dialog();
@@ -80,11 +92,24 @@ fn spoken_compound_recognizes_polite_bare_buttons_at_clause_boundaries() {
         "click Save then save then save please",
         "click Save then save please then click Save",
     ] {
-        let targets: Vec<_> = clauses(transcript)
+        let targets: Vec<_> = clauses(transcript, &snapshot)
             .map(|clause| spoken_action(clause, &snapshot).0)
             .collect();
         assert_eq!(targets, [1, 1, 1], "{transcript}");
     }
+}
+
+#[test]
+fn spoken_conjunction_prefers_an_exact_control_name() {
+    let mut snapshot = dialog();
+    snapshot.elements.extend([
+        element(11, Role::Button, "Save and Open PDF"),
+        element(12, Role::Button, "PDF"),
+    ]);
+    let targets: Vec<_> = clauses("click Save and Open PDF then click Save", &snapshot)
+        .map(|clause| spoken_action(clause, &snapshot).0)
+        .collect();
+    assert_eq!(targets, [11, 1]);
 }
 
 #[test]
@@ -96,9 +121,12 @@ fn spoken_clauses_normalize_without_changing_written_commands() {
         element(13, Role::Button, "Research and Development"),
     ]);
     assert_eq!(
-        clauses("Uh, can you open Chrome and look up cats and dogs")
-            .map(|clause| { spoken_action(clause, &snapshot) })
-            .collect::<Vec<_>>(),
+        clauses(
+            "Uh, can you open Chrome and look up cats and dogs",
+            &snapshot
+        )
+        .map(|clause| { spoken_action(clause, &snapshot) })
+        .collect::<Vec<_>>(),
         vec![
             (11, Operation::Invoke, Impact::Routine),
             (
@@ -135,7 +163,7 @@ fn spoken_clauses_normalize_without_changing_written_commands() {
     );
     let compound = r#"type "One and then click save" into Search and then hit Save"#;
     assert_eq!(
-        clauses(compound)
+        clauses(compound, &snapshot)
             .map(|clause| spoken_action(clause, &snapshot).1)
             .collect::<Vec<_>>(),
         [
@@ -144,7 +172,7 @@ fn spoken_clauses_normalize_without_changing_written_commands() {
         ],
     );
     assert_eq!(
-        clauses("click Research and Development").collect::<Vec<_>>(),
+        clauses("click Research and Development", &snapshot).collect::<Vec<_>>(),
         ["click Research and Development"],
     );
 }
