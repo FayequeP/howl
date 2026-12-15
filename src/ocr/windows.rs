@@ -14,7 +14,7 @@ use windows::{
     Media::Ocr::OcrEngine,
     Storage::Streams::DataWriter,
     Win32::{
-        Foundation::{E_FAIL, LPARAM, RECT},
+        Foundation::{E_FAIL, LPARAM, RECT, S_OK},
         Graphics::{
             Direct3D::D3D_DRIVER_TYPE_WARP,
             Direct3D11::{
@@ -312,6 +312,12 @@ fn recognize(engine: &OcrEngine, crop: Region, pixels: &[u8]) -> Result<Vec<Text
         crop.height as i32,
     )?;
     let result = engine.RecognizeAsync(&bitmap)?.join()?;
+    let angle = match result.TextAngle() {
+        Ok(angle) => angle.Value()?,
+        // The bindings represent a null IReference as an error with a success HRESULT.
+        Err(error) if error.code() == S_OK => 0.0,
+        Err(error) => return Err(error),
+    };
     let lines = result.Lines()?;
     let mut output = Vec::new();
     for index in 0..lines.Size()? {
@@ -320,7 +326,7 @@ fn recognize(engine: &OcrEngine, crop: Region, pixels: &[u8]) -> Result<Vec<Text
         let rectangles = (0..words.Size()?)
             .map(|n| words.GetAt(n)?.BoundingRect())
             .collect::<Result<Vec<_>>>()?;
-        if let Some(region) = line_bounds(crop, &rectangles) {
+        if let Some(region) = line_bounds(crop, &rectangles, angle) {
             output.push(TextLine {
                 region,
                 text: line.Text()?.to_string_lossy(),
@@ -330,19 +336,32 @@ fn recognize(engine: &OcrEngine, crop: Region, pixels: &[u8]) -> Result<Vec<Text
     Ok(output)
 }
 
-fn line_bounds(crop: Region, words: &[Rect]) -> Option<Region> {
-    let first = words.first()?;
+fn line_bounds(crop: Region, words: &[Rect], angle: f64) -> Option<Region> {
+    let (sin, cos) = angle.to_radians().sin_cos();
+    let (cx, cy) = (f64::from(crop.width) / 2.0, f64::from(crop.height) / 2.0);
     let (mut left, mut top, mut right, mut bottom) = (
-        first.X,
-        first.Y,
-        first.X + first.Width,
-        first.Y + first.Height,
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
     );
-    for word in &words[1..] {
-        left = left.min(word.X);
-        top = top.min(word.Y);
-        right = right.max(word.X + word.Width);
-        bottom = bottom.max(word.Y + word.Height);
+    for word in words {
+        let (x, y) = (f64::from(word.X), f64::from(word.Y));
+        for x in [x, x + f64::from(word.Width)] {
+            for y in [y, y + f64::from(word.Height)] {
+                // TextAngle rotates deskewed OCR coordinates clockwise back into image space.
+                let (x, y) = if angle == 0.0 {
+                    (x, y)
+                } else {
+                    let (dx, dy) = (x - cx, y - cy);
+                    (cx + dx * cos - dy * sin, cy + dx * sin + dy * cos)
+                };
+                left = left.min(x);
+                top = top.min(y);
+                right = right.max(x);
+                bottom = bottom.max(y);
+            }
+        }
     }
     let left = (left.floor() as u32).min(crop.width);
     let top = (top.floor() as u32).min(crop.height);
@@ -432,7 +451,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            line_bounds(crop, &words),
+            line_bounds(crop, &words, 0.0),
             Some(Region {
                 x: -118,
                 y: 49,
@@ -440,7 +459,40 @@ mod tests {
                 height: 17
             }),
         );
-        assert_eq!(line_bounds(crop, &[]), None);
+        assert_eq!(line_bounds(crop, &[], 0.0), None);
+    }
+
+    #[test]
+    fn rotates_each_deskewed_word_box_clockwise_and_clamps_to_the_crop() {
+        let crop = Region {
+            x: -120,
+            y: 40,
+            width: 100,
+            height: 80,
+        };
+        let words = [
+            Rect {
+                X: 62.0,
+                Y: 45.0,
+                Width: 12.0,
+                Height: 12.0,
+            },
+            Rect {
+                X: 92.0,
+                Y: 18.0,
+                Width: 7.0,
+                Height: 26.0,
+            },
+        ];
+        assert_eq!(
+            line_bounds(crop, &words, 30.0),
+            Some(Region {
+                x: -69,
+                y: 81,
+                width: 49,
+                height: 27,
+            }),
+        );
     }
 
     #[test]
