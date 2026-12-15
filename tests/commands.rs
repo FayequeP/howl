@@ -177,6 +177,10 @@ fn typing_sets_named_or_single_edit_fields_and_keeps_text_case() {
         Operation::SetValue("hello in there".into()),
     );
     assert_eq!(
+        action("type 'sign in now'", &single).1,
+        Operation::SetValue("sign in now".into()),
+    );
+    assert_eq!(
         action("type He said \"sign in now\"", &single).1,
         Operation::SetValue("He said \"sign in now\"".into()),
     );
