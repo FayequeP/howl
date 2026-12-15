@@ -1,4 +1,6 @@
 pub mod contract;
+pub mod mic_check;
+pub mod setup;
 mod streaming;
 #[cfg(windows)]
 #[allow(unsafe_code)]

@@ -23,3 +23,6 @@ Source: "..\target\release\zipline-tray.exe"; DestDir: "{app}"; Flags: ignorever
 [Icons]
 Name: "{userprograms}\Zipline"; Filename: "{cmd}"; Parameters: "/D /K .\zipline.exe"; WorkingDir: "{app}"; IconFilename: "{app}\zipline.exe"
 Name: "{userprograms}\Zipline Tray"; Filename: "{app}\zipline-tray.exe"; WorkingDir: "{app}"
+
+[Run]
+Filename: "{app}\zipline-tray.exe"; Description: "Launch Zipline to finish first-run setup"; Flags: nowait postinstall skipifsilent

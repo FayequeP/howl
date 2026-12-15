@@ -7,6 +7,7 @@ use std::{
         mpsc::{self, Receiver, Sender, TryRecvError},
     },
     thread,
+    time::Duration,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SPACE,
@@ -43,8 +44,13 @@ pub(super) struct Update {
     pub target: Option<TargetWindow>,
 }
 
+enum WorkerMessage {
+    Start(Request),
+    Unload(mpsc::SyncSender<()>),
+}
+
 pub(super) struct Worker {
-    start: Sender<Request>,
+    start: Sender<WorkerMessage>,
     updates: Receiver<Update>,
     stopping: Arc<AtomicBool>,
     release_button: Arc<AtomicBool>,
@@ -71,11 +77,19 @@ impl Worker {
 
     pub fn start(&self, request: Request) -> bool {
         self.release_button.store(false, Ordering::Relaxed);
-        self.start.send(request).is_ok()
+        self.start.send(WorkerMessage::Start(request)).is_ok()
     }
 
     pub fn release_button(&self) {
         self.release_button.store(true, Ordering::Relaxed);
+    }
+
+    pub fn unload(&self) {
+        self.release_button.store(true, Ordering::Relaxed);
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        if self.start.send(WorkerMessage::Unload(done_tx)).is_ok() {
+            let _ = done_rx.recv_timeout(Duration::from_secs(2));
+        }
     }
 
     pub fn update(&self) -> Result<Update, TryRecvError> {
@@ -104,16 +118,23 @@ fn voice_paths(
 }
 
 fn load() -> Option<DesktopVoice> {
-    let (dll, model) = voice_paths(
-        env::var_os("LOCALAPPDATA").map(PathBuf::from),
-        env::var_os("VOSK_DLL").map(PathBuf::from),
-        env::var_os("VOSK_MODEL").map(PathBuf::from),
-    )?;
     let vocabulary = commands::vocabulary(&Snapshot {
         version: 0,
         quality: TreeQuality::Usable,
         elements: Vec::new(),
     });
+    let root = zipline::voice::setup::default_voice_root();
+    if let zipline::voice::setup::VoiceInstallStatus::Ready(paths) =
+        zipline::voice::setup::detect_configured_voice_install(root.as_deref())
+        && let Ok(voice) = DesktopVoice::load(&paths.dll, &paths.model, &vocabulary)
+    {
+        return Some(voice);
+    }
+    let (dll, model) = voice_paths(
+        env::var_os("LOCALAPPDATA").map(PathBuf::from),
+        env::var_os("VOSK_DLL").map(PathBuf::from),
+        env::var_os("VOSK_MODEL").map(PathBuf::from),
+    )?;
     DesktopVoice::load(&dll, &model, &vocabulary).ok()
 }
 
@@ -124,17 +145,25 @@ fn shortcut_held() -> bool {
 }
 
 fn work(
-    requests: Receiver<Request>,
+    requests: Receiver<WorkerMessage>,
     updates: Sender<Update>,
     stopping: &AtomicBool,
     release_button: &AtomicBool,
 ) {
     let mut voice = None;
     let post = |update: Update| updates.send(update).is_ok();
-    while let Ok(request) = requests.recv() {
+    while let Ok(message) = requests.recv() {
         if stopping.load(Ordering::Relaxed) {
             break;
         }
+        let request = match message {
+            WorkerMessage::Unload(done) => {
+                voice = None;
+                let _ = done.send(());
+                continue;
+            }
+            WorkerMessage::Start(request) => request,
+        };
         if voice.is_none() {
             voice = load();
         }

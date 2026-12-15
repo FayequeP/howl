@@ -4,14 +4,20 @@ use crate::{
     push_to_talk::{Event, Status},
     shell::{self, ConfirmationDetail, MODES, PendingClarification},
     voice::{HoldMode, Request, Worker},
+    wizard::{
+        self, LaunchOptions, MicTestOutcome, PracticeState, VoiceDownloadState, WizardState,
+        WizardStep,
+    },
 };
 use std::{
+    cell::RefCell,
     env,
     mem::size_of,
     path::PathBuf,
     sync::{
-        OnceLock,
-        mpsc::{self, Receiver, TryRecvError},
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender, TryRecvError},
     },
     thread,
     time::{Duration, Instant},
@@ -26,14 +32,19 @@ use windows::{
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
+            Controls::{
+                ICC_PROGRESS_CLASS, INITCOMMONCONTROLSEX, InitCommonControlsEx, PBM_SETPOS,
+                PBM_SETRANGE32, PROGRESS_CLASSW,
+            },
             HiDpi::GetDpiForSystem,
             Input::KeyboardAndMouse::{
-                MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, SetFocus, UnregisterHotKey,
-                VK_ESCAPE, VK_SPACE,
+                EnableWindow, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, SetFocus,
+                UnregisterHotKey, VK_ESCAPE, VK_SPACE,
             },
             Shell::{
                 NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION,
                 NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
+                ShellExecuteW,
             },
             WindowsAndMessaging::*,
         },
@@ -41,20 +52,37 @@ use windows::{
     core::{Error, PCWSTR, Result, w},
 };
 use zipline::{
-    actions::contract::Operation,
+    actions::{FixtureExecutor, contract::Operation},
+    core::contract::StepOutcome,
     overlay::{WindowsOverlay, contract::Overlay},
+    uia::{
+        FixtureUi,
+        contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
+    },
+    verification::contract::Verification,
+    voice::{
+        mic_check::{MicStatus, SPEECH_LEVEL_THRESHOLD},
+        setup::{
+            self, DownloadProgress, SetupError, VoiceInstallStatus, VoicePaths, default_voice_root,
+            detect_configured_voice_install,
+        },
+        windows::{listen_until_released, probe_microphone, test_microphone_levels},
+    },
 };
 
 const INSTANCE_NAME: &str = "Local\\Zipline.Tray";
 const CLASS: PCWSTR = w!("ZiplineTrayInstanceWindow");
 const COMMAND_TITLE: PCWSTR = w!("Zipline");
+const WIZARD_TITLE: PCWSTR = w!("Zipline · First-run setup");
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
 const STARTUP_POLL: Duration = Duration::from_millis(25);
+const MIC_TEST_DURATION: Duration = Duration::from_secs(5);
 const TRAY_CALLBACK: u32 = WM_APP + 1;
 const TRAY_EVENT: u32 = WM_APP + 2;
 const CONTROL_EVENT: u32 = WM_APP + 3;
 const RESTORE_TRAY: u32 = WM_APP + 4;
 const COMMAND_DONE: u32 = WM_APP + 5;
+const WORKER_EVENT: u32 = WM_APP + 6;
 const HOTKEY: i32 = 1;
 const VOICE_TIMER: usize = 1;
 const SETTINGS: usize = 102;
@@ -62,15 +90,34 @@ const SAVE: usize = 103;
 const OPEN: usize = 104;
 const EXIT: usize = 105;
 const TALK: usize = 106;
+const SETUP: usize = 107;
+const WINDOW_CLOSED: usize = 108;
+const WIZ_PRIMARY: usize = 201;
+const WIZ_SECONDARY: usize = 202;
+const WIZ_SETTINGS: usize = 203;
+const WIZ_BACK: usize = 204;
+const WIZ_SKIP: usize = 205;
+const WIZ_NEXT: usize = 206;
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 const FRAME: WINDOW_STYLE = WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0);
 const FRAME_EX: WINDOW_EX_STYLE = WS_EX_TOOLWINDOW;
 static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
 
+enum WorkerEvent {
+    DownloadProgress(DownloadProgress),
+    DownloadFinished(std::result::Result<VoicePaths, SetupError>),
+    MicLevel(u8),
+    MicFinished(std::result::Result<u8, MicStatus>),
+    PracticeStarted,
+    PracticePartial(String),
+    PracticeFinished(std::result::Result<Option<String>, String>),
+}
+
 pub fn run() {
+    let launch = wizard::parse_tray_args(env::args().skip(1));
     // All handles and the message pump belong to this thread.
     unsafe {
-        if let Err(error) = start() {
+        if let Err(error) = start(launch) {
             let text = wide(&format!(
                 "Zipline could not run the tray app.\r\n\r\n{error}"
             ));
@@ -84,16 +131,21 @@ pub fn run() {
     }
 }
 
-fn start() -> Result<()> {
+fn start(launch: LaunchOptions) -> Result<()> {
     let deadline = Instant::now() + STARTUP_TIMEOUT;
     loop {
         if let Some(_instance) = Instance::claim(INSTANCE_NAME)? {
             unsafe {
                 let _ = SetProcessDPIAware();
-                return App::new().and_then(|app| app.pump());
+                let icc = INITCOMMONCONTROLSEX {
+                    dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+                    dwICC: ICC_PROGRESS_CLASS,
+                };
+                let _ = InitCommonControlsEx(&icc);
+                return App::new(launch).and_then(|app| app.pump());
             }
         }
-        if activate_running_instance() {
+        if activate_running_instance(launch.open_setup, launch.setup_step) {
             return Ok(());
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -104,7 +156,21 @@ fn start() -> Result<()> {
     }
 }
 
-fn activate_running_instance() -> bool {
+fn encode_setup_step(step: Option<WizardStep>) -> isize {
+    step.map_or(0, |step| (step as isize) + 1)
+}
+
+fn decode_setup_step(param: isize) -> Option<WizardStep> {
+    match param {
+        1 => Some(WizardStep::VoiceModel),
+        2 => Some(WizardStep::MicCheck),
+        3 => Some(WizardStep::QuickGuide),
+        4 => Some(WizardStep::TryVoice),
+        _ => None,
+    }
+}
+
+fn activate_running_instance(open_setup: bool, setup_step: Option<WizardStep>) -> bool {
     unsafe {
         let Ok(window) = FindWindowW(CLASS, COMMAND_TITLE) else {
             return false;
@@ -114,15 +180,38 @@ fn activate_running_instance() -> bool {
             return false;
         }
         let popup = GetLastActivePopup(window);
-        if popup != window
+        if !open_setup
+            && popup != window
             && IsWindowVisible(popup).as_bool()
             && SetForegroundWindow(popup).as_bool()
         {
             return true;
         }
         let _ = AllowSetForegroundWindow(pid);
-        PostMessageW(Some(window), CONTROL_EVENT, WPARAM(OPEN), LPARAM(0)).is_ok()
+        let event = if open_setup { SETUP } else { OPEN };
+        let param = if open_setup {
+            encode_setup_step(setup_step)
+        } else {
+            0
+        };
+        PostMessageW(Some(window), CONTROL_EVENT, WPARAM(event), LPARAM(param)).is_ok()
     }
+}
+
+struct WizardUi {
+    window: HWND,
+    badge: HWND,
+    heading: HWND,
+    body: HWND,
+    primary: HWND,
+    secondary: HWND,
+    settings_link: HWND,
+    progress: HWND,
+    status: HWND,
+    back: HWND,
+    skip: HWND,
+    next: HWND,
+    layout: Layout,
 }
 
 struct ApprovedReply {
@@ -133,12 +222,21 @@ struct ApprovedReply {
 struct App {
     command: HWND,
     settings: HWND,
+    wizard_ui: WizardUi,
     target_label: HWND,
     talk_button: HWND,
     result: HWND,
     provider: HWND,
     settings_status: HWND,
     preference_path: Option<PathBuf>,
+    first_run_marker: Option<PathBuf>,
+    voice_root: Option<PathBuf>,
+    wizard: RefCell<WizardState>,
+    mic_cancel: RefCell<Arc<AtomicBool>>,
+    voice_release: RefCell<Arc<AtomicBool>>,
+    voice_cancel: RefCell<Arc<AtomicBool>>,
+    worker_tx: Sender<WorkerEvent>,
+    worker_rx: Receiver<WorkerEvent>,
     tray: NOTIFYICONDATAW,
     hotkey: bool,
     voice: Option<Worker>,
@@ -153,7 +251,7 @@ struct App {
 }
 
 impl App {
-    unsafe fn new() -> Result<Self> {
+    unsafe fn new(launch: LaunchOptions) -> Result<Self> {
         unsafe {
             let instance = HINSTANCE(GetModuleHandleW(None)?.0);
             let icon = LoadIconW(None, IDI_APPLICATION)?;
@@ -176,12 +274,14 @@ impl App {
                 dpi: GetDpiForSystem() as i32,
             };
             let fonts = Fonts {
-                body: layout.font(16, FW_NORMAL.0 as i32),
-                heading: layout.font(26, FW_SEMIBOLD.0 as i32),
+                body: layout.font(15, FW_NORMAL.0 as i32),
+                subheading: layout.font(15, FW_SEMIBOLD.0 as i32),
+                heading: layout.font(25, FW_SEMIBOLD.0 as i32),
             };
-            let (command, settings) = (
-                layout.window(COMMAND_TITLE, 224)?,
-                layout.window(w!("Zipline · Provider settings"), 270)?,
+            let (command, settings, wizard_win) = (
+                layout.window(COMMAND_TITLE, 520, 224)?,
+                layout.window(w!("Zipline · Provider settings"), 520, 270)?,
+                layout.window(WIZARD_TITLE, 560, 398)?,
             );
             let hotkey = RegisterHotKey(
                 Some(command),
@@ -217,20 +317,29 @@ impl App {
             } else {
                 w!("Shortcut unavailable. Use Push to talk.")
             };
-            layout.label(command, shortcut, [24, 188, 336, 21], fonts.body)?;
+            layout.label(command, shortcut, [24, 188, 230, 21], fonts.body)?;
+            layout.button(
+                command,
+                w!("&Setup guide"),
+                [260, 182, 98, 28],
+                SETUP,
+                fonts.body,
+                false,
+            )?;
             layout.button(
                 command,
                 w!("&Provider settings"),
-                [365, 182, 131, 28],
+                [366, 182, 130, 28],
                 SETTINGS,
                 fonts.body,
                 false,
             )?;
 
+            // Provider settings controls
             layout.label(
                 settings,
                 w!("Provider settings"),
-                [24, 18, 472, 35],
+                [24, 18, 472, 34],
                 fonts.heading,
             )?;
             layout.label(
@@ -284,6 +393,93 @@ impl App {
                 true,
             )?;
 
+            // First-run setup wizard controls
+            let wiz_badge =
+                layout.label(wizard_win, w!(""), [24, 16, 512, 20], fonts.subheading)?;
+            let wiz_heading = layout.label(wizard_win, w!(""), [24, 38, 512, 34], fonts.heading)?;
+            let wiz_body = layout.label(wizard_win, w!(""), [24, 80, 512, 118], fonts.body)?;
+            let wiz_primary = layout.button(
+                wizard_win,
+                w!("&Download free voice model (~54 MB)"),
+                [24, 206, 248, 30],
+                WIZ_PRIMARY,
+                fonts.body,
+                false,
+            )?;
+            let wiz_secondary = layout.button(
+                wizard_win,
+                w!("&Check again"),
+                [282, 206, 112, 30],
+                WIZ_SECONDARY,
+                fonts.body,
+                false,
+            )?;
+            let wiz_settings = layout.button(
+                wizard_win,
+                w!("Open Settings"),
+                [404, 206, 132, 30],
+                WIZ_SETTINGS,
+                fonts.body,
+                false,
+            )?;
+            let wiz_progress = layout.control(
+                wizard_win,
+                PROGRESS_CLASSW,
+                w!(""),
+                WINDOW_EX_STYLE(0),
+                WINDOW_STYLE(0),
+                [24, 246, 512, 18],
+                0,
+                fonts.body,
+            )?;
+            SendMessageW(
+                wiz_progress,
+                PBM_SETRANGE32,
+                Some(WPARAM(0)),
+                Some(LPARAM(100)),
+            );
+            let wiz_status = layout.label(wizard_win, w!(""), [24, 274, 512, 64], fonts.body)?;
+            let wiz_back = layout.button(
+                wizard_win,
+                w!("&Back"),
+                [24, 348, 86, 30],
+                WIZ_BACK,
+                fonts.body,
+                false,
+            )?;
+            let wiz_skip = layout.button(
+                wizard_win,
+                w!("&Skip setup"),
+                [326, 348, 98, 30],
+                WIZ_SKIP,
+                fonts.body,
+                false,
+            )?;
+            let wiz_next = layout.button(
+                wizard_win,
+                w!("&Next"),
+                [434, 348, 102, 30],
+                WIZ_NEXT,
+                fonts.body,
+                true,
+            )?;
+
+            let wizard_ui = WizardUi {
+                window: wizard_win,
+                badge: wiz_badge,
+                heading: wiz_heading,
+                body: wiz_body,
+                primary: wiz_primary,
+                secondary: wiz_secondary,
+                settings_link: wiz_settings,
+                progress: wiz_progress,
+                status: wiz_status,
+                back: wiz_back,
+                skip: wiz_skip,
+                next: wiz_next,
+                layout,
+            };
+
             let mut tray = NOTIFYICONDATAW {
                 cbSize: size_of::<NOTIFYICONDATAW>() as u32,
                 hWnd: command,
@@ -301,9 +497,20 @@ impl App {
             tray.szTip[..tooltip.len()].copy_from_slice(&tooltip);
             tray.Anonymous.uVersion = NOTIFYICON_VERSION_4;
 
+            let voice_root = default_voice_root();
+            let voice_status = detect_configured_voice_install(voice_root.as_deref());
+            let mic_status = probe_microphone();
+            let mut wizard_state = WizardState::new(voice_status, mic_status);
+            if let Some(step) = launch.setup_step {
+                wizard_state.step = step;
+            }
+            let first_run_marker = wizard::first_run_marker_path();
+            let (worker_tx, worker_rx) = mpsc::channel();
+
             let app = Self {
                 command,
                 settings,
+                wizard_ui,
                 target_label,
                 talk_button,
                 result,
@@ -322,12 +529,24 @@ impl App {
                 _fonts: fonts,
                 preference_path: env::var_os("LOCALAPPDATA")
                     .map(|root| PathBuf::from(root).join("Zipline").join("provider")),
+                first_run_marker,
+                voice_root,
+                wizard: RefCell::new(wizard_state),
+                mic_cancel: RefCell::new(Arc::new(AtomicBool::new(false))),
+                voice_release: RefCell::new(Arc::new(AtomicBool::new(false))),
+                voice_cancel: RefCell::new(Arc::new(AtomicBool::new(false))),
+                worker_tx,
+                worker_rx,
             };
             if !app.add_tray() {
                 return Err(Error::new(
                     E_FAIL,
                     "Could not add the notification area icon.",
                 ));
+            }
+            app.render_wizard();
+            if launch.open_setup || wizard::is_first_run(app.first_run_marker.as_deref()) {
+                app.open_wizard(launch.setup_step);
             }
             Ok(app)
         }
@@ -375,7 +594,8 @@ impl App {
                     COMMAND_DONE if msg.hwnd == self.command => {
                         self.finish_approved();
                     }
-                    CONTROL_EVENT => self.control_event(msg.wParam.0),
+                    WORKER_EVENT => self.drain_worker_events(),
+                    CONTROL_EVENT => self.control_event(msg.wParam.0, msg.lParam.0),
                     _ if self.keyboard(&msg) => {}
                     _ => {
                         let _ = TranslateMessage(&msg);
@@ -621,15 +841,48 @@ impl App {
     unsafe fn keyboard(&mut self, msg: &MSG) -> bool {
         unsafe {
             let foreground = GetForegroundWindow();
-            if foreground != self.command && foreground != self.settings {
+            if foreground != self.command
+                && foreground != self.settings
+                && foreground != self.wizard_ui.window
+            {
                 return false;
             }
             if msg.message == WM_KEYDOWN {
                 let combo_open = foreground == self.settings
                     && SendMessageW(self.provider, CB_GETDROPPEDSTATE, None, None).0 != 0;
                 if !combo_open && msg.wParam.0 == VK_ESCAPE.0 as usize {
+                    self.stop_active_audio();
                     let _ = ShowWindow(foreground, SW_HIDE);
                     return true;
+                }
+                if foreground == self.wizard_ui.window
+                    && msg.wParam.0 == VK_SPACE.0 as usize
+                    && (msg.lParam.0 & (1 << 30)) == 0
+                    && self.wizard.borrow().step == WizardStep::TryVoice
+                    && !matches!(
+                        self.wizard.borrow().practice,
+                        PracticeState::Starting | PracticeState::Listening { .. }
+                    )
+                    && self.wizard.borrow().primary_button_enabled()
+                {
+                    self.start_practice_listening();
+                    return true;
+                }
+            } else if msg.message == WM_KEYUP
+                && foreground == self.wizard_ui.window
+                && msg.wParam.0 == VK_SPACE.0 as usize
+                && self.wizard.borrow().step == WizardStep::TryVoice
+            {
+                match self.wizard.borrow().practice {
+                    PracticeState::Starting => {
+                        self.voice_cancel.borrow().store(true, Ordering::Relaxed);
+                        return true;
+                    }
+                    PracticeState::Listening { .. } => {
+                        self.voice_release.borrow().store(true, Ordering::Relaxed);
+                        return true;
+                    }
+                    _ => {}
                 }
             }
             IsDialogMessageW(foreground, msg).as_bool()
@@ -643,6 +896,7 @@ impl App {
             let selection: Result<usize> = (|| {
                 AppendMenuW(menu, MF_STRING, TALK, w!("Push to talk (Ctrl+Alt+Space)"))?;
                 AppendMenuW(menu, MF_STRING, OPEN, w!("Open Zipline"))?;
+                AppendMenuW(menu, MF_STRING, SETUP, w!("Setup guide && voice..."))?;
                 AppendMenuW(menu, MF_STRING, SETTINGS, w!("Provider settings"))?;
                 AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
                 AppendMenuW(menu, MF_STRING, EXIT, w!("Quit Zipline"))?;
@@ -660,19 +914,30 @@ impl App {
                 Ok(selection.0 as usize)
             })();
             let _ = DestroyMenu(menu);
-            self.control_event(selection?);
+            self.control_event(selection?, 0);
             Ok(())
         }
     }
 
-    unsafe fn control_event(&mut self, id: usize) {
+    unsafe fn control_event(&mut self, id: usize, param: isize) {
         unsafe {
             match id {
                 TALK => self.start_voice(HoldMode::Button),
                 OPEN => self.open_command(),
                 SETTINGS => self.open_settings(),
+                SETUP => self.open_wizard(decode_setup_step(param)),
                 SAVE => self.save_settings(),
-                EXIT => PostQuitMessage(0),
+                WIZ_PRIMARY => self.wizard_primary_action(),
+                WIZ_SECONDARY => self.wizard_secondary_action(),
+                WIZ_SETTINGS => self.open_mic_settings(),
+                WIZ_BACK => self.wizard_back(),
+                WIZ_SKIP => self.finish_wizard(true),
+                WIZ_NEXT => self.wizard_next(),
+                WINDOW_CLOSED => self.stop_active_audio(),
+                EXIT => {
+                    self.stop_active_audio();
+                    PostQuitMessage(0);
+                }
                 _ => {}
             }
         }
@@ -682,6 +947,21 @@ impl App {
         unsafe {
             self.capture_target();
             show(self.command, self.talk_button);
+        }
+    }
+
+    unsafe fn open_wizard(&self, step: Option<WizardStep>) {
+        unsafe {
+            self.refresh_voice_status();
+            {
+                let mut wiz = self.wizard.borrow_mut();
+                if let Some(target) = step {
+                    wiz.step = target;
+                }
+                wiz.mic_status = probe_microphone();
+            }
+            self.render_wizard();
+            show(self.wizard_ui.window, self.wizard_ui.next);
         }
     }
 
@@ -717,10 +997,431 @@ impl App {
             set_text(self.settings_status, status);
         }
     }
+
+    unsafe fn wizard_primary_action(&self) {
+        unsafe {
+            let step = self.wizard.borrow().step;
+            match step {
+                WizardStep::VoiceModel => self.start_voice_download(),
+                WizardStep::MicCheck => {
+                    if matches!(
+                        self.wizard.borrow().mic_test,
+                        MicTestOutcome::Running { .. }
+                    ) {
+                        self.mic_cancel.borrow().store(true, Ordering::Relaxed);
+                    } else {
+                        self.start_mic_test();
+                    }
+                }
+                WizardStep::QuickGuide => {}
+                WizardStep::TryVoice => {
+                    let (is_starting, is_listening) = {
+                        let wiz = self.wizard.borrow();
+                        (
+                            matches!(wiz.practice, PracticeState::Starting),
+                            matches!(wiz.practice, PracticeState::Listening { .. }),
+                        )
+                    };
+                    if is_starting {
+                        self.voice_cancel.borrow().store(true, Ordering::Relaxed);
+                    } else if is_listening {
+                        self.voice_release.borrow().store(true, Ordering::Relaxed);
+                    } else {
+                        self.start_practice_listening();
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe fn wizard_secondary_action(&self) {
+        unsafe {
+            let step = self.wizard.borrow().step;
+            if step == WizardStep::MicCheck {
+                self.stop_active_audio();
+                {
+                    let mut wiz = self.wizard.borrow_mut();
+                    wiz.mic_status = probe_microphone();
+                    wiz.mic_test = MicTestOutcome::NotRun;
+                }
+                self.render_wizard();
+            }
+        }
+    }
+
+    unsafe fn open_mic_settings(&self) {
+        unsafe {
+            let uri = self.wizard.borrow().mic_status.settings_uri();
+            if let Some(uri) = uri {
+                let target = wide(uri);
+                let _ = ShellExecuteW(
+                    Some(self.wizard_ui.window),
+                    w!("open"),
+                    PCWSTR(target.as_ptr()),
+                    None,
+                    None,
+                    SW_SHOWNORMAL,
+                );
+            }
+        }
+    }
+
+    unsafe fn wizard_back(&self) {
+        unsafe {
+            self.stop_active_audio();
+            if self.wizard.borrow_mut().go_back() {
+                self.render_wizard();
+            }
+        }
+    }
+
+    unsafe fn wizard_next(&self) {
+        unsafe {
+            self.stop_active_audio();
+            let advanced = {
+                let mut wiz = self.wizard.borrow_mut();
+                let moved = wiz.go_next();
+                if moved && wiz.step == WizardStep::MicCheck {
+                    wiz.mic_status = probe_microphone();
+                }
+                moved
+            };
+            if advanced {
+                self.render_wizard();
+            } else {
+                self.finish_wizard(false);
+            }
+        }
+    }
+
+    unsafe fn finish_wizard(&self, _skipped: bool) {
+        unsafe {
+            self.stop_active_audio();
+            if let Some(marker) = self.first_run_marker.as_deref() {
+                let _ = wizard::mark_first_run_complete(marker);
+            }
+            let _ = ShowWindow(self.wizard_ui.window, SW_HIDE);
+        }
+    }
+
+    unsafe fn start_voice_download(&self) {
+        unsafe {
+            let Some(root) = self.voice_root.clone() else {
+                let mut wiz = self.wizard.borrow_mut();
+                wiz.download = VoiceDownloadState::Failed(SetupError::DiskOrPermission(
+                    "LOCALAPPDATA folder is unavailable".into(),
+                ));
+                drop(wiz);
+                self.render_wizard();
+                return;
+            };
+            let reinstall = self.wizard.borrow().voice_ready();
+            if let Some(worker) = &self.voice {
+                worker.unload();
+            }
+            {
+                let mut wiz = self.wizard.borrow_mut();
+                wiz.download = VoiceDownloadState::Downloading(DownloadProgress {
+                    stage: "Starting download",
+                    percent: 1,
+                    detail: "Connecting to download free offline voice files...".into(),
+                });
+            }
+            self.render_wizard();
+            let tx = self.worker_tx.clone();
+            let notify_hwnd = self.command.0 as usize;
+            thread::spawn(move || {
+                let report = |progress| {
+                    let _ = tx.send(WorkerEvent::DownloadProgress(progress));
+                    post_worker_event(notify_hwnd);
+                };
+                let outcome = if reinstall {
+                    setup::reinstall_default_voice(&root, report)
+                } else {
+                    setup::install_default_voice(&root, report)
+                };
+                let _ = tx.send(WorkerEvent::DownloadFinished(outcome));
+                post_worker_event(notify_hwnd);
+            });
+        }
+    }
+
+    unsafe fn start_mic_test(&self) {
+        unsafe {
+            self.stop_active_audio();
+            let cancel = Arc::new(AtomicBool::new(false));
+            *self.mic_cancel.borrow_mut() = Arc::clone(&cancel);
+            {
+                let mut wiz = self.wizard.borrow_mut();
+                wiz.mic_test = MicTestOutcome::Running { level: 0, peak: 0 };
+            }
+            self.render_wizard();
+            let tx = self.worker_tx.clone();
+            let notify_hwnd = self.command.0 as usize;
+            thread::spawn(move || {
+                let outcome = test_microphone_levels(MIC_TEST_DURATION, &cancel, |level| {
+                    let _ = tx.send(WorkerEvent::MicLevel(level));
+                    post_worker_event(notify_hwnd);
+                });
+                let _ = tx.send(WorkerEvent::MicFinished(outcome));
+                post_worker_event(notify_hwnd);
+            });
+        }
+    }
+
+    unsafe fn start_practice_listening(&self) {
+        unsafe {
+            self.stop_active_audio();
+            let paths = match &self.wizard.borrow().voice_status {
+                VoiceInstallStatus::Ready(paths) => paths.clone(),
+                _ => return,
+            };
+            let release = Arc::new(AtomicBool::new(false));
+            let cancel = Arc::new(AtomicBool::new(false));
+            *self.voice_release.borrow_mut() = Arc::clone(&release);
+            *self.voice_cancel.borrow_mut() = Arc::clone(&cancel);
+            {
+                let mut wiz = self.wizard.borrow_mut();
+                wiz.practice = PracticeState::Starting;
+            }
+            self.render_wizard();
+            let tx = self.worker_tx.clone();
+            let notify_hwnd = self.command.0 as usize;
+            thread::spawn(move || {
+                let outcome = listen_until_released(
+                    &paths.dll,
+                    &paths.model,
+                    &release,
+                    &cancel,
+                    || {
+                        let _ = tx.send(WorkerEvent::PracticeStarted);
+                        post_worker_event(notify_hwnd);
+                    },
+                    |partial| {
+                        let _ = tx.send(WorkerEvent::PracticePartial(partial.to_string()));
+                        post_worker_event(notify_hwnd);
+                    },
+                );
+                let _ = tx.send(WorkerEvent::PracticeFinished(outcome));
+                post_worker_event(notify_hwnd);
+            });
+        }
+    }
+
+    fn stop_active_audio(&self) {
+        self.mic_cancel.borrow().store(true, Ordering::Relaxed);
+        self.voice_cancel.borrow().store(true, Ordering::Relaxed);
+    }
+
+    fn refresh_voice_status(&self) {
+        let status = detect_configured_voice_install(self.voice_root.as_deref());
+        self.wizard.borrow_mut().voice_status = status;
+    }
+
+    unsafe fn drain_worker_events(&self) {
+        unsafe {
+            let mut wizard_dirty = false;
+            while let Ok(event) = self.worker_rx.try_recv() {
+                match event {
+                    WorkerEvent::DownloadProgress(progress) => {
+                        self.wizard.borrow_mut().download =
+                            VoiceDownloadState::Downloading(progress);
+                        wizard_dirty = true;
+                    }
+                    WorkerEvent::DownloadFinished(result) => {
+                        {
+                            let mut wiz = self.wizard.borrow_mut();
+                            match result {
+                                Ok(paths) => {
+                                    wiz.voice_status = VoiceInstallStatus::Ready(paths);
+                                    wiz.download = VoiceDownloadState::Idle;
+                                }
+                                Err(err) => {
+                                    wiz.download = VoiceDownloadState::Failed(err);
+                                }
+                            }
+                        }
+                        wizard_dirty = true;
+                    }
+                    WorkerEvent::MicLevel(level) => {
+                        let mut wiz = self.wizard.borrow_mut();
+                        if let MicTestOutcome::Running { peak, .. } = wiz.mic_test {
+                            wiz.mic_test = MicTestOutcome::Running {
+                                level,
+                                peak: peak.max(level),
+                            };
+                            wizard_dirty = true;
+                        }
+                    }
+                    WorkerEvent::MicFinished(result) => {
+                        let mut wiz = self.wizard.borrow_mut();
+                        match result {
+                            Ok(peak) if peak >= SPEECH_LEVEL_THRESHOLD => {
+                                wiz.mic_test = MicTestOutcome::Passed { peak };
+                            }
+                            Ok(_) => {
+                                wiz.mic_test = MicTestOutcome::NoSound;
+                            }
+                            Err(status) => {
+                                wiz.mic_status = status.clone();
+                                wiz.mic_test = MicTestOutcome::Error(status);
+                            }
+                        }
+                        wizard_dirty = true;
+                    }
+                    WorkerEvent::PracticeStarted => {
+                        self.wizard.borrow_mut().practice = PracticeState::Listening {
+                            partial: String::new(),
+                        };
+                        wizard_dirty = true;
+                    }
+                    WorkerEvent::PracticePartial(partial) => {
+                        self.wizard.borrow_mut().practice = PracticeState::Listening { partial };
+                        wizard_dirty = true;
+                    }
+                    WorkerEvent::PracticeFinished(result) => {
+                        let next_state = match result {
+                            Ok(Some(transcript)) => {
+                                let outcome = run_practice_demo(&transcript);
+                                if outcome == StepOutcome::Completed(Verification::Verified) {
+                                    PracticeState::Succeeded { transcript }
+                                } else {
+                                    PracticeState::Unmatched { transcript }
+                                }
+                            }
+                            Ok(None) => PracticeState::Error(
+                                "No speech was heard. Hold Space or click Start listening, speak clearly, then release.".into(),
+                            ),
+                            Err(message) => PracticeState::Error(message),
+                        };
+                        self.wizard.borrow_mut().practice = next_state;
+                        wizard_dirty = true;
+                    }
+                }
+            }
+            if wizard_dirty {
+                self.render_wizard();
+            }
+        }
+    }
+
+    unsafe fn render_wizard(&self) {
+        unsafe {
+            let wiz = self.wizard.borrow();
+            let ui = &self.wizard_ui;
+            set_text(ui.badge, wiz.step.badge());
+            set_text(ui.heading, wiz.step.heading());
+            let body_height = if wiz.step == WizardStep::QuickGuide {
+                196
+            } else {
+                118
+            };
+            move_control(&ui.layout, ui.body, [24, 80, 512, body_height]);
+            set_text(ui.body, wiz.step.body());
+            set_text(ui.status, &wiz.status_text());
+            set_text(ui.next, wiz.step.next_button_label());
+
+            let _ = EnableWindow(ui.back, wiz.step.prev().is_some() && !wiz.is_busy());
+            let _ = EnableWindow(ui.next, !wiz.is_busy());
+            let _ = ShowWindow(
+                ui.skip,
+                if wiz.step == WizardStep::TryVoice {
+                    SW_HIDE
+                } else {
+                    SW_SHOW
+                },
+            );
+            let _ = EnableWindow(ui.skip, !wiz.is_busy());
+
+            if let Some(label) = wiz.primary_button_label() {
+                set_text(ui.primary, label);
+                let width = match wiz.step {
+                    WizardStep::VoiceModel => 256,
+                    WizardStep::MicCheck => 150,
+                    WizardStep::TryVoice => 150,
+                    WizardStep::QuickGuide => 150,
+                };
+                move_control(&ui.layout, ui.primary, [24, 206, width, 30]);
+                let _ = ShowWindow(ui.primary, SW_SHOW);
+                let _ = EnableWindow(ui.primary, wiz.primary_button_enabled());
+            } else {
+                let _ = ShowWindow(ui.primary, SW_HIDE);
+            }
+
+            if let Some(label) = wiz.secondary_button_label() {
+                set_text(ui.secondary, label);
+                let rect = match wiz.step {
+                    WizardStep::MicCheck => [184, 206, 112, 30],
+                    WizardStep::TryVoice => [184, 206, 196, 30],
+                    _ => [282, 206, 112, 30],
+                };
+                move_control(&ui.layout, ui.secondary, rect);
+                let _ = ShowWindow(ui.secondary, SW_SHOW);
+                let _ = EnableWindow(ui.secondary, !wiz.is_busy());
+            } else {
+                let _ = ShowWindow(ui.secondary, SW_HIDE);
+            }
+
+            if let Some(label) = wiz.settings_button_label() {
+                set_text(ui.settings_link, label);
+                move_control(&ui.layout, ui.settings_link, [306, 206, 152, 30]);
+                let _ = ShowWindow(ui.settings_link, SW_SHOW);
+                let _ = EnableWindow(ui.settings_link, true);
+            } else {
+                let _ = ShowWindow(ui.settings_link, SW_HIDE);
+            }
+
+            if let Some(percent) = wiz.progress_percent() {
+                let _ = ShowWindow(ui.progress, SW_SHOW);
+                SendMessageW(
+                    ui.progress,
+                    PBM_SETPOS,
+                    Some(WPARAM(usize::from(percent.min(100)))),
+                    None,
+                );
+            } else {
+                let _ = ShowWindow(ui.progress, SW_HIDE);
+            }
+        }
+    }
+}
+
+fn run_practice_demo(transcript: &str) -> StepOutcome {
+    let snapshot = Snapshot {
+        version: 1,
+        quality: TreeQuality::Usable,
+        elements: vec![
+            Element {
+                reference: ElementRef { snapshot: 1, id: 1 },
+                role: Role::Button,
+                name: "Save".into(),
+            },
+            Element {
+                reference: ElementRef { snapshot: 1, id: 2 },
+                role: Role::Button,
+                name: "Cancel".into(),
+            },
+        ],
+    };
+    let mut reader = FixtureUi::new(snapshot.clone(), []);
+    let mut events = FixtureUi::new(snapshot.clone(), []);
+    let mut actions = FixtureExecutor::new(snapshot, events.event_sink());
+    shell::execute_command(
+        &mut reader,
+        &mut events,
+        &mut actions,
+        transcript,
+        true,
+        None,
+        None,
+        Duration::from_millis(200),
+    )
+    .outcome
 }
 
 impl Drop for App {
     fn drop(&mut self) {
+        self.stop_active_audio();
         unsafe {
             let _ = Shell_NotifyIconW(NIM_DELETE, &self.tray);
             if self.hotkey {
@@ -728,12 +1429,32 @@ impl Drop for App {
             }
             let _ = DestroyWindow(self.command);
             let _ = DestroyWindow(self.settings);
+            let _ = DestroyWindow(self.wizard_ui.window);
         }
+    }
+}
+
+fn post_worker_event(hwnd_raw: usize) {
+    unsafe {
+        let _ = PostMessageW(
+            Some(HWND(hwnd_raw as *mut _)),
+            WORKER_EVENT,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    }
+}
+
+unsafe fn move_control(layout: &Layout, hwnd: HWND, rect: [i32; 4]) {
+    let [x, y, width, height] = rect.map(|value| layout.scale(value));
+    unsafe {
+        let _ = MoveWindow(hwnd, x, y, width, height, true);
     }
 }
 
 struct Fonts {
     body: HFONT,
+    subheading: HFONT,
     heading: HFONT,
 }
 
@@ -741,11 +1462,13 @@ impl Drop for Fonts {
     fn drop(&mut self) {
         unsafe {
             let _ = DeleteObject(self.body.into());
+            let _ = DeleteObject(self.subheading.into());
             let _ = DeleteObject(self.heading.into());
         }
     }
 }
 
+#[derive(Clone, Copy)]
 struct Layout {
     instance: HINSTANCE,
     dpi: i32,
@@ -756,10 +1479,10 @@ impl Layout {
         (value * self.dpi + 48) / 96
     }
 
-    unsafe fn window(&self, title: PCWSTR, height: i32) -> Result<HWND> {
+    unsafe fn window(&self, title: PCWSTR, width: i32, height: i32) -> Result<HWND> {
         unsafe {
             let mut frame = RECT {
-                right: self.scale(520),
+                right: self.scale(width),
                 bottom: self.scale(height),
                 ..Default::default()
             };
@@ -909,6 +1632,7 @@ unsafe extern "system" fn window_proc(
         match message {
             WM_CLOSE => {
                 let _ = ShowWindow(hwnd, SW_HIDE);
+                let _ = PostMessageW(Some(hwnd), CONTROL_EVENT, WPARAM(WINDOW_CLOSED), LPARAM(0));
             }
             WM_CTLCOLORSTATIC => {
                 let dc = HDC(wparam.0 as *mut _);
@@ -918,6 +1642,9 @@ unsafe extern "system" fn window_proc(
             }
             DM_GETDEFID if GetDlgItem(Some(hwnd), SAVE as i32).is_ok() => {
                 return LRESULT(((DC_HASDEFID as isize) << 16) | SAVE as isize);
+            }
+            DM_GETDEFID if GetDlgItem(Some(hwnd), WIZ_NEXT as i32).is_ok() => {
+                return LRESULT(((DC_HASDEFID as isize) << 16) | WIZ_NEXT as isize);
             }
             WM_COMMAND if (wparam.0 >> 16) == BN_CLICKED as usize => {
                 let _ = PostMessageW(
@@ -985,7 +1712,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn settings_advertises_save_as_its_default_button() -> Result<()> {
+    fn settings_and_wizard_advertise_their_default_buttons() -> Result<()> {
         unsafe {
             let instance = HINSTANCE(GetModuleHandleW(None)?.0);
             let class = WNDCLASSW {
@@ -996,23 +1723,38 @@ mod tests {
             };
             assert_ne!(RegisterClassW(&class), 0);
             let layout = Layout { instance, dpi: 96 };
-            let window = layout.window(w!("Zipline test"), 100)?;
-            let before = SendMessageW(window, DM_GETDEFID, None, None);
+            let settings = layout.window(w!("Zipline test settings"), 520, 100)?;
+            let before = SendMessageW(settings, DM_GETDEFID, None, None);
             layout.button(
-                window,
+                settings,
                 w!("Save preference"),
                 [8, 8, 130, 30],
                 SAVE,
                 HFONT::default(),
                 true,
             )?;
-            let after = SendMessageW(window, DM_GETDEFID, None, None);
-            DestroyWindow(window)?;
+            let after_settings = SendMessageW(settings, DM_GETDEFID, None, None);
+
+            let wizard = layout.window(w!("Zipline test wizard"), 560, 100)?;
+            layout.button(
+                wizard,
+                w!("&Next"),
+                [8, 8, 100, 30],
+                WIZ_NEXT,
+                HFONT::default(),
+                true,
+            )?;
+            let after_wizard = SendMessageW(wizard, DM_GETDEFID, None, None);
+
+            DestroyWindow(settings)?;
+            DestroyWindow(wizard)?;
             UnregisterClassW(CLASS, Some(instance))?;
 
             assert_eq!(before.0, 0);
-            assert_eq!(after.0 & 0xffff, SAVE as isize);
-            assert_eq!(after.0 >> 16, DC_HASDEFID as isize);
+            assert_eq!(after_settings.0 & 0xffff, SAVE as isize);
+            assert_eq!(after_settings.0 >> 16, DC_HASDEFID as isize);
+            assert_eq!(after_wizard.0 & 0xffff, WIZ_NEXT as isize);
+            assert_eq!(after_wizard.0 >> 16, DC_HASDEFID as isize);
             Ok(())
         }
     }
