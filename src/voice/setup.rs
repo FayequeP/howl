@@ -193,6 +193,21 @@ pub fn has_model_files(dir: &Path) -> bool {
 
 pub fn install_default_voice(
     root: &Path,
+    on_progress: impl FnMut(DownloadProgress),
+) -> Result<VoicePaths, SetupError> {
+    install_voice(root, false, on_progress)
+}
+
+pub fn reinstall_default_voice(
+    root: &Path,
+    on_progress: impl FnMut(DownloadProgress),
+) -> Result<VoicePaths, SetupError> {
+    install_voice(root, true, on_progress)
+}
+
+fn install_voice(
+    root: &Path,
+    force: bool,
     mut on_progress: impl FnMut(DownloadProgress),
 ) -> Result<VoicePaths, SetupError> {
     if !is_ascii_path(root) {
@@ -202,8 +217,8 @@ pub fn install_default_voice(
 
     let runtime_dir = root.join(VOSK_RUNTIME_DIR);
     let model_dir = root.join(VOSK_MODEL_DIR);
-    let need_runtime = !has_runtime_files(&runtime_dir);
-    let need_model = !has_model_files(&model_dir);
+    let need_runtime = force || !has_runtime_files(&runtime_dir);
+    let need_model = force || !has_model_files(&model_dir);
 
     if !need_runtime && !need_model {
         on_progress(DownloadProgress {
