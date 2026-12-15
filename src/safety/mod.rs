@@ -3,7 +3,7 @@ pub mod contract;
 use crate::{
     actions::contract::{ActionError, Operation},
     commands::{named_impact, normalize_name},
-    uia::contract::{Element, ElementRef, Snapshot, TreeQuality},
+    uia::contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
 };
 use contract::{Decision, Impact, Proposal, SafetyGate};
 use std::{
@@ -31,7 +31,10 @@ pub fn assess_resolved_target(
     };
 
     let mut named = named_impact(&element.name);
-    if named == Impact::Routine && only_confirms(&element.name) {
+    if named == Impact::Routine
+        && proposal.action.operation == Operation::Invoke
+        && only_confirms(&element.name)
+    {
         named = window_impact(snapshot, target);
     }
     proposal.impact = match (proposal.impact, named) {
@@ -43,7 +46,7 @@ pub fn assess_resolved_target(
     Ok((proposal, element))
 }
 
-/// A control whose name only agrees, such as OK, Yes or Continue, does whatever the
+/// A button whose name only agrees, such as OK, Yes or Continue, does whatever the
 /// window around it is asking about.
 fn only_confirms(name: &str) -> bool {
     const AGREEING: &[&str] = &[
@@ -72,8 +75,9 @@ fn only_confirms(name: &str) -> bool {
     AGREEING.contains(&words.join(" ").as_str())
 }
 
-/// The gravest impact named anywhere else in the window, or Pay when it shows an amount
-/// of money. A window that could not be read in full asks.
+/// The gravest impact named by the window's text (its title, labels and messages, not
+/// its other controls, which are separate actions), or Pay when that text shows an
+/// amount of money. A window that could not be read in full asks.
 fn window_impact(snapshot: &Snapshot, target: ElementRef) -> Impact {
     if snapshot.quality != TreeQuality::Usable {
         return Impact::Unknown;
@@ -94,7 +98,7 @@ fn window_impact(snapshot: &Snapshot, target: ElementRef) -> Impact {
     snapshot
         .elements
         .iter()
-        .filter(|element| element.reference != target)
+        .filter(|element| element.reference != target && element.role == Role::Other)
         .flat_map(|element| {
             std::iter::once(named_impact(&element.name))
                 .chain(shows_money(&element.name).then_some(Impact::Pay))
@@ -196,7 +200,7 @@ impl SafetyGate for AuditedPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{actions::contract::Action, uia::contract::Role};
+    use crate::actions::contract::Action;
 
     #[test]
     fn a_failed_audit_write_blocks_even_routine_actions() {
@@ -240,6 +244,10 @@ mod tests {
 
     /// The decision for clicking the element named `button` in `snapshot`.
     fn click(snapshot: &Snapshot, button: &str) -> Decision {
+        act(snapshot, button, Operation::Invoke)
+    }
+
+    fn act(snapshot: &Snapshot, button: &str, operation: Operation) -> Decision {
         let target = snapshot
             .elements
             .iter()
@@ -247,10 +255,7 @@ mod tests {
             .unwrap()
             .reference;
         let proposal = Proposal {
-            action: Action {
-                target,
-                operation: Operation::Invoke,
-            },
+            action: Action { target, operation },
             impact: Impact::Routine,
         };
         let (proposal, _) = assess_resolved_target(snapshot, proposal, false).unwrap();
@@ -293,6 +298,17 @@ mod tests {
             Decision::Confirm(Impact::Pay)
         );
 
+        let terms = dialog(
+            TreeQuality::Usable,
+            &[
+                (Role::Other, "Your card will be charged $4.99 today."),
+                (Role::Checkbox, "I agree"),
+                (Role::Button, "Agree"),
+            ],
+        );
+        assert_eq!(click(&terms, "Agree"), Decision::Confirm(Impact::Pay));
+        assert_eq!(act(&terms, "I agree", Operation::Toggle), Decision::Allow);
+
         let elevating = dialog(
             TreeQuality::Usable,
             &[
@@ -322,9 +338,11 @@ mod tests {
                 (Role::Button, "Save"),
                 (Role::Button, "Delete draft"),
                 (Role::Button, "Send"),
+                (Role::Button, "Next"),
             ],
         );
         assert_eq!(click(&form, "Save"), Decision::Allow);
+        assert_eq!(click(&form, "Next"), Decision::Allow);
         assert_eq!(click(&form, "Send"), Decision::Confirm(Impact::Send));
     }
 
