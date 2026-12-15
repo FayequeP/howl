@@ -20,7 +20,11 @@ use windows::Win32::{
     UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_SPACE},
 };
 
-use super::{PushToTalk, SpeechDecoder, contract::VoiceInput, streaming::MAX_SECONDS};
+use crate::commands::speech::is_dictation;
+
+use super::{
+    PhraseBiased, PushToTalk, SpeechDecoder, contract::VoiceInput, streaming::MAX_SECONDS,
+};
 pub use mic::Microphone;
 pub use sherpa::Zipformer;
 pub use vosk::Vosk;
@@ -29,13 +33,15 @@ const RELEASE_POLL_MS: u32 = 15;
 
 /// An offline recognizer for desktop callers without an interactive console.
 pub struct DesktopVoice {
-    voice: PushToTalk<Microphone, Vosk>,
+    voice: PushToTalk<Microphone, PhraseBiased<Vosk, Vosk>>,
     event: windows::Win32::Foundation::HANDLE,
 }
 
 impl DesktopVoice {
-    pub fn load(dll: &Path, model: &Path) -> Result<Self, Box<dyn Error>> {
-        let decoder = Vosk::load(dll, model)?;
+    /// Recognition prefers `phrases` and falls back to open vocabulary for other speech.
+    pub fn load(dll: &Path, model: &Path, phrases: &[String]) -> Result<Self, Box<dyn Error>> {
+        let open = Vosk::load(dll, model)?;
+        let decoder = PhraseBiased::new(open.with_phrases(phrases)?, open, is_dictation);
         let mic = Microphone::new()?;
         let event = mic.event();
         Ok(Self {
