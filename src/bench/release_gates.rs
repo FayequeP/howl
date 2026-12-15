@@ -2,8 +2,7 @@
 mod memory;
 
 use std::{
-    env, fs,
-    io::{self, Read},
+    env,
     path::Path,
     thread,
     time::{Duration, Instant},
@@ -25,8 +24,9 @@ use crate::{
     },
     verification::{EventVerifier, contract::Verification},
     voice::{
-        PcmCapture, PushToTalk, SAMPLE_RATE,
+        PushToTalk, SAMPLE_RATE,
         contract::{VoiceInput, VoiceUnavailable},
+        file::{PCM_CHUNK_SAMPLES as CHUNK_SAMPLES, PcmReplay, read_pcm},
         windows::Vosk,
     },
 };
@@ -34,8 +34,6 @@ use crate::{
 use self::memory::{Memory, process_memory};
 use super::runner::nearest_rank;
 
-const CHUNK_SAMPLES: usize = SAMPLE_RATE as usize / 10;
-const MAX_SAMPLES: usize = SAMPLE_RATE as usize * 30;
 const TARGET: ElementRef = ElementRef { snapshot: 1, id: 1 };
 
 #[derive(Serialize)]
@@ -206,7 +204,7 @@ pub fn run(config: Config<'_>) -> Result<Report, Box<dyn std::error::Error>> {
         );
     }
     let decoder = Vosk::load(config.dll, config.model)?;
-    let mut voice = PushToTalk::new(Replay::new(&pcm[..end]), decoder);
+    let mut voice = PushToTalk::new(PcmReplay::new(&pcm[..end]), decoder);
     let mut measure = || sample(&mut voice, end, config.last_spoken_sample);
     let failed_warmups = std::iter::repeat_with(&mut measure)
         .take(config.warmup_runs)
@@ -222,31 +220,6 @@ pub fn run(config: Config<'_>) -> Result<Report, Box<dyn std::error::Error>> {
     ))
 }
 
-fn read_pcm(path: &Path) -> io::Result<Vec<i16>> {
-    let max_bytes = MAX_SAMPLES * 2;
-    let mut bytes = Vec::new();
-    fs::File::open(path)?
-        .take((max_bytes + 1) as u64)
-        .read_to_end(&mut bytes)?;
-    if bytes.starts_with(b"RIFF")
-        || bytes.is_empty()
-        || bytes.len() > max_bytes
-        || !bytes.len().is_multiple_of(2)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "expected up to 30 s of headerless 16 kHz mono signed 16-bit little-endian PCM",
-        ));
-    }
-    Ok(bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .copied()
-        .map(i16::from_le_bytes)
-        .collect())
-}
-
 fn audio_time(samples: usize) -> Duration {
     Duration::from_nanos(samples as u64 * 1_000_000_000 / u64::from(SAMPLE_RATE))
 }
@@ -257,39 +230,8 @@ fn wait_until(deadline: Instant) {
     }
 }
 
-struct Replay<'a> {
-    pcm: &'a [i16],
-    offset: usize,
-}
-
-impl<'a> Replay<'a> {
-    fn new(pcm: &'a [i16]) -> Self {
-        Self { pcm, offset: 0 }
-    }
-}
-
-impl PcmCapture for Replay<'_> {
-    fn start(&mut self) -> Result<(), VoiceUnavailable> {
-        self.offset = 0;
-        Ok(())
-    }
-
-    fn read(&mut self) -> Result<Option<Vec<i16>>, VoiceUnavailable> {
-        let end = (self.offset + CHUNK_SAMPLES).min(self.pcm.len());
-        let chunk = &self.pcm[self.offset..end];
-        self.offset = end;
-        Ok((!chunk.is_empty()).then(|| chunk.to_vec()))
-    }
-
-    fn stop(&mut self) -> Result<(), VoiceUnavailable> {
-        Ok(())
-    }
-
-    fn discard(&mut self) {}
-}
-
 fn sample(
-    voice: &mut PushToTalk<Replay<'_>, Vosk>,
+    voice: &mut PushToTalk<PcmReplay<'_>, Vosk>,
     end_sample: usize,
     last_spoken_sample: usize,
 ) -> Sample {

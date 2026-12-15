@@ -404,6 +404,73 @@ fn malformed_zipformer_assets_fail_before_loading_the_runtime() {
 }
 
 #[test]
+fn voice_file_requires_voice_configuration_and_rejects_text_commands() {
+    let dir = TestDirectory::new("voice-file-options");
+    for (args, error) in [
+        (
+            &["--voice-file", "clip.pcm"][..],
+            "--voice-file requires --voice",
+        ),
+        (
+            &[
+                "--voice",
+                "libvosk.dll",
+                "model",
+                "--voice-file",
+                "clip.pcm",
+                "click",
+                "save",
+            ][..],
+            "cannot combine --voice with a text command",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_zipline"))
+            .args(args)
+            .current_dir(&dir.0)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains(error), "{stderr}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn voice_file_rejects_invalid_recordings_without_opening_the_microphone() {
+    let dir = TestDirectory::new("voice-file-format");
+    let audio = dir.0.join("clip.pcm");
+    for data in [
+        Vec::new(),
+        vec![0],
+        b"RIFF\0\0\0\0WAVE".to_vec(),
+        vec![0; 16_000 * 2 * 30 + 2],
+    ] {
+        fs::write(&audio, data).unwrap();
+        for (flag, dll) in [
+            ("--voice", "libvosk.dll"),
+            ("--voice-sherpa", "sherpa-onnx-c-api.dll"),
+        ] {
+            let output = Command::new(env!("CARGO_BIN_EXE_zipline"))
+                .args([flag, dll, "model", "--voice-file"])
+                .arg(&audio)
+                .current_dir(&dir.0)
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty());
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(
+                stderr.contains("expected up to 30 s of headerless 16 kHz mono"),
+                "{stderr}"
+            );
+        }
+        assert_eq!(fs::read(dir.0.join("zipline-audit.log")).unwrap(), b"");
+    }
+}
+
+#[test]
 fn unrelated_event_does_not_verify_the_action() {
     let snapshot = save_snapshot();
     let mut events = FixtureUi::new(snapshot.clone(), []);

@@ -42,6 +42,7 @@ pub enum RunMode {
         backend: VoiceBackend,
         dll: PathBuf,
         model: PathBuf,
+        file: Option<PathBuf>,
     },
 }
 
@@ -109,6 +110,7 @@ Target options:
   --pid <PID>                             Bind desktop UIA target to a process ID
 
 Runtime options:
+  --voice-file <PCM>                     Decode 16 kHz mono s16le once (with --voice or --voice-sherpa)
   --audit-log <PATH>                      Safety audit log path (default: zipline-audit.log)
   --skills <PATH>                         Skills store file path (default: zipline-skills.txt)
   --timeout-ms <MS>                       Verification timeout in ms (default: 2000)
@@ -157,6 +159,7 @@ where
     let mut brain_spec: Option<String> = None;
     let mut brain_addr: Option<SocketAddr> = None;
     let mut voice = None;
+    let mut voice_file = None;
     let mut positional: Vec<String> = Vec::new();
     let mut after_double_dash = false;
 
@@ -265,6 +268,9 @@ where
                 i += 3;
                 voice = Some((backend, dll, model));
             }
+            "--voice-file" => {
+                voice_file = Some(PathBuf::from(next_value(&items, &mut i, "--voice-file")?));
+            }
             other if other.starts_with('-') && !is_negative_integer(other) => {
                 return Err(format!("unknown flag: {other} (use --help for usage)"));
             }
@@ -317,6 +323,12 @@ where
         }
     };
 
+    if voice_file.is_some() && voice.is_none() {
+        return Err(
+            "--voice-file requires --voice or --voice-sherpa with runtime and model paths".into(),
+        );
+    }
+
     let mode = if let Some((backend, dll, model)) = voice {
         if !positional.is_empty() {
             return Err(format!(
@@ -328,6 +340,7 @@ where
             backend,
             dll,
             model,
+            file: voice_file,
         }
     } else if positional.is_empty() {
         RunMode::Interactive

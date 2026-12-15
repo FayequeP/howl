@@ -101,6 +101,20 @@ the fallback is off by default. The app's separate, opt-in `--brain` provider
 can be used on unmatched clauses; a remote provider receives redacted text
 and element names, never audio.
 
+### Audio file (no microphone)
+
+Add `--voice-file` to either console recognizer. Use up to 30 seconds of
+headerless 16 kHz mono signed 16-bit little-endian PCM. For example:
+
+```powershell
+ffmpeg -i .\click-save.wav -ar 16000 -ac 1 -c:a pcm_s16le -f s16le .\click-save.pcm
+& "$env:LOCALAPPDATA\Programs\Zipline\zipline.exe" --voice "C:\vosk\libvosk.dll" "C:\vosk\vosk-model-small-en-us-0.15" --voice-file .\click-save.pcm
+```
+
+The file is decoded locally without opening the microphone. The transcript
+uses the same speech resolver and safety checks as console push-to-talk.
+Actions that require confirmation do not run.
+
 ## CPU benchmark
 
 Windows Server 2022, Intel Xeon Platinum 8559C, CPU only. We fed the same
