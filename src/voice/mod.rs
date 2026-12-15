@@ -5,7 +5,9 @@ mod streaming;
 pub mod windows;
 
 use contract::{VoiceInput, VoiceUnavailable};
-pub use streaming::{DecodeUpdate, PcmCapture, PushToTalk, SAMPLE_RATE, SpeechDecoder};
+pub use streaming::{
+    DecodeUpdate, PcmCapture, PhraseBiased, PushToTalk, SAMPLE_RATE, SpeechDecoder, UNKNOWN_WORD,
+};
 
 pub struct NoVoice;
 

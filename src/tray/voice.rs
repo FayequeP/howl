@@ -17,7 +17,7 @@ use crate::{push_to_talk::Event, shell};
 
 pub(super) struct Update {
     pub event: Event,
-    pub detail: Option<&'static str>,
+    pub detail: Option<String>,
 }
 
 pub(super) struct Worker {
@@ -76,7 +76,7 @@ fn load() -> Option<DesktopVoice> {
         env::var_os("VOSK_DLL").map(PathBuf::from),
         env::var_os("VOSK_MODEL").map(PathBuf::from),
     )?;
-    DesktopVoice::load(&dll, &model).ok()
+    DesktopVoice::load(&dll, &model, &shell::demo_vocabulary()).ok()
 }
 
 fn shortcut_held() -> bool {
@@ -105,21 +105,21 @@ fn work(requests: Receiver<()>, updates: Sender<Update>, stopping: &AtomicBool) 
             ) {
                 Ok(Some(text)) if !stopping.load(Ordering::Relaxed) => {
                     let outcome = shell::run_demo(&text, |_| false);
-                    (Some(outcome), shell::voice_status(outcome))
+                    (Some(outcome), shell::voice_status(&text, outcome))
                 }
                 Ok(_) => (
                     None,
-                    "No speech captured. Hold the shortcut until you finish speaking.",
+                    "No speech captured. Hold the shortcut until you finish speaking.".into(),
                 ),
                 Err(_) => (
                     None,
-                    "Could not capture speech. Check your microphone or type instead.",
+                    "Could not capture speech. Check your microphone or type instead.".into(),
                 ),
             }
         } else {
             (
                 None,
-                "Offline voice isn't set up. See the README or type instead.",
+                "Offline voice isn't set up. See the README or type instead.".into(),
             )
         };
         if post(Event::Finished(outcome), Some(detail)).is_err() {

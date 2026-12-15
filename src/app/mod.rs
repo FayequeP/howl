@@ -200,9 +200,13 @@ fn listen_for_voice(
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
     use crate::commands::{
         contract::{CommandResolver, Resolution},
-        speech::{SpeechResolver, next_clause},
+        speech::{SpeechResolver, is_dictation, next_clause},
+        vocabulary,
     };
-    use crate::voice::windows::{Vosk, Zipformer, listen_once};
+    use crate::voice::{
+        PhraseBiased,
+        windows::{Vosk, Zipformer, listen_once},
+    };
     let resolver = SpeechResolver::default();
     let on_partial = |partial: &str| {
         let (clause, _) = next_clause(partial, snapshot);
@@ -210,10 +214,25 @@ fn listen_for_voice(
             io.eprintln("Planning a possible command; awaiting final transcript.");
         }
     };
-    match backend {
-        VoiceBackend::Vosk => listen_once(|| Vosk::load(dll, model), on_partial),
+    let heard = match backend {
+        VoiceBackend::Vosk => listen_once(
+            || {
+                let open = Vosk::load(dll, model)?;
+                Ok(PhraseBiased::new(
+                    open.with_phrases(&vocabulary(snapshot))?,
+                    open,
+                    is_dictation,
+                ))
+            },
+            on_partial,
+        ),
         VoiceBackend::Zipformer => listen_once(|| Zipformer::load(dll, model), on_partial),
+    }?;
+    match &heard {
+        Some(command) => io.eprintln(&format!("Heard: “{command}”")),
+        None => io.eprintln("Heard nothing; no command ran."),
     }
+    Ok(heard)
 }
 
 #[cfg(not(windows))]

@@ -167,7 +167,7 @@ impl App {
                 heading: layout.font(27, FW_SEMIBOLD.0 as i32),
             };
             let (command, settings) = (
-                layout.window(COMMAND_TITLE, 224)?,
+                layout.window(COMMAND_TITLE, 246)?,
                 layout.window(w!("Zipline · Provider settings"), 270)?,
             );
             let hotkey = RegisterHotKey(
@@ -215,17 +215,17 @@ impl App {
                 fonts.body,
                 true,
             )?;
-            let result = layout.label(command, w!("Ready."), [24, 161, 472, 24], fonts.body)?;
+            let result = layout.label(command, w!("Ready."), [24, 157, 472, 46], fonts.body)?;
             let shortcut = if hotkey {
                 w!("Hold Ctrl+Alt+Space to talk.")
             } else {
                 w!("Shortcut unavailable. Use the tray menu.")
             };
-            layout.label(command, shortcut, [24, 196, 355, 21], fonts.body)?;
+            layout.label(command, shortcut, [24, 218, 355, 21], fonts.body)?;
             layout.button(
                 command,
                 w!("&Provider settings"),
-                [365, 189, 131, 28],
+                [365, 211, 131, 28],
                 SETTINGS,
                 fonts.body,
                 false,
@@ -417,7 +417,7 @@ impl App {
                 Ok(update) => {
                     if self.voice_status.update(update.event) {
                         if let Some(detail) = update.detail {
-                            unsafe { set_text(self.result, detail) };
+                            unsafe { set_text(self.result, &detail) };
                         }
                         self.render_voice_status();
                         let duration = match self.voice_status {
@@ -579,7 +579,9 @@ impl App {
                 return;
             }
             let outcome = shell::run_demo(&command, |prompt| confirm(self.command, prompt));
-            set_text(self.result, shell::step_status(outcome));
+            set_text(self.result, &shell::step_status(&command, outcome));
+            let _ = SetFocus(Some(self.input));
+            SendMessageW(self.input, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
         }
     }
 }

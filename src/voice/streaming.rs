@@ -3,6 +3,8 @@ use super::contract::{VoiceInput, VoiceUnavailable};
 pub const SAMPLE_RATE: u32 = 16_000;
 pub(super) const MAX_SECONDS: u64 = 30;
 const MAX_SAMPLES: usize = SAMPLE_RATE as usize * MAX_SECONDS as usize;
+/// What a phrase-limited recognizer reports for speech outside its phrases.
+pub const UNKNOWN_WORD: &str = "[unk]";
 
 /// Mono, signed 16-bit PCM at 16 kHz. Stopping capture leaves its queued tail
 /// available to read; discarding releases the device and forgets queued audio.
@@ -23,6 +25,86 @@ pub trait SpeechDecoder {
     fn accept(&mut self, pcm: &[i16]) -> Result<DecodeUpdate, VoiceUnavailable>;
     fn finish(&mut self) -> Result<String, VoiceUnavailable>;
     fn discard(&mut self);
+}
+
+/// Decodes the same audio with a phrase-limited recognizer and an open-vocabulary one.
+/// Short commands come from the limited reading, which cannot drift to similar-sounding
+/// words. Dictation (as judged by `dictation`) and anything the limited reading could
+/// not place come from the open reading, so free text is never forced into those words.
+pub struct PhraseBiased<P, O> {
+    phrases: P,
+    open: O,
+    dictation: fn(&str) -> bool,
+    phrase_text: String,
+    open_text: String,
+}
+
+impl<P: SpeechDecoder, O: SpeechDecoder> PhraseBiased<P, O> {
+    pub fn new(phrases: P, open: O, dictation: fn(&str) -> bool) -> Self {
+        Self {
+            phrases,
+            open,
+            dictation,
+            phrase_text: String::new(),
+            open_text: String::new(),
+        }
+    }
+}
+
+impl<P: SpeechDecoder, O: SpeechDecoder> SpeechDecoder for PhraseBiased<P, O> {
+    fn start(&mut self) -> Result<(), VoiceUnavailable> {
+        self.phrase_text.clear();
+        self.open_text.clear();
+        let result = self.phrases.start().and_then(|()| self.open.start());
+        if result.is_err() {
+            self.discard();
+        }
+        result
+    }
+
+    fn accept(&mut self, pcm: &[i16]) -> Result<DecodeUpdate, VoiceUnavailable> {
+        let partial = match self.phrases.accept(pcm)? {
+            DecodeUpdate::Partial(text) => text,
+            DecodeUpdate::Segment(text) => {
+                append_text(&mut self.phrase_text, &text);
+                String::new()
+            }
+        };
+        if let DecodeUpdate::Segment(text) = self.open.accept(pcm)? {
+            append_text(&mut self.open_text, &text);
+        }
+        let mut hypothesis = self.phrase_text.clone();
+        append_text(&mut hypothesis, &partial);
+        Ok(DecodeUpdate::Partial(known_words(&hypothesis)))
+    }
+
+    fn finish(&mut self) -> Result<String, VoiceUnavailable> {
+        append_text(&mut self.phrase_text, &self.phrases.finish()?);
+        append_text(&mut self.open_text, &self.open.finish()?);
+        let placed = self.phrase_text.split_whitespace().next().is_some()
+            && !self
+                .phrase_text
+                .split_whitespace()
+                .any(|word| word == UNKNOWN_WORD)
+            && !(self.dictation)(&self.phrase_text);
+        Ok(if placed {
+            std::mem::take(&mut self.phrase_text)
+        } else {
+            std::mem::take(&mut self.open_text)
+        })
+    }
+
+    fn discard(&mut self) {
+        self.phrases.discard();
+        self.open.discard();
+    }
+}
+
+fn known_words(text: &str) -> String {
+    text.split_whitespace()
+        .filter(|word| *word != UNKNOWN_WORD)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[derive(Default)]
