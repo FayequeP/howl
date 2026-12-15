@@ -178,7 +178,7 @@ $form.Controls.Add($notes)
 "#;
 
 #[test]
-fn a_password_fields_value_is_blank_and_other_values_are_read() {
+fn password_fields_are_never_read_or_typed_into() {
     let _session = one_session();
     let window = TestWindow(
         Command::new("powershell.exe")
@@ -194,7 +194,7 @@ fn a_password_fields_value_is_blank_and_other_values_are_read() {
             .expect("launch a native Windows Forms password fixture"),
     );
     let deadline = Instant::now() + Duration::from_secs(15);
-    let (mut reader, _events, _executor) = loop {
+    let (mut reader, _events, mut executor) = loop {
         match NativeUi::for_process(window.0.id()) {
             Ok(adapters) => break adapters,
             Err(error) if Instant::now() >= deadline => {
@@ -217,4 +217,27 @@ fn a_password_fields_value_is_blank_and_other_values_are_read() {
         Some("visible notes")
     );
     assert_eq!(reader.value(field("Zipline secret")).as_deref(), Some(""));
+
+    let set = |target| Action {
+        target,
+        operation: Operation::SetValue("typed by zipline".into()),
+    };
+    assert_eq!(
+        executor.execute(&set(field("Zipline secret")), Route::BackgroundOnly),
+        Err(ActionError::Unavailable)
+    );
+    assert_eq!(
+        executor.take_password_refusal(),
+        Some(zipline::safety::secret_field::PasswordRefused)
+    );
+    assert!(
+        executor
+            .execute(&set(field("Zipline notes")), Route::BackgroundOnly)
+            .is_ok()
+    );
+    assert_eq!(executor.take_password_refusal(), None);
+    assert_eq!(
+        reader.value(field("Zipline notes")).as_deref(),
+        Some("typed by zipline")
+    );
 }

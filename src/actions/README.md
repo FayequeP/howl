@@ -137,6 +137,18 @@ retried: `GestureReport::verification` is then `Unknown` (not confirmed).
   target (or its menu popup, for a menu item).
 - The grammar wording is in `commands::gestures`.
 
+## Password fields
+
+- `NativeExecutor` runs every element action through `safety::secret_field::PasswordGuard`
+  with UI Automation `IsPassword` as the probe: setting or appending a value in a password
+  field, or a field whose kind cannot be read, fails as `Unavailable`, and
+  `take_password_refusal` says why. Value evidence is never prepared for a password field.
+- A key press that types or pastes (`check_chord_into_focus`) into a focused password
+  field, or a focused control whose kind cannot be read, fails as
+  `DesktopError::PasswordField` before any key is sent.
+- `UiReader::value` blanks a password field's value without reading it, for any table of
+  controls shown to a planner or model.
+
 ## Not covered yet
 
 Submenus, drags between windows, and dispatch of gestures from the session and tray

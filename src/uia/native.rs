@@ -996,6 +996,35 @@ impl Session {
 
 const MAX_MENU_ITEMS: i32 = 512;
 
+/// Reads which control has keyboard focus, on whatever thread it was made on.
+pub(crate) struct FocusReader {
+    automation: IUIAutomation,
+    _apartment: Option<Apartment>,
+}
+
+impl FocusReader {
+    pub(crate) fn new() -> Option<Self> {
+        let apartment = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
+            .is_ok()
+            .then_some(Apartment);
+        let automation: IUIAutomation =
+            unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) }.ok()?;
+        let timeouts = automation.cast::<IUIAutomation2>().ok()?;
+        unsafe {
+            timeouts.SetConnectionTimeout(200).ok()?;
+            timeouts.SetTransactionTimeout(200).ok()?;
+        }
+        Some(Self {
+            automation,
+            _apartment: apartment,
+        })
+    }
+
+    pub(crate) fn focused(&self) -> Option<IUIAutomationElement> {
+        unsafe { self.automation.GetFocusedElement() }.ok()
+    }
+}
+
 /// The visible top-level windows of a process, tooltips excluded, in z-order.
 fn process_windows(pid: u32) -> Vec<isize> {
     let mut windows = Vec::new();
