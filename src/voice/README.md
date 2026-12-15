@@ -25,11 +25,11 @@ full directory path. Set `VOSK_DLL` to the full path of a trusted
 only its own path. Set the variables before starting Zipline Tray; if it's
 already running, quit it from the tray menu and restart it.
 
-Once voice is installed, start Zipline Tray and hold **Ctrl+Alt+Space** (or
-open the command bar and click **Speak**). The model loads on first use; wait
-for **Listening** before speaking, then release the shortcut. Subsequent holds
-reuse the loaded model until you quit Zipline. Without a working model or
-microphone, type commands directly in the command bar.
+Once voice is installed, start Zipline Tray and hold **Ctrl+Alt+Space**. The
+model loads on first use; wait for **Listening** before speaking, then release
+the shortcut. Subsequent holds reuse the loaded model until you quit Zipline.
+If voice or your microphone isn't working, choose **Setup guide & voice...**
+from the tray menu to repair it.
 
 ## Console demo
 

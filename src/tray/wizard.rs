@@ -76,13 +76,13 @@ impl WizardStep {
                 "We check that Windows sees your microphone and that it picks up your voice clearly."
             ),
             Self::QuickGuide => concat!(
-                "1. Talk anytime: hold Ctrl+Alt+Space to speak, or click the Zipline icon in your taskbar to open the command bar.\r\n\r\n",
-                "2. Speak or type: click Speak (or Start listening in practice), say a command like \"click save\", then stop. Typing always works too.\r\n\r\n",
+                "1. Talk anytime: hold Ctrl+Alt+Space from any app to speak, without switching windows.\r\n\r\n",
+                "2. Say a command: wait for Listening, say a command like \"click save\", then release the shortcut.\r\n\r\n",
                 "3. Stay in control: safe actions run right away. Risky actions (Delete, Send, Pay) always ask first. Admin prompts are blocked."
             ),
             Self::TryVoice => concat!(
                 "Practice safely — this uses Zipline's built-in simulation and will not change anything on your desktop.\r\n\r\n",
-                "Click Start listening (or hold Space), say \"click save\", then click Stop && run (or release Space)."
+                "Click Start listening, say \"click save\", then click Stop && run."
             ),
         }
     }
@@ -197,8 +197,7 @@ impl WizardState {
         match self.step {
             WizardStep::VoiceModel => None,
             WizardStep::MicCheck => Some("&Check again"),
-            WizardStep::QuickGuide => None,
-            WizardStep::TryVoice => Some("&Try typing \"click save\""),
+            WizardStep::QuickGuide | WizardStep::TryVoice => None,
         }
     }
 
@@ -240,10 +239,10 @@ impl WizardState {
                         "Ready: offline voice engine and English speech model are installed. Click Next to check your microphone.".into()
                     }
                     VoiceInstallStatus::NotInstalled => {
-                        "Not installed yet. Click Download for free offline voice, or click Next to skip and use typing.".into()
+                        "Not installed yet. Click Download for free offline voice.".into()
                     }
                     VoiceInstallStatus::Incomplete(reason) => {
-                        format!("{reason} Or click Next to skip for now.")
+                        format!("{reason} Click Download to repair it.")
                     }
                     VoiceInstallStatus::NonAsciiPath(path) => {
                         let err = SetupError::NonAsciiPath(path.clone());
@@ -285,10 +284,10 @@ impl WizardState {
             WizardStep::TryVoice => match &self.practice {
                 PracticeState::Idle => {
                     if !self.voice_ready() {
-                        "Offline voice model is not installed yet. Go Back to Step 1 to download it, or try typing \"click save\" below.".into()
+                        "Offline voice model is not installed yet. Go Back to Step 1 to download it before practicing.".into()
                     } else if !self.mic_status.is_ready() {
                         format!(
-                            "{} Go Back to Step 2 to fix it, or try typing \"click save\" below.",
+                            "{} Go Back to Step 2 to fix your microphone before practicing.",
                             self.mic_status.summary()
                         )
                     } else {
@@ -307,7 +306,7 @@ impl WizardState {
                     }
                 }
                 PracticeState::Succeeded { transcript } => {
-                    format!("Heard \"{transcript}\" -> Verified! You're ready to use Zipline. Click Finish to open the command bar.")
+                    format!("Heard \"{transcript}\" -> Verified! You're ready to use Zipline. Click Finish, then hold Ctrl+Alt+Space anytime to talk.")
                 }
                 PracticeState::Unmatched { transcript } => {
                     format!("Heard \"{transcript}\", which did not match a demo button. Try saying \"click save\" clearly.")
@@ -458,6 +457,40 @@ mod tests {
         state.voice_status = ready_voice;
         assert!(state.primary_button_enabled());
         assert!(state.status_text().contains("Ready to listen"));
+        assert_eq!(state.secondary_button_label(), None);
+    }
+
+    #[test]
+    fn wizard_is_strictly_voice_only_with_no_typing_or_fallback_copy() {
+        let mut state = WizardState::new(VoiceInstallStatus::NotInstalled, MicStatus::NoMicrophone);
+        for step in [
+            WizardStep::VoiceModel,
+            WizardStep::MicCheck,
+            WizardStep::QuickGuide,
+            WizardStep::TryVoice,
+        ] {
+            state.step = step;
+            for text in [
+                step.heading().to_lowercase(),
+                step.body().to_lowercase(),
+                state.status_text().to_lowercase(),
+                state
+                    .primary_button_label()
+                    .unwrap_or_default()
+                    .to_lowercase(),
+                state
+                    .secondary_button_label()
+                    .unwrap_or_default()
+                    .to_lowercase(),
+            ] {
+                assert!(!text.contains("type"), "unexpected 'type' in {text:?}");
+                assert!(!text.contains("typing"), "unexpected 'typing' in {text:?}");
+                assert!(
+                    !text.contains("fallback"),
+                    "unexpected 'fallback' in {text:?}"
+                );
+            }
+        }
     }
 
     #[test]
