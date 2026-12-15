@@ -22,7 +22,7 @@ use windows::{
                 CoUninitialize, SAFEARRAY,
             },
             Ole::{SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound},
-            Variant::{VARIANT, VT_ARRAY, VT_I4, VariantClear},
+            Variant::{VARIANT, VT_ARRAY, VT_BSTR, VT_I4, VariantClear},
         },
         UI::{
             Accessibility::*,
@@ -39,6 +39,13 @@ const MAX_ELEMENTS: i32 = 8_192;
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 type RuntimeId = Vec<i32>;
 type EventIndex = Arc<Mutex<HashMap<RuntimeId, ElementRef>>>;
+type InputWatch = Arc<Mutex<Option<InputEvidence>>>;
+
+struct InputEvidence {
+    expected: UiEvent,
+    value: Option<Vec<u16>>,
+    send: SyncSender<()>,
+}
 
 /// A UI Automation reader scoped to one top-level window. Create and use it
 /// on a non-UI thread initialized as MTA (or not yet initialized for COM).
@@ -58,6 +65,7 @@ pub(crate) struct Session {
     pub(crate) window: HWND,
     cache: IUIAutomationCacheRequest,
     index: EventIndex,
+    input: InputWatch,
     elements: RefCell<(u64, Vec<IUIAutomationElement>)>,
     _apartment: Apartment,
 }
@@ -127,6 +135,7 @@ impl NativeUi {
             window,
             cache,
             index: index.clone(),
+            input: InputWatch::default(),
             elements: RefCell::default(),
             _apartment: apartment,
         });
@@ -134,6 +143,7 @@ impl NativeUi {
         shared.subscribe(Events {
             send,
             index: index.clone(),
+            input: shared.input.clone(),
         })?;
         Ok((
             Self {
@@ -164,9 +174,26 @@ const PROPERTIES: [UIA_PROPERTY_ID; 5] = [
 ];
 
 impl Session {
+    pub(crate) fn watch_input(&self, expected: UiEvent, value: Option<Vec<u16>>) -> Receiver<()> {
+        let (send, receive) = mpsc::sync_channel(1);
+        *self.input.lock().unwrap() = Some(InputEvidence {
+            expected,
+            value,
+            send,
+        });
+        receive
+    }
+
+    pub(crate) fn stop_watching_input(&self) {
+        self.input.lock().unwrap().take();
+    }
+
     fn subscribe(&self, events: Events) -> Result<()> {
         let event_cache = unsafe { self.automation.CreateCacheRequest()? };
-        unsafe { event_cache.AddProperty(UIA_RuntimeIdPropertyId)? };
+        unsafe {
+            event_cache.AddProperty(UIA_RuntimeIdPropertyId)?;
+            event_cache.AddProperty(UIA_ValueValuePropertyId)?;
+        }
         let invoke: IUIAutomationEventHandler = events.into();
         let property = invoke.cast::<IUIAutomationPropertyChangedEventHandler>()?;
         let structure = invoke.cast::<IUIAutomationStructureChangedEventHandler>()?;
@@ -338,24 +365,48 @@ fn read_runtime_id(array: *const SAFEARRAY) -> Result<RuntimeId> {
 struct Events {
     send: SyncSender<UiEvent>,
     index: EventIndex,
+    input: InputWatch,
 }
 
 impl Events {
-    fn emit(&self, sender: Ref<IUIAutomationElement>, kind: ChangeKind) {
-        let Some(id) = sender
-            .as_ref()
-            .and_then(|sender| cached_runtime_id(sender).ok())
-        else {
+    fn emit(&self, sender: Ref<IUIAutomationElement>, kind: ChangeKind, value: Option<&[u16]>) {
+        let Some(sender) = sender.as_ref() else {
+            return;
+        };
+        let Ok(id) = cached_runtime_id(sender) else {
             return;
         };
         let Ok(index) = self.index.lock() else { return };
         if let Some(source) = index.get(&id) {
-            let _ = self.send.try_send(UiEvent {
+            let event = UiEvent {
                 source: *source,
                 kind,
-            });
+            };
+            let _ = self.send.try_send(event);
+            if let Ok(watch) = self.input.lock()
+                && let Some(watch) = &*watch
+                && watch.expected == event
+                && watch.value.as_deref().is_none_or(|expected| {
+                    value == Some(expected)
+                        || (value.is_none() && cached_value_matches(sender, expected))
+                })
+            {
+                let _ = watch.send.try_send(());
+            }
         }
     }
+}
+
+fn cached_value_matches(sender: &IUIAutomationElement, expected: &[u16]) -> bool {
+    let Ok(mut value) = (unsafe { sender.GetCachedPropertyValue(UIA_ValueValuePropertyId) }) else {
+        return false;
+    };
+    let stored = unsafe { &*value.Anonymous.Anonymous };
+    let matches = stored.vt == VT_BSTR && unsafe { &stored.Anonymous.bstrVal[..] } == expected;
+    unsafe {
+        let _ = VariantClear(&mut value);
+    }
+    matches
 }
 
 #[allow(non_snake_case)]
@@ -373,7 +424,7 @@ impl IUIAutomationEventHandler_Impl for Events_Impl {
             | UIA_SelectionItem_ElementAddedToSelectionEventId => ChangeKind::SelectionChanged,
             _ => return Ok(()),
         };
-        self.emit(sender, kind);
+        self.emit(sender, kind, None);
         Ok(())
     }
 }
@@ -384,7 +435,7 @@ impl IUIAutomationPropertyChangedEventHandler_Impl for Events_Impl {
         &self,
         sender: Ref<IUIAutomationElement>,
         property: UIA_PROPERTY_ID,
-        _: &VARIANT,
+        new_value: &VARIANT,
     ) -> Result<()> {
         #[allow(non_upper_case_globals)]
         let kind = match property {
@@ -395,7 +446,10 @@ impl IUIAutomationPropertyChangedEventHandler_Impl for Events_Impl {
             | UIA_ScrollHorizontalScrollPercentPropertyId => ChangeKind::Scrolled,
             _ => return Ok(()),
         };
-        self.emit(sender, kind);
+        let stored = unsafe { &*new_value.Anonymous.Anonymous };
+        let value = (kind == ChangeKind::ValueChanged && stored.vt == VT_BSTR)
+            .then(|| unsafe { &stored.Anonymous.bstrVal[..] });
+        self.emit(sender, kind, value);
         Ok(())
     }
 }
@@ -408,7 +462,7 @@ impl IUIAutomationStructureChangedEventHandler_Impl for Events_Impl {
         _: StructureChangeType,
         _: *const SAFEARRAY,
     ) -> Result<()> {
-        self.emit(sender, ChangeKind::StructureChanged);
+        self.emit(sender, ChangeKind::StructureChanged, None);
         Ok(())
     }
 }
@@ -416,7 +470,7 @@ impl IUIAutomationStructureChangedEventHandler_Impl for Events_Impl {
 #[allow(non_snake_case)]
 impl IUIAutomationFocusChangedEventHandler_Impl for Events_Impl {
     fn HandleFocusChangedEvent(&self, sender: Ref<IUIAutomationElement>) -> Result<()> {
-        self.emit(sender, ChangeKind::FocusChanged);
+        self.emit(sender, ChangeKind::FocusChanged, None);
         Ok(())
     }
 }
