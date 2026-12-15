@@ -1,0 +1,547 @@
+//! Guide mode: "where is X" and "show me where X is" find a control and say where it
+//! is without acting on it. Parsing and locating are read-only; nothing here can
+//! build an action.
+
+use super::{
+    MatchMode, SENTENCE_END, Targets, find_matches, normalize_name, same_name,
+    speech::{clean_start, trim_politeness},
+    strip_prefix_ci, strip_target, target_words,
+};
+use crate::uia::contract::{Element, Role, Snapshot, TreeQuality};
+
+/// Words guide phrasing adds to the command vocabulary.
+pub(super) const GUIDE_WORDS: &[&str] = &[
+    "where", "is", "are", "show", "find", "point", "at", "i", "do", "it", "that", "menu",
+    "located", "yes",
+];
+
+const PREFIXES: &[&str] = &[
+    "show me where ",
+    "where can i find ",
+    "where do i find ",
+    "where is ",
+    "where's ",
+    "where are ",
+    "point me to ",
+    "point to ",
+    "point at ",
+];
+
+const OPEN_SUFFIXES: &[&str] = &[
+    " and open it",
+    " then open it",
+    " and open the menu",
+    " and open that menu",
+    " open it",
+];
+
+const OPEN_REPLIES: &[&str] = &[
+    "open it",
+    "open that",
+    "open the menu",
+    "open that menu",
+    "yes open it",
+    "ok open it",
+    "okay open it",
+];
+
+/// Where common commands live in a standard Windows menu bar. Menu items are not in
+/// the accessibility tree until their menu opens, so this is how a closed item is found.
+const STANDARD_MENUS: &[(&str, &[&str])] = &[
+    (
+        "file",
+        &[
+            "new",
+            "new tab",
+            "new window",
+            "open",
+            "open recent",
+            "save",
+            "save as",
+            "save all",
+            "page setup",
+            "print",
+            "print preview",
+            "export",
+            "close tab",
+            "close window",
+            "exit",
+        ],
+    ),
+    (
+        "edit",
+        &[
+            "undo",
+            "redo",
+            "cut",
+            "copy",
+            "paste",
+            "find",
+            "find next",
+            "find previous",
+            "replace",
+            "go to",
+            "select all",
+            "time/date",
+        ],
+    ),
+    (
+        "view",
+        &[
+            "zoom",
+            "zoom in",
+            "zoom out",
+            "restore default zoom",
+            "status bar",
+            "word wrap",
+            "full screen",
+        ],
+    ),
+    ("format", &["font"]),
+    ("tools", &["options"]),
+    (
+        "help",
+        &["about", "view help", "help topics", "send feedback"],
+    ),
+];
+
+const ALL_ROLES: &[Role] = &[
+    Role::Button,
+    Role::Other,
+    Role::Checkbox,
+    Role::Edit,
+    Role::Document,
+];
+const NAME_LIMIT: usize = 32;
+const MAX_SUGGESTIONS: usize = 3;
+
+/// A guide-mode instruction: point at a control and do nothing else.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuideRequest {
+    /// The control the user is looking for, as they said it.
+    pub target: String,
+    /// The user also asked to open the menu the control is in.
+    pub open_menu: bool,
+}
+
+/// Parse guide phrasing: "where is X", "where's X", "show me where X is",
+/// "where can I find X", "point to X", optionally followed by "and open it".
+pub fn parse(command: &str) -> Option<GuideRequest> {
+    let text = clean_start(trim_politeness(command.trim()))
+        .trim()
+        .trim_end_matches(SENTENCE_END)
+        .trim();
+    let (mut text, open_menu) = match OPEN_SUFFIXES
+        .iter()
+        .find_map(|suffix| strip_suffix_ci(text, suffix))
+    {
+        Some(head) => (head.trim_end_matches([',', '.', '?', '!', ' ']), true),
+        None => (text, false),
+    };
+    text = PREFIXES
+        .iter()
+        .find_map(|prefix| strip_prefix_ci(text, prefix))?
+        .trim();
+    for suffix in [" located", " is", " are"] {
+        if let Some(head) = strip_suffix_ci(text, suffix) {
+            text = head.trim_end();
+        }
+    }
+    let target = text.trim_end_matches(SENTENCE_END).trim();
+    (!target.is_empty()).then(|| GuideRequest {
+        target: target.to_string(),
+        open_menu,
+    })
+}
+
+/// The user's follow-up to a guide answer asking to open the menu it named.
+pub fn is_open_reply(reply: &str) -> bool {
+    let reply = normalize_name(clean_start(trim_politeness(reply.trim())));
+    let reply = reply.replace(',', "");
+    OPEN_REPLIES.contains(&reply.as_str())
+}
+
+/// Where the requested control is in a snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Located<'s> {
+    /// The control is in the window.
+    Here(&'s Element),
+    /// The control is in a closed menu; `menu` is the menu's opener.
+    InMenu { menu: &'s Element },
+    /// More than one control matched.
+    Several(Vec<&'s Element>),
+    /// Nothing matched. Holds the closest names, best first.
+    Missing(Vec<String>),
+    /// The window's controls could not be read.
+    Unreadable,
+}
+
+/// Find `target` in `snapshot` the way the command grammar finds a click target.
+pub fn locate<'s>(target: &str, snapshot: &'s Snapshot) -> Located<'s> {
+    if snapshot.quality == TreeQuality::Unavailable {
+        return Located::Unreadable;
+    }
+    let targets = Targets {
+        snapshot,
+        mode: MatchMode::Partial,
+        window_title: None,
+    };
+    match find_matches(targets, target, ALL_ROLES) {
+        Ok(element) => return Located::Here(element),
+        Err(matches) if !matches.is_empty() => return Located::Several(matches),
+        Err(_) => {}
+    }
+    if let Some(menu) = standard_menu(target).and_then(|menu| opener(snapshot, menu)) {
+        return Located::InMenu { menu };
+    }
+    Located::Missing(suggestions(target, snapshot))
+}
+
+/// The answer shown on the label, for what `locate` found.
+pub fn message(target: &str, located: &Located<'_>) -> String {
+    let wanted = brief(strip_target(target));
+    match located {
+        Located::Here(element) => format!("Here is \"{}\".", shown(element, &wanted)),
+        Located::InMenu { menu } => {
+            let menu = brief(menu.name.trim()).replace('&', "");
+            format!("\"{wanted}\" is in the {menu} menu. Say \"open it\" to open {menu}.")
+        }
+        Located::Several(elements) => {
+            let names = distinct(elements.iter().map(|element| element.name.trim()));
+            match names.as_slice() {
+                [a, b, ..] => format!(
+                    "More than one \"{wanted}\" here, such as \"{a}\" and \"{b}\". Say which one."
+                ),
+                _ => format!("More than one \"{wanted}\" here. Say which one."),
+            }
+        }
+        Located::Missing(names) => match names.as_slice() {
+            [] => format!("No \"{wanted}\" in this window."),
+            [a] => format!("No \"{wanted}\" here. Closest: \"{a}\"."),
+            [a, b] => format!("No \"{wanted}\" here. Closest: \"{a}\", \"{b}\"."),
+            [a, b, c, ..] => format!("No \"{wanted}\" here. Closest: \"{a}\", \"{b}\", \"{c}\"."),
+        },
+        Located::Unreadable => {
+            format!("Can't read this window's controls, so I can't find \"{wanted}\".")
+        }
+    }
+}
+
+fn shown(element: &Element, wanted: &str) -> String {
+    match element.name.trim() {
+        "" => wanted.to_string(),
+        name => brief(name),
+    }
+}
+
+fn standard_menu(target: &str) -> Option<&'static str> {
+    let wanted = normalize_name(strip_target(target));
+    let wanted = strip_suffix_ci(&wanted, " option").unwrap_or(&wanted);
+    STANDARD_MENUS
+        .iter()
+        .find(|(_, items)| items.contains(&wanted))
+        .map(|(menu, _)| *menu)
+}
+
+fn opener<'s>(snapshot: &'s Snapshot, menu: &str) -> Option<&'s Element> {
+    snapshot.elements.iter().find(|element| {
+        matches!(element.role, Role::Other | Role::Button) && normalize_name(&element.name) == menu
+    })
+}
+
+/// Names in the snapshot that look like `target`: sharing a word, or a near spelling.
+fn suggestions(target: &str, snapshot: &Snapshot) -> Vec<String> {
+    let wanted = normalize_name(strip_target(target));
+    let wanted_words = target_words(&wanted);
+    if wanted_words.is_empty() {
+        return Vec::new();
+    }
+    let mut scored: Vec<(usize, usize, &str)> = snapshot
+        .elements
+        .iter()
+        .filter_map(|element| {
+            let display = element.name.trim();
+            let name = normalize_name(display);
+            if name.is_empty() {
+                return None;
+            }
+            let words = target_words(&name);
+            let shared = wanted_words
+                .iter()
+                .filter(|word| words.iter().any(|other| close_word(word, other)))
+                .count();
+            let distance = edit_distance(&wanted, &name);
+            let near = distance <= (wanted.chars().count() / 3).max(1);
+            (shared > 0 || near).then_some((shared, distance, display))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut names = distinct(scored.into_iter().map(|(_, _, name)| name));
+    names.truncate(MAX_SUGGESTIONS);
+    names
+}
+
+fn distinct<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for name in names {
+        if !name.is_empty() && !out.iter().any(|seen| same_name(seen, name)) {
+            out.push(brief(name));
+        }
+    }
+    out
+}
+
+fn close_word(a: &str, b: &str) -> bool {
+    a == b || (a.chars().count() >= 4 && b.chars().count() >= 4 && edit_distance(a, b) <= 1)
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let next = (row[j + 1] + 1)
+                .min(row[j] + 1)
+                .min(diagonal + usize::from(ca != *cb));
+            diagonal = row[j + 1];
+            row[j + 1] = next;
+        }
+    }
+    row[b.len()]
+}
+
+fn brief(text: &str) -> String {
+    let text = text.trim();
+    if text.chars().count() > NAME_LIMIT {
+        let head: String = text.chars().take(NAME_LIMIT - 1).collect();
+        format!("{}…", head.trim_end())
+    } else {
+        text.to_string()
+    }
+}
+
+fn strip_suffix_ci<'a>(text: &'a str, suffix: &str) -> Option<&'a str> {
+    let split = text.len().checked_sub(suffix.len())?;
+    let (head, tail) = (text.get(..split)?, text.get(split..)?);
+    (tail.eq_ignore_ascii_case(suffix) && !head.trim().is_empty()).then_some(head)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::uia::contract::ElementRef;
+
+    fn snapshot(items: &[(u64, Role, &str)]) -> Snapshot {
+        Snapshot {
+            version: 1,
+            quality: TreeQuality::Usable,
+            elements: items
+                .iter()
+                .map(|&(id, role, name)| Element {
+                    reference: ElementRef { snapshot: 1, id },
+                    role,
+                    name: name.into(),
+                })
+                .collect(),
+        }
+    }
+
+    fn notepad() -> Snapshot {
+        snapshot(&[
+            (1, Role::Other, "File"),
+            (2, Role::Other, "Edit"),
+            (3, Role::Other, "View"),
+            (4, Role::Edit, "Text editor"),
+            (5, Role::Button, "Settings"),
+            (6, Role::Button, "Save draft"),
+        ])
+    }
+
+    fn request(target: &str, open_menu: bool) -> Option<GuideRequest> {
+        Some(GuideRequest {
+            target: target.into(),
+            open_menu,
+        })
+    }
+
+    #[test]
+    fn guide_phrasing_parses_and_other_commands_do_not() {
+        assert_eq!(parse("where is Save as"), request("Save as", false));
+        assert_eq!(
+            parse("Where's the Settings button?"),
+            request("the Settings button", false)
+        );
+        assert_eq!(parse("show me where Save as is"), request("Save as", false));
+        assert_eq!(
+            parse("Show me where the font option is."),
+            request("the font option", false)
+        );
+        assert_eq!(parse("where can I find Print"), request("Print", false));
+        assert_eq!(
+            parse("hey zipline, where is Save as please"),
+            request("Save as", false)
+        );
+        assert_eq!(
+            parse("can you show me where Save as is"),
+            request("Save as", false)
+        );
+        assert_eq!(parse("point to Settings"), request("Settings", false));
+        assert_eq!(
+            parse("where is Save as and open it"),
+            request("Save as", true)
+        );
+        assert_eq!(
+            parse("where is Save as? Open it."),
+            request("Save as", true)
+        );
+        assert_eq!(parse("where is Paste located"), request("Paste", false));
+        for other in [
+            "click Save",
+            "open Settings",
+            "type where is it in Search",
+            "where is",
+            "show me where",
+            "save",
+        ] {
+            assert_eq!(parse(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn speech_vocabulary_includes_guide_words() {
+        let words = crate::commands::vocabulary(&notepad());
+        for word in ["where", "show", "find", "open", "it"] {
+            assert!(words.iter().any(|known| known == word), "{word}");
+        }
+    }
+
+    #[test]
+    fn open_replies_are_recognized() {
+        for reply in [
+            "open it",
+            "Open it.",
+            "yes, open it",
+            "please open the menu",
+        ] {
+            assert!(is_open_reply(reply), "{reply}");
+        }
+        for reply in ["open Settings", "click it", "no"] {
+            assert!(!is_open_reply(reply), "{reply}");
+        }
+    }
+
+    #[test]
+    fn a_visible_control_is_found_by_its_name_or_part_of_it() {
+        let snapshot = notepad();
+        assert_eq!(
+            locate("the Settings button", &snapshot),
+            Located::Here(&snapshot.elements[4])
+        );
+        assert_eq!(
+            locate("draft", &snapshot),
+            Located::Here(&snapshot.elements[5])
+        );
+        assert_eq!(
+            message("Settings", &locate("Settings", &snapshot)),
+            "Here is \"Settings\"."
+        );
+    }
+
+    #[test]
+    fn a_standard_menu_item_points_at_its_menu_when_the_menu_is_closed() {
+        let snapshot = notepad();
+        let located = locate("Save as", &snapshot);
+        assert_eq!(
+            located,
+            Located::InMenu {
+                menu: &snapshot.elements[0]
+            }
+        );
+        assert_eq!(
+            message("Save as", &located),
+            "\"Save as\" is in the File menu. Say \"open it\" to open File."
+        );
+        assert_eq!(
+            locate("the font option", &snapshot),
+            Located::Missing(Vec::new()),
+            "no Format menu here, so no menu hint"
+        );
+        assert_eq!(
+            locate("Zoom in", &snapshot),
+            Located::InMenu {
+                menu: &snapshot.elements[2]
+            }
+        );
+    }
+
+    #[test]
+    fn an_open_menu_item_is_found_directly() {
+        let snapshot = snapshot(&[
+            (1, Role::Other, "File"),
+            (2, Role::Other, "Save as"),
+            (3, Role::Other, "Save"),
+        ]);
+        assert_eq!(
+            locate("Save as", &snapshot),
+            Located::Here(&snapshot.elements[1])
+        );
+    }
+
+    #[test]
+    fn no_match_says_so_and_suggests_the_closest_names() {
+        let snapshot = notepad();
+        let located = locate("Setings", &snapshot);
+        assert_eq!(located, Located::Missing(vec!["Settings".into()]));
+        assert_eq!(
+            message("Setings", &located),
+            "No \"Setings\" here. Closest: \"Settings\"."
+        );
+        assert_eq!(
+            locate("save copy", &snapshot),
+            Located::Missing(vec!["Save draft".into()])
+        );
+        let located = locate("Bluetooth", &snapshot);
+        assert_eq!(located, Located::Missing(Vec::new()));
+        assert_eq!(
+            message("Bluetooth", &located),
+            "No \"Bluetooth\" in this window."
+        );
+    }
+
+    #[test]
+    fn several_matches_ask_which_one() {
+        let snapshot = snapshot(&[
+            (1, Role::Button, "Save draft"),
+            (2, Role::Button, "Save copy"),
+        ]);
+        let located = locate("save", &snapshot);
+        assert!(matches!(located, Located::Several(ref found) if found.len() == 2));
+        assert_eq!(
+            message("save", &located),
+            "More than one \"save\" here, such as \"Save draft\" and \"Save copy\". Say which one."
+        );
+    }
+
+    #[test]
+    fn an_unreadable_window_is_reported() {
+        let snapshot = Snapshot {
+            version: 0,
+            quality: TreeQuality::Unavailable,
+            elements: Vec::new(),
+        };
+        assert_eq!(locate("Save", &snapshot), Located::Unreadable);
+    }
+
+    #[test]
+    fn a_long_name_is_shortened_on_the_label() {
+        let snapshot = snapshot(&[(
+            1,
+            Role::Button,
+            "Export the quarterly report to the shared finance folder",
+        )]);
+        let text = message("quarterly report", &locate("quarterly report", &snapshot));
+        assert_eq!(text, "Here is \"Export the quarterly report to…\".");
+    }
+}
