@@ -29,6 +29,13 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    let safety = match AuditedPolicy::open("zipline-audit.log") {
+        Ok(safety) => safety,
+        Err(error) => {
+            eprintln!("Demo blocked: could not open zipline-audit.log: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     let target = ElementRef { snapshot: 1, id: 1 };
     let snapshot = Snapshot {
         version: target.snapshot,
@@ -55,13 +62,6 @@ fn main() -> ExitCode {
     #[cfg(not(windows))]
     let input = args.join(" ");
 
-    let safety = match AuditedPolicy::open("zipline-audit.log") {
-        Ok(safety) => safety,
-        Err(error) => {
-            eprintln!("Demo blocked: could not open zipline-audit.log: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
     let mut events = FixtureUi::new(snapshot.clone(), []);
     let mut actions = FixtureExecutor::new(snapshot.clone(), events.event_sink());
     let mut engine = Engine {
