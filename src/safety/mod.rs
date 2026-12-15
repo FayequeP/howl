@@ -16,7 +16,7 @@ use std::{
 
 pub struct FixedPolicy;
 
-pub(crate) fn assess_resolved_target(
+pub fn assess_resolved_target(
     snapshot: &Snapshot,
     mut proposal: Proposal,
     require_confirmation: bool,
