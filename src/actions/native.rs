@@ -19,6 +19,7 @@ use windows::{
 };
 
 mod desktop;
+mod gesture;
 pub use desktop::NativeDesktop;
 
 const LEASE_DURATION: Duration = Duration::from_millis(250);
@@ -32,11 +33,15 @@ fn can_space_after(character: char) -> bool {
 
 pub struct NativeExecutor {
     session: Rc<Session>,
+    menu: Option<gesture::OpenMenu>,
 }
 
 impl NativeExecutor {
     pub(crate) fn new(session: Rc<Session>) -> Self {
-        Self { session }
+        Self {
+            session,
+            menu: None,
+        }
     }
 }
 
@@ -431,11 +436,16 @@ struct ForegroundLease {
     window: HWND,
     previous: HWND,
     start: Instant,
+    duration: Duration,
     restore: bool,
 }
 
 impl ForegroundLease {
     fn acquire(window: HWND) -> Result<Self, ActionError> {
+        Self::acquire_for(window, LEASE_DURATION)
+    }
+
+    fn acquire_for(window: HWND, duration: Duration) -> Result<Self, ActionError> {
         let start = Instant::now();
         let previous = unsafe { GetForegroundWindow() };
         if unsafe { IsIconic(window) }.as_bool() {
@@ -445,13 +455,14 @@ impl ForegroundLease {
             window,
             previous,
             start,
+            duration,
             restore: true,
         };
         if previous != window {
             unsafe { SetForegroundWindow(window) }
                 .ok()
                 .map_err(action_error)?;
-            while unsafe { GetForegroundWindow() } != window && start.elapsed() < LEASE_DURATION {
+            while unsafe { GetForegroundWindow() } != window && start.elapsed() < duration {
                 thread::sleep(Duration::from_millis(5));
             }
         }
@@ -460,7 +471,7 @@ impl ForegroundLease {
     }
 
     fn check(&self) -> Result<(), ActionError> {
-        if self.start.elapsed() >= LEASE_DURATION || unsafe { GetForegroundWindow() } != self.window
+        if self.start.elapsed() >= self.duration || unsafe { GetForegroundWindow() } != self.window
         {
             return Err(ActionError::Unavailable);
         }
@@ -488,7 +499,7 @@ impl ForegroundLease {
             // Queued input cannot be recalled. Without evidence, don't direct it at another window.
             self.restore = sent as usize == inputs.len()
                 && evidence
-                    .recv_timeout(LEASE_DURATION.saturating_sub(self.start.elapsed()))
+                    .recv_timeout(self.duration.saturating_sub(self.start.elapsed()))
                     .is_ok();
         }
         session.stop_watching_input();
