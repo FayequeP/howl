@@ -4,6 +4,8 @@
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod activity_log;
+#[cfg(any(windows, test))]
+mod guide;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod instance;

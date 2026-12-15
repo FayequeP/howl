@@ -1,3 +1,4 @@
+use crate::guide::{self, Guided};
 use std::{fs, io, path::Path, time::Duration};
 use zipline::{
     actions::contract::{Operation, Route},
@@ -177,7 +178,7 @@ pub fn execute_command_in_window(
     scope: &mut dyn Scope,
     presenter: &mut dyn Presenter,
     command: &str,
-    _spoken: bool,
+    spoken: bool,
     pending: Option<&PendingClarification>,
     approved: Option<&ConfirmationDetail>,
     window_title: Option<&str>,
@@ -186,6 +187,14 @@ pub fn execute_command_in_window(
     let trimmed = command.trim();
     if trimmed.is_empty() {
         return StepResult::simple(StepOutcome::Unmatched, "No speech captured.");
+    }
+
+    match guide::intercept(scope, trimmed, spoken, pending) {
+        Some(Guided::Shown(result)) => return *result,
+        Some(Guided::OpenMenu { menu, item }) => {
+            return open_guided_menu(scope, presenter, &menu, &item, window_title, timeout);
+        }
+        None => {}
     }
 
     if let Some(pending) = pending {
@@ -253,6 +262,28 @@ pub fn execute_command_in_window(
     }
 
     execute_spoken(scope, presenter, trimmed, approved, window_title, timeout)
+}
+
+/// Open the menu a guide answer named, through the instruction loop: it is outlined
+/// and safety-checked like any click. The item inside it is never chosen.
+fn open_guided_menu(
+    scope: &mut dyn Scope,
+    presenter: &mut dyn Presenter,
+    menu: &str,
+    item: &str,
+    window_title: Option<&str>,
+    timeout: Duration,
+) -> StepResult {
+    let open = format!("click \"{}\"", menu.replace('"', ""));
+    let mut result = execute_spoken(scope, presenter, &open, None, window_title, timeout);
+    if result.outcome == StepOutcome::Completed(Verification::Verified) {
+        result.message = format!(
+            "Opened {}. \"{}\" is in this menu.",
+            brief(menu, NAME_LIMIT),
+            brief(item, NAME_LIMIT)
+        );
+    }
+    result
 }
 
 /// Run a single previously confirmed sensitive action, then resume any remaining
