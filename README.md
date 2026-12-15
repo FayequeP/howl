@@ -1,9 +1,9 @@
 # Zipline
 
 Zipline is a local-first Windows desktop assistant designed for a $0 setup on
-a 4 GB PC with no GPU or NPU. This scaffold is one Rust binary with no external
-dependencies, model files, accounts, or network calls at runtime. The demo
-acts on an in-memory fixture, not on your desktop.
+a 4 GB PC with no GPU or NPU. The default binary acts on an in-memory
+fixture, not on your desktop. The native adapters use Windows system APIs
+and require no model files, accounts, or network calls at runtime.
 
 ## Run and check
 
@@ -18,6 +18,19 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
+
+On an interactive Windows desktop, try the native demo:
+
+```sh
+cargo run --locked --example drive_notepad
+```
+
+It opens a new Notepad process and attempts to write into its editor. It tries
+UI Automation first and permits keyboard input only when it can acquire the
+Notepad window in the foreground. It leaves Notepad open without saving.
+`Unknown` means the UIA provider did not report matching evidence before the
+timeout, even if the change is visible. Notepad versions that redirect launches
+to a different process are not supported by this demo.
 
 Run the offline fixture benchmark with `cargo run --release --locked --bin
 zipline-bench -- --iterations 20`. Use `--format json` for individual step
@@ -65,8 +78,8 @@ match does not call a model. Future cloud providers must be opt-in with a privac
 warning and minimized, redacted inputs. Local CPU models are optional, not part
 of the 4 GB baseline.
 Optional ChatGPT plan usage and BYOK are future brain adapters, not prerequisites.
-The scaffold does not implement native Windows automation; the fixture benchmark
-does not validate the plan's desktop latency, memory, or minimum-spec targets.
+The fixture benchmark does not validate the plan's desktop latency, memory,
+or minimum-spec targets.
 
 The demo appends safety decisions to `zipline-audit.log` in the working directory.
 `AuditedPolicy::open` accepts a caller-chosen trusted local path. Each record
