@@ -115,14 +115,20 @@ and summarizes 50 measured runs by default (`--warmups`, `--iterations`).
 It includes per-run outcomes and min/p50/p95/max in microseconds, using
 nearest rank (sorted rank = ceil(percentile × count / 100)). Missing outcomes
 are null, and any failed warm-up or measured attempt fails the gate. Gates
-are inclusive; override these provisional defaults for your target hardware:
+are inclusive. Defaults are based on the
+[research report's “Latency, RAM and quality budgets” section](https://app.devin.ai/attachments/8adc1902-2c58-4b0d-a123-33cdfffdbe2d/zipline-beat-skydive-freefall.md#latency-ram-and-quality-budgets-release-gates-not-measured-capabilities).
+First dispatch is a proxy for the report's first visible effect; the fixture
+does not measure when an app presents that effect. The 360 MiB baseline is
+applied to peak working set without OCR; the 450 MiB runtime-tree cap is
+applied to this benchmark's single-process private commit, not measured
+across a live desktop process tree. Override the defaults as needed:
 
 | Gate | Default | Override |
 | --- | ---: | --- |
 | Last speech to dispatch p95 | 500 ms | `--dispatch-p95-us` |
-| Last speech to verified p95 | 1,000 ms | `--verified-p95-us` |
-| Process peak resident working set | 512 MiB | `--peak-working-set-bytes` |
-| Process peak private committed bytes | 512 MiB | `--peak-private-bytes` |
+| Last speech to verified p95 | 800 ms | `--verified-p95-us` |
+| Process peak resident working set | 360 MiB | `--peak-working-set-bytes` |
+| Process peak private committed bytes | 450 MiB | `--peak-private-bytes` |
 
 Windows process peaks cover the benchmark executable's lifetime, including
 model load and warm-ups; private bytes measure commit, not resident RAM.
