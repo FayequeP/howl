@@ -160,9 +160,6 @@ fn run_with_config(config: CliConfig, io: &mut dyn UserIo) -> ExitCode {
                 }
                 Err(error) => {
                     io.eprintln(&format!("Voice input: {error}"));
-                    io.eprintln(
-                        "Use the typed command bar or run `zipline click save` without voice.",
-                    );
                     return ExitCode::FAILURE;
                 }
             }

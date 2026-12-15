@@ -19,7 +19,7 @@ use contract::{CommandResolver, Resolution};
 ///   (quote text that contains ` in `/` into `)
 /// - `toggle <checkbox>`
 /// - `select <name>`
-/// - `scroll up|down [<n> [lines]] in <name>`
+/// - `scroll up|down [<n> [lines]] [in <name>]` (unnamed scroll needs a document)
 pub struct Grammar;
 
 const INVOKE_VERBS: &[&str] = &["click", "press", "invoke", "tap", "open", "choose", "hit"];
@@ -796,14 +796,24 @@ fn resolve_type<'s>(targets: Targets<'s>, rest: &str) -> DetailedResolution<'s> 
 
 fn resolve_scroll<'s>(targets: Targets<'s>, rest: &str) -> DetailedResolution<'s> {
     let spoken = targets.mode == MatchMode::Fuzzy;
+    if let Some(lines) = scroll_lines(rest, spoken) {
+        return targets
+            .snapshot
+            .elements
+            .iter()
+            .find(|element| element.role == Role::Document)
+            .map_or(DetailedResolution::Unmatched, |root| {
+                DetailedResolution::Action(root, Operation::Scroll { lines })
+            });
+    }
     let parsed: Vec<_> = splits(rest, &[" in ", " on "])
         .into_iter()
         .filter_map(|(motion, target)| Some((scroll_lines(motion, spoken)?, target)))
         .collect();
     try_modes(targets, |t| {
         one_of_detailed(parsed.iter().map(|&(lines, target)| {
-            t.pick_detailed(target, &[Role::Other, Role::Edit], |_| Operation::Scroll {
-                lines,
+            t.pick_detailed(target, &[Role::Other, Role::Edit, Role::Document], |_| {
+                Operation::Scroll { lines }
             })
         }))
     })

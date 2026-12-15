@@ -392,6 +392,7 @@ impl UiReader for CdpBrowser {
             };
             let role = match target.role.as_deref() {
                 Some("button" | "toggleButton") => Role::Button,
+                Some("RootWebArea") => Role::Document,
                 Some(
                     "textbox" | "searchbox" | "spinbutton" | "TextField" | "TextFieldWithComboBox",
                 ) => Role::Edit,
@@ -524,7 +525,14 @@ impl ActionExecutor for CdpBrowser {
         }
         let emit_evidence = match result.get("result").and_then(|result| result.get("value")) {
             Some(Json::Bool(true)) => true,
-            Some(Json::Bool(false)) if matches!(action.operation, Operation::Toggle) => false,
+            Some(Json::Bool(false))
+                if matches!(
+                    action.operation,
+                    Operation::Toggle | Operation::Scroll { .. }
+                ) =>
+            {
+                false
+            }
             Some(Json::Null) => return Err(ActionError::StaleTarget),
             _ => return Err(ActionError::Unavailable),
         };
@@ -611,9 +619,11 @@ fn script(operation: &Operation) -> (ChangeKind, &'static str, Vec<Json>) {
             const win = doc.defaultView || window;
             const target = this.nodeType === 9 || this === doc.body ? doc.scrollingElement : this;
             if (typeof target?.scrollBy !== 'function') return false;
+            const position = () => target === doc.scrollingElement ? win.scrollY : target.scrollTop;
+            const before = position();
             const size = parseFloat(win.getComputedStyle(target).lineHeight);
             target.scrollBy({ top: value * (Number.isFinite(size) ? size : 16), behavior: 'instant' });
-            return true;
+            return position() !== before;
         "#,
             argument(Json::Number(lines.to_string())),
         ),

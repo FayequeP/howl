@@ -139,6 +139,7 @@ fn scrolls_a_document_target_from_the_ax_root() {
     browser.navigate("http://test/document").unwrap();
     let snapshot = browser.snapshot();
     assert_eq!(snapshot.elements[0].name, "Scrollable page");
+    assert_eq!(snapshot.elements[0].role, Role::Document);
     let target = snapshot.elements[0].reference;
     let receipt = browser
         .execute(
@@ -152,6 +153,17 @@ fn scrolls_a_document_target_from_the_ax_root() {
     assert_eq!(receipt.expected.kind, ChangeKind::Scrolled);
     assert_eq!(receipt.expected.source, target);
     assert_eq!(browser.next_event(Duration::ZERO), Some(receipt.expected));
+    let receipt = browser
+        .execute(
+            &Action {
+                target,
+                operation: Operation::Scroll { lines: -3 },
+            },
+            Route::BackgroundOnly,
+        )
+        .unwrap();
+    assert_eq!(receipt.expected.kind, ChangeKind::Scrolled);
+    assert_eq!(browser.next_event(Duration::ZERO), None);
     drop(browser);
     server.join().unwrap();
 }
@@ -473,8 +485,15 @@ fn serve_cdp(mut stream: BufReader<TcpStream>, changed_label: bool) {
                 assert!(command.contains("this.nodeType === 9"));
                 assert!(command.contains("doc.scrollingElement"));
                 assert!(command.contains("target.scrollBy"));
-                assert!(command.contains(r#"{"value":3}"#));
-                r#"{"result":{"type":"boolean","value":true}}"#
+                assert!(command.contains("win.scrollY : target.scrollTop"));
+                assert!(command.contains("const before = position();"));
+                assert!(command.contains("return position() !== before;"));
+                if command.contains(r#"{"value":-3}"#) {
+                    r#"{"result":{"type":"boolean","value":false}}"#
+                } else {
+                    assert!(command.contains(r#"{"value":3}"#));
+                    r#"{"result":{"type":"boolean","value":true}}"#
+                }
             }
             "Runtime.callFunctionOn" => {
                 assert!(
