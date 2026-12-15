@@ -1,0 +1,138 @@
+use super::{
+    action::{Action, ControlId},
+    safety::ApprovalRequest,
+};
+use std::{
+    hash::{DefaultHasher, Hash, Hasher},
+    time::{Duration, Instant},
+};
+
+/// One row of the compact controls table the model plans from.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Control {
+    /// Stable for the same control for the whole task and never reused for
+    /// another one; the observer maps it to the real element.
+    pub id: ControlId,
+    pub role: String,
+    pub name: String,
+    pub value: String,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    /// Increases whenever the observer reads the screen again.
+    pub version: u64,
+    pub window: String,
+    pub controls: Vec<Control>,
+}
+
+impl Snapshot {
+    pub fn control(&self, id: ControlId) -> Option<&Control> {
+        self.controls.iter().find(|control| control.id == id)
+    }
+
+    /// Identifies what is on screen, ignoring the version, so the repeat guard
+    /// can tell an unchanged screen from a new one.
+    pub fn fingerprint(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.window.hash(&mut hasher);
+        self.controls.hash(&mut hasher);
+        hasher.finish()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Prompt {
+    pub system: String,
+    pub user: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelError(pub String);
+
+/// A model that streams text. Nothing else about it is assumed: no tools, no
+/// JSON mode, no grammar. Dropping the stream cancels the reply.
+pub trait Model {
+    fn reply<'a>(
+        &'a mut self,
+        prompt: &Prompt,
+    ) -> Box<dyn Iterator<Item = Result<String, ModelError>> + 'a>;
+}
+
+/// The executor's own account of an attempt. `Performed` is a claim, not proof.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Execution {
+    Performed,
+    Failed(String),
+}
+
+pub trait Executor {
+    /// `table` is the snapshot the action was checked against.
+    fn execute(&mut self, action: &Action, table: &Snapshot) -> Execution;
+}
+
+/// What the observer saw after an action. Only `Changed` counts as progress.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Evidence {
+    Changed(String),
+    NoChange,
+    Unknown,
+}
+
+pub trait Observer {
+    fn snapshot(&mut self) -> Snapshot;
+    /// Wait a bounded time for the change `action` should cause, compared
+    /// with `before`.
+    fn evidence(&mut self, action: &Action, before: &Snapshot) -> Evidence;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Approval {
+    Approved,
+    Declined,
+}
+
+pub trait Approver {
+    fn approve(&mut self, request: &ApprovalRequest) -> Approval;
+}
+
+/// New words from the user while a task runs, such as a correction.
+pub trait Inbox {
+    fn poll(&mut self) -> Option<String>;
+}
+
+impl Inbox for () {
+    fn poll(&mut self) -> Option<String> {
+        None
+    }
+}
+
+pub trait Clock {
+    /// Monotonic time since an arbitrary fixed point.
+    fn now(&self) -> Duration;
+}
+
+pub struct SystemClock(Instant);
+
+impl Default for SystemClock {
+    fn default() -> Self {
+        Self(Instant::now())
+    }
+}
+
+impl Clock for SystemClock {
+    fn now(&self) -> Duration {
+        self.0.elapsed()
+    }
+}
+
+/// Everything a task talks to.
+pub struct Boundaries<'a> {
+    pub model: &'a mut dyn Model,
+    pub executor: &'a mut dyn Executor,
+    pub observer: &'a mut dyn Observer,
+    pub approver: &'a mut dyn Approver,
+    pub inbox: &'a mut dyn Inbox,
+    pub clock: &'a dyn Clock,
+}

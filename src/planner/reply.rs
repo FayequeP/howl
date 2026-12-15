@@ -1,0 +1,482 @@
+use super::action::{ActId, Action, ControlId, Op, StepId, valid_keys};
+use serde_json::{Map, Value};
+
+/// Longest line the parser accepts, in bytes.
+pub const MAX_LINE_BYTES: usize = 1000;
+const MAX_TEXT: usize = 300;
+const MAX_NAME: usize = 100;
+const MAX_ID: u64 = 9999;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Record {
+    Step { id: StepId, goal: String },
+    Act(Action),
+    Cancel(StepId),
+    Ask(String),
+    Done(String),
+}
+
+impl Record {
+    fn ends_reply(&self) -> Option<&'static str> {
+        match self {
+            Record::Ask(_) => Some("ask"),
+            Record::Done(_) => Some("done"),
+            _ => None,
+        }
+    }
+}
+
+/// A record and the 1-based line it came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Parsed {
+    pub line: usize,
+    pub record: Record,
+}
+
+/// A rejected line: what was wrong with it, in words meant for the model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LineError {
+    pub line: usize,
+    pub problem: String,
+}
+
+impl LineError {
+    /// The one message the model gets back before its retry.
+    pub fn feedback(&self) -> String {
+        format!(
+            "Line {} was rejected: {}. Lines before it were kept; nothing after it was read. Reply again from that line.",
+            self.line, self.problem
+        )
+    }
+}
+
+/// Parses a streamed reply into records, one complete line at a time.
+///
+/// Push text as it arrives and pull records until `next_record` returns
+/// `None`; call `finish` when the stream ends so a last line without a
+/// newline counts. After an error, or after `ask` or `done` has been
+/// followed by another line, the parser yields nothing more.
+#[derive(Debug, Default)]
+pub struct ReplyParser {
+    pending: String,
+    line: usize,
+    finished: bool,
+    stopped: bool,
+    ended_by: Option<&'static str>,
+}
+
+impl ReplyParser {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, chunk: &str) {
+        if !self.finished {
+            self.pending.push_str(chunk);
+        }
+    }
+
+    pub fn finish(&mut self) {
+        self.finished = true;
+    }
+
+    /// The reply ended with `ask` or `done`.
+    pub fn ended_by(&self) -> Option<&'static str> {
+        self.ended_by
+    }
+
+    pub fn next_record(&mut self) -> Option<Result<Parsed, LineError>> {
+        while !self.stopped {
+            let line = match self.pending.find('\n') {
+                Some(end) => {
+                    let line: String = self.pending.drain(..=end).collect();
+                    line
+                }
+                None if self.pending.len() > MAX_LINE_BYTES => {
+                    return Some(self.fail(self.line + 1, "it is longer than 1000 bytes".into()));
+                }
+                None if self.finished && !self.pending.is_empty() => {
+                    std::mem::take(&mut self.pending)
+                }
+                None => return None,
+            };
+            self.line += 1;
+            if line.len() > MAX_LINE_BYTES + 1 {
+                return Some(self.fail(self.line, "it is longer than 1000 bytes".into()));
+            }
+            let text = line.trim();
+            if text.is_empty() || is_fence(text) {
+                continue;
+            }
+            if let Some(kind) = self.ended_by {
+                return Some(self.fail(self.line, format!("nothing may follow \"{kind}\"")));
+            }
+            return Some(match parse_line(text) {
+                Ok(record) => {
+                    self.ended_by = record.ends_reply();
+                    Ok(Parsed {
+                        line: self.line,
+                        record,
+                    })
+                }
+                Err(problem) => self.fail(self.line, problem),
+            });
+        }
+        None
+    }
+
+    fn fail(&mut self, line: usize, problem: String) -> Result<Parsed, LineError> {
+        self.stopped = true;
+        Err(LineError { line, problem })
+    }
+}
+
+/// Parse a whole reply at once: every record, or the first error.
+pub fn parse_reply(reply: &str) -> Result<Vec<Parsed>, LineError> {
+    let mut parser = ReplyParser::new();
+    parser.push(reply);
+    parser.finish();
+    let mut records = Vec::new();
+    while let Some(item) = parser.next_record() {
+        records.push(item?);
+    }
+    Ok(records)
+}
+
+fn is_fence(text: &str) -> bool {
+    matches!(text, "```" | "```json" | "```jsonl" | "```jsonlines")
+}
+
+/// Parse one non-blank line. The problem text is written for the model.
+pub fn parse_line(text: &str) -> Result<Record, String> {
+    let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(text) else {
+        return Err("it is not one JSON object".into());
+    };
+    let line = Line { fields: &fields };
+    if fields.contains_key("act") {
+        line.only("an act", &ACT_KEYS)?;
+        return line.act().map(Record::Act);
+    }
+    if fields.contains_key("step") {
+        line.only("a step", &["step", "goal"])?;
+        return Ok(Record::Step {
+            id: line.id("step")?,
+            goal: line.text("goal", MAX_TEXT)?,
+        });
+    }
+    if fields.contains_key("cancel") {
+        line.only("a cancel", &["cancel"])?;
+        return Ok(Record::Cancel(line.id("cancel")?));
+    }
+    if fields.contains_key("ask") {
+        line.only("an ask", &["ask"])?;
+        return Ok(Record::Ask(line.text("ask", MAX_TEXT)?));
+    }
+    if fields.contains_key("done") {
+        line.only("a done", &["done"])?;
+        return Ok(Record::Done(line.text("done", MAX_TEXT)?));
+    }
+    Err("it must start with \"step\", \"act\", \"cancel\", \"ask\" or \"done\"".into())
+}
+
+const ACT_KEYS: [&str; 10] = [
+    "act", "step", "do", "control", "text", "option", "keys", "lines", "app", "confirm",
+];
+const VERBS: &str = "click, type, toggle, select, press, scroll, open";
+
+struct Line<'a> {
+    fields: &'a Map<String, Value>,
+}
+
+impl Line<'_> {
+    fn only(&self, kind: &str, allowed: &[&str]) -> Result<(), String> {
+        match self
+            .fields
+            .keys()
+            .find(|key| !allowed.contains(&key.as_str()))
+        {
+            Some(key) => Err(format!("\"{key}\" is not allowed in {kind} line")),
+            None => Ok(()),
+        }
+    }
+
+    fn get(&self, field: &str) -> Result<&Value, String> {
+        self.fields
+            .get(field)
+            .ok_or_else(|| format!("\"{field}\" is missing"))
+    }
+
+    fn id(&self, field: &str) -> Result<u32, String> {
+        match self.get(field)?.as_u64() {
+            Some(id @ 1..=MAX_ID) => Ok(id as u32),
+            _ => Err(format!("\"{field}\" must be a whole number from 1 to 9999")),
+        }
+    }
+
+    fn text(&self, field: &str, max: usize) -> Result<String, String> {
+        let Some(text) = self.get(field)?.as_str() else {
+            return Err(format!("\"{field}\" must be text"));
+        };
+        if text.trim().is_empty() {
+            return Err(format!("\"{field}\" must not be empty"));
+        }
+        if text.chars().count() > max {
+            return Err(format!("\"{field}\" is longer than {max} characters"));
+        }
+        Ok(text.to_owned())
+    }
+
+    fn act(&self) -> Result<Action, String> {
+        let id: ActId = self.id("act")?;
+        let step: StepId = self.id("step")?;
+        let verb = self.get("do")?.as_str().unwrap_or_default();
+        let (needs, optional): (&[&str], &[&str]) = match verb {
+            "click" | "toggle" => (&["control"], &[]),
+            "type" => (&["control", "text"], &[]),
+            "select" => (&["control", "option"], &[]),
+            "press" => (&["keys"], &["control"]),
+            "scroll" => (&["control", "lines"], &[]),
+            "open" => (&["app"], &[]),
+            _ => return Err(format!("\"do\" must be one of {VERBS}")),
+        };
+        for field in &ACT_KEYS[3..9] {
+            let present = self.fields.contains_key(*field);
+            if needs.contains(field) && !present {
+                return Err(format!("\"{verb}\" needs \"{field}\""));
+            }
+            if present && !needs.contains(field) && !optional.contains(field) {
+                return Err(format!("\"{verb}\" does not take \"{field}\""));
+            }
+        }
+        let control = |line: &Self| -> Result<ControlId, String> { line.id("control") };
+        let op = match verb {
+            "click" => Op::Click {
+                control: control(self)?,
+            },
+            "toggle" => Op::Toggle {
+                control: control(self)?,
+            },
+            "type" => Op::Type {
+                control: control(self)?,
+                text: self.text("text", MAX_TEXT)?,
+            },
+            "select" => Op::Select {
+                control: control(self)?,
+                option: self.text("option", MAX_NAME)?,
+            },
+            "press" => {
+                let control = match self.fields.contains_key("control") {
+                    true => Some(control(self)?),
+                    false => None,
+                };
+                let Some(keys) = self.get("keys")?.as_str() else {
+                    return Err("\"keys\" must be text".into());
+                };
+                if !valid_keys(keys) {
+                    return Err(format!(
+                        "\"{keys}\" is not a key or chord like \"enter\" or \"ctrl+s\""
+                    ));
+                }
+                Op::Press {
+                    control,
+                    keys: keys.to_owned(),
+                }
+            }
+            "scroll" => Op::Scroll {
+                control: control(self)?,
+                lines: match self.get("lines")?.as_i64() {
+                    Some(lines @ -99..=99) if lines != 0 => lines as i32,
+                    _ => {
+                        return Err("\"lines\" must be a whole number from -99 to 99, not 0".into());
+                    }
+                },
+            },
+            _ => Op::Open {
+                app: self.text("app", MAX_NAME)?,
+            },
+        };
+        let confirm = match self.fields.contains_key("confirm") {
+            true => Some(self.text("confirm", MAX_TEXT)?),
+            false => None,
+        };
+        Ok(Action {
+            id,
+            step,
+            op,
+            confirm,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn problem(line: &str) -> String {
+        parse_line(line).unwrap_err()
+    }
+
+    #[test]
+    fn each_record_kind_parses() {
+        assert_eq!(
+            parse_line(r#"{"step":2,"goal":"Email is set"}"#),
+            Ok(Record::Step {
+                id: 2,
+                goal: "Email is set".into()
+            })
+        );
+        assert_eq!(
+            parse_line(r#"{"act":3,"step":2,"do":"press","keys":"ctrl+s","confirm":"Save?"}"#),
+            Ok(Record::Act(Action {
+                id: 3,
+                step: 2,
+                op: Op::Press {
+                    control: None,
+                    keys: "ctrl+s".into()
+                },
+                confirm: Some("Save?".into()),
+            }))
+        );
+        assert_eq!(parse_line(r#"{"cancel":4}"#), Ok(Record::Cancel(4)));
+        assert_eq!(
+            parse_line(r#"{"ask":"Which?"}"#),
+            Ok(Record::Ask("Which?".into()))
+        );
+        assert_eq!(
+            parse_line(r#"{"done":"Ok."}"#),
+            Ok(Record::Done("Ok.".into()))
+        );
+    }
+
+    #[test]
+    fn problems_name_the_field_and_the_fix() {
+        let cases = [
+            ("not json", "it is not one JSON object"),
+            ("[1]", "it is not one JSON object"),
+            (
+                r#"{"goal":"x"}"#,
+                r#"it must start with "step", "act", "cancel", "ask" or "done""#,
+            ),
+            (
+                r#"{"step":1,"goal":"x","why":"y"}"#,
+                r#""why" is not allowed in a step line"#,
+            ),
+            (r#"{"step":1}"#, r#""goal" is missing"#),
+            (
+                r#"{"step":0,"goal":"x"}"#,
+                r#""step" must be a whole number from 1 to 9999"#,
+            ),
+            (
+                r#"{"step":1.5,"goal":"x"}"#,
+                r#""step" must be a whole number from 1 to 9999"#,
+            ),
+            (r#"{"step":1,"goal":7}"#, r#""goal" must be text"#),
+            (r#"{"step":1,"goal":"  "}"#, r#""goal" must not be empty"#),
+            (
+                r#"{"act":1,"step":1,"do":"tap","control":3}"#,
+                r#""do" must be one of click, type, toggle, select, press, scroll, open"#,
+            ),
+            (
+                r#"{"act":1,"step":1,"do":"type","control":3}"#,
+                r#""type" needs "text""#,
+            ),
+            (
+                r#"{"act":1,"step":1,"do":"click","control":3,"text":"x"}"#,
+                r#""click" does not take "text""#,
+            ),
+            (
+                r#"{"act":1,"step":1,"do":"press","keys":"Ctrl+S"}"#,
+                r#""Ctrl+S" is not a key or chord like "enter" or "ctrl+s""#,
+            ),
+            (
+                r#"{"act":1,"step":1,"do":"scroll","control":3,"lines":0}"#,
+                r#""lines" must be a whole number from -99 to 99, not 0"#,
+            ),
+            (
+                r#"{"act":1,"step":1,"do":"click","control":3,"confirm":false}"#,
+                r#""confirm" must be text"#,
+            ),
+            (
+                r#"{"act":1,"step":1,"do":"click","control":3,"note":"x"}"#,
+                r#""note" is not allowed in an act line"#,
+            ),
+            (
+                r#"{"ask":"x","done":"y"}"#,
+                r#""done" is not allowed in an ask line"#,
+            ),
+        ];
+        for (line, expected) in cases {
+            assert_eq!(problem(line), expected, "{line}");
+        }
+        let long = format!(r#"{{"step":1,"goal":"{}"}}"#, "x".repeat(301));
+        assert_eq!(problem(&long), r#""goal" is longer than 300 characters"#);
+    }
+
+    #[test]
+    fn records_arrive_as_soon_as_their_line_is_complete() {
+        let mut parser = ReplyParser::new();
+        parser.push(r#"{"step":1,"goal":"A"}"#);
+        assert_eq!(parser.next_record(), None);
+        parser.push("\n{\"act\":1,\"step\":1,");
+        assert!(matches!(
+            parser.next_record(),
+            Some(Ok(Parsed { line: 1, .. }))
+        ));
+        assert_eq!(parser.next_record(), None);
+        parser.push(r#""do":"click","control":4}"#);
+        assert_eq!(parser.next_record(), None);
+        parser.finish();
+        assert!(matches!(
+            parser.next_record(),
+            Some(Ok(Parsed {
+                line: 2,
+                record: Record::Act(_)
+            }))
+        ));
+        assert_eq!(parser.next_record(), None);
+    }
+
+    #[test]
+    fn fences_and_blank_lines_are_skipped_and_errors_stop_the_parser() {
+        let reply = "```jsonl\n\n{\"step\":1,\"goal\":\"A\"}\n{\"act\":1}\n{\"cancel\":1}\n```";
+        let mut parser = ReplyParser::new();
+        parser.push(reply);
+        parser.finish();
+        assert!(matches!(
+            parser.next_record(),
+            Some(Ok(Parsed { line: 3, .. }))
+        ));
+        let error = parser.next_record().unwrap().unwrap_err();
+        assert_eq!(error.line, 4);
+        assert_eq!(error.problem, r#""step" is missing"#);
+        assert_eq!(
+            error.feedback(),
+            r#"Line 4 was rejected: "step" is missing. Lines before it were kept; nothing after it was read. Reply again from that line."#
+        );
+        assert_eq!(parser.next_record(), None);
+    }
+
+    #[test]
+    fn nothing_may_follow_ask_or_done() {
+        let error = parse_reply("{\"done\":\"Ok.\"}\n{\"cancel\":1}\n").unwrap_err();
+        assert_eq!(
+            (error.line, error.problem.as_str()),
+            (2, r#"nothing may follow "done""#)
+        );
+        assert!(parse_reply("{\"ask\":\"Which?\"}\n\n").is_ok());
+    }
+
+    #[test]
+    fn an_overlong_line_fails_before_its_newline_arrives() {
+        let mut parser = ReplyParser::new();
+        parser.push(&format!(
+            r#"{{"step":1,"goal":"{}"#,
+            "x".repeat(MAX_LINE_BYTES)
+        ));
+        let error = parser.next_record().unwrap().unwrap_err();
+        assert_eq!(
+            (error.line, error.problem.as_str()),
+            (1, "it is longer than 1000 bytes")
+        );
+    }
+}
