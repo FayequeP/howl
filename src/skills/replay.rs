@@ -534,17 +534,10 @@ pub fn classify_open(app: &AppRef) -> Impact {
     }
 }
 
-/// Programs where Enter and Space only edit text or move around, outside their dialogs.
-const EDITORS: &[&str] = &[
-    "notepad",
-    "notepad++",
-    "wordpad",
-    "winword",
-    "excel",
-    "code",
-    "calc",
-    "calculatorapp",
-];
+/// Programs where Enter and Space only edit text, move around or compute, outside their
+/// dialogs. An app where Enter can send or run something from an ordinary window, such as
+/// a code editor's terminal or an office app's chat pane, does not belong here.
+const EDITORS: &[&str] = &["notepad", "notepad++", "wordpad", "calc", "calculatorapp"];
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Chord {
@@ -639,8 +632,8 @@ fn key_name(token: &str) -> Option<String> {
 /// to, following the action layer's notes. Closing keys and keys into a shell are unknown;
 /// Delete, and Backspace, Ctrl+X or Ctrl+D in Explorer, delete; Ctrl+Enter and Alt+S send.
 /// Enter and Space press whatever has focus, so they take a standard dialog's class, are
-/// routine only in a known editor, and are unknown everywhere else, since they send in chat
-/// apps.
+/// routine only in a plain editor or the calculator, and are unknown everywhere else, since
+/// they send in chat apps and run commands in terminals.
 pub fn classify_press(chord: &str, window: &WindowView) -> Impact {
     let Some(Chord {
         ctrl,
