@@ -26,7 +26,12 @@ $form.Height = 200
 $edit = New-Object Windows.Forms.TextBox
 $edit.AccessibleName = 'Zipline test editor'
 $edit.Dock = 'Top'
+$button = New-Object Windows.Forms.Button
+$button.Text = 'Apply'
+$button.Dock = 'Bottom'
+$button.Add_Click({ $form.Text = 'Zipline applied' })
 $form.Controls.Add($edit)
+$form.Controls.Add($button)
 [Windows.Forms.Application]::Run($form)
 "#;
 
@@ -37,6 +42,51 @@ impl Drop for TestWindow {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+#[test]
+fn native_click_verifies_an_opt_in_window_title_transition() {
+    let window = TestWindow(
+        Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", FIXTURE])
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("launch a separate native Windows Forms fixture"),
+    );
+    let pid = window.0.id();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        match NativeUi::for_process(pid) {
+            Ok(_) => break,
+            Err(error) if Instant::now() >= deadline => {
+                panic!("fixture window is unavailable: {error}")
+            }
+            Err(_) => thread::sleep(Duration::from_millis(100)),
+        }
+    }
+    let run = |title| {
+        Command::new(env!("CARGO_BIN_EXE_zipline"))
+            .args([
+                "--target",
+                "desktop",
+                "--pid",
+                &pid.to_string(),
+                "--no-overlay",
+                "--audit-log",
+                "NUL",
+                "--timeout-ms",
+                "500",
+                "--expect-window-title",
+                title,
+                "click",
+                "Apply",
+            ])
+            .output()
+            .expect("run the native CLI")
+    };
+    let result = run("Zipline applied");
+    assert!(result.status.success(), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stdout).contains("Verified: invoked Apply"));
 }
 
 #[test]

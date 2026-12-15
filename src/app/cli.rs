@@ -70,6 +70,7 @@ pub struct CliConfig {
     pub timeout: Duration,
     pub overlay: bool,
     pub allow_foreground: bool,
+    pub expected_window_title: Option<String>,
     pub brain: ProviderConfig,
 }
 
@@ -84,6 +85,7 @@ impl Default for CliConfig {
             timeout: Duration::from_millis(DEFAULT_TIMEOUT_MS),
             overlay: true,
             allow_foreground: false,
+            expected_window_title: None,
             brain: ProviderConfig::Disabled,
         }
     }
@@ -107,6 +109,7 @@ Target options:
   --headless                              Launch browser target in headless mode
   --profile-dir <DIR>                     Browser automation profile directory
   --pid <PID>                             Bind desktop UIA target to a process ID
+  --expect-window-title <TITLE>           Alternative evidence for a one-shot desktop click (requires --pid)
 
 Runtime options:
   --audit-log <PATH>                      Safety audit log path (default: zipline-audit.log)
@@ -154,6 +157,7 @@ where
     let mut timeout_ms = DEFAULT_TIMEOUT_MS;
     let mut overlay = true;
     let mut allow_foreground = false;
+    let mut expected_window_title = None;
     let mut brain_spec: Option<String> = None;
     let mut brain_addr: Option<SocketAddr> = None;
     let mut voice = None;
@@ -206,6 +210,13 @@ where
                         .parse::<u32>()
                         .map_err(|_| format!("invalid --pid value: {value}"))?,
                 );
+            }
+            "--expect-window-title" => {
+                let value = next_value(&items, &mut i, "--expect-window-title")?;
+                if value.is_empty() || value.contains('\0') || value.encode_utf16().count() > 4096 {
+                    return Err("--expect-window-title requires a nonempty title of at most 4096 UTF-16 code units".into());
+                }
+                expected_window_title = Some(value);
             }
             "--audit-log" => {
                 let value = next_value(&items, &mut i, "--audit-log")?;
@@ -354,6 +365,15 @@ where
         RunMode::Command(positional.join(" "))
     };
 
+    if expected_window_title.is_some()
+        && !(matches!(target, TargetSpec::Desktop { pid: Some(_) })
+            && matches!(mode, RunMode::Command(_)))
+    {
+        return Err(
+            "--expect-window-title requires a one-shot --target desktop command with --pid".into(),
+        );
+    }
+
     // Keep fixture and headless runs non-intrusive by default unless explicitly requested.
     let overlay = if matches!(target, TargetSpec::Fixture) || headless {
         false
@@ -370,6 +390,7 @@ where
         timeout: Duration::from_millis(timeout_ms),
         overlay,
         allow_foreground,
+        expected_window_title,
         brain,
     })
 }

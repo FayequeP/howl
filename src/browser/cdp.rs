@@ -11,7 +11,7 @@ pub(super) struct Session {
 }
 
 pub(super) enum CommandError {
-    Transport,
+    Transport(io::Error),
     Rejected(Json),
 }
 
@@ -62,12 +62,14 @@ impl Session {
         ]);
         self.socket
             .send_text(&message.encode(), until)
-            .map_err(|_| CommandError::Transport)?;
+            .map_err(CommandError::Transport)?;
         loop {
-            let mut message = self.read(until).map_err(|_| CommandError::Transport)?;
+            let mut message = self.read(until).map_err(CommandError::Transport)?;
             if message.get("method").and_then(Json::str).is_some() {
                 if self.events.len() >= 16_384 {
-                    return Err(CommandError::Transport);
+                    return Err(CommandError::Transport(io::Error::other(
+                        "CDP event buffer is full",
+                    )));
                 }
                 self.events.push_back(message);
             } else if message.get("id").and_then(Json::u64) == Some(id)
@@ -76,7 +78,12 @@ impl Session {
                 return if let Some(error) = fields.remove("error") {
                     Err(CommandError::Rejected(error))
                 } else {
-                    fields.remove("result").ok_or(CommandError::Transport)
+                    fields.remove("result").ok_or_else(|| {
+                        CommandError::Transport(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "CDP response has neither result nor error",
+                        ))
+                    })
                 };
             }
         }
