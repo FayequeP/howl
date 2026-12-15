@@ -117,6 +117,7 @@ fn prompt() -> Prompt {
     Prompt {
         system: "SYSTEM RULES".into(),
         user: "Instruction 1: save the note".into(),
+        grammar: String::new(),
     }
 }
 

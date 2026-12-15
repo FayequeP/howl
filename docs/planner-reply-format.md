@@ -29,7 +29,8 @@ The format is built for a small local model:
 | done | `{"done":"Filled in name and email."}` | Claim the task is finished, with a one-line summary. Must be the last line. |
 
 A reply may end without `ask` or `done`: Howl then plays the actions, looks
-at the screen again and gives the model another turn.
+at the screen again and gives the model another turn. It may not end right
+after a step line (rule 1).
 
 ### Fields
 
@@ -73,7 +74,13 @@ Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
 ### Rules
 
 1. Write each step line before its actions. Interleave them (step 1, its
-   actions, step 2, its actions) so the first action arrives early.
+   actions, step 2, its actions) so the first action arrives early. The
+   line after a step line is an `act` or `cancel`, or the `ask` or `done`
+   that ends the reply: a reply never ends right after a step line, and a
+   step line is never followed by another step line. The grammar enforces
+   this. Without the grammar Howl does not reject such a reply, but a step
+   with no actions holds every step behind it until a later reply gives it
+   actions or cancels it.
 2. Steps run in the order they were first declared; actions within a step run
    in act id order. A new step goes to the end of the plan.
 3. Use only controls in this turn's table. To act on something that appears
@@ -268,8 +275,8 @@ checks ranges, lengths, key names and ids. A caller may replace `control`
 with the ids of the current table, as `src/planner/grammar.rs` does.
 
 ```gbnf
-root    ::= (body nl)* (body nl? | end nl?)
-body    ::= step | act | cancel
+root    ::= (body nl)* (body | end | step nl end) nl?
+body    ::= step nl (act | cancel) | act | cancel
 end     ::= ask | done
 nl      ::= "\n"
 step    ::= "{\"step\":" id ",\"goal\":" text "}"

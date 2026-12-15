@@ -3,8 +3,8 @@ use super::boundary::Snapshot;
 /// GBNF for llama.cpp that forces the structure and key order of a reply.
 /// The parser still checks ranges, lengths and ids. Kept identical to the
 /// grammar in docs/planner-reply-format.md.
-pub const GRAMMAR: &str = r#"root    ::= (body nl)* (body nl? | end nl?)
-body    ::= step | act | cancel
+pub const GRAMMAR: &str = r#"root    ::= (body nl)* (body | end | step nl end) nl?
+body    ::= step nl (act | cancel) | act | cancel
 end     ::= ask | done
 nl      ::= "\n"
 step    ::= "{\"step\":" id ",\"goal\":" text "}"

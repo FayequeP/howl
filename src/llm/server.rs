@@ -1,0 +1,661 @@
+//! The managed llama.cpp server and the planner model on top of it.
+
+use super::{
+    catalog::{ModelSpec, QWEN3_5_4B},
+    error::LocalModelError,
+    install::{Installed, LocalInstall, hide_console_window},
+    memory::{Memory, check_memory, system_memory},
+};
+use crate::planner::{Model, ModelError, Prompt};
+use ring::rand::{SecureRandom, SystemRandom};
+use serde_json::{Value, json};
+use std::{
+    fs::{self, File},
+    io::{self, BufRead, BufReader, Read},
+    net::{Ipv4Addr, TcpListener},
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+use ureq::Agent;
+
+/// The only address the server listens on and the client talks to.
+pub const HOST: Ipv4Addr = Ipv4Addr::LOCALHOST;
+/// llama-server reads its API key from this variable, which keeps the key
+/// out of the process list.
+pub const API_KEY_ENV: &str = "LLAMA_API_KEY";
+const HEALTH_POLL: Duration = Duration::from_millis(100);
+const EXIT_GRACE: Duration = Duration::from_secs(1);
+const LOG_FILE: &str = "llama-server.log";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalModelConfig {
+    pub install: LocalInstall,
+    pub model: ModelSpec,
+    pub threads: usize,
+    /// Context in tokens. The trial measured memory at 4096.
+    pub context: u32,
+    pub max_reply_tokens: u32,
+    /// How long the server may take to load the model and report healthy.
+    pub start_timeout: Duration,
+    /// How long one reply may take, prompt reading included. On an old
+    /// laptop CPU the first reply of a task can take over a minute.
+    pub reply_timeout: Duration,
+}
+
+impl LocalModelConfig {
+    pub fn new(install: LocalInstall, model: ModelSpec) -> Self {
+        let cores = thread::available_parallelism().map_or(2, usize::from);
+        Self {
+            install,
+            model,
+            threads: cores.clamp(1, 4),
+            context: 4096,
+            max_reply_tokens: 600,
+            start_timeout: Duration::from_secs(180),
+            reply_timeout: Duration::from_secs(240),
+        }
+    }
+}
+
+impl Default for LocalModelConfig {
+    fn default() -> Self {
+        let root = LocalInstall::default_root().unwrap_or_else(|| PathBuf::from("llm"));
+        Self::new(LocalInstall::new(root), QWEN3_5_4B)
+    }
+}
+
+/// Where the server must listen. Its API key is passed in [`API_KEY_ENV`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Endpoint {
+    pub port: u16,
+}
+
+/// Builds the server command from an install. Tests swap in a fake server.
+pub type Launch = Box<dyn Fn(&Installed, &LocalModelConfig, Endpoint) -> Command>;
+pub type MemoryProbe = Box<dyn Fn() -> Option<Memory>>;
+
+/// The llama-server command line: loopback only, offline, one slot, no web
+/// UI, no thinking, and weights left unrepacked to save memory.
+pub fn llama_command(
+    installed: &Installed,
+    config: &LocalModelConfig,
+    endpoint: Endpoint,
+) -> Command {
+    let mut command = Command::new(&installed.server);
+    command
+        .arg("--model")
+        .arg(&installed.model)
+        .args(["--host", &HOST.to_string()])
+        .args(["--port", &endpoint.port.to_string()])
+        .args(["--ctx-size", &config.context.to_string()])
+        .args(["--threads", &config.threads.to_string()])
+        .args(["--parallel", "1"])
+        .args(["--cache-ram", "0"])
+        .args(["--reasoning", "off"])
+        .args(["--fit", "off"])
+        .args(["--no-repack", "--no-webui", "--offline"]);
+    if let Some(dir) = installed.server.parent() {
+        command.current_dir(dir);
+    }
+    command
+}
+
+struct Server {
+    child: Child,
+    /// Kills the server when Zipline exits in any way, even without unwinding.
+    _job: job::KillOnClose,
+    base: String,
+    api_key: String,
+    log: PathBuf,
+    agent: Agent,
+}
+
+impl Server {
+    /// Why the process is gone, if it is.
+    fn exited(&mut self) -> Option<String> {
+        match self.child.try_wait() {
+            Ok(None) => None,
+            Ok(Some(status)) => Some(crash_detail(&status.to_string(), &self.log)),
+            Err(err) => Some(err.to_string()),
+        }
+    }
+
+    /// Like [\`Server::exited\`], but gives a dying process a moment: its
+    /// socket can close before the operating system reports it gone.
+    fn exited_soon(&mut self) -> Option<String> {
+        let started = Instant::now();
+        loop {
+            let exited = self.exited();
+            if exited.is_some() || started.elapsed() >= EXIT_GRACE {
+                return exited;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn stop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn crash_detail(status: &str, log: &PathBuf) -> String {
+    let text = fs::read_to_string(log).unwrap_or_default();
+    let tail: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let tail = tail[tail.len().saturating_sub(3)..].join(" | ");
+    let tail: String = tail.chars().take(300).collect();
+    if tail.is_empty() {
+        format!("the server {status}")
+    } else {
+        format!("the server {status}; last log lines: {tail}")
+    }
+}
+
+/// A local model run by llama-server. It starts on the first reply (or on
+/// [`LocalModel::start`]), checks the install and free memory first, and
+/// stops when dropped. A crashed server is reported once and started again
+/// on the next reply.
+pub struct LocalModel {
+    config: LocalModelConfig,
+    launch: Launch,
+    memory: MemoryProbe,
+    server: Option<Server>,
+}
+
+impl LocalModel {
+    pub fn new(config: LocalModelConfig) -> Self {
+        Self::with_hooks(config, Box::new(llama_command), Box::new(system_memory))
+    }
+
+    pub fn with_hooks(config: LocalModelConfig, launch: Launch, memory: MemoryProbe) -> Self {
+        Self {
+            config,
+            launch,
+            memory,
+            server: None,
+        }
+    }
+
+    pub fn config(&self) -> &LocalModelConfig {
+        &self.config
+    }
+
+    pub fn is_running(&mut self) -> bool {
+        match &mut self.server {
+            Some(server) => server.exited().is_none(),
+            None => false,
+        }
+    }
+
+    /// The server's process id while it runs.
+    pub fn process_id(&self) -> Option<u32> {
+        self.server.as_ref().map(|server| server.child.id())
+    }
+
+    /// Start the server and wait until it reports healthy. Does nothing if it
+    /// already runs.
+    pub fn start(&mut self) -> Result<(), LocalModelError> {
+        if let Some(server) = &mut self.server {
+            match server.exited() {
+                None => return Ok(()),
+                Some(_) => self.server = None,
+            }
+        }
+        let installed = self.config.install.check(&self.config.model)?;
+        check_memory(&self.config.model, (self.memory)())?;
+
+        let port = free_port().map_err(|err| LocalModelError::StartFailed(err.to_string()))?;
+        let api_key = new_api_key()?;
+        let log = self.config.install.root.join(LOG_FILE);
+        let log_file = File::create(&log).map_err(|err| LocalModelError::Disk(err.to_string()))?;
+        let log_err = log_file
+            .try_clone()
+            .map_err(|err| LocalModelError::Disk(err.to_string()))?;
+        let mut command = (self.launch)(&installed, &self.config, Endpoint { port });
+        command
+            .env(API_KEY_ENV, &api_key)
+            .stdin(Stdio::null())
+            .stdout(log_file)
+            .stderr(log_err);
+        hide_console_window(&mut command);
+        let mut child = command
+            .spawn()
+            .map_err(|err| LocalModelError::StartFailed(err.to_string()))?;
+        let job = match job::KillOnClose::assign(&child) {
+            Ok(job) => job,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(LocalModelError::StartFailed(format!(
+                    "could not tie the server to Zipline: {err}"
+                )));
+            }
+        };
+        let agent: Agent = Agent::config_builder()
+            .proxy(None)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_connect(Some(Duration::from_secs(2)))
+            .timeout_global(Some(self.config.reply_timeout))
+            .build()
+            .into();
+        let mut server = Server {
+            child,
+            _job: job,
+            base: format!("http://{HOST}:{port}"),
+            api_key,
+            log,
+            agent,
+        };
+        wait_healthy(&mut server, self.config.start_timeout)?;
+        self.server = Some(server);
+        Ok(())
+    }
+
+    /// Stop the server if it runs.
+    pub fn stop(&mut self) {
+        self.server = None;
+    }
+
+    /// Send `prompt` with its grammar and stream the reply text.
+    pub fn complete(&mut self, prompt: &Prompt) -> Result<ReplyStream<'_>, LocalModelError> {
+        self.start()?;
+        let body = request_body(&self.config, prompt);
+        let timeout = self.config.reply_timeout;
+        let server = self.server.as_mut().expect("started");
+        let sent = server
+            .agent
+            .post(format!("{}/v1/chat/completions", server.base))
+            .header("Authorization", format!("Bearer {}", server.api_key))
+            .header("Content-Type", "application/json")
+            .send(body.to_string());
+        let response = match sent {
+            Ok(response) => response,
+            Err(err) => {
+                let error = classify(server, &err.to_string(), is_timeout(&err), timeout);
+                if matches!(error, LocalModelError::Crashed(_)) {
+                    self.server = None;
+                }
+                return Err(error);
+            }
+        };
+        let status = response.status().as_u16();
+        if status != 200 {
+            let mut text = String::new();
+            let _ = response
+                .into_body()
+                .into_reader()
+                .take(2000)
+                .read_to_string(&mut text);
+            return Err(LocalModelError::Server(format!(
+                "HTTP {status}: {}",
+                server_message(&text)
+            )));
+        }
+        let reader = BufReader::new(response.into_body().into_reader());
+        Ok(ReplyStream {
+            reader: Box::new(reader),
+            server: &mut self.server,
+            timeout,
+            finished: false,
+        })
+    }
+}
+
+impl Drop for LocalModel {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl Model for LocalModel {
+    fn reply<'a>(
+        &'a mut self,
+        prompt: &Prompt,
+    ) -> Box<dyn Iterator<Item = Result<String, ModelError>> + 'a> {
+        match self.complete(prompt) {
+            Ok(stream) => Box::new(stream),
+            Err(error) => Box::new(std::iter::once(Err(error.into()))),
+        }
+    }
+}
+
+/// The streamed text of one reply. Dropping it closes the connection, which
+/// makes llama-server stop generating.
+pub struct ReplyStream<'a> {
+    reader: Box<dyn BufRead + 'a>,
+    server: &'a mut Option<Server>,
+    timeout: Duration,
+    finished: bool,
+}
+
+impl ReplyStream<'_> {
+    fn fail(&mut self, error: LocalModelError) -> Option<Result<String, ModelError>> {
+        self.finished = true;
+        if matches!(error, LocalModelError::Crashed(_)) {
+            *self.server = None;
+        }
+        Some(Err(error.into()))
+    }
+}
+
+impl Iterator for ReplyStream<'_> {
+    type Item = Result<String, ModelError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while !self.finished {
+            let mut line = String::new();
+            let read = self.reader.read_line(&mut line);
+            let error = match read {
+                Ok(0) => {
+                    let error = match self.server.as_mut().and_then(Server::exited_soon) {
+                        Some(detail) => LocalModelError::Crashed(detail),
+                        None => LocalModelError::Server("the reply ended without [DONE]".into()),
+                    };
+                    return self.fail(error);
+                }
+                Ok(_) => match parse_event(&line) {
+                    Event::Skip => continue,
+                    Event::Text(text) => return Some(Ok(text)),
+                    Event::Done => {
+                        self.finished = true;
+                        return None;
+                    }
+                    Event::Error(message) => LocalModelError::Server(message),
+                },
+                Err(err) => {
+                    let timed_out = err.kind() == io::ErrorKind::TimedOut
+                        || err.to_string().to_lowercase().contains("timeout");
+                    match self.server.as_mut() {
+                        Some(server) => classify(server, &err.to_string(), timed_out, self.timeout),
+                        None => LocalModelError::Server(err.to_string()),
+                    }
+                }
+            };
+            return self.fail(error);
+        }
+        None
+    }
+}
+
+enum Event {
+    Skip,
+    Text(String),
+    Done,
+    Error(String),
+}
+
+/// One line of the server-sent event stream.
+fn parse_event(line: &str) -> Event {
+    let Some(data) = line.trim_end().strip_prefix("data:") else {
+        return Event::Skip;
+    };
+    let data = data.trim();
+    if data == "[DONE]" {
+        return Event::Done;
+    }
+    let Ok(value) = serde_json::from_str::<Value>(data) else {
+        return Event::Error(format!(
+            "unreadable stream event: {}",
+            data.chars().take(120).collect::<String>()
+        ));
+    };
+    if let Some(error) = value.get("error") {
+        return Event::Error(server_message(&error.to_string()));
+    }
+    match value
+        .pointer("/choices/0/delta/content")
+        .and_then(Value::as_str)
+    {
+        Some(text) if !text.is_empty() => Event::Text(text.to_owned()),
+        _ => Event::Skip,
+    }
+}
+
+fn server_message(text: &str) -> String {
+    let message = serde_json::from_str::<Value>(text).ok().and_then(|value| {
+        value
+            .pointer("/error/message")
+            .or_else(|| value.get("message"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    });
+    message
+        .unwrap_or_else(|| text.trim().to_owned())
+        .chars()
+        .take(300)
+        .collect()
+}
+
+fn request_body(config: &LocalModelConfig, prompt: &Prompt) -> Value {
+    let mut body = json!({
+        "messages": [
+            {"role": "system", "content": prompt.system},
+            {"role": "user", "content": prompt.user},
+        ],
+        "stream": true,
+        "temperature": 0,
+        "top_k": 1,
+        "max_tokens": config.max_reply_tokens,
+        "cache_prompt": true,
+        "chat_template_kwargs": {"enable_thinking": false},
+    });
+    if !prompt.grammar.is_empty() {
+        body["grammar"] = Value::String(prompt.grammar.clone());
+    }
+    body
+}
+
+fn classify(
+    server: &mut Server,
+    detail: &str,
+    timed_out: bool,
+    limit: Duration,
+) -> LocalModelError {
+    if timed_out {
+        return match server.exited() {
+            Some(exit) => LocalModelError::Crashed(exit),
+            None => LocalModelError::ReplyTimeout(limit),
+        };
+    }
+    match server.exited_soon() {
+        Some(exit) => LocalModelError::Crashed(exit),
+        None => LocalModelError::Server(detail.to_owned()),
+    }
+}
+
+fn is_timeout(error: &ureq::Error) -> bool {
+    match error {
+        ureq::Error::Timeout(_) => true,
+        ureq::Error::Io(err) => err.kind() == io::ErrorKind::TimedOut,
+        _ => false,
+    }
+}
+
+fn wait_healthy(server: &mut Server, limit: Duration) -> Result<(), LocalModelError> {
+    let started = Instant::now();
+    let url = format!("{}/health", server.base);
+    loop {
+        if let Some(detail) = server.exited() {
+            return Err(LocalModelError::Crashed(detail));
+        }
+        let healthy = server
+            .agent
+            .get(&url)
+            .config()
+            .timeout_global(Some(Duration::from_secs(2)))
+            .build()
+            .call()
+            .is_ok_and(|response| response.status().as_u16() == 200);
+        if healthy {
+            return Ok(());
+        }
+        if started.elapsed() >= limit {
+            server.stop();
+            return Err(LocalModelError::StartTimeout(limit));
+        }
+        thread::sleep(HEALTH_POLL);
+    }
+}
+
+#[cfg(windows)]
+mod job {
+    use std::{ffi::c_void, io, os::windows::io::AsRawHandle, process::Child};
+    use windows::{
+        Win32::{
+            Foundation::{CloseHandle, HANDLE},
+            System::JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+                SetInformationJobObject,
+            },
+        },
+        core::PCWSTR,
+    };
+
+    /// A job object that kills its processes when its last handle closes,
+    /// which Windows does when Zipline exits, crashes or is killed.
+    pub struct KillOnClose(HANDLE);
+
+    impl KillOnClose {
+        #[allow(unsafe_code)]
+        pub fn assign(child: &Child) -> io::Result<Self> {
+            // SAFETY: no security attributes and no name; the handle is owned
+            // by the returned value and closed on drop.
+            let job = Self(unsafe { CreateJobObjectW(None, PCWSTR::null()) }?);
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // SAFETY: `limits` is a valid JOBOBJECT_EXTENDED_LIMIT_INFORMATION of
+            // the given size, and `job.0` is a valid job handle.
+            unsafe {
+                SetInformationJobObject(
+                    job.0,
+                    JobObjectExtendedLimitInformation,
+                    (&raw const limits).cast::<c_void>(),
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            }?;
+            // SAFETY: both handles are valid; the child's handle is owned by
+            // `child`, which outlives this call.
+            unsafe { AssignProcessToJobObject(job.0, HANDLE(child.as_raw_handle())) }?;
+            Ok(job)
+        }
+    }
+
+    impl Drop for KillOnClose {
+        #[allow(unsafe_code)]
+        fn drop(&mut self) {
+            // SAFETY: the handle came from CreateJobObjectW and is closed once.
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+/// Elsewhere the server is stopped only by [`LocalModel::stop`] and drop.
+#[cfg(not(windows))]
+mod job {
+    use std::{io, process::Child};
+
+    pub struct KillOnClose;
+
+    impl KillOnClose {
+        pub fn assign(_: &Child) -> io::Result<Self> {
+            Ok(Self)
+        }
+    }
+}
+
+fn free_port() -> io::Result<u16> {
+    Ok(TcpListener::bind((HOST, 0))?.local_addr()?.port())
+}
+
+fn new_api_key() -> Result<String, LocalModelError> {
+    let mut bytes = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| LocalModelError::StartFailed("could not create an API key".into()))?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::catalog::QWEN3_5_4B;
+
+    fn config() -> LocalModelConfig {
+        LocalModelConfig::new(LocalInstall::new("/llm"), QWEN3_5_4B)
+    }
+
+    #[test]
+    fn the_server_listens_on_loopback_only_and_stays_offline() {
+        let installed = Installed {
+            server: PathBuf::from("/llm/llama-b13335/llama-server"),
+            model: PathBuf::from("/llm/models/Qwen3.5-4B-Q3_K_M.gguf"),
+        };
+        let command = llama_command(&installed, &config(), Endpoint { port: 4321 });
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let after = |flag: &str| {
+            let index = args.iter().position(|arg| arg == flag).unwrap();
+            args[index + 1].clone()
+        };
+        assert_eq!(after("--host"), "127.0.0.1");
+        assert_eq!(after("--port"), "4321");
+        assert_eq!(after("--ctx-size"), "4096");
+        assert_eq!(after("--model"), "/llm/models/Qwen3.5-4B-Q3_K_M.gguf");
+        for flag in ["--offline", "--no-repack", "--no-webui"] {
+            assert!(args.iter().any(|arg| arg == flag), "{flag}");
+        }
+        for flag in ["-hf", "--hf-repo", "--model-url", "-mu", "--api-key"] {
+            assert!(!args.iter().any(|arg| arg == flag), "{flag}");
+        }
+    }
+
+    #[test]
+    fn the_request_carries_the_grammar_and_no_thinking() {
+        let prompt = Prompt {
+            system: "sys".into(),
+            user: "user".into(),
+            grammar: "root ::= \"x\"".into(),
+        };
+        let body = request_body(&config(), &prompt);
+        assert_eq!(body["grammar"], "root ::= \"x\"");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["temperature"], 0);
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(body["messages"][0]["content"], "sys");
+        assert_eq!(body["messages"][1]["content"], "user");
+    }
+
+    #[test]
+    fn reads_the_event_stream() {
+        assert!(matches!(
+            parse_event("data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"st\"}}]}\n"),
+            Event::Text(text) if text == "{\"st"
+        ));
+        assert!(matches!(parse_event("data: [DONE]\n"), Event::Done));
+        assert!(matches!(parse_event("\n"), Event::Skip));
+        assert!(matches!(
+            parse_event("data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}"),
+            Event::Skip
+        ));
+        assert!(matches!(
+            parse_event("data: {\"error\":{\"message\":\"bad grammar\"}}"),
+            Event::Error(message) if message == "bad grammar"
+        ));
+    }
+}
