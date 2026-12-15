@@ -45,7 +45,7 @@ impl Drop for TestWindow {
 }
 
 #[test]
-fn native_click_verifies_a_window_title_transition_without_extra_flags() {
+fn native_invoke_verifies_a_window_title_transition_but_not_an_unchanged_window() {
     let window = TestWindow(
         Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", FIXTURE])
@@ -55,46 +55,40 @@ fn native_click_verifies_a_window_title_transition_without_extra_flags() {
     );
     let pid = window.0.id();
     let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
+    let (mut reader, mut events, mut executor) = loop {
         match NativeUi::for_process(pid) {
-            Ok(_) => break,
+            Ok(adapters) => break adapters,
             Err(error) if Instant::now() >= deadline => {
                 panic!("fixture window is unavailable: {error}")
             }
             Err(_) => thread::sleep(Duration::from_millis(100)),
         }
-    }
-    let run = || {
-        Command::new(env!("CARGO_BIN_EXE_zipline"))
-            .args([
-                "--target",
-                "desktop",
-                "--pid",
-                &pid.to_string(),
-                "--no-overlay",
-                "--audit-log",
-                "NUL",
-                "click",
-                "Apply",
-            ])
-            .output()
-            .expect("run the native CLI")
     };
+    let mut run = |timeout| {
+        let target = reader
+            .snapshot()
+            .elements
+            .into_iter()
+            .find(|element| element.role == Role::Button && element.name == "Apply")
+            .expect("the real UIA tree exposes the Apply button")
+            .reference;
+        events.discard_pending();
+        let receipt = executor
+            .execute(
+                &Action {
+                    target,
+                    operation: Operation::Invoke,
+                },
+                Route::BackgroundOnly,
+            )
+            .expect("dispatch InvokePattern");
+        EventVerifier.verify(receipt, &mut events, timeout)
+    };
+    let timeout = Duration::from_secs(2);
     let start = Instant::now();
-    let result = run();
-    assert!(result.status.success(), "{result:?}");
-    assert!(String::from_utf8_lossy(&result.stdout).contains("Verified: invoked Apply"));
-    assert!(
-        start.elapsed() < Duration::from_secs(2),
-        "elapsed: {:?}",
-        start.elapsed()
-    );
-
-    let unchanged = run();
-    assert!(!unchanged.status.success(), "{unchanged:?}");
-    assert!(
-        String::from_utf8_lossy(&unchanged.stdout).contains("Unverified (Unknown): invoked Apply")
-    );
+    assert_eq!(run(timeout), Verification::Verified);
+    assert!(start.elapsed() < timeout, "elapsed: {:?}", start.elapsed());
+    assert_eq!(run(Duration::from_millis(300)), Verification::Unknown);
 }
 
 #[test]
