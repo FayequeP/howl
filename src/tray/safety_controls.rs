@@ -547,9 +547,11 @@ mod tests {
     fn controls(name: &str) -> (TaskControls, std::path::PathBuf) {
         let path = std::env::temp_dir()
             .join(format!(
-                "zipline-safety-{name}-{}-{:?}",
+                "zipline-safety-{name}-{}-{}",
                 std::process::id(),
                 std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |since| since.as_nanos())
             ))
             .join("activity.log");
         (
