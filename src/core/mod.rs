@@ -18,6 +18,7 @@ impl Engine<'_> {
             Decision::Block => return StepOutcome::Blocked,
         }
 
+        self.events.discard_pending();
         let receipt = match self
             .actions
             .execute(&proposal.action, Route::BackgroundOnly)

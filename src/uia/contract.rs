@@ -57,6 +57,9 @@ pub trait UiReader {
 }
 
 pub trait UiEvents {
+    /// Discard evidence already pending immediately before an action is dispatched.
+    fn discard_pending(&mut self);
+
     /// Wait no longer than the remaining timeout. Return `None` when no event arrives.
     fn next_event(&mut self, timeout: Duration) -> Option<UiEvent>;
 }

@@ -26,6 +26,8 @@ impl UiReader for NoBrowser {
 }
 
 impl UiEvents for NoBrowser {
+    fn discard_pending(&mut self) {}
+
     fn next_event(&mut self, _timeout: Duration) -> Option<UiEvent> {
         None
     }

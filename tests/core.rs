@@ -14,13 +14,19 @@ use zipline::{
         contract::{Impact, Proposal},
     },
     uia::{
-        FixtureUi,
-        contract::{ChangeKind, Element, ElementRef, Role, Snapshot, TreeQuality, UiEvent},
+        FixtureEventSink, FixtureUi,
+        contract::{
+            ChangeKind, Element, ElementRef, Role, Snapshot, TreeQuality, UiEvent, UiEvents,
+        },
     },
     verification::{EventVerifier, contract::Verification},
 };
 
 const SAVE: ElementRef = ElementRef { snapshot: 1, id: 1 };
+const SAVE_INVOKED: UiEvent = UiEvent {
+    source: SAVE,
+    kind: ChangeKind::Invoked,
+};
 const TIMEOUT: Duration = Duration::from_secs(1);
 
 fn save_snapshot() -> Snapshot {
@@ -44,14 +50,14 @@ fn save_action() -> Action {
 
 fn run(
     snapshot: Snapshot,
-    events: impl IntoIterator<Item = UiEvent>,
+    events: &mut dyn UiEvents,
     command: &str,
     resolver: &dyn CommandResolver,
     executor: &mut dyn ActionExecutor,
 ) -> StepOutcome {
     Engine {
-        reader: &mut FixtureUi::new(snapshot.clone(), []),
-        events: &mut FixtureUi::new(snapshot, events),
+        reader: &mut FixtureUi::new(snapshot, []),
+        events,
         commands: resolver,
         safety: &FixedPolicy,
         actions: executor,
@@ -65,6 +71,22 @@ struct NeverExecute;
 impl ActionExecutor for NeverExecute {
     fn execute(&mut self, _action: &Action, _route: Route) -> Result<Receipt, ActionError> {
         panic!("the action must not be executed")
+    }
+}
+
+struct EvidenceExecutor {
+    sink: FixtureEventSink,
+    emitted: Option<UiEvent>,
+}
+
+impl ActionExecutor for EvidenceExecutor {
+    fn execute(&mut self, _action: &Action, _route: Route) -> Result<Receipt, ActionError> {
+        if let Some(event) = self.emitted {
+            self.sink.emit(event);
+        }
+        Ok(Receipt {
+            expected: SAVE_INVOKED,
+        })
     }
 }
 
@@ -96,6 +118,7 @@ fn demo_verifies_the_fixture_end_to_end() {
 #[test]
 fn unrelated_event_does_not_verify_the_action() {
     let snapshot = save_snapshot();
+    let mut events = FixtureUi::new(snapshot.clone(), []);
     let unrelated = UiEvent {
         source: ElementRef {
             snapshot: 0,
@@ -103,14 +126,39 @@ fn unrelated_event_does_not_verify_the_action() {
         },
         kind: ChangeKind::Invoked,
     };
+    let mut executor = EvidenceExecutor {
+        sink: events.event_sink(),
+        emitted: Some(unrelated),
+    };
 
     assert_eq!(
         run(
-            snapshot.clone(),
-            [unrelated],
+            snapshot,
+            &mut events,
             "click save",
             &FixtureGrammar,
-            &mut FixtureExecutor(snapshot)
+            &mut executor
+        ),
+        StepOutcome::Completed(Verification::Unknown),
+    );
+}
+
+#[test]
+fn matching_evidence_queued_before_dispatch_does_not_verify_the_action() {
+    let snapshot = save_snapshot();
+    let mut events = FixtureUi::new(snapshot.clone(), [SAVE_INVOKED]);
+    let mut executor = EvidenceExecutor {
+        sink: events.event_sink(),
+        emitted: None,
+    };
+
+    assert_eq!(
+        run(
+            snapshot,
+            &mut events,
+            "click save",
+            &FixtureGrammar,
+            &mut executor
         ),
         StepOutcome::Completed(Verification::Unknown),
     );
@@ -120,14 +168,16 @@ fn unrelated_event_does_not_verify_the_action() {
 fn stale_target_fails_before_verification() {
     let mut newer = save_snapshot();
     newer.version += 1;
+    let mut events = FixtureUi::default();
+    let mut executor = FixtureExecutor::new(newer, events.event_sink());
 
     assert_eq!(
         run(
             save_snapshot(),
-            [],
+            &mut events,
             "click save",
             &FixtureGrammar,
-            &mut FixtureExecutor(newer)
+            &mut executor
         ),
         StepOutcome::ActionFailed(ActionError::StaleTarget),
     );
@@ -143,7 +193,7 @@ fn no_match_or_multiple_matches_do_not_execute() {
     assert_eq!(
         run(
             snapshot.clone(),
-            [],
+            &mut FixtureUi::default(),
             "open calendar",
             &FixtureGrammar,
             &mut NeverExecute
@@ -153,7 +203,7 @@ fn no_match_or_multiple_matches_do_not_execute() {
     assert_eq!(
         run(
             snapshot,
-            [],
+            &mut FixtureUi::default(),
             "click save",
             &FixtureGrammar,
             &mut NeverExecute
@@ -175,7 +225,7 @@ fn confirmation_and_blocked_proposals_do_not_execute() {
         assert_eq!(
             run(
                 save_snapshot(),
-                [],
+                &mut FixtureUi::default(),
                 "",
                 &FixedProposal(impact),
                 &mut NeverExecute
@@ -186,7 +236,7 @@ fn confirmation_and_blocked_proposals_do_not_execute() {
     assert_eq!(
         run(
             save_snapshot(),
-            [],
+            &mut FixtureUi::default(),
             "",
             &FixedProposal(Impact::AdminOrUac),
             &mut NeverExecute
