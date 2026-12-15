@@ -6,8 +6,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 . "$PSScriptRoot/assets.ps1"
-$repo = (Resolve-Path "$PSScriptRoot/../..").Path
-$cache = (New-Item -ItemType Directory -Force "$repo/target/voice-assets").FullName
+$repo = (Resolve-Path -LiteralPath "$PSScriptRoot/../..").Path
+$cache = [IO.Directory]::CreateDirectory("$repo/target/voice-assets").FullName
 $report = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ReportPath)
 if (Test-Path -LiteralPath $report) { Remove-Item -LiteralPath $report }
 
@@ -73,7 +73,7 @@ $previousEnvironment = @{
     VOSK_DLL = $env:VOSK_DLL
     VOSK_MODEL = $env:VOSK_MODEL
 }
-Push-Location $repo
+Push-Location -LiteralPath $repo
 try {
     Import-VoiceAudioDevices $cache
     $cable = Get-VoiceCable
@@ -115,7 +115,7 @@ try {
     } finally {
         $tts.Dispose()
     }
-    foreach ($recording in (Get-Content "$PSScriptRoot/recordings.json" -Raw | ConvertFrom-Json)) {
+    foreach ($recording in (Get-Content -LiteralPath "$PSScriptRoot/recordings.json" -Raw | ConvertFrom-Json)) {
         $source = Get-Recording $recording
         $wave = "$($recording.id).wav"
         $trim = if ($recording.PSObject.Properties['trim_end_seconds']) { @('-t', $recording.trim_end_seconds) }
@@ -137,7 +137,7 @@ try {
         $variant
     }
     $env:ZIPLINE_VOICE_CASES = "$cache/cases.json"
-    @($cases + $noisyCases) | ConvertTo-Json -Depth 4 | Set-Content $env:ZIPLINE_VOICE_CASES -Encoding Ascii
+    @($cases + $noisyCases) | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $env:ZIPLINE_VOICE_CASES -Encoding Ascii
     $env:ZIPLINE_VOICE_REPORT = $report
     $env:VOSK_DLL = "$cache/vosk/vosk-win64-0.3.45/libvosk.dll"
     $env:VOSK_MODEL = "$cache/model/vosk-model-small-en-us-0.15"
