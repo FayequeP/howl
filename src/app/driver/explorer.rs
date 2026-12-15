@@ -13,6 +13,7 @@ use std::{
     fs,
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
+        fs::OpenOptionsExt,
         io::AsRawHandle,
     },
     path::{Path, PathBuf},
@@ -22,8 +23,8 @@ use windows::{
     Win32::{
         Foundation::{HANDLE, HWND},
         Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, FindClose, FindFirstFileW, GetFileInformationByHandle,
-            MOVEFILE_REPLACE_EXISTING, MoveFileExW, WIN32_FIND_DATAW,
+            BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FindClose, FindFirstFileW,
+            GetFileInformationByHandle, MOVEFILE_REPLACE_EXISTING, MoveFileExW, WIN32_FIND_DATAW,
         },
         System::Com::{
             CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance,
@@ -162,7 +163,11 @@ pub(super) struct FileIdentity {
 
 #[allow(unsafe_code)]
 pub(super) fn file_identity(path: &Path) -> Result<FileIdentity, ActionError> {
-    let file = fs::File::open(path).map_err(|_| ActionError::Unavailable)?;
+    let file = fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(path)
+        .map_err(|_| ActionError::Unavailable)?;
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
         .map_err(|_| ActionError::Unavailable)?;
@@ -174,6 +179,29 @@ pub(super) fn file_identity(path: &Path) -> Result<FileIdentity, ActionError> {
             info.ftCreationTime.dwLowDateTime,
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_does_not_require_read_access_to_file_contents() {
+        let path =
+            std::env::temp_dir().join(format!("zipline-file-identity-{}", std::process::id()));
+        let writer = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        let cannot_read = fs::File::open(&path).is_err();
+        let identity = file_identity(&path);
+        drop(writer);
+        fs::remove_file(path).unwrap();
+        assert!(cannot_read);
+        assert!(identity.is_ok());
+    }
 }
 
 #[allow(unsafe_code)]
