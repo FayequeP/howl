@@ -3,8 +3,7 @@
 The Windows console demo supports two offline CPU recognizers. **Vosk is
 recommended for short commands** based on the measurements below; sherpa-onnx
 Zipformer is available with `--voice-sherpa`. Neither needs an account, API
-key, or GPU. The tray command bar and `zipline click save` work without voice
-assets.
+key, or GPU.
 
 ## Guided setup (recommended)
 
@@ -29,7 +28,8 @@ Once voice is installed, start Zipline Tray and hold **Ctrl+Alt+Space**. The
 model loads on first use; wait for **Listening** before speaking, then release
 the shortcut. Subsequent holds reuse the loaded model until you quit Zipline.
 If voice or your microphone isn't working, choose **Setup guide & voice...**
-from the tray menu to repair it.
+from the tray menu to repair it. Without a microphone, use
+`--voice-file <path>` with `--voice` in the console.
 
 ## Console demo
 

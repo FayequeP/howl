@@ -204,6 +204,7 @@ fn prompt(command: &str, elements: &[crate::uia::contract::Element]) -> String {
                 Role::Button => "button",
                 Role::Edit => "edit",
                 Role::Checkbox => "checkbox",
+                Role::Document => "document",
                 Role::Other => "other",
             };
             let name: String = element
@@ -261,7 +262,7 @@ fn parse_action(
         (SuggestedOperation::SetValue { value }, Role::Edit) if value.len() <= 1024 => {
             Operation::SetValue(value)
         }
-        (SuggestedOperation::Scroll { lines }, Role::Edit | Role::Other)
+        (SuggestedOperation::Scroll { lines }, Role::Edit | Role::Other | Role::Document)
             if (-100..=100).contains(&lines) && lines != 0 =>
         {
             Operation::Scroll { lines }
@@ -433,6 +434,38 @@ mod tests {
     use crate::uia::contract::{Element, ElementRef};
 
     use super::*;
+
+    #[test]
+    fn provider_can_suggest_bounded_scrolling_of_a_document() {
+        let target = ElementRef { snapshot: 1, id: 2 };
+        let elements = [Element {
+            reference: target,
+            role: Role::Document,
+            name: "Course page".into(),
+        }];
+        let scroll = |lines| {
+            format!(
+                r#"{{"action":{{"target":0,"operation":{{"kind":"scroll","lines":{lines}}}}}}}"#
+            )
+        };
+        assert_eq!(
+            parse_action(&scroll(-3), &elements),
+            Ok(Some(Action {
+                target,
+                operation: Operation::Scroll { lines: -3 },
+            }))
+        );
+        for lines in [0, 101] {
+            assert_eq!(
+                parse_action(&scroll(lines), &elements),
+                Err(BrainError::InvalidResponse)
+            );
+        }
+        assert_eq!(
+            parse_action(&scroll(3), &[]),
+            Err(BrainError::InvalidResponse)
+        );
+    }
 
     #[test]
     fn default_off_and_construction_does_not_require_credentials() {

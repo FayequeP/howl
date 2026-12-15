@@ -110,7 +110,7 @@ fn wav_data(reader: &mut (impl Read + Seek), len: u64) -> io::Result<(u64, u64)>
                         if extension_size < 22 || 18 + extension_size > size {
                             return Err(malformed());
                         }
-                        if u16::from_le_bytes([extension[2], extension[3]]) != 16
+                        if !matches!(u16::from_le_bytes([extension[2], extension[3]]), 0 | 16)
                             || extension[8..] != PCM_SUBFORMAT
                         {
                             return Err(invalid(WAV_FORMAT));
@@ -208,7 +208,7 @@ mod tests {
     }
 
     #[test]
-    fn voice_file_accepts_only_pcm_with_16_valid_bits_in_extensible_wave() {
+    fn voice_file_accepts_extensible_pcm_with_sixteen_or_unspecified_valid_bits() {
         let mut bytes = wav(&[0, 128, 255, 127]);
         let fmt = 30;
         let extension = fmt + 16;
@@ -223,6 +223,8 @@ mod tests {
         );
         let riff_size = (bytes.len() - 8) as u32;
         bytes[4..8].copy_from_slice(&riff_size.to_le_bytes());
+        assert_eq!(decode(&bytes, true).unwrap(), [-32768, 32767]);
+        bytes[extension + 2] = 0;
         assert_eq!(decode(&bytes, true).unwrap(), [-32768, 32767]);
 
         for (field, value) in [(extension + 2, 12), (extension + 8, 3)] {
