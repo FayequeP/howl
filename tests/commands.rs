@@ -74,6 +74,20 @@ fn spoken_bare_buttons_accept_trailing_politeness() {
 }
 
 #[test]
+fn spoken_compound_recognizes_polite_bare_buttons_at_clause_boundaries() {
+    let snapshot = dialog();
+    for transcript in [
+        "click Save then save then save please",
+        "click Save then save please then click Save",
+    ] {
+        let targets: Vec<_> = clauses(transcript)
+            .map(|clause| spoken_action(clause, &snapshot).0)
+            .collect();
+        assert_eq!(targets, [1, 1, 1], "{transcript}");
+    }
+}
+
+#[test]
 fn spoken_clauses_normalize_without_changing_written_commands() {
     let mut snapshot = dialog();
     snapshot.elements.extend([
