@@ -274,7 +274,9 @@ impl Session {
             #[allow(non_upper_case_globals)]
             let role = match control {
                 UIA_ButtonControlTypeId => Role::Button,
-                UIA_EditControlTypeId | UIA_DocumentControlTypeId => Role::Edit,
+                UIA_EditControlTypeId | UIA_DocumentControlTypeId | UIA_ComboBoxControlTypeId => {
+                    Role::Edit
+                }
                 UIA_CheckBoxControlTypeId => Role::Checkbox,
                 _ => Role::Other,
             };

@@ -11,7 +11,8 @@ use contract::{CommandResolver, Resolution};
 
 /// Deterministic command grammar: fixed verbs matched against accessible names, no model.
 ///
-/// Supported forms (case-insensitive; target names match exactly after normalization):
+/// Supported forms (case-insensitive; target names match exactly first, then by
+/// whole-word partial match when unambiguous):
 /// - `click|press|invoke|tap|open|choose <name>`, or a bare common button word (`save`, `ok`, ...)
 /// - `type|enter|write|input <text> in|into <field>`, `set <field> to <text>`,
 ///   `clear <field>`, and `type <text>` when exactly one edit field is present
@@ -106,40 +107,198 @@ const SENTENCE_END: [char; 3] = ['.', '!', '?'];
 
 impl CommandResolver for Grammar {
     fn resolve(&self, command: &str, snapshot: &Snapshot) -> Resolution {
-        resolve(command, snapshot, false)
+        resolve_detailed(command, snapshot, MatchMode::Partial).into_resolution()
     }
 }
 
-fn resolve(command: &str, snapshot: &Snapshot, fuzzy: bool) -> Resolution {
-    if snapshot.quality == TreeQuality::Unavailable {
-        return Resolution::Unmatched;
+/// Names of the distinct elements that caused `command` to be ambiguous on `snapshot`.
+pub fn ambiguous_targets(command: &str, snapshot: &Snapshot, spoken: bool) -> Vec<String> {
+    let DetailedResolution::Ambiguous(candidates) =
+        resolve_command_detailed(command, snapshot, spoken)
+    else {
+        return Vec::new();
+    };
+    distinct_names(&candidates)
+}
+
+/// Format a clarifying question naming the ambiguous targets, or `None` if `command`
+/// is not ambiguous on `snapshot`.
+pub fn clarifying_question(command: &str, snapshot: &Snapshot, spoken: bool) -> Option<String> {
+    let DetailedResolution::Ambiguous(candidates) =
+        resolve_command_detailed(command, snapshot, spoken)
+    else {
+        return None;
+    };
+    Some(format_clarifying_question(&distinct_names(&candidates)))
+}
+
+/// Resolve a short clarification reply (e.g. `"Search Wikipedia"` or `"Wikipedia"`)
+/// against the ambiguous candidates of `original_command` on the current `snapshot`.
+/// Returns `None` if `reply` does not match any candidate (so the caller can treat it
+/// as a new command).
+pub fn resolve_clarification(
+    original_command: &str,
+    reply: &str,
+    snapshot: &Snapshot,
+    spoken: bool,
+) -> Option<Resolution> {
+    let DetailedResolution::Ambiguous(candidates) =
+        resolve_command_detailed(original_command, snapshot, spoken)
+    else {
+        return None;
+    };
+    let reply = if spoken {
+        speech::trim_politeness(reply.trim())
+    } else {
+        reply.trim()
+    };
+    let reply = reply.trim().trim_end_matches(SENTENCE_END);
+    let mut names = vec![normalize_name(unquote(reply))];
+    let stripped = normalize_name(strip_target(reply));
+    if !names.contains(&stripped) {
+        names.push(stripped);
     }
-    let targets = Targets { snapshot, fuzzy };
+    names.retain(|name| !name.is_empty());
+    if names.is_empty() {
+        return None;
+    }
+
+    for target in &names {
+        let matched: Vec<_> = candidates
+            .iter()
+            .filter(|(element, _)| normalize_name(&element.name) == *target)
+            .collect();
+        if !matched.is_empty() {
+            return Some(match matched.as_slice() {
+                [(element, operation)] => propose(element, operation.clone()),
+                _ => Resolution::Ambiguous,
+            });
+        }
+    }
+
+    for target in &names {
+        let needle = target_words(target);
+        let matched: Vec<_> = candidates
+            .iter()
+            .filter(|(element, _)| {
+                let normalized = normalize_name(&element.name);
+                contains_words(&target_words(&normalized), &needle)
+            })
+            .collect();
+        if !matched.is_empty() {
+            return Some(match matched.as_slice() {
+                [(element, operation)] => propose(element, operation.clone()),
+                _ => Resolution::Ambiguous,
+            });
+        }
+    }
+
+    None
+}
+
+fn distinct_names(candidates: &[(&Element, Operation)]) -> Vec<String> {
+    let mut names = Vec::new();
+    for (element, _) in candidates {
+        let display = element.name.trim();
+        if display.is_empty() {
+            continue;
+        }
+        if !names
+            .iter()
+            .any(|existing: &String| same_name(existing, display))
+        {
+            names.push(display.to_string());
+        }
+    }
+    names
+}
+
+pub(crate) fn format_clarifying_question(names: &[String]) -> String {
+    match names {
+        [] => "More than one target matched. Be more specific.".into(),
+        [only] => format!("More than one \"{only}\" matched. Be more specific."),
+        [a, b] => format!("Which one: \"{a}\" or \"{b}\"?"),
+        [a, b, c] => format!("Which one: \"{a}\", \"{b}\", or \"{c}\"?"),
+        [a, b, c, rest @ ..] => {
+            format!(
+                "Which one: \"{a}\", \"{b}\", \"{c}\", or {} more?",
+                rest.len()
+            )
+        }
+    }
+}
+
+fn resolve_command_detailed<'s>(
+    command: &str,
+    snapshot: &'s Snapshot,
+    spoken: bool,
+) -> DetailedResolution<'s> {
+    if spoken {
+        speech::resolve_spoken_detailed(command, snapshot)
+    } else {
+        resolve_detailed(command, snapshot, MatchMode::Partial)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MatchMode {
+    Exact,
+    Partial,
+    Fuzzy,
+}
+
+pub(super) enum DetailedResolution<'s> {
+    Action(&'s Element, Operation),
+    Unmatched,
+    Ambiguous(Vec<(&'s Element, Operation)>),
+}
+
+impl DetailedResolution<'_> {
+    pub(super) fn into_resolution(self) -> Resolution {
+        match self {
+            Self::Action(element, operation) => propose(element, operation),
+            Self::Unmatched => Resolution::Unmatched,
+            Self::Ambiguous(_) => Resolution::Ambiguous,
+        }
+    }
+}
+
+pub(super) fn resolve_detailed<'s>(
+    command: &str,
+    snapshot: &'s Snapshot,
+    mode: MatchMode,
+) -> DetailedResolution<'s> {
+    if snapshot.quality == TreeQuality::Unavailable {
+        return DetailedResolution::Unmatched;
+    }
+    let targets = Targets { snapshot, mode };
     let command = trim_command(command);
     let Some((verb, rest)) = split_verb(command) else {
-        return Resolution::Unmatched;
+        return DetailedResolution::Unmatched;
     };
     let verb = verb.to_ascii_lowercase();
     let verb = verb.as_str();
 
     if let Some((operation, roles)) = named_action(verb) {
-        return targets.pick(rest, roles, |_| operation);
+        return targets.pick_detailed(rest, roles, |_| operation.clone());
     }
     if TYPE_VERBS.contains(&verb) {
         return resolve_type(targets, rest);
     }
     match verb {
-        "set" => one_of(
-            splits(rest, &[" to "])
-                .into_iter()
-                .map(|(field, text)| set_value(targets, field, text)),
-        ),
+        "set" => try_modes(targets, |t| {
+            one_of_detailed(
+                splits(rest, &[" to "])
+                    .into_iter()
+                    .map(|(field, text)| set_value(t, field, text)),
+            )
+        }),
         "clear" => set_value(targets, rest, ""),
         "scroll" => resolve_scroll(targets, rest),
         _ if rest.is_empty() && BARE_BUTTONS.contains(&verb) => {
-            targets.pick(verb, &[Role::Button], |_| Operation::Invoke)
+            targets.pick_detailed(verb, &[Role::Button], |_| Operation::Invoke)
         }
-        _ => Resolution::Unmatched,
+        _ => DetailedResolution::Unmatched,
     }
 }
 
@@ -175,6 +334,24 @@ pub fn vocabulary(snapshot: &Snapshot) -> Vec<String> {
     words.sort();
     words.dedup();
     words
+}
+
+fn try_modes<'s>(
+    targets: Targets<'s>,
+    mut f: impl FnMut(Targets<'s>) -> DetailedResolution<'s>,
+) -> DetailedResolution<'s> {
+    let modes: &[MatchMode] = match targets.mode {
+        MatchMode::Exact => &[MatchMode::Exact],
+        MatchMode::Partial => &[MatchMode::Exact, MatchMode::Partial],
+        MatchMode::Fuzzy => &[MatchMode::Exact, MatchMode::Partial, MatchMode::Fuzzy],
+    };
+    for &mode in modes {
+        let result = f(Targets { mode, ..targets });
+        if !matches!(result, DetailedResolution::Unmatched) {
+            return result;
+        }
+    }
+    DetailedResolution::Unmatched
 }
 
 /// Normalize an accessible name or a spoken target: case, whitespace, access-key `&`,
@@ -357,14 +534,53 @@ fn splits<'a>(text: &'a str, keywords: &[&str]) -> Vec<(&'a str, &'a str)> {
 }
 
 /// The single action among candidate readings; distinct actions are ambiguous.
-fn one_of(candidates: impl IntoIterator<Item = Resolution>) -> Resolution {
-    let mut found = Resolution::Unmatched;
+fn one_of_detailed<'s>(
+    candidates: impl IntoIterator<Item = DetailedResolution<'s>>,
+) -> DetailedResolution<'s> {
+    let mut found = DetailedResolution::Unmatched;
     for candidate in candidates {
         found = match (found, candidate) {
-            (found, Resolution::Unmatched) => found,
-            (Resolution::Unmatched, candidate) => candidate,
-            (found, candidate) if found == candidate => found,
-            _ => return Resolution::Ambiguous,
+            (found, DetailedResolution::Unmatched) => found,
+            (DetailedResolution::Unmatched, candidate) => candidate,
+            (
+                DetailedResolution::Action(a_elem, a_op),
+                DetailedResolution::Action(b_elem, b_op),
+            ) if a_elem.reference == b_elem.reference && a_op == b_op => {
+                DetailedResolution::Action(a_elem, a_op)
+            }
+            (
+                DetailedResolution::Action(a_elem, a_op),
+                DetailedResolution::Action(b_elem, b_op),
+            ) => DetailedResolution::Ambiguous(vec![(a_elem, a_op), (b_elem, b_op)]),
+            (DetailedResolution::Ambiguous(mut items), DetailedResolution::Action(elem, op)) => {
+                if !items
+                    .iter()
+                    .any(|(e, o)| e.reference == elem.reference && *o == op)
+                {
+                    items.push((elem, op));
+                }
+                DetailedResolution::Ambiguous(items)
+            }
+            (DetailedResolution::Action(elem, op), DetailedResolution::Ambiguous(mut items)) => {
+                if !items
+                    .iter()
+                    .any(|(e, o)| e.reference == elem.reference && *o == op)
+                {
+                    items.insert(0, (elem, op));
+                }
+                DetailedResolution::Ambiguous(items)
+            }
+            (DetailedResolution::Ambiguous(mut left), DetailedResolution::Ambiguous(right)) => {
+                for (elem, op) in right {
+                    if !left
+                        .iter()
+                        .any(|(e, o)| e.reference == elem.reference && *o == op)
+                    {
+                        left.push((elem, op));
+                    }
+                }
+                DetailedResolution::Ambiguous(left)
+            }
         };
     }
     found
@@ -418,9 +634,27 @@ fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
         .filter(|rest| !rest.trim().is_empty())
 }
 
+pub(super) fn target_words(name: &str) -> Vec<&str> {
+    name.split(|c: char| !c.is_alphanumeric() && !matches!(c, '\'' | '’'))
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+fn contains_words(haystack: &[&str], needle: &[&str]) -> bool {
+    !needle.is_empty()
+        && needle.len() < haystack.len()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
 /// Find the single element named `target`, trying roles in order of preference.
 /// A tier with several matches is ambiguous; never fall through past it.
-fn find<'s>(targets: Targets<'s>, target: &str, roles: &[Role]) -> Result<&'s Element, Resolution> {
+fn find_matches<'s>(
+    targets: Targets<'s>,
+    target: &str,
+    roles: &[Role],
+) -> Result<&'s Element, Vec<&'s Element>> {
     let target = target.trim().trim_end_matches(SENTENCE_END);
     let mut names = vec![normalize_name(unquote(target))];
     let stripped = normalize_name(strip_target(target));
@@ -429,21 +663,54 @@ fn find<'s>(targets: Targets<'s>, target: &str, roles: &[Role]) -> Result<&'s El
     }
     for target in names.iter().filter(|target| !target.is_empty()) {
         for role in roles {
-            let mut matches = targets.snapshot.elements.iter().filter(|element| {
-                element.role == *role && normalize_name(&element.name) == *target
-            });
-            if let Some(element) = matches.next() {
-                return match matches.next() {
-                    Some(_) => Err(Resolution::Ambiguous),
-                    None => Ok(element),
+            let matches: Vec<_> = targets
+                .snapshot
+                .elements
+                .iter()
+                .filter(|element| element.role == *role && normalize_name(&element.name) == *target)
+                .collect();
+            if let Some(&element) = matches.first() {
+                return if matches.len() == 1 {
+                    Ok(element)
+                } else {
+                    Err(matches)
                 };
             }
         }
     }
-    if targets.fuzzy {
-        return speech::fuzzy_target(targets.snapshot, &names, roles);
+    if targets.mode != MatchMode::Exact {
+        for target in names.iter().filter(|target| !target.is_empty()) {
+            let needle = target_words(target);
+            if needle.is_empty() {
+                continue;
+            }
+            for role in roles {
+                let matches: Vec<_> = targets
+                    .snapshot
+                    .elements
+                    .iter()
+                    .filter(|element| {
+                        if element.role != *role {
+                            return false;
+                        }
+                        let normalized = normalize_name(&element.name);
+                        contains_words(&target_words(&normalized), &needle)
+                    })
+                    .collect();
+                if let Some(&element) = matches.first() {
+                    return if matches.len() == 1 {
+                        Ok(element)
+                    } else {
+                        Err(matches)
+                    };
+                }
+            }
+        }
     }
-    Err(Resolution::Unmatched)
+    if targets.mode == MatchMode::Fuzzy {
+        return speech::fuzzy_targets(targets.snapshot, &names, roles);
+    }
+    Err(Vec::new())
 }
 
 fn propose(element: &Element, operation: Operation) -> Resolution {
@@ -457,83 +724,87 @@ fn propose(element: &Element, operation: Operation) -> Resolution {
 }
 
 #[derive(Clone, Copy)]
-struct Targets<'s> {
-    snapshot: &'s Snapshot,
-    fuzzy: bool,
+pub(super) struct Targets<'s> {
+    pub(super) snapshot: &'s Snapshot,
+    pub(super) mode: MatchMode,
 }
 
-impl Targets<'_> {
-    fn pick(
+impl<'s> Targets<'s> {
+    pub(super) fn pick_detailed(
         self,
         target: &str,
         roles: &[Role],
-        operation: impl FnOnce(&Element) -> Operation,
-    ) -> Resolution {
-        match find(self, target, roles) {
-            Ok(element) => propose(element, operation(element)),
-            Err(resolution) => resolution,
+        operation: impl Fn(&Element) -> Operation,
+    ) -> DetailedResolution<'s> {
+        match find_matches(self, target, roles) {
+            Ok(element) => DetailedResolution::Action(element, operation(element)),
+            Err(matches) if matches.is_empty() => DetailedResolution::Unmatched,
+            Err(matches) => DetailedResolution::Ambiguous(
+                matches
+                    .into_iter()
+                    .map(|element| (element, operation(element)))
+                    .collect(),
+            ),
         }
     }
 }
 
-fn set_value(targets: Targets<'_>, field: &str, text: &str) -> Resolution {
-    targets.pick(field, &[Role::Edit], |_| {
+fn set_value<'s>(targets: Targets<'s>, field: &str, text: &str) -> DetailedResolution<'s> {
+    targets.pick_detailed(field, &[Role::Edit], |_| {
         Operation::SetValue(unquote(text).to_string())
     })
 }
 
-fn resolve_type(targets: Targets<'_>, rest: &str) -> Resolution {
+fn resolve_type<'s>(targets: Targets<'s>, rest: &str) -> DetailedResolution<'s> {
     let mut destinations = splits(rest, &[" into ", " in "]);
     if !destinations.is_empty() {
-        if targets.fuzzy {
+        if targets.mode == MatchMode::Fuzzy {
             for (_, field) in &mut destinations {
                 *field = speech::trim_politeness(field);
             }
         }
-        let resolve_destinations = |targets| {
-            one_of(
+        return try_modes(targets, |t| {
+            one_of_detailed(
                 destinations
                     .iter()
-                    .map(|(text, field)| set_value(targets, field, text)),
+                    .map(|(text, field)| set_value(t, field, text)),
             )
-        };
-        if targets.fuzzy {
-            let exact = resolve_destinations(Targets {
-                fuzzy: false,
-                ..targets
-            });
-            if exact != Resolution::Unmatched {
-                return exact;
-            }
-        }
-        return resolve_destinations(targets);
+        });
     }
     if rest.is_empty() {
-        return Resolution::Unmatched;
+        return DetailedResolution::Unmatched;
     }
-    let mut edits = targets
+    let edits: Vec<_> = targets
         .snapshot
         .elements
         .iter()
-        .filter(|element| element.role == Role::Edit);
-    match (edits.next(), edits.next()) {
-        (Some(field), None) => propose(field, Operation::SetValue(unquote(rest).to_string())),
-        (Some(_), Some(_)) => Resolution::Ambiguous,
-        (None, _) => Resolution::Unmatched,
+        .filter(|element| element.role == Role::Edit)
+        .collect();
+    let value = unquote(rest).to_string();
+    match edits.as_slice() {
+        [field] => DetailedResolution::Action(field, Operation::SetValue(value)),
+        [] => DetailedResolution::Unmatched,
+        many => DetailedResolution::Ambiguous(
+            many.iter()
+                .map(|&element| (element, Operation::SetValue(value.clone())))
+                .collect(),
+        ),
     }
 }
 
-fn resolve_scroll(targets: Targets<'_>, rest: &str) -> Resolution {
-    one_of(
-        splits(rest, &[" in ", " on "])
-            .into_iter()
-            .filter_map(|(motion, target)| Some((scroll_lines(motion, targets.fuzzy)?, target)))
-            .map(|(lines, target)| {
-                targets.pick(target, &[Role::Other, Role::Edit], |_| Operation::Scroll {
-                    lines,
-                })
-            }),
-    )
+fn resolve_scroll<'s>(targets: Targets<'s>, rest: &str) -> DetailedResolution<'s> {
+    let spoken = targets.mode == MatchMode::Fuzzy;
+    let parsed: Vec<_> = splits(rest, &[" in ", " on "])
+        .into_iter()
+        .filter_map(|(motion, target)| Some((scroll_lines(motion, spoken)?, target)))
+        .collect();
+    try_modes(targets, |t| {
+        one_of_detailed(parsed.iter().map(|&(lines, target)| {
+            t.pick_detailed(target, &[Role::Other, Role::Edit], |_| Operation::Scroll {
+                lines,
+            })
+        }))
+    })
 }
 
 /// `down|up [<n> [line|lines]]` as signed lines.

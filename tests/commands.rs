@@ -2,9 +2,9 @@ use std::cell::Cell;
 use zipline::{
     actions::contract::{Action, Operation},
     commands::{
-        Grammar,
+        Grammar, ambiguous_targets, clarifying_question,
         contract::{CommandResolver, Resolution},
-        impact_for, normalize_name,
+        impact_for, normalize_name, resolve_clarification,
         speech::{LocalSpeechFallback, SpeechResolver, next_clause},
         vocabulary,
     },
@@ -643,5 +643,132 @@ fn vocabulary_lists_command_words_and_on_screen_names_once() {
             .iter()
             .all(|word| !word.is_empty() && word.chars().all(char::is_alphanumeric)),
         "{words:?}"
+    );
+}
+
+#[test]
+fn partial_whole_word_matching_resolves_unique_targets_and_asks_when_ambiguous() {
+    let wiki = Snapshot {
+        version: 1,
+        quality: TreeQuality::Usable,
+        elements: vec![
+            element(1, Role::Edit, "Search Wikipedia"),
+            element(2, Role::Button, "Save response"),
+            element(3, Role::Other, "Read more about Rust"),
+        ],
+    };
+
+    assert_eq!(
+        action("type Rust into Search", &wiki),
+        (1, Operation::SetValue("Rust".into()), Impact::Routine)
+    );
+    assert_eq!(
+        spoken_action("search Rust", &wiki),
+        (1, Operation::SetValue("Rust".into()), Impact::Routine)
+    );
+    assert_eq!(
+        action("click Save", &wiki),
+        (2, Operation::Invoke, Impact::Routine)
+    );
+    assert_eq!(
+        action("click Rust", &wiki),
+        (3, Operation::Invoke, Impact::Routine)
+    );
+    assert_eq!(Grammar.resolve("click Wik", &wiki), Resolution::Unmatched);
+    assert_eq!(
+        clarifying_question("type Rust into Search", &wiki, false),
+        None
+    );
+
+    let ambiguous = Snapshot {
+        version: 2,
+        quality: TreeQuality::Usable,
+        elements: vec![
+            element(1, Role::Edit, "Address and search bar"),
+            element(2, Role::Edit, "Search Wikipedia"),
+        ],
+    };
+    assert_eq!(
+        Grammar.resolve("type Rust into Search", &ambiguous),
+        Resolution::Ambiguous
+    );
+    assert_eq!(
+        SpeechResolver::default().resolve("search Rust", &ambiguous),
+        Resolution::Ambiguous
+    );
+    assert_eq!(
+        ambiguous_targets("type Rust into Search", &ambiguous, false),
+        vec!["Address and search bar", "Search Wikipedia"]
+    );
+    assert_eq!(
+        clarifying_question("type Rust into Search", &ambiguous, false).as_deref(),
+        Some("Which one: \"Address and search bar\" or \"Search Wikipedia\"?")
+    );
+    assert_eq!(
+        clarifying_question("search Rust", &ambiguous, true).as_deref(),
+        Some("Which one: \"Address and search bar\" or \"Search Wikipedia\"?")
+    );
+
+    // Follow-up clarification picks the exact candidate and keeps the original payload.
+    assert_eq!(
+        resolve_clarification(
+            "type Rust into Search",
+            "Search Wikipedia",
+            &ambiguous,
+            false
+        ),
+        Some(Resolution::Action(Proposal {
+            impact: Impact::Routine,
+            action: Action {
+                target: ElementRef { snapshot: 7, id: 2 },
+                operation: Operation::SetValue("Rust".into()),
+            },
+        }))
+    );
+    assert_eq!(
+        resolve_clarification("search Rust", "Wikipedia please", &ambiguous, true),
+        Some(Resolution::Action(Proposal {
+            impact: Impact::Routine,
+            action: Action {
+                target: ElementRef { snapshot: 7, id: 2 },
+                operation: Operation::SetValue("Rust".into()),
+            },
+        }))
+    );
+    // Still ambiguous reply stays ambiguous; unrelated reply returns None so caller runs it fresh.
+    assert_eq!(
+        resolve_clarification("search Rust", "Search", &ambiguous, true),
+        Some(Resolution::Ambiguous)
+    );
+    assert_eq!(
+        resolve_clarification("search Rust", "click Cancel", &ambiguous, true),
+        None
+    );
+
+    // 3 and >3 candidate formatting.
+    let many = Snapshot {
+        version: 3,
+        quality: TreeQuality::Usable,
+        elements: vec![
+            element(1, Role::Button, "Delete draft"),
+            element(2, Role::Button, "Delete note"),
+            element(3, Role::Button, "Delete file"),
+            element(4, Role::Button, "Delete all"),
+        ],
+    };
+    assert_eq!(
+        clarifying_question("click delete", &many, false).as_deref(),
+        Some("Which one: \"Delete draft\", \"Delete note\", \"Delete file\", or 1 more?")
+    );
+    // Clarification preserves trusted risky impact on the chosen target.
+    assert_eq!(
+        resolve_clarification("click delete", "Delete file", &many, false),
+        Some(Resolution::Action(Proposal {
+            impact: Impact::Delete,
+            action: Action {
+                target: ElementRef { snapshot: 7, id: 3 },
+                operation: Operation::Invoke,
+            },
+        }))
     );
 }
