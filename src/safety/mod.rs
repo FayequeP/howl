@@ -2,8 +2,8 @@ pub mod contract;
 
 use crate::{
     actions::contract::{ActionError, Operation},
-    commands::named_impact,
-    uia::contract::{Element, Snapshot, TreeQuality},
+    commands::{named_impact, normalize_name},
+    uia::contract::{Element, ElementRef, Snapshot, TreeQuality},
 };
 use contract::{Decision, Impact, Proposal, SafetyGate};
 use std::{
@@ -30,7 +30,10 @@ pub fn assess_resolved_target(
         return Err(ActionError::StaleTarget);
     };
 
-    let named = named_impact(&element.name);
+    let mut named = named_impact(&element.name);
+    if named == Impact::Routine && only_confirms(&element.name) {
+        named = window_impact(snapshot, target);
+    }
     proposal.impact = match (proposal.impact, named) {
         (Impact::AdminOrUac, _) | (_, Impact::AdminOrUac) => Impact::AdminOrUac,
         (_, named) if named != Impact::Routine => named,
@@ -38,6 +41,85 @@ pub fn assess_resolved_target(
         (impact, _) => impact,
     };
     Ok((proposal, element))
+}
+
+/// A control whose name only agrees, such as OK, Yes or Continue, does whatever the
+/// window around it is asking about.
+fn only_confirms(name: &str) -> bool {
+    const AGREEING: &[&str] = &[
+        "ok",
+        "okay",
+        "yes",
+        "continue",
+        "confirm",
+        "done",
+        "proceed",
+        "apply",
+        "next",
+        "finish",
+        "agree",
+        "i agree",
+        "go",
+        "go ahead",
+        "sure",
+        "yes please",
+    ];
+    let name = normalize_name(name);
+    let words: Vec<&str> = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    AGREEING.contains(&words.join(" ").as_str())
+}
+
+/// The gravest impact named anywhere else in the window, or Pay when it shows an amount
+/// of money. A window that could not be read in full asks.
+fn window_impact(snapshot: &Snapshot, target: ElementRef) -> Impact {
+    if snapshot.quality != TreeQuality::Usable {
+        return Impact::Unknown;
+    }
+    let rank = |impact| {
+        [
+            Impact::AdminOrUac,
+            Impact::Install,
+            Impact::Pay,
+            Impact::Delete,
+            Impact::Send,
+            Impact::Permissions,
+        ]
+        .iter()
+        .position(|&grave| grave == impact)
+        .unwrap_or(usize::MAX)
+    };
+    snapshot
+        .elements
+        .iter()
+        .filter(|element| element.reference != target)
+        .flat_map(|element| {
+            std::iter::once(named_impact(&element.name))
+                .chain(shows_money(&element.name).then_some(Impact::Pay))
+        })
+        .min_by_key(|&impact| rank(impact))
+        .filter(|&impact| rank(impact) != usize::MAX)
+        .unwrap_or(Impact::Routine)
+}
+
+/// A currency sign next to a number, such as "$4.99", "€ 20" or "15 £".
+fn shows_money(text: &str) -> bool {
+    const SIGNS: &[char] = &['$', '€', '£', '¥', '₹', '₩', '₽', '₺', '₫', '₪'];
+    let chars: Vec<char> = text.chars().collect();
+    let digit = |at: Option<usize>| {
+        at.and_then(|at| chars.get(at))
+            .is_some_and(char::is_ascii_digit)
+    };
+    let space = |at: Option<usize>| at.and_then(|at| chars.get(at)) == Some(&' ');
+    chars.iter().enumerate().any(|(i, sign)| {
+        SIGNS.contains(sign)
+            && (digit(i.checked_sub(1))
+                || digit(Some(i + 1))
+                || (space(i.checked_sub(1)) && digit(i.checked_sub(2)))
+                || (space(Some(i + 1)) && digit(Some(i + 2))))
+    })
 }
 
 impl SafetyGate for FixedPolicy {
@@ -114,7 +196,7 @@ impl SafetyGate for AuditedPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{actions::contract::Action, uia::contract::ElementRef};
+    use crate::{actions::contract::Action, uia::contract::Role};
 
     #[test]
     fn a_failed_audit_write_blocks_even_routine_actions() {
@@ -134,6 +216,125 @@ mod tests {
                 }),
                 Decision::Block,
             );
+        }
+    }
+
+    fn dialog(quality: TreeQuality, lines: &[(Role, &str)]) -> Snapshot {
+        Snapshot {
+            version: 7,
+            quality,
+            elements: lines
+                .iter()
+                .enumerate()
+                .map(|(id, &(role, name))| Element {
+                    reference: ElementRef {
+                        snapshot: 7,
+                        id: id as u64,
+                    },
+                    role,
+                    name: name.to_string(),
+                })
+                .collect(),
+        }
+    }
+
+    /// The decision for clicking the element named `button` in `snapshot`.
+    fn click(snapshot: &Snapshot, button: &str) -> Decision {
+        let target = snapshot
+            .elements
+            .iter()
+            .find(|element| element.name == button)
+            .unwrap()
+            .reference;
+        let proposal = Proposal {
+            action: Action {
+                target,
+                operation: Operation::Invoke,
+            },
+            impact: Impact::Routine,
+        };
+        let (proposal, _) = assess_resolved_target(snapshot, proposal, false).unwrap();
+        FixedPolicy.assess(&proposal)
+    }
+
+    #[test]
+    fn a_button_that_only_agrees_carries_the_risk_of_its_dialog() {
+        let deleting = dialog(
+            TreeQuality::Usable,
+            &[
+                (Role::Other, "Drafts"),
+                (Role::Other, "Permanently delete 3 items?"),
+                (Role::Button, "Yes"),
+                (Role::Button, "No"),
+            ],
+        );
+        assert_eq!(click(&deleting, "Yes"), Decision::Confirm(Impact::Delete));
+
+        let saved = dialog(
+            TreeQuality::Usable,
+            &[
+                (Role::Other, "Quarterly report"),
+                (Role::Other, "The report was saved."),
+                (Role::Button, "OK"),
+            ],
+        );
+        assert_eq!(click(&saved, "OK"), Decision::Allow);
+
+        let charging = dialog(
+            TreeQuality::Usable,
+            &[
+                (Role::Other, "Renew plan"),
+                (Role::Other, "Your card will be charged $4.99 today."),
+                (Role::Button, "&Continue"),
+            ],
+        );
+        assert_eq!(
+            click(&charging, "&Continue"),
+            Decision::Confirm(Impact::Pay)
+        );
+
+        let elevating = dialog(
+            TreeQuality::Usable,
+            &[
+                (Role::Other, "User Account Control"),
+                (
+                    Role::Other,
+                    "Do you want to allow this app to make changes?",
+                ),
+                (Role::Button, "Yes"),
+            ],
+        );
+        assert_eq!(click(&elevating, "Yes"), Decision::Block);
+
+        let unread = dialog(
+            TreeQuality::Partial,
+            &[(Role::Other, "Done?"), (Role::Button, "OK")],
+        );
+        assert_eq!(click(&unread, "OK"), Decision::Confirm(Impact::Unknown));
+    }
+
+    #[test]
+    fn a_named_button_keeps_its_own_risk_whatever_else_the_window_says() {
+        let form = dialog(
+            TreeQuality::Usable,
+            &[
+                (Role::Other, "Quarterly report"),
+                (Role::Button, "Save"),
+                (Role::Button, "Delete draft"),
+                (Role::Button, "Send"),
+            ],
+        );
+        assert_eq!(click(&form, "Save"), Decision::Allow);
+        assert_eq!(click(&form, "Send"), Decision::Confirm(Impact::Send));
+    }
+
+    #[test]
+    fn money_is_a_currency_sign_next_to_a_number() {
+        for text in ["$4.99", "Total: € 20", "15 £ per month", "₹1,499"] {
+            assert!(shows_money(text), "{text}");
+        }
+        for text in ["$HOME", "Save 20%", "Q3 results", "US$ rates", "€  5"] {
+            assert!(!shows_money(text), "{text}");
         }
     }
 }
