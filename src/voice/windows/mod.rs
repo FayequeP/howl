@@ -16,12 +16,36 @@ use windows::Win32::{
         },
         Threading::{INFINITE, WaitForMultipleObjects},
     },
-    UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_SPACE},
+    UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_SPACE},
 };
 
 use super::{PushToTalk, contract::VoiceInput, streaming::MAX_SECONDS};
 pub use mic::Microphone;
 pub use vosk::Vosk;
+
+const RELEASE_POLL_MS: u32 = 15;
+
+#[derive(Debug, PartialEq, Eq)]
+enum SpaceAction {
+    Wait,
+    Start,
+    Release,
+}
+
+fn space_action(holding: bool, console_press: bool, async_state: i16) -> SpaceAction {
+    // Plain VT input can synthesize an up event directly after the down event.
+    // Only the sign bit reports the physical key's current state.
+    match (holding, console_press, async_state.is_negative()) {
+        (false, true, true) => SpaceAction::Start,
+        (true, _, false) => SpaceAction::Release,
+        _ => SpaceAction::Wait,
+    }
+}
+
+fn physical_space_action(holding: bool, console_press: bool) -> SpaceAction {
+    let async_state = unsafe { GetAsyncKeyState(i32::from(VK_SPACE.0)) };
+    space_action(holding, console_press, async_state)
+}
 
 /// Listen for a single push-to-talk utterance in the foreground Windows console.
 /// The callback may plan speculatively; only the returned transcript is final.
@@ -48,11 +72,14 @@ pub fn listen_once(
                 if remaining.is_zero() {
                     return Err("push-to-talk timed out; limit is 30 seconds".into());
                 }
-                remaining.as_millis().max(1) as u32
+                (remaining.as_millis().max(1) as u32).min(RELEASE_POLL_MS)
             }
         };
         let ready = unsafe { WaitForMultipleObjects(&handles, false, wait) };
         if ready == WAIT_TIMEOUT {
+            if physical_space_action(deadline.is_some(), false) == SpaceAction::Release {
+                return Ok(voice.release_and_transcribe()?);
+            }
             continue;
         }
         if ready.0 == WAIT_OBJECT_0.0 + 1 {
@@ -84,17 +111,38 @@ pub fn listen_once(
         } else if event == KEY_EVENT {
             let key = unsafe { record.Event.KeyEvent };
             let pressed = key.bKeyDown.as_bool();
-            match key.wVirtualKeyCode {
-                code if code == VK_ESCAPE.0 && pressed => return Ok(None),
-                code if code == VK_SPACE.0 && pressed && deadline.is_none() => {
-                    voice.press_to_talk()?;
-                    deadline = Some(Instant::now() + Duration::from_secs(MAX_SECONDS));
+            if key.wVirtualKeyCode == VK_ESCAPE.0 && pressed {
+                return Ok(None);
+            }
+            if key.wVirtualKeyCode == VK_SPACE.0 {
+                match physical_space_action(deadline.is_some(), pressed) {
+                    SpaceAction::Start => {
+                        voice.press_to_talk()?;
+                        deadline = Some(Instant::now() + Duration::from_secs(MAX_SECONDS));
+                    }
+                    SpaceAction::Release => return Ok(voice.release_and_transcribe()?),
+                    SpaceAction::Wait => {}
                 }
-                code if code == VK_SPACE.0 && !pressed && deadline.is_some() => {
-                    return Ok(voice.release_and_transcribe()?);
-                }
-                _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SpaceAction, space_action};
+
+    #[test]
+    fn synthesized_key_up_does_not_stop_a_physical_hold() {
+        assert_eq!(space_action(false, true, i16::MIN), SpaceAction::Start);
+        assert_eq!(space_action(true, false, i16::MIN), SpaceAction::Wait);
+        assert_eq!(space_action(true, true, i16::MIN), SpaceAction::Wait);
+        assert_eq!(space_action(true, false, 0), SpaceAction::Release);
+    }
+
+    #[test]
+    fn a_console_record_cannot_start_capture_without_a_physical_press() {
+        assert_eq!(space_action(false, true, 1), SpaceAction::Wait);
+        assert_eq!(space_action(false, false, i16::MIN), SpaceAction::Wait);
     }
 }
