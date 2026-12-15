@@ -30,6 +30,10 @@ pub enum TargetSpec {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RunMode {
     Help,
+    ByokKey {
+        provider: ByokProvider,
+        from_env: Option<String>,
+    },
     Ocr {
         x: i32,
         y: i32,
@@ -96,6 +100,8 @@ Usage:
   zipline [OPTIONS] --voice <dll> <dir> Listen once with offline Vosk voice input (Windows)
   zipline [OPTIONS] --voice-sherpa <dll> <dir> Listen once with offline sherpa-onnx (Windows)
   zipline ocr <x> <y> <w> <h>           Read desktop text in a physical-pixel rectangle
+  zipline byok-key set <provider> <ENV_VAR>  Store a key from the named environment variable (Windows)
+  zipline byok-key remove <provider>         Remove a stored key (Windows)
 
 Target options:
   --target <fixture|chrome|edge|desktop>  Target backend (default: fixture)
@@ -330,6 +336,18 @@ where
         }
     } else if positional.is_empty() {
         RunMode::Help
+    } else if positional[0] == "byok-key" {
+        match positional.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+            ["byok-key", "set", provider, env_var] => RunMode::ByokKey {
+                provider: parse_byok_provider(provider)?,
+                from_env: Some((*env_var).into()),
+            },
+            ["byok-key", "remove", provider] => RunMode::ByokKey {
+                provider: parse_byok_provider(provider)?,
+                from_env: None,
+            },
+            _ => return Err("Usage: zipline byok-key set <provider> <ENV_VAR> or zipline byok-key remove <provider>".into()),
+        }
     } else if positional[0].eq_ignore_ascii_case("ocr") && positional.len() == 5 {
         let x = positional[1]
             .parse::<i32>()

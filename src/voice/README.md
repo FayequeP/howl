@@ -100,6 +100,11 @@ verification steps. No decision-model runtime or weights are included, and
 the fallback is off by default. The app's separate, opt-in `--brain` provider
 can be used on unmatched clauses; a remote provider receives redacted text
 and element names, never audio.
+On Windows, store a BYOK key with `zipline byok-key set <provider> <ENV_VAR>`.
+Set the named environment variable securely before running this command; do
+not pass the key itself as an argument. Then select the provider on a voice
+run with `--brain byok:<provider>:<model>`. To delete the stored key, run
+`zipline byok-key remove <provider>`.
 
 ### Audio file (no microphone)
 
