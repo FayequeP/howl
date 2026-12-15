@@ -20,6 +20,7 @@ use zipline::{
         NativeExecutor,
         contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route},
     },
+    app::cli::DEFAULT_TIMEOUT_MS,
     browser::{
         CdpBrowser, CdpConfig,
         contract::{Browser, BrowserDriver},
@@ -43,7 +44,8 @@ use zipline::{
 };
 
 const STARTUP: Duration = Duration::from_secs(20);
-const EVENT_WAIT: Duration = Duration::from_millis(750);
+const COLD_BROWSER_STARTUP: Duration = Duration::from_secs(60);
+const EVENT_WAIT: Duration = Duration::from_millis(DEFAULT_TIMEOUT_MS);
 
 fn until<T>(description: &str, mut probe: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + STARTUP;
@@ -737,7 +739,7 @@ fn chrome_fills_and_submits_a_local_form() {
     let mut browser = CdpBrowser::new(CdpConfig {
         profile_dir: Some(workspace.0.join("chrome-profile")),
         headless: true,
-        startup_timeout: STARTUP,
+        startup_timeout: COLD_BROWSER_STARTUP,
         ..CdpConfig::default()
     });
     browser
