@@ -73,12 +73,10 @@ Notepad window in the foreground. It leaves Notepad open without saving.
 timeout, even if the change is visible. Notepad versions that redirect launches
 to a different process are not supported by this demo.
 
-For a desktop button that does not report an Invoke event, a one-shot
-`zipline --target desktop --pid <PID> --expect-window-title "Results ready" click Search`
-can also verify a change to that exact caption on the same target window.
-Use this only when the action uniquely causes the expected caption; a
-caption that already matches before the action is not evidence. Without
-this opt-in, the regular UI Automation evidence requirement is unchanged.
+For desktop targets bound with `--pid`, Zipline also checks for a change
+to the bound window's caption or to the invoked control's name or enabled
+state. If there is no matching Invoke event or observed change, the result
+remains `Unverified (Unknown)`.
 
 Run the live task suite on an unlocked, English-language Windows desktop with
 Google Chrome installed. The tests use temporary files and a fresh browser

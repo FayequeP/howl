@@ -253,14 +253,6 @@ impl UiDriver for BrowserTarget {
 /// [`SplitDriver`].
 #[cfg(windows)]
 pub fn connect_desktop(pid: Option<u32>) -> Result<Box<dyn UiDriver>, String> {
-    connect_desktop_with_title(pid, None)
-}
-
-#[cfg(windows)]
-pub(super) fn connect_desktop_with_title(
-    pid: Option<u32>,
-    expected_title: Option<&str>,
-) -> Result<Box<dyn UiDriver>, String> {
     let (label, adapters) = match pid {
         Some(pid) => (
             format!("desktop(pid:{pid})"),
@@ -274,10 +266,7 @@ pub(super) fn connect_desktop_with_title(
             })?,
         ),
     };
-    let (reader, events, mut executor) = adapters;
-    if let Some(title) = expected_title {
-        executor.expect_window_title(title);
-    }
+    let (reader, events, executor) = adapters;
     Ok(Box::new(SplitDriver::new(label, reader, events, executor)))
 }
 
@@ -290,14 +279,6 @@ pub fn connect_desktop(pid: Option<u32>) -> Result<Box<dyn UiDriver>, String> {
     Err(format!(
         "native Windows UIA driver for {target} requires Windows; use `--target chrome`, `--target edge`, `--cdp <URL>`, or `--target fixture`"
     ))
-}
-
-#[cfg(not(windows))]
-pub(super) fn connect_desktop_with_title(
-    pid: Option<u32>,
-    _expected_title: Option<&str>,
-) -> Result<Box<dyn UiDriver>, String> {
-    connect_desktop(pid)
 }
 
 pub fn connect_target(spec: &TargetSpec) -> Result<Box<dyn UiDriver>, String> {

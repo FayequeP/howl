@@ -126,13 +126,7 @@ fn run_with_config(config: CliConfig, io: &mut dyn UserIo) -> ExitCode {
         }
     };
 
-    let connected = match (&config.target, config.expected_window_title.as_deref()) {
-        (TargetSpec::Desktop { pid }, Some(title)) => {
-            driver::connect_desktop_with_title(*pid, Some(title))
-        }
-        _ => connect_target(&config.target),
-    };
-    let mut driver = match connected {
+    let mut driver = match connect_target(&config.target) {
         Ok(driver) => driver,
         Err(error) => {
             io.eprintln(&format!("Target error: {error}"));
