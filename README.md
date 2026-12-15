@@ -1,9 +1,10 @@
 # Zipline
 
 Zipline is a local-first Windows desktop assistant designed for a $0 setup on
-a 4 GB PC with no GPU or NPU. The default CLI and tray app act on an in-memory
-fixture, not on your desktop. The native adapters use Windows system APIs
-and require no model files, accounts, or network calls at runtime.
+a 4 GB PC with no GPU or NPU. The default text CLI and tray app act on an
+in-memory fixture, not on your desktop. The desktop automation adapters use
+Windows system APIs and require no model files, accounts, or network calls
+at runtime.
 
 ## Install on Windows
 
@@ -108,8 +109,10 @@ point is `src/tray/main.rs`.
 | Benchmarks | `src/bench/`, `benchmarks/RESULTS.md` | Time and report verification, latency, and working set across five offline Windows task fixtures, with optional Freefall comparison. |
 | Distribution | `packaging/` | Build and test the unsigned Windows installer; no runtime interface. |
 
-The demo wires only the deterministic path. Skills, OCR, browser, voice and
-overlay adapters are not wired into the demo. On Windows, the standalone overlay
+The CLI demo wires the deterministic path, with optional
+[offline voice input](src/voice/README.md). Skills, OCR, browser and overlay
+adapters are not wired into the CLI demo.
+On Windows, the standalone overlay
 example shows a click-through target outline and progress label for 60 seconds:
 
 ```sh
@@ -121,9 +124,9 @@ and bottom edges in physical desktop pixels. The example does not click or
 activate the target.
 
 On-screen content is untrusted data, not an instruction or approval. A missing
-match does not call a model. Future cloud providers must be opt-in with a privacy
-warning and minimized, redacted inputs. Local CPU models are optional, not part
-of the 4 GB baseline.
+match does not call a planning model. Future cloud providers must be opt-in with
+a privacy warning and minimized, redacted inputs. Local CPU planning models are
+optional, not part of the 4 GB baseline.
 Optional ChatGPT plan usage and BYOK are future brain adapters, not prerequisites.
 The fixture benchmark does not validate the plan's desktop latency, memory,
 or minimum-spec targets.

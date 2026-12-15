@@ -1,11 +1,20 @@
 pub mod contract;
+mod streaming;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod windows;
 
 use contract::{VoiceInput, VoiceUnavailable};
+pub use streaming::{DecodeUpdate, PcmCapture, PushToTalk, SAMPLE_RATE, SpeechDecoder};
 
 pub struct NoVoice;
 
 impl VoiceInput for NoVoice {
     fn press_to_talk(&mut self) -> Result<(), VoiceUnavailable> {
+        Err(VoiceUnavailable)
+    }
+
+    fn poll_partial(&mut self) -> Result<Option<String>, VoiceUnavailable> {
         Err(VoiceUnavailable)
     }
 
