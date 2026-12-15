@@ -1,0 +1,171 @@
+/// Step and action ids are small whole numbers the model writes; control ids come
+/// from the controls table the observer produced for the current turn.
+pub type StepId = u32;
+pub type ActId = u32;
+pub type ControlId = u32;
+
+/// The planner's own action vocabulary. It maps onto the executor's operations
+/// at the boundary, so the planner does not depend on any one executor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Op {
+    Click {
+        control: ControlId,
+    },
+    Type {
+        control: ControlId,
+        text: String,
+    },
+    Toggle {
+        control: ControlId,
+    },
+    Select {
+        control: ControlId,
+        option: String,
+    },
+    Press {
+        control: Option<ControlId>,
+        keys: String,
+    },
+    Scroll {
+        control: ControlId,
+        lines: i32,
+    },
+    Open {
+        app: String,
+    },
+}
+
+impl Op {
+    pub fn verb(&self) -> &'static str {
+        match self {
+            Op::Click { .. } => "click",
+            Op::Type { .. } => "type",
+            Op::Toggle { .. } => "toggle",
+            Op::Select { .. } => "select",
+            Op::Press { .. } => "press",
+            Op::Scroll { .. } => "scroll",
+            Op::Open { .. } => "open",
+        }
+    }
+
+    pub fn control(&self) -> Option<ControlId> {
+        match self {
+            Op::Click { control }
+            | Op::Type { control, .. }
+            | Op::Toggle { control }
+            | Op::Select { control, .. }
+            | Op::Scroll { control, .. } => Some(*control),
+            Op::Press { control, .. } => *control,
+            Op::Open { .. } => None,
+        }
+    }
+
+    /// What the action does, independent of its id and step, for the repeat guard.
+    pub fn signature(&self) -> String {
+        match self {
+            Op::Click { control } | Op::Toggle { control } => format!("{} {control}", self.verb()),
+            Op::Type { control, text } => format!("type {control} {text:?}"),
+            Op::Select { control, option } => format!("select {control} {option:?}"),
+            Op::Press { control, keys } => format!("press {control:?} {keys}"),
+            Op::Scroll { control, lines } => format!("scroll {control} {lines}"),
+            Op::Open { app } => format!("open {app:?}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Action {
+    pub id: ActId,
+    pub step: StepId,
+    pub op: Op,
+    /// A question the model wants asked first. It can add an approval prompt,
+    /// never remove one.
+    pub confirm: Option<String>,
+}
+
+pub(crate) const MODIFIERS: [&str; 4] = ["ctrl", "alt", "shift", "win"];
+
+const NAMED_KEYS: [&str; 15] = [
+    "enter",
+    "tab",
+    "esc",
+    "space",
+    "backspace",
+    "delete",
+    "insert",
+    "home",
+    "end",
+    "pageup",
+    "pagedown",
+    "up",
+    "down",
+    "left",
+    "right",
+];
+
+fn is_key(name: &str) -> bool {
+    let mut chars = name.chars();
+    let single = matches!((chars.next(), chars.next()), (Some(c), None) if c.is_ascii_lowercase() || c.is_ascii_digit());
+    let function = name
+        .strip_prefix('f')
+        .and_then(|n| n.parse::<u8>().ok())
+        .is_some_and(|n| (1..=24).contains(&n) && !name.starts_with("f0"));
+    single || function || NAMED_KEYS.contains(&name)
+}
+
+/// A key or chord such as `enter` or `ctrl+shift+s`: lower-case names joined by
+/// `+`, modifiers first, at most one other key and it comes last.
+pub fn valid_keys(keys: &str) -> bool {
+    let parts: Vec<&str> = keys.split('+').collect();
+    let mut seen: Vec<&str> = Vec::new();
+    for (index, part) in parts.iter().enumerate() {
+        let last = index + 1 == parts.len();
+        let ok = if MODIFIERS.contains(part) {
+            !seen.contains(part)
+        } else {
+            last && is_key(part)
+        };
+        if !ok {
+            return false;
+        }
+        seen.push(part);
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_keys;
+
+    #[test]
+    fn keys_accept_chords_and_refuse_everything_else() {
+        for good in [
+            "enter",
+            "ctrl+s",
+            "ctrl+shift+n",
+            "alt+f4",
+            "f12",
+            "win",
+            "shift+tab",
+            "a",
+            "9",
+        ] {
+            assert!(valid_keys(good), "{good}");
+        }
+        for bad in [
+            "",
+            "Ctrl+S",
+            "s+ctrl",
+            "ctrl+ctrl+s",
+            "ctrl+a+b",
+            "f25",
+            "f0",
+            "f01",
+            "return",
+            "ctrl+",
+            "+s",
+        ] {
+            assert!(!valid_keys(bad), "{bad}");
+        }
+    }
+}

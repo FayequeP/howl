@@ -1,0 +1,352 @@
+//! Scripted fakes for every boundary, for deterministic tests. They share a
+//! [`Trace`] so a test can check the order in which things happened.
+
+use super::{
+    action::{Action, ControlId, Op},
+    boundary::{
+        Approval, Approver, Clock, Control, Evidence, Execution, Executor, Inbox, Model,
+        ModelError, Observer, Prompt, Snapshot,
+    },
+    safety::ApprovalRequest,
+};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    rc::Rc,
+    time::Duration,
+};
+
+/// What happened, in order, across all fakes.
+pub type Trace = Rc<RefCell<Vec<String>>>;
+
+pub fn trace() -> Trace {
+    Trace::default()
+}
+
+fn note(trace: &Trace, line: String) {
+    trace.borrow_mut().push(line);
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FakeClock(Rc<Cell<Duration>>);
+
+impl FakeClock {
+    pub fn advance(&self, by: Duration) {
+        self.0.set(self.0.get() + by);
+    }
+}
+
+impl Clock for FakeClock {
+    fn now(&self) -> Duration {
+        self.0.get()
+    }
+}
+
+/// Replies scripted as lists of chunks, streamed one chunk per pull.
+pub struct ScriptedModel {
+    replies: VecDeque<Vec<String>>,
+    served: usize,
+    /// Every prompt the model was given, in order.
+    pub prompts: Vec<Prompt>,
+    trace: Trace,
+}
+
+impl ScriptedModel {
+    pub fn new(trace: &Trace) -> Self {
+        Self {
+            replies: VecDeque::new(),
+            served: 0,
+            prompts: Vec::new(),
+            trace: trace.clone(),
+        }
+    }
+
+    /// Add a reply streamed in the given chunks.
+    pub fn chunks(mut self, chunks: &[&str]) -> Self {
+        self.replies
+            .push_back(chunks.iter().map(|chunk| (*chunk).to_owned()).collect());
+        self
+    }
+
+    /// Add a reply of whole lines, each streamed in two chunks the way tokens
+    /// arrive: the newline comes with the second half.
+    pub fn lines(self, lines: &[&str]) -> Self {
+        let mut chunks = Vec::new();
+        for line in lines {
+            let middle = line
+                .char_indices()
+                .nth(line.chars().count() / 2)
+                .map_or(0, |(i, _)| i);
+            chunks.push(line[..middle].to_owned());
+            chunks.push(format!("{}\n", &line[middle..]));
+        }
+        let chunks: Vec<&str> = chunks.iter().map(String::as_str).collect();
+        self.chunks(&chunks)
+    }
+}
+
+struct ScriptedStream {
+    reply: usize,
+    chunks: VecDeque<String>,
+    sent: usize,
+    ended: bool,
+    trace: Trace,
+}
+
+impl Iterator for ScriptedStream {
+    type Item = Result<String, ModelError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.ended {
+            return None;
+        }
+        match self.chunks.pop_front() {
+            Some(chunk) => {
+                self.sent += 1;
+                note(
+                    &self.trace,
+                    format!("model {}: chunk {}", self.reply, self.sent),
+                );
+                Some(Ok(chunk))
+            }
+            None => {
+                self.ended = true;
+                note(&self.trace, format!("model {}: end", self.reply));
+                None
+            }
+        }
+    }
+}
+
+impl Drop for ScriptedStream {
+    fn drop(&mut self) {
+        if !self.ended {
+            note(&self.trace, format!("model {}: cancelled", self.reply));
+        }
+    }
+}
+
+impl Model for ScriptedModel {
+    fn reply<'a>(
+        &'a mut self,
+        prompt: &Prompt,
+    ) -> Box<dyn Iterator<Item = Result<String, ModelError>> + 'a> {
+        self.prompts.push(prompt.clone());
+        self.served += 1;
+        let Some(chunks) = self.replies.pop_front() else {
+            return Box::new(std::iter::once(Err(ModelError(
+                "no scripted reply left".into(),
+            ))));
+        };
+        Box::new(ScriptedStream {
+            reply: self.served,
+            chunks: chunks.into(),
+            sent: 0,
+            ended: false,
+            trace: self.trace.clone(),
+        })
+    }
+}
+
+struct Screen {
+    version: u64,
+    window: String,
+    controls: Vec<Control>,
+    /// Controls whose actions the executor reports as performed but which
+    /// never change.
+    ignored: Vec<ControlId>,
+    /// What each act really changed, as the observer would see it.
+    changes: Vec<(u32, String)>,
+    cost: Duration,
+}
+
+/// A small simulated window. One clone is the executor and another the
+/// observer; they share the same screen.
+#[derive(Clone)]
+pub struct FakeScreen {
+    screen: Rc<RefCell<Screen>>,
+    trace: Trace,
+    clock: Option<FakeClock>,
+}
+
+impl FakeScreen {
+    /// Controls as (id, role, name).
+    pub fn new(trace: &Trace, window: &str, controls: &[(ControlId, &str, &str)]) -> Self {
+        Self {
+            screen: Rc::new(RefCell::new(Screen {
+                version: 1,
+                window: window.into(),
+                controls: controls
+                    .iter()
+                    .map(|(id, role, name)| Control {
+                        id: *id,
+                        role: (*role).into(),
+                        name: (*name).into(),
+                        value: String::new(),
+                        enabled: true,
+                    })
+                    .collect(),
+                ignored: Vec::new(),
+                changes: Vec::new(),
+                cost: Duration::ZERO,
+            })),
+            trace: trace.clone(),
+            clock: None,
+        }
+    }
+
+    /// Actions on this control claim success and change nothing.
+    pub fn ignore(self, control: ControlId) -> Self {
+        self.screen.borrow_mut().ignored.push(control);
+        self
+    }
+
+    /// Each action the executor plays advances `clock` by `cost`.
+    pub fn costing(mut self, clock: &FakeClock, cost: Duration) -> Self {
+        self.screen.borrow_mut().cost = cost;
+        self.clock = Some(clock.clone());
+        self
+    }
+
+    pub fn value(&self, control: ControlId) -> String {
+        let screen = self.screen.borrow();
+        screen
+            .controls
+            .iter()
+            .find(|row| row.id == control)
+            .map(|row| row.value.clone())
+            .unwrap_or_default()
+    }
+}
+
+impl Executor for FakeScreen {
+    fn execute(&mut self, action: &Action, _table: &Snapshot) -> Execution {
+        note(
+            &self.trace,
+            format!("exec act {}: {}", action.id, action.op.signature()),
+        );
+        let mut screen = self.screen.borrow_mut();
+        if let Some(clock) = &self.clock {
+            clock.advance(screen.cost);
+        }
+        if action
+            .op
+            .control()
+            .is_some_and(|id| screen.ignored.contains(&id))
+        {
+            return Execution::Performed;
+        }
+        let row = action
+            .op
+            .control()
+            .and_then(|id| screen.controls.iter_mut().find(|row| row.id == id));
+        let change = match (&action.op, row) {
+            (Op::Type { text, .. }, Some(row)) => {
+                row.value.clone_from(text);
+                format!("{} is {text:?}", row.name)
+            }
+            (Op::Select { option, .. }, Some(row)) => {
+                row.value.clone_from(option);
+                format!("{} is {option:?}", row.name)
+            }
+            (Op::Toggle { .. }, Some(row)) => {
+                row.value = if row.value == "on" { "off" } else { "on" }.into();
+                format!("{} is {}", row.name, row.value)
+            }
+            (Op::Click { .. }, Some(row)) => format!("{} was invoked", row.name),
+            (Op::Press { keys, .. }, _) => format!("{keys} was pressed"),
+            (Op::Scroll { .. }, Some(row)) => format!("{} scrolled", row.name),
+            (Op::Open { app }, _) => format!("{app} is in front"),
+            (_, None) => return Execution::Failed("no such control".into()),
+        };
+        screen.version += 1;
+        screen.changes.push((action.id, change));
+        Execution::Performed
+    }
+}
+
+impl Observer for FakeScreen {
+    fn snapshot(&mut self) -> Snapshot {
+        let screen = self.screen.borrow();
+        Snapshot {
+            version: screen.version,
+            window: screen.window.clone(),
+            controls: screen.controls.clone(),
+        }
+    }
+
+    fn evidence(&mut self, action: &Action, _before: &Snapshot) -> Evidence {
+        let screen = self.screen.borrow();
+        match screen.changes.iter().find(|(act, _)| *act == action.id) {
+            Some((_, change)) => Evidence::Changed(change.clone()),
+            None => Evidence::NoChange,
+        }
+    }
+}
+
+/// Answers approvals from a script, approving once the script runs out, and
+/// keeps every request it saw.
+pub struct ScriptedApprover {
+    answers: VecDeque<Approval>,
+    pub requests: Vec<ApprovalRequest>,
+    trace: Trace,
+}
+
+impl ScriptedApprover {
+    pub fn new(trace: &Trace, answers: &[Approval]) -> Self {
+        Self {
+            answers: answers.iter().copied().collect(),
+            requests: Vec::new(),
+            trace: trace.clone(),
+        }
+    }
+}
+
+impl Approver for ScriptedApprover {
+    fn approve(&mut self, request: &ApprovalRequest) -> Approval {
+        let answer = self.answers.pop_front().unwrap_or(Approval::Approved);
+        note(
+            &self.trace,
+            format!(
+                "approval act {} {:?}: {answer:?}",
+                request.act, request.impact
+            ),
+        );
+        self.requests.push(request.clone());
+        answer
+    }
+}
+
+/// Delivers each scripted message on the given poll (1-based). The task polls
+/// at the start of each turn and before each action.
+pub struct ScriptedInbox {
+    messages: Vec<(usize, String)>,
+    polls: usize,
+    trace: Trace,
+}
+
+impl ScriptedInbox {
+    pub fn new(trace: &Trace, messages: &[(usize, &str)]) -> Self {
+        Self {
+            messages: messages
+                .iter()
+                .map(|(poll, text)| (*poll, (*text).to_owned()))
+                .collect(),
+            polls: 0,
+            trace: trace.clone(),
+        }
+    }
+}
+
+impl Inbox for ScriptedInbox {
+    fn poll(&mut self) -> Option<String> {
+        self.polls += 1;
+        let index = self
+            .messages
+            .iter()
+            .position(|(poll, _)| *poll == self.polls)?;
+        let (_, text) = self.messages.remove(index);
+        note(&self.trace, format!("user: {text}"));
+        Some(text)
+    }
+}
