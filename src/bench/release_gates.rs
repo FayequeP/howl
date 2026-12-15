@@ -347,6 +347,10 @@ struct TimedExecutor {
 }
 
 impl ActionExecutor for TimedExecutor {
+    fn is_simulated(&self) -> bool {
+        self.fixture.is_simulated()
+    }
+
     fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError> {
         self.first_dispatch.get_or_insert_with(Instant::now);
         self.intended_action = action.target == TARGET && action.operation == Operation::Invoke;

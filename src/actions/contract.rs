@@ -34,6 +34,11 @@ pub enum ActionError {
 }
 
 pub trait ActionExecutor {
+    /// True only for an executor with no effects outside an in-memory fixture.
+    fn is_simulated(&self) -> bool {
+        false
+    }
+
     /// Reject stale references. A receipt describes evidence to wait for, not a success claim.
     fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError>;
 }

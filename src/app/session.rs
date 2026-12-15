@@ -3,7 +3,7 @@ use super::{
     driver::{DriverEvents, UiDriver, connect_target},
 };
 use crate::{
-    actions::contract::{ActionError, Operation, Route},
+    actions::contract::{Action, ActionError, Operation, Route},
     brain::{
         CredentialStore, ProviderBrain, ProviderConfig,
         contract::{Brain, BrainMode, DecisionContext},
@@ -11,13 +11,15 @@ use crate::{
     commands::{
         Grammar,
         contract::{CommandResolver, Resolution},
-        impact_for,
         speech::{SpeechResolver, next_clause},
     },
     core::contract::{SkillOutcome, SkillStop},
     ocr::contract::{OcrReader, Region},
     overlay::contract::{Hint, HintKind, Overlay},
-    safety::contract::{Decision, Impact, Proposal, SafetyGate},
+    safety::{
+        assess_resolved_target,
+        contract::{Decision, Impact, Proposal, SafetyGate},
+    },
     skills::{
         AnchorReplayer, FileSkills, MemoryRecorder, capture_verified,
         contract::{ReplayResolution, SkillRecorder, SkillReplayer, SkillStep, SkillStore},
@@ -30,7 +32,7 @@ use crate::{
 };
 use std::{
     fs,
-    io::{self, BufRead, Write},
+    io::{self, BufRead, IsTerminal, Write},
     process::ExitCode,
     thread,
     time::{Duration, Instant},
@@ -71,7 +73,7 @@ impl UserIo for StdIo {
     }
 
     fn confirm(&mut self, prompt: &str) -> io::Result<bool> {
-        if !self.interactive {
+        if !self.interactive || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             return Ok(false);
         }
         let mut stdout = io::stdout();
@@ -184,14 +186,14 @@ impl AppSession {
         before: &Snapshot,
         io: &mut dyn UserIo,
     ) -> StepReport {
-        let (proposal, used_brain) = match resolver.resolve(command, before) {
-            Resolution::Action(proposal) => (proposal, false),
+        let (action, used_brain) = match resolver.resolve(command, before) {
+            Resolution::Action(proposal) => (proposal.action, false),
             Resolution::Ambiguous => {
                 self.show_hint(HintKind::Result, "Ambiguous target; be more specific.");
                 return StepReport::Ambiguous;
             }
             Resolution::Unmatched => match self.suggest_with_brain(command, before) {
-                Some(proposal) => (proposal, true),
+                Some(action) => (action, true),
                 None => {
                     self.show_hint(HintKind::Result, "No matching control found.");
                     return StepReport::Unmatched {
@@ -201,14 +203,7 @@ impl AppSession {
             },
         };
 
-        let target_name = before
-            .elements
-            .iter()
-            .find(|element| element.reference == proposal.action.target)
-            .map(|element| element.name.clone())
-            .unwrap_or_else(|| format!("#{}", proposal.action.target.id));
-
-        self.execute_proposal(proposal, target_name, before, used_brain, io)
+        self.execute_action(action, before, used_brain, io)
     }
 
     pub fn run_skill(
@@ -264,20 +259,7 @@ impl AppSession {
                 }
                 ReplayResolution::Action(action) => action,
             };
-            let anchor = match step {
-                SkillStep::Act { anchor, .. } | SkillStep::SetFromParameter { anchor, .. } => {
-                    anchor
-                }
-                SkillStep::CheckPresent(_) => return stop(SkillStop::Unresolved),
-            };
-            let impact = impact_for(&anchor.name, &action.operation);
-            let report = self.execute_proposal(
-                Proposal { action, impact },
-                anchor.name.clone(),
-                &snapshot,
-                false,
-                io,
-            );
+            let report = self.execute_action(action, &snapshot, false, io);
             let reason = match report {
                 StepReport::Completed {
                     verification: Verification::Verified,
@@ -706,7 +688,7 @@ impl AppSession {
         }
     }
 
-    fn suggest_with_brain(&mut self, command: &str, snapshot: &Snapshot) -> Option<Proposal> {
+    fn suggest_with_brain(&mut self, command: &str, snapshot: &Snapshot) -> Option<Action> {
         let mode = self.brain.mode();
         if mode == BrainMode::Disabled || snapshot.quality == TreeQuality::Unavailable {
             return None;
@@ -728,43 +710,41 @@ impl AppSession {
         } else {
             (command, &snapshot.elements)
         };
-        let action = self.brain.suggest(DecisionContext {
+        self.brain.suggest(DecisionContext {
             command: cmd_ref,
             changed_elements: elem_slice,
-        })?;
-        // Never trust model output blindly: require a live element from this snapshot and
-        // assign impact via trusted application logic.
-        if action.target.snapshot != snapshot.version {
-            return None;
-        }
-        let element = snapshot
-            .elements
-            .iter()
-            .find(|element| element.reference == action.target)?;
-        // Model suggestions may have been influenced by untrusted on-screen labels:
-        // never auto-approve them as Routine; require at least Impact::Unknown confirmation
-        // (while preserving stricter impacts such as Send/Delete/Pay/AdminOrUac).
-        let impact = match impact_for(&element.name, &action.operation) {
-            Impact::Routine => Impact::Unknown,
-            higher => higher,
-        };
-        Some(Proposal { action, impact })
+        })
     }
 
-    fn execute_proposal(
+    fn execute_action(
         &mut self,
-        proposal: Proposal,
-        target_name: String,
+        action: Action,
         before: &Snapshot,
         used_brain: bool,
         io: &mut dyn UserIo,
     ) -> StepReport {
+        let proposal = Proposal {
+            action,
+            impact: Impact::Routine,
+        };
+        let (proposal, target) = match assess_resolved_target(
+            before,
+            proposal,
+            used_brain || !self.driver.is_simulated(),
+        ) {
+            Ok(resolved) => resolved,
+            Err(error) => return StepReport::ActionFailed(error),
+        };
+        let target_name = target.name.clone();
         match self.safety.assess(&proposal) {
             Decision::Allow => {}
             Decision::Block => {
                 self.show_hint(
                     HintKind::Result,
-                    &format!("Blocked by safety policy: '{target_name}'"),
+                    &format!(
+                        "Blocked by safety policy: '{}'",
+                        sanitize_for_terminal(&target_name)
+                    ),
                 );
                 return StepReport::Blocked;
             }
@@ -999,7 +979,12 @@ fn redact_atom(token: &str) -> &str {
 pub fn sanitize_for_terminal(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
-        if ch.is_control() {
+        if ch.is_control()
+            || matches!(
+                ch,
+                '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+            )
+        {
             for escaped in ch.escape_default() {
                 out.push(escaped);
             }
