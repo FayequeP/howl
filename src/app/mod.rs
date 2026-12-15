@@ -10,7 +10,7 @@ use crate::{
     safety::AuditedPolicy,
     skills::FileSkills,
 };
-use cli::{CliConfig, RunMode, TargetSpec, VoiceBackend, help_text, parse_args};
+use cli::{CliConfig, RunMode, TargetSpec, help_text, parse_args};
 use driver::connect_target;
 use session::{AppSession, StdIo, UserIo, build_provider_brain};
 use std::process::ExitCode;
@@ -53,8 +53,8 @@ where
     }
 
     #[cfg(not(windows))]
-    if let RunMode::Voice { backend, .. } = config.mode {
-        eprintln!("Voice input: {} requires Windows", backend.flag());
+    if let RunMode::Voice { .. } = config.mode {
+        eprintln!("Voice input: --voice requires Windows");
         return ExitCode::FAILURE;
     }
 
@@ -180,14 +180,9 @@ fn run_with_config(config: CliConfig, io: &mut dyn UserIo) -> ExitCode {
     };
 
     let transcript = match &config.mode {
-        RunMode::Voice {
-            backend,
-            dll,
-            model,
-            file,
-        } => {
+        RunMode::Voice { dll, model, file } => {
             let snapshot = driver.snapshot();
-            match listen_for_voice(*backend, dll, model, file.as_deref(), &snapshot, io) {
+            match listen_for_voice(dll, model, file.as_deref(), &snapshot, io) {
                 Ok(Some(transcript)) => Some(transcript),
                 Ok(None) => {
                     if file.is_some() {
@@ -233,7 +228,6 @@ fn run_with_config(config: CliConfig, io: &mut dyn UserIo) -> ExitCode {
 
 #[cfg(windows)]
 fn listen_for_voice(
-    backend: VoiceBackend,
     dll: &std::path::Path,
     model: &std::path::Path,
     file: Option<&std::path::Path>,
@@ -246,19 +240,9 @@ fn listen_for_voice(
         vocabulary,
     };
     use crate::voice::{
-        PhraseBiased, SpeechDecoder,
-        windows::{Vosk, Zipformer, listen_once, transcribe_file},
+        PhraseBiased,
+        windows::{Vosk, listen_once, transcribe_file},
     };
-    fn recognize<D: SpeechDecoder>(
-        file: Option<&std::path::Path>,
-        load: impl FnOnce() -> Result<D, Box<dyn std::error::Error>>,
-        on_partial: impl FnMut(&str),
-    ) -> Result<Option<String>, Box<dyn std::error::Error>> {
-        match file {
-            Some(path) => transcribe_file(path, load),
-            None => listen_once(load, on_partial),
-        }
-    }
     let resolver = SpeechResolver::default();
     let on_partial = |partial: &str| {
         let (clause, _) = next_clause(partial, snapshot);
@@ -266,22 +250,19 @@ fn listen_for_voice(
             io.eprintln("Planning a possible command; awaiting final transcript.");
         }
     };
-    let heard = match backend {
-        VoiceBackend::Vosk => recognize(
-            file,
-            || {
-                let open = Vosk::load(dll, model)?;
-                let mut phrases = vocabulary(snapshot);
-                phrases.extend(["run", "skill", "with", "as"].map(str::to_owned));
-                Ok(PhraseBiased::new(
-                    open.with_phrases(&phrases)?,
-                    open,
-                    |text| is_dictation(text) || session::spoken_skill_request(text).is_some(),
-                ))
-            },
-            on_partial,
-        ),
-        VoiceBackend::Zipformer => recognize(file, || Zipformer::load(dll, model), on_partial),
+    let load = || {
+        let open = Vosk::load(dll, model)?;
+        let mut phrases = vocabulary(snapshot);
+        phrases.extend(["run", "skill", "with", "as"].map(str::to_owned));
+        Ok(PhraseBiased::new(
+            open.with_phrases(&phrases)?,
+            open,
+            |text| is_dictation(text) || session::spoken_skill_request(text).is_some(),
+        ))
+    };
+    let heard = match file {
+        Some(path) => transcribe_file(path, load),
+        None => listen_once(load, on_partial),
     }?;
     match &heard {
         Some(command) => io.eprintln(&format!("Heard: “{command}”")),
@@ -292,14 +273,13 @@ fn listen_for_voice(
 
 #[cfg(not(windows))]
 fn listen_for_voice(
-    backend: VoiceBackend,
     _dll: &std::path::Path,
     _model: &std::path::Path,
     _file: Option<&std::path::Path>,
     _snapshot: &crate::uia::contract::Snapshot,
     _io: &mut dyn UserIo,
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
-    Err(format!("{} requires Windows", backend.flag()).into())
+    Err("--voice requires Windows".into())
 }
 
 fn default_overlay(enabled: bool) -> Box<dyn Overlay> {
