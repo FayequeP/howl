@@ -17,8 +17,9 @@
 ## Review the Windows overlay
 
 For visual or interaction changes, run the [overlay example](README.md#module-ownership)
-on Windows over a harmless control. The example only shows a progress hint;
-use the changed caller or a test harness for other hint kinds or custom text.
+on Windows over a harmless control. The example steps the wolf and its label
+through every state, or holds one state when given its name; it uses fixed
+sample text, so use the changed caller or a test harness for custom text.
 Check the rendered result, not just the build:
 
 - Keep the status text short, readable against its background, and meaningful

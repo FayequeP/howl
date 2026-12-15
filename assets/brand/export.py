@@ -44,10 +44,11 @@ STATES = ["idle", "listening", "working", "targeting", "asking", "done", "not-co
 # The overlay draws the companion at this size from raw RGBA files, so it needs
 # no image decoder.
 OVERLAY_COMPANION = 48
-# Inno Setup wizard images, (width, height) at 100, 125, 150 and 200% scaling. Inno picks
-# the closest size for the display.
-WIZARD_IMAGE = [(164, 314), (192, 386), (246, 459), (328, 628)]
-WIZARD_SMALL_IMAGE = [(55, 55), (64, 68), (83, 80), (110, 106)]
+# Inno Setup 6.7 wizard images, (width, height), smallest first. The side image
+# keeps Inno's 164:314 shape and the header image is square; Inno picks the size
+# closest to what the display needs.
+WIZARD_IMAGE = [(202, 386), (269, 515), (336, 643), (430, 824)]
+WIZARD_SMALL_IMAGE = [(58, 58), (77, 77), (97, 97), (124, 124)]
 INK = (0x1F, 0x1E, 0x22)
 WHITE = (0xFF, 0xFF, 0xFF)
 # Cursor hotspot (x, y) in pixels from the top-left, per exported size.
