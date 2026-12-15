@@ -1,0 +1,97 @@
+#[cfg(windows)]
+mod windows;
+
+#[cfg(not(windows))]
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+
+use super::{BrainError, ByokProvider};
+
+/// Windows uses the current user's Credential Manager. Elsewhere the store is
+/// shared by clones and lasts only for the lifetime of those clones.
+#[derive(Clone, Default)]
+pub struct CredentialStore {
+    #[cfg(not(windows))]
+    entries: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+}
+
+impl CredentialStore {
+    pub fn set_api_key(&self, provider: ByokProvider, key: &str) -> Result<(), BrainError> {
+        if key.is_empty() || key.len() > 2560 || !key.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(BrainError::InvalidConfig);
+        }
+        self.put(provider.credential_name(), key.as_bytes())
+    }
+
+    pub fn remove_api_key(&self, provider: ByokProvider) -> Result<(), BrainError> {
+        #[cfg(windows)]
+        return windows::remove(provider.credential_name());
+        #[cfg(not(windows))]
+        {
+            self.entries
+                .lock()
+                .map_err(|_| BrainError::CredentialStore)?
+                .remove(provider.credential_name());
+            Ok(())
+        }
+    }
+
+    pub(super) fn api_key(&self, provider: ByokProvider) -> Result<String, BrainError> {
+        String::from_utf8(
+            self.get(provider.credential_name())?
+                .ok_or(BrainError::MissingCredential)?,
+        )
+        .map_err(|_| BrainError::CredentialStore)
+    }
+
+    pub(super) fn get(&self, name: &str) -> Result<Option<Vec<u8>>, BrainError> {
+        #[cfg(windows)]
+        return windows::get(name);
+        #[cfg(not(windows))]
+        Ok(self
+            .entries
+            .lock()
+            .map_err(|_| BrainError::CredentialStore)?
+            .get(name)
+            .cloned())
+    }
+
+    pub(super) fn put(&self, name: &str, value: &[u8]) -> Result<(), BrainError> {
+        #[cfg(windows)]
+        return windows::put(name, value);
+        #[cfg(not(windows))]
+        {
+            self.entries
+                .lock()
+                .map_err(|_| BrainError::CredentialStore)?
+                .insert(name.into(), value.to_vec());
+            Ok(())
+        }
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_is_shared_by_clones_and_isolated_by_provider_and_store() {
+        let store = CredentialStore::default();
+        let clone = store.clone();
+        store.set_api_key(ByokProvider::OpenAi, "fake-key").unwrap();
+        assert_eq!(clone.api_key(ByokProvider::OpenAi).unwrap(), "fake-key");
+        for result in [
+            clone.api_key(ByokProvider::Gemini),
+            CredentialStore::default().api_key(ByokProvider::OpenAi),
+        ] {
+            assert_eq!(result, Err(BrainError::MissingCredential));
+        }
+        clone.remove_api_key(ByokProvider::OpenAi).unwrap();
+        assert_eq!(
+            store.api_key(ByokProvider::OpenAi),
+            Err(BrainError::MissingCredential)
+        );
+    }
+}
