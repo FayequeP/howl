@@ -15,7 +15,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut args = env::args().skip(1);
     let pid = args.next().ok_or("missing fixture PID")?.parse()?;
-    let (name, role, operation) = match args.next().as_deref() {
+    let command = args.next();
+    let (mut reader, mut events, mut executor) = NativeUi::for_process(pid)?;
+    let snapshot = reader.snapshot();
+    if command.as_deref() == Some("inspect") {
+        println!("quality: {:?}", snapshot.quality);
+        for element in &snapshot.elements {
+            println!("{:?}", element.name);
+        }
+        return Ok(());
+    }
+    let (name, role, operation) = match command.as_deref() {
         Some("type") => (
             "Query",
             Role::Edit,
@@ -23,11 +33,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
         Some("search") => ("Search", Role::Button, Operation::Invoke),
         Some("click") => ("Apply", Role::Button, Operation::Invoke),
-        _ => return Err("expected type, search, or click".into()),
+        _ => return Err("expected inspect, type, search, or click".into()),
     };
 
-    let (mut reader, mut events, mut executor) = NativeUi::for_process(pid)?;
-    let snapshot = reader.snapshot();
     let target = snapshot
         .elements
         .iter()

@@ -15,9 +15,9 @@ use zipline::{
     },
     app::{
         cli::{RunMode, TargetSpec, parse_args},
-        driver::{SplitDriver, fixture_driver_from_snapshot},
+        driver::{SplitDriver, default_fixture_driver, fixture_driver_from_snapshot},
         session::{
-            AppSession, StepReport, UserIo, redact_for_remote, sanitize_for_terminal,
+            AppSession, StdIo, StepReport, UserIo, redact_for_remote, sanitize_for_terminal,
             split_meta_args,
         },
     },
@@ -80,10 +80,6 @@ impl ScriptedIo {
 }
 
 impl UserIo for ScriptedIo {
-    fn read_line(&mut self, _prompt: &str) -> io::Result<Option<String>> {
-        Ok(self.inputs.pop_front())
-    }
-
     fn confirm(&mut self, prompt: &str) -> io::Result<bool> {
         self.confirm_prompts.push(prompt.to_string());
         Ok(self.confirmations.pop_front().unwrap_or(false))
@@ -385,37 +381,68 @@ fn provider_operations_use_the_resolved_label_and_reject_stale_targets() {
 
 #[test]
 fn piped_yes_is_not_approval() {
-    use std::io::Write;
+    use std::io::{BufRead, Write};
 
+    const CHILD: &str = "ZIPLINE_TEST_PIPED_APPROVAL";
+    if std::env::var_os(CHILD).is_some() {
+        assert_eq!(io::stdin().lock().fill_buf().unwrap(), b"yes\n");
+        assert!(!StdIo.confirm("Safety confirmation required").unwrap());
+        return;
+    }
     let dir = TestDir::new("piped-confirmation");
-    let skills = "zipline-skills 1\nskill\tquick_save\ncheck\tbutton\tSave\n";
-    let path = dir.0.join("skills.txt");
-    fs::write(&path, skills).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_zipline"))
-        .args(["--skills", "skills.txt"])
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "piped_yes_is_not_approval"])
+        .env(CHILD, "1")
         .current_dir(&dir.0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
-    write!(
-        stdin,
-        ":record start quick_save\nclick Save\n:record finish\nyes\n:quit\n"
-    )
-    .unwrap();
+    writeln!(stdin, "yes").unwrap();
     drop(stdin);
     let output = child.wait_with_output().unwrap();
-    assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("Kept existing skill"));
-    assert_eq!(fs::read_to_string(path).unwrap(), skills);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+}
+
+#[test]
+fn spoken_demo_verifies_the_fixture_end_to_end() {
+    let dir = TestDir::new("spoken-demo");
+    let audit = dir.0.join("zipline-audit.log");
+    let mut session = AppSession::new(
+        default_fixture_driver(),
+        Box::new(AuditedPolicy::open(&audit).unwrap()),
+        Box::new(RecordingOverlay::default()),
+        Box::new(zipline::ocr::NoOcr),
+        Box::new(zipline::brain::DisabledBrain),
+        CredentialStore::default(),
+        FileSkills::open(dir.0.join("skills.txt")).unwrap(),
+        Route::BackgroundOnly,
+        Duration::from_secs(1),
+    );
+    let mut io = ScriptedIo::new(Vec::<&str>::new(), []);
+    assert_eq!(
+        session.run_spoken_request("click save", &mut io),
+        std::process::ExitCode::SUCCESS
+    );
+    assert_eq!(
+        io.stdout,
+        ["Verified: invoked Save (simulated; no desktop changes)."]
+    );
+    let log = fs::read_to_string(audit).unwrap();
+    assert!(log.ends_with("snapshot=1 target=1 operation=invoke impact=Routine decision=Allow\n"));
 }
 
 #[test]
 fn cli_parses_targets_modes_and_optional_brain_specs() {
     let default = parse_args(Vec::<&str>::new()).unwrap();
     assert_eq!(default.target, TargetSpec::Fixture);
-    assert_eq!(default.mode, RunMode::Interactive);
+    assert_eq!(default.mode, RunMode::Help);
     assert!(matches!(default.brain, ProviderConfig::Disabled));
     assert!(!default.overlay);
 
@@ -425,8 +452,9 @@ fn cli_parses_targets_modes_and_optional_brain_specs() {
         "--url",
         "http://127.0.0.1:8080",
         "--allow-foreground",
-        "click",
-        "Save",
+        "--voice",
+        "vosk.dll",
+        "model",
     ])
     .unwrap();
     assert_eq!(
@@ -437,7 +465,7 @@ fn cli_parses_targets_modes_and_optional_brain_specs() {
             profile_dir: None,
         }
     );
-    assert_eq!(chrome.mode, RunMode::Command("click Save".into()));
+    assert!(matches!(chrome.mode, RunMode::Voice { .. }));
     assert!(chrome.overlay);
     assert!(chrome.allow_foreground);
 
@@ -639,7 +667,7 @@ fn repl_records_replays_skills_enforces_safety_and_drives_overlay_and_ocr() {
         [false, true, true],
     );
 
-    let code = session.run_repl(&mut io);
+    let code = session.run_script(std::mem::take(&mut io.inputs), &mut io);
     assert_eq!(code, std::process::ExitCode::SUCCESS);
     assert!(*overlay_hidden.borrow() >= 1);
 
@@ -939,7 +967,7 @@ fn review_regressions_cover_negative_ocr_quotes_sanitization_overwrite_and_param
         [false],
     );
     assert_eq!(
-        session.run_repl(&mut overwrite_io),
+        session.run_script(std::mem::take(&mut overwrite_io.inputs), &mut overwrite_io),
         std::process::ExitCode::SUCCESS
     );
     let saved = fs::read_to_string(&skills_path).unwrap();
@@ -981,7 +1009,10 @@ fn unverified_action_tells_the_user_to_check_before_retrying() {
     );
     let mut io = ScriptedIo::new(["click Save", ":quit"], []);
 
-    assert_eq!(session.run_repl(&mut io), std::process::ExitCode::SUCCESS);
+    assert_eq!(
+        session.run_spoken_request("click Save", &mut io),
+        std::process::ExitCode::SUCCESS
+    );
 
     let result = "Could not verify: invoke 'Save'";
     assert!(
@@ -992,7 +1023,7 @@ fn unverified_action_tells_the_user_to_check_before_retrying() {
 }
 
 #[test]
-fn binary_cli_supports_help_interactive_stdin_and_desktop_target() {
+fn binary_cli_shows_voice_help_and_rejects_text_commands() {
     let dir = TestDir::new("cli-bin");
 
     let help = Command::new(env!("CARGO_BIN_EXE_zipline"))
@@ -1005,30 +1036,34 @@ fn binary_cli_supports_help_interactive_stdin_and_desktop_target() {
     assert!(help_out.contains("--target"));
     assert!(help_out.contains("--brain"));
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_zipline"))
+    let default = Command::new(env!("CARGO_BIN_EXE_zipline"))
         .current_dir(&dir.0)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .output()
         .unwrap();
-    {
-        use std::io::Write;
-        let stdin = child.stdin.as_mut().unwrap();
-        writeln!(stdin, ":inspect").unwrap();
-        writeln!(stdin, "click save").unwrap();
-        writeln!(stdin, ":quit").unwrap();
-    }
-    let output = child.wait_with_output().unwrap();
-    assert!(output.status.success());
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(stdout.contains("Zipline ready [target: fixture"));
-    assert!(stdout.contains("[button] \"Save\""));
-    assert!(stdout.contains("Verified: invoked Save (simulated; no desktop changes)."));
+    assert!(default.status.success());
+    assert_eq!(String::from_utf8(default.stdout).unwrap(), help_out);
+    assert!(help_out.contains("--voice-file"));
+    assert!(!help_out.contains("interactive command prompt"));
 
+    let typed = Command::new(env!("CARGO_BIN_EXE_zipline"))
+        .args(["click", "save"])
+        .current_dir(&dir.0)
+        .output()
+        .unwrap();
+    assert!(!typed.status.success());
+    assert!(String::from_utf8_lossy(&typed.stderr).contains("--voice-file"));
+    assert!(!dir.0.join("zipline-audit.log").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn binary_cli_voice_reports_invalid_desktop_target() {
+    let dir = TestDir::new("cli-desktop");
     // Desktop target attaches via NativeUi on Windows and reports a clear error for an invalid PID.
     let desktop = Command::new(env!("CARGO_BIN_EXE_zipline"))
-        .args(["--target", "desktop", "--pid", "0", "click", "Save"])
+        .args([
+            "--target", "desktop", "--pid", "0", "--voice", "vosk.dll", "model",
+        ])
         .current_dir(&dir.0)
         .output()
         .unwrap();

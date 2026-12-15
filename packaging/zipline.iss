@@ -21,8 +21,10 @@ Source: "..\target\release\zipline.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\release\zipline-tray.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{userprograms}\Zipline"; Filename: "{cmd}"; Parameters: "/D /K .\zipline.exe"; WorkingDir: "{app}"; IconFilename: "{app}\zipline.exe"
 Name: "{userprograms}\Zipline Tray"; Filename: "{app}\zipline-tray.exe"; WorkingDir: "{app}"
+
+[InstallDelete]
+Type: files; Name: "{userprograms}\Zipline.lnk"
 
 [Run]
 Filename: "{app}\zipline-tray.exe"; Description: "Launch Zipline to finish first-run setup"; Flags: nowait postinstall skipifsilent

@@ -30,8 +30,6 @@ pub enum TargetSpec {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RunMode {
     Help,
-    Interactive,
-    Command(String),
     Ocr {
         x: i32,
         y: i32,
@@ -79,7 +77,7 @@ impl Default for CliConfig {
         Self {
             target: TargetSpec::Fixture,
             explicit_target: false,
-            mode: RunMode::Interactive,
+            mode: RunMode::Help,
             audit_log: PathBuf::from(DEFAULT_AUDIT_LOG),
             skills_file: PathBuf::from(DEFAULT_SKILLS_FILE),
             timeout: Duration::from_millis(DEFAULT_TIMEOUT_MS),
@@ -95,8 +93,6 @@ pub fn help_text() -> &'static str {
 Zipline — local-first Windows desktop & browser assistant ($0 baseline, no GPU)
 
 Usage:
-  zipline [OPTIONS]                     Start interactive command prompt
-  zipline [OPTIONS] <command...>        Run one command and exit
   zipline [OPTIONS] --voice <dll> <dir> Listen once with offline Vosk voice input (Windows)
   zipline [OPTIONS] --voice-sherpa <dll> <dir> Listen once with offline sherpa-onnx (Windows)
   zipline ocr <x> <y> <w> <h>           Read desktop text in a physical-pixel rectangle
@@ -121,22 +117,7 @@ Runtime options:
                                             local:lmstudio:<model>
                                             byok:<openai|gemini|openrouter|anthropic>:<model>
   --brain-addr <HOST:PORT>                Loopback address for local brain provider
-  -h, --help                              Show this help message
-
-Interactive commands (in zipline> prompt):
-  <natural command>                       e.g. click Save, type Hello into Name, toggle Agree
-  :inspect                                List accessible elements in the current target
-  :target <fixture|chrome|edge|desktop|cdp> [arg]
-  :url <URL>                              Navigate the active browser target
-  :screenshot <PATH>                      Save a PNG screenshot from the active browser target
-  :ocr <x> <y> <w> <h>                    Run Windows OCR on a physical-pixel region
-  :record start <name> [k=v ...]          Start recording verified steps into a skill
-  :record finish                          Save the recorded skill to disk
-  :skills                                 List saved skills
-  :skill run <name> [k=v ...]             Replay a saved skill
-  :brain status|off|local|byok|key        Inspect or configure optional Brain providers
-  :help                                   Show interactive help
-  :quit                                   Exit Zipline"
+  -h, --help                              Show this help message"
 }
 
 pub fn parse_args<I, S>(args: I) -> Result<CliConfig, String>
@@ -258,7 +239,7 @@ where
                             "usage: zipline --voice <libvosk.dll> <model-directory>"
                         }
                         VoiceBackend::Zipformer => {
-                            "expected a runtime DLL and a model directory for --voice-sherpa (see --help); run `zipline click save` without voice"
+                            "expected a runtime DLL and a model directory for --voice-sherpa (see --help)"
                         }
                     }
                     .into());
@@ -348,7 +329,7 @@ where
             file: voice_file,
         }
     } else if positional.is_empty() {
-        RunMode::Interactive
+        RunMode::Help
     } else if positional[0].eq_ignore_ascii_case("ocr") && positional.len() == 5 {
         let x = positional[1]
             .parse::<i32>()
@@ -369,7 +350,7 @@ where
             height,
         }
     } else {
-        RunMode::Command(positional.join(" "))
+        return Err("Speak a command with --voice or --voice-sherpa, or pass a recording with --voice-file (see --help).".into());
     };
 
     // Keep fixture and headless runs non-intrusive by default unless explicitly requested.

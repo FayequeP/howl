@@ -18,9 +18,10 @@ python -B "$bench\measure.py" --uia-adapter target/release/examples/low_spec_uia
 ```
 
 Current live CLI actions require interactive approval. Start Zipline in a
-real terminal with `--target desktop --pid <fixture PID>`, enter the command
-at its prompt, and approve there to exercise the full CLI flow. A one-shot
-command or piped approval cannot approve a live action. For unattended
+real terminal with `--target desktop --pid <fixture PID>` and a configured
+voice backend. Speak the command or supply `--voice-file`, and approve in
+the terminal to exercise the full CLI flow. Piped input cannot approve a
+live action. For unattended
 timings, the example exercises the PID-bound Windows adapter below the CLI
 gate, with the same 4 GiB job cap, no verification flags, and independently
 logged WinForms side effects. It does not measure command parsing, approval,

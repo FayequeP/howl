@@ -54,8 +54,7 @@ where
         return ExitCode::FAILURE;
     }
 
-    let can_prompt = matches!(config.mode, RunMode::Interactive | RunMode::Voice { .. });
-    let mut io = StdIo::new(can_prompt);
+    let mut io = StdIo;
     run_with_config(config, &mut io)
 }
 
@@ -160,6 +159,9 @@ fn run_with_config(config: CliConfig, io: &mut dyn UserIo) -> ExitCode {
                 }
                 Err(error) => {
                     io.eprintln(&format!("Voice input: {error}"));
+                    io.eprintln(
+                        "Check your offline voice setup or try a recording with --voice-file.",
+                    );
                     return ExitCode::FAILURE;
                 }
             }
@@ -180,8 +182,6 @@ fn run_with_config(config: CliConfig, io: &mut dyn UserIo) -> ExitCode {
     );
 
     match config.mode {
-        RunMode::Interactive => session.run_repl(io),
-        RunMode::Command(command) => session.run_one_shot(&command, io),
         RunMode::Voice { .. } => {
             if let Some(transcript) = transcript {
                 session.run_spoken_request(&transcript, io)
