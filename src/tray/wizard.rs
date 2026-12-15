@@ -79,7 +79,7 @@ impl WizardStep {
                 "1. Talk anytime: hold Ctrl+Alt+Space from any app to speak, without switching windows.\r\n\r\n",
                 "2. Say a command: wait for Listening, say a command like \"click save\", then release the shortcut.\r\n\r\n",
                 "3. Stay in control: Zipline outlines the control for one second; Esc twice stops it. ",
-                "It asks first if the control or its window mentions sending, deleting, paying, installing or permissions, and blocks admin prompts."
+                "It asks first for Send, Delete, Pay, Install or permission controls, and for OK or Yes in a window that mentions one; it blocks admin prompts."
             ),
             Self::TryVoice => concat!(
                 "Practice safely — this uses Zipline's built-in simulation and will not change anything on your desktop.\r\n\r\n",
@@ -465,7 +465,7 @@ mod tests {
     fn the_guide_promises_only_what_the_safety_rules_do() {
         let guide = WizardStep::QuickGuide.body().to_lowercase();
         assert!(!guide.contains("always"), "{guide}");
-        assert!(guide.contains("mentions"), "{guide}");
+        assert!(guide.contains("ok or yes in a window"), "{guide}");
         assert!(guide.contains("one second"), "{guide}");
     }
 
