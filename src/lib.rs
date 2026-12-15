@@ -1,0 +1,14 @@
+#![deny(unsafe_code)]
+
+pub mod actions;
+pub mod brain;
+pub mod browser;
+pub mod commands;
+pub mod core;
+pub mod ocr;
+pub mod overlay;
+pub mod safety;
+pub mod skills;
+pub mod uia;
+pub mod verification;
+pub mod voice;
