@@ -547,7 +547,7 @@ fn provider_operations_use_the_resolved_label_and_reject_stale_targets() {
         (
             ElementRef { snapshot: 1, id: 3 },
             Operation::Invoke,
-            StepReport::NeedsConfirmation(Impact::Unknown),
+            StepReport::NeedsConfirmation(Impact::Send),
             Some("invoke 'Continue\\u{202e}'"),
         ),
         (
