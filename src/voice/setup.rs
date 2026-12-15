@@ -519,16 +519,25 @@ fn extract_and_place(
 fn extract_zip(zip_path: &Path, dest_dir: &Path, item: &'static str) -> Result<(), SetupError> {
     let mut cmd = tar_command();
     cmd.arg("-xf").arg(zip_path).arg("-C").arg(dest_dir);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let output = cmd.output().map_err(|err| SetupError::ExtractionFailed {
-        item,
-        detail: err.to_string(),
-    })?;
+    hide_console_window(&mut cmd);
+    let output = match cmd.output() {
+        Ok(output) => output,
+        #[cfg(windows)]
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let mut ps = powershell_expand_command(zip_path, dest_dir);
+            hide_console_window(&mut ps);
+            ps.output().map_err(|ps_err| SetupError::ExtractionFailed {
+                item,
+                detail: ps_err.to_string(),
+            })?
+        }
+        Err(err) => {
+            return Err(SetupError::ExtractionFailed {
+                item,
+                detail: err.to_string(),
+            });
+        }
+    };
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(SetupError::ExtractionFailed {
@@ -541,6 +550,43 @@ fn extract_zip(zip_path: &Path, dest_dir: &Path, item: &'static str) -> Result<(
         });
     }
     Ok(())
+}
+
+fn hide_console_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
+#[cfg(windows)]
+fn powershell_expand_command(zip_path: &Path, dest_dir: &Path) -> Command {
+    let root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let sys_ps = root
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    let mut cmd = if sys_ps.is_file() {
+        Command::new(sys_ps)
+    } else {
+        Command::new("powershell.exe")
+    };
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "Expand-Archive -LiteralPath $env:ZIPLINE_ZIP -DestinationPath $env:ZIPLINE_DEST -Force",
+    ])
+    .env("ZIPLINE_ZIP", zip_path)
+    .env("ZIPLINE_DEST", dest_dir);
+    cmd
 }
 
 fn tar_command() -> Command {
