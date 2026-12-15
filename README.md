@@ -41,11 +41,19 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-On Windows, press **Ctrl+Alt+Space** or open **Open command bar** from the
-Zipline notification area icon (check the hidden icons menu if needed).
-Type `click save` and press Enter for a routine step, or try `click delete`
-to see the safety confirmation. Cancel or press Esc at the prompt to keep the
-step from running. Use **Quit Zipline** in the tray menu to exit.
+On Windows, hold **Ctrl+Alt+Space** to talk and release the shortcut to submit,
+without switching away from the foreground app. Set up the free
+[offline voice model](src/voice/README.md#tray-app) first. The click-through
+indicator shows **Listening**, **Working**, **Done**, or **Needs your input**.
+Try saying “click save”; the tray still simulates commands without changing
+your desktop.
+
+Choose **Type instead** from the Zipline notification area icon (check the
+hidden icons menu if needed) to enter a command or review why voice needs
+input. Voice never approves a sensitive command: type `click delete` and
+press Enter to review its safety confirmation. Cancel or press Esc at the
+prompt to keep the step from running. Use **Quit Zipline** in the tray menu
+to exit.
 
 **Provider settings** saves a per-user preference in
 `%LOCALAPPDATA%\Zipline\provider`. The tray demo still runs with deterministic
@@ -151,7 +159,7 @@ point is `src/tray/main.rs`.
 | Brain | `src/brain/` | Suggest a typed action for unmatched steps via `Brain`; providers never dispatch actions. |
 | Voice | `src/voice/` | CPU-only push-to-talk transcription via `VoiceInput`. |
 | Overlay | `src/overlay/` | Non-blocking progress, confirmation, and result hints via `Overlay`. |
-| Tray | `src/tray/` | Native Windows notification icon, global shortcut, command bar, and provider preferences around the demo Engine. |
+| Tray | `src/tray/` | Native Windows notification icon, global push-to-talk shortcut and status, typed fallback, and provider preferences around the demo Engine. |
 | Safety | `src/safety/` | Require confirmation for send, delete, pay, permissions, installers, and unknown effects; veto admin/UAC and audit decisions via `SafetyGate`. |
 | Benchmarks | `src/bench/`, `benchmarks/RESULTS.md` | Measure offline task fixtures (with optional Freefall comparison) and run Windows spoken latency and memory gates. |
 | Distribution | `packaging/` | Build and test the unsigned Windows installer; no runtime interface. |
