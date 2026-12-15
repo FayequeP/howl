@@ -14,14 +14,34 @@ paths with the local files:
 cargo run --locked --release -- --voice "C:\vosk\libvosk.dll" "C:\vosk\vosk-model-small-en-us-0.15"
 ```
 
-After the prompt appears, hold **Space**, say “click save,” and release **Space**.
+After the prompt appears, hold **Space**, say “Um, could you tap the Save button,
+please?”, and release **Space**. You don't need to say an exact command.
 Press **Esc** to cancel without submitting. Each run listens for one utterance,
 for at most 30 seconds. The Windows default microphone must be enabled and
-accessible to desktop apps. Audio stays in memory; the app neither records
-files nor makes network requests. While you speak, changing hypotheses can
-start command resolution. Only the final transcript is sent through the
-normal command, safety, and verification path. The demo only simulates
-clicking Save; it does not control your desktop.
+accessible to desktop apps. Audio stays in memory and transcription is
+offline. While you speak, changing hypotheses can start command resolution.
+Only the final transcript can trigger actions through the app's safety and
+verification path. The example uses the simulated fixture; pass a supported
+`--target` to use voice with a live app instead.
+
+The speech resolver understands common variants like “launch,” “tap,” and
+“look up.” When an explicit target shows up in the accessible UI, it can
+also recover one small spelling error in a longer label if there is no tie.
+For example, “click the blue Send button” can match an accessible label
+“Blue Send”; Zipline does not infer colors that aren't in the accessible name.
+Join steps with “and” or “then”; after text or a search query, use “then” or
+“and then” so a plain “and” stays part of what you said. Later steps stop if an
+earlier step can't be verified or requires confirmation. “Look up” fills a
+visible accessible Search field; it doesn't launch a browser or submit a query
+on its own.
+
+An optional local decision model such as Laya could implement
+`LocalSpeechFallback` for what the offline rules miss. Its suggestion must
+still resolve through the exact grammar and pass the usual safety and
+verification steps. No decision-model runtime or weights are included, and
+the fallback is off by default. The app's separate, opt-in `--brain` provider
+can be used on unmatched clauses; a remote provider receives redacted text
+and element names, never audio.
 
 The recommended model is Apache 2.0, about 40 MB on disk. Vosk documents
 [about 300 MB of runtime memory](https://alphacephei.com/vosk/models) for

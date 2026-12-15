@@ -357,6 +357,45 @@ fn repl_records_replays_skills_enforces_safety_and_drives_overlay_and_ocr() {
 }
 
 #[test]
+fn spoken_request_uses_app_safety_and_stops_before_later_clauses() {
+    let dir = TestDir::new("spoken-request");
+    let audit_path = dir.0.join("audit.log");
+    let mut session = AppSession::new(
+        fixture_driver_from_snapshot(form_snapshot()),
+        Box::new(AuditedPolicy::open(&audit_path).unwrap()),
+        Box::new(RecordingOverlay::default()),
+        Box::new(zipline::ocr::NoOcr),
+        Box::new(zipline::brain::DisabledBrain),
+        CredentialStore::default(),
+        FileSkills::open(dir.0.join("skills.txt")).unwrap(),
+        Route::BackgroundOnly,
+        Duration::from_secs(1),
+    );
+    let mut io = ScriptedIo::new(Vec::<&str>::new(), [false]);
+
+    let code = session.run_spoken_request(
+        "Um, can you tap Save then hit Send then save please",
+        &mut io,
+    );
+
+    assert_eq!(code, std::process::ExitCode::SUCCESS);
+    assert_eq!(
+        io.stdout,
+        [
+            "Verified: invoked Save (simulated; no desktop changes).",
+            "Stopped: confirmation required (Send) and not approved.",
+        ]
+    );
+    assert_eq!(io.confirm_prompts.len(), 1);
+    let audit = fs::read_to_string(audit_path).unwrap();
+    assert_eq!(audit.lines().count(), 2, "{audit}");
+    assert!(
+        audit.contains("operation=invoke impact=Send decision=Confirm(Send)"),
+        "{audit}"
+    );
+}
+
+#[test]
 fn remote_brain_fallback_redacts_inputs_and_still_applies_safety_and_verification() {
     let dir = TestDir::new("brain-fallback");
     let audit_path = dir.0.join("audit.log");
