@@ -90,6 +90,28 @@ fn reads_ax_tree_and_dispatches_actions_against_current_refs() {
 }
 
 #[test]
+fn refuses_to_dispatch_when_the_approved_node_changes_its_label() {
+    let (mut browser, server) = mock_with_label_change(false, true);
+    let snapshot = browser.snapshot();
+    let approved = &snapshot.elements[0];
+    assert_eq!(approved.name, "Submit 🚀");
+
+    assert_eq!(
+        browser.execute(
+            &Action {
+                target: approved.reference,
+                operation: Operation::Invoke,
+            },
+            Route::BackgroundOnly,
+        ),
+        Err(ActionError::StaleTarget)
+    );
+    assert_eq!(browser.next_event(Duration::ZERO), None);
+    drop(browser);
+    server.join().unwrap();
+}
+
+#[test]
 fn cancelled_toggle_returns_a_receipt_without_state_change_evidence() {
     let (mut browser, server) = mock(false);
     let target = browser.snapshot().elements[2].reference;
@@ -217,6 +239,10 @@ fn reports_unavailable_when_not_connected() {
 }
 
 fn mock(new_target: bool) -> (CdpBrowser, JoinHandle<()>) {
+    mock_with_label_change(new_target, false)
+}
+
+fn mock_with_label_change(new_target: bool, changed_label: bool) -> (CdpBrowser, JoinHandle<()>) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let address = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
@@ -247,7 +273,7 @@ fn mock(new_target: bool) -> (CdpBrowser, JoinHandle<()>) {
             .unwrap();
         let accept_key = websocket_accept(key);
         write!(websocket.get_mut(), "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept_key}\r\n\r\n").unwrap();
-        serve_cdp(websocket);
+        serve_cdp(websocket, changed_label);
     });
     (
         CdpBrowser::connect_http_endpoint(&format!("http://{address}")).unwrap(),
@@ -326,7 +352,7 @@ const AX: &str = r#"{"nodes":[
     {"role":{"value":"button"},"name":{"value":"no DOM ref"}}
 ]}"#;
 
-fn serve_cdp(mut stream: BufReader<TcpStream>) {
+fn serve_cdp(mut stream: BufReader<TcpStream>, changed_label: bool) {
     let enable = [
         "Page.enable",
         "DOM.enable",
@@ -371,6 +397,32 @@ fn serve_cdp(mut stream: BufReader<TcpStream>) {
                 fragmented = ax == AX;
                 ax
             }
+            "Accessibility.getPartialAXTree" if changed_label => {
+                assert!(command.contains(r#""objectId":"resolved-id""#));
+                assert!(command.contains(r#""fetchRelatives":false"#));
+                r#"{"nodes":[{"backendDOMNodeId":41,"role":{"value":"button"},"name":{"value":"Other action"}}]}"#
+            }
+            "Accessibility.getPartialAXTree" => {
+                assert!(command.contains(r#""fetchRelatives":false"#));
+                let backend_id = if command.contains(r#""objectId":"resolved-id""#) {
+                    41
+                } else if command.contains(r#""objectId":"cancelled-toggle""#) {
+                    43
+                } else {
+                    assert!(command.contains(r#""objectId":"document""#));
+                    46
+                };
+                let tree: serde_json::Value = serde_json::from_str(ax).unwrap();
+                let node = tree["nodes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|node| node["backendDOMNodeId"].as_u64() == Some(backend_id))
+                    .unwrap();
+                let response = serde_json::json!({"id": id.parse::<u64>().unwrap(), "result": {"nodes": [node]}});
+                send_frame(stream.get_mut(), 0x81, response.to_string().as_bytes());
+                continue;
+            }
             "DOM.resolveNode" if command.contains(r#""backendNodeId":44"#) => {
                 let rejected = format!(
                     r#"{{"id":{id},"error":{{"code":-32000,"message":"No node with given id found"}}}}"#
@@ -406,6 +458,10 @@ fn serve_cdp(mut stream: BufReader<TcpStream>) {
                 r#"{"result":{"type":"boolean","value":true}}"#
             }
             "Runtime.callFunctionOn" => {
+                assert!(
+                    !changed_label,
+                    "must not dispatch after the approved label changes"
+                );
                 assert!(command.contains(r#""objectId":"resolved-id""#));
                 assert!(command.contains(r#""userGesture":false"#));
                 match actions {
