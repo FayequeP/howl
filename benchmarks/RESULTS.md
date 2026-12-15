@@ -1,27 +1,37 @@
-# Zipline vs. Freefall benchmark
+# Fixture benchmark baseline
 
-Zipline completed all five task fixtures on Windows and macOS. Freefall's
-Windows probes stopped at screen capture, while its scripted no-key demo
-ran on macOS. Neither Freefall run measured completion of the five tasks,
-so these results do not establish a head-to-head speed or memory comparison.
+Read this first:
 
-## Windows: Zipline fixtures and Freefall probes
+- These numbers time Zipline's command matching and engine loop against
+  hand-written, in-memory lists of control names. No app is opened, nothing is
+  clicked or typed, and no file or setting changes. The fixture names
+  (Notepad, Calculator and so on) are labels, not the apps.
+- They say nothing about live desktop automation, the tray app, voice, or
+  minimum hardware. The Windows host was a 32 GiB server VM; the
+  macOS timings come from a 16 GiB VM.
+- **There is no comparison with Freefall.** Freefall never ran any of these
+  tasks: on Windows it exited at screen capture, and on macOS only its
+  scripted demo ran. The Freefall notes below record why.
 
-| Task | Zipline total (µs) | Zipline mean per task (µs) | Zipline p50 / p95 step (µs) | Zipline working set after task batch (bytes) | Zipline peak working set so far (bytes) | Freefall time / RAM |
-| --- | ---: | ---: | ---: | ---: | ---: | --- |
-| Notepad: Save a note | 222,255 | 22.23 | 6 / 7 | 7,131,136 | 8,765,440 | Not measured |
-| Calculator: Multiply 7 by 6 | 523,330 | 52.33 | 9 / 17 | 8,732,672 | 11,153,408 | Not measured |
-| Explorer: Find and open Documents | 304,006 | 30.40 | 7 / 8 | 11,366,400 | 13,795,328 | Not measured |
-| Settings: Turn on dark mode | 264,488 | 26.45 | 7 / 8 | 13,963,264 | 16,384,000 | Not measured |
-| Browser: Complete a local form | 219,295 | 21.93 | 6 / 8 | 16,572,416 | 18,206,720 | Not measured |
+## Windows: fixture timings
 
-### Zipline methodology
+| Fixture (no app is opened) | Total (µs) | Mean per iteration (µs) | p50 / p95 step (µs) | Working set after batch (bytes) | Peak working set so far (bytes) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| "Notepad: Save a note" | 222,255 | 22.23 | 6 / 7 | 7,131,136 | 8,765,440 |
+| "Calculator: Multiply 7 by 6" | 523,330 | 52.33 | 9 / 17 | 8,732,672 | 11,153,408 |
+| "Explorer: Find and open Documents" | 304,006 | 30.40 | 7 / 8 | 11,366,400 | 13,795,328 |
+| "Settings: Turn on dark mode" | 264,488 | 26.45 | 7 / 8 | 13,963,264 | 16,384,000 |
+| "Browser: Complete a local form" | 219,295 | 21.93 | 6 / 8 | 16,572,416 | 18,206,720 |
+
+### Methodology
 
 - **Host:** Windows Server 2022 Standard build 20348, x64 VM, Intel Xeon
   Platinum 8559C, 8 logical CPUs, 32 GiB RAM; Rust 1.100.1 with the MSVC
   toolchain. No GPU, model, account, or paid API was used.
-- **Version:** Merged harness at Zipline commit
-  `5007b635ec7cfc2a7428c935cc8de8fd07741042`.
+- **Version:** The run recorded commit
+  `5007b635ec7cfc2a7428c935cc8de8fd07741042`. That ID is not in the history
+  of `main`; it is reachable only from old `devin/*` branches. `57e6611` on
+  `main` has the identical tree.
 - **Command:** `cargo run --release --locked --bin zipline-bench -- --iterations 10000 --format json --output ../zipline-freefall-results.json`
   from the Zipline checkout. One process ran the five tasks in table order,
   10,000 iterations per task and four steps per iteration. All 200,000 steps
@@ -42,7 +52,7 @@ so these results do not establish a head-to-head speed or memory comparison.
   data. These numbers do not measure live desktop automation or validate
   minimum machine requirements.
 
-### Freefall availability on Windows
+### Why there is no Freefall result on Windows
 
 Installed [upstream Freefall](https://github.com/walidboulanouar/freefall/tree/dc2e9f454c8125ddbcc7c9828c68d53159d7dcc0)
 with `python -m pip install .` on the same host (Python 3.13.12).
@@ -73,7 +83,7 @@ was available. It reported all five Freefall tasks as unavailable, with
 zero iterations and no time or memory samples. The probes above diagnose
 startup failures; they are not measurements of completed tasks.
 
-To repeat the comparison with supported workflows, set `--freefall-cmd PATH`
+To make a comparison with supported workflows, set `--freefall-cmd PATH`
 to a trusted executable adapter. The harness calls it once per task with
 `--task ID --description TEXT`. The adapter should run an equivalent
 workflow, verify its result, and exit 0 on success, 2 if unsupported, or
@@ -83,28 +93,30 @@ it does not measure descendants or sample RAM on macOS. Measure Freefall
 and its relevant child processes separately on a Mac, and distinguish
 live automation from Zipline's fixture-only results.
 
-## macOS: Freefall no-key demo and Zipline fixtures
+## macOS: the same fixtures, and Freefall's scripted demo
 
 Freefall's offline demo ran successfully on macOS, including real screen
 capture. It replayed one fixed script (say, move, click, type, done) without
 posting input. It does not use the prompt or screenshot to choose actions,
-and `--live` rejects scripted providers. The five Zipline workflows therefore
-have **no equivalent run in the upstream no-key demo**, not zero-second or
-failed Freefall runs.
+and `--live` rejects scripted providers. The five fixtures therefore have
+**no equivalent Freefall run**.
 
-| Task | Zipline Windows mean (µs) | Zipline macOS median of means (min–max), µs | Freefall macOS no-key demo |
-| --- | ---: | ---: | --- |
-| Notepad: Save a note | 22.23 | 8.97 (8.17–9.26) | Not supported |
-| Calculator: Multiply 7 by 6 | 52.33 | 19.05 (17.94–19.30) | Not supported |
-| Explorer: Find and open Documents | 30.40 | 11.21 (10.65–13.81) | Not supported |
-| Settings: Turn on dark mode | 26.45 | 11.73 (11.25–12.08) | Not supported |
-| Browser: Complete a local form | 21.93 | 10.14 (9.99–11.57) | Not supported |
+| Fixture (no app is opened) | Windows mean (µs) | macOS median of means (min–max), µs |
+| --- | ---: | ---: |
+| "Notepad: Save a note" | 22.23 | 8.97 (8.17–9.26) |
+| "Calculator: Multiply 7 by 6" | 52.33 | 19.05 (17.94–19.30) |
+| "Explorer: Find and open Documents" | 30.40 | 11.21 (10.65–13.81) |
+| "Settings: Turn on dark mode" | 26.45 | 11.73 (11.25–12.08) |
+| "Browser: Complete a local form" | 21.93 | 10.14 (9.99–11.57) |
 
 The Windows column repeats the 10,000-iteration means from the Windows
 table above. The macOS column uses five release-binary runs, each with 10,000
 iterations per task and four verified fixture steps per iteration. Each mean
 is the batch wall time divided by 10,000, excluding process startup and
 report output. These tasks use simulated snapshots and events on both hosts.
+
+The next table puts two different workloads side by side. It is not a speed or
+memory comparison.
 
 | macOS process workload | Runs | Wall time, median (min–max) | Peak RSS, median (min–max) |
 | --- | ---: | ---: | ---: |
@@ -122,7 +134,9 @@ report output. These tasks use simulated snapshots and events on both hosts.
   not completion of a desktop task. The initial `make brain-only` install
   took 9.36 s (one sample, package cache not controlled; no Swift app build).
   Zipline has no matched install or startup-only measurement here.
-- **Zipline:** commit `7dbaa9e8579cfd0379031ac38638306dfd8f4652`, Rust 1.99.0.
+- **Zipline:** recorded as commit `7dbaa9e8579cfd0379031ac38638306dfd8f4652`,
+  which is not in the history of `main` either; `49df565` on `main` has the
+  identical tree. Rust 1.99.0.
   The harness does not sample task RAM on macOS; the table reports peak RSS
   over the whole binary invocation. The Windows per-batch peaks above are
   also process high-water marks, not isolated task measurements.
