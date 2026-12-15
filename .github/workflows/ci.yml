@@ -20,13 +20,32 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
 
+  windows-tasks:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update
+      - run: rustup default stable
+      - name: Run live Windows tasks
+        run: |
+          cargo test --locked --test windows_tasks -- --ignored --test-threads=1 --nocapture 2>&1 |
+            Tee-Object -FilePath windows-tasks.log
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-tasks-log
+          path: windows-tasks.log
+          if-no-files-found: error
+
   windows-installer:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - run: rustup update stable --no-self-update
       - run: rustup default stable
-      - run: cargo build --release --locked --bin zipline
+      - run: cargo build --release --locked --bin zipline --bin zipline-tray
       - name: Build unsigned installer
         shell: pwsh
         run: |
