@@ -1,3 +1,4 @@
+pub mod confirm;
 pub mod contract;
 pub mod diag;
 #[cfg(windows)]

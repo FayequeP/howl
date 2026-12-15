@@ -1,4 +1,8 @@
 pub mod contract;
+pub mod secret_field;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod windows;
 
 use crate::{
     actions::contract::{ActionError, Operation},
@@ -675,6 +679,71 @@ mod tests {
         assert_eq!(click(&form, "Save"), Decision::Allow);
         assert_eq!(click(&form, "Next"), Decision::Allow);
         assert_eq!(click(&form, "Send"), Decision::Confirm(Impact::Send));
+    }
+
+    #[test]
+    fn store_membership_extension_device_access_and_replace_wording_asks() {
+        for (name, impact) in [
+            ("Get", Impact::Install),
+            ("&Get", Impact::Install),
+            ("Add extension", Impact::Install),
+            ("Add to Chrome", Impact::Install),
+            ("Installer", Impact::Install),
+            ("Run the installer", Impact::Install),
+            ("Join membership", Impact::Pay),
+            ("Membership", Impact::Pay),
+            ("Payments", Impact::Pay),
+            ("Make a payment", Impact::Pay),
+            ("Camera access", Impact::Permissions),
+            ("Microphone access", Impact::Permissions),
+            ("Let apps access your camera", Impact::Permissions),
+            ("Let apps access your microphone", Impact::Permissions),
+            ("Allow access to your microphone", Impact::Permissions),
+            ("Change account type", Impact::Permissions),
+            ("Permissions", Impact::Permissions),
+            ("Change permissions", Impact::Permissions),
+            ("Replace the file in the destination", Impact::Delete),
+            ("Replace the files in the destination", Impact::Delete),
+        ] {
+            assert_eq!(named_impact(name), impact, "{name}");
+        }
+    }
+
+    #[test]
+    fn everyday_names_near_the_risk_words_stay_routine() {
+        for name in [
+            "Settings updated",
+            "Version 2 is ready",
+            "Sending options",
+            "Deleted Items",
+            "Get started",
+            "Get help",
+            "Skip this file",
+            "Compare info for both files",
+            "Camera",
+            "Microphone",
+            "Account",
+        ] {
+            assert_eq!(named_impact(name), Impact::Routine, "{name}");
+        }
+
+        let mail = dialog(
+            TreeQuality::Usable,
+            &[
+                (Role::Other, "Inbox"),
+                (Role::Other, "Deleted Items"),
+                (Role::Button, "Deleted Items"),
+                (Role::Button, "Sending options"),
+            ],
+        );
+        assert_eq!(click(&mail, "Deleted Items"), Decision::Allow);
+        assert_eq!(click(&mail, "Sending options"), Decision::Allow);
+
+        let store = dialog(
+            TreeQuality::Usable,
+            &[(Role::Other, "Paint 3D"), (Role::Button, "Get")],
+        );
+        assert_eq!(click(&store, "Get"), Decision::Confirm(Impact::Install));
     }
 
     #[test]
