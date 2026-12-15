@@ -50,7 +50,6 @@ def main():
     parser.add_argument("--iterations", type=int, default=10)
     parser.add_argument("--browser-iterations", type=int)
     parser.add_argument("--browser-only", action="store_true")
-    parser.add_argument("--title-postconditions", action="store_true")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--voice-dll", type=Path)
     parser.add_argument("--voice-model", type=Path)
@@ -154,18 +153,15 @@ def run_desktop(desk, evidence, exe, args, measure):
             if line == (expected(i) if callable(expected) else expected)
         ]
 
-    def with_title(title, command):
-        return native + (["--expect-window-title", title] if args.title_postconditions else []) + command
-
     measure("cli ready", [exe], input=b":quit\n", marker=b"zipline> ")
     measure("tray idle", [str(args.install_dir / "zipline-tray.exe")], steady=5, times=3)
     measure("UIA inspect", native, input=b":inspect\n:quit\n",
             marker=b'"Query"', expect=r"quality: Usable")
     measure("UIA type", lambda i: native + ["type", f"low spec {i}", "into", "Query"],
             expect="Verified:", observe=effect(lambda i: f"query:low spec {i}"), before=reset)
-    measure("UIA search", lambda i: with_title(f"Zipline results {i + 1}", ["search"]), expect="Verified:",
+    measure("UIA search", native + ["search"], expect="Verified:",
             observe=effect(f"search:low spec {args.iterations - 1}"), before=reset)
-    measure("UIA click", lambda i: with_title(f"Zipline applied {i + 1}", ["click", "Apply"]), expect="Verified:",
+    measure("UIA click", native + ["click", "Apply"], expect="Verified:",
             observe=effect("clicked:apply"), before=reset)
     measure("OCR crop", [exe, "ocr", "55", "65", "500", "220"], expect="Zipline OCR Sample")
 

@@ -15,12 +15,12 @@ $dll = "$out\vosk-win64-0.3.45\libvosk.dll"
 $model = "$out\vosk-model-small-en-us-0.15"
 python -B "$bench\measure.py" --output "$out\before\desktop.json" --voice-dll $dll --voice-model $model
 # Switch to the changed installer, then:
-python -B "$bench\measure.py" --output "$out\after\desktop.json" --voice-dll $dll --voice-model $model --title-postconditions
+python -B "$bench\measure.py" --output "$out\after\desktop.json" --voice-dll $dll --voice-model $model
 ```
 
-Both sides run the same WinForms fixture; only the changed installer receives
-the exact, expected result caption for Search and Apply. The fixture logs the
-actual actions independently. Cold Chrome uses a fresh profile per run and
+Both sides run the same WinForms fixture with identical commands and no
+verification flags. The fixture logs the actual actions independently.
+Cold Chrome uses a fresh profile per run and
 checks that the loopback server receives the submitted query.
 `--browser-only --browser-iterations 50` repeats only that workload.
 The script writes per-attempt results even if a workload returns nonzero.
@@ -80,15 +80,15 @@ steady memory. Arrows show before → after.
 
 | Workload | Passed | p50 / p95 (ms) | Median job CPU (ms) | Peak WS / private / job commit (MiB) |
 |---|---:|---:|---:|---:|
-| CLI ready | 10/10 → 10/10 | 19 / 24 → 20 / 68 | 31 → 16 | 6.1 / 1.3 / 7.5 → 6.1 / 1.3 / 7.5 |
-| Tray, 5 s idle | 3/3 → 3/3 | — | 0 → 16 | 7.2 / 1.4 / 1.4 → 7.2 / 1.4 / 1.4 |
-| UIA inspect | 10/10 → 10/10 | 100 / 161 → 91 / 118 | 62 → 62 | 13.7 / 2.8 / 9.0 → 13.7 / 2.8 / 9.0 |
-| UIA type | 10/10 → 10/10 | 144 / 153 → 140 / 211 | 62 → 70 | 14.4 / 3.1 / 9.3 → 14.4 / 3.1 / 9.4 |
-| UIA search | 0/10 → 10/10 | 2,121 / 2,408 → 132 / 197 | 78 → 62 | 14.5 / 3.2 / 9.4 → 14.4 / 3.1 / 9.3 |
-| UIA click | 0/10 → 10/10 | 2,127 / 2,162 → 135 / 143 | 62 → 55 | 14.4 / 3.1 / 9.3 → 14.4 / 3.1 / 9.3 |
-| OCR crop | 10/10 → 10/10 | 118 / 165 → 116 / 150 | 31 → 31 | 20.1 / 8.6 / 14.8 → 20.1 / 8.6 / 14.8 |
-| Chrome launch + search | 10/10 → 10/10 | 1,202 / 1,736 → 1,103 / 1,187 | 1,430 → 1,430 | 6.9 / 1.5 / 260.8 → 6.8 / 1.5 / 260.7 |
-| Installed voice ready | 3/3 → 3/3 | 339 / 350 → 350 / 362 | 375 → 391 | 122.1 / 510.3 / 510.3 → 122.0 / 381.9 / 381.9 |
+| CLI ready | 10/10 → 10/10 | 19 / 24 → 19 / 23 | 31 → 16 | 6.1 / 1.3 / 7.5 → 6.1 / 1.3 / 7.6 |
+| Tray, 5 s idle | 3/3 → 3/3 | — | 0 → 0 | 7.2 / 1.4 / 1.4 → 7.2 / 1.4 / 1.4 |
+| UIA inspect | 10/10 → 10/10 | 100 / 161 → 91 / 114 | 62 → 62 | 13.7 / 2.8 / 9.0 → 13.6 / 2.8 / 9.0 |
+| UIA type | 10/10 → 10/10 | 144 / 153 → 116 / 190 | 62 → 62 | 14.4 / 3.1 / 9.3 → 14.4 / 3.1 / 9.4 |
+| UIA search | 0/10 → 10/10 | 2,121 / 2,408 → 130 / 151 | 78 → 70 | 14.5 / 3.2 / 9.4 → 14.5 / 3.1 / 9.3 |
+| UIA click | 0/10 → 10/10 | 2,127 / 2,162 → 134 / 159 | 62 → 78 | 14.4 / 3.1 / 9.3 → 14.5 / 3.1 / 9.3 |
+| OCR crop | 10/10 → 10/10 | 118 / 165 → 116 / 135 | 31 → 31 | 20.1 / 8.6 / 14.8 → 20.1 / 8.6 / 14.8 |
+| Chrome launch + search | 10/10 → 10/10 | 1,202 / 1,736 → 1,132 / 1,197 | 1,430 → 1,508 | 6.9 / 1.5 / 260.8 → 6.8 / 1.5 / 265.2 |
+| Installed voice ready | 3/3 → 3/3 | 339 / 350 → 376 / 390 | 375 → 406 | 122.1 / 510.3 / 510.3 → 122.1 / 381.9 / 381.9 |
 
 Search and Apply each performed their expected side effect 10/10 on **both**
 builds. On main, Zipline subscribed before dispatch using the target window,
@@ -98,13 +98,18 @@ WinForms fixture, despite the fixture logging the click; it received all
 three callbacks on a WPF positive control. This rules out Zipline's
 runtime-ID filtering as the sole explanation for the measured symptom; it
 does not establish why the WinForms provider/proxy did not deliver it.
-Without a known, action-specific caption transition, Zipline still requires
-the matching UIA event.
+After a successful background Invoke, Zipline checks for a transition in the
+bound window caption or the invoked control's name or enabled state. It does
+not treat an unreadable property, focus movement, or arbitrary changes on
+other controls as evidence. With no observed transition or matching event the
+result remains `Unverified (Unknown)`. A state diff cannot distinguish an
+independent change to those same fields, so run the benchmark on an idle
+desktop with a fixture that changes only in response to the action.
 
 These small samples are not evidence of a general startup, Chrome, or model
 memory improvement. The original baseline saw one undiagnosed Chrome
 navigation failure in ten attempts. The matched reruns were 10/10 on each
-build; another 50 cold runs on the patched installer were 50/50
+build; another 50 cold runs on the prior installer with the same CDP patch were 50/50
 (1,200 ms p95, 271.9 MiB peak job commit). The original flake did not recur.
 Mock CDP regressions cover a rejected request, a disconnected transport and
 a successful CDP response containing `Page.navigate.errorText`.
@@ -114,7 +119,8 @@ Live voice endpointing was checked in code:
 key-up; it does not wait for VAD or replay EOF. The VM had no usable mic, so
 live latency and accuracy were not measured.
 
-Voice replay used the same Vosk version/model, source PCM, 4 GiB cap and
+Voice replay (measured before the native fallback rework) used the same Vosk
+version/model, source PCM, 4 GiB cap and
 5 warm-ups + 50 measured iterations. Times are p95 in milliseconds; total
 job CPU includes model loading and warm-ups.
 

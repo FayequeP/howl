@@ -40,7 +40,7 @@ static GENERATION: AtomicU64 = AtomicU64::new(1);
 type RuntimeId = Vec<i32>;
 type EventIndex = Arc<Mutex<HashMap<RuntimeId, ElementRef>>>;
 type InputWatch = Arc<Mutex<Option<InputEvidence>>>;
-const TITLE_POLL: Duration = Duration::from_millis(25);
+const INVOKE_POLL: Duration = Duration::from_millis(50);
 
 #[derive(Clone)]
 struct InputEvidence {
@@ -68,15 +68,34 @@ pub(crate) struct Session {
     cache: IUIAutomationCacheRequest,
     index: EventIndex,
     input: InputWatch,
-    title_evidence: RefCell<Option<TitleEvidence>>,
+    bound_owner: Option<(u32, u32)>,
+    invoke_evidence: RefCell<Option<InvokeEvidence>>,
     elements: RefCell<(u64, Vec<IUIAutomationElement>)>,
     _apartment: Apartment,
 }
 
-pub(crate) struct TitleEvidence {
-    title: Vec<u16>,
-    owner: (u32, u32),
+pub(crate) struct InvokeEvidence {
+    element: IUIAutomationElement,
+    before: InvokeState,
     event: UiEvent,
+}
+
+#[derive(Default)]
+struct InvokeState {
+    caption: Option<Vec<u16>>,
+    name: Option<Vec<u16>>,
+    enabled: Option<bool>,
+}
+
+impl InvokeState {
+    fn changed_to(&self, after: &Self) -> bool {
+        fn changed<T: PartialEq>(before: &Option<T>, after: &Option<T>) -> bool {
+            matches!((before, after), (Some(before), Some(after)) if before != after)
+        }
+        changed(&self.caption, &after.caption)
+            || changed(&self.name, &after.name)
+            || changed(&self.enabled, &after.enabled)
+    }
 }
 
 struct Apartment;
@@ -110,7 +129,10 @@ impl NativeUi {
                 GetWindowThreadProcessId(window, Some(&mut owner));
             }
             if owner == process_id && unsafe { IsWindowVisible(window) }.as_bool() {
-                return Self::for_window(window);
+                let owner = window_owner(window)
+                    .filter(|&(_, pid)| pid == process_id)
+                    .ok_or_else(|| Error::from_hresult(E_FAIL))?;
+                return Self::attach(window, Some(owner));
             }
             candidate = unsafe { GetWindow(window, GW_HWNDNEXT) };
         }
@@ -118,6 +140,13 @@ impl NativeUi {
     }
 
     pub fn for_window(window: HWND) -> Result<(Self, NativeUiEvents, NativeExecutor)> {
+        Self::attach(window, None)
+    }
+
+    fn attach(
+        window: HWND,
+        bound_owner: Option<(u32, u32)>,
+    ) -> Result<(Self, NativeUiEvents, NativeExecutor)> {
         if window.is_invalid() || unsafe { GetAncestor(window, GA_ROOT) } != window {
             return Err(Error::from_hresult(E_INVALIDARG));
         }
@@ -145,7 +174,8 @@ impl NativeUi {
             cache,
             index: index.clone(),
             input: InputWatch::default(),
-            title_evidence: RefCell::default(),
+            bound_owner,
+            invoke_evidence: RefCell::default(),
             elements: RefCell::default(),
             _apartment: apartment,
         });
@@ -184,21 +214,40 @@ const PROPERTIES: [UIA_PROPERTY_ID; 5] = [
 ];
 
 impl Session {
-    pub(crate) fn prepare_title_evidence(
+    pub(crate) fn prepare_invoke_evidence(
         &self,
-        title: &[u16],
+        element: &IUIAutomationElement,
         event: UiEvent,
-    ) -> Option<TitleEvidence> {
-        let owner = window_owner(self.window)?;
-        (title_matches(self.window, owner, title) == Some(false)).then(|| TitleEvidence {
-            title: title.to_vec(),
-            owner,
+    ) -> Option<InvokeEvidence> {
+        self.invoke_evidence.borrow_mut().take();
+        Some(InvokeEvidence {
+            before: self.invoke_state(element)?,
+            element: element.clone(),
             event,
         })
     }
 
-    pub(crate) fn watch_title(&self, evidence: TitleEvidence) {
-        *self.title_evidence.borrow_mut() = Some(evidence);
+    pub(crate) fn watch_invoke(&self, evidence: InvokeEvidence) {
+        *self.invoke_evidence.borrow_mut() = Some(evidence);
+    }
+
+    fn invoke_state(&self, element: &IUIAutomationElement) -> Option<InvokeState> {
+        let owner = self.bound_owner?;
+        if window_owner(self.window) != Some(owner)
+            || unsafe { element.CurrentProcessId() }.ok()? as u32 != owner.1
+        {
+            return None;
+        }
+        let state = InvokeState {
+            caption: window_caption(self.window),
+            name: unsafe { element.CurrentName() }
+                .ok()
+                .map(|name| name.to_vec()),
+            enabled: unsafe { element.CurrentIsEnabled() }
+                .ok()
+                .map(|enabled| enabled.as_bool()),
+        };
+        (window_owner(self.window) == Some(owner)).then_some(state)
     }
 
     pub(crate) fn watch_input(&self, expected: UiEvent, value: Option<Vec<u16>>) -> Receiver<()> {
@@ -344,33 +393,47 @@ impl UiReader for NativeUi {
 
 impl UiEvents for NativeUiEvents {
     fn discard_pending(&mut self) {
-        self.session.title_evidence.borrow_mut().take();
+        self.session.invoke_evidence.borrow_mut().take();
         let _guard = self.index.lock().unwrap();
         while self.pending.try_recv().is_ok() {}
     }
 
     fn next_event(&mut self, timeout: Duration) -> Option<UiEvent> {
-        if self.session.title_evidence.borrow().is_none() {
-            return self.pending.recv_timeout(timeout).ok();
-        }
         let started = Instant::now();
         loop {
-            if let Ok(event) = self.pending.try_recv() {
-                return Some(event);
-            }
             let remaining = timeout.saturating_sub(started.elapsed());
             if remaining.is_zero() {
                 return None;
             }
-            let mut watch = self.session.title_evidence.borrow_mut();
-            if let Some(evidence) = watch.as_ref()
-                && title_matches(self.session.window, evidence.owner, &evidence.title) == Some(true)
+            let mut watch = self.session.invoke_evidence.borrow_mut();
+            let Some(evidence) = watch.as_ref() else {
+                return self.pending.recv_timeout(remaining).ok();
+            };
+            let pending = self.pending.try_recv().ok();
+            if pending == Some(evidence.event) {
+                watch.take();
+                return pending;
+            }
+            if self
+                .session
+                .invoke_state(&evidence.element)
+                .is_some_and(|after| evidence.before.changed_to(&after))
+                && started.elapsed() < timeout
             {
                 return watch.take().map(|evidence| evidence.event);
             }
-            drop(watch);
-            if let Ok(event) = self.pending.recv_timeout(remaining.min(TITLE_POLL)) {
-                return Some(event);
+            if pending.is_some() {
+                return pending;
+            }
+            let remaining = timeout.saturating_sub(started.elapsed());
+            match self.pending.recv_timeout(remaining.min(INVOKE_POLL)) {
+                Ok(event) if event == evidence.event => {
+                    watch.take();
+                    return Some(event);
+                }
+                Ok(event) => return Some(event),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return None,
             }
         }
     }
@@ -382,13 +445,36 @@ fn window_owner(window: HWND) -> Option<(u32, u32)> {
     (thread != 0 && pid != 0).then_some((thread, pid))
 }
 
-fn title_matches(window: HWND, owner: (u32, u32), title: &[u16]) -> Option<bool> {
-    if window_owner(window) != Some(owner) {
-        return None;
+fn window_caption(window: HWND) -> Option<Vec<u16>> {
+    let mut buffer = [0; 4096];
+    let len = unsafe { GetWindowTextW(window, &mut buffer) } as usize;
+    (len > 0 && len < buffer.len() - 1).then(|| buffer[..len].to_vec())
+}
+
+#[cfg(test)]
+mod invoke_tests {
+    use super::InvokeState;
+
+    fn button_fixture(caption: &str, enabled: bool) -> InvokeState {
+        InvokeState {
+            caption: Some(caption.encode_utf16().collect()),
+            name: Some("Apply".encode_utf16().collect()),
+            enabled: Some(enabled),
+        }
     }
-    let mut buffer = vec![0; title.len() + 2];
-    let len = unsafe { GetWindowTextW(window, &mut buffer) };
-    (len > 0 && window_owner(window) == Some(owner)).then(|| buffer[..len as usize] == *title)
+
+    #[test]
+    fn invoke_diff_requires_an_observed_transition() {
+        let before = button_fixture("Settings", true);
+        assert!(!before.changed_to(&button_fixture("Settings", true)));
+        assert!(!before.changed_to(&InvokeState::default()));
+        assert!(!InvokeState::default().changed_to(&before));
+        assert!(before.changed_to(&button_fixture("Settings applied", true)));
+        assert!(before.changed_to(&button_fixture("Settings", false)));
+        let mut renamed = button_fixture("Settings", true);
+        renamed.name = Some("Applied".encode_utf16().collect());
+        assert!(before.changed_to(&renamed));
+    }
 }
 
 fn cached_runtime_id(element: &IUIAutomationElement) -> Result<RuntimeId> {

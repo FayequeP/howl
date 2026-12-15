@@ -22,19 +22,11 @@ const MAX_FALLBACK_TEXT: usize = 2_048;
 
 pub struct NativeExecutor {
     session: Rc<Session>,
-    expected_title: Option<Vec<u16>>,
 }
 
 impl NativeExecutor {
     pub(crate) fn new(session: Rc<Session>) -> Self {
-        Self {
-            session,
-            expected_title: None,
-        }
-    }
-
-    pub(crate) fn expect_window_title(&mut self, title: &str) {
-        self.expected_title = Some(title.encode_utf16().collect());
+        Self { session }
     }
 }
 
@@ -71,19 +63,17 @@ impl NativeExecutor {
         {
             return Err(ActionError::Unavailable);
         }
-        if self.expected_title.is_some() && !matches!(action.operation, Operation::Invoke) {
-            return Err(ActionError::Unavailable);
-        }
-
         let receipt = receipt_for(action);
-        let title_evidence = self
-            .expected_title
-            .as_ref()
-            .and_then(|title| self.session.prepare_title_evidence(title, receipt.expected));
+        let invoke_evidence = if matches!(action.operation, Operation::Invoke) {
+            self.session
+                .prepare_invoke_evidence(&element, receipt.expected)
+        } else {
+            None
+        };
         match dispatch(&element, &action.operation) {
             Ok(true) => {
-                if let Some(evidence) = title_evidence {
-                    self.session.watch_title(evidence);
+                if let Some(evidence) = invoke_evidence {
+                    self.session.watch_invoke(evidence);
                 }
             }
             Ok(false) if route == Route::ForegroundAllowed => {

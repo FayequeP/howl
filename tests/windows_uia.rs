@@ -45,7 +45,7 @@ impl Drop for TestWindow {
 }
 
 #[test]
-fn native_click_verifies_an_opt_in_window_title_transition() {
+fn native_click_verifies_a_window_title_transition_without_extra_flags() {
     let window = TestWindow(
         Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", FIXTURE])
@@ -64,7 +64,7 @@ fn native_click_verifies_an_opt_in_window_title_transition() {
             Err(_) => thread::sleep(Duration::from_millis(100)),
         }
     }
-    let run = |title| {
+    let run = || {
         Command::new(env!("CARGO_BIN_EXE_zipline"))
             .args([
                 "--target",
@@ -74,19 +74,27 @@ fn native_click_verifies_an_opt_in_window_title_transition() {
                 "--no-overlay",
                 "--audit-log",
                 "NUL",
-                "--timeout-ms",
-                "500",
-                "--expect-window-title",
-                title,
                 "click",
                 "Apply",
             ])
             .output()
             .expect("run the native CLI")
     };
-    let result = run("Zipline applied");
+    let start = Instant::now();
+    let result = run();
     assert!(result.status.success(), "{result:?}");
     assert!(String::from_utf8_lossy(&result.stdout).contains("Verified: invoked Apply"));
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "elapsed: {:?}",
+        start.elapsed()
+    );
+
+    let unchanged = run();
+    assert!(!unchanged.status.success(), "{unchanged:?}");
+    assert!(
+        String::from_utf8_lossy(&unchanged.stdout).contains("Unverified (Unknown): invoked Apply")
+    );
 }
 
 #[test]
