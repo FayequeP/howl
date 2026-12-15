@@ -78,7 +78,7 @@ and position of the Skydive companion in the reference screenshot. The
 ## Cursor hotspot
 
 The hotspot is the arrow tip. In `svg/cursor.svg` the tip of the outline sits
-at (4, 4) on the 64-unit grid.
+at (4.5, 4.5) on the 64-unit grid, inside pixel (4, 4) at 64 px.
 
 | File | Hotspot (x, y) in pixels from the top-left |
 | --- | --- |

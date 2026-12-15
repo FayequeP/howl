@@ -11,6 +11,7 @@ https://github.com/google/fonts/tree/main/ofl/poppins.
 """
 import argparse
 import re
+from xml.sax.saxutils import escape
 from pathlib import Path
 
 import uharfbuzz as hb
@@ -54,14 +55,15 @@ def set_word(word, font_path, color):
     x = 0.0
     xmin = ymin = float("inf")
     xmax = ymax = float("-inf")
-    for info, pos in zip(buffer.glyph_infos, buffer.glyph_positions):
+    last = len(buffer.glyph_infos) - 1
+    for index, (info, pos) in enumerate(zip(buffer.glyph_infos, buffer.glyph_positions)):
         name = order[info.codepoint]
         transform = (scale, 0, 0, -scale, (x + pos.x_offset) * scale, CAP - pos.y_offset * scale)
         bounds = BoundsPen(glyphs)
         glyphs[name].draw(TransformPen(bounds, transform))
         if bounds.bounds:
             x0, y0, x1, y1 = bounds.bounds
-            if name == "period":
+            if index == last:
                 radius = (y1 - y0) / 2
                 cx = (x0 + x1) / 2
                 dot = (f'<circle id="accent-dot" cx="{fmt(cx)}" cy="{fmt(CAP - radius)}" '
@@ -103,7 +105,7 @@ def write(name, body, box, title, width=None):
     height = width * h / w
     (SVG / name).write_text(
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="{fmt(x)} {fmt(y)} {fmt(w)} {fmt(h)}" '
-        f'width="{fmt(width)}" height="{fmt(height)}">\n<title>{title}</title>\n{body}\n</svg>\n')
+        f'width="{fmt(width)}" height="{fmt(height)}">\n<title>{escape(title)}</title>\n{body}\n</svg>\n')
 
 
 def main():
