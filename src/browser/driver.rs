@@ -499,8 +499,9 @@ impl ActionExecutor for CdpBrowser {
             })
             && self.targets.get(&action.target.id) == Some(&approved);
         let result = if still_approved {
-            let function =
-                format!("function(value) {{ if (!this.isConnected) return null; {body} }}");
+            let function = format!(
+                "function(value, append = false, separate = false) {{ if (!this.isConnected) return null; {body} }}"
+            );
             self.send(
                 "Runtime.callFunctionOn",
                 Json::object([
@@ -559,25 +560,54 @@ fn script(operation: &Operation) -> (ChangeKind, &'static str, Vec<Json>) {
         "#,
             vec![],
         ),
-        Operation::SetValue(value) => (
+        Operation::SetValue(value) | Operation::Append(value) | Operation::AppendSpoken(value) => (
             ChangeKind::ValueChanged,
             r#"
-            if (this.matches(':disabled') || this.readOnly) return false;
+            if (this.matches(':disabled') || this.readOnly || (append && this.type === 'password')) return false;
             const win = this.ownerDocument.defaultView;
+            // Space dictated prose at word boundaries; structured inputs stay literal.
+            const suffix = current => {
+                const literalInput = this instanceof win.HTMLInputElement
+                    && ['email', 'url', 'tel', 'number', 'password'].includes(this.type);
+                return separate && !literalInput && /[\p{L}\p{Nd}.!?,;:]$/u.test(current)
+                    ? ' ' + value : value;
+            };
             if (this.isContentEditable) {
-                this.textContent = value;
+                if (append) this.append(win.document.createTextNode(suffix(this.textContent)));
+                else this.textContent = value;
             } else {
                 const proto = this instanceof win.HTMLInputElement ? win.HTMLInputElement.prototype
                     : this instanceof win.HTMLTextAreaElement ? win.HTMLTextAreaElement.prototype
                     : this instanceof win.HTMLSelectElement ? win.HTMLSelectElement.prototype : null;
                 if (!proto) return false;
-                Object.getOwnPropertyDescriptor(proto, 'value').set.call(this, value);
+                const accessor = Object.getOwnPropertyDescriptor(proto, 'value');
+                const current = append ? accessor.get.call(this) : '';
+                const next = current + (append ? suffix(current) : value);
+                if (append) {
+                    const probe = this.cloneNode(true);
+                    accessor.set.call(probe, next);
+                    if (accessor.get.call(probe) !== next) return false;
+                }
+                accessor.set.call(this, next);
             }
             this.dispatchEvent(new win.Event('input', { bubbles: true, composed: true }));
             this.dispatchEvent(new win.Event('change', { bubbles: true }));
             return true;
         "#,
-            argument(Json::String(value.clone())),
+            if !matches!(operation, Operation::SetValue(_)) {
+                let mut args = vec![
+                    Json::object([("value", Json::String(value.clone()))]),
+                    Json::object([("value", Json::Bool(true))]),
+                ];
+                if matches!(operation, Operation::AppendSpoken(_))
+                    && crate::actions::spoken_append_needs_separator(value)
+                {
+                    args.push(Json::object([("value", Json::Bool(true))]));
+                }
+                args
+            } else {
+                argument(Json::String(value.clone()))
+            },
         ),
         Operation::Toggle => (
             ChangeKind::StateChanged,

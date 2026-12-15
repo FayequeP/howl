@@ -18,13 +18,18 @@ use windows::Win32::{
 use zipline::{
     actions::{
         NativeExecutor,
-        contract::{Action, ActionError, ActionExecutor, Receipt, Route},
+        contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route},
     },
     browser::{
         CdpBrowser, CdpConfig,
         contract::{Browser, BrowserDriver},
     },
-    commands::{Grammar, same_name},
+    commands::{
+        Grammar,
+        contract::{CommandResolver, Resolution},
+        same_name,
+        speech::SpeechResolver,
+    },
     core::contract::{Engine, StepOutcome},
     safety::{
         FixedPolicy,
@@ -287,6 +292,214 @@ fn notepad_writes_and_saves_a_document() {
     });
     assert_eq!(saved.trim_start_matches('\u{feff}'), text);
     println!("  verified exact saved document text");
+
+    assert_eq!(
+        run_step(
+            &mut adapters.0,
+            &mut adapters.1,
+            &mut Foreground(&mut adapters.2),
+            "append \" with a follow-up\"",
+        ),
+        StepOutcome::Completed(Verification::Verified)
+    );
+    let previous = windows_with(|title| title == "Save As", &["#32770"]);
+    keys(&window, &[VK_CONTROL, VK_SHIFT], &[VK_S]);
+    let dialog = Window(
+        until("Notepad opens its Save As dialog", || {
+            windows_with(|title| title == "Save As", &["#32770"])
+                .into_iter()
+                .find(|handle| {
+                    !previous.contains(handle)
+                        && unsafe { GetWindow(*handle, GW_OWNER) }.ok() == Some(window.0)
+                })
+        }),
+        true,
+    );
+    let mut save = native(&dialog);
+    wait_for(
+        &mut save.0,
+        "Save As exposes the filename edit",
+        |element| element.role == Role::Edit && same_name(&element.name, "File name"),
+    );
+    let copy = workspace.0.join("saved-copy.txt");
+    native_step(
+        &mut save,
+        &format!(
+            "type \"{}\" into File name",
+            copy.with_extension("").display()
+        ),
+    );
+    let filename = save
+        .0
+        .snapshot()
+        .elements
+        .into_iter()
+        .find(|element| element.role == Role::Edit && same_name(&element.name, "File name"))
+        .expect("filename edit");
+    assert_eq!(
+        save.2.execute(
+            &Action {
+                target: filename.reference,
+                operation: Operation::Append(".txt".into()),
+            },
+            Route::BackgroundOnly,
+        ),
+        Err(ActionError::Unavailable)
+    );
+    native_step(&mut save, "append .txt to File name");
+    wait_for(&mut save.0, "Save As exposes the Save button", |element| {
+        element.role == Role::Button && same_name(&element.name, "Save")
+    });
+    assert_eq!(
+        run_step(
+            &mut save.0,
+            &mut save.1,
+            &mut Foreground(&mut save.2),
+            "click Save"
+        ),
+        StepOutcome::Completed(Verification::Verified)
+    );
+    assert_eq!(
+        until("Save As writes the copy", || fs::read_to_string(&copy).ok())
+            .trim_start_matches('\u{feff}'),
+        format!("{text} with a follow-up")
+    );
+    assert_eq!(
+        fs::read_to_string(&document)
+            .unwrap()
+            .trim_start_matches('\u{feff}'),
+        text
+    );
+
+    verify_extensionless_copies(&window, &workspace, &format!("{text} with a follow-up"));
+    keys(&window, &[VK_CONTROL, VK_SHIFT], &[VK_S]);
+    let overwrite = Window(
+        until("Notepad opens another Save As dialog", || {
+            windows_with(|title| title == "Save As", &["#32770"])
+                .into_iter()
+                .find(|handle| unsafe { GetWindow(*handle, GW_OWNER) }.ok() == Some(window.0))
+        }),
+        true,
+    );
+    let mut save = native(&overwrite);
+    native_step(
+        &mut save,
+        &format!("type \"{}\" into File name", copy.display()),
+    );
+    assert_eq!(
+        run_step(
+            &mut save.0,
+            &mut save.1,
+            &mut Foreground(&mut save.2),
+            "click Save"
+        ),
+        StepOutcome::Completed(Verification::Unknown)
+    );
+    let confirm = Window(
+        until("the overwrite confirmation is still open", || {
+            windows_with(|title| title == "Confirm Save As", &["#32770"])
+                .into_iter()
+                .find(|handle| {
+                    matches!(
+                        unsafe { GetWindow(*handle, GW_OWNER) }.ok(),
+                        Some(owner) if owner == overwrite.0 || owner == window.0
+                    )
+                })
+        }),
+        true,
+    );
+    keys(&confirm, &[], &[VK_ESCAPE]);
+    keys(&overwrite, &[], &[VK_ESCAPE]);
+    assert_eq!(
+        fs::read_to_string(&copy)
+            .unwrap()
+            .trim_start_matches('\u{feff}'),
+        format!("{text} with a follow-up")
+    );
+}
+
+fn verify_extensionless_copies(window: &Window, workspace: &Workspace, expected_text: &str) {
+    let absolute = workspace.0.join("absolute-notes");
+    for (name, written) in [
+        (
+            absolute.display().to_string(),
+            absolute.with_extension("txt"),
+        ),
+        (
+            "relative-notes".into(),
+            workspace.0.join("relative-notes.txt"),
+        ),
+    ] {
+        keys(window, &[VK_CONTROL, VK_SHIFT], &[VK_S]);
+        let dialog = Window(
+            until(
+                "Notepad opens Save As for an extensionless filename",
+                || {
+                    windows_with(|title| title == "Save As", &["#32770"])
+                        .into_iter()
+                        .find(|handle| {
+                            unsafe { GetWindow(*handle, GW_OWNER) }.ok() == Some(window.0)
+                        })
+                },
+            ),
+            true,
+        );
+        let mut save = native(&dialog);
+        wait_for(&mut save.0, "filename is editable", |element| {
+            element.role == Role::Edit && same_name(&element.name, "File name")
+        });
+        keys(&dialog, &[], &[]);
+        if name == "relative-notes" {
+            native_step(
+                &mut save,
+                &format!("type \"{}\\\" into File name", workspace.0.display()),
+            );
+            assert_eq!(
+                run_step(
+                    &mut save.0,
+                    &mut save.1,
+                    &mut Foreground(&mut save.2),
+                    "click Save"
+                ),
+                StepOutcome::Completed(Verification::Unknown)
+            );
+            wait_for(
+                &mut save.0,
+                "Save As navigated to the test folder",
+                |element| {
+                    element.name.starts_with("Address: ")
+                        && element
+                            .name
+                            .contains(workspace.0.file_name().unwrap().to_str().unwrap())
+                },
+            );
+        }
+        native_step(&mut save, &format!("type \"{name}\" into File name"));
+        let names = save
+            .0
+            .snapshot()
+            .elements
+            .into_iter()
+            .map(|element| element.name)
+            .collect::<Vec<_>>();
+        let outcome = run_step(
+            &mut save.0,
+            &mut save.1,
+            &mut Foreground(&mut save.2),
+            "click Save",
+        );
+        assert_eq!(
+            fs::read_to_string(&written)
+                .unwrap_or_else(|error| panic!("{}: {error}; dialog: {names:?}", written.display()))
+                .trim_start_matches('\u{feff}'),
+            expected_text
+        );
+        assert_eq!(
+            outcome,
+            StepOutcome::Completed(Verification::Verified),
+            "{name}: {names:?}"
+        );
+    }
 }
 
 #[test]
@@ -412,6 +625,21 @@ const FORM: &str = r#"<!doctype html><title>Zipline local form</title>
 <form action="/receipt" method="get">
 <label>Display name <input name="name" required></label>
 <label>Email address <input name="email" type="email" required></label>
+<label>Copies <input name="copies" type="number" value="12"></label>
+<label>Body <textarea name="body"></textarea></label>
+<label>Contact <input name="contact" type="email" value="jane@example." required></label>
+<label>Website <input name="website" type="url" value="https://example." required></label>
+<label>Phone <input name="phone" type="tel" value="555"></label>
+<label>To <input name="to" value="jane"></label>
+<label>Alternate recipient <input name="alternate" value="jane."></label>
+<label>Reply to <input name="reply" value="cc jane@example."></label>
+<label>Mention <input name="mention" value="Meet @"></label>
+<label>Note <input name="note" value="Contact jane@example.test soon"></label>
+<label>After address <input name="after" value="Contact jane@example.test"></label>
+<label>Contains address <input name="contains" value="Follow up"></label>
+<label>Literal recipient <input name="literal" value="jane."></label>
+<label>Trailing space <input name="trailing" value="Already "></label>
+<label>Password <input type="password" value="test-only"></label>
 <button>Save response</button>
 </form>"#;
 
@@ -535,10 +763,28 @@ fn chrome_fills_and_submits_a_local_form() {
     wait_for(&mut reader, "Chrome exposes the form", |e| {
         e.name == "Display name"
     });
+    let copies = until("Chrome exposes the numeric field", || {
+        reader
+            .snapshot()
+            .elements
+            .into_iter()
+            .find(|e| e.name == "Copies")
+    });
+    assert_eq!(
+        actions.execute(
+            &Action {
+                target: copies.reference,
+                operation: Operation::Append("x".into()),
+            },
+            Route::BackgroundOnly,
+        ),
+        Err(ActionError::Unavailable)
+    );
     for command in [
         "type \"Zipline QA + Tests\" into Display name",
+        "append \" Team\" to Display name",
         "type \"qa@example.test\" into Email address",
-        "click Save response",
+        "type \"Facilities agenda.\" into Body",
     ] {
         assert_eq!(
             run_step(&mut reader, &mut events, &mut actions, command),
@@ -546,19 +792,137 @@ fn chrome_fills_and_submits_a_local_form() {
             "{command}"
         );
     }
+    let cases: &[(&str, &str, &[&str], Option<&str>)] = &[
+        ("Copies", "copies", &["3"], Some("123")),
+        (
+            "Body",
+            "body",
+            &[
+                "before the meeting",
+                "\" starts promptly\"",
+                ".",
+                "Thanks",
+                "!",
+            ],
+            Some("Facilities agenda. before the meeting starts promptly. Thanks!"),
+        ),
+        ("Contact", "contact", &["test"], Some("jane@example.test")),
+        (
+            "Website",
+            "website",
+            &["test"],
+            Some("https://example.test"),
+        ),
+        ("Phone", "phone", &["1234"], Some("5551234")),
+        (
+            "To",
+            "to",
+            &[".doe", "@example.test"],
+            Some("jane.doe@example.test"),
+        ),
+        (
+            "Alternate recipient",
+            "alternate",
+            &["doe@example.test"],
+            Some("jane. doe@example.test"),
+        ),
+        (
+            "Reply to",
+            "reply",
+            &["test"],
+            Some("cc jane@example. test"),
+        ),
+        ("Mention", "mention", &["noon"], Some("Meet @noon")),
+        (
+            "Note",
+            "note",
+            &["please"],
+            Some("Contact jane@example.test soon please"),
+        ),
+        (
+            "After address",
+            "after",
+            &["tomorrow"],
+            Some("Contact jane@example.test tomorrow"),
+        ),
+        (
+            "Contains address",
+            "contains",
+            &["with jane@example.test"],
+            Some("Follow up with jane@example.test"),
+        ),
+        (
+            "Literal recipient",
+            "literal",
+            &["\"doe@example.test\""],
+            Some("jane.doe@example.test"),
+        ),
+        (
+            "Trailing space",
+            "trailing",
+            &["spaced"],
+            Some("Already spaced"),
+        ),
+        ("Password", "", &["x"], None),
+    ];
+    for &(label, _, suffixes, expected) in cases {
+        for suffix in suffixes {
+            let snapshot = reader.snapshot();
+            let action = if label == "Copies" || expected.is_none() {
+                let target = snapshot
+                    .elements
+                    .iter()
+                    .find(|element| element.name == label)
+                    .unwrap()
+                    .reference;
+                Action {
+                    target,
+                    operation: Operation::AppendSpoken((*suffix).into()),
+                }
+            } else {
+                let transcript = format!("append {suffix} into \"{label}\"");
+                let Resolution::Action(proposal) =
+                    SpeechResolver::default().resolve(&transcript, &snapshot)
+                else {
+                    panic!("unresolved: {transcript}");
+                };
+                proposal.action
+            };
+            let result = actions.execute(&action, Route::BackgroundOnly);
+            if expected.is_some() {
+                assert!(result.is_ok(), "{label} {suffix:?}: {result:?}");
+            } else {
+                assert_eq!(result, Err(ActionError::Unavailable), "{label} {suffix:?}");
+            }
+        }
+    }
+    assert_eq!(
+        run_step(
+            &mut reader,
+            &mut events,
+            &mut actions,
+            "click Save response"
+        ),
+        StepOutcome::Completed(Verification::Verified)
+    );
     let query = receive
         .recv_timeout(STARTUP)
         .expect("server received the submitted form");
     assert_eq!(
         form_urlencoded::parse(query.as_bytes()).collect::<Vec<_>>(),
         [
-            ("name".into(), "Zipline QA + Tests".into()),
+            ("name".into(), "Zipline QA + Tests Team".into()),
             ("email".into(), "qa@example.test".into())
         ]
+        .into_iter()
+        .chain(cases.iter().filter_map(|(_, field, _, expected)| {
+            expected.map(|value| ((*field).into(), value.into()))
+        }))
+        .collect::<Vec<_>>()
     );
     server
         .join()
         .expect("form server thread")
         .expect("serve the form and receipt");
-    println!("  loopback HTTP server received both exact form values");
+    println!("  loopback HTTP server received the exact form values");
 }

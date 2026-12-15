@@ -1,5 +1,5 @@
 use super::{
-    cli::{CliConfig, TargetSpec, parse_brain_spec, parse_byok_provider},
+    cli::{CliConfig, TargetSpec, parse_brain_spec},
     driver::{DriverEvents, UiDriver, connect_target},
 };
 use crate::{
@@ -11,6 +11,7 @@ use crate::{
     commands::{
         Grammar,
         contract::{CommandResolver, Resolution},
+        normalize_name,
         speech::{SpeechResolver, next_clause},
     },
     core::contract::{SkillOutcome, SkillStop},
@@ -31,7 +32,7 @@ use crate::{
     },
 };
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fs,
     io::{self, BufRead, IsTerminal, Write},
     process::ExitCode,
@@ -45,37 +46,16 @@ const INSPECT_LIMIT: usize = 60;
 const REMOTE_PRIVACY_WARNING: &str = "Privacy warning: remote providers receive redacted commands and accessible element names, and BYOK providers may bill your account.";
 
 pub trait UserIo {
-    fn read_line(&mut self, prompt: &str) -> io::Result<Option<String>>;
     fn confirm(&mut self, prompt: &str) -> io::Result<bool>;
     fn println(&mut self, line: &str);
     fn eprintln(&mut self, line: &str);
 }
 
-pub struct StdIo {
-    interactive: bool,
-}
-
-impl StdIo {
-    pub fn new(interactive: bool) -> Self {
-        Self { interactive }
-    }
-}
+pub struct StdIo;
 
 impl UserIo for StdIo {
-    fn read_line(&mut self, prompt: &str) -> io::Result<Option<String>> {
-        let mut stdout = io::stdout();
-        write!(stdout, "{prompt}")?;
-        stdout.flush()?;
-        let mut line = String::new();
-        let read = io::stdin().lock().read_line(&mut line)?;
-        if read == 0 {
-            return Ok(None);
-        }
-        Ok(Some(line.trim_end_matches(['\r', '\n']).to_string()))
-    }
-
     fn confirm(&mut self, prompt: &str) -> io::Result<bool> {
-        if !self.interactive || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             return Ok(false);
         }
         let mut stdout = io::stdout();
@@ -220,7 +200,9 @@ impl AppSession {
             .cloned()
             .ok_or_else(|| format!("skill '{name}' not found"))?;
         for (index, step) in skill.steps.iter().enumerate() {
-            if let SkillStep::SetFromParameter { parameter, .. } = step {
+            if let SkillStep::SetFromParameter { parameter, .. }
+            | SkillStep::AppendFromParameter { parameter, .. } = step
+            {
                 let mut values = parameters
                     .iter()
                     .filter(|(key, _)| key == parameter)
@@ -297,13 +279,11 @@ impl AppSession {
             })
     }
 
-    pub fn run_one_shot(&mut self, command: &str, io: &mut dyn UserIo) -> ExitCode {
-        let report = self.run_command(command, io);
-        self.print_report(&report, io);
-        self.finish_one_shot(is_verified(&report))
-    }
-
     pub fn run_spoken_request(&mut self, transcript: &str, io: &mut dyn UserIo) -> ExitCode {
+        if let Some(request) = spoken_skill_request(transcript) {
+            let outcome = self.run_spoken_skill(request, io);
+            return self.finish_one_shot(outcome);
+        }
         let resolver = SpeechResolver::default();
         let mut remaining = transcript.trim();
         while !remaining.is_empty() {
@@ -319,6 +299,94 @@ impl AppSession {
         self.finish_one_shot(true)
     }
 
+    fn run_spoken_skill(&mut self, request: &str, io: &mut dyn UserIo) -> bool {
+        let candidates = std::iter::once((request, None)).chain(
+            spoken_keyword_splits(request, "with")
+                .into_iter()
+                .map(|(name, rest)| (name, Some(rest))),
+        );
+        let names: Vec<_> = self
+            .skills
+            .names()
+            .into_iter()
+            .map(|name| (name, spoken_identifier(name)))
+            .collect();
+        let mut matched = None;
+        for (name, rest) in candidates {
+            let name = spoken_identifier(name);
+            for (saved, _) in names.iter().filter(|(_, normalized)| *normalized == name) {
+                let skill = self.skills.find(saved).expect("name from skills store");
+                let declared: BTreeSet<_> = skill
+                    .steps
+                    .iter()
+                    .filter_map(|step| match step {
+                        SkillStep::SetFromParameter { parameter, .. }
+                        | SkillStep::AppendFromParameter { parameter, .. } => {
+                            Some(parameter.as_str())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let declared: Vec<_> = declared
+                    .into_iter()
+                    .map(|key| (key, spoken_identifier(key)))
+                    .collect();
+                let mut unique = |parameters: &[(&str, &str)]| {
+                    if matched.is_some() {
+                        return false;
+                    }
+                    matched = Some((
+                        (*saved).to_owned(),
+                        parameters
+                            .iter()
+                            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                            .collect::<Vec<_>>(),
+                    ));
+                    true
+                };
+                if !visit_spoken_assignments(rest, &declared, &mut Vec::new(), &mut unique) {
+                    io.eprintln("More than one saved skill or parameter assignment matches. Can you rephrase the request?");
+                    return false;
+                }
+            }
+        }
+        let Some((saved_name, parameters)) = matched else {
+            io.eprintln("No matching skill.");
+            return false;
+        };
+        let parameters: Vec<_> = parameters
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect();
+        self.report_skill_replay(&saved_name, &parameters, io)
+    }
+
+    fn report_skill_replay(
+        &mut self,
+        name: &str,
+        parameters: &[(&str, &str)],
+        io: &mut dyn UserIo,
+    ) -> bool {
+        let name_label = sanitize_for_terminal(name);
+        match self.run_skill(name, parameters, io) {
+            Ok(SkillOutcome::Completed) => {
+                io.println(&format!("Skill '{name_label}' completed."));
+                true
+            }
+            Ok(SkillOutcome::Stopped { step, reason }) => {
+                io.eprintln(&format!(
+                    "Skill '{name_label}' stopped at step {}: {reason:?}",
+                    step + 1
+                ));
+                false
+            }
+            Err(error) => {
+                io.eprintln(&sanitize_for_terminal(&error));
+                false
+            }
+        }
+    }
+
     fn finish_one_shot(&mut self, verified: bool) -> ExitCode {
         self.overlay.hide();
         if verified || self.driver.is_simulated() {
@@ -328,37 +396,18 @@ impl AppSession {
         }
     }
 
-    pub fn run_repl(&mut self, io: &mut dyn UserIo) -> ExitCode {
-        io.println(&format!(
-            "Zipline ready [target: {} | brain: {:?}]. Type a command, or :help for options.",
-            self.driver.label(),
-            self.brain.mode()
-        ));
-        loop {
-            let prompt = if self.recorder.is_recording() {
-                "zipline(rec)> "
-            } else {
-                "zipline> "
-            };
-            let line = match io.read_line(prompt) {
-                Ok(Some(line)) => line,
-                Ok(None) => break,
-                Err(error) => {
-                    io.eprintln(&format!("Input error: {error}"));
-                    self.overlay.hide();
-                    return ExitCode::FAILURE;
-                }
-            };
-            let trimmed = line.trim();
+    pub fn run_script(
+        &mut self,
+        lines: impl IntoIterator<Item = impl AsRef<str>>,
+        io: &mut dyn UserIo,
+    ) -> ExitCode {
+        for line in lines {
+            let trimmed = line.as_ref().trim();
             if trimmed.is_empty() {
                 continue;
             }
             if matches!(trimmed, ":quit" | ":exit" | "quit" | "exit") {
                 break;
-            }
-            if trimmed == ":help" || trimmed == "help" {
-                io.println(interactive_help());
-                continue;
             }
             if trimmed.starts_with(':') {
                 self.handle_meta_command(trimmed, io);
@@ -493,22 +542,11 @@ impl AppSession {
                     .iter()
                     .map(|(k, v)| (k.as_str(), v.as_str()))
                     .collect();
-                match self.run_skill(name, &refs, io) {
-                    Ok(SkillOutcome::Completed) => {
-                        io.println(&format!("Skill '{name}' completed."));
-                    }
-                    Ok(SkillOutcome::Stopped { step, reason }) => {
-                        io.eprintln(&format!(
-                            "Skill '{name}' stopped at step {}: {reason:?}",
-                            step + 1
-                        ));
-                    }
-                    Err(error) => io.eprintln(&error),
-                }
+                self.report_skill_replay(name, &refs, io);
             }
             [":brain", rest @ ..] => self.cmd_brain(rest, io),
             _ => io.eprintln(&format!(
-                "Unknown command '{line}'. Type :help for available commands."
+                "Unknown script command '{line}'."
             )),
         }
     }
@@ -695,29 +733,8 @@ impl AppSession {
                     Err(error) => io.eprintln(&error),
                 }
             }
-            ["key", "set", provider, env_var] => match parse_byok_provider(provider) {
-                Ok(parsed) => match std::env::var(env_var) {
-                    Ok(key) => match self.credentials.set_api_key(parsed, key.trim()) {
-                        Ok(()) => io.println(&format!(
-                            "Stored API key for {provider} from env {env_var} (provider stays disabled until enabled via :brain byok)."
-                        )),
-                        Err(error) => io.eprintln(&format!("Failed to store API key: {error:?}")),
-                    },
-                    Err(_) => io.eprintln(&format!(
-                        "Environment variable '{env_var}' is not set. Export the key in your shell so it is not echoed here."
-                    )),
-                },
-                Err(error) => io.eprintln(&error),
-            },
-            ["key", "remove", provider] => match parse_byok_provider(provider) {
-                Ok(parsed) => match self.credentials.remove_api_key(parsed) {
-                    Ok(()) => io.println(&format!("Removed API key for {provider}.")),
-                    Err(error) => io.eprintln(&format!("Failed to remove API key: {error:?}")),
-                },
-                Err(error) => io.eprintln(&error),
-            },
             _ => io.eprintln(
-                "Usage: :brain status | off | local <ollama|lmstudio> <model> [host:port] | byok <provider> <model> | key set <provider> <ENV_VAR> | key remove <provider>",
+                "Usage: :brain status | off | local <ollama|lmstudio> <model> [host:port] | byok <provider> <model>",
             ),
         }
     }
@@ -840,7 +857,7 @@ impl AppSession {
 
         let result_hint = match verification {
             Verification::Verified => format!("Verified: {op_desc}"),
-            Verification::Unknown => format!("Unverified (Unknown): {op_desc}"),
+            Verification::Unknown => format!("Could not verify: {op_desc}"),
         };
         self.show_hint(HintKind::Result, &result_hint);
 
@@ -918,25 +935,23 @@ impl AppSession {
                 ..
             } => {
                 io.println(&format!(
-                    "Unverified (Unknown): {} — no matching post-action event observed within timeout.",
-                    describe_past_tense(operation, target_name)
+                    "Could not verify: {}. Check the target before retrying.",
+                    describe_operation(operation, target_name)
                 ));
             }
             StepReport::Unmatched { tree_quality } => {
                 if *tree_quality != TreeQuality::Usable {
                     io.println(&format!(
-                        "Unmatched (tree quality: {tree_quality:?}). Try :inspect or :ocr <x> <y> <w> <h>."
+                        "Unmatched (tree quality: {tree_quality:?}). Check that the target is visible and accessible."
                     ));
                 } else {
                     io.println(
-                        "Unmatched: no accessible control matched that command. Try :inspect.",
+                        "Unmatched: no accessible control matched that command. Try saying the control's full name.",
                     );
                 }
             }
             StepReport::Ambiguous => {
-                io.println(
-                    "Ambiguous: multiple controls matched. Use a more specific name or :inspect.",
-                );
+                io.println("Ambiguous: multiple controls matched. Say a more specific name.");
             }
             StepReport::NeedsConfirmation(impact) => {
                 io.println(&format!(
@@ -951,6 +966,66 @@ impl AppSession {
             }
         }
     }
+}
+
+pub(super) fn spoken_skill_request(transcript: &str) -> Option<&str> {
+    let (run, rest) = transcript.trim().split_once(char::is_whitespace)?;
+    let rest = rest.trim_start();
+    let (skill, request) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    (run.eq_ignore_ascii_case("run") && skill.eq_ignore_ascii_case("skill"))
+        .then_some(request.trim())
+}
+
+fn spoken_keyword_splits<'a>(text: &'a str, keyword: &str) -> Vec<(&'a str, &'a str)> {
+    let mut splits = Vec::new();
+    let mut start = 0;
+    for part in text.split_inclusive(char::is_whitespace) {
+        if part.trim_end().eq_ignore_ascii_case(keyword) {
+            splits.push((text[..start].trim(), text[start + part.len()..].trim()));
+        }
+        start += part.len();
+    }
+    splits
+}
+
+fn visit_spoken_assignments<'a>(
+    input: Option<&'a str>,
+    declared: &[(&'a str, String)],
+    assigned: &mut Vec<(&'a str, &'a str)>,
+    accept: &mut impl FnMut(&[(&'a str, &'a str)]) -> bool,
+) -> bool {
+    if assigned.len() == declared.len() {
+        return input.is_some() || accept(assigned);
+    }
+    let Some(input) = input else {
+        return true;
+    };
+    for (name, value) in spoken_keyword_splits(input, "as") {
+        let name = spoken_identifier(name);
+        for (key, _) in declared.iter().filter(|(_, spoken)| *spoken == name) {
+            if assigned.iter().any(|(used, _)| used == key) {
+                continue;
+            }
+            let values = std::iter::once((value, None)).chain(
+                spoken_keyword_splits(value, "with")
+                    .into_iter()
+                    .map(|(value, rest)| (value, Some(rest))),
+            );
+            for (value, rest) in values.filter(|(value, _)| !value.is_empty()) {
+                assigned.push((key, value));
+                let keep_searching = visit_spoken_assignments(rest, declared, assigned, accept);
+                assigned.pop();
+                if !keep_searching {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn spoken_identifier(name: &str) -> String {
+    normalize_name(&name.replace(['_', '-'], " "))
 }
 
 fn is_verified(report: &StepReport) -> bool {
@@ -1098,6 +1173,7 @@ fn describe_operation(operation: &Operation, target_name: &str) -> String {
         Operation::Invoke => format!("invoke '{target_name}'"),
         Operation::SetValue(value) if value.is_empty() => format!("clear '{target_name}'"),
         Operation::SetValue(_) => format!("set value in '{target_name}'"),
+        Operation::Append(_) | Operation::AppendSpoken(_) => format!("append to '{target_name}'"),
         Operation::Toggle => format!("toggle '{target_name}'"),
         Operation::Select => format!("select '{target_name}'"),
         Operation::Scroll { lines } => format!("scroll '{target_name}' by {lines} lines"),
@@ -1107,8 +1183,10 @@ fn describe_operation(operation: &Operation, target_name: &str) -> String {
 fn confirmation_value_preview(operation: &Operation) -> String {
     const MAX_VALUE_CHARS: usize = 80;
 
-    let Operation::SetValue(value) = operation else {
-        return String::new();
+    let (preposition, value) = match operation {
+        Operation::SetValue(value) => ("to", value),
+        Operation::Append(value) | Operation::AppendSpoken(value) => ("with", value),
+        _ => return String::new(),
     };
     if value.is_empty() {
         return String::new();
@@ -1121,7 +1199,7 @@ fn confirmation_value_preview(operation: &Operation) -> String {
         ""
     };
     let escaped = sanitize_for_terminal(&prefix.replace('\\', "\\\\").replace('"', "\\\""));
-    format!(" to \"{escaped}\"{marker}")
+    format!(" {preposition} \"{escaped}\"{marker}")
 }
 
 fn describe_past_tense(operation: &Operation, target_name: &str) -> String {
@@ -1130,6 +1208,7 @@ fn describe_past_tense(operation: &Operation, target_name: &str) -> String {
         Operation::Invoke => format!("invoked {target_name}"),
         Operation::SetValue(value) if value.is_empty() => format!("cleared {target_name}"),
         Operation::SetValue(_) => format!("updated {target_name}"),
+        Operation::Append(_) | Operation::AppendSpoken(_) => format!("appended to {target_name}"),
         Operation::Toggle => format!("toggled {target_name}"),
         Operation::Select => format!("selected {target_name}"),
         Operation::Scroll { lines } => format!("scrolled {target_name} ({lines} lines)"),
@@ -1175,23 +1254,4 @@ fn parse_kv_pairs(raw: &[&str]) -> Result<Vec<(String, String)>, String> {
         pairs.push((key.trim().to_string(), value.to_string()));
     }
     Ok(pairs)
-}
-
-fn interactive_help() -> &'static str {
-    "\
-Natural commands:
-  click <name> | type <text> into <field> | set <field> to <text> | clear <field>
-  toggle <checkbox> | select <name> | scroll up|down [N] in <name>
-Meta commands:
-  :inspect                                 List accessible controls in the current target
-  :target fixture|chrome|edge|desktop|cdp  Switch active target (e.g. :target chrome https://...)
-  :url <URL>                               Navigate the active browser target
-  :screenshot <PATH>                       Save a PNG screenshot from the active browser target
-  :ocr <x> <y> <w> <h>                     Read text in a desktop rectangle via Windows OCR
-  :record start <name> [k=v ...]           Record verified steps into a reusable skill
-  :record finish                           Save the recorded skill to disk
-  :skills                                  List saved skills
-  :skill run <name> [k=v ...]              Replay a saved skill with verification & safety
-  :brain status|off|local|byok|key         Inspect or configure optional Brain providers
-  :quit                                    Exit Zipline"
 }

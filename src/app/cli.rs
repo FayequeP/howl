@@ -30,8 +30,10 @@ pub enum TargetSpec {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RunMode {
     Help,
-    Interactive,
-    Command(String),
+    ByokKey {
+        provider: ByokProvider,
+        from_env: Option<String>,
+    },
     Ocr {
         x: i32,
         y: i32,
@@ -79,7 +81,7 @@ impl Default for CliConfig {
         Self {
             target: TargetSpec::Fixture,
             explicit_target: false,
-            mode: RunMode::Interactive,
+            mode: RunMode::Help,
             audit_log: PathBuf::from(DEFAULT_AUDIT_LOG),
             skills_file: PathBuf::from(DEFAULT_SKILLS_FILE),
             timeout: Duration::from_millis(DEFAULT_TIMEOUT_MS),
@@ -95,11 +97,11 @@ pub fn help_text() -> &'static str {
 Zipline — local-first Windows desktop & browser assistant ($0 baseline, no GPU)
 
 Usage:
-  zipline [OPTIONS]                     Start interactive command prompt
-  zipline [OPTIONS] <command...>        Run one command and exit
   zipline [OPTIONS] --voice <dll> <dir> Listen once with offline Vosk voice input (Windows)
   zipline [OPTIONS] --voice-sherpa <dll> <dir> Listen once with offline sherpa-onnx (Windows)
   zipline ocr <x> <y> <w> <h>           Read desktop text in a physical-pixel rectangle
+  zipline byok-key set <provider> <ENV_VAR>  Store a key from the named environment variable (Windows)
+  zipline byok-key remove <provider>         Remove a stored key (Windows)
 
 Target options:
   --target <fixture|chrome|edge|desktop>  Target backend (default: fixture)
@@ -121,22 +123,7 @@ Runtime options:
                                             local:lmstudio:<model>
                                             byok:<openai|gemini|openrouter|anthropic>:<model>
   --brain-addr <HOST:PORT>                Loopback address for local brain provider
-  -h, --help                              Show this help message
-
-Interactive commands (in zipline> prompt):
-  <natural command>                       e.g. click Save, type Hello into Name, toggle Agree
-  :inspect                                List accessible elements in the current target
-  :target <fixture|chrome|edge|desktop|cdp> [arg]
-  :url <URL>                              Navigate the active browser target
-  :screenshot <PATH>                      Save a PNG screenshot from the active browser target
-  :ocr <x> <y> <w> <h>                    Run Windows OCR on a physical-pixel region
-  :record start <name> [k=v ...]          Start recording verified steps into a skill
-  :record finish                          Save the recorded skill to disk
-  :skills                                 List saved skills
-  :skill run <name> [k=v ...]             Replay a saved skill
-  :brain status|off|local|byok|key        Inspect or configure optional Brain providers
-  :help                                   Show interactive help
-  :quit                                   Exit Zipline"
+  -h, --help                              Show this help message"
 }
 
 pub fn parse_args<I, S>(args: I) -> Result<CliConfig, String>
@@ -258,7 +245,7 @@ where
                             "usage: zipline --voice <libvosk.dll> <model-directory>"
                         }
                         VoiceBackend::Zipformer => {
-                            "expected a runtime DLL and a model directory for --voice-sherpa (see --help); run `zipline click save` without voice"
+                            "expected a runtime DLL and a model directory for --voice-sherpa (see --help)"
                         }
                     }
                     .into());
@@ -348,7 +335,19 @@ where
             file: voice_file,
         }
     } else if positional.is_empty() {
-        RunMode::Interactive
+        RunMode::Help
+    } else if positional[0] == "byok-key" {
+        match positional.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+            ["byok-key", "set", provider, env_var] => RunMode::ByokKey {
+                provider: parse_byok_provider(provider)?,
+                from_env: Some((*env_var).into()),
+            },
+            ["byok-key", "remove", provider] => RunMode::ByokKey {
+                provider: parse_byok_provider(provider)?,
+                from_env: None,
+            },
+            _ => return Err("Usage: zipline byok-key set <provider> <ENV_VAR> or zipline byok-key remove <provider>".into()),
+        }
     } else if positional[0].eq_ignore_ascii_case("ocr") && positional.len() == 5 {
         let x = positional[1]
             .parse::<i32>()
@@ -369,7 +368,7 @@ where
             height,
         }
     } else {
-        RunMode::Command(positional.join(" "))
+        return Err("Speak a command with --voice or --voice-sherpa, or pass a recording with --voice-file (see --help).".into());
     };
 
     // Keep fixture and headless runs non-intrusive by default unless explicitly requested.

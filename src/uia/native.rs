@@ -5,6 +5,9 @@ use crate::actions::NativeExecutor;
 use std::{
     cell::RefCell,
     collections::HashMap,
+    fs,
+    os::windows::fs::MetadataExt,
+    path::{Component, Path, PathBuf, Prefix},
     rc::Rc,
     sync::{
         Arc, Mutex,
@@ -28,8 +31,9 @@ use windows::{
         UI::{
             Accessibility::*,
             WindowsAndMessaging::{
-                GA_ROOT, GW_HWNDNEXT, GetAncestor, GetForegroundWindow, GetTopWindow, GetWindow,
-                GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+                GA_ROOT, GW_HWNDNEXT, GW_OWNER, GetAncestor, GetClassNameW, GetDlgItem,
+                GetForegroundWindow, GetTopWindow, GetWindow, GetWindowTextW,
+                GetWindowThreadProcessId, IDOK, IsWindow, IsWindowVisible,
             },
         },
     },
@@ -71,10 +75,93 @@ pub(crate) struct Session {
     cache: IUIAutomationCacheRequest,
     index: EventIndex,
     input: InputWatch,
+    dialog_invoke: RefCell<Option<SaveAttempt>>,
     bound_owner: Option<(u32, u32)>,
     invoke_evidence: RefCell<Option<InvokeEvidence>>,
     elements: RefCell<(u64, Vec<IUIAutomationElement>)>,
     _apartment: Apartment,
+}
+
+struct SaveAttempt {
+    expected: UiEvent,
+    destinations: Vec<(PathBuf, Option<FileStamp>)>,
+}
+
+#[derive(PartialEq, Eq)]
+struct FileStamp(u64, u64, u64);
+
+fn file_stamp(path: &Path) -> std::io::Result<Option<FileStamp>> {
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(Some(FileStamp(
+            metadata.creation_time(),
+            metadata.last_write_time(),
+            metadata.file_size(),
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+        Ok(_) => Err(std::io::ErrorKind::InvalidInput.into()),
+    }
+}
+
+impl SaveAttempt {
+    fn new(
+        expected: UiEvent,
+        path: Option<String>,
+        folder: Option<PathBuf>,
+        notepad: bool,
+    ) -> Self {
+        let destinations = path
+            .map(PathBuf::from)
+            .and_then(|path| local_save_destination(path, folder.as_deref()))
+            .into_iter()
+            .flat_map(|path| {
+                let default =
+                    (notepad && path.extension().is_none()).then(|| path.with_extension("txt"));
+                std::iter::once(path).chain(default)
+            })
+            .filter_map(|path| {
+                let before = file_stamp(&path).ok()?;
+                Some((path, before))
+            })
+            .collect();
+        Self {
+            expected,
+            destinations,
+        }
+    }
+
+    fn verified_event(&self, dialog_open: bool) -> Option<UiEvent> {
+        if dialog_open {
+            return None;
+        }
+        self.destinations
+            .iter()
+            .any(|(path, before)| {
+                file_stamp(path)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|after| before.as_ref() != Some(&after))
+            })
+            .then_some(self.expected)
+    }
+}
+
+fn local_save_destination(path: PathBuf, folder: Option<&Path>) -> Option<PathBuf> {
+    let path = if path.is_absolute() {
+        path
+    } else if matches!(path.components().next(), Some(Component::Normal(_)))
+        && path.components().count() == 1
+    {
+        folder?.join(path)
+    } else {
+        return None;
+    };
+    (path.is_absolute()
+        && matches!(
+            path.components().next(),
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_))
+        ))
+    .then_some(path)
 }
 
 pub(crate) struct InvokeEvidence {
@@ -258,6 +345,7 @@ impl NativeUi {
             cache,
             index: index.clone(),
             input: InputWatch::default(),
+            dialog_invoke: RefCell::default(),
             bound_owner,
             invoke_evidence: RefCell::default(),
             elements: RefCell::default(),
@@ -300,6 +388,39 @@ const PROPERTIES: [UIA_PROPERTY_ID; 5] = [
 ];
 
 impl Session {
+    pub(crate) fn save_dialog_button(&self) -> Option<HWND> {
+        let dialog = self.window;
+        unsafe {
+            let mut name = [0; 16];
+            let len = GetWindowTextW(dialog, &mut name);
+            if len <= 0
+                || !crate::commands::same_name(
+                    &String::from_utf16_lossy(&name[..len as usize]),
+                    "Save As",
+                )
+                || GetWindow(dialog, GW_OWNER).is_err()
+            {
+                return None;
+            }
+            let len = GetClassNameW(dialog, &mut name);
+            if len <= 0 || String::from_utf16_lossy(&name[..len as usize]) != "#32770" {
+                return None;
+            }
+            GetDlgItem(Some(dialog), IDOK.0).ok()
+        }
+    }
+
+    pub(crate) fn watch_dialog_invoke(
+        &self,
+        expected: UiEvent,
+        path: Option<String>,
+        folder: Option<PathBuf>,
+        notepad: bool,
+    ) {
+        self.dialog_invoke
+            .replace(Some(SaveAttempt::new(expected, path, folder, notepad)));
+    }
+
     pub(crate) fn prepare_invoke_evidence(
         &self,
         element: &IUIAutomationElement,
@@ -388,6 +509,18 @@ impl Session {
         elements.1.get(usize::try_from(reference.id).ok()?).cloned()
     }
 
+    pub(crate) fn find_element(
+        &self,
+        mut predicate: impl FnMut(&IUIAutomationElement) -> bool,
+    ) -> Option<IUIAutomationElement> {
+        self.elements
+            .borrow()
+            .1
+            .iter()
+            .find(|element| predicate(element))
+            .cloned()
+    }
+
     fn read(&self, version: u64) -> Result<Snapshot> {
         let condition = unsafe { self.automation.ControlViewCondition()? };
         let list = unsafe {
@@ -403,6 +536,7 @@ impl Session {
         let mut elements = Vec::new();
         let mut handles = Vec::new();
         let mut index = HashMap::new();
+        let save_dialog = self.save_dialog_button().is_some();
         for i in 0..count.min(MAX_ELEMENTS) {
             let result = unsafe { list.GetElement(i) }.and_then(|handle| {
                 Ok((
@@ -427,7 +561,14 @@ impl Session {
             let role = match control {
                 UIA_ButtonControlTypeId => Role::Button,
                 UIA_EditControlTypeId | UIA_DocumentControlTypeId => Role::Edit,
-                UIA_ComboBoxControlTypeId if is_editable_combo(&handle) => Role::Edit,
+                // Save As exposes the filename as both a combo and its inner Edit.
+                UIA_ComboBoxControlTypeId
+                    if !(save_dialog
+                        && crate::commands::same_name(&name.to_string(), "File name"))
+                        && is_editable_combo(&handle) =>
+                {
+                    Role::Edit
+                }
                 UIA_CheckBoxControlTypeId => Role::Checkbox,
                 _ => Role::Other,
             };
@@ -471,12 +612,16 @@ impl UiReader for NativeUi {
 
 impl UiEvents for NativeUiEvents {
     fn discard_pending(&mut self) {
+        self.session.dialog_invoke.take();
         self.session.invoke_evidence.borrow_mut().take();
         let _guard = self.index.lock().unwrap();
         while self.pending.try_recv().is_ok() {}
     }
 
     fn next_event(&mut self, timeout: Duration) -> Option<UiEvent> {
+        if self.session.dialog_invoke.borrow().is_some() {
+            return self.next_save_event(timeout);
+        }
         let started = Instant::now();
         let mut watch = self.session.invoke_evidence.borrow_mut();
         if !timeout.is_zero()
@@ -529,6 +674,67 @@ impl UiEvents for NativeUiEvents {
                 }
             }
         }
+    }
+}
+
+impl NativeUiEvents {
+    fn next_save_event(&mut self, timeout: Duration) -> Option<UiEvent> {
+        let mut watched = self.session.dialog_invoke.borrow_mut();
+        let invoke = watched.as_ref()?;
+        let start = Instant::now();
+        loop {
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                watched.take();
+                return None;
+            }
+            let dialog_open = unsafe { IsWindow(Some(self.session.window)) }.as_bool();
+            if let Some(event) = invoke.verified_event(dialog_open) {
+                watched.take();
+                return Some(event);
+            }
+            if let Ok(NativeEvent::Uia(event)) = self
+                .pending
+                .recv_timeout(remaining.min(Duration::from_millis(20)))
+                && event != invoke.expected
+            {
+                return Some(event);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod save_tests {
+    use super::*;
+
+    #[test]
+    fn save_requires_a_written_file_and_a_closed_dialog() {
+        let path = std::env::temp_dir().join(format!(
+            "zipline-save-evidence-{}-{}.txt",
+            std::process::id(),
+            GENERATION.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::write(&path, "existing").unwrap();
+        let expected = UiEvent {
+            source: ElementRef { snapshot: 1, id: 1 },
+            kind: ChangeKind::Invoked,
+        };
+        let attempt = SaveAttempt::new(
+            expected,
+            Some(path.to_string_lossy().into_owned()),
+            None,
+            false,
+        );
+        let cancelled = attempt.verified_event(false);
+        fs::write(&path, "replacement").unwrap();
+        let still_open = attempt.verified_event(true);
+        let saved = attempt.verified_event(false);
+        fs::remove_file(path).unwrap();
+
+        assert_eq!(cancelled, None);
+        assert_eq!(still_open, None);
+        assert_eq!(saved, Some(expected));
     }
 }
 

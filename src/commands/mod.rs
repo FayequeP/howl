@@ -17,6 +17,7 @@ use contract::{CommandResolver, Resolution};
 /// - `type|enter|write|input <text> in|into <field>`, `set <field> to <text>`,
 ///   `clear <field>`, and `type <text>` when exactly one edit field is present
 ///   (quote text that contains ` in `/` into `)
+/// - `append <text> to <field>`, or `append <text>` with one edit field
 /// - `toggle <checkbox>`
 /// - `select <name>`
 /// - `scroll up|down [<n> [lines]] [in <name>]` (unnamed scroll needs a document)
@@ -29,6 +30,7 @@ const BARE_BUTTONS: &[&str] = &[
     "retry", "skip", "continue", "submit", "send", "print", "undo", "redo", "refresh", "search",
 ];
 const GRAMMAR_WORDS: &[&str] = &[
+    "append",
     "set",
     "to",
     "clear",
@@ -287,9 +289,16 @@ pub(super) fn resolve_detailed<'s>(
         return targets.pick_detailed(rest, roles, |_| operation.clone());
     }
     if TYPE_VERBS.contains(&verb) {
-        return resolve_type(targets, rest);
+        return resolve_edit(
+            targets,
+            rest,
+            &[" into ", " in "],
+            Operation::SetValue,
+            true,
+        );
     }
     match verb {
+        "append" => resolve_edit(targets, rest, &[" to ", " into "], Operation::Append, true),
         "set" => try_modes(targets, |t| {
             one_of_detailed(
                 splits(rest, &[" to "])
@@ -385,7 +394,13 @@ pub fn same_name(a: &str, b: &str) -> bool {
 /// Initial impact hint for a grammar match. Dispatch independently assesses the
 /// resolved action, including effects that cannot be inferred from its name.
 pub fn impact_for(name: &str, operation: &Operation) -> Impact {
-    if matches!(operation, Operation::SetValue(_) | Operation::Scroll { .. }) {
+    if matches!(
+        operation,
+        Operation::SetValue(_)
+            | Operation::Append(_)
+            | Operation::AppendSpoken(_)
+            | Operation::Scroll { .. }
+    ) {
         return Impact::Routine;
     }
     named_impact(name)
@@ -652,6 +667,30 @@ fn contains_words(haystack: &[&str], needle: &[&str]) -> bool {
             .any(|window| window == needle)
 }
 
+fn exact_matches<'s>(
+    snapshot: &'s Snapshot,
+    name: &str,
+    roles: &[Role],
+) -> Result<&'s Element, Vec<&'s Element>> {
+    if name.is_empty() {
+        return Err(Vec::new());
+    }
+    for role in roles {
+        let matches: Vec<_> = snapshot
+            .elements
+            .iter()
+            .filter(|element| element.role == *role && normalize_name(&element.name) == name)
+            .collect();
+        if !matches.is_empty() {
+            return match matches.as_slice() {
+                [element] => Ok(element),
+                _ => Err(matches),
+            };
+        }
+    }
+    Err(Vec::new())
+}
+
 /// Find the single element named `target`, trying roles in order of preference.
 /// A tier with several matches is ambiguous; never fall through past it.
 fn find_matches<'s>(
@@ -665,21 +704,10 @@ fn find_matches<'s>(
     if !names.contains(&stripped) {
         names.push(stripped);
     }
-    for target in names.iter().filter(|target| !target.is_empty()) {
-        for role in roles {
-            let matches: Vec<_> = targets
-                .snapshot
-                .elements
-                .iter()
-                .filter(|element| element.role == *role && normalize_name(&element.name) == *target)
-                .collect();
-            if let Some(&element) = matches.first() {
-                return if matches.len() == 1 {
-                    Ok(element)
-                } else {
-                    Err(matches)
-                };
-            }
+    for target in &names {
+        match exact_matches(targets.snapshot, target, roles) {
+            Err(matches) if matches.is_empty() => {}
+            matched => return matched,
         }
     }
     if targets.mode != MatchMode::Exact {
@@ -738,16 +766,23 @@ impl<'s> Targets<'s> {
         roles: &[Role],
         operation: impl Fn(&Element) -> Operation,
     ) -> DetailedResolution<'s> {
-        match find_matches(self, target, roles) {
-            Ok(element) => DetailedResolution::Action(element, operation(element)),
-            Err(matches) if matches.is_empty() => DetailedResolution::Unmatched,
-            Err(matches) => DetailedResolution::Ambiguous(
-                matches
-                    .into_iter()
-                    .map(|element| (element, operation(element)))
-                    .collect(),
-            ),
-        }
+        with_operation(find_matches(self, target, roles), operation)
+    }
+}
+
+fn with_operation<'s>(
+    matched: Result<&'s Element, Vec<&'s Element>>,
+    operation: impl Fn(&Element) -> Operation,
+) -> DetailedResolution<'s> {
+    match matched {
+        Ok(element) => DetailedResolution::Action(element, operation(element)),
+        Err(matches) if matches.is_empty() => DetailedResolution::Unmatched,
+        Err(matches) => DetailedResolution::Ambiguous(
+            matches
+                .into_iter()
+                .map(|element| (element, operation(element)))
+                .collect(),
+        ),
     }
 }
 
@@ -757,23 +792,47 @@ fn set_value<'s>(targets: Targets<'s>, field: &str, text: &str) -> DetailedResol
     })
 }
 
-fn resolve_type<'s>(targets: Targets<'s>, rest: &str) -> DetailedResolution<'s> {
-    let mut destinations = splits(rest, &[" into ", " in "]);
+fn resolve_edit<'s>(
+    targets: Targets<'s>,
+    rest: &str,
+    separators: &[&str],
+    operation: fn(String) -> Operation,
+    allow_implicit: bool,
+) -> DetailedResolution<'s> {
+    let mut destinations = splits(rest, separators);
+    let edit = |text: &str| operation(unquote(text).to_string());
     if !destinations.is_empty() {
+        let literal = |destinations: &[(&str, &str)]| {
+            one_of_detailed(destinations.iter().rev().map(|(text, field)| {
+                let name = normalize_name(unquote(field.trim_end_matches(SENTENCE_END)));
+                with_operation(
+                    exact_matches(targets.snapshot, &name, &[Role::Edit]),
+                    |_| edit(text),
+                )
+            }))
+        };
+        let exact = literal(&destinations);
+        if !matches!(exact, DetailedResolution::Unmatched) {
+            return exact;
+        }
         if targets.mode == MatchMode::Fuzzy {
             for (_, field) in &mut destinations {
                 *field = speech::trim_politeness(field);
+            }
+            let exact = literal(&destinations);
+            if !matches!(exact, DetailedResolution::Unmatched) {
+                return exact;
             }
         }
         return try_modes(targets, |t| {
             one_of_detailed(
                 destinations
                     .iter()
-                    .map(|(text, field)| set_value(t, field, text)),
+                    .map(|(text, field)| t.pick_detailed(field, &[Role::Edit], |_| edit(text))),
             )
         });
     }
-    if rest.is_empty() {
+    if !allow_implicit || rest.is_empty() {
         return DetailedResolution::Unmatched;
     }
     let edits: Vec<_> = targets
@@ -782,13 +841,13 @@ fn resolve_type<'s>(targets: Targets<'s>, rest: &str) -> DetailedResolution<'s> 
         .iter()
         .filter(|element| element.role == Role::Edit)
         .collect();
-    let value = unquote(rest).to_string();
+    let operation = edit(rest);
     match edits.as_slice() {
-        [field] => DetailedResolution::Action(field, Operation::SetValue(value)),
+        [field] => DetailedResolution::Action(field, operation),
         [] => DetailedResolution::Unmatched,
         many => DetailedResolution::Ambiguous(
             many.iter()
-                .map(|&element| (element, Operation::SetValue(value.clone())))
+                .map(|&element| (element, operation.clone()))
                 .collect(),
         ),
     }
@@ -846,4 +905,109 @@ fn scroll_lines(motion: &str, spoken: bool) -> Option<i32> {
     })
     .filter(|count| (1..=1000).contains(count))?;
     Some(sign * lines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::speech::SpeechResolver;
+    use super::*;
+    use crate::uia::contract::ElementRef;
+
+    #[test]
+    fn spoken_append_preserves_payload_before_the_next_clause() {
+        let body = Element {
+            reference: ElementRef { snapshot: 1, id: 0 },
+            role: Role::Edit,
+            name: "Body".into(),
+        };
+        let mail = Snapshot {
+            version: 1,
+            quality: TreeQuality::Usable,
+            elements: vec![body.clone()],
+        };
+        let (clause, tail) = speech::next_clause(
+            "append agenda and type notes to Body then click Save",
+            &mail,
+        );
+        assert_eq!(tail, "click Save");
+        assert_eq!(
+            SpeechResolver::default().resolve(clause, &mail),
+            propose(
+                &body,
+                Operation::AppendSpoken("agenda and type notes".into())
+            )
+        );
+    }
+
+    #[test]
+    fn spoken_append_clarification_preserves_spacing_and_literal_quotes() {
+        let drafts = Snapshot {
+            version: 1,
+            quality: TreeQuality::Usable,
+            elements: ["Work notes", "Personal notes"]
+                .into_iter()
+                .enumerate()
+                .map(|(id, name)| Element {
+                    reference: ElementRef {
+                        snapshot: 1,
+                        id: id as u64,
+                    },
+                    role: Role::Edit,
+                    name: name.into(),
+                })
+                .collect(),
+        };
+        for (command, operation) in [
+            (
+                "append follow-up to notes",
+                Operation::AppendSpoken("follow-up".into()),
+            ),
+            (
+                "append \"follow-up\" to notes",
+                Operation::Append("follow-up".into()),
+            ),
+        ] {
+            assert_eq!(
+                SpeechResolver::default().resolve(command, &drafts),
+                Resolution::Ambiguous
+            );
+            assert_eq!(
+                resolve_clarification(command, "Personal notes", &drafts, true),
+                Some(propose(&drafts.elements[1], operation))
+            );
+        }
+    }
+
+    #[test]
+    fn spoken_ty_requires_an_explicit_unambiguous_edit_target() {
+        let subject = Element {
+            reference: ElementRef { snapshot: 1, id: 0 },
+            role: Role::Edit,
+            name: "Subject".into(),
+        };
+        let mut mail = Snapshot {
+            version: 1,
+            quality: TreeQuality::Usable,
+            elements: vec![subject.clone()],
+        };
+        let transcript = "ty project recap into subject";
+        let voice = SpeechResolver::default();
+        assert_eq!(
+            voice.resolve(transcript, &mail),
+            propose(&subject, Operation::SetValue("project recap".into()))
+        );
+        assert_eq!(
+            voice.resolve("ty please review into subject", &mail),
+            propose(&subject, Operation::SetValue("please review".into()))
+        );
+        assert_eq!(Grammar.resolve(transcript, &mail), Resolution::Unmatched);
+        for unmatched in ["ty project recap", "ty project recap into send"] {
+            assert_eq!(voice.resolve(unmatched, &mail), Resolution::Unmatched);
+        }
+        mail.elements.push(Element {
+            reference: ElementRef { snapshot: 1, id: 1 },
+            ..subject
+        });
+        assert_eq!(voice.resolve(transcript, &mail), Resolution::Ambiguous);
+    }
 }
