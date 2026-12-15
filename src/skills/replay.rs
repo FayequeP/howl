@@ -7,7 +7,7 @@ use super::{
     },
 };
 use crate::{
-    actions::contract::{Action, Operation},
+    actions::contract::{Action, ExplorerCommand, Operation},
     commands::named_impact,
     safety::{
         assess_resolved_target,
@@ -61,6 +61,10 @@ pub trait ReplayHost {
     /// Execute a resolved control action and report whether its effect was observed.
     fn act(&mut self, action: &Action) -> Result<Verification, String>;
     fn desktop(&mut self, operation: &DesktopOperation) -> Result<Verification, String>;
+    /// Whether an Explorer command, with its parameters filled in, would replace an
+    /// existing file or folder in the open folder. Replacing counts as a delete and asks;
+    /// an error asks as unknown.
+    fn replaces_existing(&mut self, command: &ExplorerCommand) -> Result<bool, String>;
     /// Ask the person; `true` only on an explicit approval of this one step.
     fn confirm(&mut self, request: &Confirmation) -> bool;
     /// Tell the person what replay is doing on its own, such as opening an app first.
@@ -208,7 +212,7 @@ impl Replay<'_> {
                 operation,
                 impact,
             } => {
-                let front = self.enter_context(index, &description)?;
+                let front = self.front_window(index, &description)?;
                 let operation = self.fill(operation)?;
                 let snapshot = self.find(anchor)?;
                 let target = unique(anchor, &snapshot)?;
@@ -227,6 +231,16 @@ impl Replay<'_> {
                 let mut live = proposal.impact;
                 if is_dialog(front.as_ref()) && !types_text(&operation) {
                     live = stricter(live, dialog_impact(front.as_ref()));
+                }
+                if let Operation::Explorer(command) = &operation {
+                    live = stricter(
+                        live,
+                        match self.host.replaces_existing(command) {
+                            Ok(false) => Impact::Routine,
+                            Ok(true) => Impact::Delete,
+                            Err(_) => Impact::Unknown,
+                        },
+                    );
                 }
                 self.approve(live, || ask(live, typed_value(&operation)))?;
                 confirmed(self.host.act(&proposal.action))
@@ -261,8 +275,7 @@ impl Replay<'_> {
             }
             TaskStep::Press { chord, impact } => {
                 let front = self
-                    .enter_context(index, &description)?
-                    .or_else(|| self.host.windows().into_iter().next())
+                    .front_window(index, &description)?
                     .ok_or_else(|| StopReason::WindowNotFound("foreground".into()))?;
                 let live = stricter(*impact, classify_press(chord, &front));
                 self.approve(live, || ask(live, None))?;
@@ -295,6 +308,19 @@ impl Replay<'_> {
             Impact::AdminOrUac => Err(StopReason::Blocked(impact)),
             _ if self.host.confirm(&request()) => Ok(()),
             _ => Err(StopReason::Declined(impact)),
+        }
+    }
+
+    /// The live window in front, after entering the expected window when there is one. A
+    /// step without a saved window is still checked against the real front window.
+    fn front_window(
+        &mut self,
+        index: usize,
+        description: &str,
+    ) -> Result<Option<WindowView>, StopReason> {
+        match self.enter_context(index, description)? {
+            Some(front) => Ok(Some(front)),
+            None => Ok(self.host.windows().into_iter().next()),
         }
     }
 

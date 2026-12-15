@@ -89,6 +89,10 @@ struct Desktop {
     acted: Vec<Action>,
     desktop: Vec<DesktopOperation>,
     announced: Vec<String>,
+    /// Paths in the open Explorer folder, such as `budget.xlsx` or `Archive\\q4.txt`.
+    existing: Vec<String>,
+    folder_readable: bool,
+    replace_checks: Vec<ExplorerCommand>,
 }
 
 impl Desktop {
@@ -103,6 +107,9 @@ impl Desktop {
             acted: Vec::new(),
             desktop: Vec::new(),
             announced: Vec::new(),
+            existing: Vec::new(),
+            folder_readable: true,
+            replace_checks: Vec::new(),
         }
     }
 
@@ -175,6 +182,20 @@ impl ReplayHost for Desktop {
             }
         }
         Ok(self.evidence())
+    }
+
+    fn replaces_existing(&mut self, command: &ExplorerCommand) -> Result<bool, String> {
+        self.replace_checks.push(command.clone());
+        if !self.folder_readable {
+            return Err("folder unavailable".into());
+        }
+        let destination = match command {
+            ExplorerCommand::CreateFolder(name) | ExplorerCommand::Rename { name, .. } => {
+                name.clone()
+            }
+            ExplorerCommand::Move { item, folder } => format!("{folder}\\{item}"),
+        };
+        Ok(self.existing.contains(&destination))
     }
 
     fn confirm(&mut self, request: &Confirmation) -> bool {
@@ -796,4 +817,113 @@ fn an_old_format_skills_file_loads_replays_and_can_be_listed_renamed_and_deleted
     ));
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "corrupt");
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn a_task_without_a_saved_window_still_checks_the_live_dialog() {
+    let dialog = WindowView {
+        title: "Delete File".into(),
+        class: "#32770".into(),
+        process: "explorer.exe".into(),
+    };
+    for text in [
+        "zipline-skills 1\nskill\tclear\nact\tbutton\tYes\tinvoke\n",
+        "zipline-skills 2\ntask\tclear\ncontrol\troutine\tbutton\tYes\tinvoke\n",
+    ] {
+        let task = &decode_tasks(text).unwrap()[0];
+        assert_eq!(task.home, None);
+        let mut desktop = Desktop::new(vec![dialog.clone()]);
+        desktop.controls = vec![(
+            "explorer.exe".into(),
+            snapshot(4, &[(Role::Button, "Yes"), (Role::Button, "No")]),
+        )];
+        desktop.approve = false;
+        let outcome = replay_task(task, &[], &mut desktop, TIMEOUT);
+        assert_eq!(desktop.asked.len(), 1, "{text}");
+        assert_eq!(desktop.asked[0].impact, Impact::Delete);
+        assert!(matches!(
+            outcome,
+            ReplayOutcome::Stopped(stop) if stop.step == 0 && stop.reason == StopReason::Declined(Impact::Delete)
+        ));
+        assert!(desktop.acted.is_empty());
+    }
+}
+
+#[test]
+fn an_explorer_rename_or_move_onto_an_existing_file_asks_as_a_delete() {
+    let explorer = window("Documents", "explorer.exe");
+    let files = snapshot(5, &[(Role::Other, "Items View")]);
+    let task = Task {
+        name: "file the budget".into(),
+        home: Some(Place {
+            app: Some(AppRef::Name("explorer".into())),
+            window: WindowMatch::process("explorer"),
+        }),
+        steps: vec![
+            routine(
+                anchor(Role::Other, "Items View"),
+                TaskOperation::Rename {
+                    item: Template::literal("report.txt"),
+                    name: Template::parameter("name"),
+                },
+            ),
+            routine(
+                anchor(Role::Other, "Items View"),
+                TaskOperation::Move {
+                    item: Template::parameter("name"),
+                    folder: Template::literal("Archive"),
+                },
+            ),
+        ],
+    };
+    let desktop_with = |existing: &[&str]| {
+        let mut desktop = Desktop::new(vec![explorer.clone()]);
+        desktop.controls = vec![("explorer.exe".into(), files.clone())];
+        desktop.existing = existing.iter().map(|name| (*name).to_owned()).collect();
+        desktop
+    };
+
+    let mut clear = desktop_with(&["notes.txt"]);
+    assert_eq!(
+        replay_task(&task, &[("name", "budget.xlsx")], &mut clear, TIMEOUT),
+        ReplayOutcome::Completed
+    );
+    assert!(clear.asked.is_empty());
+    assert_eq!(
+        clear.replace_checks[0],
+        ExplorerCommand::Rename {
+            item: "report.txt".into(),
+            name: "budget.xlsx".into()
+        }
+    );
+
+    let mut renamed_onto = desktop_with(&["budget.xlsx"]);
+    renamed_onto.approve = false;
+    let outcome = replay_task(
+        &task,
+        &[("name", "budget.xlsx")],
+        &mut renamed_onto,
+        TIMEOUT,
+    );
+    assert_eq!(renamed_onto.asked.len(), 1);
+    assert_eq!(renamed_onto.asked[0].impact, Impact::Delete);
+    assert!(matches!(
+        outcome,
+        ReplayOutcome::Stopped(stop) if stop.step == 0 && stop.reason == StopReason::Declined(Impact::Delete)
+    ));
+    assert!(renamed_onto.acted.is_empty());
+
+    let mut moved_onto = desktop_with(&["Archive\\budget.xlsx"]);
+    assert_eq!(
+        replay_task(&task, &[("name", "budget.xlsx")], &mut moved_onto, TIMEOUT),
+        ReplayOutcome::Completed
+    );
+    assert_eq!(moved_onto.asked.len(), 1);
+    assert_eq!(moved_onto.asked[0].step, 1);
+    assert_eq!(moved_onto.asked[0].impact, Impact::Delete);
+
+    let mut unreadable = desktop_with(&[]);
+    unreadable.folder_readable = false;
+    replay_task(&task, &[("name", "budget.xlsx")], &mut unreadable, TIMEOUT);
+    assert_eq!(unreadable.asked[0].impact, Impact::Unknown);
 }
