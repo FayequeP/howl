@@ -6,6 +6,7 @@ use zipline::{
         contract::{CommandResolver, Resolution},
         impact_for, normalize_name,
         speech::{LocalSpeechFallback, SpeechResolver, next_clause},
+        vocabulary,
     },
     safety::contract::{Impact, Proposal},
     uia::contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
@@ -588,4 +589,35 @@ fn non_ascii_input_does_not_panic() {
         let _ = Grammar.resolve(command, &snapshot);
     }
     assert_eq!(normalize_name("  File   &name: "), "file name");
+}
+
+#[test]
+fn vocabulary_lists_command_words_and_on_screen_names_once() {
+    let words = vocabulary(&dialog());
+    for word in [
+        "click",
+        "press",
+        "type",
+        "into",
+        "the",
+        "button",
+        "save",
+        "as",
+        "file",
+        "name",
+        "hide",
+        "extensions",
+        "delete",
+        "documents",
+        "cancel",
+    ] {
+        assert!(words.iter().any(|known| known == word), "missing {word}");
+    }
+    assert!(words.windows(2).all(|pair| pair[0] < pair[1]), "{words:?}");
+    assert!(
+        words
+            .iter()
+            .all(|word| !word.is_empty() && word.chars().all(char::is_alphanumeric)),
+        "{words:?}"
+    );
 }
