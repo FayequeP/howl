@@ -37,7 +37,21 @@ pub fn mode_label(mode: BrainMode) -> &'static str {
     }
 }
 
-pub fn load_preference(path: &Path) -> io::Result<BrainMode> {
+pub fn preference_on_open(
+    already_open: bool,
+    path: Option<&Path>,
+) -> Option<(BrainMode, &'static str)> {
+    if already_open {
+        return None;
+    }
+    Some(match path.map(load_preference) {
+        Some(Ok(mode)) => (mode, ""),
+        Some(Err(_)) => (BrainMode::Disabled, "Could not read preference. Using Off."),
+        None => (BrainMode::Disabled, "Local settings folder unavailable."),
+    })
+}
+
+fn load_preference(path: &Path) -> io::Result<BrainMode> {
     let value = match fs::read_to_string(path) {
         Ok(value) => value,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BrainMode::Disabled),
@@ -192,6 +206,8 @@ mod tests {
         for mode in MODES {
             save_preference(&path, mode).unwrap();
             assert_eq!(load_preference(&path).unwrap(), mode);
+            assert_eq!(preference_on_open(true, Some(&path)), None);
+            assert_eq!(preference_on_open(false, Some(&path)), Some((mode, "")));
         }
         fs::write(&path, "unrecognized").unwrap();
         assert_eq!(

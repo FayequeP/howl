@@ -25,7 +25,7 @@ use windows::{
     },
     core::{Error, PCWSTR, Result, w},
 };
-use zipline::{actions::contract::Operation, brain::contract::BrainMode};
+use zipline::actions::contract::Operation;
 
 const CLASS: PCWSTR = w!("ZiplineTrayWindow");
 const TRAY_CALLBACK: u32 = WM_APP + 1;
@@ -377,10 +377,12 @@ impl App {
 
     unsafe fn open_settings(&self) {
         unsafe {
-            let (mode, status) = match self.preference_path.as_deref().map(shell::load_preference) {
-                Some(Ok(mode)) => (mode, ""),
-                Some(Err(_)) => (BrainMode::Disabled, "Could not read preference. Using Off."),
-                None => (BrainMode::Disabled, "Local settings folder unavailable."),
+            let Some((mode, status)) = shell::preference_on_open(
+                IsWindowVisible(self.settings).as_bool(),
+                self.preference_path.as_deref(),
+            ) else {
+                let _ = SetForegroundWindow(self.settings);
+                return;
             };
             let selected = MODES.iter().position(|&choice| choice == mode).unwrap_or(0);
             SendMessageW(self.provider, CB_SETCURSEL, Some(WPARAM(selected)), None);
