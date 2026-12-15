@@ -501,12 +501,10 @@ impl App {
                         } else if matches!(self.voice_status, Status::Done | Status::NeedsInput) {
                             self.pending_clarification = None;
                         }
-                        if let (Some(detail), Some(target), Some(transcript)) =
-                            (update.confirmation, update.target, update.transcript)
-                        {
+                        if let (Some(detail), Some(target)) = (update.confirmation, update.target) {
                             self.render_voice_status();
                             if unsafe { confirm(self.command, &target.title, &detail) } {
-                                self.spawn_approved(target, transcript, update.pending);
+                                self.spawn_approved(target, detail);
                             } else {
                                 let canceled = format!("Canceled \"{}\".", detail.target);
                                 unsafe { set_text(self.result, &canceled) };
@@ -539,12 +537,7 @@ impl App {
         let _ = unsafe { SetTimer(Some(self.command), VOICE_TIMER, seconds as u32 * 1000, None) };
     }
 
-    fn spawn_approved(
-        &mut self,
-        target: TargetWindow,
-        transcript: String,
-        pending: Option<PendingClarification>,
-    ) {
+    fn spawn_approved(&mut self, target: TargetWindow, confirmed: ConfirmationDetail) {
         if self.approved_rx.is_some() {
             return;
         }
@@ -553,7 +546,7 @@ impl App {
         let notify = self.command.0 as isize;
         self.approved_rx = Some(rx);
         thread::spawn(move || {
-            let result = live::run_on_window(&target, &transcript, true, pending.as_ref(), true);
+            let result = live::run_approved(&target, &confirmed);
             let _ = tx.send(ApprovedReply { target, result });
             unsafe {
                 let _ = PostMessageW(
@@ -577,6 +570,21 @@ impl App {
             self.pending_clarification = Some((reply.target.hwnd, clarification));
         } else {
             self.pending_clarification = None;
+        }
+        if let Some(next_detail) = reply.result.confirmation {
+            unsafe { set_text(self.result, &reply.result.message) };
+            self.voice_hint_detail = Some(reply.result.message);
+            self.render_voice_status();
+            if unsafe { confirm(self.command, &reply.target.title, &next_detail) } {
+                self.spawn_approved(reply.target, next_detail);
+            } else {
+                let canceled = format!("Canceled \"{}\".", next_detail.target);
+                unsafe { set_text(self.result, &canceled) };
+                self.voice_hint_detail = Some(canceled);
+                self.render_voice_status();
+                self.schedule_hide(4);
+            }
+            return;
         }
         unsafe { set_text(self.result, &reply.result.message) };
         self.voice_hint_detail = Some(reply.result.message);
