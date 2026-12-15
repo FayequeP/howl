@@ -1,7 +1,11 @@
-# Windows OCR fallback
+# Windows OCR adapter
 
-On Windows, instantiate `WindowsOcr` and call `OcrReader::read_region` when UI
-Automation cannot read the changed area. Supply a rectangle in physical
+This is an adapter only. Nothing in Zipline detects a changed region or falls
+back to OCR by itself: the only caller is the manual `zipline ocr <x> <y> <w> <h>`
+subcommand. The live test below is `#[ignore]` and runs in no CI job.
+
+On Windows, instantiate `WindowsOcr` and call `OcrReader::read_region` with
+the rectangle to read. Supply a rectangle in physical
 virtual-desktop pixels; text line rectangles use the same coordinates. Empty
 or entirely off-screen regions return no lines. Regions across monitors are
 clipped to each monitor and read separately.

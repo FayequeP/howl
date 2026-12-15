@@ -1,7 +1,6 @@
-param(
-    [switch]$AllowUnavailable,
-    [string]$ReportPath = "$PSScriptRoot/../../target/voice-harness.json"
-)
+# There is no skip mode: this either captures audio through Zipline's microphone or fails.
+# probe.ps1 reports whether a machine can do that.
+param([string]$ReportPath = "$PSScriptRoot/../../target/voice-harness.json")
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -77,13 +76,7 @@ Push-Location -LiteralPath $repo
 try {
     Import-VoiceAudioDevices $cache
     $cable = Get-VoiceCable
-    if (!$cable) {
-        $reason = 'The unique active VB-CABLE playback and recording endpoints are not available.'
-        if (!$AllowUnavailable) { throw $reason }
-        Write-Warning $reason
-        Write-StatusReport 'skipped' $reason
-        return
-    }
+    if (!$cable) { throw 'The unique active VB-CABLE playback and recording endpoints are not available.' }
     $null = Get-Command ffmpeg, ffprobe
     Get-PinnedFile 'https://github.com/alphacep/vosk-api/releases/download/v0.3.45/vosk-win64-0.3.45.zip' "$cache/vosk.zip" 'f1dcc9cca460630f81ea8f71794f69c80bed6556d2a4e6237b5785e1d2dff34b'
     Get-PinnedFile 'https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip' "$cache/model.zip" '30f26242c4eb449f948e42cb302dd7a686cb29a3423a8367f99ff41780942498'
@@ -154,16 +147,6 @@ try {
             throw 'Windows did not select VB-CABLE as the default capture and playback endpoints.'
         }
         Write-Host "Default mic: $($cable.Mic.Name); default playback: $($cable.Speaker.Name)"
-        if ($AllowUnavailable) {
-            $openStatus = Get-DefaultWaveInputOpenStatus
-            if ($openStatus -in 1, 2, 3, 4, 6, 32) {
-                $reason = "The default VB-CABLE recording endpoint is present but unavailable to WinMM (waveInOpen MMRESULT $openStatus)."
-                Write-Warning $reason
-                Write-StatusReport 'skipped' $reason
-                return
-            }
-            if ($openStatus -ne 0) { throw "Unexpected WinMM input probe result: $openStatus" }
-        }
         & cargo @test default_microphone_voice_tasks -- --ignored --nocapture
         if ($LASTEXITCODE -ne 0) { throw "Live voice harness exited with code $LASTEXITCODE" }
     } finally {

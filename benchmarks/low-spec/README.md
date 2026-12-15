@@ -1,4 +1,21 @@
-# Windows low-spec benchmark
+# Windows memory-capped measurements
+
+Read this first:
+
+- This is not a low-spec PC. Every number here comes from an 8-CPU, 32 GiB
+  Windows Server VM. The "4 GiB" figure is a commit cap on Zipline's own
+  process tree, which the processes never approach; Windows and the other apps
+  are outside it. Nothing has been measured on a 4 GB machine.
+- Most rows in the installer table used a typed CLI mode that has since been
+  removed, with installers built from commits that predate the current
+  confirmation policy. They are kept as a historical record and cannot be
+  reproduced from `main`.
+- The adapter rows call the Windows adapter directly, below command parsing
+  and confirmation. They are not timings of the tray or the voice CLI.
+- The voice replay rows use real speech recognition joined to a simulated
+  button, and the full-clip rows fail the latency gates.
+
+## Reproduce the adapter and voice rows
 
 Run this on an idle, unlocked Windows desktop with 64-bit Python 3.11+. See
 [the installer recipe](../../packaging/README.md) to build and smoke-test the
@@ -62,8 +79,8 @@ python -B "$bench\job_probe.py" --timeout 120 --cwd $out -- $exe release-gates -
 
 The measured PCM contained 24,480 samples, with speech ending at 11,512
 and simulated release at 13,912 (150 ms later). Re-mark the end of speech for
-a separately generated clip. On main, which has no release flag, use the
-same PCM trimmed to 13,912 samples for the short-tail comparison. The EOF
+a separately generated clip. On the baseline `2918bd8`, which has no release flag, use
+the same PCM trimmed to 13,912 samples for the short-tail comparison. The EOF
 benchmark can exit nonzero on its latency gates; keep its JSON.
 
 ## Test boundary
@@ -82,7 +99,9 @@ it does not measure physical microphone or keyboard latency.
 
 Before is the locally built main installer at `2918bd8`. After is the
 locally built patched installer at `0ebf699`, also based on pre-approval
-main. Latencies are measured from process start to
+main. `0ebf699` was never merged and is on no branch; the change landed on
+`main` in a different form as `fb84408`, so the "after" build cannot be
+checked out from a branch. Latencies are measured from process start to
 the ready marker (startup, UIA inspect, voice-ready) or exit (actions, OCR,
 Chrome). Each desktop action ran 10 times; tray and voice-ready ran 3 times.
 The p50/p95 use nearest rank. Memory is the **largest** observed peak, not
