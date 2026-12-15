@@ -29,7 +29,9 @@ New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 
 Add-Type -TypeDefinition @'
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Text;
 
 public static class InstallerProbe {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -41,26 +43,33 @@ public static class InstallerProbe {
     [DllImport("advapi32.dll")]
     static extern void CredFree(IntPtr buffer);
 
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    struct NOTIFYICONDATAW {
-        public int cbSize;
-        public IntPtr hWnd;
-        public uint uID;
-        public uint uFlags;
-        public uint uCallbackMessage;
-        public IntPtr hIcon;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string szTip;
-        public uint dwState;
-        public uint dwStateMask;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string szInfo;
-        public uint uVersion;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string szInfoTitle;
-        public uint dwInfoFlags;
-        public Guid guidItem;
-        public IntPtr hBalloonIcon;
+    delegate bool EnumWindowsProc(IntPtr window, IntPtr parameter);
+    [DllImport("user32.dll")]
+    static extern bool EnumWindows(EnumWindowsProc callback, IntPtr parameter);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern int GetClassNameW(IntPtr window, StringBuilder name, int size);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern int GetWindowTextW(IntPtr window, StringBuilder text, int size);
+    [DllImport("user32.dll")]
+    static extern bool IsWindowVisible(IntPtr window);
+
+    // Top-level windows of a process as "class|title|visible".
+    public static string[] Windows(int processId) {
+        var found = new List<string>();
+        EnumWindows((window, parameter) => {
+            uint owner;
+            GetWindowThreadProcessId(window, out owner);
+            if (owner == processId) {
+                var name = new StringBuilder(256);
+                var text = new StringBuilder(256);
+                GetClassNameW(window, name, name.Capacity);
+                GetWindowTextW(window, text, text.Capacity);
+                found.Add(name + "|" + text + "|" + IsWindowVisible(window));
+            }
+            return true;
+        }, IntPtr.Zero);
+        return found.ToArray();
     }
-    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-    static extern bool Shell_NotifyIconW(uint message, ref NOTIFYICONDATAW data);
 
     public static IntPtr Window(string className, int processId) {
         IntPtr window = IntPtr.Zero;
@@ -70,16 +79,6 @@ public static class InstallerProbe {
             if (owner == processId) return window;
         }
         return IntPtr.Zero;
-    }
-
-    // NIM_MODIFY with no flags changes nothing and succeeds only while the
-    // shell holds an icon for this window and id.
-    public static bool HasNotifyIcon(IntPtr window, uint id) {
-        var data = new NOTIFYICONDATAW();
-        data.cbSize = Marshal.SizeOf(typeof(NOTIFYICONDATAW));
-        data.hWnd = window;
-        data.uID = id;
-        return Shell_NotifyIconW(1, ref data);
     }
 
     public static bool HasCredential(string target) {
@@ -164,8 +163,14 @@ try {
     Assert (!$trayProcess.HasExited) "The tray app exited within $SettleSeconds s with code $($trayProcess.ExitCode)."
     $window = [InstallerProbe]::Window($product.TrayWindowClass, $trayProcess.Id)
     Assert ($window -ne [IntPtr]::Zero) "The tray app is running but its $($product.TrayWindowClass) window does not exist."
-    Assert ([InstallerProbe]::HasNotifyIcon($window, 1)) 'The tray app is running but has no notification area icon.'
-    Write-Host "Tray app running after $SettleSeconds s (process $($trayProcess.Id)) with its window and notification icon."
+    $windows = [InstallerProbe]::Windows($trayProcess.Id)
+    Write-Host "Tray app windows (class|title|visible): $($windows -join '; ')"
+    # The tray shows an error box and stays open if it cannot add its icon.
+    Assert (@($windows -like '#32770|*').Count -eq 0) 'The tray app is showing an error dialog.'
+    # On first run it opens the setup wizard only after the icon was added.
+    Assert (@($windows -like "$($product.TrayWindowClass)|*|True").Count -gt 0) `
+        'The tray app did not open its first-run wizard, so its notification icon was not confirmed.'
+    Write-Host "Tray app running after $SettleSeconds s (process $($trayProcess.Id)) with its notification icon and first-run wizard."
 
     # Seed user data the way the app stores it, then uninstall while the tray runs.
     New-Item -ItemType Directory -Force -Path (Join-Path $dataDir 'voice\model') | Out-Null
