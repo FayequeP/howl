@@ -150,6 +150,13 @@ fn bring_to_front(window: HWND) {
         );
         thread::sleep(Duration::from_millis(20));
     }
+    while user_input_held() {
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "the Alt tap is processed"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]
