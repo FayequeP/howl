@@ -13,6 +13,58 @@ jobs:
       - run: rustup update stable --no-self-update
       - run: rustup default stable
       - run: rustup component add rustfmt clippy
+      - uses: Swatinem/rust-cache@c676846f29d98ff6b0106d3608c7ffd4048af17b # v2.9.0
+        with:
+          cache-bin: "false"
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+
+  windows-tasks:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update
+      - run: rustup default stable
+      - name: Run live Windows tasks
+        run: |
+          cargo test --locked --test windows_tasks -- --ignored --test-threads=1 --nocapture 2>&1 |
+            Tee-Object -FilePath windows-tasks.log
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-tasks-log
+          path: windows-tasks.log
+          if-no-files-found: error
+
+  windows-installer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update
+      - run: rustup default stable
+      - run: cargo build --release --locked --bin zipline
+      - name: Build unsigned installer
+        shell: pwsh
+        run: |
+          $metadata = cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = ($metadata.packages | Where-Object name -eq 'zipline').version
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) {
+              choco install innosetup -y --no-progress
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          & $iscc "/DZiplineVersion=$version" packaging/zipline.iss
+      - name: Test install and uninstall
+        shell: pwsh
+        run: |
+          $installer = Get-Item target/installer/Zipline-*-windows-x64-setup.exe
+          ./packaging/test-installer.ps1 -Installer $installer.FullName
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zipline-windows-x64-installer
+          path: target/installer/Zipline-*-windows-x64-setup.exe
+          if-no-files-found: error

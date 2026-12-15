@@ -520,6 +520,7 @@ dependencies = [
  "serde_json",
  "ureq",
  "windows",
+ "windows-core",
 ]
 
 [[package]]

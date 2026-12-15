@@ -1,0 +1,18 @@
+#![deny(unsafe_code)]
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
+#[cfg(any(windows, test))]
+mod shell;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod windows;
+
+#[cfg(windows)]
+fn main() {
+    windows::run();
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("Zipline's tray app requires Windows.");
+}
