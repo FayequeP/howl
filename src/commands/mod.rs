@@ -1,4 +1,6 @@
 pub mod contract;
+pub mod ranker;
+pub mod speech;
 
 use crate::{
     actions::contract::{Action, Operation},
@@ -30,41 +32,51 @@ const SENTENCE_END: [char; 3] = ['.', '!', '?'];
 
 impl CommandResolver for Grammar {
     fn resolve(&self, command: &str, snapshot: &Snapshot) -> Resolution {
-        if snapshot.quality == TreeQuality::Unavailable {
-            return Resolution::Unmatched;
-        }
-        let command = trim_command(command);
-        let Some((verb, rest)) = split_verb(command) else {
-            return Resolution::Unmatched;
-        };
-        let verb = verb.to_ascii_lowercase();
-        let verb = verb.as_str();
+        resolve(command, snapshot, false)
+    }
+}
 
-        if INVOKE_VERBS.contains(&verb) {
-            return pick(snapshot, rest, &[Role::Button, Role::Other], |_| {
-                Operation::Invoke
-            });
+fn resolve(command: &str, snapshot: &Snapshot, fuzzy: bool) -> Resolution {
+    if snapshot.quality == TreeQuality::Unavailable {
+        return Resolution::Unmatched;
+    }
+    let targets = Targets { snapshot, fuzzy };
+    let command = trim_command(command);
+    let Some((verb, rest)) = split_verb(command) else {
+        return Resolution::Unmatched;
+    };
+    let verb = verb.to_ascii_lowercase();
+    let verb = verb.as_str();
+
+    if let Some((operation, roles)) = named_action(verb) {
+        return targets.pick(rest, roles, |_| operation);
+    }
+    if TYPE_VERBS.contains(&verb) {
+        return resolve_type(targets, rest);
+    }
+    match verb {
+        "set" => one_of(
+            splits(rest, &[" to "])
+                .into_iter()
+                .map(|(field, text)| set_value(targets, field, text)),
+        ),
+        "clear" => set_value(targets, rest, ""),
+        "scroll" => resolve_scroll(targets, rest),
+        _ if rest.is_empty() && BARE_BUTTONS.contains(&verb) => {
+            targets.pick(verb, &[Role::Button], |_| Operation::Invoke)
         }
-        if TYPE_VERBS.contains(&verb) {
-            return resolve_type(snapshot, rest);
+        _ => Resolution::Unmatched,
+    }
+}
+
+fn named_action(verb: &str) -> Option<(Operation, &'static [Role])> {
+    match verb {
+        _ if INVOKE_VERBS.contains(&verb) => {
+            Some((Operation::Invoke, &[Role::Button, Role::Other]))
         }
-        match verb {
-            "set" => one_of(
-                splits(rest, &[" to "])
-                    .into_iter()
-                    .map(|(field, text)| set_value(snapshot, field, text)),
-            ),
-            "clear" => set_value(snapshot, rest, ""),
-            "toggle" => pick(snapshot, rest, &[Role::Checkbox], |_| Operation::Toggle),
-            "select" => pick(snapshot, rest, &[Role::Other, Role::Button], |_| {
-                Operation::Select
-            }),
-            "scroll" => resolve_scroll(snapshot, rest),
-            _ if rest.is_empty() && BARE_BUTTONS.contains(&verb) => {
-                pick(snapshot, verb, &[Role::Button], |_| Operation::Invoke)
-            }
-            _ => Resolution::Unmatched,
-        }
+        "toggle" => Some((Operation::Toggle, &[Role::Checkbox])),
+        "select" => Some((Operation::Select, &[Role::Other, Role::Button])),
+        _ => None,
     }
 }
 
@@ -179,6 +191,10 @@ fn trim_command(command: &str) -> &str {
     for prefix in ["please ", "zipline "] {
         if let Some(rest) = strip_prefix_ci(command, prefix) {
             command = rest.trim_start();
+        } else if let Some(rest) =
+            strip_prefix_ci(command, prefix.trim_end()).and_then(|rest| rest.strip_prefix(','))
+        {
+            command = rest.trim_start();
         }
     }
     command
@@ -287,20 +303,16 @@ fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
 
 /// Find the single element named `target`, trying roles in order of preference.
 /// A tier with several matches is ambiguous; never fall through past it.
-fn find<'s>(
-    snapshot: &'s Snapshot,
-    target: &str,
-    roles: &[Role],
-) -> Result<&'s Element, Resolution> {
+fn find<'s>(targets: Targets<'s>, target: &str, roles: &[Role]) -> Result<&'s Element, Resolution> {
     let target = target.trim().trim_end_matches(SENTENCE_END);
-    let mut targets = vec![normalize_name(unquote(target))];
+    let mut names = vec![normalize_name(unquote(target))];
     let stripped = normalize_name(strip_target(target));
-    if !targets.contains(&stripped) {
-        targets.push(stripped);
+    if !names.contains(&stripped) {
+        names.push(stripped);
     }
-    for target in targets.iter().filter(|target| !target.is_empty()) {
+    for target in names.iter().filter(|target| !target.is_empty()) {
         for role in roles {
-            let mut matches = snapshot.elements.iter().filter(|element| {
+            let mut matches = targets.snapshot.elements.iter().filter(|element| {
                 element.role == *role && normalize_name(&element.name) == *target
             });
             if let Some(element) = matches.next() {
@@ -310,6 +322,9 @@ fn find<'s>(
                 };
             }
         }
+    }
+    if targets.fuzzy {
+        return speech::fuzzy_target(targets.snapshot, &names, roles);
     }
     Err(Resolution::Unmatched)
 }
@@ -324,37 +339,63 @@ fn propose(element: &Element, operation: Operation) -> Resolution {
     })
 }
 
-fn pick(
-    snapshot: &Snapshot,
-    target: &str,
-    roles: &[Role],
-    operation: impl FnOnce(&Element) -> Operation,
-) -> Resolution {
-    match find(snapshot, target, roles) {
-        Ok(element) => propose(element, operation(element)),
-        Err(resolution) => resolution,
+#[derive(Clone, Copy)]
+struct Targets<'s> {
+    snapshot: &'s Snapshot,
+    fuzzy: bool,
+}
+
+impl Targets<'_> {
+    fn pick(
+        self,
+        target: &str,
+        roles: &[Role],
+        operation: impl FnOnce(&Element) -> Operation,
+    ) -> Resolution {
+        match find(self, target, roles) {
+            Ok(element) => propose(element, operation(element)),
+            Err(resolution) => resolution,
+        }
     }
 }
 
-fn set_value(snapshot: &Snapshot, field: &str, text: &str) -> Resolution {
-    pick(snapshot, field, &[Role::Edit], |_| {
+fn set_value(targets: Targets<'_>, field: &str, text: &str) -> Resolution {
+    targets.pick(field, &[Role::Edit], |_| {
         Operation::SetValue(unquote(text).to_string())
     })
 }
 
-fn resolve_type(snapshot: &Snapshot, rest: &str) -> Resolution {
-    let destinations = splits(rest, &[" into ", " in "]);
+fn resolve_type(targets: Targets<'_>, rest: &str) -> Resolution {
+    let mut destinations = splits(rest, &[" into ", " in "]);
     if !destinations.is_empty() {
-        return one_of(
-            destinations
-                .into_iter()
-                .map(|(text, field)| set_value(snapshot, field, text)),
-        );
+        if targets.fuzzy {
+            for (_, field) in &mut destinations {
+                *field = speech::trim_politeness(field);
+            }
+        }
+        let resolve_destinations = |targets| {
+            one_of(
+                destinations
+                    .iter()
+                    .map(|(text, field)| set_value(targets, field, text)),
+            )
+        };
+        if targets.fuzzy {
+            let exact = resolve_destinations(Targets {
+                fuzzy: false,
+                ..targets
+            });
+            if exact != Resolution::Unmatched {
+                return exact;
+            }
+        }
+        return resolve_destinations(targets);
     }
     if rest.is_empty() {
         return Resolution::Unmatched;
     }
-    let mut edits = snapshot
+    let mut edits = targets
+        .snapshot
         .elements
         .iter()
         .filter(|element| element.role == Role::Edit);
@@ -365,34 +406,44 @@ fn resolve_type(snapshot: &Snapshot, rest: &str) -> Resolution {
     }
 }
 
-fn resolve_scroll(snapshot: &Snapshot, rest: &str) -> Resolution {
+fn resolve_scroll(targets: Targets<'_>, rest: &str) -> Resolution {
     one_of(
         splits(rest, &[" in ", " on "])
             .into_iter()
-            .filter_map(|(motion, target)| Some((scroll_lines(motion)?, target)))
+            .filter_map(|(motion, target)| Some((scroll_lines(motion, targets.fuzzy)?, target)))
             .map(|(lines, target)| {
-                pick(snapshot, target, &[Role::Other, Role::Edit], |_| {
-                    Operation::Scroll { lines }
+                targets.pick(target, &[Role::Other, Role::Edit], |_| Operation::Scroll {
+                    lines,
                 })
             }),
     )
 }
 
 /// `down|up [<n> [line|lines]]` as signed lines.
-fn scroll_lines(motion: &str) -> Option<i32> {
-    let mut words = motion.split_whitespace().map(str::to_ascii_lowercase);
-    let sign = match words.next().as_deref() {
+fn scroll_lines(motion: &str, spoken: bool) -> Option<i32> {
+    let motion = motion.to_ascii_lowercase();
+    let mut words = motion.split_whitespace();
+    let sign = match words.next() {
         Some("down") => 1,
         Some("up") => -1,
         _ => return None,
     };
-    let lines = match words.next() {
-        None => DEFAULT_SCROLL_LINES,
-        Some(count) => count
-            .parse::<i32>()
-            .ok()
-            .filter(|count| (1..=1000).contains(count))?,
-    };
-    (matches!(words.next().as_deref(), None | Some("line" | "lines")) && words.next().is_none())
-        .then_some(sign * lines)
+    let mut count: Vec<_> = words.collect();
+    if count.is_empty() {
+        return Some(sign * DEFAULT_SCROLL_LINES);
+    }
+    if matches!(count.last(), Some(&("line" | "lines"))) {
+        count.pop();
+    }
+    let lines = match count.as_slice() {
+        [count] => count.parse::<i32>().ok(),
+        _ => None,
+    }
+    .or_else(|| {
+        spoken
+            .then(|| speech::number_words(&count.join(" ")))
+            .flatten()
+    })
+    .filter(|count| (1..=1000).contains(count))?;
+    Some(sign * lines)
 }

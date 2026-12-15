@@ -39,9 +39,25 @@ pub enum RunMode {
         height: u32,
     },
     Voice {
+        backend: VoiceBackend,
         dll: PathBuf,
         model: PathBuf,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceBackend {
+    Vosk,
+    Zipformer,
+}
+
+impl VoiceBackend {
+    pub(super) fn flag(self) -> &'static str {
+        match self {
+            Self::Vosk => "--voice",
+            Self::Zipformer => "--voice-sherpa",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -81,6 +97,7 @@ Usage:
   zipline [OPTIONS]                     Start interactive command prompt
   zipline [OPTIONS] <command...>        Run one command and exit
   zipline [OPTIONS] --voice <dll> <dir> Listen once with offline Vosk voice input (Windows)
+  zipline [OPTIONS] --voice-sherpa <dll> <dir> Listen once with offline sherpa-onnx (Windows)
   zipline ocr <x> <y> <w> <h>           Read desktop text in a physical-pixel rectangle
 
 Target options:
@@ -139,7 +156,7 @@ where
     let mut allow_foreground = false;
     let mut brain_spec: Option<String> = None;
     let mut brain_addr: Option<SocketAddr> = None;
-    let mut voice: Option<(PathBuf, PathBuf)> = None;
+    let mut voice = None;
     let mut positional: Vec<String> = Vec::new();
     let mut after_double_dash = false;
 
@@ -226,14 +243,27 @@ where
                     .map_err(|_| format!("invalid --brain-addr (expected HOST:PORT): {value}"))?;
                 brain_addr = Some(addr);
             }
-            "--voice" => {
+            "--voice" | "--voice-sherpa" => {
+                let backend = if arg == "--voice" {
+                    VoiceBackend::Vosk
+                } else {
+                    VoiceBackend::Zipformer
+                };
                 if i + 2 >= items.len() {
-                    return Err("usage: zipline --voice <libvosk.dll> <model-directory>".into());
+                    return Err(match backend {
+                        VoiceBackend::Vosk => {
+                            "usage: zipline --voice <libvosk.dll> <model-directory>"
+                        }
+                        VoiceBackend::Zipformer => {
+                            "expected a runtime DLL and a model directory for --voice-sherpa (see --help); use the typed command bar or run `zipline click save` without voice"
+                        }
+                    }
+                    .into());
                 }
                 let dll = PathBuf::from(&items[i + 1]);
                 let model = PathBuf::from(&items[i + 2]);
                 i += 3;
-                voice = Some((dll, model));
+                voice = Some((backend, dll, model));
             }
             other if other.starts_with('-') && !is_negative_integer(other) => {
                 return Err(format!("unknown flag: {other} (use --help for usage)"));
@@ -287,11 +317,18 @@ where
         }
     };
 
-    let mode = if let Some((dll, model)) = voice {
+    let mode = if let Some((backend, dll, model)) = voice {
         if !positional.is_empty() {
-            return Err("cannot combine --voice with a text command".into());
+            return Err(format!(
+                "cannot combine {} with a text command",
+                backend.flag()
+            ));
         }
-        RunMode::Voice { dll, model }
+        RunMode::Voice {
+            backend,
+            dll,
+            model,
+        }
     } else if positional.is_empty() {
         RunMode::Interactive
     } else if positional[0].eq_ignore_ascii_case("ocr") && positional.len() == 5 {
