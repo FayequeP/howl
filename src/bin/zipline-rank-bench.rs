@@ -9,7 +9,7 @@ use zipline::{
     commands::{
         Grammar,
         contract::{CommandResolver, Resolution},
-        ranker::LayaResolver,
+        ranker::{LayaError, LayaResolver},
     },
     uia::contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
 };
@@ -137,18 +137,24 @@ fn selected(result: Resolution) -> Option<u64> {
     }
 }
 
-fn evaluate(name: &str, resolver: &dyn CommandResolver, cases: &[Scenario], iterations: usize) {
+fn evaluate(
+    name: &str,
+    resolve: impl Fn(&str, &Snapshot) -> Result<Resolution, LayaError>,
+    cases: &[Scenario],
+    iterations: usize,
+) -> Result<(), (&'static str, LayaError)> {
     let mut correct = 0;
     let mut picks = 0;
     let mut correct_picks = 0;
     let mut false_accepts = 0;
     let mut times = Vec::new();
     let mut fallback_times = Vec::new();
+    let mut misses = Vec::new();
     for trial in 0..iterations {
         for case in cases {
             let start = Instant::now();
-            let result =
-                black_box(resolver.resolve(black_box(case.command), black_box(&case.snapshot)));
+            let result = black_box(resolve(black_box(case.command), black_box(&case.snapshot)))
+                .map_err(|error| (case.command, error))?;
             let elapsed = start.elapsed().as_secs_f64() * 1_000.0;
             times.push(elapsed);
             if !case.exact {
@@ -160,20 +166,21 @@ fn evaluate(name: &str, resolver: &dyn CommandResolver, cases: &[Scenario], iter
             correct_picks += usize::from(predicted.is_some() && predicted == case.expected);
             false_accepts += usize::from(predicted.is_some() && case.expected.is_none());
             if trial == 0 && predicted != case.expected {
-                println!(
-                    "{name} miss: {:?}: expected {:?}, got {:?}",
-                    case.command, case.expected, predicted
-                );
+                misses.push((case.command, case.expected, predicted));
             }
         }
     }
     let total = times.len();
     let negatives = cases.iter().filter(|case| case.expected.is_none()).count() * iterations;
+    for (command, expected, predicted) in misses {
+        println!("{name} miss: {command:?}: expected {expected:?}, got {predicted:?}");
+    }
     println!(
         "{name}: accuracy {correct}/{total}; selective accuracy {correct_picks}/{picks}; coverage {picks}/{total}; false accepts {false_accepts}/{negatives}"
     );
     print_latency("all", &mut times);
     print_latency("grammar miss", &mut fallback_times);
+    Ok(())
 }
 
 fn print_latency(group: &str, samples: &mut [f64]) {
@@ -210,13 +217,38 @@ fn main() -> ExitCode {
     );
     let first = cases.iter().find(|case| !case.exact).unwrap();
     let start = Instant::now();
-    let first_result = black_box(resolver.resolve(first.command, &first.snapshot));
+    let first_result = match black_box(resolver.try_resolve(first.command, &first.snapshot)) {
+        Ok(result) => result,
+        Err(error) => return model_failure(first.command, error),
+    };
     println!(
         "First Laya-path call (excluded from percentiles): {:.3} ms, target {:?}",
         start.elapsed().as_secs_f64() * 1_000.0,
         selected(first_result)
     );
-    evaluate("grammar", &Grammar, &cases, iterations);
-    evaluate("grammar + Laya", &resolver, &cases, iterations);
+    evaluate(
+        "grammar",
+        |command, snapshot| Ok(Grammar.resolve(command, snapshot)),
+        &cases,
+        iterations,
+    )
+    .expect("the grammar resolver is infallible");
+    if let Err((command, error)) = evaluate(
+        "grammar + Laya",
+        |command, snapshot| resolver.try_resolve(command, snapshot),
+        &cases,
+        iterations,
+    ) {
+        return model_failure(command, error);
+    }
     ExitCode::SUCCESS
+}
+
+fn model_failure(command: &str, error: LayaError) -> ExitCode {
+    let reason = match error {
+        LayaError::RequestFailed => "request to local Ollama failed",
+        LayaError::InvalidResponse => "local Ollama returned an invalid model response",
+    };
+    eprintln!("Laya benchmark failed for {command:?}: {reason}");
+    ExitCode::FAILURE
 }

@@ -24,6 +24,12 @@ const NONE: &str = "none";
 const MIN_PROBABILITY: f64 = 0.75;
 const MIN_MARGIN: f64 = 0.55;
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum LayaError {
+    RequestFailed,
+    InvalidResponse,
+}
+
 /// Opt-in resolver for a locally installed Ollama Laya decision model.
 /// Exact matches and ambiguities still use the deterministic grammar.
 pub struct LayaResolver {
@@ -46,7 +52,7 @@ impl LayaResolver {
         Some(Self { address, agent })
     }
 
-    fn choose(&self, target: &str, candidates: &[&Element]) -> Option<usize> {
+    fn choose(&self, target: &str, candidates: &[&Element]) -> Result<Option<usize>, LayaError> {
         let keys: Vec<_> = (0..candidates.len())
             .map(|i| format!("target_{i}"))
             .collect();
@@ -78,20 +84,26 @@ impl LayaResolver {
             .post(format!("http://{}/v1/systemone", self.address))
             .header("content-type", "application/json")
             .send(payload.to_string().as_bytes())
-            .ok()?;
+            .map_err(|_| LayaError::RequestFailed)?;
         if response.status() != 200 {
-            return None;
+            return Err(LayaError::RequestFailed);
         }
         let bytes = response
             .body_mut()
             .with_config()
             .limit(32 * 1024)
             .read_to_vec()
-            .ok()?;
-        let response: ModelResponse = serde_json::from_slice(&bytes).ok()?;
-        let answer = response.answers.get("target")?;
-        let index = keys.iter().position(|key| *key == answer.choice)?;
-        let probability = *answer.probabilities.get(&answer.choice)?;
+            .map_err(|_| LayaError::RequestFailed)?;
+        let response: ModelResponse =
+            serde_json::from_slice(&bytes).map_err(|_| LayaError::InvalidResponse)?;
+        let answer = response
+            .answers
+            .get("target")
+            .ok_or(LayaError::InvalidResponse)?;
+        let probability = *answer
+            .probabilities
+            .get(&answer.choice)
+            .ok_or(LayaError::InvalidResponse)?;
         if answer.probabilities.len() != criteria.len()
             || !criteria.keys().all(|key| {
                 answer
@@ -100,32 +112,35 @@ impl LayaResolver {
                     .is_some_and(|p| (0.0..=1.0).contains(p))
             })
             || (answer.probabilities.values().sum::<f64>() - 1.0).abs() > 0.01
+        {
+            return Err(LayaError::InvalidResponse);
+        }
+        if answer.choice == NONE
             || probability < MIN_PROBABILITY
             || answer
                 .probabilities
                 .iter()
                 .any(|(key, p)| key != &answer.choice && probability - p < MIN_MARGIN)
         {
-            return None;
+            return Ok(None);
         }
-        Some(index)
+        Ok(keys.iter().position(|key| *key == answer.choice))
     }
-}
 
-impl CommandResolver for LayaResolver {
-    fn resolve(&self, command: &str, snapshot: &Snapshot) -> Resolution {
+    /// Resolves a command while distinguishing model failures from abstention.
+    pub fn try_resolve(&self, command: &str, snapshot: &Snapshot) -> Result<Resolution, LayaError> {
         let exact = Grammar.resolve(command, snapshot);
         if exact != Resolution::Unmatched || snapshot.quality != TreeQuality::Usable {
-            return exact;
+            return Ok(exact);
         }
         let Some((verb, target)) = split_verb(trim_command(command)) else {
-            return exact;
+            return Ok(exact);
         };
         let Some((operation, roles)) = named_action(&verb.to_ascii_lowercase()) else {
-            return exact;
+            return Ok(exact);
         };
         if target.len() > MAX_TEXT_BYTES || normalize_name(target).is_empty() {
-            return exact;
+            return Ok(exact);
         }
         let mut candidates = Vec::new();
         for element in &snapshot.elements {
@@ -136,27 +151,27 @@ impl CommandResolver for LayaResolver {
                 || element.name.len() > MAX_TEXT_BYTES
                 || candidates.len() == MAX_CANDIDATES
             {
-                return exact;
+                return Ok(exact);
             }
             candidates.push(element);
         }
         if candidates.is_empty() {
-            return exact;
+            return Ok(exact);
         }
-        let Some(index) = self.choose(target, &candidates) else {
-            return exact;
+        let Some(index) = self.choose(target, &candidates)? else {
+            return Ok(exact);
         };
         let selected = candidates[index];
         let name = normalize_name(&selected.name);
         if !corroborates(target, &name) {
-            return exact;
+            return Ok(exact);
         }
         if candidates
             .iter()
             .enumerate()
             .any(|(i, element)| i != index && normalize_name(&element.name) == name)
         {
-            return Resolution::Ambiguous;
+            return Ok(Resolution::Ambiguous);
         }
         let mut result = propose(selected, operation);
         if let Resolution::Action(proposal) = &mut result
@@ -164,7 +179,14 @@ impl CommandResolver for LayaResolver {
         {
             proposal.impact = Impact::Unknown;
         }
-        result
+        Ok(result)
+    }
+}
+
+impl CommandResolver for LayaResolver {
+    fn resolve(&self, command: &str, snapshot: &Snapshot) -> Resolution {
+        self.try_resolve(command, snapshot)
+            .unwrap_or(Resolution::Unmatched)
     }
 }
 
