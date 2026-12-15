@@ -2,12 +2,9 @@
 
 use std::{
     cell::RefCell,
-    env,
-    ffi::OsString,
-    fs, io,
+    env, fs, io,
     io::{BufRead, BufReader, Write},
     net::{Ipv4Addr, TcpListener},
-    os::windows::process::CommandExt,
     path::PathBuf,
     process::{Child, Command},
     sync::mpsc,
@@ -333,22 +330,7 @@ fn explorer_navigates_and_creates_a_folder() {
     fs::create_dir(&destination).expect("seed the navigation target");
     fs::write(destination.join("Destination marker"), "").expect("seed the navigation marker");
     let destination_name = destination.file_name().unwrap().to_str().unwrap();
-    let mut args = OsString::from("/separate,\"");
-    args.push(&workspace.0);
-    args.push("\"");
-    // Explorer parses its own comma-delimited command line.
-    let _launcher = Launched(
-        system_app("explorer.exe")
-            .raw_arg(args)
-            .spawn()
-            .expect("launch Explorer"),
-    );
-    let window = window("Explorer opens the test workspace", || {
-        windows_with(
-            |title| title.rsplit('\\').next() == Some(root_name),
-            &["CabinetWClass"],
-        )
-    });
+    let window = open_explorer(&workspace);
     let mut adapters = native(&window);
     wait_for(
         &mut adapters.0,
@@ -368,6 +350,48 @@ fn explorer_navigates_and_creates_a_folder() {
     });
     keys(&window, &[], &[VK_RETURN]);
     println!("  verified Explorer created a folder inside the navigation target");
+}
+
+fn open_explorer(workspace: &Workspace) -> Window {
+    let output = system_app("System32/WindowsPowerShell/v1.0/powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            r#"
+$ErrorActionPreference = 'Stop'
+$path = (Get-Item -LiteralPath $env:ZIPLINE_EXPLORER_WORKSPACE).FullName
+$shell = New-Object -ComObject Shell.Application
+$shell.Explore($path)
+$deadline = [DateTime]::UtcNow.AddSeconds(20)
+do {
+    $locations = @()
+    foreach ($window in $shell.Windows()) {
+        $location = [Uri]$window.LocationURL
+        $locations += "$($window.Name): $location"
+        if ($location -and $location.IsAbsoluteUri -and $location.IsFile -and $location.LocalPath -eq $path) {
+            $window.HWND
+            exit 0
+        }
+    }
+    Start-Sleep -Milliseconds 100
+} while ([DateTime]::UtcNow -lt $deadline)
+throw "Explorer did not open '$path'; shell windows: $locations"
+"#,
+        ])
+        .env("ZIPLINE_EXPLORER_WORKSPACE", &workspace.0)
+        .output()
+        .expect("launch Explorer through the Windows shell");
+    assert!(
+        output.status.success(),
+        "Explorer launch failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let handle = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse::<isize>()
+        .expect("Explorer shell window handle");
+    Window(HWND(handle as _), true)
 }
 
 const FORM: &str = r#"<!doctype html><title>Zipline local form</title>
