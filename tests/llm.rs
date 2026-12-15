@@ -196,6 +196,37 @@ fn starts_the_server_streams_a_constrained_reply_and_stops() {
 }
 
 #[test]
+fn proxy_variables_never_route_the_local_model_through_a_proxy() {
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+    proxy.set_nonblocking(true).unwrap();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args([
+        "starts_the_server_streams_a_constrained_reply_and_stops",
+        "--exact",
+        "--test-threads=1",
+    ]);
+    for name in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
+        command.env(name, &proxy_url);
+    }
+    for name in ["NO_PROXY", "no_proxy"] {
+        command.env_remove(name);
+    }
+    let output = command.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(stdout.contains("1 passed"), "{stdout}");
+    assert!(proxy.accept().is_err(), "nothing may connect to the proxy");
+}
+
+#[test]
 fn dropping_the_model_stops_the_server() {
     let rig = Rig::new("drop").installed();
     let mut model = rig.model("ok");
@@ -203,6 +234,52 @@ fn dropping_the_model_stops_the_server() {
     let port = rig.ports()[0];
     drop(model);
     assert!(wait_until(|| !listening(port)));
+}
+
+/// Zipline killed or exiting without unwinding must not leave the server
+/// holding gigabytes of memory. The job object closes with the process.
+#[cfg(windows)]
+#[test]
+fn the_server_dies_with_a_zipline_that_exits_without_unwinding() {
+    let rig = Rig::new("orphan").installed();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "exiting_parent",
+            "--exact",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env("ZIPLINE_EXITING_PARENT_ROOT", &rig.root)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let ports = rig.ports();
+    assert_eq!(ports.len(), 1, "the parent started one server");
+    assert!(
+        wait_until(|| !listening(ports[0])),
+        "the server outlived its parent"
+    );
+}
+
+/// The parent for the test above: starts the local model, then exits the
+/// process without running any destructor.
+#[test]
+fn exiting_parent() {
+    let Some(root) = std::env::var_os("ZIPLINE_EXITING_PARENT_ROOT") else {
+        return;
+    };
+    let rig = Rig {
+        root: PathBuf::from(root),
+    };
+    let mut model = rig.model("ok");
+    model.start().unwrap();
+    let port = rig.ports()[0];
+    assert!(listening(port));
+    std::process::exit(0);
 }
 
 #[test]
