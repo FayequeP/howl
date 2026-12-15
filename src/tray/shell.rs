@@ -127,9 +127,26 @@ pub fn execute_command(
     events: &mut dyn UiEvents,
     actions: &mut dyn ActionExecutor,
     command: &str,
+    spoken: bool,
+    pending: Option<&PendingClarification>,
+    approved: Option<&ConfirmationDetail>,
+    timeout: Duration,
+) -> StepResult {
+    execute_command_in_window(
+        reader, events, actions, command, spoken, pending, approved, None, timeout,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_command_in_window(
+    reader: &mut dyn UiReader,
+    events: &mut dyn UiEvents,
+    actions: &mut dyn ActionExecutor,
+    command: &str,
     _spoken: bool,
     pending: Option<&PendingClarification>,
     approved: Option<&ConfirmationDetail>,
+    window_title: Option<&str>,
     timeout: Duration,
 ) -> StepResult {
     let trimmed = command.trim();
@@ -179,8 +196,15 @@ pub fn execute_command(
             if result.outcome == StepOutcome::Completed(Verification::Verified)
                 && !pending.remaining.trim().is_empty()
             {
-                let mut rest =
-                    execute_spoken(reader, events, actions, &pending.remaining, None, timeout);
+                let mut rest = execute_spoken(
+                    reader,
+                    events,
+                    actions,
+                    &pending.remaining,
+                    None,
+                    window_title,
+                    timeout,
+                );
                 rest.executed_any = true;
                 return rest;
             }
@@ -191,16 +215,38 @@ pub fn execute_command(
         }
     }
 
-    execute_spoken(reader, events, actions, trimmed, approved, timeout)
+    execute_spoken(
+        reader,
+        events,
+        actions,
+        trimmed,
+        approved,
+        window_title,
+        timeout,
+    )
 }
 
 /// Run a single previously confirmed sensitive action, then resume any remaining
 /// spoken clauses without carrying approval forward.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn execute_approved(
     reader: &mut dyn UiReader,
     events: &mut dyn UiEvents,
     actions: &mut dyn ActionExecutor,
     confirmed: &ConfirmationDetail,
+    timeout: Duration,
+) -> StepResult {
+    execute_approved_in_window(reader, events, actions, confirmed, None, timeout)
+}
+
+/// Run a single previously confirmed sensitive action with optional active window
+/// title context, then resume any remaining spoken clauses without carrying approval forward.
+pub fn execute_approved_in_window(
+    reader: &mut dyn UiReader,
+    events: &mut dyn UiEvents,
+    actions: &mut dyn ActionExecutor,
+    confirmed: &ConfirmationDetail,
+    window_title: Option<&str>,
     timeout: Duration,
 ) -> StepResult {
     let mut step = if let Some(pending) = &confirmed.clarification {
@@ -209,7 +255,7 @@ pub fn execute_approved(
             spoken: pending.spoken,
             remaining: String::new(),
         };
-        execute_command(
+        execute_command_in_window(
             reader,
             events,
             actions,
@@ -217,11 +263,15 @@ pub fn execute_approved(
             true,
             Some(&single_pending),
             Some(confirmed),
+            window_title,
             timeout,
         )
     } else {
         let snapshot = reader.snapshot();
-        let resolver = SpeechResolver::default();
+        let resolver = match window_title {
+            Some(title) => SpeechResolver::default().with_window_title(title),
+            None => SpeechResolver::default(),
+        };
         execute_clause(
             &snapshot,
             &resolver,
@@ -236,7 +286,15 @@ pub fn execute_approved(
     if step.outcome == StepOutcome::Completed(Verification::Verified)
         && !confirmed.remaining.trim().is_empty()
     {
-        let mut rest = execute_spoken(reader, events, actions, &confirmed.remaining, None, timeout);
+        let mut rest = execute_spoken(
+            reader,
+            events,
+            actions,
+            &confirmed.remaining,
+            None,
+            window_title,
+            timeout,
+        );
         rest.executed_any = true;
         return rest;
     }
@@ -252,9 +310,13 @@ fn execute_spoken(
     actions: &mut dyn ActionExecutor,
     transcript: &str,
     mut approved: Option<&ConfirmationDetail>,
+    window_title: Option<&str>,
     timeout: Duration,
 ) -> StepResult {
-    let resolver = SpeechResolver::default();
+    let resolver = match window_title {
+        Some(title) => SpeechResolver::default().with_window_title(title),
+        None => SpeechResolver::default(),
+    };
     let mut remaining = transcript.trim();
     let mut executed_any = false;
     let mut last = StepResult::simple(StepOutcome::Unmatched, "No speech captured.");
@@ -588,6 +650,75 @@ mod tests {
 
         let blocked = run_fixture(snap, "click run as administrator", None, Some(&detail));
         assert_eq!(blocked.outcome, StepOutcome::Blocked);
+    }
+
+    #[test]
+    fn tray_executes_spoken_edit_targeting_active_notepad_window_even_when_misheard() {
+        let snap = fixture_snapshot(&[(1, Role::Edit, "Text Editor"), (2, Role::Button, "File")]);
+        let mut reader = FixtureUi::new(snap.clone(), []);
+        let mut events = FixtureUi::new(snap.clone(), []);
+        let mut actions = FixtureExecutor::new(snap, events.event_sink());
+        let result = execute_command_in_window(
+            &mut reader,
+            &mut events,
+            &mut actions,
+            "type hello world inside the not bad",
+            true,
+            None,
+            None,
+            Some("Untitled - Notepad"),
+            Duration::from_millis(200),
+        );
+        assert_eq!(
+            result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+        assert!(result.message.contains("Text Editor"), "{}", result.message);
+
+        // Approved sensitive action (and remaining spoken clause) retains the active window title.
+        let sensitive_snap = fixture_snapshot(&[
+            (1, Role::Edit, "Text Editor"),
+            (2, Role::Button, "Delete draft"),
+        ]);
+        let mut reader = FixtureUi::new(sensitive_snap.clone(), []);
+        let mut events = FixtureUi::new(sensitive_snap.clone(), []);
+        let mut actions = FixtureExecutor::new(sensitive_snap.clone(), events.event_sink());
+        let pending = execute_command_in_window(
+            &mut reader,
+            &mut events,
+            &mut actions,
+            "click Delete draft and type hello world inside the not bad",
+            true,
+            None,
+            None,
+            Some("Untitled - Notepad"),
+            Duration::from_millis(200),
+        );
+        assert_eq!(
+            pending.outcome,
+            StepOutcome::NeedsConfirmation(Impact::Delete)
+        );
+        let detail = pending.confirmation.expect("returns confirmation detail");
+        let mut reader = FixtureUi::new(sensitive_snap.clone(), []);
+        let mut events = FixtureUi::new(sensitive_snap.clone(), []);
+        let mut actions = FixtureExecutor::new(sensitive_snap, events.event_sink());
+        let resumed = execute_approved_in_window(
+            &mut reader,
+            &mut events,
+            &mut actions,
+            &detail,
+            Some("Untitled - Notepad"),
+            Duration::from_millis(200),
+        );
+        assert_eq!(
+            resumed.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+        assert!(
+            resumed.message.contains("Text Editor"),
+            "{}",
+            resumed.message
+        );
     }
 
     #[test]

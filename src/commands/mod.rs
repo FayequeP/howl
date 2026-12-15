@@ -42,6 +42,7 @@ const GRAMMAR_WORDS: &[&str] = &[
     "down",
     "in",
     "into",
+    "inside",
     "on",
     "line",
     "lines",
@@ -275,10 +276,23 @@ pub(super) fn resolve_detailed<'s>(
     snapshot: &'s Snapshot,
     mode: MatchMode,
 ) -> DetailedResolution<'s> {
+    resolve_detailed_in_window(command, snapshot, mode, None)
+}
+
+pub(super) fn resolve_detailed_in_window<'s>(
+    command: &str,
+    snapshot: &'s Snapshot,
+    mode: MatchMode,
+    window_title: Option<&'s str>,
+) -> DetailedResolution<'s> {
     if snapshot.quality == TreeQuality::Unavailable {
         return DetailedResolution::Unmatched;
     }
-    let targets = Targets { snapshot, mode };
+    let targets = Targets {
+        snapshot,
+        mode,
+        window_title,
+    };
     let command = trim_command(command);
     let Some((verb, rest)) = split_verb(command) else {
         return DetailedResolution::Unmatched;
@@ -293,13 +307,19 @@ pub(super) fn resolve_detailed<'s>(
         return resolve_edit(
             targets,
             rest,
-            &[" into ", " in "],
+            &[" inside ", " into ", " in "],
             Operation::SetValue,
             true,
         );
     }
     match verb {
-        "append" => resolve_edit(targets, rest, &[" to ", " into "], Operation::Append, true),
+        "append" => resolve_edit(
+            targets,
+            rest,
+            &[" to ", " into ", " inside "],
+            Operation::Append,
+            true,
+        ),
         "set" => try_modes(targets, |t| {
             one_of_detailed(
                 splits(rest, &[" to "])
@@ -758,6 +778,7 @@ fn propose(element: &Element, operation: Operation) -> Resolution {
 pub(super) struct Targets<'s> {
     pub(super) snapshot: &'s Snapshot,
     pub(super) mode: MatchMode,
+    pub(super) window_title: Option<&'s str>,
 }
 
 impl<'s> Targets<'s> {
@@ -825,13 +846,40 @@ fn resolve_edit<'s>(
                 return exact;
             }
         }
-        return try_modes(targets, |t| {
+        let matched = try_modes(targets, |t| {
             one_of_detailed(
                 destinations
                     .iter()
                     .map(|(text, field)| t.pick_detailed(field, &[Role::Edit], |_| edit(text))),
             )
         });
+        if !matches!(matched, DetailedResolution::Unmatched) {
+            return matched;
+        }
+        if let Some(window_title) = targets.window_title {
+            let edits: Vec<_> = targets
+                .snapshot
+                .elements
+                .iter()
+                .filter(|element| element.role == Role::Edit)
+                .collect();
+            if let [only_edit] = edits.as_slice() {
+                let by_window = try_modes(targets, |t| {
+                    one_of_detailed(
+                        destinations
+                            .iter()
+                            .filter(|(_, field)| {
+                                speech::matches_window_title(field, window_title, t.mode)
+                            })
+                            .map(|(text, _)| DetailedResolution::Action(only_edit, edit(text))),
+                    )
+                });
+                if !matches!(by_window, DetailedResolution::Unmatched) {
+                    return by_window;
+                }
+            }
+        }
+        return DetailedResolution::Unmatched;
     }
     if !allow_implicit || rest.is_empty() {
         return DetailedResolution::Unmatched;

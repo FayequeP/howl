@@ -951,3 +951,68 @@ fn partial_whole_word_matching_resolves_unique_targets_and_asks_when_ambiguous()
         ("click Save", "Close")
     );
 }
+
+#[test]
+fn spoken_edit_inside_active_notepad_handles_not_bad_mishearing() {
+    let notepad = Snapshot {
+        version: 7,
+        quality: TreeQuality::Usable,
+        elements: vec![
+            element(1, Role::Edit, "Text Editor"),
+            element(2, Role::Button, "File"),
+        ],
+    };
+    let resolver = SpeechResolver::default().with_window_title("Untitled - Notepad");
+
+    for transcript in [
+        "type hello world inside the notepad",
+        "type hello world inside the not bad",
+        "type hello world in notepad",
+        "type hello world into the note pad",
+    ] {
+        assert_eq!(
+            resolver.resolve(transcript, &notepad),
+            Resolution::Action(Proposal {
+                impact: Impact::Routine,
+                action: Action {
+                    target: ElementRef { snapshot: 7, id: 1 },
+                    operation: Operation::SetValue("hello world".into()),
+                },
+            }),
+            "{transcript}"
+        );
+    }
+
+    // Unrelated destination still fails to match instead of guessing.
+    assert_eq!(
+        resolver.resolve("type hello world inside the search box", &notepad),
+        Resolution::Unmatched
+    );
+
+    // Multi-edit windows never guess from the window title alone.
+    let mut multi_edit = notepad.clone();
+    multi_edit.elements.push(element(3, Role::Edit, "Find"));
+    assert_eq!(
+        resolver.resolve("type hello world inside the not bad", &multi_edit),
+        Resolution::Unmatched
+    );
+
+    // Compound/voicing speech matching also resolves named controls ("not bad" -> "Notepad")
+    // without confusing distinct risky controls ("select" vs "delete").
+    let desktop = Snapshot {
+        version: 7,
+        quality: TreeQuality::Usable,
+        elements: vec![
+            element(10, Role::Button, "Notepad"),
+            element(11, Role::Button, "Delete"),
+        ],
+    };
+    assert_eq!(
+        spoken_action("open not bad", &desktop),
+        (10, Operation::Invoke, Impact::Routine)
+    );
+    assert_eq!(
+        SpeechResolver::default().resolve("click select", &desktop),
+        Resolution::Unmatched
+    );
+}

@@ -1,28 +1,21 @@
-use crate::shell::{self, ConfirmationDetail, PendingClarification, StepResult};
-use std::{thread, time::Duration};
+use crate::{
+    shell::{self, ConfirmationDetail, PendingClarification, StepResult},
+    target_filter,
+};
+use std::{mem, thread, time::Duration};
 use windows::Win32::{
     Foundation::HWND,
+    Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
     UI::WindowsAndMessaging::{
         GA_ROOT, GW_HWNDNEXT, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetForegroundWindow,
         GetTopWindow, GetWindow, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId,
-        IsIconic, IsWindow, IsWindowVisible, WS_EX_TOOLWINDOW,
+        IsIconic, IsWindow, IsWindowVisible,
     },
 };
 use zipline::{core::contract::StepOutcome, uia::NativeUi};
 
 const LIVE_TIMEOUT: Duration = Duration::from_millis(750);
 const CHROME_LAZY_UIA_RETRY: Duration = Duration::from_millis(150);
-
-const IGNORED_CLASSES: &[&str] = &[
-    "Shell_TrayWnd",
-    "Shell_SecondaryTrayWnd",
-    "NotifyIconOverflowWindow",
-    "TopLevelWindowForOverflowXamlIsland",
-    "Progman",
-    "WorkerW",
-    "ZiplineTrayInstanceWindow",
-    "ZiplineActionHint",
-];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TargetWindow {
@@ -33,7 +26,12 @@ pub struct TargetWindow {
 impl TargetWindow {
     pub fn is_alive(&self) -> bool {
         let hwnd = HWND(self.hwnd as *mut _);
-        unsafe { IsWindow(Some(hwnd)).as_bool() && IsWindowVisible(hwnd).as_bool() }
+        unsafe {
+            IsWindow(Some(hwnd)).as_bool()
+                && IsWindowVisible(hwnd).as_bool()
+                && !IsIconic(hwnd).as_bool()
+                && window_cloaked(hwnd) == 0
+        }
     }
 
     pub fn refreshed_title(&self) -> String {
@@ -42,8 +40,8 @@ impl TargetWindow {
 }
 
 /// Find the live desktop app window to target: prefer the current foreground window
-/// when it is not Zipline or the Windows shell; otherwise pick the topmost visible
-/// non-minimized app window in Z-order.
+/// when it is not Zipline, DWM-cloaked, or a Windows shell/input host; otherwise pick
+/// the topmost visible non-minimized app window in Z-order.
 pub fn find_target_window(ignore_pid: u32) -> Option<TargetWindow> {
     let foreground = unsafe { GetForegroundWindow() };
     if let Some(target) = usable_target(foreground, ignore_pid, false) {
@@ -76,23 +74,34 @@ fn usable_target(hwnd: HWND, ignore_pid: u32, require_title: bool) -> Option<Tar
         return None;
     }
     let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
-    if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
-        return None;
-    }
+    let cloaked = window_cloaked(hwnd);
     let class = window_class(hwnd);
-    if IGNORED_CLASSES.iter().any(|&ignored| ignored == class) {
-        return None;
-    }
-    let title = match window_title(hwnd) {
-        Some(title) => title,
-        None if require_title => return None,
-        None if !class.is_empty() => class,
-        None => "Active window".into(),
-    };
+    let title = window_title(hwnd);
+    let title = target_filter::resolve_target_title(
+        &class,
+        title.as_deref(),
+        ex_style,
+        cloaked,
+        require_title,
+    )?;
     Some(TargetWindow {
         hwnd: hwnd.0 as isize,
         title,
     })
+}
+
+fn window_cloaked(hwnd: HWND) -> u32 {
+    let mut cloaked = 0u32;
+    let ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast(),
+            mem::size_of::<u32>() as u32,
+        )
+    }
+    .is_ok();
+    if ok { cloaked } else { 0 }
 }
 
 fn window_title(hwnd: HWND) -> Option<String> {
@@ -135,7 +144,7 @@ pub fn run_on_window(
         };
     };
 
-    let first = shell::execute_command(
+    let first = shell::execute_command_in_window(
         &mut reader,
         &mut events,
         &mut actions,
@@ -143,13 +152,14 @@ pub fn run_on_window(
         spoken,
         pending,
         None,
+        Some(&target.title),
         LIVE_TIMEOUT,
     );
     if first.outcome == StepOutcome::Unmatched && !first.executed_any {
         // Browsers like Chrome lazily enable their web accessibility tree on the first
         // UIA query; wait briefly and retry once before reporting unmatched.
         thread::sleep(CHROME_LAZY_UIA_RETRY);
-        return shell::execute_command(
+        return shell::execute_command_in_window(
             &mut reader,
             &mut events,
             &mut actions,
@@ -157,6 +167,7 @@ pub fn run_on_window(
             spoken,
             pending,
             None,
+            Some(&target.title),
             LIVE_TIMEOUT,
         );
     }
@@ -176,11 +187,12 @@ pub fn run_approved(target: &TargetWindow, confirmed: &ConfirmationDetail) -> St
             executed_any: false,
         };
     };
-    shell::execute_approved(
+    shell::execute_approved_in_window(
         &mut reader,
         &mut events,
         &mut actions,
         confirmed,
+        Some(&target.title),
         LIVE_TIMEOUT,
     )
 }

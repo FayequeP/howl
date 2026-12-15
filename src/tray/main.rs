@@ -11,6 +11,8 @@ mod live;
 mod push_to_talk;
 #[cfg(any(windows, test))]
 mod shell;
+#[cfg(any(windows, test))]
+mod target_filter;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod voice;
