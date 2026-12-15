@@ -1,10 +1,11 @@
 pub mod contract;
+pub mod desktop;
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod native;
 #[cfg(windows)]
-pub use native::NativeExecutor;
+pub use native::{NativeDesktop, NativeExecutor};
 
 use crate::uia::{
     FixtureEventSink,
