@@ -4,7 +4,7 @@
 //! carries them out on Windows. See `src/actions/README.md` for what a safety
 //! classifier needs to know about each action.
 
-use crate::verification::contract::Verification;
+use crate::{safety::secret_field::PasswordRefused, verification::contract::Verification};
 use std::{
     fmt,
     path::{Path, PathBuf},
@@ -886,6 +886,9 @@ pub enum DesktopError {
     FocusLost,
     /// Windows accepted only part of the input; any held modifiers were released.
     InputRejected,
+    /// The chord would type or paste into the focused control, which is a password field
+    /// or could not be shown not to be one. Nothing was sent.
+    PasswordField(PasswordRefused),
     Unavailable,
 }
 
@@ -897,6 +900,7 @@ impl fmt::Display for DesktopError {
             }
             DesktopError::InvalidChord(error) => write!(f, "{error}"),
             DesktopError::LaunchFailed(reason) => write!(f, "launch failed: {reason}"),
+            DesktopError::PasswordField(refused) => write!(f, "{refused}"),
             other => write!(f, "{other:?}"),
         }
     }

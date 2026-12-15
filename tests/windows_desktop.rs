@@ -861,3 +861,60 @@ fn a_drag_stopped_midway_releases_the_mouse_button() {
     thread::sleep(Duration::from_millis(500));
     assert!(windows_with_title("Zipline dropped").is_empty());
 }
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn keys_that_type_into_a_focused_password_field_are_refused() {
+    let title = nonce();
+    let script = format!(
+        r#"
+Add-Type -AssemblyName System.Windows.Forms
+$form = New-Object Windows.Forms.Form
+$form.Text = '{title}'
+$form.TopMost = $true
+$secret = New-Object Windows.Forms.TextBox
+$secret.UseSystemPasswordChar = $true
+$secret.Dock = 'Top'
+$form.Controls.Add($secret)
+$form.ActiveControl = $secret
+$form.Add_Shown({{ $form.Activate() }})
+[Windows.Forms.Application]::Run($form)
+"#
+    );
+    let _process = Launched(
+        Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", &script])
+            .spawn()
+            .expect("launch the password fixture"),
+    );
+    let window = until("the password fixture", || {
+        windows_with_title(&title).into_iter().next()
+    });
+    let mut desktop = NativeDesktop::new();
+    let target = WindowSelector::Query(WindowQuery {
+        title: Some(TitleMatch::Exact(title.clone())),
+        process: None,
+    });
+    for chord in ["A", "Shift+A", "Ctrl+V", "Shift+Insert", "Space"] {
+        let result = run(
+            &mut desktop,
+            DesktopAction::Press {
+                target: target.clone(),
+                chord: chord.parse().unwrap(),
+            },
+        );
+        assert!(
+            matches!(result, Err(DesktopError::PasswordField(_))),
+            "{chord}: {result:?}"
+        );
+    }
+    let tab = run(
+        &mut desktop,
+        DesktopAction::Press {
+            target,
+            chord: "Tab".parse().unwrap(),
+        },
+    );
+    assert!(tab.is_ok(), "{tab:?}");
+    let _ = window;
+}

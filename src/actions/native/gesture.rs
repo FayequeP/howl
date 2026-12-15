@@ -15,6 +15,7 @@ use crate::{
         },
         input::{self, Button, Held, InputSink, InputStep},
     },
+    commands::same_name,
     uia::contract::ElementRef,
 };
 use std::{
@@ -121,6 +122,31 @@ fn expanded(element: &IUIAutomationElement) -> bool {
         .flatten()
         .and_then(|expand| unsafe { expand.CurrentExpandCollapseState() }.ok())
         == Some(ExpandCollapseState_Expanded)
+}
+
+/// The combo box itself (its value, or its name when it has no value) reads as the item.
+fn combo_shows(combo: &IUIAutomationElement, item: &str) -> bool {
+    let value = pattern::<IUIAutomationValuePattern>(combo, UIA_ValuePatternId)
+        .ok()
+        .flatten()
+        .and_then(|value| unsafe { value.CurrentValue() }.ok())
+        .map(|value| value.to_string());
+    let selected = || {
+        let selection =
+            pattern::<IUIAutomationSelectionPattern>(combo, UIA_SelectionPatternId).ok()??;
+        let chosen = unsafe { selection.GetCurrentSelection() }.ok()?;
+        if unsafe { chosen.Length() }.ok()? != 1 {
+            return None;
+        }
+        Some(
+            unsafe { chosen.GetElement(0).ok()?.CurrentName() }
+                .ok()?
+                .to_string(),
+        )
+    };
+    value
+        .or_else(selected)
+        .is_some_and(|shown| same_name(&shown, item))
 }
 
 /// For list, tree and data items, Invoke is the default action a double click performs.
@@ -397,10 +423,11 @@ impl GestureExecutor for NativeExecutor {
                 self.input_click(&opener, Button::Left, 1, false, stop)?;
                 Method::Input
             };
-            (
-                method,
-                wait_for(EFFECT_TIMEOUT, stop, || self.menu_shown(&opener, false)),
-            )
+            let listed = wait_for(EFFECT_TIMEOUT, stop, || {
+                !self.session.menu_items(Some(&opener), combo).is_empty()
+                    && (!combo || expanded(&opener))
+            });
+            (method, listed || self.menu_shown(&opener, false))
         };
         let items = self
             .session
@@ -442,18 +469,41 @@ impl GestureExecutor for NativeExecutor {
         }
         let before = self.session.observe_before();
         let list_item = control_type(&element) == Some(UIA_ListItemControlTypeId);
+        let name = unsafe { element.CurrentName() }
+            .map(|name| name.to_string())
+            .unwrap_or_default();
+        let shows_item = || combo_shows(&opener, &name);
         let method = match (invoke, select) {
-            (_, Some(select)) if list_item || combo => {
+            (_, Some(select)) if combo => {
                 unsafe { select.Select() }.map_err(failed)?;
-                if combo
-                    && expanded(&opener)
-                    && let Ok(Some(expand)) = pattern::<IUIAutomationExpandCollapsePattern>(
-                        &opener,
-                        UIA_ExpandCollapsePatternId,
-                    )
-                {
-                    let _ = unsafe { expand.Collapse() };
+                // A list item selected through UI Automation can leave the combo box
+                // itself unaware; then pick the item the way a user would.
+                if wait_for(EFFECT_TIMEOUT / 4, stop, shows_item) {
+                    if expanded(&opener)
+                        && let Ok(Some(expand)) = pattern::<IUIAutomationExpandCollapsePattern>(
+                            &opener,
+                            UIA_ExpandCollapsePatternId,
+                        )
+                    {
+                        let _ = unsafe { expand.Collapse() };
+                    }
+                    Method::SelectionItem
+                } else {
+                    if !expanded(&opener)
+                        && let Ok(Some(expand)) = pattern::<IUIAutomationExpandCollapsePattern>(
+                            &opener,
+                            UIA_ExpandCollapsePatternId,
+                        )
+                    {
+                        let _ = unsafe { expand.Expand() };
+                        wait_for(EFFECT_TIMEOUT / 2, stop, || expanded(&opener));
+                    }
+                    self.input_click(&element, Button::Left, 1, true, stop)?;
+                    Method::Input
                 }
+            }
+            (_, Some(select)) if list_item => {
+                unsafe { select.Select() }.map_err(failed)?;
                 Method::SelectionItem
             }
             (Some(invoke), _) => {
@@ -470,16 +520,11 @@ impl GestureExecutor for NativeExecutor {
             }
         };
         let took_effect = || {
-            (combo
-                && pattern::<IUIAutomationSelectionItemPattern>(
-                    &element,
-                    UIA_SelectionItemPatternId,
-                )
-                .ok()
-                .flatten()
-                .and_then(|select| unsafe { select.CurrentIsSelected() }.ok())
-                .is_some_and(|selected| selected.as_bool()))
-                || before.changed_to(&self.session.observe())
+            if combo {
+                shows_item()
+            } else {
+                before.changed_to(&self.session.observe())
+            }
         };
         let observed = wait_for(EFFECT_TIMEOUT, stop, || {
             !self.menu_shown(&opener, context) && took_effect()

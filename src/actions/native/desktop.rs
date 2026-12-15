@@ -4,6 +4,13 @@ use crate::actions::desktop::{
     OpenReport, PressReport, SwitchReport, WaitCondition, WaitReport, WindowInfo, WindowRef,
     WindowSelector, attribute_launch, check_wait, is_target_window, select_window, window_changes,
 };
+use crate::{
+    safety::{
+        secret_field::{check_chord_into_focus, types_or_pastes},
+        windows::is_password_field,
+    },
+    uia::native::FocusReader,
+};
 use std::{
     collections::HashMap,
     env,
@@ -272,9 +279,15 @@ fn press_with(
         return Err(DesktopError::UserInputActive);
     }
     let before = windows()?;
+    let focus = types_or_pastes(chord).then(FocusReader::new);
     before_activate();
     let lease = ForegroundLease::acquire(window).map_err(|_| DesktopError::FocusRefused)?;
     before_send();
+    if let Some(focus) = focus {
+        let focused = focus.and_then(|focus| focus.focused());
+        check_chord_into_focus(chord, focused.as_ref().and_then(is_password_field))
+            .map_err(DesktopError::PasswordField)?;
+    }
     send_keys(lease, &inputs)?;
     let start = Instant::now();
     let changes = loop {

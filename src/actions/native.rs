@@ -3,7 +3,13 @@ use super::{
     contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route},
     is_letter_or_digit, receipt_for, spoken_append_needs_separator,
 };
-use crate::uia::{contract::UiEvent, native::Session};
+use crate::{
+    safety::{
+        secret_field::{PasswordGuard, PasswordRefused},
+        windows::is_password_field,
+    },
+    uia::{contract::UiEvent, native::Session},
+};
 use std::{
     path::PathBuf,
     rc::Rc,
@@ -34,6 +40,7 @@ fn can_space_after(character: char) -> bool {
 pub struct NativeExecutor {
     session: Rc<Session>,
     menu: Option<gesture::OpenMenu>,
+    refused: Option<PasswordRefused>,
 }
 
 impl NativeExecutor {
@@ -41,16 +48,42 @@ impl NativeExecutor {
         Self {
             session,
             menu: None,
+            refused: None,
         }
+    }
+
+    /// Why the last action failed when it would have typed into a password field.
+    pub fn take_password_refusal(&mut self) -> Option<PasswordRefused> {
+        self.refused.take()
+    }
+}
+
+/// The element dispatch itself, run only after [`PasswordGuard`] let the action through.
+struct Dispatch<'a>(&'a NativeExecutor);
+
+impl ActionExecutor for Dispatch<'_> {
+    fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError> {
+        self.0.execute_with(action, route, background)
     }
 }
 
 impl ActionExecutor for NativeExecutor {
     fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError> {
+        self.refused = None;
         if matches!(action.operation, Operation::Explorer(_)) {
             return Err(ActionError::Unavailable);
         }
-        self.execute_with(action, route, background)
+        let session = self.session.clone();
+        let probe = move |target| {
+            session
+                .element(target)
+                .and_then(|element| is_password_field(&element))
+        };
+        let mut guarded = PasswordGuard::new(Dispatch(self), probe);
+        let result = guarded.execute(action, route);
+        let refused = guarded.take_refusal();
+        self.refused = refused;
+        result
     }
 }
 
