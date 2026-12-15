@@ -429,11 +429,7 @@ unsafe fn draw(dc: HDC, frame: &Frame, invalid: &RECT) {
         wolf,
         window,
     } = frame.layout;
-    let accent = match frame.hint.kind {
-        HintKind::Progress => COLORREF(0x00ffd033),
-        HintKind::ConfirmationRequired => COLORREF(0x0033bcff),
-        HintKind::Result => COLORREF(0x009ee254),
-    };
+    let accent = accent(frame.hint.kind, frame.hint.wolf);
     unsafe {
         let brush = HBRUSH(GetStockObject(DC_BRUSH).0);
         fill(dc, brush, invalid, COLOR_KEY);
@@ -494,6 +490,18 @@ unsafe fn draw(dc: HDC, frame: &Frame, invalid: &RECT) {
     }
 }
 
+/// Outline and label stripe colour. Failed or unconfirmed results never use the
+/// success green.
+fn accent(kind: HintKind, wolf: WolfState) -> COLORREF {
+    match (kind, wolf) {
+        (_, WolfState::Error) => COLORREF(0x005f4fe0),
+        (_, WolfState::NotConfirmed | WolfState::Stopped) => COLORREF(0x00b0a4a8),
+        (HintKind::Progress, _) => COLORREF(0x00ffd033),
+        (HintKind::ConfirmationRequired, _) => COLORREF(0x0033bcff),
+        (HintKind::Result, _) => COLORREF(0x009ee254),
+    }
+}
+
 unsafe fn draw_wolf(dc: HDC, pixels: &[u32], at: RECT) {
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -550,6 +558,23 @@ mod tests {
         assert_eq!(update(HintKind::ConfirmationRequired).expiry_ms(), None);
         assert_eq!(update(HintKind::Progress).expiry_ms(), None);
         assert_eq!(Update::Hide.expiry_ms(), None);
+    }
+
+    #[test]
+    fn only_successful_results_are_green() {
+        let green = accent(HintKind::Result, WolfState::Done);
+        assert_eq!(accent(HintKind::Result, WolfState::Idle), green);
+        for wolf in [
+            WolfState::Error,
+            WolfState::NotConfirmed,
+            WolfState::Stopped,
+        ] {
+            assert_ne!(accent(HintKind::Result, wolf), green, "{wolf:?}");
+        }
+        assert_ne!(
+            accent(HintKind::Result, WolfState::Error),
+            accent(HintKind::Result, WolfState::Stopped)
+        );
     }
 
     #[test]
