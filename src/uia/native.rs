@@ -808,6 +808,198 @@ impl Session {
     }
 }
 
+/// What the gesture effect checks compare before and after an action: the window's title
+/// and text, the visible windows of its process, and the foreground window.
+#[derive(Default)]
+pub(crate) struct Observation {
+    caption: Option<Vec<u16>>,
+    windows: Vec<isize>,
+    foreground: isize,
+    text: Option<WindowText>,
+    /// Text that changed on its own between the last snapshot and this reading.
+    moving: Vec<bool>,
+}
+
+impl Observation {
+    pub(crate) fn changed_to(&self, after: &Self) -> bool {
+        let caption = matches!(
+            (&self.caption, &after.caption),
+            (Some(before), Some(after)) if before != after
+        );
+        let text = match (&self.text, &after.text) {
+            (Some(before), Some(after)) if before.len() == after.len() => before
+                .iter()
+                .zip(after)
+                .enumerate()
+                .any(|(i, (before, after))| {
+                    !self.moving.get(i).copied().unwrap_or(false) && before != after
+                }),
+            (Some(_), Some(_)) => true,
+            _ => false,
+        };
+        caption || text || self.windows != after.windows || self.foreground != after.foreground
+    }
+}
+
+impl Session {
+    pub(crate) fn process_id(&self) -> Option<u32> {
+        self.bound_owner
+            .or_else(|| window_owner(self.window))
+            .map(|(_, pid)| pid)
+    }
+
+    /// A reading to compare later ones with. Text that changed since the last snapshot
+    /// is marked as moving on its own, so it is not taken as an effect.
+    pub(crate) fn observe_before(&self) -> Observation {
+        let mut before = self.observe();
+        let earlier = self.seen_text.borrow();
+        if let (Some(earlier), Some(now)) = (earlier.as_ref(), before.text.as_ref())
+            && earlier.len() == now.len()
+        {
+            before.moving = earlier.iter().zip(now).map(|(a, b)| a != b).collect();
+        }
+        before
+    }
+
+    pub(crate) fn observe(&self) -> Observation {
+        Observation {
+            caption: window_caption(self.window),
+            windows: self.process_id().map(process_windows).unwrap_or_default(),
+            foreground: unsafe { GetForegroundWindow() }.0 as isize,
+            text: window_text(&self.automation, &self.root),
+            moving: Vec::new(),
+        }
+    }
+
+    /// The items of an open menu or drop-down list of this window's process, with their
+    /// names (accelerator text after a tab dropped). With an opener, its own menu or list
+    /// items count too, including ones scrolled out of view when \`hidden\` is set.
+    pub(crate) fn menu_items(
+        &self,
+        opener: Option<&IUIAutomationElement>,
+        hidden: bool,
+    ) -> Vec<(IUIAutomationElement, String)> {
+        let mut found: Vec<IUIAutomationElement> = Vec::new();
+        let mut add = |list: Result<IUIAutomationElementArray>, hidden: bool| {
+            let Ok(list) = list else {
+                return;
+            };
+            let count = unsafe { list.Length() }.unwrap_or(0).min(MAX_MENU_ITEMS);
+            for i in 0..count {
+                let Ok(item) = (unsafe { list.GetElement(i) }) else {
+                    continue;
+                };
+                let shown = !unsafe { item.CurrentIsOffscreen() }
+                    .map(|offscreen| offscreen.as_bool())
+                    .unwrap_or(true);
+                if (hidden || shown)
+                    && !found.iter().any(|known| {
+                        unsafe { self.automation.CompareElements(known, &item) }
+                            .is_ok_and(|same| same.as_bool())
+                    })
+                {
+                    found.push(item);
+                }
+            }
+        };
+        let control = |id: UIA_CONTROLTYPE_ID| unsafe {
+            self.automation
+                .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(id.0))
+        };
+        let (Ok(menu_item), Ok(list_item), Ok(menu)) = (
+            control(UIA_MenuItemControlTypeId),
+            control(UIA_ListItemControlTypeId),
+            control(UIA_MenuControlTypeId),
+        ) else {
+            return Vec::new();
+        };
+        if let Some(opener) = opener
+            && let Ok(items) = unsafe { self.automation.CreateOrCondition(&menu_item, &list_item) }
+        {
+            add(
+                unsafe { opener.FindAll(TreeScope_Descendants, &items) },
+                hidden,
+            );
+        }
+        if let Some(pid) = self.process_id()
+            && let Ok(process) = unsafe {
+                self.automation
+                    .CreatePropertyCondition(UIA_ProcessIdPropertyId, &VARIANT::from(pid as i32))
+            }
+            && let Ok(popups) = unsafe { self.automation.CreateAndCondition(&process, &menu) }
+            && let Ok(desktop) = unsafe { self.automation.GetRootElement() }
+            && let Ok(menus) = unsafe { desktop.FindAll(TreeScope_Children, &popups) }
+        {
+            let count = unsafe { menus.Length() }.unwrap_or(0).min(MAX_MENU_ITEMS);
+            for i in 0..count {
+                if let Ok(popup) = unsafe { menus.GetElement(i) } {
+                    add(
+                        unsafe { popup.FindAll(TreeScope_Children, &menu_item) },
+                        false,
+                    );
+                }
+            }
+        }
+        found
+            .into_iter()
+            .filter_map(|item| {
+                let name = unsafe { item.CurrentName() }.ok()?.to_string();
+                let name = name
+                    .split('\t')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned();
+                Some((item, name))
+            })
+            .collect()
+    }
+
+    /// Make an open menu's items the current snapshot, so actions can name them.
+    pub(crate) fn adopt_items(&self, items: Vec<(IUIAutomationElement, String)>) -> Snapshot {
+        let version = GENERATION.fetch_add(1, Ordering::Relaxed);
+        self.index.lock().unwrap().clear();
+        let elements = items
+            .iter()
+            .enumerate()
+            .map(|(id, (_, name))| Element {
+                reference: ElementRef {
+                    snapshot: version,
+                    id: id as u64,
+                },
+                role: Role::Other,
+                name: name.clone(),
+            })
+            .collect();
+        *self.elements.borrow_mut() = (version, items.into_iter().map(|(item, _)| item).collect());
+        *self.seen_text.borrow_mut() = None;
+        Snapshot {
+            version,
+            quality: TreeQuality::Usable,
+            elements,
+        }
+    }
+}
+
+const MAX_MENU_ITEMS: i32 = 512;
+
+/// The visible top-level windows of a process, tooltips excluded, in z-order.
+fn process_windows(pid: u32) -> Vec<isize> {
+    let mut windows = Vec::new();
+    let mut candidate = unsafe { GetTopWindow(None) };
+    while let Ok(window) = candidate {
+        if window_owner(window).is_some_and(|(_, owner)| owner == pid)
+            && unsafe { IsWindowVisible(window) }.as_bool()
+            && !is_tooltip(window)
+        {
+            windows.push(window.0 as isize);
+        }
+        candidate = unsafe { GetWindow(window, GW_HWNDNEXT) };
+    }
+    windows.sort_unstable();
+    windows
+}
+
 impl UiReader for NativeUi {
     fn snapshot(&mut self) -> Snapshot {
         let version = GENERATION.fetch_add(1, Ordering::Relaxed);

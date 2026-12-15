@@ -5,6 +5,9 @@ Two executors carry out actions:
 - [`ActionExecutor`](contract.rs) acts on one UI Automation element: invoke, set or
   append text, toggle, select, scroll. It uses the element's pattern first and real
   input only under a 250 ms foreground lease.
+- [`GestureExecutor`](gesture.rs) clicks (left, right, double), drags from one
+  control to another, and opens menus to choose an item. Run gestures through
+  `gesture::run`, never the executor directly: see [Gestures and menus](#gestures-and-menus).
 - [`DesktopExecutor`](desktop.rs) acts on a top-level window: press a key or chord,
   open an app, switch to a window, wait for a window. `NativeDesktop` runs these
   on Windows; `FixtureDesktop` simulates them in memory for tests.
@@ -101,8 +104,42 @@ from the chord, the target window's title, class and process, and the app's stat
 - Has no side effects and is always routine. A wait that timed out did not happen;
   do not continue as if it had.
 
+## Gestures and menus
+
+| Gesture | Pattern first | Input otherwise | `Verified` when |
+|---|---|---|---|
+| Left click | Invoke | left click | the window changed: title or text, a window of its process opened or closed, or the foreground moved |
+| Double click | Invoke on list, tree and data items (their default action) | two left clicks | as left click |
+| Right click | ShowContextMenu | right click | a menu of the process with an item is open |
+| Drag | none | press, glide, release under a 3 s lease | as left click |
+| Open a menu | ExpandCollapse (menu bar items, menu buttons, combo boxes), ShowContextMenu for a context menu | left or right click | the opener is expanded or a menu of the process with an item is open |
+| Choose an item | SelectionItem for combo and list items, Invoke for menu items | left click on the item | the menu closed and the combo item is selected, or the window changed |
+
+Each check waits up to 1 s. A gesture that ran without its effect is reported, not
+retried: `GestureReport::verification` is then `Unknown` (not confirmed).
+
+### Rules `gesture::run` enforces
+
+- Every control a gesture touches is assessed exactly as a click on it: an
+  `Operation::Invoke` proposal through `assess_resolved_target` and the safety gate.
+  A drag assesses both ends; a menu choice assesses the opener before opening and the
+  item, from the open menu's own snapshot, before choosing. "Delete" in a context
+  menu asks like a Delete button does, and Block refuses before any input.
+- A menu item is chosen only when its name equals the name the user gave (case,
+  spacing, `&` and a trailing ellipsis aside). A missing or repeated name, a no, a
+  block, a stop or a failure closes the menu (Collapse, then Escape if it is still
+  open) and chooses nothing. Submenus are refused: opening one is not a choice.
+- Synthesized input goes through `input::play`, which releases every key and mouse
+  button still held when the steps end, the user stops, the deadline passes, the
+  system refuses a step, or the code panics. Presses and moves are sent only while the
+  target window is in front; releases are always sent. Input is refused while the
+  user holds a modifier or mouse button, and lands only where a hit test finds the
+  target (or its menu popup, for a menu item).
+- The grammar wording is in `commands::gestures`.
+
 ## Not covered yet
 
-Double click, right click, drag and menus need element positions. Opening a Start-menu
+Submenus, drags between windows, and dispatch of gestures from the session and tray
+(they resolve through `commands::gestures::resolve_gesture`) are not covered yet. Opening a Start-menu
 app by display name ("Calculator", "Visual Studio Code") or passing arguments are not
 supported.

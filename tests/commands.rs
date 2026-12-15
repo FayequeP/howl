@@ -1,9 +1,13 @@
 use std::cell::Cell;
 use zipline::{
-    actions::contract::{Action, Operation},
+    actions::{
+        contract::{Action, Operation},
+        gesture::{Click, Gesture, MenuSource},
+    },
     commands::{
         Grammar, ambiguous_targets, clarifying_question,
         contract::{CommandResolver, Resolution},
+        gestures::{GestureProposal, GestureResolution, resolve_gesture},
         impact_for, normalize_name, resolve_clarification,
         speech::{LocalSpeechFallback, SpeechResolver, next_clause},
         vocabulary,
@@ -1015,4 +1019,232 @@ fn spoken_edit_inside_active_notepad_handles_not_bad_mishearing() {
         SpeechResolver::default().resolve("click select", &desktop),
         Resolution::Unmatched
     );
+}
+
+fn editor() -> Snapshot {
+    Snapshot {
+        version: 7,
+        quality: TreeQuality::Usable,
+        elements: vec![
+            element(0, Role::Other, "File"),
+            element(1, Role::Other, "Edit"),
+            element(2, Role::Other, "Report.txt"),
+            element(3, Role::Other, "Archive folder"),
+            element(4, Role::Button, "Delete"),
+            element(5, Role::Other, "Font size"),
+            element(6, Role::Edit, "Notes"),
+            element(7, Role::Other, "Settings"),
+            element(8, Role::Button, "OK"),
+        ],
+    }
+}
+
+fn reference(id: u64) -> ElementRef {
+    ElementRef { snapshot: 7, id }
+}
+
+fn gesture(command: &str) -> (Gesture, Impact) {
+    match resolve_gesture(command, &editor()) {
+        GestureResolution::Gesture(GestureProposal { gesture, impact }) => (gesture, impact),
+        other => panic!("{command:?} resolved to {other:?}"),
+    }
+}
+
+#[test]
+fn click_kinds_parse_with_and_without_hyphens() {
+    for (command, click, id) in [
+        ("right-click Report.txt", Click::Right, 2),
+        ("Right click the Notes field", Click::Right, 6),
+        ("double-click Report.txt", Click::Double, 2),
+        ("please double click report.txt.", Click::Double, 2),
+        ("left-click Archive", Click::Left, 3),
+    ] {
+        assert_eq!(
+            gesture(command),
+            (
+                Gesture::Click {
+                    target: reference(id),
+                    click
+                },
+                Impact::Routine
+            ),
+            "{command}"
+        );
+    }
+    assert_eq!(
+        gesture("right-click Delete"),
+        (
+            Gesture::Click {
+                target: reference(4),
+                click: Click::Right
+            },
+            Impact::Delete
+        )
+    );
+}
+
+#[test]
+fn drags_name_both_ends_and_carry_the_gravest_hint() {
+    let drag = |to| Gesture::Drag {
+        from: reference(2),
+        to: reference(to),
+    };
+    assert_eq!(
+        gesture("drag Report.txt to Archive"),
+        (drag(3), Impact::Routine)
+    );
+    assert_eq!(
+        gesture("drag and drop Report.txt onto the Archive folder"),
+        (drag(3), Impact::Routine)
+    );
+    assert_eq!(
+        gesture("drag Report.txt into Delete"),
+        (drag(4), Impact::Delete)
+    );
+    assert_eq!(
+        resolve_gesture("drag Report.txt to Report.txt", &editor()),
+        GestureResolution::Unmatched
+    );
+    assert_eq!(
+        resolve_gesture("drag Report.txt to Trash", &editor()),
+        GestureResolution::Unmatched
+    );
+}
+
+#[test]
+fn menus_open_by_name_and_context_menus_by_their_control() {
+    assert_eq!(
+        gesture("open the File menu"),
+        (
+            Gesture::OpenMenu(MenuSource::Opener(reference(0))),
+            Impact::Routine
+        )
+    );
+    assert_eq!(
+        gesture("open the Font size drop-down"),
+        (
+            Gesture::OpenMenu(MenuSource::Opener(reference(5))),
+            Impact::Routine
+        )
+    );
+    assert_eq!(
+        gesture("open the context menu of Report.txt"),
+        (
+            Gesture::OpenMenu(MenuSource::ContextOf(reference(2))),
+            Impact::Routine
+        )
+    );
+    assert_eq!(
+        resolve_gesture("open File", &editor()),
+        GestureResolution::Unmatched
+    );
+}
+
+#[test]
+fn menu_choices_keep_the_item_name_as_given() {
+    let file = MenuSource::Opener(reference(0));
+    let choose = |menu, item: &str| Gesture::Choose {
+        menu,
+        item: item.into(),
+    };
+    for (command, expected, impact) in [
+        (
+            "choose Save as from the File menu",
+            choose(file, "Save as"),
+            Impact::Routine,
+        ),
+        (
+            "select \"Save as...\" in the File menu",
+            choose(file, "Save as..."),
+            Impact::Routine,
+        ),
+        (
+            "pick the Delete item from the File menu",
+            choose(file, "Delete"),
+            Impact::Delete,
+        ),
+        (
+            "choose 12 from Font size",
+            choose(MenuSource::Opener(reference(5)), "12"),
+            Impact::Routine,
+        ),
+        (
+            "choose Large from the Font size box",
+            choose(MenuSource::Opener(reference(5)), "Large"),
+            Impact::Routine,
+        ),
+        (
+            "choose Rename from the context menu of Report.txt",
+            choose(MenuSource::ContextOf(reference(2)), "Rename"),
+            Impact::Routine,
+        ),
+        (
+            "right-click Report.txt and choose Remove",
+            choose(MenuSource::ContextOf(reference(2)), "Remove"),
+            Impact::Delete,
+        ),
+    ] {
+        assert_eq!(gesture(command), (expected, impact), "{command}");
+    }
+}
+
+#[test]
+fn gesture_wording_is_not_mistaken_for_other_commands() {
+    for command in [
+        "click OK in the Settings box",
+        "select Notes",
+        "choose Save as",
+        "type hello in Notes",
+        "open Notepad",
+        "right-click",
+        "drag Report.txt",
+    ] {
+        assert_eq!(
+            resolve_gesture(command, &editor()),
+            GestureResolution::Unmatched,
+            "{command}"
+        );
+    }
+    for command in [
+        "right-click Report.txt",
+        "choose Save as from the File menu",
+        "drag Report.txt to Archive",
+        "open the File menu",
+    ] {
+        assert_eq!(
+            Grammar.resolve(command, &editor()),
+            Resolution::Unmatched,
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn ambiguous_gesture_targets_name_the_candidates() {
+    let mut snapshot = editor();
+    snapshot
+        .elements
+        .push(element(9, Role::Other, "Report.txt"));
+    assert_eq!(
+        resolve_gesture("double-click Report.txt", &snapshot),
+        GestureResolution::Ambiguous(vec!["Report.txt".into()])
+    );
+    snapshot
+        .elements
+        .push(element(10, Role::Other, "Edit history"));
+    assert_eq!(
+        resolve_gesture("open the edit menu", &snapshot),
+        GestureResolution::Gesture(GestureProposal {
+            gesture: Gesture::OpenMenu(MenuSource::Opener(reference(1))),
+            impact: Impact::Routine,
+        })
+    );
+}
+
+#[test]
+fn speech_vocabulary_includes_gesture_words() {
+    let words = vocabulary(&editor());
+    for word in ["right", "double", "drag", "menu", "context", "from"] {
+        assert!(words.contains(&word.to_string()), "{word}");
+    }
 }
