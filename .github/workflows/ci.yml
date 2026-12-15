@@ -39,6 +39,56 @@ jobs:
           path: windows-tasks.log
           if-no-files-found: error
 
+  windows-voice:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update
+      - run: rustup default stable
+      - name: Install the standalone VB-CABLE driver
+        run: ./scripts/voice-harness/install-cable.ps1 -AllowUnavailable
+      - name: Ensure FFmpeg is available
+        run: |
+          if (!(Get-Command ffmpeg -ErrorAction SilentlyContinue) -or
+              !(Get-Command ffprobe -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Score playback through Zipline's default microphone
+        run: |
+          $consentKey = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone'
+          $previous = (Get-ItemProperty -LiteralPath $consentKey -Name Value -ErrorAction SilentlyContinue).Value
+          $changed = $previous -eq 'Deny'
+          try {
+            if ($changed) {
+              Write-Host 'Temporarily allowing microphone access for the hosted runner account.'
+              Set-ItemProperty -LiteralPath $consentKey -Name Value -Value Allow
+            }
+            ./scripts/voice-harness/run.ps1 -AllowUnavailable
+          } finally {
+            if ($changed) {
+              Set-ItemProperty -LiteralPath $consentKey -Name Value -Value $previous
+            }
+          }
+      - name: Print the uploaded report summary
+        if: always()
+        run: |
+          if (Test-Path -LiteralPath target/voice-harness.json) {
+            $report = Get-Content -LiteralPath target/voice-harness.json -Raw | ConvertFrom-Json
+            $report.PSObject.Properties.Remove('samples')
+            $report | ConvertTo-Json -Compress
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-voice-report
+          path: target/voice-harness.json
+          if-no-files-found: warn
+
   windows-installer:
     runs-on: windows-latest
     steps:
