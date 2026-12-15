@@ -12,6 +12,7 @@ pub enum Role {
     Button,
     Edit,
     Checkbox,
+    Document,
     Other,
 }
 

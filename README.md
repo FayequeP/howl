@@ -60,18 +60,14 @@ On Windows, hold **Ctrl+Alt+Space** to talk and release the shortcut to submit,
 without switching away from the foreground app. Set up the free
 [offline voice model](src/voice/README.md#tray-app) first. The click-through
 indicator shows **Listening**, **Working**, **Done**, or **Needs your input**.
-Try saying “click save”; the tray still simulates commands without changing
-your desktop.
+Voice commands act on the active desktop window. Sensitive actions require
+confirmation before they run.
 
-Choose **Type instead** from the Zipline notification area icon (check the
-hidden icons menu if needed) to enter a command or review why voice needs
-input. Voice never approves a sensitive command: type `click delete` and
-press Enter to review its safety confirmation. Cancel or press Esc at the
-prompt to keep the step from running. Use **Quit Zipline** in the tray menu
-to exit.
+Use **Open Zipline** from the notification area icon (check the hidden icons
+menu if needed) to open the voice controls, or **Quit Zipline** to exit.
 
 **Provider settings** saves a per-user preference in
-`%LOCALAPPDATA%\Zipline\provider`. The tray demo still runs with deterministic
+`%LOCALAPPDATA%\Zipline\provider`. The tray runs with deterministic
 rules: local CPU and remote providers are not connected to the tray, and
 saving a preference does not allow data to be sent anywhere.
 
@@ -199,7 +195,7 @@ point is `src/tray/main.rs`.
 | Brain | `src/brain/` | Suggest a typed action for unmatched steps via `Brain`; providers never dispatch actions. |
 | Voice | `src/voice/` | CPU-only push-to-talk transcription via `VoiceInput`. |
 | Overlay | `src/overlay/` | Non-blocking progress, confirmation, and result hints via `Overlay`. |
-| Tray | `src/tray/` | Native Windows notification icon, global push-to-talk shortcut and status, typed fallback, and provider preferences around the demo Engine. |
+| Tray | `src/tray/` | Native Windows notification icon, global push-to-talk shortcut and status, and provider preferences. |
 | Safety | `src/safety/` | Require confirmation for send, delete, pay, permissions, installers, and unknown effects; veto admin/UAC and audit decisions via `SafetyGate`. |
 | Benchmarks | `src/bench/`, `benchmarks/RESULTS.md` | Measure offline task fixtures (with optional Freefall comparison) and run Windows spoken latency and memory gates. |
 | Distribution | `packaging/` | Build and test the unsigned Windows installer; no runtime interface. |

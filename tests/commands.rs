@@ -334,6 +334,37 @@ fn optional_fallback_only_handles_misses_and_must_return_an_exact_current_comman
 }
 
 #[test]
+fn bare_scroll_uses_only_the_first_document_root() {
+    let mut snapshot = dialog();
+    assert_eq!(
+        Grammar.resolve("scroll down", &snapshot),
+        Resolution::Unmatched
+    );
+    snapshot
+        .elements
+        .push(element(11, Role::Document, "Course page"));
+    snapshot
+        .elements
+        .push(element(12, Role::Document, "Embedded document"));
+    for (command, lines) in [
+        ("scroll down", 3),
+        ("scroll up", -3),
+        ("scroll down 24 lines", 24),
+        ("scroll up 6 lines", -6),
+        ("scroll down 2 in Course page", 2),
+    ] {
+        assert_eq!(
+            action(command, &snapshot),
+            (11, Operation::Scroll { lines }, Impact::Routine)
+        );
+    }
+    assert_eq!(
+        Grammar.resolve("scroll up 0 lines", &snapshot),
+        Resolution::Unmatched
+    );
+}
+
+#[test]
 fn invoke_commands_match_buttons_by_normalized_name() {
     let snapshot = dialog();
     for command in [

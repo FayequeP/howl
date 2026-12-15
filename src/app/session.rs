@@ -31,6 +31,7 @@ use crate::{
     },
 };
 use std::{
+    collections::HashMap,
     fs,
     io::{self, BufRead, IsTerminal, Write},
     process::ExitCode,
@@ -39,6 +40,7 @@ use std::{
 };
 
 const POSTCONDITION_POLL: Duration = Duration::from_millis(50);
+const INSPECT_LIMIT: usize = 60;
 
 const REMOTE_PRIVACY_WARNING: &str = "Privacy warning: remote providers receive redacted commands and accessible element names, and BYOK providers may bill your account.";
 
@@ -381,10 +383,15 @@ impl AppSession {
         match parts.as_slice() {
             [":inspect"] | [":elements"] => self.cmd_inspect(io),
             [":target", kind, rest @ ..] => self.cmd_target(kind, rest, io),
-            [":url", url] => match self.driver.navigate(url) {
-                Ok(landed) => io.println(&format!("Navigated to {}", sanitize_for_terminal(&landed))),
-                Err(error) => io.eprintln(&format!("Navigation failed: {error}")),
-            },
+            [":url", url] => {
+                self.overlay.hide();
+                match self.driver.navigate(url) {
+                    Ok(landed) => {
+                        io.println(&format!("Navigated to {}", sanitize_for_terminal(&landed)))
+                    }
+                    Err(error) => io.eprintln(&format!("Navigation failed: {error}")),
+                }
+            }
             [":screenshot", path] => match self.driver.screenshot_png() {
                 Ok(bytes) => match fs::write(path, bytes) {
                     Ok(()) => io.println(&format!("Saved screenshot to {path}")),
@@ -524,14 +531,41 @@ impl AppSession {
                 snapshot.elements.len()
             ));
         }
-        for (idx, element) in snapshot.elements.iter().enumerate() {
+        let mut counts = HashMap::new();
+        let mut unique = Vec::new();
+        let mut blanks = 0;
+        for element in &snapshot.elements {
+            if element.name.trim().is_empty() {
+                blanks += 1;
+                continue;
+            }
+            let key = (role_label(element.role), element.name.as_str());
+            let count = counts.entry(key).or_insert(0);
+            if *count == 0 && unique.len() < INSPECT_LIMIT {
+                unique.push(key);
+            }
+            *count += 1;
+        }
+        for (idx, (role, name)) in unique.iter().enumerate() {
+            let count = counts[&(*role, *name)];
+            let duplicates = if count > 1 {
+                format!(" ({count} matches)")
+            } else {
+                String::new()
+            };
             io.println(&format!(
-                "  {}. [{}] \"{}\"",
+                "  {}. [{role}] \"{}\"{duplicates}",
                 idx + 1,
-                role_label(element.role),
-                sanitize_for_terminal(&element.name)
+                sanitize_for_terminal(name)
             ));
         }
+        io.println(&format!(
+            "Showing {} of {} unique named entries ({} named elements, {} blank names filtered).",
+            unique.len(),
+            counts.len(),
+            snapshot.elements.len() - blanks,
+            blanks
+        ));
     }
 
     fn cmd_target(&mut self, kind: &str, rest: &[&str], io: &mut dyn UserIo) {
@@ -1107,6 +1141,7 @@ fn role_label(role: Role) -> &'static str {
         Role::Button => "button",
         Role::Edit => "edit",
         Role::Checkbox => "checkbox",
+        Role::Document => "document",
         Role::Other => "other",
     }
 }

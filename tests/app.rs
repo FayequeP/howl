@@ -469,6 +469,117 @@ fn cli_parses_targets_modes_and_optional_brain_specs() {
 }
 
 #[test]
+fn inspect_bounds_a_noisy_snapshot_and_navigation_clears_the_hint() {
+    let dir = TestDir::new("inspect");
+    let mut snapshot = form_snapshot();
+    snapshot.elements = (0..=65)
+        .map(|id| Element {
+            reference: ElementRef {
+                snapshot: snapshot.version,
+                id,
+            },
+            role: Role::Other,
+            name: format!("Control {id}"),
+        })
+        .collect();
+    for (id, role, name) in [
+        (66, Role::Other, "Control 0"),
+        (67, Role::Button, "Control 0"),
+        (68, Role::Other, " \t"),
+        (69, Role::Other, ""),
+    ] {
+        snapshot.elements.insert(
+            1,
+            Element {
+                reference: ElementRef {
+                    snapshot: snapshot.version,
+                    id,
+                },
+                role,
+                name: name.into(),
+            },
+        );
+    }
+    let overlay = RecordingOverlay::default();
+    let hidden = overlay.hidden.clone();
+    let mut session = AppSession::new(
+        fixture_driver_from_snapshot(snapshot),
+        Box::new(AuditedPolicy::open(dir.0.join("audit.log")).unwrap()),
+        Box::new(overlay),
+        Box::new(zipline::ocr::NoOcr),
+        Box::new(zipline::brain::DisabledBrain),
+        CredentialStore::default(),
+        FileSkills::open(dir.0.join("skills.txt")).unwrap(),
+        Route::BackgroundOnly,
+        Duration::ZERO,
+    );
+    let mut io = ScriptedIo::new(
+        [
+            "click missing",
+            ":inspect",
+            ":url https://example.test",
+            ":quit",
+        ],
+        [],
+    );
+    assert_eq!(session.run_repl(&mut io), std::process::ExitCode::SUCCESS);
+    assert_eq!(*hidden.borrow(), 2);
+    assert!(
+        io.stderr
+            .iter()
+            .any(|line| line.starts_with("Navigation failed:"))
+    );
+    assert!(
+        io.stdout
+            .iter()
+            .any(|line| line == "  1. [other] \"Control 0\" (2 matches)")
+    );
+    assert!(
+        io.stdout
+            .iter()
+            .any(|line| line == "  2. [button] \"Control 0\"")
+    );
+    assert!(io.stdout.iter().any(|line| line
+        == "Showing 60 of 67 unique named entries (68 named elements, 2 blank names filtered)."));
+    assert!(!io.stdout.iter().any(|line| line.contains("Control 65")));
+}
+
+#[test]
+fn voice_file_requires_runtime_and_excludes_typed_commands() {
+    for flag in ["--voice", "--voice-sherpa"] {
+        assert!(matches!(
+            parse_args([flag, "runtime.dll", "model", "--voice-file", "voice.wav"])
+                .unwrap().mode,
+            RunMode::Voice { file: Some(path), .. } if path == std::path::Path::new("voice.wav")
+        ));
+    }
+    for args in [
+        vec!["--voice-file", "voice.wav"],
+        vec!["--voice", "libvosk.dll", "model", "--voice-file"],
+        vec!["--voice-file", "--voice", "runtime.dll", "model"],
+        vec![
+            "--voice",
+            "libvosk.dll",
+            "model",
+            "--voice-file",
+            "voice.wav",
+            "--voice-file",
+            "second.wav",
+        ],
+        vec![
+            "--voice",
+            "libvosk.dll",
+            "model",
+            "--voice-file",
+            "voice.wav",
+            "click save",
+        ],
+    ] {
+        assert!(parse_args(args).is_err());
+    }
+}
+
+#[test]
 fn repl_records_replays_skills_enforces_safety_and_drives_overlay_and_ocr() {
     let dir = TestDir::new("repl");
     let audit_path = dir.0.join("audit.log");

@@ -209,6 +209,7 @@ fn encode_anchor(anchor: &Anchor) -> String {
         Role::Button => "button",
         Role::Edit => "edit",
         Role::Checkbox => "checkbox",
+        Role::Document => "document",
         Role::Other => "other",
     };
     format!("{role}\t{}", escape(&anchor.name))
@@ -219,6 +220,7 @@ fn decode_anchor(role: &str, name: &str) -> Option<Anchor> {
         "button" => Role::Button,
         "edit" => Role::Edit,
         "checkbox" => Role::Checkbox,
+        "document" => Role::Document,
         "other" => Role::Other,
         _ => return None,
     };
@@ -401,10 +403,18 @@ fn unique_anchor(element: &Element, snapshot: &Snapshot) -> Option<Anchor> {
 }
 
 fn matching<'s>(anchor: &'s Anchor, snapshot: &'s Snapshot) -> impl Iterator<Item = &'s Element> {
-    snapshot
-        .elements
-        .iter()
-        .filter(|element| element.role == anchor.role && same_name(&element.name, &anchor.name))
+    let by_role = |role| {
+        snapshot
+            .elements
+            .iter()
+            .filter(move |element| element.role == role && same_name(&element.name, &anchor.name))
+    };
+    let mut exact = by_role(anchor.role).peekable();
+    if anchor.role == Role::Other && exact.peek().is_none() {
+        by_role(Role::Document).peekable()
+    } else {
+        exact
+    }
 }
 
 /// Resolve skill steps by semantic anchor against the current snapshot, with no model.
@@ -476,5 +486,87 @@ impl SkillReplayer for NoReplay {
         _parameters: &[(&str, &str)],
     ) -> ReplayResolution {
         ReplayResolution::Unresolved
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::uia::contract::ElementRef;
+
+    #[test]
+    fn legacy_other_anchor_replays_against_a_document_without_guessing() {
+        let anchor = Anchor {
+            role: Role::Other,
+            name: "Course page".into(),
+        };
+        let operation = Operation::Scroll { lines: 3 };
+        let step = SkillStep::Act {
+            anchor: anchor.clone(),
+            operation: operation.clone(),
+        };
+        let mut snapshot = Snapshot {
+            version: 2,
+            quality: TreeQuality::Usable,
+            elements: vec![],
+        };
+        assert_eq!(
+            AnchorReplayer.resolve_step(&step, &snapshot, &[]),
+            ReplayResolution::Unresolved
+        );
+        let target = ElementRef { snapshot: 2, id: 1 };
+        snapshot.elements.push(Element {
+            reference: target,
+            role: Role::Document,
+            name: anchor.name.clone(),
+        });
+        assert_eq!(
+            AnchorReplayer.resolve_step(&step, &snapshot, &[]),
+            ReplayResolution::Action(Action { target, operation })
+        );
+        assert_eq!(
+            AnchorReplayer.resolve_step(&SkillStep::CheckPresent(anchor.clone()), &snapshot, &[]),
+            ReplayResolution::Check(true)
+        );
+    }
+
+    #[test]
+    fn scroll_pane_with_the_document_title_can_be_recorded_and_replayed() {
+        let anchor = Anchor {
+            role: Role::Other,
+            name: "Course page".into(),
+        };
+        let element = |id, role| Element {
+            reference: ElementRef { snapshot: 2, id },
+            role,
+            name: anchor.name.clone(),
+        };
+        let mut snapshot = Snapshot {
+            version: 2,
+            quality: TreeQuality::Usable,
+            elements: vec![element(1, Role::Document), element(2, Role::Other)],
+        };
+        let action = Action {
+            target: snapshot.elements[1].reference,
+            operation: Operation::Scroll { lines: 3 },
+        };
+        let step = step_from_action(&action, &snapshot, &[]).unwrap();
+        assert_eq!(
+            step,
+            SkillStep::Act {
+                anchor: anchor.clone(),
+                operation: action.operation.clone()
+            }
+        );
+        assert_eq!(
+            AnchorReplayer.resolve_step(&step, &snapshot, &[]),
+            ReplayResolution::Action(action.clone())
+        );
+        snapshot.elements.push(element(3, Role::Other));
+        assert_eq!(step_from_action(&action, &snapshot, &[]), None);
+        assert_eq!(
+            AnchorReplayer.resolve_step(&step, &snapshot, &[]),
+            ReplayResolution::Unresolved
+        );
     }
 }

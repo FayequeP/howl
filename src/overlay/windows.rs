@@ -25,6 +25,7 @@ use super::{
 };
 
 const UPDATE_HINT: u32 = WM_APP + 1;
+const RESULT_EXPIRY_MS: u32 = 3500;
 const COLOR_KEY: COLORREF = COLORREF(0x00ff00ff);
 const CLASS: windows::core::PCWSTR = w!("ZiplineActionHint");
 
@@ -37,6 +38,15 @@ struct DisplayHint {
 enum Update {
     Show(DisplayHint),
     Hide,
+}
+
+impl Update {
+    fn expiry_ms(&self) -> Option<u32> {
+        match self {
+            Self::Show(hint) if hint.kind == HintKind::Result => Some(RESULT_EXPIRY_MS),
+            _ => None,
+        }
+    }
 }
 
 struct Frame {
@@ -149,11 +159,29 @@ fn run(ready: &mpsc::SyncSender<io::Result<isize>>, pending: &Mutex<Option<Updat
             return;
         }
         let mut message = MSG::default();
+        let mut timer_id = 0_usize;
+        let mut active_timer = None;
         while GetMessageW(&mut message, None, 0, 0).0 > 0 {
             if message.message == UPDATE_HINT && message.hwnd == hwnd {
                 let update = pending.lock().ok().and_then(|mut pending| pending.take());
                 if let Some(update) = update {
+                    if let Some(id) = active_timer.take() {
+                        let _ = KillTimer(Some(hwnd), id);
+                    }
+                    let expiry = update.expiry_ms();
                     display(hwnd, update);
+                    if let Some(expiry) = expiry {
+                        timer_id = timer_id.wrapping_add(1).max(1);
+                        if SetTimer(Some(hwnd), timer_id, expiry, None) != 0 {
+                            active_timer = Some(timer_id);
+                        }
+                    }
+                }
+            } else if message.message == WM_TIMER && message.hwnd == hwnd {
+                if active_timer == Some(message.wParam.0) {
+                    let _ = KillTimer(Some(hwnd), message.wParam.0);
+                    active_timer = None;
+                    display(hwnd, Update::Hide);
                 }
             } else {
                 DispatchMessageW(&message);
@@ -407,5 +435,25 @@ unsafe fn fill(dc: HDC, brush: HBRUSH, rect: &RECT, color: COLORREF) {
     unsafe {
         SetDCBrushColor(dc, color);
         FillRect(dc, rect, brush);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_result_hints_expire() {
+        let update = |kind| {
+            Update::Show(DisplayHint {
+                kind,
+                text: vec![],
+                target: None,
+            })
+        };
+        assert_eq!(update(HintKind::Result).expiry_ms(), Some(3500));
+        assert_eq!(update(HintKind::ConfirmationRequired).expiry_ms(), None);
+        assert_eq!(update(HintKind::Progress).expiry_ms(), None);
+        assert_eq!(Update::Hide.expiry_ms(), None);
     }
 }
