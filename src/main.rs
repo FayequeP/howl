@@ -8,7 +8,7 @@ use zipline::{
     safety::FixedPolicy,
     uia::{
         FixtureUi,
-        contract::{ChangeKind, Element, ElementRef, Role, Snapshot, TreeQuality, UiEvent},
+        contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
     },
     verification::{EventVerifier, contract::Verification},
 };
@@ -30,18 +30,14 @@ fn main() {
             name: "Save".into(),
         }],
     };
+    let mut events = FixtureUi::new(snapshot.clone(), []);
+    let mut actions = FixtureExecutor::new(snapshot.clone(), events.event_sink());
     let mut engine = Engine {
-        reader: &mut FixtureUi::new(snapshot.clone(), []),
-        events: &mut FixtureUi::new(
-            snapshot.clone(),
-            [UiEvent {
-                source: target,
-                kind: ChangeKind::Invoked,
-            }],
-        ),
+        reader: &mut FixtureUi::new(snapshot, []),
+        events: &mut events,
         commands: &FixtureGrammar,
         safety: &FixedPolicy,
-        actions: &mut FixtureExecutor(snapshot),
+        actions: &mut actions,
         verifier: &mut EventVerifier,
     };
     match engine.run_step(&input, Duration::from_millis(200)) {
