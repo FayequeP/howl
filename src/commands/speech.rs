@@ -173,17 +173,7 @@ fn split_clause(transcript: &str) -> (&str, &str) {
         let Some((word, tail)) = split_verb(&transcript[index..]) else {
             continue;
         };
-        let word = word.trim_end_matches(',');
-        let (explicit, tail) = if word.eq_ignore_ascii_case("then") {
-            (true, tail)
-        } else if word.eq_ignore_ascii_case("and") {
-            match split_verb(tail) {
-                Some((then, tail)) if then.trim_end_matches(',').eq_ignore_ascii_case("then") => {
-                    (true, tail)
-                }
-                _ => (false, tail),
-            }
-        } else {
+        let Some((explicit, tail)) = conjunction(word, tail) else {
             continue;
         };
         if (!payload || explicit) && starts_command(tail, explicit) {
@@ -193,15 +183,36 @@ fn split_clause(transcript: &str) -> (&str, &str) {
     (transcript, "")
 }
 
+fn conjunction<'a>(word: &str, tail: &'a str) -> Option<(bool, &'a str)> {
+    let word = word.trim_end_matches(',');
+    if word.eq_ignore_ascii_case("then") {
+        Some((true, tail))
+    } else if word.eq_ignore_ascii_case("and") {
+        Some(match split_verb(tail) {
+            Some((then, tail)) if then.trim_end_matches(',').eq_ignore_ascii_case("then") => {
+                (true, tail)
+            }
+            _ => (false, tail),
+        })
+    } else {
+        None
+    }
+}
+
 fn starts_command(tail: &str, explicit: bool) -> bool {
     spoken_verb(clean_start(tail)).is_some_and(|(verb, rest)| {
-        if rest.is_empty() {
-            explicit && BARE_BUTTONS.contains(&verb.as_str())
-        } else {
-            INVOKE_VERBS.contains(&verb.as_str())
+        let bare = explicit
+            && BARE_BUTTONS.contains(&verb.as_str())
+            && (rest.is_empty()
+                || split_verb(rest)
+                    .and_then(|(word, tail)| conjunction(word, tail))
+                    .is_some_and(|(then, tail)| {
+                        !tail.is_empty() && (then || starts_command(tail, false))
+                    }));
+        bare || !rest.is_empty()
+            && (INVOKE_VERBS.contains(&verb.as_str())
                 || is_payload(&verb)
-                || matches!(verb.as_str(), "clear" | "scroll" | "toggle" | "select")
-        }
+                || matches!(verb.as_str(), "clear" | "scroll" | "toggle" | "select"))
     })
 }
 

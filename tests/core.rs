@@ -161,6 +161,30 @@ fn spoken_compound_refreshes_targets_and_stops_at_safety_confirmation() {
 }
 
 #[test]
+fn spoken_compound_runs_bare_button_between_explicit_commands() {
+    let snapshot = save_snapshot();
+    let mut events = FixtureUi::new(snapshot.clone(), []);
+    let mut executor = FixtureExecutor::new(snapshot.clone(), events.event_sink());
+    let outcomes = Engine {
+        reader: &mut FixtureUi::new(snapshot, []),
+        events: &mut events,
+        commands: &Grammar,
+        safety: &FixedPolicy,
+        actions: &mut executor,
+        verifier: &mut EventVerifier,
+    }
+    .run_spoken_request(
+        "click Save then save then click Save",
+        &SpeechResolver::default(),
+        TIMEOUT,
+    );
+    assert_eq!(
+        outcomes,
+        [StepOutcome::Completed(Verification::Verified); 3]
+    );
+}
+
+#[test]
 fn spoken_compound_does_not_continue_after_unverified_action() {
     let snapshot = save_snapshot();
     let mut events = FixtureUi::new(snapshot.clone(), []);
