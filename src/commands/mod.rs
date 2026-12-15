@@ -25,6 +25,7 @@ const BARE_BUTTONS: &[&str] = &[
     "retry", "skip", "continue", "submit", "send", "print", "undo", "redo", "refresh", "search",
 ];
 const DEFAULT_SCROLL_LINES: i32 = 3;
+const SENTENCE_END: [char; 3] = ['.', '!', '?'];
 
 impl CommandResolver for Grammar {
     fn resolve(&self, command: &str, snapshot: &Snapshot) -> Resolution {
@@ -66,13 +67,13 @@ impl CommandResolver for Grammar {
 }
 
 /// Normalize an accessible name or a spoken target: case, whitespace, access-key `&`,
-/// trailing `...`/`…`/`:` and a trailing role word are ignored.
+/// and trailing `.`/`!`/`?`/`…`/`:` are ignored.
 pub fn normalize_name(name: &str) -> String {
     let mut name = name.replace('&', "").to_lowercase();
     loop {
         let trimmed = name
             .trim()
-            .trim_end_matches("...")
+            .trim_end_matches(SENTENCE_END)
             .trim_end_matches('…')
             .trim_end_matches(':')
             .trim();
@@ -172,7 +173,7 @@ pub fn impact_for(name: &str, operation: &Operation) -> Impact {
 }
 
 fn trim_command(command: &str) -> &str {
-    let mut command = command.trim().trim_end_matches(['.', '!', '?']).trim();
+    let mut command = command.trim();
     for prefix in ["please ", "zipline "] {
         if let Some(rest) = strip_prefix_ci(command, prefix) {
             command = rest.trim_start();
@@ -187,7 +188,7 @@ fn split_verb(command: &str) -> Option<(&str, &str)> {
     }
     Some(match command.split_once(char::is_whitespace) {
         Some((verb, rest)) => (verb, rest.trim()),
-        None => (command, ""),
+        None => (command.trim_end_matches(SENTENCE_END), ""),
     })
 }
 
@@ -284,7 +285,8 @@ fn find<'s>(
     target: &str,
     roles: &[Role],
 ) -> Result<&'s Element, Resolution> {
-    let mut targets = vec![normalize_name(unquote(target.trim()))];
+    let target = target.trim().trim_end_matches(SENTENCE_END);
+    let mut targets = vec![normalize_name(unquote(target))];
     let stripped = normalize_name(strip_target(target));
     if !targets.contains(&stripped) {
         targets.push(stripped);

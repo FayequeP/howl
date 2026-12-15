@@ -56,6 +56,8 @@ fn invoke_commands_match_buttons_by_normalized_name() {
         "tap \"Save\"",
         "save",
         "SAVE",
+        "save!",
+        "click the save button.",
     ] {
         assert_eq!(
             action(command, &snapshot),
@@ -106,6 +108,14 @@ fn typing_sets_named_or_single_edit_fields_and_keeps_text_case() {
     assert_eq!(
         action("type \"a in b\" into search", &snapshot).1,
         Operation::SetValue("a in b".into()),
+    );
+    assert_eq!(
+        action("set Search to What?", &snapshot).1,
+        Operation::SetValue("What?".into()),
+    );
+    assert_eq!(
+        action("type Hello! into search.", &snapshot).1,
+        Operation::SetValue("Hello!".into()),
     );
     assert_eq!(
         action("clear search", &snapshot).1,
