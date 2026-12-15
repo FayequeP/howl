@@ -300,75 +300,60 @@ impl AppSession {
     }
 
     fn run_spoken_skill(&mut self, request: &str, io: &mut dyn UserIo) -> bool {
-        let Some((name, mut rest)) = split_spoken_keyword(request, "with") else {
-            return self.replay_spoken_skill(request, &[], io);
-        };
-        let mut parameters = Vec::new();
-        loop {
-            let next = split_spoken_keyword(rest, "with");
-            let parameter = next.map_or(rest, |(parameter, _)| parameter);
-            let Some((key, value)) = split_spoken_keyword(parameter, "as") else {
-                io.eprintln("Say “run skill <name> with <parameter> as <value>”.");
-                return false;
-            };
-            if key.is_empty() || value.is_empty() {
-                io.eprintln("Say “run skill <name> with <parameter> as <value>”.");
-                return false;
-            }
-            parameters.push((key, value));
-            match next {
-                Some((_, tail)) => rest = tail,
-                None => break,
-            }
-        }
-        self.replay_spoken_skill(name, &parameters, io)
-    }
-
-    fn replay_spoken_skill(
-        &mut self,
-        spoken_name: &str,
-        spoken_parameters: &[(&str, &str)],
-        io: &mut dyn UserIo,
-    ) -> bool {
-        let name = spoken_identifier(spoken_name);
         let names = self.skills.names();
-        let mut matches = names
-            .into_iter()
-            .filter(|saved| spoken_identifier(saved) == name);
-        let Some(saved_name) = matches.next() else {
+        let candidates = spoken_keyword_splits(request, "with");
+        let Some((saved_name, mut rest)) = std::iter::once((request, None))
+            .chain(
+                candidates
+                    .into_iter()
+                    .rev()
+                    .map(|(name, rest)| (name, Some(rest))),
+            )
+            .find_map(|(name, rest)| {
+                match_spoken_identifier(names.iter().copied(), name).map(|matched| (matched, rest))
+            })
+        else {
             io.eprintln("No saved skill matches that name.");
             return false;
         };
-        if matches.next().is_some() {
+        let Ok(saved_name) = saved_name else {
             io.eprintln("More than one saved skill matches that name.");
             return false;
-        }
+        };
         let saved_name = saved_name.to_owned();
         let skill = self
             .skills
             .find(&saved_name)
             .expect("name from skills store");
         let mut parameters = Vec::new();
-        for (key, value) in spoken_parameters {
-            let normalized = spoken_identifier(key);
-            let mut matching = skill.steps.iter().filter_map(|step| match step {
+        while let Some(input) = rest {
+            let names = skill.steps.iter().filter_map(|step| match step {
                 SkillStep::SetFromParameter { parameter, .. }
-                | SkillStep::AppendFromParameter { parameter, .. }
-                    if spoken_identifier(parameter) == normalized =>
-                {
-                    Some(parameter)
-                }
+                | SkillStep::AppendFromParameter { parameter, .. } => Some(parameter.as_str()),
                 _ => None,
             });
-            let Some(parameter) = matching.next() else {
+            let Some((parameter, value)) = spoken_keyword_splits(input, "as")
+                .into_iter()
+                .rev()
+                .find_map(|(key, value)| {
+                    match_spoken_identifier(names.clone(), key).map(|matched| (matched, value))
+                })
+            else {
                 io.eprintln("No parameter in the saved skill matches that name.");
                 return false;
             };
-            if matching.any(|other| other != parameter) {
+            let Ok(parameter) = parameter else {
                 io.eprintln("More than one parameter matches that name.");
                 return false;
+            };
+            let next = spoken_keyword_splits(value, "with").into_iter().next();
+            let value = next.map_or(value, |(value, _)| value);
+            if value.is_empty() {
+                io.eprintln("Say “run skill <name> with <parameter> as <value>”.");
+                return false;
             }
-            parameters.push((parameter.clone(), *value));
+            parameters.push((parameter.to_owned(), value));
+            rest = next.map(|(_, rest)| rest);
         }
         let parameters: Vec<_> = parameters
             .iter()
@@ -958,18 +943,16 @@ impl AppSession {
             StepReport::Unmatched { tree_quality } => {
                 if *tree_quality != TreeQuality::Usable {
                     io.println(&format!(
-                        "Unmatched (tree quality: {tree_quality:?}). Try :inspect or :ocr <x> <y> <w> <h>."
+                        "Unmatched (tree quality: {tree_quality:?}). Check that the target is visible and accessible."
                     ));
                 } else {
                     io.println(
-                        "Unmatched: no accessible control matched that command. Try :inspect.",
+                        "Unmatched: no accessible control matched that command. Try saying the control's full name.",
                     );
                 }
             }
             StepReport::Ambiguous => {
-                io.println(
-                    "Ambiguous: multiple controls matched. Use a more specific name or :inspect.",
-                );
+                io.println("Ambiguous: multiple controls matched. Say a more specific name.");
             }
             StepReport::NeedsConfirmation(impact) => {
                 io.println(&format!(
@@ -994,15 +977,30 @@ pub(super) fn spoken_skill_request(transcript: &str) -> Option<&str> {
         .then_some(request.trim())
 }
 
-fn split_spoken_keyword<'a>(text: &'a str, keyword: &str) -> Option<(&'a str, &'a str)> {
+fn spoken_keyword_splits<'a>(text: &'a str, keyword: &str) -> Vec<(&'a str, &'a str)> {
+    let mut splits = Vec::new();
     let mut start = 0;
     for part in text.split_inclusive(char::is_whitespace) {
         if part.trim_end().eq_ignore_ascii_case(keyword) {
-            return Some((text[..start].trim(), text[start + part.len()..].trim()));
+            splits.push((text[..start].trim(), text[start + part.len()..].trim()));
         }
         start += part.len();
     }
-    None
+    splits
+}
+
+fn match_spoken_identifier<'a>(
+    names: impl Iterator<Item = &'a str>,
+    spoken: &str,
+) -> Option<Result<&'a str, ()>> {
+    let spoken = spoken_identifier(spoken);
+    let mut matches = names.filter(|name| spoken_identifier(name) == spoken);
+    let first = matches.next()?;
+    Some(if matches.any(|other| other != first) {
+        Err(())
+    } else {
+        Ok(first)
+    })
 }
 
 fn spoken_identifier(name: &str) -> String {
