@@ -4,7 +4,7 @@ pub mod session;
 
 use crate::{
     actions::contract::Route,
-    brain::CredentialStore,
+    brain::{ByokProvider, CredentialStore},
     ocr::contract::{OcrReader, Region},
     overlay::{NoOverlay, contract::Overlay},
     safety::AuditedPolicy,
@@ -33,6 +33,10 @@ where
         return ExitCode::SUCCESS;
     }
 
+    if let RunMode::ByokKey { provider, from_env } = &config.mode {
+        return manage_byok_key(*provider, from_env.as_deref());
+    }
+
     if let RunMode::Ocr {
         x,
         y,
@@ -54,9 +58,42 @@ where
         return ExitCode::FAILURE;
     }
 
-    let can_prompt = matches!(config.mode, RunMode::Interactive | RunMode::Voice { .. });
-    let mut io = StdIo::new(can_prompt);
+    let mut io = StdIo;
     run_with_config(config, &mut io)
+}
+
+fn manage_byok_key(provider: ByokProvider, from_env: Option<&str>) -> ExitCode {
+    if !cfg!(windows) {
+        eprintln!("BYOK key setup requires Windows Credential Manager.");
+        return ExitCode::FAILURE;
+    }
+    let store = CredentialStore::default();
+    let result = if let Some(variable) = from_env {
+        let Ok(key) = std::env::var(variable) else {
+            eprintln!("Could not read the BYOK key from the named environment variable.");
+            return ExitCode::FAILURE;
+        };
+        store.set_api_key(provider, key.trim())
+    } else {
+        store.remove_api_key(provider)
+    };
+    match result {
+        Ok(()) => {
+            println!(
+                "{} API key for {provider:?}.",
+                if from_env.is_some() {
+                    "Stored"
+                } else {
+                    "Removed"
+                }
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("Could not update the BYOK key: {error:?}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn run_ocr_cli(region: Region) -> ExitCode {
@@ -160,6 +197,9 @@ fn run_with_config(config: CliConfig, io: &mut dyn UserIo) -> ExitCode {
                 }
                 Err(error) => {
                     io.eprintln(&format!("Voice input: {error}"));
+                    io.eprintln(
+                        "Check your offline voice setup or try a recording with --voice-file.",
+                    );
                     return ExitCode::FAILURE;
                 }
             }
@@ -180,8 +220,6 @@ fn run_with_config(config: CliConfig, io: &mut dyn UserIo) -> ExitCode {
     );
 
     match config.mode {
-        RunMode::Interactive => session.run_repl(io),
-        RunMode::Command(command) => session.run_one_shot(&command, io),
         RunMode::Voice { .. } => {
             if let Some(transcript) = transcript {
                 session.run_spoken_request(&transcript, io)
@@ -189,7 +227,7 @@ fn run_with_config(config: CliConfig, io: &mut dyn UserIo) -> ExitCode {
                 ExitCode::SUCCESS
             }
         }
-        RunMode::Help | RunMode::Ocr { .. } => ExitCode::SUCCESS,
+        RunMode::Help | RunMode::Ocr { .. } | RunMode::ByokKey { .. } => ExitCode::SUCCESS,
     }
 }
 
@@ -233,10 +271,12 @@ fn listen_for_voice(
             file,
             || {
                 let open = Vosk::load(dll, model)?;
+                let mut phrases = vocabulary(snapshot);
+                phrases.extend(["run", "skill", "with", "as"].map(str::to_owned));
                 Ok(PhraseBiased::new(
-                    open.with_phrases(&vocabulary(snapshot))?,
+                    open.with_phrases(&phrases)?,
                     open,
-                    is_dictation,
+                    |text| is_dictation(text) || session::spoken_skill_request(text).is_some(),
                 ))
             },
             on_partial,

@@ -100,6 +100,11 @@ verification steps. No decision-model runtime or weights are included, and
 the fallback is off by default. The app's separate, opt-in `--brain` provider
 can be used on unmatched clauses; a remote provider receives redacted text
 and element names, never audio.
+On Windows, store a BYOK key with `zipline byok-key set <provider> <ENV_VAR>`.
+Set the named environment variable securely before running this command; do
+not pass the key itself as an argument. Then select the provider on a voice
+run with `--brain byok:<provider>:<model>`. To delete the stored key, run
+`zipline byok-key remove <provider>`.
 
 ### Audio file (no microphone)
 
@@ -114,7 +119,15 @@ ffmpeg -i .\recording.wav -ar 16000 -ac 1 -c:a pcm_s16le .\click-save.wav
 
 The file is decoded locally without opening the microphone. The transcript
 uses the same speech resolver and safety checks as console push-to-talk.
-Actions that require confirmation do not run.
+When stdin and stdout are interactive terminals, Zipline prompts for approval
+before running a sensitive action. Redirected input cannot approve an action.
+
+To replay a saved skill, say “run skill quick save” for a skill named
+`quick_save`. Select the skill file with `--skills <PATH>` if needed. Say
+“run skill fill form with user as Alex” to supply a parameter; repeat
+“with <parameter> as <value>” for each value. Say the replay request on its
+own. If it matches more than one skill or set of values, Zipline asks you
+to rephrase without running anything.
 
 ## CPU benchmark
 

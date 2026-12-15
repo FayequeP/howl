@@ -362,10 +362,6 @@ struct FixtureIo {
 }
 
 impl UserIo for FixtureIo {
-    fn read_line(&mut self, _: &str) -> io::Result<Option<String>> {
-        Ok(None)
-    }
-
     fn confirm(&mut self, prompt: &str) -> io::Result<bool> {
         Ok((self.task == "forms"
             && self.command.ends_with("Submit registration")

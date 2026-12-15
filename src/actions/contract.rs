@@ -4,6 +4,8 @@ use crate::uia::contract::{ElementRef, UiEvent};
 pub enum Operation {
     Invoke,
     SetValue(String),
+    Append(String),
+    AppendSpoken(String),
     Toggle,
     Select,
     Scroll { lines: i32 },
