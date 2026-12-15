@@ -1,14 +1,26 @@
 # Optional Brain providers
 
+**Status: not wired into the product yet.** This module is kept so that
+opt-in models can be added later.
+
+- The tray app constructs no provider. Its **Provider settings** dialog saves
+  a preference that nothing reads.
+- The voice CLI reaches the local and BYOK providers through `--brain`, for
+  one suggested action after a grammar miss. It calls `suggest`, which turns
+  every provider error (timeout, refused connection, bad key, malformed
+  reply) into "no suggestion".
+- No binary calls the ChatGPT sign-in or selects `ProviderConfig::ChatGpt`.
+  That flow has not been run end to end.
+- No test contacts a real provider.
+
 The default is `ProviderConfig::Disabled`. Nothing is downloaded, started,
-or contacted by default, and the Zipline demo stays deterministic. A host can
-select one provider with `ProviderBrain::new(config, credentials)`. The
-adapter proposes an action; the host still applies its safety policy and
-verifies execution. `try_suggest` reports errors instead of silently returning
-no suggestion.
+or contacted by default. A host can select one provider with
+`ProviderBrain::new(config, credentials)`. The adapter proposes an action;
+the host still applies its safety policy and verifies execution.
+`try_suggest` reports errors; `suggest` discards them.
 
 - **Local:** start Ollama or LM Studio yourself and choose a small quantized
-  CPU model for a 4 GB machine. Use the provider's default address or a
+  CPU model. No model has been tested for fit on a 4 GB machine. Use the provider's default address or a
   different loopback address. Ollama requests CPU inference and unloads the
   model after the request. Configure LM Studio for CPU inference, and choose
   locally installed models rather than server-side cloud forwarding.

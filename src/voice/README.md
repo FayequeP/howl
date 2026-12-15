@@ -1,9 +1,10 @@
 # Offline voice input
 
-The Windows console demo supports two offline CPU recognizers. **Vosk is
-recommended for short commands** based on the measurements below; sherpa-onnx
-Zipformer is available with `--voice-sherpa`. Neither needs an account, API
-key, or GPU.
+Zipline recognizes speech offline on the CPU with Vosk. It needs no account,
+API key, or GPU. CI checks it only through
+[the voice harness](../../docs/voice-harness.md), with a virtual audio cable and
+a simulated target; the tray's voice path and a physical microphone are
+untested.
 
 ## Guided setup (recommended)
 
@@ -33,8 +34,6 @@ from the tray menu to repair it. Without a microphone, use
 
 ## Console demo
 
-### Vosk (recommended)
-
 On x64 Windows, extract the free
 [Vosk 0.3.45 Windows release](https://github.com/alphacep/vosk-api/releases/tag/v0.3.45)
 and [`vosk-model-small-en-us-0.15`](https://alphacephei.com/vosk/models).
@@ -45,26 +44,9 @@ paths with the local files:
 cargo run --locked --release -- --voice "C:\vosk\libvosk.dll" "C:\vosk\vosk-model-small-en-us-0.15"
 ```
 
-### sherpa-onnx Zipformer (optional)
-
-Extract the
-[sherpa-onnx v1.13.8 x64 Windows CPU runtime](https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-v1.13.8-win-x64-shared-MT-Release.tar.bz2).
-From the [English Zipformer 2023-06-26 model](https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26/tree/main),
-download `tokens.txt` and the three `*-epoch-99-avg-1-chunk-16-left-64.int8.onnx`
-files (encoder, decoder, joiner) into one directory. The supported DLL is
-`lib\sherpa-onnx-c-api.dll` from the runtime archive; the version is pinned
-because the native config layout is version-specific.
-
-```powershell
-cargo run --locked --release -- --voice-sherpa "C:\sherpa\lib\sherpa-onnx-c-api.dll" "C:\sherpa\model"
-```
-
-For either recognizer, keep the runtime DLLs together and use only trusted
-runtime and model files. Zipline loads the selected DLL as native code. If the
-runtime cannot open a model under a path with non-ASCII characters, try an
-ASCII path. Missing assets, malformed Zipformer token tables, and obvious
-Zipformer model download errors produce a diagnostic and point back to typed
-input.
+Keep the runtime DLLs together and use only trusted runtime and model files.
+Zipline loads the DLL as native code. If the runtime cannot open a model under
+a path with non-ASCII characters, try an ASCII path.
 
 ### Push-to-talk
 
@@ -76,10 +58,12 @@ accessible to desktop apps. Audio stays in memory and transcription is
 offline. With Vosk, recognition prefers command words and the names on
 screen, so a short command such as “click delete” is not heard as a
 similar-sounding phrase; other speech, and text you dictate after “type,”
-“set” or “search,” uses open vocabulary. After you release **Space**, the app prints what it heard. While you speak, changing
-hypotheses can start command resolution.
+“set” or “search,” uses open vocabulary. The tray app biases recognition
+toward the command words only, not the names on screen. After you release
+**Space**, the app prints what it heard. While you speak, a partial transcript
+that already matches a command only prints a notice.
 Only the final transcript can trigger actions through the app's safety and
-verification path. The examples use the simulated fixture; pass a supported
+verification path. The examples use the built-in simulation; pass a supported
 `--target` to use voice with a live app instead.
 
 The speech resolver understands common variants like “launch,” “tap,” and
@@ -93,13 +77,11 @@ earlier step can't be verified or requires confirmation. “Look up” fills a
 visible accessible Search field; it doesn't launch a browser or submit a query
 on its own.
 
-An optional local decision model such as Laya could implement
-`LocalSpeechFallback` for what the offline rules miss. Its suggestion must
-still resolve through the exact grammar and pass the usual safety and
-verification steps. No decision-model runtime or weights are included, and
-the fallback is off by default. The app's separate, opt-in `--brain` provider
-can be used on unmatched clauses; a remote provider receives redacted text
-and element names, never audio.
+`LocalSpeechFallback` is a hook for a local model to rephrase what the offline
+rules miss. Nothing implements it outside the tests. The voice CLI's separate,
+opt-in `--brain` provider can suggest one action for an unmatched clause; a
+remote provider receives redacted text and element names, never audio. The
+tray app has no provider.
 On Windows, store a BYOK key with `zipline byok-key set <provider> <ENV_VAR>`.
 Set the named environment variable securely before running this command; do
 not pass the key itself as an argument. Then select the provider on a voice
@@ -108,7 +90,7 @@ run with `--brain byok:<provider>:<model>`. To delete the stored key, run
 
 ### Audio file (no microphone)
 
-Add `--voice-file <AUDIO>` to either console recognizer. Use up to 30 seconds of
+Add `--voice-file <AUDIO>` to `--voice`. Use up to 30 seconds of
 16 kHz mono signed 16-bit little-endian PCM, either in a RIFF/WAV file or as
 headerless PCM. Convert only if the recording is not already in this format:
 
@@ -129,42 +111,32 @@ To replay a saved skill, say “run skill quick save” for a skill named
 own. If it matches more than one skill or set of values, Zipline asks you
 to rephrase without running anything.
 
-## CPU benchmark
+## CPU measurement
 
-Windows Server 2022, Intel Xeon Platinum 8559C, CPU only. We fed the same
-16 WAV files (eight commands, two Windows SAPI voices) in 100 ms chunks at
-real-time pace, three times per engine. Each process had a 4 GB Windows
-job-object commit cap. Sizes are extracted model files needed at runtime,
-excluding the recognizer DLLs and optional model variants.
+One run on a Windows Server 2022 VM (Intel Xeon Platinum 8559C, CPU only),
+not on a low-end PC and not with a microphone. The same 16 WAV files (eight
+commands, two Windows SAPI voices) were fed in 100 ms chunks at real-time
+pace, three times, under a 4 GB Windows job-object commit cap.
 
-| Model (CPU runtime) | First nonempty partial, median [range] | Partial coverage | Decode RTF ↓ | Peak working set | Model files | WER ↓ |
+| Model (CPU runtime) | First nonempty partial, median [range] | Partial coverage | Decode RTF | Peak working set | Model files | WER |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Small English 0.15 (Vosk 0.3.45) | 793 [719–1,054] ms | 48/48 | 0.341 | 175.2 MiB | 67.6 MiB | 0/156 (0%) |
-| 20M Feb 2023 int8 (sherpa-onnx 1.13.8) | 1,265 [810–2,111] ms | 36/48 | 0.043 | 106.5 MiB | 41.6 MiB | 117/156 (75.0%) |
-| Jun 2023 int8, with silence padding (sherpa-onnx 1.13.8) | 922 [921–959] ms | 48/48 | 0.099 | 155.3 MiB | 69.3 MiB | 18/156 (11.5%) |
 
-First-partial latency starts at playback of a warm recognizer and omits
-clips with no partial from the median. Decode real-time factor (RTF) divides
-time spent in recognition calls by recorded audio time, excluding playback
-waits and model startup. WER is word edit distance divided by reference words.
-Vosk produced earlier partials and fewer command word errors on this corpus.
-The optional June Zipformer was faster to decode once audio reached it but
-still less accurate on this corpus. These are synthetic, quiet commands on
-one host, not a human-speech accuracy study or a test of an entire 4 GB PC.
+First-partial latency starts at playback of a warm recognizer. Decode
+real-time factor (RTF) divides time spent in recognition calls by recorded
+audio time, excluding playback waits and model startup. WER is word edit
+distance divided by reference words. These are synthetic, quiet commands on
+one host, not a human-speech accuracy study or a test of a 4 GB PC. The
+sherpa-onnx models this run also covered were removed with that backend.
 
 ## Smoke tests
 
-CI tests the streaming contract and missing-model behavior without downloading
-native assets. To smoke-test Vosk without a microphone, convert the upstream
+The workspace tests cover the streaming contract with a scripted decoder and
+never load Vosk. To smoke-test Vosk without a microphone, convert the upstream
 [test.wav](https://github.com/alphacep/vosk-api/blob/master/python/example/test.wav)
 to raw 16 kHz mono signed 16-bit little-endian PCM. Set `VOSK_DLL` and
 `VOSK_MODEL` to the same local paths as above and `VOSK_TEST_PCM` to the PCM
 file. Run `cargo test --locked --test voice decodes_vosk_sample_offline -- --ignored`.
-
-For Zipformer, set `SHERPA_DLL` and `SHERPA_MODEL` to the paths above and
-`SHERPA_TEST_PCM` to raw 16 kHz mono signed 16-bit little-endian PCM of
-“open calculator” (tested with the Windows SAPI David voice). Run
-`cargo test --locked --test voice streams_zipformer_command_offline -- --ignored`.
 
 To check phrase biasing, record “click delete” in the same PCM format, set
 `VOSK_COMMAND_PCM` to it, and run

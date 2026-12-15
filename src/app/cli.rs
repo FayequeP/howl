@@ -78,7 +78,7 @@ impl Default for CliConfig {
 
 pub fn help_text() -> &'static str {
     "\
-Zipline — local-first Windows desktop & browser assistant ($0 baseline, no GPU)
+Zipline voice CLI: hears one spoken command and acts on one control
 
 Usage:
   zipline [OPTIONS] --voice <dll> <dir> Listen once with offline Vosk voice input (Windows)
