@@ -818,3 +818,57 @@ fn the_specification_examples_never_end_or_stop_after_a_step_line() {
         }
     }
 }
+
+/// The user presses the stop key once the task has polled `after` times.
+struct StopAfter {
+    polls: usize,
+    after: usize,
+}
+
+impl Inbox for StopAfter {
+    fn poll(&mut self) -> Option<String> {
+        None
+    }
+
+    fn stopped(&mut self) -> bool {
+        self.polls += 1;
+        self.polls > self.after
+    }
+}
+
+#[test]
+fn a_stop_ends_the_whole_task_and_keeps_done_steps() {
+    // The task checks at the start of each turn, before each chunk and before
+    // each action; find the check that falls between the first two actions.
+    let mut rig = Rig::new(|model| model.lines(&FILL));
+    let mut task = task("Fill this form");
+    let mut stops_at = None;
+    for after in 1..40 {
+        let mut attempt = Rig::new(|model| model.lines(&FILL));
+        attempt.inbox = Box::new(StopAfter { polls: 0, after });
+        let mut attempt_task = Task::new("Fill this form", Limits::default());
+        if attempt.run(&mut attempt_task) == Outcome::Stopped && attempt.executed().len() == 1 {
+            stops_at = Some(after);
+            break;
+        }
+    }
+    let after = stops_at.expect("some stop point leaves exactly one action run");
+    rig.inbox = Box::new(StopAfter { polls: 0, after });
+    assert_eq!(rig.run(&mut task), Outcome::Stopped);
+    assert_eq!(rig.screen.value(14), "Priya");
+    assert_eq!(rig.screen.value(15), "");
+    assert!(matches!(
+        task.queue().acts()[0].state,
+        ActState::Verified(_)
+    ));
+    assert_eq!(rig.model.prompts.len(), 1);
+}
+
+#[test]
+fn a_stop_before_the_first_reply_asks_no_model() {
+    let mut rig = Rig::new(|model| model.lines(&FILL));
+    rig.inbox = Box::new(StopAfter { polls: 0, after: 0 });
+    assert_eq!(rig.run(&mut task("Fill this form")), Outcome::Stopped);
+    assert!(rig.model.prompts.is_empty());
+    assert!(rig.executed().is_empty());
+}
