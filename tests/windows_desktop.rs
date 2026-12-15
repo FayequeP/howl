@@ -8,7 +8,10 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, WPARAM},
+    Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM},
+    System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess,
+    },
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 use zipline::{
@@ -16,9 +19,10 @@ use zipline::{
         NativeDesktop,
         contract::{Action, ActionExecutor, Operation, Route},
         desktop::{
-            AppSpec, Chord, DesktopAction, DesktopError, DesktopExecutor, DesktopReport,
-            OpenReport, PressReport, SwitchReport, TitleMatch, WaitCondition, WaitReport,
-            WindowChange, WindowInfo, WindowQuery, WindowRef, WindowSelector, process_stem,
+            AppSpec, Attribution, Chord, DesktopAction, DesktopError, DesktopExecutor,
+            DesktopReport, OpenReport, PressReport, SwitchReport, TitleMatch, WaitCondition,
+            WaitReport, WindowChange, WindowInfo, WindowQuery, WindowRef, WindowSelector,
+            process_stem,
         },
     },
     uia::{
@@ -71,14 +75,45 @@ impl Drop for Workspace {
     }
 }
 
-/// Ends the process that owns a test window, so an unsaved-changes prompt cannot linger.
-struct Owned(u32);
+/// A process this test launched, held by handle so cleanup can only end that process, even
+/// after its id is reused.
+struct Owned(HANDLE);
+
+impl Owned {
+    /// Hold the launched process, but only when the window Open returned belongs to it: the
+    /// test never kills, or sends input to, a process it cannot prove it started.
+    fn launched(report: &OpenReport) -> Self {
+        let (window, attribution) = report.window.as_ref().expect("Open returned a window");
+        assert_eq!(
+            (*attribution, window.window.process_id),
+            (Attribution::LaunchedProcess, report.process_id),
+            "this test needs a Notepad that opens its own process"
+        );
+        let process = unsafe {
+            OpenProcess(
+                PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                report.process_id,
+            )
+        }
+        .expect("open the launched process");
+        let owned = Self(process);
+        let mut owner = 0;
+        unsafe { GetWindowThreadProcessId(hwnd(window.window), Some(&mut owner)) };
+        assert_eq!(
+            owner, report.process_id,
+            "the handle is the window's process"
+        );
+        owned
+    }
+}
 
 impl Drop for Owned {
     fn drop(&mut self) {
-        let _ = Command::new("taskkill")
-            .args(["/PID", &self.0.to_string(), "/F"])
-            .output();
+        unsafe {
+            let _ = TerminateProcess(self.0, 1);
+            let _ = CloseHandle(self.0);
+        }
     }
 }
 
@@ -115,11 +150,8 @@ fn open(desktop: &mut NativeDesktop, app: AppSpec) -> (OpenReport, WindowInfo, O
     ) else {
         panic!("Notepad launches")
     };
-    let (window, _) = report
-        .window
-        .clone()
-        .expect("the launch report names the window Notepad opened");
-    let owner = Owned(window.window.process_id);
+    let owner = Owned::launched(&report);
+    let (window, _) = report.window.clone().unwrap();
     (report, window, owner)
 }
 
@@ -190,6 +222,7 @@ fn open_returns_notepads_new_window_and_alt_f4_closes_it() {
     assert!(
         desktop
             .windows()
+            .unwrap()
             .iter()
             .any(|other| other.window == window.window),
         "the returned window is a live desktop window"
@@ -246,8 +279,11 @@ fn ctrl_s_saves_the_document_to_disk() {
     let window = appeared
         .window
         .expect("the wait names the window that appeared");
-    let _owner =
-        (window.window.process_id != notepad.0.id()).then(|| Owned(window.window.process_id));
+    assert_eq!(
+        window.window.process_id,
+        notepad.0.id(),
+        "the document opened in the Notepad process this test started"
+    );
 
     let (mut reader, _events, mut executor) = until("attach UI Automation to Notepad", || {
         NativeUi::for_window(hwnd(window.window)).ok()
@@ -415,4 +451,98 @@ fn waits_time_out_honestly_and_observe_a_window_closing() {
     assert!(closed.met, "the wait saw Notepad close: {closed:?}");
     assert!(!closed.already);
     assert_eq!(closed.window.map(|info| info.window), Some(window));
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn a_press_reaches_the_named_window_behind_another() {
+    let mut desktop = NativeDesktop::new();
+    let (_, behind, _behind_owner) = open(&mut desktop, AppSpec::Path(notepad_path()));
+    let (_, front, _front_owner) = open(&mut desktop, AppSpec::Name("notepad".into()));
+    assert!(switch(&mut desktop, front.window).activated());
+    assert_eq!(unsafe { GetForegroundWindow() }, hwnd(front.window));
+
+    let report = press(&mut desktop, behind.window, "Ctrl+S").expect("Ctrl+S is sent");
+    let save_as = WindowQuery {
+        title: Some(TitleMatch::Exact("Save As".into())),
+        process: Some("notepad".into()),
+    };
+    let appeared = wait(
+        &mut desktop,
+        WaitCondition::Appears(save_as.clone()),
+        STARTUP,
+    );
+    assert!(appeared.met, "Ctrl+S opened Save As: {report:?}");
+    let dialogs = desktop
+        .windows()
+        .unwrap()
+        .into_iter()
+        .filter(|window| save_as.matches(window))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        dialogs
+            .iter()
+            .map(|dialog| dialog.owner)
+            .collect::<Vec<_>>(),
+        [Some(behind.window.handle)],
+        "the dialog belongs to the window behind, and the window in front got nothing"
+    );
+    assert!(
+        unsafe { IsWindowEnabled(hwnd(front.window)) }.as_bool(),
+        "the window that was in front has no dialog"
+    );
+    let dialog = dialogs[0].window;
+    press(&mut desktop, dialog, "Escape").expect("Escape is sent");
+    assert!(
+        wait(
+            &mut desktop,
+            WaitCondition::ClosesWindow(dialog),
+            Duration::from_secs(10)
+        )
+        .met
+    );
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn shell_windows_are_refused_without_sending_input() {
+    let mut desktop = NativeDesktop::new();
+    for class in ["Progman", "Shell_TrayWnd"] {
+        let Ok(shell) = (unsafe { FindWindowW(&windows::core::HSTRING::from(class), None) }) else {
+            println!("  no {class} window on this desktop");
+            continue;
+        };
+        let mut process_id = 0;
+        let thread_id = unsafe { GetWindowThreadProcessId(shell, Some(&mut process_id)) };
+        let reference = WindowRef {
+            handle: shell.0 as usize,
+            process_id,
+            thread_id,
+        };
+        if !unsafe { IsWindowVisible(shell) }.as_bool() {
+            println!("  {class} is not visible here");
+            continue;
+        }
+        assert_eq!(
+            press(&mut desktop, reference, "Alt+F4").map(|_| ()),
+            Err(DesktopError::NotAppWindow),
+            "{class}"
+        );
+        assert!(matches!(
+            run(
+                &mut desktop,
+                DesktopAction::SwitchTo(WindowSelector::Window(reference))
+            ),
+            Err(DesktopError::NotAppWindow)
+        ));
+    }
+    assert!(
+        windows_with_title("Shut Down Windows").is_empty(),
+        "Alt+F4 never reached the desktop"
+    );
+}
+
+fn windows_with_title(title: &str) -> Vec<HWND> {
+    let title = windows::core::HSTRING::from(title);
+    unsafe { FindWindowW(None, &title) }.into_iter().collect()
 }

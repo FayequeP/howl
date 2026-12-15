@@ -15,14 +15,19 @@ A window is named by a `WindowRef` (handle, process and thread) or a `WindowQuer
 (title and/or process). A query must match exactly one visible app window; several
 matches fail as `Ambiguous` with the candidates, so the caller can pick one. A
 `WindowRef` whose window closed, was hidden, or whose handle now belongs to
-another thread fails as `StaleWindow`. Refusals and impossible requests are
+another thread fails as `StaleWindow`. References and queries share one window
+policy (`is_target_window`): the desktop, the taskbar and other shell windows,
+cloaked, tool and non-activating windows, and every window of Zipline's own process
+(such as its confirmation dialog) are never listed, and a reference to one fails as
+`NotAppWindow`. Windows are listed with `EnumWindows`; a failed scan is an error or,
+inside a wait or a press report, no evidence, never a short list. Refusals and impossible requests are
 errors. An action that ran is reported with what was observed, and
 `DesktopReport::verification` turns that into `Verified` or `Unknown`.
 
 | Action | What it does | Evidence in the report | `Verified` when |
 |---|---|---|---|
 | `Press` | Sends one key or chord to the named window under the foreground lease. The window stays in front. | Window-level changes within 1 s: target closed, a window of its process or owned by it opened, its title changed, the foreground moved. | Any change was seen. Typing, Tab and arrows change nothing at this level and report `Unknown`. A slow dialog (a cold Save As took over 1 s in CI) can appear after the report: follow with `Wait`. |
-| `Open` | Launches a program by name or absolute `.exe` path, never elevated, and waits up to the timeout for its window. | The window and how it was attributed: the launched process, the program's name (launcher stubs), the only new foreground window, or an existing window reused. | A window was attributed. |
+| `Open` | Launches a program by name or absolute `.exe` path, never elevated, and waits up to the timeout for its window. | The window and how it was attributed: the launched process, the program's name (launcher stubs), or an existing window reused. A new window tied to the launch by neither process nor name is never returned as its window; it is listed in `unattributed`. | A window was attributed. |
 | `SwitchTo` | Restores the window if minimized and asks Windows to bring it to the front. | The foreground window afterwards. | The target, or a window it owns, is in front. |
 | `Wait` | Polls for a matching window to appear, for none to match, or for one window to close; at most 60 s. | Whether it happened, the window involved, and the time taken. | The condition held. A timeout is an observed negative: `met: false`. |
 
@@ -82,7 +87,8 @@ from the chord, the target window's title, class and process, and the app's stat
   `control`), an installer, or an unknown path is not.
 - Programs that need elevation fail with `LaunchFailed`; the adapter never elevates.
   A UAC prompt or "run as administrator" must stay blocked upstream.
-- `Attribution::Reused` and `Foreground` are weaker evidence than `LaunchedProcess`.
+- `Attribution::Reused` and `ProcessName` are weaker evidence than `LaunchedProcess`.
+  Windows in `unattributed` are not evidence of the launch at all.
   Verify the title before acting further.
 
 **SwitchTo**

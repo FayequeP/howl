@@ -2,7 +2,7 @@ use super::{ForegroundLease, key, user_input_held};
 use crate::actions::desktop::{
     AppSpec, Chord, DesktopAction, DesktopError, DesktopExecutor, DesktopReport, MAX_WAIT,
     OpenReport, PressReport, SwitchReport, WaitCondition, WaitReport, WindowInfo, WindowRef,
-    WindowSelector, attribute_launch, is_app_window, select_window, window_changes,
+    WindowSelector, attribute_launch, check_wait, is_target_window, select_window, window_changes,
 };
 use std::{
     collections::HashMap,
@@ -15,7 +15,7 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HWND},
+        Foundation::{CloseHandle, HWND, LPARAM},
         Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
         System::{
             Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW},
@@ -26,7 +26,7 @@ use windows::{
         },
         UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
-    core::{HSTRING, PCWSTR, PWSTR},
+    core::{BOOL, HSTRING, PCWSTR, PWSTR},
 };
 
 /// How long a key press waits for a window-level change before reporting none.
@@ -47,8 +47,9 @@ impl NativeDesktop {
         Self
     }
 
-    /// Visible application windows, front first.
-    pub fn windows(&self) -> Vec<WindowInfo> {
+    /// Visible application windows that actions may target, front first. Zipline's own
+    /// windows are never listed.
+    pub fn windows(&self) -> Result<Vec<WindowInfo>, DesktopError> {
         windows()
     }
 }
@@ -166,23 +167,39 @@ fn describe(window: HWND, names: &mut HashMap<u32, String>) -> Option<WindowInfo
     })
 }
 
-fn windows() -> Vec<WindowInfo> {
+unsafe extern "system" fn collect(window: HWND, list: LPARAM) -> BOOL {
+    unsafe { (*(list.0 as *mut Vec<HWND>)).push(window) };
+    BOOL(1)
+}
+
+/// Every top-level window. `EnumWindows` snapshots the list before calling back, so a window
+/// destroyed during the scan cannot end it early; a failed scan is an error, never a short list.
+fn top_level_windows() -> Result<Vec<HWND>, DesktopError> {
+    let mut list = Vec::<HWND>::new();
+    unsafe { EnumWindows(Some(collect), LPARAM(&raw mut list as isize)) }
+        .map_err(|_| DesktopError::Unavailable)?;
+    Ok(list)
+}
+
+fn style(window: HWND) -> (u32, bool) {
+    (
+        unsafe { GetWindowLongW(window, GWL_EXSTYLE) } as u32,
+        is_cloaked(window),
+    )
+}
+
+fn windows() -> Result<Vec<WindowInfo>, DesktopError> {
+    let own = std::process::id();
     let mut names = HashMap::new();
-    let mut found = Vec::new();
-    let mut next = unsafe { GetTopWindow(None) };
-    while let Ok(window) = next {
-        if unsafe { IsWindowVisible(window) }.as_bool() {
-            let ex_style = unsafe { GetWindowLongW(window, GWL_EXSTYLE) } as u32;
-            let title = window_text(window);
-            if is_app_window(&class_name(window), &title, ex_style, is_cloaked(window))
-                && let Some(info) = describe(window, &mut names)
-            {
-                found.push(info);
-            }
-        }
-        next = unsafe { GetWindow(window, GW_HWNDNEXT) };
-    }
-    found
+    Ok(top_level_windows()?
+        .into_iter()
+        .filter(|&window| unsafe { IsWindowVisible(window) }.as_bool())
+        .filter_map(|window| {
+            let info = describe(window, &mut names)?;
+            let (ex_style, cloaked) = style(window);
+            is_target_window(&info, ex_style, cloaked, own).then_some(info)
+        })
+        .collect())
 }
 
 fn foreground() -> Option<WindowInfo> {
@@ -192,17 +209,39 @@ fn foreground() -> Option<WindowInfo> {
         .flatten()
 }
 
+/// Name exactly one target window. A reference gets the same policy as a query: the desktop,
+/// the taskbar, cloaked, tool and non-activating windows and Zipline's own windows are refused.
 fn resolve(selector: &WindowSelector) -> Result<WindowInfo, DesktopError> {
     match selector {
         WindowSelector::Window(window) if is_live(*window) => {
-            describe(handle(*window), &mut HashMap::new()).ok_or(DesktopError::StaleWindow)
+            let hwnd = handle(*window);
+            let info = describe(hwnd, &mut HashMap::new()).ok_or(DesktopError::StaleWindow)?;
+            if info.window != *window {
+                return Err(DesktopError::StaleWindow);
+            }
+            let (ex_style, cloaked) = style(hwnd);
+            if is_target_window(&info, ex_style, cloaked, std::process::id()) {
+                Ok(info)
+            } else {
+                Err(DesktopError::NotAppWindow)
+            }
         }
         WindowSelector::Window(_) => Err(DesktopError::StaleWindow),
-        WindowSelector::Query(_) => select_window(&windows(), selector),
+        WindowSelector::Query(_) => select_window(&windows()?, selector),
     }
 }
 
 fn press(target: &WindowSelector, chord: &Chord) -> Result<PressReport, DesktopError> {
+    press_with(target, chord, || {})
+}
+
+/// `before_send` runs inside the lease just before the final checks; tests use it to move the
+/// foreground and observe the refusal.
+fn press_with(
+    target: &WindowSelector,
+    chord: &Chord,
+    before_send: impl FnOnce(),
+) -> Result<PressReport, DesktopError> {
     let strokes = chord.strokes()?;
     let target = resolve(target)?;
     let window = handle(target.window);
@@ -230,19 +269,24 @@ fn press(target: &WindowSelector, chord: &Chord) -> Result<PressReport, DesktopE
     if user_input_held() {
         return Err(DesktopError::UserInputActive);
     }
-    let before = windows();
+    let before = windows()?;
     let lease = ForegroundLease::acquire(window).map_err(|_| DesktopError::FocusRefused)?;
+    before_send();
     send_keys(lease, &inputs)?;
     let start = Instant::now();
     let changes = loop {
         let title = is_live(target.window).then(|| window_text(window));
-        let changes = window_changes(
-            &target,
-            &before,
-            &windows(),
-            title.as_deref(),
-            foreground().as_ref(),
-        );
+        let changes = windows()
+            .map(|after| {
+                window_changes(
+                    &target,
+                    &before,
+                    &after,
+                    title.as_deref(),
+                    foreground().as_ref(),
+                )
+            })
+            .unwrap_or_default();
         if !changes.is_empty() || start.elapsed() >= PRESS_SETTLE {
             break changes;
         }
@@ -323,7 +367,7 @@ fn open(app: &AppSpec, timeout: Duration) -> Result<OpenReport, DesktopError> {
         return Err(DesktopError::TimeoutTooLong);
     }
     let program = app.resolve(registered_app, &search_directories(), Path::is_file)?;
-    let before = windows();
+    let before = windows()?;
     let mut child = Command::new(&program)
         .current_dir(program.parent().unwrap_or(Path::new(r"C:\")))
         .stdin(Stdio::null())
@@ -338,15 +382,19 @@ fn open(app: &AppSpec, timeout: Duration) -> Result<OpenReport, DesktopError> {
         .unwrap_or_default();
     let start = Instant::now();
     let mut exited = None;
+    let mut after = before.clone();
     let window = loop {
         if exited.is_none() && matches!(child.try_wait(), Ok(Some(_))) {
             exited = Some(Instant::now());
         }
         let timed_out = start.elapsed() >= timeout;
         let allow_reuse = timed_out || exited.is_some_and(|at| at.elapsed() >= REUSE_GRACE);
+        if let Ok(scan) = windows() {
+            after = scan;
+        }
         let attributed = attribute_launch(
             &before,
-            &windows(),
+            &after,
             process_id,
             &name,
             foreground().map(|window| window.window),
@@ -357,10 +405,19 @@ fn open(app: &AppSpec, timeout: Duration) -> Result<OpenReport, DesktopError> {
         }
         thread::sleep(POLL * 2);
     };
+    let unattributed = if window.is_some() {
+        Vec::new()
+    } else {
+        after
+            .into_iter()
+            .filter(|window| !before.iter().any(|old| old.window == window.window))
+            .collect()
+    };
     Ok(OpenReport {
         program,
         process_id,
         window,
+        unattributed,
         exit_code: child
             .try_wait()
             .ok()
@@ -408,26 +465,20 @@ fn wait(condition: &WaitCondition, timeout: Duration) -> Result<WaitReport, Desk
     let mut seen = None;
     let mut first = true;
     loop {
-        let (met, window) = match condition {
-            WaitCondition::Appears(query) => {
-                let found = windows().into_iter().find(|window| query.matches(window));
-                (found.is_some(), found)
-            }
-            WaitCondition::Closes(query) => {
-                let found = windows().into_iter().find(|window| query.matches(window));
-                let met = found.is_none();
-                if found.is_some() {
-                    seen = found;
-                }
-                (met, seen.clone())
-            }
-            WaitCondition::ClosesWindow(window) => {
-                let met = !is_live(*window);
-                if !met && seen.is_none() {
-                    seen = describe(handle(*window), &mut HashMap::new());
-                }
-                (met, seen.clone())
-            }
+        let scan = windows().ok();
+        let (met, found) = check_wait(condition, scan.as_deref(), is_live);
+        if found.is_some() {
+            seen = found.clone();
+        }
+        if let WaitCondition::ClosesWindow(target) = condition
+            && !met
+            && seen.is_none()
+        {
+            seen = describe(handle(*target), &mut HashMap::new());
+        }
+        let window = match condition {
+            WaitCondition::Appears(_) => found,
+            _ => seen.clone(),
         };
         let elapsed = start.elapsed();
         if met || elapsed >= timeout {
@@ -443,3 +494,6 @@ fn wait(condition: &WaitCondition, timeout: Duration) -> Result<WaitReport, Desk
         thread::sleep((POLL * 2).min(timeout - elapsed));
     }
 }
+
+#[cfg(test)]
+mod tests;

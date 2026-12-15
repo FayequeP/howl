@@ -45,6 +45,9 @@ jobs:
         run: |
           cargo test --locked --test windows_tasks --test windows_desktop -- --ignored --test-threads=1 --nocapture 2>&1 |
             Tee-Object -FilePath windows-tasks.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --lib actions::native::desktop:: -- --ignored --test-threads=1 --nocapture 2>&1 |
+            Tee-Object -FilePath windows-tasks.log -Append
           exit $LASTEXITCODE
       - uses: actions/upload-artifact@v4
         if: always()
