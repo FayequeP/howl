@@ -771,4 +771,37 @@ fn partial_whole_word_matching_resolves_unique_targets_and_asks_when_ambiguous()
             },
         }))
     );
+
+    // Partial match across different eligible roles (Button + Other/link) is ambiguous and asks.
+    let mixed_roles = Snapshot {
+        version: 4,
+        quality: TreeQuality::Usable,
+        elements: vec![
+            element(1, Role::Button, "Search Wikipedia"),
+            element(2, Role::Other, "Search docs"),
+        ],
+    };
+    assert_eq!(
+        Grammar.resolve("click Search", &mixed_roles),
+        Resolution::Ambiguous
+    );
+    assert_eq!(
+        clarifying_question("click Search", &mixed_roles, true).as_deref(),
+        Some("Which one: \"Search Wikipedia\" or \"Search docs\"?")
+    );
+
+    // A longer control name containing "Save and Close" must not stop splitting chained commands.
+    let chained = Snapshot {
+        version: 5,
+        quality: TreeQuality::Usable,
+        elements: vec![
+            element(1, Role::Button, "Save"),
+            element(2, Role::Button, "Close"),
+            element(3, Role::Button, "Save and Close Dialog"),
+        ],
+    };
+    assert_eq!(
+        zipline::commands::speech::next_clause("click Save and Close", &chained),
+        ("click Save", "Close")
+    );
 }

@@ -111,6 +111,10 @@ impl CommandResolver for Grammar {
     }
 }
 
+pub(super) fn resolve_exact(command: &str, snapshot: &Snapshot) -> Resolution {
+    resolve_detailed(command, snapshot, MatchMode::Exact).into_resolution()
+}
+
 /// Names of the distinct elements that caused `command` to be ambiguous on `snapshot`.
 pub fn ambiguous_targets(command: &str, snapshot: &Snapshot, spoken: bool) -> Vec<String> {
     let DetailedResolution::Ambiguous(candidates) =
@@ -684,26 +688,24 @@ fn find_matches<'s>(
             if needle.is_empty() {
                 continue;
             }
-            for role in roles {
-                let matches: Vec<_> = targets
-                    .snapshot
-                    .elements
-                    .iter()
-                    .filter(|element| {
-                        if element.role != *role {
-                            return false;
-                        }
-                        let normalized = normalize_name(&element.name);
-                        contains_words(&target_words(&normalized), &needle)
-                    })
-                    .collect();
-                if let Some(&element) = matches.first() {
-                    return if matches.len() == 1 {
-                        Ok(element)
-                    } else {
-                        Err(matches)
-                    };
-                }
+            let matches: Vec<_> = targets
+                .snapshot
+                .elements
+                .iter()
+                .filter(|element| {
+                    if !roles.contains(&element.role) {
+                        return false;
+                    }
+                    let normalized = normalize_name(&element.name);
+                    contains_words(&target_words(&normalized), &needle)
+                })
+                .collect();
+            if let Some(&element) = matches.first() {
+                return if matches.len() == 1 {
+                    Ok(element)
+                } else {
+                    Err(matches)
+                };
             }
         }
     }
