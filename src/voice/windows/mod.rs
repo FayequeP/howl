@@ -25,6 +25,58 @@ pub use vosk::Vosk;
 
 const RELEASE_POLL_MS: u32 = 15;
 
+/// An offline recognizer for desktop callers without an interactive console.
+pub struct DesktopVoice {
+    voice: PushToTalk<Microphone, Vosk>,
+    event: windows::Win32::Foundation::HANDLE,
+}
+
+impl DesktopVoice {
+    pub fn load(dll: &Path, model: &Path) -> Result<Self, Box<dyn Error>> {
+        let decoder = Vosk::load(dll, model)?;
+        let mic = Microphone::new()?;
+        let event = mic.event();
+        Ok(Self {
+            voice: PushToTalk::new(mic, decoder),
+            event,
+        })
+    }
+
+    /// Capture while held, reporting when capture starts and when it stops.
+    pub fn listen_while_held(
+        &mut self,
+        held: impl Fn() -> bool,
+        started: impl FnOnce(),
+        released: impl FnOnce(),
+    ) -> Result<Option<String>, Box<dyn Error>> {
+        if !held() {
+            return Ok(None);
+        }
+        self.voice.press_to_talk()?;
+        started();
+        let deadline = Instant::now() + Duration::from_secs(MAX_SECONDS);
+        while held() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.voice.cancel();
+                return Err("push-to-talk timed out; limit is 30 seconds".into());
+            }
+            let wait = (remaining.as_millis().max(1) as u32).min(RELEASE_POLL_MS);
+            let ready = unsafe { WaitForMultipleObjects(&[self.event], false, wait) };
+            if ready == WAIT_OBJECT_0 {
+                for _ in 0..mic::BUFFER_COUNT {
+                    self.voice.poll_partial()?;
+                }
+            } else if ready != WAIT_TIMEOUT {
+                self.voice.cancel();
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
+        released();
+        Ok(self.voice.release_and_transcribe()?)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum SpaceAction {
     Wait,

@@ -152,6 +152,16 @@ pub fn step_status(outcome: StepOutcome) -> &'static str {
     }
 }
 
+#[cfg(windows)]
+pub fn voice_status(outcome: StepOutcome) -> &'static str {
+    match outcome {
+        StepOutcome::NeedsConfirmation(_) => {
+            "This needs confirmation. Type the command to review it."
+        }
+        _ => step_status(outcome),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
