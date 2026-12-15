@@ -1,4 +1,5 @@
 use super::{
+    SYNTHETIC_INPUT_TAG,
     contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route},
     is_letter_or_digit, receipt_for, spoken_append_needs_separator,
 };
@@ -541,6 +542,7 @@ fn mouse(dx: i32, dy: i32, mouse_data: u32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
                 dy,
                 mouseData: mouse_data,
                 dwFlags: flags,
+                dwExtraInfo: SYNTHETIC_INPUT_TAG,
                 ..Default::default()
             },
         },
@@ -555,6 +557,7 @@ fn key(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
                 wVk: vk,
                 wScan: scan,
                 dwFlags: flags,
+                dwExtraInfo: SYNTHETIC_INPUT_TAG,
                 ..Default::default()
             },
         },

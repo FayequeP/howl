@@ -21,7 +21,7 @@ errors. An action that ran is reported with what was observed, and
 
 | Action | What it does | Evidence in the report | `Verified` when |
 |---|---|---|---|
-| `Press` | Sends one key or chord to the named window under the foreground lease. The window stays in front. | Window-level changes within 1 s: target closed, a window of its process or owned by it opened, its title changed, the foreground moved. | Any change was seen. Typing, Tab and arrows change nothing at this level and report `Unknown`. |
+| `Press` | Sends one key or chord to the named window under the foreground lease. The window stays in front. | Window-level changes within 1 s: target closed, a window of its process or owned by it opened, its title changed, the foreground moved. | Any change was seen. Typing, Tab and arrows change nothing at this level and report `Unknown`. A slow dialog (a cold Save As took over 1 s in CI) can appear after the report: follow with `Wait`. |
 | `Open` | Launches a program by name or absolute `.exe` path, never elevated, and waits up to the timeout for its window. | The window and how it was attributed: the launched process, the program's name (launcher stubs), the only new foreground window, or an existing window reused. | A window was attributed. |
 | `SwitchTo` | Restores the window if minimized and asks Windows to bring it to the front. | The foreground window afterwards. | The target, or a window it owns, is in front. |
 | `Wait` | Polls for a matching window to appear, for none to match, or for one window to close; at most 60 s. | Whether it happened, the window involved, and the time taken. | The condition held. A timeout is an observed negative: `met: false`. |
@@ -33,6 +33,9 @@ errors. An action that ran is reported with what was observed, and
   and in front within the lease. The user must not be holding Ctrl, Shift, Alt,
   Windows or a mouse button. If Windows accepts only part of a chord, the remaining
   key releases are sent so no modifier stays held.
+- Every keyboard and mouse event this layer sends carries `SYNTHETIC_INPUT_TAG` in
+  `dwExtraInfo`, so a low-level hook can tell Zipline's input from the user's with
+  `is_synthetic_input`.
 - A key press does not restore the previous foreground window: queued input cannot
   be recalled, and a dialog the keys opened should stay in front.
 - Chords hold Ctrl, Shift and Alt only. The Windows key and desktop-wide shortcuts

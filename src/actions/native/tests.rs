@@ -180,3 +180,21 @@ fn send_input_requires_a_live_lease_and_produces_native_evidence() {
     };
     crate::uia::native::assert_document_text(&executor.session.element(editor).unwrap(), text);
 }
+
+#[test]
+fn every_synthesized_event_carries_the_zipline_tag() {
+    let keyboard = key(VK_S, 0, KEYEVENTF_KEYUP);
+    let pointer = mouse(0, 0, 0, MOUSEEVENTF_LEFTDOWN);
+    unsafe {
+        assert!(super::super::is_synthetic_input(
+            keyboard.Anonymous.ki.dwExtraInfo
+        ));
+        assert!(super::super::is_synthetic_input(
+            pointer.Anonymous.mi.dwExtraInfo
+        ));
+    }
+    assert!(
+        !super::super::is_synthetic_input(0),
+        "the user's input carries no tag"
+    );
+}
