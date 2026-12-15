@@ -71,6 +71,13 @@ fn voice_paths(
 }
 
 fn load() -> Option<DesktopVoice> {
+    let root = zipline::voice::setup::default_voice_root();
+    if let zipline::voice::setup::VoiceInstallStatus::Ready(paths) =
+        zipline::voice::setup::detect_configured_voice_install(root.as_deref())
+        && let Ok(voice) = DesktopVoice::load(&paths.dll, &paths.model, &shell::demo_vocabulary())
+    {
+        return Some(voice);
+    }
     let (dll, model) = voice_paths(
         env::var_os("LOCALAPPDATA").map(PathBuf::from),
         env::var_os("VOSK_DLL").map(PathBuf::from),
