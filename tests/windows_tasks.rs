@@ -2,9 +2,12 @@
 
 use std::{
     cell::RefCell,
-    env, fs, io,
+    env,
+    ffi::OsString,
+    fs, io,
     io::{BufRead, BufReader, Write},
     net::{Ipv4Addr, TcpListener},
+    os::windows::process::CommandExt,
     path::PathBuf,
     process::{Child, Command},
     sync::mpsc,
@@ -330,15 +333,21 @@ fn explorer_navigates_and_creates_a_folder() {
     fs::create_dir(&destination).expect("seed the navigation target");
     fs::write(destination.join("Destination marker"), "").expect("seed the navigation marker");
     let destination_name = destination.file_name().unwrap().to_str().unwrap();
+    let mut args = OsString::from("/separate,\"");
+    args.push(&workspace.0);
+    args.push("\"");
+    // Explorer parses its own comma-delimited command line.
     let _launcher = Launched(
         system_app("explorer.exe")
-            .arg("/n,")
-            .arg(&workspace.0)
+            .raw_arg(args)
             .spawn()
             .expect("launch Explorer"),
     );
     let window = window("Explorer opens the test workspace", || {
-        windows_with(|title| title == root_name, &["CabinetWClass"])
+        windows_with(
+            |title| title.rsplit('\\').next() == Some(root_name),
+            &["CabinetWClass"],
+        )
     });
     let mut adapters = native(&window);
     wait_for(
