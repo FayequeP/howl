@@ -1,9 +1,11 @@
+use std::cell::Cell;
 use zipline::{
     actions::contract::{Action, Operation},
     commands::{
         Grammar,
         contract::{CommandResolver, Resolution},
         impact_for, normalize_name,
+        speech::{LocalSpeechFallback, SpeechResolver, clauses},
     },
     safety::contract::{Impact, Proposal},
     uia::contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
@@ -44,6 +46,167 @@ fn action(command: &str, snapshot: &Snapshot) -> (u64, Operation, Impact) {
         }) => (target.id, operation, impact),
         other => panic!("{command:?} resolved to {other:?}"),
     }
+}
+
+fn spoken_action(clause: &str, snapshot: &Snapshot) -> (u64, Operation, Impact) {
+    match SpeechResolver::default().resolve(clause, snapshot) {
+        Resolution::Action(Proposal { action, impact }) => {
+            (action.target.id, action.operation, impact)
+        }
+        other => panic!("{clause:?} resolved to {other:?}"),
+    }
+}
+
+#[test]
+fn spoken_clauses_normalize_without_changing_written_commands() {
+    let mut snapshot = dialog();
+    snapshot.elements.extend([
+        element(11, Role::Other, "Chrome"),
+        element(12, Role::Button, "Blue Send"),
+        element(13, Role::Button, "Research and Development"),
+    ]);
+    assert_eq!(
+        clauses("Uh, can you open Chrome and look up cats and dogs")
+            .map(|clause| { spoken_action(clause, &snapshot) })
+            .collect::<Vec<_>>(),
+        vec![
+            (11, Operation::Invoke, Impact::Routine),
+            (
+                4,
+                Operation::SetValue("cats and dogs".into()),
+                Impact::Routine
+            ),
+        ],
+    );
+    assert_eq!(spoken_action("Start Chrome", &snapshot).0, 11);
+    assert_eq!(
+        spoken_action("Could you please launch Chrome?", &snapshot).0,
+        11
+    );
+    assert_eq!(
+        spoken_action("Google Cats", &snapshot).1,
+        Operation::SetValue("Cats".into())
+    );
+    assert_eq!(
+        spoken_action("Um, could you tap the blue send button, please?", &snapshot),
+        (12, Operation::Invoke, Impact::Send),
+    );
+    assert_eq!(
+        spoken_action("scroll up twenty-one lines in Folder list", &snapshot).1,
+        Operation::Scroll { lines: -21 }
+    );
+    assert_eq!(
+        Grammar.resolve("start Chrome", &snapshot),
+        Resolution::Unmatched
+    );
+    assert_eq!(
+        Grammar.resolve("scroll up twenty-one lines in Folder list", &snapshot),
+        Resolution::Unmatched
+    );
+    let compound = r#"type "One and then click save" into Search and then hit Save"#;
+    assert_eq!(
+        clauses(compound)
+            .map(|clause| spoken_action(clause, &snapshot).1)
+            .collect::<Vec<_>>(),
+        [
+            Operation::SetValue("One and then click save".into()),
+            Operation::Invoke
+        ],
+    );
+    assert_eq!(
+        clauses("click Research and Development").collect::<Vec<_>>(),
+        ["click Research and Development"],
+    );
+}
+
+#[test]
+fn speech_fuzzy_matching_preserves_impact_and_refuses_unsupported_qualifiers() {
+    let mut snapshot = dialog();
+    assert_eq!(
+        spoken_action("click Deelte", &snapshot),
+        (7, Operation::Invoke, Impact::Delete)
+    );
+    assert_eq!(
+        spoken_action(
+            "click File-Name",
+            &Snapshot {
+                elements: vec![element(1, Role::Button, "File Name")],
+                ..snapshot.clone()
+            }
+        )
+        .0,
+        1
+    );
+    assert_eq!(
+        SpeechResolver::default().resolve("click the blue send button", &snapshot),
+        Resolution::Unmatched
+    );
+    snapshot.elements.extend([
+        element(11, Role::Button, "Browse"),
+        element(12, Role::Button, "Browser"),
+        element(13, Role::Button, "Browse 2"),
+    ]);
+    assert_eq!(spoken_action("click Browser", &snapshot).0, 12);
+    assert_eq!(
+        SpeechResolver::default().resolve("click browsee", &snapshot),
+        Resolution::Ambiguous
+    );
+    assert_eq!(
+        SpeechResolver::default().resolve("click Browse 3", &snapshot),
+        Resolution::Unmatched
+    );
+}
+
+struct Fallback<'a> {
+    calls: &'a Cell<usize>,
+    suggestion: &'a str,
+}
+
+impl LocalSpeechFallback for Fallback<'_> {
+    fn suggest_command(&self, _: &str, _: &Snapshot) -> Option<String> {
+        self.calls.set(self.calls.get() + 1);
+        Some(self.suggestion.into())
+    }
+}
+
+#[test]
+fn optional_fallback_only_handles_misses_and_must_return_an_exact_current_command() {
+    let mut snapshot = dialog();
+    let calls = Cell::new(0);
+    let fallback = Fallback {
+        calls: &calls,
+        suggestion: "click Delete",
+    };
+    let speech = SpeechResolver::with_fallback(&fallback);
+    assert!(matches!(
+        speech.resolve("please tap Save", &snapshot),
+        Resolution::Action(_)
+    ));
+    snapshot.elements.push(element(11, Role::Button, "Save"));
+    assert_eq!(
+        speech.resolve("click save", &snapshot),
+        Resolution::Ambiguous
+    );
+    assert_eq!(calls.get(), 0);
+    assert!(matches!(
+        speech.resolve("get rid of it", &snapshot),
+        Resolution::Action(Proposal {
+            impact: Impact::Delete,
+            ..
+        })
+    ));
+    assert_eq!(calls.get(), 1);
+    snapshot.elements.retain(|element| element.name != "Delete");
+    assert_eq!(
+        speech.resolve("get rid of it", &snapshot),
+        Resolution::Unmatched
+    );
+    snapshot.quality = TreeQuality::Unavailable;
+    assert_eq!(
+        speech.resolve("get rid of it", &snapshot),
+        Resolution::Unmatched
+    );
+    assert_eq!(calls.get(), 2);
 }
 
 #[test]

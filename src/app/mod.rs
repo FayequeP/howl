@@ -142,11 +142,11 @@ fn run_with_config(config: CliConfig, io: &mut dyn UserIo) -> ExitCode {
         Route::BackgroundOnly
     };
 
-    let voice_command = match &config.mode {
+    let transcript = match &config.mode {
         RunMode::Voice { dll, model } => {
             let snapshot = driver.snapshot();
             match listen_for_voice(dll, model, &snapshot, io) {
-                Ok(Some(command)) => Some(command),
+                Ok(Some(transcript)) => Some(transcript),
                 Ok(None) => return ExitCode::SUCCESS,
                 Err(error) => {
                     io.eprintln(&format!("Voice input: {error}"));
@@ -173,8 +173,8 @@ fn run_with_config(config: CliConfig, io: &mut dyn UserIo) -> ExitCode {
         RunMode::Interactive => session.run_repl(io),
         RunMode::Command(command) => session.run_one_shot(&command, io),
         RunMode::Voice { .. } => {
-            if let Some(command) = voice_command {
-                session.run_one_shot(&command, io)
+            if let Some(transcript) = transcript {
+                session.run_spoken_request(&transcript, io)
             } else {
                 ExitCode::SUCCESS
             }
@@ -191,11 +191,14 @@ fn listen_for_voice(
     io: &mut dyn UserIo,
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
     use crate::commands::{
-        Grammar,
         contract::{CommandResolver, Resolution},
+        speech::{SpeechResolver, clauses},
     };
+    let resolver = SpeechResolver::default();
     crate::voice::windows::listen_once(dll, model, |partial| {
-        if matches!(Grammar.resolve(partial, snapshot), Resolution::Action(_)) {
+        if clauses(partial).next().is_some_and(|clause| {
+            matches!(resolver.resolve(clause, snapshot), Resolution::Action(_))
+        }) {
             io.eprintln("Planning a possible command; awaiting final transcript.");
         }
     })
