@@ -139,30 +139,30 @@ jobs:
 
   windows-installer:
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - run: rustup update stable --no-self-update
       - run: rustup default stable
-      - run: cargo build --release --locked --bin zipline --bin zipline-tray
       - name: Build unsigned installer
+        id: installer
         shell: pwsh
-        run: |
-          $metadata = cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $version = ($metadata.packages | Where-Object name -eq 'zipline').version
-          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          if (!(Test-Path $iscc)) {
-              choco install innosetup -y --no-progress
-              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-          & $iscc "/DZiplineVersion=$version" packaging/zipline.iss
-      - name: Test install and uninstall
+        run: ./packaging/build-installer.ps1
+      - name: Install, start the tray, uninstall
         shell: pwsh
-        run: |
-          $installer = Get-Item target/installer/Zipline-*-windows-x64-setup.exe
-          ./packaging/test-installer.ps1 -Installer $installer.FullName
+        run: >-
+          ./packaging/test-installer.ps1
+          -Installer '${{ steps.installer.outputs.installer }}'
+          -Version '${{ steps.installer.outputs.version }}'
+          -LogDir target/installer-logs
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: installer-logs
+          path: target/installer-logs
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         with:
-          name: zipline-windows-x64-installer
-          path: target/installer/Zipline-*-windows-x64-setup.exe
+          name: ${{ steps.installer.outputs.name }}-windows-x64-installer
+          path: ${{ steps.installer.outputs.installer }}
           if-no-files-found: error
