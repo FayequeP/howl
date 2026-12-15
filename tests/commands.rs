@@ -592,6 +592,22 @@ fn non_ascii_input_does_not_panic() {
 }
 
 #[test]
+fn dictation_is_free_text_after_a_typing_or_search_verb() {
+    use zipline::commands::speech::is_dictation;
+    for spoken in [
+        "type hello in search",
+        "um, could you set name to Ada please",
+        "google rust",
+        "look up weather",
+    ] {
+        assert!(is_dictation(spoken), "{spoken}");
+    }
+    for spoken in ["click delete", "search", "tap the save button please", ""] {
+        assert!(!is_dictation(spoken), "{spoken}");
+    }
+}
+
+#[test]
 fn vocabulary_lists_command_words_and_on_screen_names_once() {
     let words = vocabulary(&dialog());
     for word in [

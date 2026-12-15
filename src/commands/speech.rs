@@ -132,6 +132,13 @@ fn spoken_verb(clause: &str) -> Option<(String, &str)> {
     Some((verb.to_owned(), rest))
 }
 
+/// Whether `transcript` dictates free text (typing, setting or searching for a value)
+/// rather than naming something on screen.
+pub fn is_dictation(transcript: &str) -> bool {
+    spoken_verb(clean_start(transcript.trim()))
+        .is_some_and(|(verb, rest)| is_payload(&verb) && !trim_politeness(rest).is_empty())
+}
+
 fn is_payload(verb: &str) -> bool {
     TYPE_VERBS.contains(&verb) || matches!(verb, "set" | "search")
 }

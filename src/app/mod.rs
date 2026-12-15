@@ -200,7 +200,7 @@ fn listen_for_voice(
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
     use crate::commands::{
         contract::{CommandResolver, Resolution},
-        speech::{SpeechResolver, next_clause},
+        speech::{SpeechResolver, is_dictation, next_clause},
         vocabulary,
     };
     use crate::voice::{
@@ -221,6 +221,7 @@ fn listen_for_voice(
                 Ok(PhraseBiased::new(
                     open.with_phrases(&vocabulary(snapshot))?,
                     open,
+                    is_dictation,
                 ))
             },
             on_partial,
