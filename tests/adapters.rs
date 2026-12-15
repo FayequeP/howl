@@ -71,6 +71,7 @@ fn optional_adapters_are_disabled_without_configuration() {
         Err(OcrUnavailable),
     );
     assert_eq!(NoVoice.press_to_talk(), Err(VoiceUnavailable));
+    assert_eq!(NoVoice.poll_partial(), Err(VoiceUnavailable));
     assert_eq!(NoVoice.release_and_transcribe(), Err(VoiceUnavailable));
 
     let mut overlay = NoOverlay;
