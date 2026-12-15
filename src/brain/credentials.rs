@@ -26,16 +26,7 @@ impl CredentialStore {
     }
 
     pub fn remove_api_key(&self, provider: ByokProvider) -> Result<(), BrainError> {
-        #[cfg(windows)]
-        return windows::remove(provider.credential_name());
-        #[cfg(not(windows))]
-        {
-            self.entries
-                .lock()
-                .map_err(|_| BrainError::CredentialStore)?
-                .remove(provider.credential_name());
-            Ok(())
-        }
+        self.remove(provider.credential_name())
     }
 
     pub(super) fn api_key(&self, provider: ByokProvider) -> Result<String, BrainError> {
@@ -56,6 +47,19 @@ impl CredentialStore {
             .map_err(|_| BrainError::CredentialStore)?
             .get(name)
             .cloned())
+    }
+
+    pub(super) fn remove(&self, name: &str) -> Result<(), BrainError> {
+        #[cfg(windows)]
+        return windows::remove(name);
+        #[cfg(not(windows))]
+        {
+            self.entries
+                .lock()
+                .map_err(|_| BrainError::CredentialStore)?
+                .remove(name);
+            Ok(())
+        }
     }
 
     pub(super) fn put(&self, name: &str, value: &[u8]) -> Result<(), BrainError> {

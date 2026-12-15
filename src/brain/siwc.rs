@@ -149,6 +149,8 @@ impl TokenResponse {
 pub struct ChatGptSignIn {
     credentials: CredentialStore,
     agent: ureq::Agent,
+    token_url: String,
+    resource: String,
 }
 
 impl ChatGptSignIn {
@@ -157,7 +159,32 @@ impl ChatGptSignIn {
     }
 
     pub(super) fn with_agent(credentials: CredentialStore, agent: ureq::Agent) -> Self {
-        Self { credentials, agent }
+        Self {
+            credentials,
+            agent,
+            token_url: TOKEN.into(),
+            resource: RESOURCE.into(),
+        }
+    }
+
+    /// Points token refresh and inference at other servers, for fake-server tests.
+    #[cfg(all(test, not(windows)))]
+    pub(super) fn with_endpoints(
+        credentials: CredentialStore,
+        agent: ureq::Agent,
+        token_url: &str,
+        resource: &str,
+    ) -> Self {
+        Self {
+            credentials,
+            agent,
+            token_url: token_url.into(),
+            resource: resource.into(),
+        }
+    }
+
+    pub(super) fn resource(&self) -> &str {
+        &self.resource
     }
 
     pub fn accounts(&self) -> Result<Vec<ChatGptAccount>, BrainError> {
@@ -327,7 +354,7 @@ impl ChatGptSignIn {
         let body = transport::send(
             &self.agent,
             "GET",
-            &format!("{RESOURCE}/models"),
+            &format!("{}/models", self.resource),
             &[("authorization", &format!("Bearer {token}"))],
             None,
         )?;
@@ -346,12 +373,12 @@ impl ChatGptSignIn {
             ("grant_type", "refresh_token"),
             ("client_id", &account.client_id),
             ("refresh_token", refresh_token),
-            ("resource", RESOURCE),
+            ("resource", &self.resource),
         ]);
         let result = match result {
             Err(BrainError::HttpStatus(400 | 401 | 403)) => {
                 self.write(&key, &Option::<Session>::None)?;
-                return Err(BrainError::SignInRequired);
+                return Err(BrainError::SignInExpired);
             }
             result => result?,
         };
@@ -371,7 +398,7 @@ impl ChatGptSignIn {
     }
 
     fn token(&self, params: &[(&str, &str)]) -> Result<TokenResponse, BrainError> {
-        serde_json::from_value(transport::json(self.form(TOKEN, params)?)?)
+        serde_json::from_value(transport::json(self.form(&self.token_url, params)?)?)
             .map_err(|_| BrainError::InvalidResponse)
     }
 
@@ -387,6 +414,30 @@ impl ChatGptSignIn {
         let bytes = serde_json::to_vec(value).map_err(|_| BrainError::CredentialStore)?;
         self.credentials.put(key, &bytes)
     }
+}
+
+/// Saves a signed-in session with plan usage that expires at `expires_at`
+/// (Unix seconds), for fake-server tests.
+#[cfg(all(test, not(windows)))]
+pub(super) fn save_test_session(
+    sign_in: &ChatGptSignIn,
+    subject: &str,
+    expires_at: u64,
+) -> Result<ChatGptAccount, BrainError> {
+    let account = ChatGptAccount {
+        client_id: format!("client-{subject}"),
+        subject: subject.into(),
+        email: None,
+    };
+    let session = Session {
+        id_token: "verified-id".into(),
+        access_token: Some(format!("access-{subject}")),
+        refresh_token: Some(format!("refresh-{subject}")),
+        scope: SCOPES.into(),
+        expires_at: Some(expires_at),
+    };
+    let accounts = sign_in.accounts()?;
+    sign_in.save_sign_in(accounts, None, account, &session)
 }
 
 fn encoded(params: &[(&str, &str)]) -> String {
@@ -626,6 +677,7 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn identity_only_sign_in_is_saved_but_cannot_make_inference_requests() {
+        let _serial = crate::brain::test_serial();
         let sign_in = ChatGptSignIn::new(CredentialStore::default());
         let session = TokenResponse {
             id_token: Some("verified-id".into()),
