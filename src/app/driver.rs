@@ -85,7 +85,7 @@ impl ExplorerChange {
         let item_path = |name: &str| -> Result<_, ActionError> {
             let direct = directory.join(name);
             if read(&direct)?.is_some() {
-                return Ok(direct);
+                return Ok(directory.join(explorer::stored_name(&direct)?));
             }
             let mut found = None;
             for entry in fs::read_dir(&directory).map_err(|_| ActionError::Unavailable)? {
@@ -162,6 +162,24 @@ impl ExplorerChange {
 mod explorer_change_tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn move_keeps_the_actual_filename_when_the_command_uses_different_case() {
+        let root = std::env::temp_dir().join(format!("zipline-move-case-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join("Archive")).unwrap();
+        fs::write(root.join("Report.TXT"), "source").unwrap();
+        let plan = ExplorerChange::prepare(
+            root.clone(),
+            ExplorerCommand::Move {
+                item: "report.txt".into(),
+                folder: "Archive".into(),
+            },
+        )
+        .unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(plan.destination, root.join("Archive").join("Report.TXT"));
+    }
 
     #[test]
     fn overwrite_plan_changes_if_the_destination_is_replaced() {

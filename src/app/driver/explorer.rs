@@ -11,7 +11,10 @@ use crate::{
 };
 use std::{
     fs,
-    os::windows::{ffi::OsStrExt, io::AsRawHandle},
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        io::AsRawHandle,
+    },
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -19,8 +22,8 @@ use windows::{
     Win32::{
         Foundation::{HANDLE, HWND},
         Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle, MOVEFILE_REPLACE_EXISTING,
-            MoveFileExW,
+            BY_HANDLE_FILE_INFORMATION, FindClose, FindFirstFileW, GetFileInformationByHandle,
+            MOVEFILE_REPLACE_EXISTING, MoveFileExW, WIN32_FIND_DATAW,
         },
         System::Com::{
             CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance,
@@ -129,6 +132,21 @@ impl Drop for ShellApartment {
 
 fn wide(value: &std::ffi::OsStr) -> Vec<u16> {
     value.encode_wide().chain([0]).collect()
+}
+
+#[allow(unsafe_code)]
+pub(super) fn stored_name(path: &Path) -> Result<std::ffi::OsString, ActionError> {
+    let path = wide(path.as_os_str());
+    let mut data = WIN32_FIND_DATAW::default();
+    let handle = unsafe { FindFirstFileW(PCWSTR(path.as_ptr()), &mut data) }
+        .map_err(|_| ActionError::Unavailable)?;
+    unsafe { FindClose(handle) }.map_err(|_| ActionError::Unavailable)?;
+    let end = data
+        .cFileName
+        .iter()
+        .position(|&unit| unit == 0)
+        .ok_or(ActionError::Unavailable)?;
+    Ok(std::ffi::OsString::from_wide(&data.cFileName[..end]))
 }
 
 #[derive(Debug, PartialEq, Eq)]
