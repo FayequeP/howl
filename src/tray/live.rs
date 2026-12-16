@@ -12,9 +12,14 @@ use windows::Win32::{
         IsIconic, IsWindow, IsWindowVisible,
     },
 };
-use zipline::{app::driver::window::WindowScope, core::contract::StepOutcome};
+use zipline::{
+    app::{cli::DEFAULT_TIMEOUT_MS, driver::window::WindowScope},
+    core::contract::StepOutcome,
+};
 
-const LIVE_TIMEOUT: Duration = Duration::from_millis(750);
+/// How long the tray waits for evidence that an action worked: the product default,
+/// so a slow PC is not told a working action went unconfirmed.
+const LIVE_TIMEOUT: Duration = Duration::from_millis(DEFAULT_TIMEOUT_MS);
 const CHROME_LAZY_UIA_RETRY: Duration = Duration::from_millis(150);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -215,6 +220,41 @@ mod tests {
     use zipline::{
         safety::contract::Impact, uia::contract::Bounds, verification::contract::Verification,
     };
+
+    #[test]
+    fn a_change_seen_after_a_second_on_a_slow_pc_still_counts_as_verified() {
+        use zipline::{
+            actions::contract::Receipt,
+            uia::contract::{ChangeKind, ElementRef, UiEvent, UiEvents},
+            verification::{EventVerifier, contract::Verifier},
+        };
+        struct Slow(UiEvent, Duration);
+        impl UiEvents for Slow {
+            fn discard_pending(&mut self) {}
+            fn next_event(&mut self, timeout: Duration) -> Option<UiEvent> {
+                thread::sleep(self.1.min(timeout));
+                (self.1 <= timeout).then_some(self.0)
+            }
+        }
+        let expected = UiEvent {
+            source: ElementRef { snapshot: 1, id: 1 },
+            kind: ChangeKind::Invoked,
+        };
+        let receipt = || Receipt { expected };
+        let slow = Duration::from_millis(1_200);
+        assert_eq!(
+            EventVerifier.verify(receipt(), &mut Slow(expected, slow), LIVE_TIMEOUT),
+            Verification::Verified
+        );
+        assert_eq!(
+            EventVerifier.verify(
+                receipt(),
+                &mut Slow(expected, LIVE_TIMEOUT + slow),
+                LIVE_TIMEOUT
+            ),
+            Verification::Unknown
+        );
+    }
 
     /// A real window in its own process. Its title reports what the form holds and
     /// how often each button was really clicked, plus where the text box is on screen.
