@@ -162,6 +162,7 @@ pub(super) fn finished(reply: SkillReply) -> Finished {
         voice_unavailable: false,
         wolf: Some(reply.wolf),
         question: false,
+        executed_any: false,
     }
 }
 

@@ -106,16 +106,21 @@ impl StopCheck {
 /// Ask a step question for the request `stop` follows. `show` puts the box up and returns
 /// whether OK was clicked and how long the box was open. A stopped request opens no box,
 /// and an answer that comes once the request is stopped is no, so Stop only ever turns a
-/// question into a no.
+/// question into a no. When the box closes without OK, `settle` runs first: the close may
+/// be the first Esc of a double tap, and a Stop that lands meanwhile counts as Stop.
 pub fn ask_timed(
     stop: &StopCheck,
     limit: Duration,
     show: impl FnOnce() -> (bool, Duration),
+    settle: impl FnOnce(),
 ) -> Answer {
     if stop.stopped() {
         return Answer::Stopped;
     }
     let (clicked_ok, waited) = show();
+    if !clicked_ok && !stop.stopped() {
+        settle();
+    }
     if stop.stopped() {
         return Answer::Stopped;
     }
@@ -866,25 +871,70 @@ mod tests {
         let stop = controls.stop_check(2);
 
         let shown = std::cell::Cell::new(false);
-        let answer = ask_timed(&stop, CONFIRM_TIMEOUT, || {
-            shown.set(true);
-            controls.request_stop();
-            (true, Duration::from_secs(1))
-        });
+        let answer = ask_timed(
+            &stop,
+            CONFIRM_TIMEOUT,
+            || {
+                shown.set(true);
+                controls.request_stop();
+                (true, Duration::from_secs(1))
+            },
+            || panic!("OK needs no settling"),
+        );
         assert!(shown.get());
         assert_eq!(answer, Answer::Stopped, "OK pressed as Stop closed the box");
 
         let shown = std::cell::Cell::new(false);
-        let answer = ask_timed(&stop, CONFIRM_TIMEOUT, || {
-            shown.set(true);
-            (true, Duration::from_secs(1))
-        });
+        let answer = ask_timed(
+            &stop,
+            CONFIRM_TIMEOUT,
+            || {
+                shown.set(true);
+                (true, Duration::from_secs(1))
+            },
+            || {},
+        );
         assert_eq!(answer, Answer::Stopped);
         assert!(!shown.get(), "a stopped request never opens a question");
 
         let later = controls.stop_check(3);
-        let answer = ask_timed(&later, CONFIRM_TIMEOUT, || (true, Duration::from_secs(1)));
+        let answer = ask_timed(
+            &later,
+            CONFIRM_TIMEOUT,
+            || (true, Duration::from_secs(1)),
+            || {},
+        );
         assert_eq!(answer, Answer::Approved, "a later request is not stopped");
+    }
+
+    #[test]
+    fn esc_twice_on_a_step_question_is_stop_not_a_no() {
+        let controls = TaskControls::new(ActivityLog::new(None));
+        controls.active.store(2, Ordering::SeqCst);
+        let stop = controls.stop_check(2);
+        // The first Esc closes the box as Cancel; the second lands while it settles.
+        let answer = ask_timed(
+            &stop,
+            CONFIRM_TIMEOUT,
+            || (false, Duration::from_millis(300)),
+            || controls.request_stop(),
+        );
+        assert_eq!(answer, Answer::Stopped);
+
+        let later = controls.stop_check(3);
+        let settled = std::cell::Cell::new(false);
+        let answer = ask_timed(
+            &later,
+            CONFIRM_TIMEOUT,
+            || (false, Duration::from_millis(300)),
+            || settled.set(true),
+        );
+        assert!(settled.get());
+        assert_eq!(
+            answer,
+            Answer::Declined,
+            "Cancel with no Stop is still a no"
+        );
     }
 
     #[test]

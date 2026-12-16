@@ -690,14 +690,15 @@ struct Confirming {
 /// Ask with OK and Cancel, Cancel the default. The caption counts down; when `limit`
 /// passes with no answer, or the request `stop` follows is stopped, the box presses
 /// Cancel itself. Only OK clicked in time, before any Stop, approves; a stopped request
-/// opens no box.
+/// opens no box. `settle` runs after a close without OK, as in [`ask_timed`].
 pub unsafe fn confirm_timed(
     owner: HWND,
     question: &str,
     limit: Duration,
     stop: &StopCheck,
+    settle: impl FnOnce(),
 ) -> Answer {
-    ask_timed(stop, limit, || unsafe {
+    let show = || unsafe {
         let text: Vec<u16> = format!("{question}\r\n\r\n{}", confirm_note(limit))
             .encode_utf16()
             .chain([0])
@@ -730,7 +731,8 @@ pub unsafe fn confirm_timed(
             let _ = KillTimer(None, timer);
         }
         (result == IDOK, waited)
-    })
+    };
+    ask_timed(stop, limit, show, settle)
 }
 
 unsafe extern "system" fn confirm_tick(_: HWND, _: u32, _: usize, _: u32) {
@@ -1007,6 +1009,7 @@ mod tests {
                 "Closes on Stop.",
                 crate::safety_controls::CONFIRM_TIMEOUT,
                 &stop,
+                || {},
             );
             let closed = Instant::now();
             let stopped_at = stopper.join().unwrap();

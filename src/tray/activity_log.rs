@@ -155,6 +155,19 @@ impl Entry {
         }
     }
 
+    /// A planner step question that Stop closed. The question's own words are left out,
+    /// since they can quote text the model meant to type.
+    pub fn stopped_step_question() -> Self {
+        Self {
+            at: SystemTime::now(),
+            instruction: "-".into(),
+            control: "-".into(),
+            action: "step question".into(),
+            result: "canceled, nothing was run".into(),
+            approval: STOPPED_ANSWER.into(),
+        }
+    }
+
     /// Something the user did to a running command, such as stopping or pausing it.
     pub fn note(result: &str) -> Self {
         Self {
@@ -580,6 +593,18 @@ mod tests {
         let entry = Entry::answer(&detail, Answer::Stopped, 30);
         assert_eq!(entry.approval, STOPPED_ANSWER);
         assert_eq!(entry.result, "canceled, nothing was run");
+        let line = entry.line();
+        for wrong in ["approved", "declined", "no answer in", "will run"] {
+            assert!(!line.contains(wrong), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_planner_question_closed_by_stop_is_logged_as_stopped() {
+        let entry = Entry::stopped_step_question();
+        assert_eq!(entry.approval, STOPPED_ANSWER);
+        assert_eq!(entry.result, "canceled, nothing was run");
+        assert_eq!(entry.action, "step question");
         let line = entry.line();
         for wrong in ["approved", "declined", "no answer in", "will run"] {
             assert!(!line.contains(wrong), "{line}");

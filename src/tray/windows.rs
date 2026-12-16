@@ -60,7 +60,7 @@ use windows::{
             DEFAULT_CHARSET, DEFAULT_PITCH, DeleteObject, FW_NORMAL, FW_SEMIBOLD, GetSysColor,
             GetSysColorBrush, HDC, HFONT, OUT_DEFAULT_PRECIS, SetBkColor, SetTextColor,
         },
-        System::LibraryLoader::GetModuleHandleW,
+        System::{LibraryLoader::GetModuleHandleW, SystemInformation::GetTickCount},
         UI::{
             Controls::{
                 EM_LIMITTEXT, EM_SETSEL, ICC_PROGRESS_CLASS, INITCOMMONCONTROLSEX,
@@ -284,6 +284,8 @@ struct App {
     /// The command that is running or just finished was typed.
     typed: bool,
     stop_keys: Option<StopKeys>,
+    /// A finished command's step question is open, so Stop still applies to it.
+    asking: bool,
     /// Pause and log state shared with the command thread.
     controls: Arc<TaskControls>,
     /// The Stop bar and the input hooks that pause a command.
@@ -569,6 +571,7 @@ impl App {
                 voice_note: None,
                 typed: false,
                 stop_keys: None,
+                asking: false,
                 safety: SafetyControls::new(command, STOP_EVENT, controls.clone()),
                 controls,
                 wolf: None,
@@ -966,9 +969,11 @@ impl App {
         if let (Some(detail), Some(target)) = (finished.confirmation, finished.target) {
             self.voice_hint_detail = Some(finished.detail);
             self.ended_wolf = WolfState::Asking;
+            self.asking = true;
             self.render_voice_status();
             let stop = self.controls.stop_check(self.active_request);
             let answer = unsafe { confirm(self.command, &target.title, &detail, &stop) };
+            self.asking = false;
             self.controls
                 .log
                 .record(Entry::answer(&detail, answer, CONFIRM_TIMEOUT.as_secs()));
@@ -981,7 +986,9 @@ impl App {
                         CONFIRM_TIMEOUT.as_secs(),
                         detail.target
                     ),
-                    Answer::Stopped => "Stopped. Nothing was run.".to_owned(),
+                    Answer::Stopped => {
+                        shell::stopped_at_question(&detail.target, finished.executed_any)
+                    }
                     _ => format!("Canceled \"{}\".", detail.target),
                 };
                 unsafe { set_text(self.result, &canceled) };
@@ -1020,8 +1027,14 @@ impl App {
         self.voice_hint_detail = Some("Waiting for your answer".into());
         self.render_voice_status();
         let stop = self.controls.stop_check(self.active_request);
-        let answer =
-            unsafe { safety::confirm_timed(self.command, &ask.question, CONFIRM_TIMEOUT, &stop) };
+        let answer = unsafe {
+            safety::confirm_timed(self.command, &ask.question, CONFIRM_TIMEOUT, &stop, || {
+                await_second_escape(&stop)
+            })
+        };
+        if answer == Answer::Stopped {
+            self.controls.log.record(Entry::stopped_step_question());
+        }
         ask.answer(answer == Answer::Approved);
     }
 
@@ -1128,7 +1141,13 @@ impl App {
         self.safety.sync(true, false, &self.controls.pause);
         let stop = self.controls.stop_check(self.active_request);
         let answer = unsafe {
-            safety::confirm_timed(self.command, &question.question(), CONFIRM_TIMEOUT, &stop)
+            safety::confirm_timed(
+                self.command,
+                &question.question(),
+                CONFIRM_TIMEOUT,
+                &stop,
+                || await_second_escape(&stop),
+            )
         };
         self.controls
             .log
@@ -1222,9 +1241,10 @@ impl App {
             _ => "&Push to talk (hold Ctrl+Alt+Space)",
         };
         unsafe { set_text(self.talk_button, button_label) };
-        self.set_stop_keys(self.voice_status.is_active());
+        let stop_applies = self.voice_status.stop_applies(self.asking);
+        self.set_stop_keys(stop_applies);
         self.safety.sync(
-            self.voice_status.is_active(),
+            stop_applies,
             self.voice_status == Status::Working,
             &self.controls.pause,
         );
@@ -1242,7 +1262,8 @@ impl App {
         }
     }
 
-    /// The stop keys are watched only while a command is listening or running.
+    /// The stop keys are watched only while a command is listening or running, or its step
+    /// question is open.
     fn set_stop_keys(&mut self, wanted: bool) {
         if wanted != self.stop_keys.is_some() {
             self.stop_keys = wanted
@@ -1923,6 +1944,28 @@ impl Drop for StopKeys {
     }
 }
 
+/// A step question's box closed without OK. If that close was the first Esc of a double
+/// tap, wait out the tap window, taking only the Stop it may post, so a second Esc counts
+/// as Stop and not as a no. Every other message stays queued for the main loop.
+unsafe fn await_second_escape(stop: &StopCheck) {
+    let waiting = || {
+        STOP_TAP
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .waiting(unsafe { GetTickCount() })
+    };
+    while !stop.stopped() && waiting() {
+        unsafe {
+            // Wakes for the keyboard hook too, which runs while messages are peeked.
+            let _ = MsgWaitForMultipleObjects(None, false, 20, QS_ALLINPUT);
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, STOP_EVENT, STOP_EVENT, PM_REMOVE).as_bool() {
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+}
+
 /// Sees every Esc and always passes it on, so the app in front still gets it.
 unsafe extern "system" fn stop_key_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
@@ -2219,7 +2262,11 @@ unsafe fn confirm(
     let Some(question) = confirmation_question(window_title, prompt) else {
         return Answer::Declined;
     };
-    unsafe { safety::confirm_timed(owner, &question, CONFIRM_TIMEOUT, stop) }
+    unsafe {
+        safety::confirm_timed(owner, &question, CONFIRM_TIMEOUT, stop, || {
+            await_second_escape(stop)
+        })
+    }
 }
 
 fn confirmation_question(window_title: &str, prompt: &ConfirmationDetail) -> Option<String> {

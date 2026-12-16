@@ -832,6 +832,19 @@ pub(crate) fn preview_text(target: &str, operation: &Operation) -> String {
     intent(&brief(target, NAME_LIMIT), operation)
 }
 
+/// What the result says when Stop closed the question about `target`. A step that already
+/// acted is said, so the result stays true.
+pub(crate) fn stopped_at_question(target: &str, executed_any: bool) -> String {
+    if executed_any {
+        format!(
+            "Stopped after an earlier step ran. \"{}\" was not run.",
+            brief(target, NAME_LIMIT)
+        )
+    } else {
+        "Stopped. Nothing was run.".to_owned()
+    }
+}
+
 pub(crate) fn brief(text: &str, limit: usize) -> String {
     if text.chars().count() > limit {
         let head: String = text.chars().take(limit - 1).collect();
@@ -1347,6 +1360,22 @@ mod tests {
             matches!(&seen[..], [Seen::Preview(preview), Seen::Acted(Operation::Invoke)]
                 if preview.text == "Clicking \"Export the quarterly report to…\""),
             "{seen:?}"
+        );
+    }
+
+    #[test]
+    fn a_question_stopped_after_a_step_ran_says_that_it_ran() {
+        let (result, _) = run_live("click Save and click Delete draft", 2, None);
+        assert!(matches!(result.outcome, StepOutcome::NeedsConfirmation(_)));
+        assert!(result.executed_any);
+        let target = &result.confirmation.as_ref().unwrap().target;
+        assert_eq!(
+            stopped_at_question(target, result.executed_any),
+            "Stopped after an earlier step ran. \"Delete draft\" was not run."
+        );
+        assert_eq!(
+            stopped_at_question("Delete", false),
+            "Stopped. Nothing was run."
         );
     }
 
