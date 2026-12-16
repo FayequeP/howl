@@ -1,0 +1,923 @@
+//! The safety controls on a Windows desktop: a small Stop bar that takes clicks without
+//! taking focus, low-level input hooks that pause a command when the user touches the
+//! mouse or keyboard, release of any key or button Zipline left held, and a
+//! confirmation box that cancels itself when nobody answers.
+//!
+//! The overlay's outline and label let clicks through to the app underneath, so they
+//! cannot hold a button. The Stop bar is its own topmost, non-activating tool window in
+//! the corner of the work area above the tray: always in the same place, reachable with
+//! one click, and clicking it never moves focus away from the app Zipline is driving.
+
+use super::{
+    Held, HeldInputs, Input, InputWatch, MouseButton, PAUSED_TEXT, PauseLatch, TaskControls,
+    WORKING_TEXT, bar_origin, confirm_caption, confirm_note, seconds_left, timed_answer,
+};
+use crate::activity_log::Answer;
+use std::{
+    mem::size_of,
+    path::Path,
+    sync::{
+        Arc, Mutex, OnceLock, PoisonError,
+        atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use windows::{
+    Win32::{
+        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Graphics::Gdi::{
+            CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_WINDOW, CreateFontW, DEFAULT_CHARSET,
+            DEFAULT_PITCH, DeleteObject, FW_NORMAL, FW_SEMIBOLD, GetSysColorBrush, HFONT,
+            OUT_DEFAULT_PRECIS,
+        },
+        System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
+        UI::{
+            HiDpi::GetDpiForSystem,
+            Input::KeyboardAndMouse::{
+                GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS,
+                KEYBDINPUT, KEYEVENTF_KEYUP, MOUSE_EVENT_FLAGS, MOUSEEVENTF_LEFTUP,
+                MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTUP, MOUSEINPUT, SendInput, VIRTUAL_KEY,
+                VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+            },
+            WindowsAndMessaging::*,
+        },
+    },
+    core::{BOOL, PCWSTR, w},
+};
+use zipline::actions::{SYNTHETIC_INPUT_TAG, is_synthetic_input};
+
+/// Posted to the owner window when the user touched the mouse or keyboard.
+pub const PAUSE_EVENT: u32 = WM_APP + 9;
+/// Posted to the owner window when the user chose Continue on the Stop bar.
+pub const RESUME_EVENT: u32 = WM_APP + 10;
+
+const BAR_CLASS: PCWSTR = w!("ZiplineSafetyBar");
+const CONTINUE_ID: usize = 1;
+const STOP_ID: usize = 2;
+/// The bar's size and margin at 96 DPI.
+const BAR_SIZE: (i32, i32) = (440, 40);
+const BAR_MARGIN: i32 = 12;
+const SS_CENTERIMAGE: u32 = 0x0200;
+const SS_ENDELLIPSIS: u32 = 0x4000;
+const CONFIRM_TICK_MS: u32 = 250;
+
+static OWNER: AtomicIsize = AtomicIsize::new(0);
+static STOP_MESSAGE: AtomicU32 = AtomicU32::new(0);
+static WATCH: Mutex<Option<InputWatch>> = Mutex::new(None);
+static HELD: Mutex<HeldInputs> = Mutex::new(HeldInputs(Vec::new()));
+/// A pause was posted and not yet answered, so the hooks post no more.
+static PAUSE_POSTED: AtomicBool = AtomicBool::new(false);
+static CLOCK: OnceLock<Instant> = OnceLock::new();
+static CONFIRMING: Mutex<Option<Confirming>> = Mutex::new(None);
+static CONTROLS: Mutex<Option<Arc<TaskControls>>> = Mutex::new(None);
+/// Stop, pause and Continue that took effect and still need the tray to show them.
+static PENDING: AtomicU8 = AtomicU8::new(0);
+static BAR_LABEL: AtomicIsize = AtomicIsize::new(0);
+static BAR_RESUME: AtomicIsize = AtomicIsize::new(0);
+const PENDING_STOP: u8 = 1;
+const PENDING_PAUSE: u8 = 2;
+const PENDING_RESUME: u8 = 4;
+
+/// What took effect since the tray last looked, for it to show and log.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pending {
+    pub stop: bool,
+    pub pause: bool,
+    pub resume: bool,
+}
+
+pub fn take_pending() -> Pending {
+    let bits = PENDING.swap(0, Ordering::SeqCst);
+    Pending {
+        stop: bits & PENDING_STOP != 0,
+        pause: bits & PENDING_PAUSE != 0,
+        resume: bits & PENDING_RESUME != 0,
+    }
+}
+
+fn controls() -> Option<Arc<TaskControls>> {
+    CONTROLS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+/// Call from the owner window's procedure. Stop, pause and Continue take effect here, in
+/// whichever message loop dispatches them: the tray's own, a menu's or a message box's.
+/// Returns true for a message it handled; the tray then shows the change through
+/// [`take_pending`] once its own loop runs again.
+pub fn handle_message(message: u32) -> bool {
+    let Some(controls) = controls() else {
+        return false;
+    };
+    let stop = STOP_MESSAGE.load(Ordering::SeqCst);
+    if message == stop && stop != 0 {
+        controls.request_stop();
+        release_held();
+        PENDING.fetch_or(PENDING_STOP, Ordering::SeqCst);
+    } else if message == PAUSE_EVENT {
+        if controls.pause.touched() {
+            release_held();
+            set_bar_paused(true);
+            PENDING.fetch_or(PENDING_PAUSE, Ordering::SeqCst);
+        } else {
+            PAUSE_POSTED.store(false, Ordering::SeqCst);
+        }
+    } else if message == RESUME_EVENT {
+        if controls.pause.resume() {
+            *WATCH.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some(InputWatch::after_continue(now_ms(), cursor()));
+            PAUSE_POSTED.store(false, Ordering::SeqCst);
+            set_bar_paused(false);
+            PENDING.fetch_or(PENDING_RESUME, Ordering::SeqCst);
+        }
+    } else {
+        return false;
+    }
+    true
+}
+
+fn set_bar_paused(paused: bool) {
+    let label = BAR_LABEL.load(Ordering::SeqCst);
+    let resume = BAR_RESUME.load(Ordering::SeqCst);
+    if label == 0 || resume == 0 {
+        return;
+    }
+    unsafe {
+        let text: Vec<u16> = if paused { PAUSED_TEXT } else { WORKING_TEXT }
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        let _ = SetWindowTextW(HWND(label as *mut _), PCWSTR(text.as_ptr()));
+        let _ = ShowWindow(
+            HWND(resume as *mut _),
+            if paused { SW_SHOWNA } else { SW_HIDE },
+        );
+    }
+}
+
+fn now_ms() -> u32 {
+    CLOCK.get_or_init(Instant::now).elapsed().as_millis() as u32
+}
+
+fn cursor() -> Option<(i32, i32)> {
+    let mut point = POINT::default();
+    unsafe { GetCursorPos(&mut point) }
+        .ok()
+        .map(|()| (point.x, point.y))
+}
+
+/// The Stop bar and the input hooks, owned by the tray's window thread.
+pub struct SafetyControls {
+    owner: HWND,
+    bar: Option<Bar>,
+    hooks: Option<Hooks>,
+    shown: Option<bool>,
+}
+
+impl SafetyControls {
+    /// `stop_message` is what the Stop button posts to `owner`: the same message the
+    /// double-Esc stop key posts, so both stop a command the same way. The owner's window
+    /// procedure passes its messages to [`handle_message`].
+    pub fn new(owner: HWND, stop_message: u32, controls: Arc<TaskControls>) -> Self {
+        OWNER.store(owner.0 as isize, Ordering::SeqCst);
+        STOP_MESSAGE.store(stop_message, Ordering::SeqCst);
+        *CONTROLS.lock().unwrap_or_else(PoisonError::into_inner) = Some(controls);
+        Self {
+            owner,
+            bar: None,
+            hooks: None,
+            shown: None,
+        }
+    }
+
+    /// Match the controls to the command: the bar shows while a command listens or runs,
+    /// and touching the mouse or keyboard pauses it only while it acts.
+    pub fn sync(&mut self, active: bool, working: bool, pause: &PauseLatch) {
+        if working {
+            pause.arm();
+            if self.hooks.is_none() {
+                self.hooks = Hooks::install(InputWatch::new(now_ms(), cursor()));
+            }
+        } else {
+            pause.disarm();
+            self.hooks = None;
+        }
+        let wanted = active.then(|| pause.is_paused());
+        if wanted == self.shown {
+            return;
+        }
+        self.shown = wanted;
+        match wanted {
+            Some(paused) => {
+                if self.bar.is_none() {
+                    self.bar = unsafe { Bar::create(self.owner) };
+                }
+                if let Some(bar) = &self.bar {
+                    unsafe { bar.show(paused) };
+                }
+            }
+            None => {
+                if let Some(bar) = &self.bar {
+                    unsafe { bar.hide() };
+                }
+            }
+        }
+    }
+
+    /// The command is being stopped: let go of anything Zipline still holds.
+    pub fn stopping(&mut self) {
+        release_held();
+    }
+}
+
+impl Drop for SafetyControls {
+    fn drop(&mut self) {
+        self.hooks = None;
+        self.bar = None;
+        OWNER.store(0, Ordering::SeqCst);
+        CONTROLS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+    }
+}
+
+struct Hooks {
+    mouse: Option<HHOOK>,
+    keyboard: Option<HHOOK>,
+}
+
+impl Hooks {
+    fn install(watch: InputWatch) -> Option<Self> {
+        *WATCH.lock().unwrap_or_else(PoisonError::into_inner) = Some(watch);
+        *HELD.lock().unwrap_or_else(PoisonError::into_inner) = HeldInputs::default();
+        PAUSE_POSTED.store(false, Ordering::SeqCst);
+        unsafe {
+            let instance = GetModuleHandleW(None)
+                .ok()
+                .map(|module| HINSTANCE(module.0));
+            let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), instance, 0).ok();
+            let keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), instance, 0).ok();
+            (mouse.is_some() || keyboard.is_some()).then_some(Self { mouse, keyboard })
+        }
+    }
+}
+
+impl Drop for Hooks {
+    fn drop(&mut self) {
+        unsafe {
+            for hook in [self.mouse, self.keyboard].into_iter().flatten() {
+                let _ = UnhookWindowsHookEx(hook);
+            }
+        }
+        *WATCH.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        // The command ended: nothing Zipline pressed may stay down.
+        release_held();
+    }
+}
+
+/// `ours`: the event carries the action layer's tag, so Zipline sent it.
+fn observe(input: Option<Input>, held: Option<(Held, bool)>, ours: bool) {
+    if let Some((key, down)) = held {
+        HELD.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .observe(key, down, ours);
+    }
+    let Some(input) = input else {
+        return;
+    };
+    let touched = WATCH
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_mut()
+        .is_some_and(|watch| watch.touched(input, now_ms(), ours));
+    if touched && !PAUSE_POSTED.swap(true, Ordering::SeqCst) {
+        let owner = OWNER.load(Ordering::SeqCst);
+        if owner != 0 {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(owner as *mut _)),
+                    PAUSE_EVENT,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+}
+
+/// Sees every mouse event and always passes it on.
+unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        if code >= 0 {
+            let event = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+            // Only the action layer's tag marks Zipline's own input. Other injected input,
+            // such as the On-Screen Keyboard or a remote-desktop tool, is the user's.
+            let ours = is_synthetic_input(event.dwExtraInfo);
+            let button = |button, down| Some((Held::Button(button), down));
+            let (input, held) = match wparam.0 as u32 {
+                WM_MOUSEMOVE => (
+                    Some(Input::MouseMove {
+                        x: event.pt.x,
+                        y: event.pt.y,
+                    }),
+                    None,
+                ),
+                WM_LBUTTONDOWN => (Some(Input::MouseButton), button(MouseButton::Left, true)),
+                WM_RBUTTONDOWN => (Some(Input::MouseButton), button(MouseButton::Right, true)),
+                WM_MBUTTONDOWN => (Some(Input::MouseButton), button(MouseButton::Middle, true)),
+                WM_XBUTTONDOWN => (Some(Input::MouseButton), None),
+                WM_LBUTTONUP => (None, button(MouseButton::Left, false)),
+                WM_RBUTTONUP => (None, button(MouseButton::Right, false)),
+                WM_MBUTTONUP => (None, button(MouseButton::Middle, false)),
+                WM_MOUSEWHEEL | WM_MOUSEHWHEEL => (Some(Input::Wheel), None),
+                _ => (None, None),
+            };
+            observe(input, held, ours);
+        }
+        CallNextHookEx(None, code, wparam, lparam)
+    }
+}
+
+/// Sees every key and always passes it on, so the app in front still gets it.
+unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        if code >= 0 {
+            let key = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+            let ours = is_synthetic_input(key.dwExtraInfo);
+            match wparam.0 as u32 {
+                WM_KEYDOWN | WM_SYSKEYDOWN => observe(
+                    Some(Input::KeyDown(key.vkCode)),
+                    Some((Held::Key(key.vkCode), true)),
+                    ours,
+                ),
+                WM_KEYUP | WM_SYSKEYUP => observe(None, Some((Held::Key(key.vkCode), false)), ours),
+                _ => {}
+            }
+        }
+        CallNextHookEx(None, code, wparam, lparam)
+    }
+}
+
+/// Let go of every key and button Zipline's own input pressed and that is still down.
+fn release_held() {
+    let held = HELD.lock().unwrap_or_else(PoisonError::into_inner).take();
+    let inputs: Vec<INPUT> = held
+        .into_iter()
+        .filter_map(|held| {
+            let virtual_key = match held {
+                Held::Key(key) => key as u16,
+                Held::Button(MouseButton::Left) => VK_LBUTTON.0,
+                Held::Button(MouseButton::Right) => VK_RBUTTON.0,
+                Held::Button(MouseButton::Middle) => VK_MBUTTON.0,
+            };
+            if unsafe { GetAsyncKeyState(i32::from(virtual_key)) } >= 0 {
+                return None;
+            }
+            Some(match held {
+                Held::Key(_) => key_up(virtual_key),
+                Held::Button(button) => mouse_up(match button {
+                    MouseButton::Left => MOUSEEVENTF_LEFTUP,
+                    MouseButton::Right => MOUSEEVENTF_RIGHTUP,
+                    MouseButton::Middle => MOUSEEVENTF_MIDDLEUP,
+                }),
+            })
+        })
+        .collect();
+    if !inputs.is_empty() {
+        unsafe {
+            SendInput(&inputs, size_of::<INPUT>() as i32);
+        }
+    }
+}
+
+fn key_up(virtual_key: u16) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(virtual_key),
+                wScan: 0,
+                dwFlags: KEYBD_EVENT_FLAGS(KEYEVENTF_KEYUP.0),
+                time: 0,
+                dwExtraInfo: SYNTHETIC_INPUT_TAG,
+            },
+        },
+    }
+}
+
+fn mouse_up(flags: MOUSE_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: SYNTHETIC_INPUT_TAG,
+            },
+        },
+    }
+}
+
+/// The Stop bar: a line of text, Continue (only while paused) and Stop, which keeps its
+/// place so a pause that starts while the pointer travels to it cannot move it away.
+struct Bar {
+    window: HWND,
+    label: HWND,
+    resume: HWND,
+    font: HFONT,
+}
+
+impl Bar {
+    unsafe fn create(owner: HWND) -> Option<Self> {
+        unsafe {
+            let instance = HINSTANCE(GetModuleHandleW(None).ok()?.0);
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(bar_proc),
+                hInstance: instance,
+                hCursor: LoadCursorW(None, IDC_ARROW).ok()?,
+                hbrBackground: GetSysColorBrush(COLOR_WINDOW),
+                lpszClassName: BAR_CLASS,
+                ..Default::default()
+            };
+            // A second registration fails harmlessly when the bar is created again.
+            RegisterClassW(&class);
+            let dpi = GetDpiForSystem() as i32;
+            let scale = |value: i32| (value * dpi + 48) / 96;
+            let window = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                BAR_CLASS,
+                w!("Zipline · Stop"),
+                WS_POPUP | WS_BORDER,
+                0,
+                0,
+                scale(BAR_SIZE.0),
+                scale(BAR_SIZE.1),
+                Some(owner),
+                None,
+                Some(instance),
+                None,
+            )
+            .ok()?;
+            let font = CreateFontW(
+                -scale(14),
+                0,
+                0,
+                0,
+                FW_NORMAL.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                DEFAULT_PITCH.0.into(),
+                w!("Segoe UI"),
+            );
+            let child = |class: PCWSTR, text: PCWSTR, style: u32, rect: [i32; 4], id: usize| {
+                let [x, y, width, height] = rect.map(scale);
+                let hwnd = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    class,
+                    text,
+                    WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style),
+                    x,
+                    y,
+                    width,
+                    height,
+                    Some(window),
+                    Some(HMENU(id as *mut _)),
+                    Some(instance),
+                    None,
+                )
+                .ok()?;
+                SendMessageW(
+                    hwnd,
+                    WM_SETFONT,
+                    Some(WPARAM(font.0 as usize)),
+                    Some(LPARAM(1)),
+                );
+                Some(hwnd)
+            };
+            let label = child(
+                w!("STATIC"),
+                PCWSTR::null(),
+                SS_CENTERIMAGE | SS_ENDELLIPSIS,
+                [12, 0, 284, 38],
+                0,
+            )?;
+            let resume = child(
+                w!("BUTTON"),
+                w!("&Continue"),
+                BS_PUSHBUTTON as u32,
+                [302, 6, 68, 28],
+                CONTINUE_ID,
+            )?;
+            let stop = child(
+                w!("BUTTON"),
+                w!("&Stop"),
+                BS_PUSHBUTTON as u32,
+                [376, 6, 56, 28],
+                STOP_ID,
+            )?;
+            let bold = CreateFontW(
+                -scale(14),
+                0,
+                0,
+                0,
+                FW_SEMIBOLD.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                DEFAULT_PITCH.0.into(),
+                w!("Segoe UI"),
+            );
+            SendMessageW(
+                stop,
+                WM_SETFONT,
+                Some(WPARAM(bold.0 as usize)),
+                Some(LPARAM(1)),
+            );
+            BOLD.store(bold.0 as isize, Ordering::SeqCst);
+            BAR_LABEL.store(label.0 as isize, Ordering::SeqCst);
+            BAR_RESUME.store(resume.0 as isize, Ordering::SeqCst);
+            Some(Self {
+                window,
+                label,
+                resume,
+                font,
+            })
+        }
+    }
+
+    unsafe fn show(&self, paused: bool) {
+        unsafe {
+            let text: Vec<u16> = if paused { PAUSED_TEXT } else { WORKING_TEXT }
+                .encode_utf16()
+                .chain([0])
+                .collect();
+            let _ = SetWindowTextW(self.label, PCWSTR(text.as_ptr()));
+            let _ = ShowWindow(self.resume, if paused { SW_SHOWNA } else { SW_HIDE });
+            let mut work = RECT::default();
+            let _ = SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some((&mut work as *mut RECT).cast()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            );
+            let dpi = GetDpiForSystem() as i32;
+            let scale = |value: i32| (value * dpi + 48) / 96;
+            let size = (scale(BAR_SIZE.0), scale(BAR_SIZE.1));
+            let (x, y) = bar_origin(
+                [work.left, work.top, work.right, work.bottom],
+                size,
+                scale(BAR_MARGIN),
+            );
+            let _ = SetWindowPos(
+                self.window,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                size.0,
+                size.1,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+
+    unsafe fn hide(&self) {
+        unsafe {
+            let _ = ShowWindow(self.window, SW_HIDE);
+        }
+    }
+}
+
+static BOLD: AtomicIsize = AtomicIsize::new(0);
+
+impl Drop for Bar {
+    fn drop(&mut self) {
+        unsafe {
+            BAR_LABEL.store(0, Ordering::SeqCst);
+            BAR_RESUME.store(0, Ordering::SeqCst);
+            let _ = DestroyWindow(self.window);
+            let _ = DeleteObject(self.font.into());
+            let bold = BOLD.swap(0, Ordering::SeqCst);
+            if bold != 0 {
+                let _ = DeleteObject(HFONT(bold as *mut _).into());
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn bar_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        match message {
+            // A click on the bar must not take focus from the app Zipline is driving.
+            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            WM_COMMAND => {
+                let posted = match wparam.0 & 0xffff {
+                    STOP_ID => STOP_MESSAGE.load(Ordering::SeqCst),
+                    CONTINUE_ID => RESUME_EVENT,
+                    _ => 0,
+                };
+                let owner = OWNER.load(Ordering::SeqCst);
+                if posted != 0 && owner != 0 {
+                    let _ = PostMessageW(Some(HWND(owner as *mut _)), posted, WPARAM(0), LPARAM(0));
+                }
+                LRESULT(0)
+            }
+            // Alt+F4 must not remove the only clickable Stop.
+            WM_CLOSE => LRESULT(0),
+            _ => DefWindowProcW(hwnd, message, wparam, lparam),
+        }
+    }
+}
+
+struct Confirming {
+    owner: isize,
+    started: Instant,
+    limit: Duration,
+    timer: usize,
+}
+
+/// Ask with OK and Cancel, Cancel the default. The caption counts down; when `limit`
+/// passes with no answer the box presses Cancel itself. Only OK clicked in time approves.
+pub unsafe fn confirm_timed(owner: HWND, question: &str, limit: Duration) -> Answer {
+    unsafe {
+        let text: Vec<u16> = format!("{question}\r\n\r\n{}", confirm_note(limit))
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        let caption: Vec<u16> = confirm_caption(seconds_left(Duration::ZERO, limit))
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        let started = Instant::now();
+        let timer = SetTimer(None, 0, CONFIRM_TICK_MS, Some(confirm_tick));
+        *CONFIRMING.lock().unwrap_or_else(PoisonError::into_inner) = Some(Confirming {
+            owner: owner.0 as isize,
+            started,
+            limit,
+            timer,
+        });
+        let result = MessageBoxW(
+            Some(owner),
+            PCWSTR(text.as_ptr()),
+            PCWSTR(caption.as_ptr()),
+            MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
+        );
+        let waited = started.elapsed();
+        CONFIRMING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if timer != 0 {
+            let _ = KillTimer(None, timer);
+        }
+        timed_answer(result == IDOK, waited, limit)
+    }
+}
+
+unsafe extern "system" fn confirm_tick(_: HWND, _: u32, _: usize, _: u32) {
+    unsafe {
+        let (owner, left, timer) = {
+            let confirming = CONFIRMING.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(confirming) = confirming.as_ref() else {
+                return;
+            };
+            (
+                confirming.owner,
+                seconds_left(confirming.started.elapsed(), confirming.limit),
+                confirming.timer,
+            )
+        };
+        let Some(dialog) = find_box(owner) else {
+            return;
+        };
+        if left == 0 {
+            let _ = KillTimer(None, timer);
+            let _ = PostMessageW(
+                Some(dialog),
+                WM_COMMAND,
+                WPARAM(IDCANCEL.0 as usize),
+                LPARAM(0),
+            );
+        } else {
+            let caption: Vec<u16> = confirm_caption(left).encode_utf16().chain([0]).collect();
+            let _ = SetWindowTextW(dialog, PCWSTR(caption.as_ptr()));
+        }
+    }
+}
+
+/// The message box on this thread owned by `owner`.
+unsafe fn find_box(owner: isize) -> Option<HWND> {
+    struct Search {
+        owner: isize,
+        found: Option<HWND>,
+    }
+    unsafe extern "system" fn visit(hwnd: HWND, param: LPARAM) -> BOOL {
+        unsafe {
+            let search = &mut *(param.0 as *mut Search);
+            let mut class = [0u16; 16];
+            let length = GetClassNameW(hwnd, &mut class).max(0) as usize;
+            let owned =
+                GetWindow(hwnd, GW_OWNER).is_ok_and(|parent| parent.0 as isize == search.owner);
+            if owned && String::from_utf16_lossy(&class[..length]) == "#32770" {
+                search.found = Some(hwnd);
+                return BOOL(0);
+            }
+            BOOL(1)
+        }
+    }
+    let mut search = Search { owner, found: None };
+    unsafe {
+        let _ = EnumThreadWindows(
+            GetCurrentThreadId(),
+            Some(visit),
+            LPARAM(&mut search as *mut Search as isize),
+        );
+    }
+    search.found
+}
+
+/// Ask before clearing the log: it is the user's record and cannot be brought back.
+pub unsafe fn confirm_clear(owner: HWND) -> bool {
+    unsafe {
+        MessageBoxW(
+            Some(owner),
+            w!(
+                "Clear the activity log? Every entry is removed from this PC and cannot be brought back."
+            ),
+            w!("Zipline · Clear activity log"),
+            MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION | MB_SETFOREGROUND,
+        ) == IDYES
+    }
+}
+
+/// Open the log in Notepad, which shows plain text and is on every Windows PC.
+pub fn open_log(path: &Path) -> std::io::Result<()> {
+    std::process::Command::new("notepad.exe")
+        .arg(path)
+        .spawn()
+        .map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::activity_log::ActivityLog;
+    use windows::Win32::Graphics::Gdi::HBRUSH;
+
+    const TEST_STOP: u32 = WM_APP + 40;
+    static TEST_WINDOW: AtomicIsize = AtomicIsize::new(0);
+    static STEP: AtomicU32 = AtomicU32::new(0);
+    static SEEN_PAUSED: AtomicBool = AtomicBool::new(false);
+    static SEEN_RESUMED: AtomicBool = AtomicBool::new(false);
+    static SEEN_STOPPED: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "system" fn test_proc(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if handle_message(message) {
+            return LRESULT(0);
+        }
+        unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+    }
+
+    /// Runs inside the message box's own loop: pause, Continue and Stop are posted to the
+    /// owner window there, and each must take effect before the box closes.
+    unsafe extern "system" fn tick(_: HWND, _: u32, _: usize, _: u32) {
+        let window = HWND(TEST_WINDOW.load(Ordering::SeqCst) as *mut _);
+        let post = |message| unsafe {
+            let _ = PostMessageW(Some(window), message, WPARAM(0), LPARAM(0));
+        };
+        let controls = controls().expect("registered");
+        match STEP.fetch_add(1, Ordering::SeqCst) {
+            0 => post(PAUSE_EVENT),
+            1 => {
+                SEEN_PAUSED.store(controls.pause.is_paused(), Ordering::SeqCst);
+                post(RESUME_EVENT);
+            }
+            2 => {
+                SEEN_RESUMED.store(!controls.pause.is_paused(), Ordering::SeqCst);
+                post(TEST_STOP);
+            }
+            3 => SEEN_STOPPED.store(controls.is_stopped(7), Ordering::SeqCst),
+            _ => {
+                if let Some(dialog) = unsafe { find_box(window.0 as isize) } {
+                    post_cancel(dialog);
+                }
+            }
+        }
+    }
+
+    fn post_cancel(dialog: HWND) {
+        unsafe {
+            let _ = PostMessageW(
+                Some(dialog),
+                WM_COMMAND,
+                WPARAM(IDCANCEL.0 as usize),
+                LPARAM(0),
+            );
+        }
+    }
+
+    #[test]
+    fn stop_pause_and_continue_take_effect_while_a_message_box_is_open() {
+        unsafe {
+            let instance = HINSTANCE(GetModuleHandleW(None).unwrap().0);
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(test_proc),
+                hInstance: instance,
+                hbrBackground: HBRUSH::default(),
+                lpszClassName: w!("ZiplineSafetyControlsTest"),
+                ..Default::default()
+            };
+            RegisterClassW(&class);
+            let window = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("ZiplineSafetyControlsTest"),
+                w!("Zipline safety controls test"),
+                WS_OVERLAPPED,
+                0,
+                0,
+                10,
+                10,
+                None,
+                None,
+                Some(instance),
+                None,
+            )
+            .unwrap();
+            TEST_WINDOW.store(window.0 as isize, Ordering::SeqCst);
+            let controls = Arc::new(TaskControls::new(ActivityLog::new(None)));
+            controls.active.store(7, Ordering::SeqCst);
+            let safety = SafetyControls::new(window, TEST_STOP, controls.clone());
+            controls.pause.arm();
+            take_pending();
+            let timer = SetTimer(None, 0, 60, Some(tick));
+            assert_ne!(timer, 0);
+            let started = Instant::now();
+            MessageBoxW(
+                Some(window),
+                w!("Closes itself."),
+                w!("Zipline safety controls test"),
+                MB_OKCANCEL,
+            );
+            let _ = KillTimer(None, timer);
+            assert!(
+                started.elapsed() >= Duration::from_millis(200),
+                "the box opened"
+            );
+            assert!(
+                SEEN_PAUSED.load(Ordering::SeqCst),
+                "pause landed in the box's loop"
+            );
+            assert!(
+                SEEN_RESUMED.load(Ordering::SeqCst),
+                "Continue landed in the box's loop"
+            );
+            assert!(
+                SEEN_STOPPED.load(Ordering::SeqCst),
+                "Stop landed in the box's loop"
+            );
+            assert_eq!(
+                take_pending(),
+                Pending {
+                    stop: true,
+                    pause: true,
+                    resume: true
+                }
+            );
+            drop(safety);
+            let _ = DestroyWindow(window);
+        }
+    }
+
+    #[test]
+    fn releases_carry_the_action_layers_tag() {
+        let key = key_up(0x11);
+        let mouse = mouse_up(MOUSEEVENTF_LEFTUP);
+        unsafe {
+            assert!(is_synthetic_input(key.Anonymous.ki.dwExtraInfo));
+            assert!(is_synthetic_input(mouse.Anonymous.mi.dwExtraInfo));
+        }
+    }
+}

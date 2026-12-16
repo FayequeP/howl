@@ -1,6 +1,9 @@
 #![deny(unsafe_code)]
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod activity_log;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod instance;
@@ -9,6 +12,9 @@ mod instance;
 mod live;
 #[cfg(any(windows, test))]
 mod push_to_talk;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod safety_controls;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod shell;
