@@ -387,7 +387,7 @@ impl App {
             )?;
             layout.button(
                 command,
-                w!("Provider se&ttings"),
+                w!("&Models..."),
                 [366, 258, 130, 28],
                 SETTINGS,
                 fonts.body,
