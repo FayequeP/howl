@@ -10,8 +10,8 @@
 
 use super::{
     Held, HeldInputs, Input, InputWatch, MouseButton, PAUSED_TEXT, PauseLatch, TaskControls,
-    WORKING_TEXT, bar_origin, confirm_caption, confirm_note, seconds_left, timed_answer,
-    zipline_input,
+    WORKING_TEXT, bar_origin, confirm_caption, confirm_note, from_pen_or_touch, seconds_left,
+    timed_answer, zipline_input,
 };
 use crate::activity_log::Answer;
 use std::{
@@ -323,9 +323,11 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
             let event = &*(lparam.0 as *const MSLLHOOKSTRUCT);
             // The action layer's tag marks Zipline's own input. Other injected input, such
             // as the On-Screen Keyboard or a remote-desktop tool, is the user's unless it
-            // arrives while Zipline dispatches its own action.
+            // arrives while Zipline dispatches its own action. Touch and pen taps arrive
+            // injected too, but they are the user's hand like a mouse.
             let tagged = is_synthetic_input(event.dwExtraInfo);
-            let injected = event.flags & LLMHF_INJECTED != 0;
+            let injected =
+                event.flags & LLMHF_INJECTED != 0 && !from_pen_or_touch(event.dwExtraInfo);
             let button = |button, down| Some((Held::Button(button), down));
             let (input, held) = match wparam.0 as u32 {
                 WM_MOUSEMOVE => (
