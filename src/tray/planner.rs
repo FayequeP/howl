@@ -16,6 +16,7 @@ use zipline::{
         desktop::Chord,
     },
     brain::models::{ModelFailure, ModelSettings},
+    commands::guide,
     core::contract::{
         InstructionLoop, Operator, Planned, Report, Resolved, Scope, Settings, Step, StepOutcome,
     },
@@ -655,6 +656,23 @@ pub fn task(instruction: &str) -> PlanTask {
         task: Task::new(instruction, Limits::default()),
         ids: Ids::default(),
     }
+}
+
+/// Whether the planner takes over after the fixed grammar ran `text`: only when the
+/// grammar found nothing to do, nothing ran, no reply was pending and the user did not
+/// stop. A guide question ("where is X") never goes to the planner, even when the
+/// guide found nothing: guide mode reads the window and never acts on it.
+pub fn takes_over(
+    text: &str,
+    grammar: &StepResult,
+    pending: Option<&shell::PendingClarification>,
+    stopped: bool,
+) -> bool {
+    grammar.outcome == StepOutcome::Unmatched
+        && !grammar.executed_any
+        && pending.is_none()
+        && !stopped
+        && guide::parse(text).is_none()
 }
 
 /// Run `planned` until it is done or needs the user.
@@ -1789,11 +1807,7 @@ mod tray {
         ) -> (TargetWindow, StepResult, bool) {
             let waiting = self.asked.take(target.hwnd, answer, Instant::now());
             let (window, result) = live::run_on_window(target, text, spoken, pending, presenter);
-            if result.outcome != StepOutcome::Unmatched
-                || result.executed_any
-                || pending.is_some()
-                || stopped()
-            {
+            if !takes_over(text, &result, pending, stopped()) {
                 return (window, result, false);
             }
             let (task, grammar) = match waiting {
