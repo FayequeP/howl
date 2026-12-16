@@ -10,13 +10,14 @@ use super::{
 use crate::{
     actions::{
         gesture::{
-            Click, Effect, GestureError, GestureExecutor, GestureReport, MenuSource, Method,
+            Click, Effect, Field, GestureError, GestureExecutor, GestureReport, MenuSource, Method,
             OpenedMenu,
         },
         input::{self, Button, Held, InputSink, InputStep},
     },
     commands::same_name,
-    uia::contract::ElementRef,
+    safety::windows::is_password_field,
+    uia::{contract::ElementRef, native::Observation},
 };
 use std::{
     thread,
@@ -33,12 +34,17 @@ use windows::{
 const DRAG_LEASE: Duration = Duration::from_secs(3);
 const EFFECT_TIMEOUT: Duration = Duration::from_millis(1_000);
 const EFFECT_POLL: Duration = Duration::from_millis(50);
-const MAX_HIT_DEPTH: usize = 16;
 
 pub(crate) struct OpenMenu {
     opener: IUIAutomationElement,
     context: bool,
     combo: bool,
+    /// A list whose items were already on screen: nothing was opened, so nothing is
+    /// closed.
+    list: bool,
+    /// The window as it was before the menu opened, so the menu closing again is not
+    /// taken as the effect of a choice.
+    before: Observation,
 }
 
 fn report(method: Method, expected: Effect, observed: bool) -> GestureReport {
@@ -68,32 +74,50 @@ fn wait_for(timeout: Duration, stop: &dyn Fn() -> bool, mut seen: impl FnMut() -
 }
 
 /// Sends one input at a time so a partial failure is known exactly. Presses and moves
-/// go only while `window` is in front; releases always go.
+/// go only while `window` is in front; releases always go. Cleanup after an early end
+/// moves the pointer wherever the window is, presses a key only while it is in front,
+/// and never presses a mouse button.
 struct Sink {
     window: HWND,
 }
 
+impl Sink {
+    fn in_front(&self) -> bool {
+        (unsafe { GetForegroundWindow() }) == self.window
+    }
+}
+
+fn submit(input: INPUT) -> bool {
+    unsafe { SendInput(&[input], size_of::<INPUT>() as i32) == 1 }
+}
+
+fn move_to(x: i32, y: i32) -> bool {
+    let Ok((x, y)) = absolute_point(POINT { x, y }) else {
+        return false;
+    };
+    submit(mouse(
+        x,
+        y,
+        0,
+        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+    ))
+}
+
 impl InputSink for Sink {
+    fn send_cleanup(&mut self, step: InputStep) -> bool {
+        match step {
+            InputStep::MoveTo { x, y } => move_to(x, y),
+            InputStep::Press(Held::Mouse(_)) => false,
+            _ => self.send(step),
+        }
+    }
+
     fn send(&mut self, step: InputStep) -> bool {
-        let in_front = || unsafe { GetForegroundWindow() } == self.window;
         let input = match step {
             InputStep::Pause(_) => return true,
-            InputStep::MoveTo { x, y } => {
-                if !in_front() {
-                    return false;
-                }
-                let Ok((x, y)) = absolute_point(POINT { x, y }) else {
-                    return false;
-                };
-                mouse(
-                    x,
-                    y,
-                    0,
-                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                )
-            }
+            InputStep::MoveTo { x, y } => return self.in_front() && move_to(x, y),
             InputStep::Press(held) => {
-                if !in_front() {
+                if !self.in_front() {
                     return false;
                 }
                 match held {
@@ -108,7 +132,7 @@ impl InputSink for Sink {
                 Held::Key(code) => key(VIRTUAL_KEY(code), 0, KEYEVENTF_KEYUP),
             },
         };
-        unsafe { SendInput(&[input], size_of::<INPUT>() as i32) == 1 }
+        submit(input)
     }
 }
 
@@ -147,6 +171,16 @@ fn combo_shows(combo: &IUIAutomationElement, item: &str) -> bool {
     value
         .or_else(selected)
         .is_some_and(|shown| same_name(&shown, item))
+}
+
+/// A list, tree or grid shows its items without being opened, and a click on it would
+/// pick whichever item is under the pointer.
+#[allow(non_upper_case_globals)]
+fn is_plain_list(element: &IUIAutomationElement) -> bool {
+    matches!(
+        control_type(element),
+        Some(UIA_ListControlTypeId | UIA_TreeControlTypeId | UIA_DataGridControlTypeId)
+    )
 }
 
 /// For list, tree and data items, Invoke is the default action a double click performs.
@@ -196,8 +230,8 @@ impl NativeExecutor {
         })
     }
 
-    /// The point lands on the element (or a part of it) in this window, or for a popup
-    /// menu, in a window of the same process.
+    /// The point lands on the element itself, as click requires, in this window, or for
+    /// a popup menu, in a window of the same process.
     fn hit(
         &self,
         element: &IUIAutomationElement,
@@ -216,41 +250,41 @@ impl NativeExecutor {
             return Err(GestureError::Unavailable);
         }
         let automation = &self.session.automation;
-        let walker = unsafe { automation.ControlViewWalker() }.map_err(failed)?;
-        let mut node = unsafe { automation.ElementFromPoint(point) }.map_err(failed)?;
-        for _ in 0..MAX_HIT_DEPTH {
-            if unsafe { automation.CompareElements(element, &node) }
-                .map_err(failed)?
-                .as_bool()
-            {
-                return Ok(());
-            }
-            node = unsafe { walker.GetParentElement(&node) }.map_err(failed)?;
+        let hit = unsafe { automation.ElementFromPoint(point) }.map_err(failed)?;
+        if !unsafe { automation.CompareElements(element, &hit) }
+            .map_err(failed)?
+            .as_bool()
+        {
+            return Err(GestureError::Unavailable);
         }
-        Err(GestureError::Unavailable)
+        Ok(())
     }
 
     fn play(
         &self,
         lease: &ForegroundLease,
         steps: &[InputStep],
+        cancel: &[InputStep],
         stop: &dyn Fn() -> bool,
     ) -> Result<(), GestureError> {
         if user_input_held() {
             return Err(GestureError::Unavailable);
         }
         lease.check()?;
-        input::play(
+        input::play_cancellable(
             &mut Sink {
                 window: lease.window,
             },
             steps,
+            cancel,
             stop,
             lease.start + lease.duration,
         )?;
         Ok(())
     }
 
+    /// Click with synthesized input. Returns the window as it was once the lease had
+    /// brought it forward, just before the click, for the effect check.
     fn input_click(
         &self,
         element: &IUIAutomationElement,
@@ -258,16 +292,38 @@ impl NativeExecutor {
         clicks: usize,
         popup: bool,
         stop: &dyn Fn() -> bool,
-    ) -> Result<(), GestureError> {
+    ) -> Result<Observation, GestureError> {
         let mut lease = ForegroundLease::acquire_for(self.session.window, LEASE_DURATION)?;
         lease.restore = false;
         let point = self.point(element)?;
         self.hit(element, point, popup)?;
+        let before = self.session.observe_before();
         self.play(
             &lease,
             &input::click_steps((point.x, point.y), button, clicks),
+            &[],
             stop,
-        )
+        )?;
+        Ok(before)
+    }
+
+    /// The control with keyboard focus in this window, which is where a paste from its
+    /// menu goes even while another window is in front.
+    fn focused(&self) -> Option<IUIAutomationElement> {
+        let window = self.session.window;
+        if unsafe { GetForegroundWindow() } == window {
+            return unsafe { self.session.automation.GetFocusedElement() }.ok();
+        }
+        let thread = unsafe { GetWindowThreadProcessId(window, None) };
+        let mut info = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe { GetGUIThreadInfo(thread, &mut info) }.ok()?;
+        if info.hwndFocus.is_invalid() {
+            return None;
+        }
+        unsafe { self.session.automation.ElementFromHandle(info.hwndFocus) }.ok()
     }
 
     /// A combo box's list stays in the tree when it closes, so only its expanded state
@@ -284,30 +340,35 @@ impl NativeExecutor {
     }
 
     /// Show the element's context menu: ShowContextMenu, and a right click if no menu
-    /// appeared.
+    /// appeared. Also returns the window as it was just before the menu was shown.
     fn show_context_menu(
         &self,
         element: &IUIAutomationElement,
         stop: &dyn Fn() -> bool,
-    ) -> Result<(Method, bool), GestureError> {
+    ) -> Result<(Method, bool, Observation), GestureError> {
+        let before = self.session.observe_before();
         if element
             .cast::<IUIAutomationElement3>()
             .is_ok_and(|element| unsafe { element.ShowContextMenu() }.is_ok())
             && wait_for(EFFECT_TIMEOUT / 2, stop, || self.menu_shown(element, true))
         {
-            return Ok((Method::ShowContextMenu, true));
+            return Ok((Method::ShowContextMenu, true, before));
         }
         if stop() {
             return Err(GestureError::Stopped);
         }
-        self.input_click(element, Button::Right, 1, false, stop)?;
+        let before = self.input_click(element, Button::Right, 1, false, stop)?;
         Ok((
             Method::Input,
             wait_for(EFFECT_TIMEOUT, stop, || self.menu_shown(element, true)),
+            before,
         ))
     }
 
     fn close(&self, menu: &OpenMenu) {
+        if menu.list {
+            return;
+        }
         if !menu.context
             && let Ok(Some(expand)) = pattern::<IUIAutomationExpandCollapsePattern>(
                 &menu.opener,
@@ -329,6 +390,7 @@ impl NativeExecutor {
             let _ = self.play(
                 &lease,
                 &[InputStep::Press(escape), InputStep::Release(escape)],
+                &[],
                 &never,
             );
         }
@@ -345,27 +407,29 @@ impl GestureExecutor for NativeExecutor {
         let element = self.live(target)?;
         if click == Click::Right {
             self.close_menu();
-            let (method, opened) = self.show_context_menu(&element, stop)?;
+            let (method, opened, before) = self.show_context_menu(&element, stop)?;
             if opened {
                 self.menu = Some(OpenMenu {
                     opener: element,
                     context: true,
                     combo: false,
+                    list: false,
+                    before,
                 });
             }
             return Ok(report(method, Effect::MenuOpened, opened));
         }
-        let before = self.session.observe_before();
         let invoke = pattern::<IUIAutomationInvokePattern>(&element, UIA_InvokePatternId)
             .map_err(failed)?
             .filter(|_| click == Click::Left || invoke_is_activation(&element));
-        let method = if let Some(invoke) = invoke {
+        let (method, before) = if let Some(invoke) = invoke {
+            let before = self.session.observe_before();
             unsafe { invoke.Invoke() }.map_err(failed)?;
-            Method::Invoke
+            (Method::Invoke, before)
         } else {
             let clicks = if click == Click::Double { 2 } else { 1 };
-            self.input_click(&element, Button::Left, clicks, false, stop)?;
-            Method::Input
+            let before = self.input_click(&element, Button::Left, clicks, false, stop)?;
+            (Method::Input, before)
         };
         let observed = wait_for(EFFECT_TIMEOUT, stop, || {
             before.changed_to(&self.session.observe())
@@ -383,16 +447,17 @@ impl GestureExecutor for NativeExecutor {
             return Err(GestureError::Unavailable);
         }
         let (source, target) = (self.live(from)?, self.live(to)?);
-        let before = self.session.observe_before();
         let mut lease = ForegroundLease::acquire_for(self.session.window, DRAG_LEASE)?;
         lease.restore = false;
         let start = self.point(&source)?;
         self.hit(&source, start, false)?;
         let end = self.point(&target)?;
         self.hit(&target, end, false)?;
+        let before = self.session.observe_before();
         self.play(
             &lease,
             &input::drag_steps((start.x, start.y), (end.x, end.y)),
+            &input::drag_cancel((start.x, start.y)),
             stop,
         )?;
         let observed = wait_for(EFFECT_TIMEOUT, stop, || {
@@ -410,24 +475,30 @@ impl GestureExecutor for NativeExecutor {
         let opener = self.live(menu.target())?;
         let context = matches!(menu, MenuSource::ContextOf(_));
         let combo = !context && control_type(&opener) == Some(UIA_ComboBoxControlTypeId);
-        let (method, observed) = if context {
+        let list = !context && is_plain_list(&opener);
+        let (method, observed, before) = if context {
             self.show_context_menu(&opener, stop)?
+        } else if list {
+            let before = self.session.observe_before();
+            let listed = !self.session.menu_items(Some(&opener), false).is_empty();
+            (Method::AlreadyShown, listed, before)
         } else {
-            let method = if let Some(expand) =
+            let (method, before) = if let Some(expand) =
                 pattern::<IUIAutomationExpandCollapsePattern>(&opener, UIA_ExpandCollapsePatternId)
                     .map_err(failed)?
             {
+                let before = self.session.observe_before();
                 unsafe { expand.Expand() }.map_err(failed)?;
-                Method::ExpandCollapse
+                (Method::ExpandCollapse, before)
             } else {
-                self.input_click(&opener, Button::Left, 1, false, stop)?;
-                Method::Input
+                let before = self.input_click(&opener, Button::Left, 1, false, stop)?;
+                (Method::Input, before)
             };
             let listed = wait_for(EFFECT_TIMEOUT, stop, || {
                 !self.session.menu_items(Some(&opener), combo).is_empty()
                     && (!combo || expanded(&opener))
             });
-            (method, listed || self.menu_shown(&opener, false))
+            (method, listed || self.menu_shown(&opener, false), before)
         };
         let items = self
             .session
@@ -436,6 +507,8 @@ impl GestureExecutor for NativeExecutor {
             opener,
             context,
             combo,
+            list,
+            before,
         });
         Ok(OpenedMenu {
             items: self.session.adopt_items(items),
@@ -451,7 +524,8 @@ impl GestureExecutor for NativeExecutor {
         let Some(menu) = self.menu.as_ref() else {
             return Err(GestureError::StaleTarget);
         };
-        let (opener, context, combo) = (menu.opener.clone(), menu.context, menu.combo);
+        let (opener, context, combo, list) =
+            (menu.opener.clone(), menu.context, menu.combo, menu.list);
         let element = self.live(item)?;
         let invoke =
             pattern::<IUIAutomationInvokePattern>(&element, UIA_InvokePatternId).map_err(failed)?;
@@ -467,7 +541,17 @@ impl GestureExecutor for NativeExecutor {
             // A submenu: opening it is not choosing anything.
             return Err(GestureError::Unavailable);
         }
-        let before = self.session.observe_before();
+        if list {
+            // A plain list: select the named item itself, never a click on the list.
+            let select = select.ok_or(GestureError::Unavailable)?;
+            unsafe { select.Select() }.map_err(failed)?;
+            let observed = wait_for(EFFECT_TIMEOUT, stop, || {
+                unsafe { select.CurrentIsSelected() }.is_ok_and(|selected| selected.as_bool())
+            });
+            self.menu = None;
+            return Ok(report(Method::SelectionItem, Effect::ItemChosen, observed));
+        }
+        let mut led = None;
         let list_item = control_type(&element) == Some(UIA_ListItemControlTypeId);
         let name = unsafe { element.CurrentName() }
             .map(|name| name.to_string())
@@ -488,7 +572,10 @@ impl GestureExecutor for NativeExecutor {
                     wait_for(EFFECT_TIMEOUT / 2, stop, || expanded(&opener));
                 }
                 match self.input_click(&element, Button::Left, 1, true, stop) {
-                    Ok(()) => Method::Input,
+                    Ok(now) => {
+                        led = Some(now);
+                        Method::Input
+                    }
                     Err(GestureError::Unavailable) => {
                         unsafe { select.Select() }.map_err(failed)?;
                         if let Ok(Some(expand)) = pattern::<IUIAutomationExpandCollapsePattern>(
@@ -516,9 +603,15 @@ impl GestureExecutor for NativeExecutor {
                 Method::SelectionItem
             }
             (None, None) => {
-                self.input_click(&element, Button::Left, 1, true, stop)?;
+                led = Some(self.input_click(&element, Button::Left, 1, true, stop)?);
                 Method::Input
             }
+        };
+        if let (Some(menu), Some(now)) = (self.menu.as_mut(), &led) {
+            menu.before.take_foreground(now);
+        }
+        let Some(OpenMenu { before, .. }) = self.menu.as_ref() else {
+            return Err(GestureError::StaleTarget);
         };
         let took_effect = || {
             if combo {
@@ -541,5 +634,13 @@ impl GestureExecutor for NativeExecutor {
         if let Some(menu) = self.menu.take() {
             self.close(&menu);
         }
+    }
+
+    fn is_password(&mut self, field: Field) -> Option<bool> {
+        let element = match field {
+            Field::Control(target) => self.session.element(target)?,
+            Field::Focused => self.focused()?,
+        };
+        is_password_field(&element)
     }
 }

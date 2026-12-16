@@ -26,6 +26,7 @@ use zipline::{
         },
         gesture::{
             Click, Effect, Gesture, GestureError, GestureReport, GestureStop, Guard, MenuSource,
+            Method,
         },
     },
     safety::{FixedPolicy, contract::Impact},
@@ -603,7 +604,18 @@ $target.BackColor = [Drawing.Color]::LightGreen
 $target.AllowDrop = $true
 $target.Add_DragEnter({ param($sender, $e) $e.Effect = 'Copy' })
 $target.Add_DragDrop({ $form.Text = 'Zipline dropped' })
-$form.Controls.AddRange(@($size, $double, $notes, $source, $target))
+$colors = New-Object Windows.Forms.ListBox
+$colors.AccessibleName = 'Colors'
+[void]$colors.Items.AddRange(@('Red', 'Green', 'Blue'))
+$colors.Location = New-Object Drawing.Point(300, 40)
+$colors.Size = New-Object Drawing.Size(160, 80)
+$colors.Add_SelectedIndexChanged({ $form.Text = 'Zipline color ' + $colors.SelectedItem })
+$secret = New-Object Windows.Forms.TextBox
+$secret.UseSystemPasswordChar = $true
+$secret.AccessibleName = 'Secret'
+$secret.Location = New-Object Drawing.Point(20, 260)
+$secret.Width = 200
+$form.Controls.AddRange(@($size, $double, $notes, $source, $target, $colors, $secret))
 $form.Add_Shown({ $form.Activate() })
 [Windows.Forms.Application]::Run($form)
 "#;
@@ -879,6 +891,64 @@ fn a_drag_stopped_midway_releases_the_mouse_button() {
     until("the left button is up", || left_button_up().then_some(()));
     thread::sleep(Duration::from_millis(500));
     assert!(windows_with_title("Zipline dropped").is_empty());
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn a_plain_list_selects_only_the_named_item() {
+    let mut fixture = GestureFixture::launch();
+    let colors = |snapshot: &Snapshot| MenuSource::Opener(named(snapshot, "Colors"));
+    let (result, _) = fixture.run(
+        |s| Gesture::Choose {
+            menu: colors(s),
+            item: "Purple".into(),
+        },
+        true,
+        &|| false,
+    );
+    assert!(
+        matches!(result, Err(GestureStop::NoSuchItem { ref offered }) if offered.contains(&"Blue".to_string())),
+        "{result:?}"
+    );
+    thread::sleep(Duration::from_millis(300));
+    assert!(
+        windows_with_title("Zipline gesture fixture").len() == 1,
+        "nothing in the list was clicked"
+    );
+
+    let (result, _) = fixture.run(
+        |s| Gesture::Choose {
+            menu: colors(s),
+            item: "Blue".into(),
+        },
+        true,
+        &|| false,
+    );
+    let report = result.unwrap();
+    assert_eq!(report.method, Method::SelectionItem);
+    assert_eq!(report.verification(), Verification::Verified);
+    assert!(windows_with_title("Zipline color Red").is_empty());
+    assert!(windows_with_title("Zipline color Green").is_empty());
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn pasting_into_a_password_field_from_its_context_menu_is_refused() {
+    let mut fixture = GestureFixture::launch();
+    let (result, asked) = fixture.run(
+        |s| Gesture::Choose {
+            menu: MenuSource::ContextOf(named(s, "Secret")),
+            item: "Paste".into(),
+        },
+        true,
+        &|| false,
+    );
+    assert!(
+        matches!(result, Err(GestureStop::PasswordField(_))),
+        "{result:?}"
+    );
+    assert!(asked.is_empty());
+    assert!(left_button_up());
 }
 
 #[test]

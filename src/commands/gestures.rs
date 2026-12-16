@@ -12,7 +12,7 @@
 //!
 //! Window controls match as elsewhere in the grammar (exactly first, then by whole
 //! words when unambiguous). A menu item is not on screen until its menu opens, so its
-//! name is kept as given and must later equal an item's name exactly
+//! name is kept in the user's words and must later equal an item's name exactly
 //! (`actions::gesture::menu_item`).
 
 use super::{MatchMode, Targets, find_matches, named_impact, splits, strip_prefix_ci, unquote};
@@ -187,25 +187,10 @@ fn context_target(text: &str) -> Option<&str> {
     })
 }
 
-/// The item name as the user gave it: quotes, a leading "the" and a trailing "item",
-/// "option" or "entry" are dropped unless quoted.
+/// The item name in the user's words, without quotes. Wording such as "the Bold item"
+/// is kept: the open menu decides what it names (`actions::gesture::menu_item`).
 fn item_name(text: &str) -> &str {
-    let text = text.trim();
-    let unquoted = unquote(text);
-    if unquoted != text {
-        return unquoted;
-    }
-    let text = strip_prefix_ci(text, "the ").map_or(text, str::trim_start);
-    for suffix in [" item", " option", " entry", " command"] {
-        if let Some(split) = text.len().checked_sub(suffix.len())
-            && let (Some(head), Some(tail)) = (text.get(..split), text.get(split..))
-            && tail.eq_ignore_ascii_case(suffix)
-            && !head.trim().is_empty()
-        {
-            return head.trim_end();
-        }
-    }
-    text
+    unquote(text.trim())
 }
 
 enum Found<'s> {

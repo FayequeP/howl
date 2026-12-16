@@ -1,5 +1,5 @@
 use super::*;
-use crate::safety::FixedPolicy;
+use crate::safety::{FixedPolicy, secret_field::PasswordRefused};
 use std::cell::Cell;
 
 fn snapshot(names: &[(&str, Role)]) -> Snapshot {
@@ -450,4 +450,220 @@ fn a_real_executor_asks_before_every_gesture_as_it_does_before_a_click() {
     );
     assert_eq!(result, Err(GestureStop::Declined(Impact::Unknown)));
     assert_eq!(asked, [(Impact::Unknown, "right-click 'Notes'".into())]);
+}
+
+#[test]
+fn a_menu_item_is_assessed_in_its_window_and_not_by_the_other_items() {
+    let charged = snapshot(&[
+        ("Your card will be charged $20 every month", Role::Other),
+        ("Plan", Role::Other),
+        ("Cancel", Role::Button),
+    ]);
+    let (menu, mut executor) = {
+        let menu = MenuSource::Opener(find(&charged, "Plan"));
+        let executor = FixtureGestures::new(
+            charged.clone(),
+            vec![(menu, vec!["Continue".into(), "Back".into()])],
+        );
+        (menu, executor)
+    };
+    let run = run_with(
+        &mut executor,
+        &charged,
+        &Gesture::Choose {
+            menu,
+            item: "Continue".into(),
+        },
+        false,
+    );
+    assert_eq!(run.result, Err(GestureStop::Declined(Impact::Pay)));
+    assert_eq!(run.asked, [(Impact::Pay, "choose 'Continue'".into())]);
+    assert_eq!(
+        executor.log,
+        [FixtureStep::Opened(menu), FixtureStep::Closed]
+    );
+
+    let window = file_window();
+    let (menu, mut executor) = file_menu(&window, &["OK", "Delete"]);
+    let run = run_with(
+        &mut executor,
+        &window,
+        &Gesture::Choose {
+            menu,
+            item: "OK".into(),
+        },
+        false,
+    );
+    assert!(run.result.is_ok(), "{:?}", run.result);
+    assert!(run.asked.is_empty(), "OK is not the Delete item next to it");
+}
+
+#[test]
+fn wording_around_an_item_name_counts_only_when_no_item_has_the_name_as_given() {
+    let window = file_window();
+    for (item, items, chosen) in [
+        (
+            "Run command",
+            &["Run", "Run command"][..],
+            Ok("Run command"),
+        ),
+        ("New Item", &["New", "New Item"][..], Ok("New Item")),
+        ("Run command", &["Run", "Open"][..], Ok("Run")),
+        ("the Bold item", &["Bold", "Italic"][..], Ok("Bold")),
+        (
+            "the Bold item",
+            &["Bold", "the Bold"][..],
+            Err(GestureStop::AmbiguousItem),
+        ),
+    ] {
+        let (menu, mut executor) = file_menu(&window, items);
+        let run = run_with(
+            &mut executor,
+            &window,
+            &Gesture::Choose {
+                menu,
+                item: item.into(),
+            },
+            true,
+        );
+        match chosen {
+            Ok(name) => {
+                assert!(run.result.is_ok(), "{item:?}");
+                assert_eq!(
+                    executor.log.last(),
+                    Some(&FixtureStep::Chose(name.into())),
+                    "{item:?}"
+                );
+            }
+            Err(stop) => {
+                assert_eq!(run.result, Err(stop), "{item:?}");
+                assert_eq!(executor.log.last(), Some(&FixtureStep::Closed));
+            }
+        }
+    }
+}
+
+#[test]
+fn pasting_or_dropping_into_a_password_field_is_refused() {
+    let window = snapshot(&[
+        ("Edit", Role::Other),
+        ("Password", Role::Edit),
+        ("User name", Role::Edit),
+        ("Report.txt", Role::Other),
+    ]);
+    let password = find(&window, "Password");
+    let user = find(&window, "User name");
+    let edit = MenuSource::Opener(find(&window, "Edit"));
+    let menus = vec![
+        (
+            MenuSource::ContextOf(password),
+            vec!["Paste".into(), "Copy".into()],
+        ),
+        (MenuSource::ContextOf(user), vec!["Paste".into()]),
+        (
+            edit,
+            vec!["Paste as plain text".into(), "Select all".into()],
+        ),
+    ];
+    let refused = Err(GestureStop::PasswordField(PasswordRefused));
+
+    let mut executor = FixtureGestures::new(window.clone(), menus.clone());
+    executor.password_fields = vec![Field::Control(password)];
+    let paste = |menu| Gesture::Choose {
+        menu,
+        item: "Paste".into(),
+    };
+    let run = run_with(
+        &mut executor,
+        &window,
+        &paste(MenuSource::ContextOf(password)),
+        true,
+    );
+    assert_eq!(run.result, refused);
+    assert!(
+        !executor
+            .log
+            .iter()
+            .any(|step| matches!(step, FixtureStep::Chose(_)))
+    );
+    let run = run_with(
+        &mut executor,
+        &window,
+        &Gesture::Choose {
+            menu: MenuSource::ContextOf(password),
+            item: "Copy".into(),
+        },
+        true,
+    );
+    assert!(run.result.is_ok(), "copying does not put text in");
+    let run = run_with(
+        &mut executor,
+        &window,
+        &paste(MenuSource::ContextOf(user)),
+        true,
+    );
+    assert!(run.result.is_ok());
+    let run = run_with(
+        &mut executor,
+        &window,
+        &Gesture::Drag {
+            from: find(&window, "Report.txt"),
+            to: password,
+        },
+        true,
+    );
+    assert_eq!(run.result, refused);
+    assert!(
+        !executor
+            .log
+            .iter()
+            .any(|step| matches!(step, FixtureStep::Dragged(..)))
+    );
+
+    let mut executor = FixtureGestures::new(window.clone(), menus);
+    executor.password_fields = vec![Field::Focused];
+    let run = run_with(
+        &mut executor,
+        &window,
+        &Gesture::Choose {
+            menu: edit,
+            item: "Paste as plain text".into(),
+        },
+        true,
+    );
+    assert_eq!(run.result, refused);
+    assert!(executor.log.is_empty(), "refused before the menu opens");
+    let run = run_with(
+        &mut executor,
+        &window,
+        &Gesture::Choose {
+            menu: edit,
+            item: "Select all".into(),
+        },
+        true,
+    );
+    assert!(run.result.is_ok());
+}
+
+#[test]
+fn only_items_that_put_text_in_count_as_typing() {
+    for name in [
+        "Paste",
+        "&Paste\tCtrl+V",
+        "Paste and Match Style",
+        "Insert emoji",
+        "AutoFill",
+    ] {
+        assert!(puts_text(name), "{name}");
+    }
+    for name in [
+        "Copy",
+        "Cut",
+        "Select all",
+        "Delete",
+        "Undo",
+        "Show password",
+    ] {
+        assert!(!puts_text(name), "{name}");
+    }
 }

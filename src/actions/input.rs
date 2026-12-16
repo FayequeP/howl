@@ -1,6 +1,7 @@
 //! Synthesized mouse and keyboard input that never leaves a key or button held.
 
 use std::{
+    cell::RefCell,
     thread,
     time::{Duration, Instant},
 };
@@ -34,20 +35,38 @@ pub enum InputStep {
 pub trait InputSink {
     /// Send one step. False when the system did not accept it.
     fn send(&mut self, step: InputStep) -> bool;
+
+    /// Send a step that cancels or releases held input after the steps ended early.
+    /// Unlike `send`, a release or a pointer move must not depend on the target still
+    /// being in front.
+    fn send_cleanup(&mut self, step: InputStep) -> bool {
+        self.send(step)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlayError {
-    /// The user asked Zipline to stop.
+    /// The user asked Zipline to stop. Held input was cancelled and released.
     Stopped,
-    /// The steps did not finish before the deadline.
+    /// The steps did not finish before the deadline. Held input was cancelled and
+    /// released.
     TimedOut,
-    /// The system did not accept a step.
+    /// The system did not accept a step. Held input was cancelled and released.
     Rejected,
+    /// A key or button could not be released. It is kept and released before any later
+    /// input is sent; until then no input is sent.
+    StillHeld,
 }
 
 const PAUSE_SLICE: Duration = Duration::from_millis(10);
-const RELEASE_ATTEMPTS: usize = 3;
+const RELEASE_ATTEMPTS: usize = 5;
+const RELEASE_RETRY: Duration = Duration::from_millis(10);
+
+thread_local! {
+    /// Releases the system refused, retried before the next input on this thread. An
+    /// executor sends all its input from the one thread its UI Automation objects live on.
+    static UNRELEASED: RefCell<Vec<Held>> = const { RefCell::new(Vec::new()) };
+}
 
 /// Send `steps` in order, checking `stop` and `deadline` before each step and during
 /// every pause. Whatever ends the sequence (the last step, a stop, the deadline, a step
@@ -59,75 +78,178 @@ pub fn play(
     stop: &dyn Fn() -> bool,
     deadline: Instant,
 ) -> Result<(), PlayError> {
-    let mut held = Holding {
-        sink,
-        held: Vec::new(),
-    };
-    for &step in steps {
-        if stop() {
-            return Err(PlayError::Stopped);
-        }
-        if Instant::now() >= deadline {
-            return Err(PlayError::TimedOut);
-        }
-        match step {
-            InputStep::Pause(duration) => {
-                let until = Instant::now() + duration;
-                loop {
-                    let now = Instant::now();
-                    if now >= until {
-                        break;
-                    }
-                    if stop() {
-                        return Err(PlayError::Stopped);
-                    }
-                    if now >= deadline {
-                        return Err(PlayError::TimedOut);
-                    }
-                    thread::sleep(PAUSE_SLICE.min(until - now).min(deadline - now));
-                }
-            }
-            InputStep::Press(input) => {
-                if !held.held.contains(&input) {
-                    held.held.push(input);
-                }
-                if !held.sink.send(step) {
-                    return Err(PlayError::Rejected);
-                }
-            }
-            InputStep::Release(input) => {
-                if !held.sink.send(step) {
-                    return Err(PlayError::Rejected);
-                }
-                held.held.retain(|&other| other != input);
-            }
-            InputStep::MoveTo { .. } => {
-                if !held.sink.send(step) {
-                    return Err(PlayError::Rejected);
-                }
-            }
-        }
-    }
-    Ok(())
+    play_cancellable(sink, steps, &[], stop, deadline)
 }
 
-/// Releases on drop. A press counts as held from just before it is sent, so a press the
-/// system took in part is released too.
+/// [`play`], with `cancel` sent before the releases when the steps end early while
+/// something is held, such as Escape and a move back to where a drag started, so an
+/// unfinished drag drops nowhere new.
+pub fn play_cancellable(
+    sink: &mut dyn InputSink,
+    steps: &[InputStep],
+    cancel: &[InputStep],
+    stop: &dyn Fn() -> bool,
+    deadline: Instant,
+) -> Result<(), PlayError> {
+    if !release_unreleased(sink) {
+        return Err(PlayError::StillHeld);
+    }
+    let mut holding = Holding {
+        sink,
+        held: Vec::new(),
+        cancel,
+        finished: false,
+    };
+    let result = holding.run(steps, stop, deadline);
+    if !holding.finish(result.is_err()) {
+        return Err(PlayError::StillHeld);
+    }
+    result
+}
+
+/// Retry releases refused earlier. True when nothing is left held.
+fn release_unreleased(sink: &mut dyn InputSink) -> bool {
+    UNRELEASED.with(|unreleased| {
+        let mut unreleased = unreleased.borrow_mut();
+        unreleased.retain(|&input| !sink.send_cleanup(InputStep::Release(input)));
+        unreleased.is_empty()
+    })
+}
+
+/// Tracks what is held. A press counts as held from just before it is sent, so a press
+/// the system took in part is released too. Dropping it unfinished (a panic) cancels
+/// and releases as an early end does.
 struct Holding<'a> {
     sink: &'a mut dyn InputSink,
     held: Vec<Held>,
+    cancel: &'a [InputStep],
+    finished: bool,
+}
+
+impl Holding<'_> {
+    fn run(
+        &mut self,
+        steps: &[InputStep],
+        stop: &dyn Fn() -> bool,
+        deadline: Instant,
+    ) -> Result<(), PlayError> {
+        for &step in steps {
+            if stop() {
+                return Err(PlayError::Stopped);
+            }
+            if Instant::now() >= deadline {
+                return Err(PlayError::TimedOut);
+            }
+            match step {
+                InputStep::Pause(duration) => {
+                    let until = Instant::now() + duration;
+                    loop {
+                        let now = Instant::now();
+                        if now >= until {
+                            break;
+                        }
+                        if stop() {
+                            return Err(PlayError::Stopped);
+                        }
+                        if now >= deadline {
+                            return Err(PlayError::TimedOut);
+                        }
+                        thread::sleep(PAUSE_SLICE.min(until - now).min(deadline - now));
+                    }
+                }
+                InputStep::Press(input) => {
+                    if !self.held.contains(&input) {
+                        self.held.push(input);
+                    }
+                    if !self.sink.send(step) {
+                        return Err(PlayError::Rejected);
+                    }
+                }
+                InputStep::Release(input) => {
+                    if !self.sink.send(step) {
+                        return Err(PlayError::Rejected);
+                    }
+                    self.held.retain(|&other| other != input);
+                }
+                InputStep::MoveTo { .. } => {
+                    if !self.sink.send(step) {
+                        return Err(PlayError::Rejected);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// After an early end with something held, send the cancel steps; then release
+    /// everything still held, last pressed first, retrying refused releases. A release
+    /// that never went through is kept for the next input. True when nothing is held.
+    fn finish(&mut self, early: bool) -> bool {
+        self.finished = true;
+        if early && !self.held.is_empty() {
+            for &step in self.cancel {
+                match step {
+                    InputStep::Pause(duration) => thread::sleep(duration),
+                    InputStep::Press(input) => {
+                        if self.sink.send_cleanup(step) && !self.held.contains(&input) {
+                            self.held.push(input);
+                        }
+                    }
+                    InputStep::Release(input) => {
+                        if self.held.contains(&input) && self.sink.send_cleanup(step) {
+                            self.held.retain(|&other| other != input);
+                        }
+                    }
+                    InputStep::MoveTo { .. } => {
+                        self.sink.send_cleanup(step);
+                    }
+                }
+            }
+        }
+        let mut refused = Vec::new();
+        while let Some(input) = self.held.pop() {
+            let released = (0..RELEASE_ATTEMPTS).any(|attempt| {
+                if attempt > 0 {
+                    thread::sleep(RELEASE_RETRY);
+                }
+                self.sink.send_cleanup(InputStep::Release(input))
+            });
+            if !released {
+                refused.push(input);
+            }
+        }
+        if refused.is_empty() {
+            return true;
+        }
+        UNRELEASED.with(|unreleased| unreleased.borrow_mut().extend(refused));
+        false
+    }
 }
 
 impl Drop for Holding<'_> {
     fn drop(&mut self) {
-        while let Some(input) = self.held.pop() {
-            for _ in 0..RELEASE_ATTEMPTS {
-                if self.sink.send(InputStep::Release(input)) {
-                    break;
-                }
-            }
+        if !self.finished {
+            self.finish(true);
         }
     }
+}
+
+/// Undoes an unfinished drag: Escape cancels the drag-and-drop while the button is still
+/// down, and the pointer goes back to where it started before the button is released,
+/// so a drop that was not cancelled lands on the control the drag started from. A sink
+/// may refuse the Escape (when the window is no longer in front); the pointer still goes
+/// back.
+pub fn drag_cancel(from: (i32, i32)) -> Vec<InputStep> {
+    const ESCAPE: u16 = 0x1B;
+    vec![
+        InputStep::Press(Held::Key(ESCAPE)),
+        InputStep::Release(Held::Key(ESCAPE)),
+        InputStep::Pause(Duration::from_millis(30)),
+        InputStep::MoveTo {
+            x: from.0,
+            y: from.1,
+        },
+    ]
 }
 
 /// A left drag from one point to another: press, cross the drag threshold, glide, settle,
@@ -350,6 +472,108 @@ mod tests {
         let sent = sent.borrow();
         assert!(sent.contains(&InputStep::Press(Held::Mouse(Button::Left))));
         assert!(still_held(&sent).is_empty());
+    }
+
+    #[test]
+    fn a_drag_stopped_midway_cancels_and_releases_where_it_started() {
+        let mut sink = Recorder::default();
+        let sent = sink.sent.clone();
+        let from = (10, 20);
+        let to = (300, 20);
+        let stop = || {
+            sent.borrow()
+                .iter()
+                .filter(|step| matches!(step, InputStep::MoveTo { .. }))
+                .count()
+                >= 4
+        };
+        let result = play_cancellable(
+            &mut sink,
+            &drag_steps(from, to),
+            &drag_cancel(from),
+            &stop,
+            later(),
+        );
+        assert_eq!(result, Err(PlayError::Stopped));
+        let sent = sent.borrow();
+        let escape = Held::Key(0x1B);
+        assert_eq!(
+            sent[sent.len() - 4..],
+            [
+                InputStep::Press(escape),
+                InputStep::Release(escape),
+                InputStep::MoveTo { x: 10, y: 20 },
+                InputStep::Release(Held::Mouse(Button::Left)),
+            ]
+        );
+        assert!(!sent.contains(&InputStep::MoveTo { x: 300, y: 20 }));
+        assert!(still_held(&sent).is_empty());
+    }
+
+    #[test]
+    fn a_finished_drag_drops_at_the_target_without_cancelling() {
+        let mut sink = Recorder::default();
+        let sent = sink.sent.clone();
+        let result = play_cancellable(
+            &mut sink,
+            &drag_steps((0, 0), (90, 0)),
+            &drag_cancel((0, 0)),
+            &|| false,
+            later(),
+        );
+        assert_eq!(result, Ok(()));
+        let sent = sent.borrow();
+        assert!(!sent.contains(&InputStep::Press(Held::Key(0x1B))));
+        assert_eq!(
+            sent[sent.len() - 2..],
+            [
+                InputStep::MoveTo { x: 90, y: 0 },
+                InputStep::Release(Held::Mouse(Button::Left))
+            ]
+        );
+    }
+
+    /// Refuses every release of the left button while `stuck` is set.
+    struct Stuck {
+        sent: Vec<InputStep>,
+        stuck: bool,
+    }
+
+    impl InputSink for Stuck {
+        fn send(&mut self, step: InputStep) -> bool {
+            if self.stuck && step == InputStep::Release(Held::Mouse(Button::Left)) {
+                return false;
+            }
+            self.sent.push(step);
+            true
+        }
+    }
+
+    #[test]
+    fn a_release_that_never_went_through_is_reported_and_retried_before_more_input() {
+        let mut sink = Stuck {
+            sent: Vec::new(),
+            stuck: true,
+        };
+        let click = click_steps((1, 1), Button::Left, 1);
+        assert_eq!(
+            play(&mut sink, &click, &|| false, later()),
+            Err(PlayError::StillHeld)
+        );
+        sink.sent.clear();
+        assert_eq!(
+            play(&mut sink, &click, &|| false, later()),
+            Err(PlayError::StillHeld)
+        );
+        assert!(sink.sent.is_empty(), "no input while a button is stuck");
+
+        sink.stuck = false;
+        assert_eq!(play(&mut sink, &click, &|| false, later()), Ok(()));
+        assert_eq!(
+            sink.sent.first(),
+            Some(&InputStep::Release(Held::Mouse(Button::Left)))
+        );
+        assert!(still_held(&sink.sent).is_empty());
     }
 
     #[test]
