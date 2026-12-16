@@ -20,7 +20,7 @@ use zipline::{
     core::contract::{
         InstructionLoop, Operator, Planned, Report, Resolved, Scope, Settings, Step, StepOutcome,
     },
-    llm::{LocalModelError, Memory, ModelSpec, default_model, enabled_by_default},
+    llm::{LocalModelError, LocalSettings, LocalSettingsFile, ModelSpec},
     planner::{
         ActState, Action, Approval, ApprovalRequest, Approver, Boundaries, Clock, Control,
         Evidence, Execution, Executor, Impact, Inbox, Limits, Model, Observer, Op, Outcome,
@@ -50,11 +50,25 @@ pub enum Choice {
     None(String),
 }
 
-/// `cloud` is the saved cloud choice; `memory` decides whether the local model is on
-/// (it is off by default below 8 GB); `local_ready` checks that it is on disk.
+/// The local model a task may use: the one chosen in the Models window when the local
+/// model is turned on there, nothing when it is turned off. Without a saved choice the
+/// default for this PC applies (off below 8 GB of memory); an unreadable one is off.
+pub fn saved_local(
+    file: Option<&LocalSettingsFile>,
+    total_memory: Option<u64>,
+) -> Option<&'static ModelSpec> {
+    file.map_or_else(
+        || LocalSettings::default_for(total_memory),
+        |file| file.load_or_default(total_memory),
+    )
+    .active()
+}
+
+/// `cloud` is the saved cloud choice; `local` is the local model the user has on (see
+/// [`saved_local`]); `local_ready` checks that it is on disk.
 pub fn choose(
     cloud: Result<ModelSettings, ModelFailure>,
-    memory: Option<Memory>,
+    local: Option<&'static ModelSpec>,
     local_ready: impl Fn(&ModelSpec) -> Result<(), LocalModelError>,
 ) -> Choice {
     let unreadable = match cloud {
@@ -62,9 +76,6 @@ pub fn choose(
         Ok(settings) => return Choice::Cloud(settings),
         Err(failure) => Some(failure),
     };
-    let local = memory
-        .filter(|memory| enabled_by_default(memory.total))
-        .map(|memory| default_model(memory.total));
     let missing = |text: &str| match unreadable {
         Some(failure) => Choice::None(format!("{} {text}", failure.message())),
         None => Choice::None(text.to_owned()),
@@ -1547,14 +1558,8 @@ mod tests {
 
     #[test]
     fn the_cloud_model_comes_first_then_the_local_model_then_a_plain_message() {
-        let big = Some(Memory {
-            total: 16 << 30,
-            available: 8 << 30,
-        });
-        let small = Some(Memory {
-            total: 4 << 30,
-            available: 2 << 30,
-        });
+        let big = saved_local(None, Some(16 << 30));
+        let small = saved_local(None, Some(4 << 30));
         let ready = |_: &ModelSpec| Ok(());
         let missing = |spec: &ModelSpec| {
             Err(LocalModelError::NotDownloaded {
@@ -1578,7 +1583,7 @@ mod tests {
             Choice::None(NEEDS_MODEL.into())
         );
         assert_eq!(
-            choose(Ok(ModelSettings::Off), None, ready),
+            choose(Ok(ModelSettings::Off), saved_local(None, None), ready),
             Choice::None(NEEDS_MODEL.into())
         );
         assert_eq!(
@@ -1587,6 +1592,76 @@ mod tests {
                 "{} {NEEDS_MODEL}",
                 ModelFailure::InvalidSettings.message()
             ))
+        );
+    }
+
+    #[test]
+    fn the_local_model_follows_the_models_window_setting_not_memory_size() {
+        let saved = |name: &str, enabled: bool, model: &str| {
+            let dir = std::env::temp_dir().join(format!(
+                "zipline-planner-local-{}-{name}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let file = LocalSettingsFile::at(dir.join("local-model.json"));
+            file.save(&LocalSettings {
+                enabled,
+                model: model.into(),
+            })
+            .expect("saved");
+            file
+        };
+        let checked = RefCell::new(Vec::new());
+        let ready = |spec: &ModelSpec| {
+            checked.borrow_mut().push(spec.name);
+            Ok(())
+        };
+        let big = Some(16 << 30);
+        let small = Some(4 << 30);
+
+        let off = saved("off", false, "Qwen3.5-4B");
+        assert_eq!(
+            choose(Ok(ModelSettings::Off), saved_local(Some(&off), big), ready),
+            Choice::None(NEEDS_MODEL.into()),
+            "turned off on an 8 GB+ PC loads nothing"
+        );
+        assert!(checked.borrow().is_empty());
+
+        let on = saved("on", true, "Ministral-3-3B-Instruct-2512");
+        assert_eq!(
+            choose(Ok(ModelSettings::Off), saved_local(Some(&on), small), ready),
+            Choice::Local(ModelSpec::by_name("Ministral-3-3B-Instruct-2512").unwrap()),
+            "turned on under 8 GB runs the local model"
+        );
+
+        let chosen = saved("chosen", true, "Qwen3.5-2B");
+        let missing = |spec: &ModelSpec| {
+            checked.borrow_mut().push(spec.name);
+            Err(LocalModelError::NotDownloaded {
+                item: spec.name.to_owned(),
+            })
+        };
+        assert_eq!(
+            choose(
+                Ok(ModelSettings::Off),
+                saved_local(Some(&chosen), big),
+                ready
+            ),
+            Choice::Local(ModelSpec::by_name("Qwen3.5-2B").unwrap()),
+            "the chosen model, not the memory default"
+        );
+        assert_eq!(
+            choose(
+                Ok(ModelSettings::Off),
+                saved_local(Some(&chosen), big),
+                missing
+            ),
+            Choice::None(NOT_DOWNLOADED.into())
+        );
+        assert_eq!(
+            *checked.borrow(),
+            ["Ministral-3-3B-Instruct-2512", "Qwen3.5-2B", "Qwen3.5-2B"],
+            "only the chosen model is checked on disk"
         );
     }
 }
@@ -1845,7 +1920,9 @@ mod tray {
             let cloud =
                 SettingsFile::default_location().map_or(Ok(ModelSettings::Off), |file| file.load());
             let install = LocalInstall::default_root().map(LocalInstall::new);
-            let choice = choose(cloud, system_memory(), |spec| match &install {
+            let total = system_memory().map(|memory| memory.total);
+            let local = saved_local(LocalSettingsFile::default_location().as_ref(), total);
+            let choice = choose(cloud, local, |spec| match &install {
                 Some(install) => install.check(spec).map(drop),
                 None => Err(LocalModelError::NotDownloaded {
                     item: spec.name.to_owned(),
