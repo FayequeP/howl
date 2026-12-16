@@ -517,10 +517,44 @@ mod tests {
             "Discard changes",
             "Close without saving",
             "Exit without saving",
+            "Don\u{2BC}t Save",
+            "Close w/o saving",
+            "Close w/o Saving Changes",
+            "Close and lose changes",
         ] {
             assert_eq!(named_impact(name), Impact::Delete, "{name}");
         }
-        for name in ["Save", "Save as", "&Save", "Save changes", "Close"] {
+        for button in [
+            "Don\u{2BC}t Save",
+            "Close w/o Saving Changes",
+            "Close and lose changes",
+        ] {
+            let prompt = dialog(
+                TreeQuality::Usable,
+                &[
+                    (Role::Other, "You have unsaved changes"),
+                    (Role::Button, button),
+                    (Role::Button, "Save all"),
+                ],
+            );
+            assert_eq!(
+                click(&prompt, button),
+                Decision::Confirm(Impact::Delete),
+                "{button}"
+            );
+            assert_eq!(click(&prompt, "Save all"), Decision::Allow);
+        }
+        for name in [
+            "Save",
+            "Save as",
+            "Save all",
+            "&Save",
+            "Save changes",
+            "Cancel",
+            "Close",
+            "Show window",
+            "W/O number",
+        ] {
             assert_eq!(named_impact(name), Impact::Routine, "{name}");
         }
     }
