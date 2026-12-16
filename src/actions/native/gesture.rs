@@ -34,8 +34,8 @@ use windows::{
 const DRAG_LEASE: Duration = Duration::from_secs(3);
 const EFFECT_TIMEOUT: Duration = Duration::from_millis(1_000);
 const EFFECT_POLL: Duration = Duration::from_millis(50);
-/// How many passive parts (text, images) may lie between the hit point and the element.
-const MAX_PART_DEPTH: usize = 2;
+/// How many passive parts may lie between the hit point and the element.
+const MAX_PART_DEPTH: usize = 3;
 
 pub(crate) struct OpenMenu {
     opener: IUIAutomationElement,
@@ -175,15 +175,19 @@ fn combo_shows(combo: &IUIAutomationElement, item: &str) -> bool {
         .is_some_and(|shown| same_name(&shown, item))
 }
 
-/// Text or an image with no action of its own: a click on it is a click on what
-/// contains it.
-#[allow(non_upper_case_globals)]
+/// A control type and name, for tracing the hit test.
+fn describe(element: &IUIAutomationElement) -> String {
+    let name = unsafe { element.CurrentName() }
+        .map(|name| name.to_string())
+        .unwrap_or_default();
+    format!("{:?} {name:?}", control_type(element).map(|id| id.0))
+}
+
+/// A part with no action of its own (text, an image, a pane drawing the item): a click
+/// on it is a click on what contains it.
 fn is_passive_part(element: &IUIAutomationElement) -> bool {
     let has = |id| unsafe { element.GetCurrentPattern(id) }.is_ok();
-    matches!(
-        control_type(element),
-        Some(UIA_TextControlTypeId | UIA_ImageControlTypeId)
-    ) && ![
+    ![
         UIA_InvokePatternId,
         UIA_TogglePatternId,
         UIA_SelectionItemPatternId,
@@ -252,9 +256,10 @@ impl NativeExecutor {
     }
 
     /// The point lands on the element itself, in this window, or for a popup menu, in a
-    /// window of the same process. A label or image drawn inside the element (with no
-    /// action of its own) counts as the element, as a list item's text does; any other
-    /// control inside it does not, since it was not assessed.
+    /// window of the same process. A part drawn inside the element with no action of its
+    /// own (no Invoke, Toggle, SelectionItem, ExpandCollapse or Value) counts as the
+    /// element, as a list item's text does; a control inside it that has an action does
+    /// not, since it was not assessed.
     fn hit(
         &self,
         element: &IUIAutomationElement,
@@ -275,6 +280,7 @@ impl NativeExecutor {
         let automation = &self.session.automation;
         let walker = unsafe { automation.ControlViewWalker() }.map_err(failed)?;
         let mut node = unsafe { automation.ElementFromPoint(point) }.map_err(failed)?;
+        let mut passed = Vec::new();
         for depth in 0..=MAX_PART_DEPTH {
             if unsafe { automation.CompareElements(element, &node) }
                 .map_err(failed)?
@@ -282,10 +288,17 @@ impl NativeExecutor {
             {
                 return Ok(());
             }
+            passed.push(describe(&node));
             if depth == MAX_PART_DEPTH || !is_passive_part(&node) {
                 break;
             }
             node = unsafe { walker.GetParentElement(&node) }.map_err(failed)?;
+        }
+        if std::env::var_os("ZIPLINE_TRACE_HIT").is_some() {
+            eprintln!(
+                "hit test missed {} at {point:?}: under the point {passed:?}",
+                describe(element)
+            );
         }
         Err(GestureError::Unavailable)
     }
@@ -323,17 +336,29 @@ impl NativeExecutor {
         popup: bool,
         stop: &dyn Fn() -> bool,
     ) -> Result<Observation, GestureError> {
-        let mut lease = ForegroundLease::acquire_for(self.session.window, LEASE_DURATION)?;
+        let trace = |stage: &str, error: GestureError| {
+            if std::env::var_os("ZIPLINE_TRACE_HIT").is_some() {
+                eprintln!(
+                    "input click on {} refused at {stage}: {error:?}",
+                    describe(element)
+                );
+            }
+            error
+        };
+        let mut lease = ForegroundLease::acquire_for(self.session.window, LEASE_DURATION)
+            .map_err(|error| trace("lease", error.into()))?;
         lease.restore = false;
-        let point = self.point(element)?;
-        self.hit(element, point, popup)?;
+        let point = self.point(element).map_err(|error| trace("point", error))?;
+        self.hit(element, point, popup)
+            .map_err(|error| trace("hit", error))?;
         let before = self.session.observe_before();
         self.play(
             &lease,
             &input::click_steps((point.x, point.y), button, clicks),
             &[],
             stop,
-        )?;
+        )
+        .map_err(|error| trace("play", error))?;
         Ok(before)
     }
 

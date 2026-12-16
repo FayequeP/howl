@@ -149,9 +149,10 @@ retried: `GestureReport::verification` is then `Unknown` (not confirmed).
   any later input, which is refused until it goes through. Presses and moves are sent
   only while the target window is in front; releases are always sent. Input is refused
   while the user holds a modifier or mouse button, and lands only where a hit test
-  finds the target element itself (or its menu popup, for a menu item). Text or an
-  image drawn inside it with no action of its own counts as the element, as a list
-  item's text does; any other control inside it does not.
+  finds the target element itself (or its menu popup, for a menu item). A part drawn
+  inside it with no action of its own (no Invoke, Toggle, SelectionItem,
+  ExpandCollapse or Value) counts as the element, as a list item's text does; a
+  control inside it with an action does not.
 - The grammar wording is in `commands::gestures`.
 
 ## Password fields
