@@ -158,3 +158,86 @@ fn native_value_pattern_produces_verifiable_evidence_and_invalidates_old_refs() 
         Err(ActionError::StaleTarget)
     );
 }
+
+const SECRET_FIXTURE: &str = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$form = New-Object Windows.Forms.Form
+$form.Text = 'Zipline password fixture'
+$secret = New-Object Windows.Forms.TextBox
+$secret.AccessibleName = 'Zipline secret'
+$secret.UseSystemPasswordChar = $true
+$secret.Text = 'hunter2'
+$secret.Dock = 'Top'
+$notes = New-Object Windows.Forms.TextBox
+$notes.AccessibleName = 'Zipline notes'
+$notes.Text = 'visible notes'
+$notes.Dock = 'Bottom'
+$form.Controls.Add($secret)
+$form.Controls.Add($notes)
+[Windows.Forms.Application]::Run($form)
+"#;
+
+#[test]
+fn password_fields_are_never_read_or_typed_into() {
+    let _session = one_session();
+    let window = TestWindow(
+        Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-STA",
+                "-Command",
+                SECRET_FIXTURE,
+            ])
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("launch a native Windows Forms password fixture"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let (mut reader, _events, mut executor) = loop {
+        match NativeUi::for_process(window.0.id()) {
+            Ok(adapters) => break adapters,
+            Err(error) if Instant::now() >= deadline => {
+                panic!("fixture window is unavailable: {error}")
+            }
+            Err(_) => thread::sleep(Duration::from_millis(100)),
+        }
+    };
+    let snapshot = reader.snapshot();
+    let field = |name: &str| {
+        snapshot
+            .elements
+            .iter()
+            .find(|element| element.role == Role::Edit && element.name == name)
+            .unwrap_or_else(|| panic!("{name} is in the tree: {snapshot:?}"))
+            .reference
+    };
+    assert_eq!(
+        reader.value(field("Zipline notes")).as_deref(),
+        Some("visible notes")
+    );
+    assert_eq!(reader.value(field("Zipline secret")).as_deref(), Some(""));
+
+    let set = |target| Action {
+        target,
+        operation: Operation::SetValue("typed by zipline".into()),
+    };
+    assert_eq!(
+        executor.execute(&set(field("Zipline secret")), Route::BackgroundOnly),
+        Err(ActionError::Unavailable)
+    );
+    assert_eq!(
+        executor.take_password_refusal(),
+        Some(zipline::safety::secret_field::PasswordRefused)
+    );
+    assert!(
+        executor
+            .execute(&set(field("Zipline notes")), Route::BackgroundOnly)
+            .is_ok()
+    );
+    assert_eq!(executor.take_password_refusal(), None);
+    assert_eq!(
+        reader.value(field("Zipline notes")).as_deref(),
+        Some("typed by zipline")
+    );
+}

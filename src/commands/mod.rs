@@ -1,5 +1,6 @@
 pub mod contract;
 pub mod explorer;
+pub mod gestures;
 pub mod guide;
 pub mod speech;
 
@@ -25,6 +26,8 @@ use contract::{CommandResolver, Resolution};
 ///
 /// Guide phrasing ("where is X", "show me where X is") only points at a control and is
 /// parsed by [`guide::parse`], never by this resolver.
+/// Right and double click, drag and menu wording resolves through
+/// [`gestures::resolve_gesture`] instead, since those are not element operations.
 pub struct Grammar;
 
 const INVOKE_VERBS: &[&str] = &["click", "press", "invoke", "tap", "open", "choose", "hit"];
@@ -364,6 +367,7 @@ pub fn vocabulary(snapshot: &Snapshot) -> Vec<String> {
         BARE_BUTTONS,
         GRAMMAR_WORDS,
         guide::GUIDE_WORDS,
+        gestures::GESTURE_WORDS,
     ]
     .concat()
     .into_iter()

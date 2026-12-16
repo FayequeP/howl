@@ -9,6 +9,20 @@ pub use native::{NativeUi, NativeUiEvents};
 use contract::{Snapshot, TreeQuality, UiEvent, UiEvents, UiReader};
 use std::{cell::RefCell, collections::VecDeque, rc::Rc, time::Duration};
 
+/// A field's value as a controls table may show it: \`read\` runs only for a field known
+/// not to be a password field. A password field, or one whose kind is unknown, shows
+/// as empty.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn shown_value(
+    is_password: Option<bool>,
+    read: impl FnOnce() -> Option<String>,
+) -> String {
+    if is_password != Some(false) {
+        return String::new();
+    }
+    read().unwrap_or_default()
+}
+
 #[derive(Clone)]
 pub struct FixtureEventSink(Rc<RefCell<VecDeque<UiEvent>>>);
 
@@ -62,5 +76,26 @@ impl UiEvents for FixtureUi {
 
     fn next_event(&mut self, _timeout: Duration) -> Option<UiEvent> {
         self.events.0.borrow_mut().pop_front()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shown_value;
+    use std::cell::Cell;
+
+    #[test]
+    fn password_values_are_blank_and_never_read() {
+        for is_password in [Some(true), None] {
+            let read = Cell::new(false);
+            let shown = shown_value(is_password, || {
+                read.set(true);
+                Some("hunter2".into())
+            });
+            assert_eq!(shown, "", "{is_password:?}");
+            assert!(!read.get(), "{is_password:?} read the value");
+        }
+        assert_eq!(shown_value(Some(false), || Some("Notes".into())), "Notes");
+        assert_eq!(shown_value(Some(false), || None), "");
     }
 }

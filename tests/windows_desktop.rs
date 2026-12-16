@@ -24,10 +24,15 @@ use zipline::{
             WaitReport, WindowChange, WindowInfo, WindowQuery, WindowRef, WindowSelector,
             process_stem,
         },
+        gesture::{
+            Click, Effect, Gesture, GestureError, GestureReport, GestureStop, Guard, MenuSource,
+            Method,
+        },
     },
+    safety::{FixedPolicy, contract::Impact},
     uia::{
         NativeUi,
-        contract::{Role, UiReader},
+        contract::{Role, Snapshot, UiReader},
     },
     verification::contract::Verification,
 };
@@ -545,4 +550,555 @@ fn shell_windows_are_refused_without_sending_input() {
 fn windows_with_title(title: &str) -> Vec<HWND> {
     let title = windows::core::HSTRING::from(title);
     unsafe { FindWindowW(None, &title) }.into_iter().collect()
+}
+
+const GESTURE_FIXTURE: &str = r#"
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$form = New-Object Windows.Forms.Form
+$form.Text = 'Zipline gesture fixture'
+$form.Width = 560
+$form.Height = 380
+$form.TopMost = $true
+$form.StartPosition = 'CenterScreen'
+$menu = New-Object Windows.Forms.MainMenu
+$file = $menu.MenuItems.Add('File')
+$saveAs = $file.MenuItems.Add('Save as')
+$saveAs.Add_Click({ $form.Text = 'Zipline saved as' })
+$delete = $file.MenuItems.Add('Delete')
+$delete.Add_Click({ $form.Text = 'Zipline deleted' })
+$form.Menu = $menu
+$size = New-Object Windows.Forms.ComboBox
+$size.DropDownStyle = 'DropDownList'
+$size.AccessibleName = 'Size'
+[void]$size.Items.AddRange(@('Small', 'Large'))
+$size.SelectedIndex = 0
+$size.Location = New-Object Drawing.Point(20, 40)
+$size.Add_SelectedIndexChanged({ $form.Text = 'Zipline size ' + $size.SelectedItem })
+$double = New-Object Windows.Forms.Label
+$double.Text = 'Double target'
+$double.Location = New-Object Drawing.Point(20, 80)
+$double.Size = New-Object Drawing.Size(200, 30)
+$double.Add_DoubleClick({ $form.Text = 'Zipline double clicked' })
+$context = New-Object Windows.Forms.ContextMenu
+$rename = $context.MenuItems.Add('Rename')
+$rename.Add_Click({ $form.Text = 'Zipline renamed' })
+$remove = $context.MenuItems.Add('Remove')
+$remove.Add_Click({ $form.Text = 'Zipline removed' })
+$notes = New-Object Windows.Forms.Label
+$notes.Text = 'Context target'
+$notes.Location = New-Object Drawing.Point(20, 120)
+$notes.Size = New-Object Drawing.Size(200, 30)
+$notes.ContextMenu = $context
+$source = New-Object Windows.Forms.Label
+$source.Text = 'Drag source'
+$source.Location = New-Object Drawing.Point(20, 180)
+$source.Size = New-Object Drawing.Size(160, 60)
+$source.BackColor = [Drawing.Color]::LightBlue
+$source.Add_MouseDown({ [void]$source.DoDragDrop('zipline', 'Copy') })
+$target = New-Object Windows.Forms.Label
+$target.Text = 'Drop target'
+$target.Location = New-Object Drawing.Point(300, 180)
+$target.Size = New-Object Drawing.Size(160, 60)
+$target.BackColor = [Drawing.Color]::LightGreen
+$target.AllowDrop = $true
+$target.Add_DragEnter({ param($sender, $e) $e.Effect = 'Copy' })
+$target.Add_DragDrop({ $form.Text = 'Zipline dropped' })
+$colors = New-Object Windows.Forms.ListBox
+$colors.AccessibleName = 'Colors'
+[void]$colors.Items.AddRange(@('Red', 'Green', 'Blue'))
+$colors.Location = New-Object Drawing.Point(300, 40)
+$colors.Size = New-Object Drawing.Size(160, 80)
+$colors.Add_SelectedIndexChanged({ $form.Text = 'Zipline color ' + $colors.SelectedItem })
+$secret = New-Object Windows.Forms.TextBox
+$secret.UseSystemPasswordChar = $true
+$secret.AccessibleName = 'Secret'
+$secret.Location = New-Object Drawing.Point(20, 260)
+$secret.Width = 200
+$form.Controls.AddRange(@($size, $double, $notes, $source, $target, $colors, $secret))
+$form.Add_Shown({ $form.Activate() })
+[Windows.Forms.Application]::Run($form)
+"#;
+
+struct GestureFixture {
+    _process: Launched,
+    reader: NativeUi,
+    executor: zipline::actions::NativeExecutor,
+}
+
+impl GestureFixture {
+    fn launch() -> Self {
+        let process = Launched(
+            Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-STA",
+                    "-Command",
+                    GESTURE_FIXTURE,
+                ])
+                .spawn()
+                .expect("launch the Windows Forms gesture fixture"),
+        );
+        let pid = process.0.id();
+        let (reader, _events, executor) = until("the gesture fixture window", || {
+            NativeUi::for_process(pid).ok()
+        });
+        let mut fixture = Self {
+            _process: process,
+            reader,
+            executor,
+        };
+        until("the fixture's controls", || {
+            fixture
+                .reader
+                .snapshot()
+                .elements
+                .iter()
+                .any(|element| element.name == "Drop target")
+                .then_some(())
+        });
+        fixture
+    }
+
+    fn snapshot(&mut self) -> Snapshot {
+        self.reader.snapshot()
+    }
+
+    fn run(
+        &mut self,
+        gesture: impl FnOnce(&Snapshot) -> Gesture,
+        approve: bool,
+        stop: &dyn Fn() -> bool,
+    ) -> (Result<GestureReport, GestureStop>, Vec<String>) {
+        let snapshot = self.snapshot();
+        let gesture = gesture(&snapshot);
+        let mut asked = Vec::new();
+        let result = zipline::actions::gesture::run(
+            &mut self.executor,
+            &snapshot,
+            &gesture,
+            Guard {
+                gate: &FixedPolicy,
+                require_confirmation: false,
+                confirm: &mut |impact, what: &str| {
+                    asked.push(format!("{impact:?}: {what}"));
+                    approve
+                },
+                stop,
+            },
+        );
+        println!("  {gesture:?}\n    -> {result:?} asked {asked:?}");
+        (result, asked)
+    }
+}
+
+impl Drop for GestureFixture {
+    /// Windows lets a process bring a window to the front only while it owns the last
+    /// input. A test that acted through UI Automation patterns alone leaves that with the
+    /// fixture it is about to kill, so the next test's own window could not come forward.
+    /// A motionless mouse event takes it back.
+    fn drop(&mut self) {
+        let still = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dwFlags: MOUSEEVENTF_MOVE,
+                    ..Default::default()
+                },
+            },
+        };
+        unsafe { SendInput(&[still], size_of::<INPUT>() as i32) };
+    }
+}
+
+fn named(snapshot: &Snapshot, name: &str) -> zipline::uia::contract::ElementRef {
+    snapshot
+        .elements
+        .iter()
+        .find(|element| element.name == name)
+        .unwrap_or_else(|| panic!("{name} is in the fixture's UIA tree"))
+        .reference
+}
+
+fn left_button_up() -> bool {
+    let state = unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) };
+    state >= 0
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn menus_choose_only_the_named_item_and_ask_before_delete() {
+    let mut fixture = GestureFixture::launch();
+    let file = |snapshot: &Snapshot| MenuSource::Opener(named(snapshot, "File"));
+
+    let (result, asked) = fixture.run(
+        |s| Gesture::Choose {
+            menu: file(s),
+            item: "Delete".into(),
+        },
+        false,
+        &|| false,
+    );
+    assert_eq!(result, Err(GestureStop::Declined(Impact::Delete)));
+    assert_eq!(asked, ["Delete: choose 'Delete'"]);
+    assert!(windows_with_title("Zipline deleted").is_empty());
+
+    let (result, _) = fixture.run(
+        |s| Gesture::Choose {
+            menu: file(s),
+            item: "Save".into(),
+        },
+        true,
+        &|| false,
+    );
+    assert!(
+        matches!(result, Err(GestureStop::NoSuchItem { ref offered }) if offered.contains(&"Save as".to_string())),
+        "{result:?}"
+    );
+    assert!(windows_with_title("Zipline saved as").is_empty());
+
+    let (result, asked) = fixture.run(
+        |s| Gesture::Choose {
+            menu: file(s),
+            item: "save as".into(),
+        },
+        true,
+        &|| false,
+    );
+    assert!(asked.is_empty());
+    assert_eq!(result.unwrap().verification(), Verification::Verified);
+    until("Save as ran", || {
+        (!windows_with_title("Zipline saved as").is_empty()).then_some(())
+    });
+    assert!(windows_with_title("Zipline deleted").is_empty());
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn combo_boxes_select_the_named_entry() {
+    let mut fixture = GestureFixture::launch();
+    let (result, _) = fixture.run(
+        |s| Gesture::Choose {
+            menu: MenuSource::Opener(named(s, "Size")),
+            item: "Large".into(),
+        },
+        true,
+        &|| false,
+    );
+    let report = result.unwrap();
+    assert_eq!(
+        report.method,
+        Method::Input,
+        "the item was clicked as a user would"
+    );
+    assert_eq!(report.verification(), Verification::Verified);
+    until("the combo box changed", || {
+        (!windows_with_title("Zipline size Large").is_empty()).then_some(())
+    });
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn right_click_opens_a_context_menu_whose_remove_item_asks() {
+    let mut fixture = GestureFixture::launch();
+    let (result, _) = fixture.run(
+        |s| Gesture::Click {
+            target: named(s, "Context target"),
+            click: Click::Right,
+        },
+        true,
+        &|| false,
+    );
+    let report = result.unwrap();
+    assert_eq!(report.expected, Effect::MenuOpened);
+    assert_eq!(report.verification(), Verification::Verified);
+
+    let (result, asked) = fixture.run(
+        |s| Gesture::Choose {
+            menu: MenuSource::ContextOf(named(s, "Context target")),
+            item: "Remove".into(),
+        },
+        false,
+        &|| false,
+    );
+    assert_eq!(result, Err(GestureStop::Declined(Impact::Delete)));
+    assert_eq!(asked, ["Delete: choose 'Remove'"]);
+    assert!(windows_with_title("Zipline removed").is_empty());
+
+    let (result, _) = fixture.run(
+        |s| Gesture::Choose {
+            menu: MenuSource::ContextOf(named(s, "Context target")),
+            item: "Rename".into(),
+        },
+        true,
+        &|| false,
+    );
+    assert_eq!(result.unwrap().verification(), Verification::Verified);
+    assert!(!windows_with_title("Zipline renamed").is_empty());
+    assert!(left_button_up());
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn double_click_and_drag_take_effect_and_hold_nothing() {
+    let mut fixture = GestureFixture::launch();
+    let (result, _) = fixture.run(
+        |s| Gesture::Click {
+            target: named(s, "Double target"),
+            click: Click::Double,
+        },
+        true,
+        &|| false,
+    );
+    assert_eq!(result.unwrap().verification(), Verification::Verified);
+    assert!(!windows_with_title("Zipline double clicked").is_empty());
+
+    let (result, _) = fixture.run(
+        |s| Gesture::Drag {
+            from: named(s, "Drag source"),
+            to: named(s, "Drop target"),
+        },
+        true,
+        &|| false,
+    );
+    assert_eq!(result.unwrap().verification(), Verification::Verified);
+    assert!(!windows_with_title("Zipline dropped").is_empty());
+    assert!(left_button_up());
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn a_drag_stopped_midway_releases_the_mouse_button() {
+    let mut fixture = GestureFixture::launch();
+    let checks = std::cell::Cell::new(0);
+    let held_when_stopped = std::cell::Cell::new(false);
+    let stop = || {
+        checks.set(checks.get() + 1);
+        let stop = checks.get() > 12;
+        if stop && checks.get() == 13 {
+            held_when_stopped.set(!left_button_up());
+        }
+        stop
+    };
+    let (result, _) = fixture.run(
+        |s| Gesture::Drag {
+            from: named(s, "Drag source"),
+            to: named(s, "Drop target"),
+        },
+        true,
+        &stop,
+    );
+    assert_eq!(result, Err(GestureStop::Failed(GestureError::Stopped)));
+    assert!(
+        held_when_stopped.get(),
+        "the stop came while the button was down"
+    );
+    until("the left button is up", || left_button_up().then_some(()));
+    thread::sleep(Duration::from_millis(500));
+    assert!(windows_with_title("Zipline dropped").is_empty());
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn a_plain_list_selects_only_the_named_item() {
+    let mut fixture = GestureFixture::launch();
+    let colors = |snapshot: &Snapshot| MenuSource::Opener(named(snapshot, "Colors"));
+    let (result, _) = fixture.run(
+        |s| Gesture::Choose {
+            menu: colors(s),
+            item: "Purple".into(),
+        },
+        true,
+        &|| false,
+    );
+    assert!(
+        matches!(result, Err(GestureStop::NoSuchItem { ref offered }) if offered.contains(&"Blue".to_string())),
+        "{result:?}"
+    );
+    thread::sleep(Duration::from_millis(300));
+    assert!(
+        windows_with_title("Zipline gesture fixture").len() == 1,
+        "nothing in the list was clicked"
+    );
+
+    let (result, _) = fixture.run(
+        |s| Gesture::Choose {
+            menu: colors(s),
+            item: "Blue".into(),
+        },
+        true,
+        &|| false,
+    );
+    let report = result.unwrap();
+    assert_eq!(report.method, Method::SelectionItem);
+    assert_eq!(report.verification(), Verification::Verified);
+    assert!(windows_with_title("Zipline color Red").is_empty());
+    assert!(windows_with_title("Zipline color Green").is_empty());
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn pasting_into_a_password_field_from_its_context_menu_is_refused() {
+    let mut fixture = GestureFixture::launch();
+    let (result, asked) = fixture.run(
+        |s| Gesture::Choose {
+            menu: MenuSource::ContextOf(named(s, "Secret")),
+            item: "Paste".into(),
+        },
+        true,
+        &|| false,
+    );
+    assert!(
+        matches!(result, Err(GestureStop::PasswordField(_))),
+        "{result:?}"
+    );
+    assert!(asked.is_empty());
+    assert!(left_button_up());
+}
+
+const WPF_PASSWORD_FIXTURE: &str = r#"
+Add-Type -AssemblyName PresentationFramework
+[xml]$xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        Title="Zipline WPF password fixture" Width="420" Height="240"
+        WindowStartupLocation="CenterScreen">
+  <DockPanel>
+    <Menu DockPanel.Dock="Top">
+      <MenuItem Header="_Edit">
+        <MenuItem Header="_Paste" Name="PasteItem"/>
+      </MenuItem>
+    </Menu>
+    <PasswordBox Name="Secret" Margin="20" Height="30" VerticalAlignment="Top"/>
+  </DockPanel>
+</Window>
+'@
+$window = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $xaml))
+$secret = $window.FindName('Secret')
+$window.FindName('PasteItem').Add_Click({ $window.Title = 'Zipline pasted' })
+$window.Add_ContentRendered({ [void]$window.Activate(); [void]$secret.Focus() })
+[void]$window.ShowDialog()
+"#;
+
+/// A WPF window's focus handle is the whole window, which reads as no password field;
+/// only UI Automation's focused element shows the password box.
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn paste_from_a_menu_is_refused_into_a_wpf_password_box_behind_another_window() {
+    let process = Launched(
+        Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-STA",
+                "-Command",
+                WPF_PASSWORD_FIXTURE,
+            ])
+            .spawn()
+            .expect("launch the WPF password fixture"),
+    );
+    let pid = process.0.id();
+    let (mut reader, _events, mut executor) =
+        until("the WPF fixture window", || NativeUi::for_process(pid).ok());
+    until("the WPF fixture's Edit menu", || {
+        reader
+            .snapshot()
+            .elements
+            .iter()
+            .any(|element| element.name == "Edit")
+            .then_some(())
+    });
+    let wpf = until("the WPF fixture's window handle", || {
+        windows_with_title("Zipline WPF password fixture")
+            .first()
+            .copied()
+    });
+    let mut desktop = NativeDesktop::new();
+    let (_, _notepad, _owner) = open(&mut desktop, AppSpec::Path(notepad_path()));
+    thread::sleep(Duration::from_millis(300));
+    println!(
+        "  WPF fixture in front before the gesture: {}",
+        unsafe { GetForegroundWindow() } == wpf
+    );
+
+    let snapshot = reader.snapshot();
+    let gesture = Gesture::Choose {
+        menu: MenuSource::Opener(named(&snapshot, "Edit")),
+        item: "Paste".into(),
+    };
+    let result = zipline::actions::gesture::run(
+        &mut executor,
+        &snapshot,
+        &gesture,
+        Guard {
+            gate: &FixedPolicy,
+            require_confirmation: false,
+            confirm: &mut |_, _: &str| true,
+            stop: &|| false,
+        },
+    );
+    println!("  {gesture:?}\n    -> {result:?}");
+    assert!(
+        matches!(result, Err(GestureStop::PasswordField(_))),
+        "{result:?}"
+    );
+    thread::sleep(Duration::from_millis(300));
+    assert!(windows_with_title("Zipline pasted").is_empty());
+    drop(process);
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn keys_that_type_into_a_focused_password_field_are_refused() {
+    let title = nonce();
+    let script = format!(
+        r#"
+Add-Type -AssemblyName System.Windows.Forms
+$form = New-Object Windows.Forms.Form
+$form.Text = '{title}'
+$form.TopMost = $true
+$secret = New-Object Windows.Forms.TextBox
+$secret.UseSystemPasswordChar = $true
+$secret.Dock = 'Top'
+$form.Controls.Add($secret)
+$form.ActiveControl = $secret
+$form.Add_Shown({{ $form.Activate() }})
+[Windows.Forms.Application]::Run($form)
+"#
+    );
+    let _process = Launched(
+        Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", &script])
+            .spawn()
+            .expect("launch the password fixture"),
+    );
+    let mut desktop = NativeDesktop::new();
+    let query = WindowQuery {
+        title: Some(TitleMatch::Exact(title.clone())),
+        process: None,
+    };
+    let shown = wait(&mut desktop, WaitCondition::Appears(query.clone()), STARTUP);
+    assert!(shown.met, "the password fixture is shown: {shown:?}");
+    let target = WindowSelector::Query(query);
+    for chord in ["A", "Shift+A", "Ctrl+V", "Shift+Insert", "Space"] {
+        let result = run(
+            &mut desktop,
+            DesktopAction::Press {
+                target: target.clone(),
+                chord: chord.parse().unwrap(),
+            },
+        );
+        assert!(
+            matches!(result, Err(DesktopError::PasswordField(_))),
+            "{chord}: {result:?}"
+        );
+    }
+    let tab = run(
+        &mut desktop,
+        DesktopAction::Press {
+            target,
+            chord: "Tab".parse().unwrap(),
+        },
+    );
+    assert!(tab.is_ok(), "{tab:?}");
 }
