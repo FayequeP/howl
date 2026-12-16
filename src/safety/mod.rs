@@ -47,10 +47,10 @@ pub fn assess_resolved_target(
     {
         named = window_impact(snapshot, target);
     }
+    // Text read from a partly read window still counts: it can only add a question.
     if named == Impact::Routine
         && can_click(&proposal.action.operation)
         && names_only_no(&element.name)
-        && snapshot.quality == TreeQuality::Usable
         && window_text(snapshot, target).any(asks_to_save)
     {
         named = Impact::Delete;
@@ -623,6 +623,8 @@ mod tests {
             "Save changes to Untitled?",
             "Want to save your changes to 'Book1.xlsx'?",
             "Do you want to save the changes you made to Document1?",
+            "Your changes have not been saved. Would you like to save before closing?",
+            "You have unsaved changes. Save them before closing?",
         ] {
             let legacy = dialog(
                 TreeQuality::Usable,
@@ -644,6 +646,18 @@ mod tests {
             assert_eq!(click(&legacy, "Yes"), Decision::Allow, "{text}");
             assert_eq!(click(&legacy, "Cancel"), Decision::Allow, "{text}");
         }
+        // One unreadable element elsewhere does not turn the question off.
+        let partly_read = dialog(
+            TreeQuality::Partial,
+            &[
+                (Role::Other, "Notepad"),
+                (Role::Other, "Do you want to save changes to Untitled?"),
+                (Role::Button, "Yes"),
+                (Role::Button, "No"),
+                (Role::Button, "Cancel"),
+            ],
+        );
+        assert_eq!(click(&partly_read, "No"), Decision::Confirm(Impact::Delete));
         for text in [
             "Do you want to continue?",
             "The file was saved. Open it now?",

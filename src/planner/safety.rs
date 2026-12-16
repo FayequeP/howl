@@ -731,6 +731,14 @@ mod tests {
                 "Want to save your changes to 'Book1.xlsx'?",
             ),
             ("Save changes to Untitled?", ""),
+            (
+                "Notepad",
+                "Your changes have not been saved. Would you like to save before closing?",
+            ),
+            (
+                "Paint",
+                "You have unsaved changes. Save them before closing?",
+            ),
         ] {
             let prompt = screen(window, question);
             assert_eq!(classify(&click, &prompt), Impact::Delete, "{question}");

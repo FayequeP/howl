@@ -601,8 +601,9 @@ pub(crate) fn names_only_no(name: &str) -> bool {
 }
 
 /// Text that asks whether to save changes, as a save prompt does: "Do you want to save
-/// changes to Untitled?" or "Want to save your changes to 'Book1.xlsx'?". The prompt's
-/// No button leaves the unsaved work behind, so it asks like a Delete.
+/// changes to Untitled?", "Want to save your changes to 'Book1.xlsx'?" or "You have
+/// unsaved changes. Save them before closing?". The prompt's No button leaves the
+/// unsaved work behind, so it asks like a Delete.
 pub(crate) fn asks_to_save(text: &str) -> bool {
     const ASKING: &[&[&str]] = &[
         &["save", "changes"],
@@ -610,6 +611,9 @@ pub(crate) fn asks_to_save(text: &str) -> bool {
         &["save", "your", "changes"],
         &["save", "all", "changes"],
         &["want", "to", "save"],
+        &["save", "before"],
+        &["unsaved", "changes"],
+        &["not", "been", "saved"],
     ];
     let text = normalize_name(text);
     let words: Vec<&str> = text
