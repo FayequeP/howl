@@ -2430,6 +2430,8 @@ mod tray_skills {
             "google weather",
             "look up weather",
             "saved tasks",
+            "please click +",
+            "right-click +",
         ] {
             let reply = save_as(name);
             assert!(!reply.done, "{name}: {}", reply.message);

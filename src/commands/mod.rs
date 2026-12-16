@@ -398,7 +398,8 @@ pub fn reads_as_instruction(text: &str) -> bool {
 }
 
 /// A window with one control of each role for every run of consecutive words in `text`,
-/// and for the search field that spoken searches type into.
+/// as written and without the punctuation around it, and for the search field that
+/// spoken searches type into. Symbol-only names such as "+" are kept as written.
 fn every_control_named_in(text: &str) -> Snapshot {
     const ROLES: [Role; 5] = [
         Role::Button,
@@ -410,11 +411,10 @@ fn every_control_named_in(text: &str) -> Snapshot {
     let words: Vec<&str> = text.split_whitespace().collect();
     let mut names: Vec<String> = (0..words.len())
         .flat_map(|start| (start + 1..=words.len()).map(move |end| (start, end)))
-        .map(|(start, end)| {
-            words[start..end]
-                .join(" ")
-                .trim_matches(|c: char| !c.is_alphanumeric())
-                .to_owned()
+        .flat_map(|(start, end)| {
+            let run = words[start..end].join(" ");
+            let bare = run.trim_matches(|c: char| !c.is_alphanumeric()).to_owned();
+            [bare, run]
         })
         .filter(|name| !name.is_empty())
         .chain([speech::SEARCH_FIELD.to_owned()])
