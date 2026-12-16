@@ -294,16 +294,13 @@ impl NativeExecutor {
         cancel: &[InputStep],
         stop: &dyn Fn() -> bool,
     ) -> Result<(), GestureError> {
-        if user_input_held() {
-            return Err(GestureError::Unavailable);
-        }
-        lease.check()?;
         input::play_cancellable(
             &mut Sink {
                 window: lease.window,
             },
             steps,
             cancel,
+            &|| !user_input_held() && lease.check().is_ok(),
             stop,
             lease.start + lease.duration,
         )?;
@@ -349,22 +346,22 @@ impl NativeExecutor {
     }
 
     /// The control with keyboard focus in this window, which is where a paste from its
-    /// menu goes even while another window is in front.
+    /// menu goes. Only UI Automation's focused element identifies it: the focus window
+    /// handle of a window behind another is the whole window for WPF, Qt, Chromium and
+    /// Electron. So a window behind another is brought forward first, and the focused
+    /// element must belong to this window's process; otherwise it is unknown.
     fn focused(&self) -> Option<IUIAutomationElement> {
         let window = self.session.window;
-        if unsafe { GetForegroundWindow() } == window {
-            return unsafe { self.session.automation.GetFocusedElement() }.ok();
+        if unsafe { GetForegroundWindow() } != window {
+            let mut lease = ForegroundLease::acquire_for(window, LEASE_DURATION).ok()?;
+            lease.restore = false;
         }
-        let thread = unsafe { GetWindowThreadProcessId(window, None) };
-        let mut info = GUITHREADINFO {
-            cbSize: size_of::<GUITHREADINFO>() as u32,
-            ..Default::default()
-        };
-        unsafe { GetGUIThreadInfo(thread, &mut info) }.ok()?;
-        if info.hwndFocus.is_invalid() {
+        if unsafe { GetForegroundWindow() } != window {
             return None;
         }
-        unsafe { self.session.automation.ElementFromHandle(info.hwndFocus) }.ok()
+        let focused = unsafe { self.session.automation.GetFocusedElement() }.ok()?;
+        let process = unsafe { focused.CurrentProcessId() }.ok()?;
+        (u32::try_from(process).ok() == self.session.process_id()).then_some(focused)
     }
 
     /// A combo box's list stays in the tree when it closes, so only its expanded state

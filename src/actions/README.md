@@ -139,14 +139,20 @@ retried: `GestureReport::verification` is then `Unknown` (not confirmed).
 - A menu item that pastes, inserts, types or fills in is refused as
   `GestureStop::PasswordField` when the focused control, or for a context menu its
   control, is a password field or cannot be shown not to be one; so is a drop onto
-  one. Both are read before the menu opens.
+  one. Both are read before the menu opens, and only for an item that puts text in.
+  The focused control is UI Automation's focused element, read with the window in
+  front (it is brought forward if another window is) and only when it belongs to the
+  window's process; a window's focus handle is not used, since for WPF, Qt, Chromium
+  and Electron it is the whole window.
 - Synthesized input goes through `input::play`, which releases every key and mouse
   button still held when the steps end, the user stops, the deadline passes, the
   system refuses a step, or the code panics. A drag that ends early is cancelled
   first: Escape while the button is down (only while the window is in front), then the
   pointer goes back to where the drag started before the release. A release the system
   refuses is retried, reported as `GestureError::InputStuck`, and retried again before
-  any later input, which is refused until it goes through. Presses and moves are sent
+  any later input, which is refused until it goes through. That retry comes before the
+  check for keys and buttons the user holds, since a button Zipline left down reads as
+  held too. Presses and moves are sent
   only while the target window is in front; releases are always sent. Input is refused
   while the user holds a modifier or mouse button, and lands only where a hit test
   finds the target element itself (or its menu popup, for a menu item). A part drawn
