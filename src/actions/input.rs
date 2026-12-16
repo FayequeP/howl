@@ -78,21 +78,31 @@ pub fn play(
     stop: &dyn Fn() -> bool,
     deadline: Instant,
 ) -> Result<(), PlayError> {
-    play_cancellable(sink, steps, &[], stop, deadline)
+    play_cancellable(sink, steps, &[], &|| true, stop, deadline)
 }
 
 /// [`play`], with `cancel` sent before the releases when the steps end early while
 /// something is held, such as Escape and a move back to where a drag started, so an
 /// unfinished drag drops nowhere new.
+///
+/// Releases kept from earlier input go first. Only once they went through is `ready`
+/// asked whether the steps may start (no key or button held by the user, the window
+/// still in front): a button Zipline itself left down reads as held too, so asking
+/// first would leave it down for good. `ready` saying no refuses the steps as
+/// [`PlayError::Rejected`] with nothing sent.
 pub fn play_cancellable(
     sink: &mut dyn InputSink,
     steps: &[InputStep],
     cancel: &[InputStep],
+    ready: &dyn Fn() -> bool,
     stop: &dyn Fn() -> bool,
     deadline: Instant,
 ) -> Result<(), PlayError> {
     if !release_unreleased(sink) {
         return Err(PlayError::StillHeld);
+    }
+    if !ready() {
+        return Err(PlayError::Rejected);
     }
     let mut holding = Holding {
         sink,
@@ -491,6 +501,7 @@ mod tests {
             &mut sink,
             &drag_steps(from, to),
             &drag_cancel(from),
+            &|| true,
             &stop,
             later(),
         );
@@ -518,6 +529,7 @@ mod tests {
             &mut sink,
             &drag_steps((0, 0), (90, 0)),
             &drag_cancel((0, 0)),
+            &|| true,
             &|| false,
             later(),
         );
@@ -574,6 +586,47 @@ mod tests {
             Some(&InputStep::Release(Held::Mouse(Button::Left)))
         );
         assert!(still_held(&sink.sent).is_empty());
+    }
+
+    #[test]
+    fn a_kept_release_is_retried_before_asking_whether_input_may_start() {
+        let mut sink = Stuck {
+            sent: Vec::new(),
+            stuck: true,
+        };
+        let click = click_steps((1, 1), Button::Left, 1);
+        assert_eq!(
+            play(&mut sink, &click, &|| false, later()),
+            Err(PlayError::StillHeld)
+        );
+
+        let asked = Cell::new(false);
+        let held_by_user = || {
+            asked.set(true);
+            false
+        };
+        assert_eq!(
+            play_cancellable(&mut sink, &click, &[], &held_by_user, &|| false, later()),
+            Err(PlayError::StillHeld),
+            "the button Zipline left down is reported, not taken for the user's"
+        );
+        assert!(
+            !asked.get(),
+            "nothing is asked while the release is still refused"
+        );
+
+        sink.stuck = false;
+        sink.sent.clear();
+        assert_eq!(
+            play_cancellable(&mut sink, &click, &[], &held_by_user, &|| false, later()),
+            Err(PlayError::Rejected)
+        );
+        assert!(asked.get());
+        assert_eq!(
+            sink.sent,
+            [InputStep::Release(Held::Mouse(Button::Left))],
+            "the kept release went out and nothing else"
+        );
     }
 
     #[test]

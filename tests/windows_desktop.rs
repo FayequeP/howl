@@ -957,6 +957,96 @@ fn pasting_into_a_password_field_from_its_context_menu_is_refused() {
     assert!(left_button_up());
 }
 
+const WPF_PASSWORD_FIXTURE: &str = r#"
+Add-Type -AssemblyName PresentationFramework
+[xml]$xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        Title="Zipline WPF password fixture" Width="420" Height="240"
+        WindowStartupLocation="CenterScreen">
+  <DockPanel>
+    <Menu DockPanel.Dock="Top">
+      <MenuItem Header="_Edit">
+        <MenuItem Header="_Paste" Name="PasteItem"/>
+      </MenuItem>
+    </Menu>
+    <PasswordBox Name="Secret" Margin="20" Height="30" VerticalAlignment="Top"/>
+  </DockPanel>
+</Window>
+'@
+$window = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $xaml))
+$secret = $window.FindName('Secret')
+$window.FindName('PasteItem').Add_Click({ $window.Title = 'Zipline pasted' })
+$window.Add_ContentRendered({ [void]$window.Activate(); [void]$secret.Focus() })
+[void]$window.ShowDialog()
+"#;
+
+/// A WPF window's focus handle is the whole window, which reads as no password field;
+/// only UI Automation's focused element shows the password box.
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn paste_from_a_menu_is_refused_into_a_wpf_password_box_behind_another_window() {
+    let process = Launched(
+        Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-STA",
+                "-Command",
+                WPF_PASSWORD_FIXTURE,
+            ])
+            .spawn()
+            .expect("launch the WPF password fixture"),
+    );
+    let pid = process.0.id();
+    let (mut reader, _events, mut executor) =
+        until("the WPF fixture window", || NativeUi::for_process(pid).ok());
+    until("the WPF fixture's Edit menu", || {
+        reader
+            .snapshot()
+            .elements
+            .iter()
+            .any(|element| element.name == "Edit")
+            .then_some(())
+    });
+    let wpf = until("the WPF fixture's window handle", || {
+        windows_with_title("Zipline WPF password fixture")
+            .first()
+            .copied()
+    });
+    let mut desktop = NativeDesktop::new();
+    let (_, _notepad, _owner) = open(&mut desktop, AppSpec::Path(notepad_path()));
+    thread::sleep(Duration::from_millis(300));
+    println!(
+        "  WPF fixture in front before the gesture: {}",
+        unsafe { GetForegroundWindow() } == wpf
+    );
+
+    let snapshot = reader.snapshot();
+    let gesture = Gesture::Choose {
+        menu: MenuSource::Opener(named(&snapshot, "Edit")),
+        item: "Paste".into(),
+    };
+    let result = zipline::actions::gesture::run(
+        &mut executor,
+        &snapshot,
+        &gesture,
+        Guard {
+            gate: &FixedPolicy,
+            require_confirmation: false,
+            confirm: &mut |_, _: &str| true,
+            stop: &|| false,
+        },
+    );
+    println!("  {gesture:?}\n    -> {result:?}");
+    assert!(
+        matches!(result, Err(GestureStop::PasswordField(_))),
+        "{result:?}"
+    );
+    thread::sleep(Duration::from_millis(300));
+    assert!(windows_with_title("Zipline pasted").is_empty());
+    drop(process);
+}
+
 #[test]
 #[ignore = "requires an interactive Windows desktop"]
 fn keys_that_type_into_a_focused_password_field_are_refused() {

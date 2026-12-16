@@ -288,10 +288,14 @@ pub fn run(
         }
         Gesture::Choose { menu, item } => {
             clear(snapshot, menu.target(), opening(*menu), &mut guard)?;
-            let receiver = password_receiver(executor, *menu);
-            if puts_text(item) {
+            let typing = puts_text(item) || loose_wordings(item).iter().any(|w| puts_text(w));
+            let receiver = if typing {
+                let receiver = password_receiver(executor, *menu);
                 refuse_password(receiver)?;
-            }
+                receiver
+            } else {
+                None
+            };
             stopped(&guard)?;
             let opened = executor.open_menu(*menu, guard.stop)?;
             let chosen = (|| {
@@ -315,7 +319,8 @@ pub fn run(
 
 /// Whether the control a menu's paste or typing item would put text into is a password
 /// field, read before the menu opens and takes focus: the control with focus, and for a
-/// context menu, its control too (a right click focuses it).
+/// context menu, its control too (a right click focuses it). Read only for an item that
+/// would put text in; any other item is refused as one if it turns out to.
 fn password_receiver(executor: &mut dyn GestureExecutor, menu: MenuSource) -> Option<bool> {
     let focused = executor.is_password(Field::Focused);
     match menu {
@@ -508,6 +513,10 @@ pub struct FixtureGestures {
     pub effective: bool,
     /// The fields that read as password fields; every other reads as not one.
     pub password_fields: Vec<Field>,
+    /// The fields whose kind cannot be read.
+    pub unreadable_fields: Vec<Field>,
+    /// Every field whose kind was read, in order.
+    pub password_reads: Vec<Field>,
     pub log: Vec<FixtureStep>,
 }
 
@@ -521,6 +530,8 @@ impl FixtureGestures {
             next_version,
             effective: true,
             password_fields: Vec::new(),
+            unreadable_fields: Vec::new(),
+            password_reads: Vec::new(),
             log: Vec::new(),
         }
     }
@@ -656,7 +667,8 @@ impl GestureExecutor for FixtureGestures {
     }
 
     fn is_password(&mut self, field: Field) -> Option<bool> {
-        Some(self.password_fields.contains(&field))
+        self.password_reads.push(field);
+        (!self.unreadable_fields.contains(&field)).then(|| self.password_fields.contains(&field))
     }
 }
 

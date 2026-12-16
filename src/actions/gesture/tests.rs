@@ -667,3 +667,50 @@ fn only_items_that_put_text_in_count_as_typing() {
         assert!(!puts_text(name), "{name}");
     }
 }
+
+#[test]
+fn a_paste_is_refused_when_the_focused_control_cannot_be_identified() {
+    let window = snapshot(&[("Edit", Role::Other), ("Password", Role::Edit)]);
+    let edit = MenuSource::Opener(find(&window, "Edit"));
+    let mut executor = FixtureGestures::new(
+        window.clone(),
+        vec![(edit, vec!["Paste".into(), "Insert".into(), "Find".into()])],
+    );
+    executor.unreadable_fields = vec![Field::Focused];
+    for item in ["Paste", "the Insert item"] {
+        let run = run_with(
+            &mut executor,
+            &window,
+            &Gesture::Choose {
+                menu: edit,
+                item: item.into(),
+            },
+            true,
+        );
+        assert_eq!(
+            run.result,
+            Err(GestureStop::PasswordField(PasswordRefused)),
+            "{item}"
+        );
+        assert!(
+            executor.log.is_empty(),
+            "{item}: refused before the menu opens"
+        );
+    }
+
+    executor.password_reads.clear();
+    let run = run_with(
+        &mut executor,
+        &window,
+        &Gesture::Choose {
+            menu: edit,
+            item: "Find".into(),
+        },
+        true,
+    );
+    assert!(run.result.is_ok());
+    assert!(
+        executor.password_reads.is_empty(),
+        "focus is read only for an item that puts text in"
+    );
+}
