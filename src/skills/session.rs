@@ -347,11 +347,18 @@ pub fn save(store: &mut dyn TaskStore, journal: &mut Journal, name: &str) -> Ski
     }
     let planned = journal.planned;
     journal.clear();
-    let mut message = format!(
-        "{} \"{name}\" ({}). Say \"run {name}\" to do it again.",
-        if replaced { "Replaced" } else { "Saved" },
-        steps(count)
-    );
+    let saved = if replaced { "Replaced" } else { "Saved" };
+    let mut message = if planned {
+        format!(
+            "{saved} \"{name}\" ({}). Planner steps were left out.",
+            steps(count)
+        )
+    } else {
+        format!(
+            "{saved} \"{name}\" ({}). Say \"run {name}\" to do it again.",
+            steps(count)
+        )
+    };
     let skipped: Vec<String> = withheld.into_iter().chain(recording.skipped).collect();
     if !skipped.is_empty() {
         let _ = write!(
@@ -359,12 +366,6 @@ pub fn save(store: &mut dyn TaskStore, journal: &mut Journal, name: &str) -> Ski
             " Left out {}: {}.",
             steps(skipped.len()),
             skipped.join("; ")
-        );
-    }
-    if planned {
-        let _ = write!(
-            message,
-            " Left out the steps of a multi-step task: {PLANNER_NOT_SAVED}."
         );
     }
     SkillReply::done(message)

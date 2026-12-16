@@ -1888,6 +1888,12 @@ mod tray_skills {
         std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
     }
 
+    /// Whether `text` fits the tray's one-line wolf label: 696 px of 18 px Segoe UI,
+    /// which averages under 9 px a character with room for capitals.
+    fn fits_wolf_label(text: &str) -> bool {
+        text.chars().count() * 9 <= 696
+    }
+
     #[test]
     fn steps_a_planner_task_ran_are_named_as_left_out_and_never_saved() {
         let mut desk = desk(&[]);
@@ -1899,9 +1905,17 @@ mod tray_skills {
         assert!(reply.done, "{}", reply.message);
         assert_eq!(
             reply.message,
-            "Saved \"weekly note\" (1 step). Say \"run weekly note\" to do it again. Left out the steps of a multi-step task: planner tasks can't be saved yet."
+            "Saved \"weekly note\" (1 step). Planner steps were left out."
         );
+        assert!(fits_wolf_label(&reply.message), "{}", reply.message);
         assert_eq!(store.task("weekly note").unwrap().steps.len(), 1);
+
+        run_instructions(&mut desk, &mut journal, &[("Save", Operation::Invoke)]);
+        run_instructions(&mut desk, &mut journal, &[("Text editor", typed("x"))]);
+        journal.note_planned(Instant::now());
+        let replaced = save(&mut store, &mut journal, "weekly team report");
+        assert!(replaced.done, "{}", replaced.message);
+        assert!(fits_wolf_label(&replaced.message), "{}", replaced.message);
 
         journal.note_planned(Instant::now());
         let only_planned = save(&mut store, &mut journal, "planned report");
@@ -1910,6 +1924,7 @@ mod tray_skills {
             only_planned.message,
             "Nothing saved: planner tasks can't be saved yet."
         );
+        assert!(fits_wolf_label(&only_planned.message));
         assert!(store.task("planned report").is_none());
 
         journal.clear();
