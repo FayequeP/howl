@@ -36,6 +36,8 @@ pub struct PendingClarification {
 pub struct ConfirmationDetail {
     pub impact: Impact,
     pub target: String,
+    /// The target's kind, so the log can tell a label from a field's content.
+    pub role: Role,
     pub operation: Operation,
     pub clause: String,
     pub remaining: String,
@@ -899,6 +901,7 @@ fn action_result(
         StepOutcome::NeedsConfirmation(impact) => Some(ConfirmationDetail {
             impact,
             target: target.name,
+            role: target.role,
             operation,
             clause: clause.to_string(),
             remaining: remaining.trim().to_string(),
