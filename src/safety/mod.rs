@@ -6,7 +6,9 @@ pub mod windows;
 
 use crate::{
     actions::contract::{ActionError, Operation},
-    commands::{named_impact, names_only_format, normalize_name, text_impact},
+    commands::{
+        asks_to_save, named_impact, names_only_format, names_only_no, normalize_name, text_impact,
+    },
     uia::contract::{Element, ElementRef, Role, Snapshot, TreeQuality, UiReader},
 };
 use contract::{Decision, Impact, Proposal, SafetyGate};
@@ -44,6 +46,14 @@ pub fn assess_resolved_target(
         && only_confirms(&element.name)
     {
         named = window_impact(snapshot, target);
+    }
+    if named == Impact::Routine
+        && can_click(&proposal.action.operation)
+        && names_only_no(&element.name)
+        && snapshot.quality == TreeQuality::Usable
+        && window_text(snapshot, target).any(asks_to_save)
+    {
+        named = Impact::Delete;
     }
     proposal.impact = match (proposal.impact, named) {
         (Impact::AdminOrUac, _) | (_, Impact::AdminOrUac) => Impact::AdminOrUac,
@@ -134,17 +144,12 @@ fn window_impact(snapshot: &Snapshot, target: ElementRef) -> Impact {
         .position(|&grave| grave == impact)
         .unwrap_or(usize::MAX)
     };
-    snapshot
-        .elements
-        .iter()
-        .filter(|element| {
-            element.reference != target && matches!(element.role, Role::Other | Role::Edit)
-        })
-        .flat_map(|element| {
+    window_text(snapshot, target)
+        .flat_map(|text| {
             [
-                text_impact(&element.name),
-                worded_impact(&element.name),
-                if shows_money(&element.name) {
+                text_impact(text),
+                worded_impact(text),
+                if shows_money(text) {
                     Impact::Pay
                 } else {
                     Impact::Routine
@@ -154,6 +159,18 @@ fn window_impact(snapshot: &Snapshot, target: ElementRef) -> Impact {
         .min_by_key(|&impact| rank(impact))
         .filter(|&impact| rank(impact) != usize::MAX)
         .unwrap_or(Impact::Routine)
+}
+
+/// The window's text around `target`: its title, labels and messages, including a
+/// message shown in a read-only edit box, but not its buttons and checkboxes.
+fn window_text(snapshot: &Snapshot, target: ElementRef) -> impl Iterator<Item = &str> {
+    snapshot
+        .elements
+        .iter()
+        .filter(move |element| {
+            element.reference != target && matches!(element.role, Role::Other | Role::Edit)
+        })
+        .map(|element| element.name.as_str())
 }
 
 /// What a message in a window is about. A message says "will be permanently deleted"
@@ -581,6 +598,67 @@ mod tests {
             "W/O number",
         ] {
             assert_eq!(named_impact(name), Impact::Routine, "{name}");
+        }
+    }
+
+    #[test]
+    fn no_in_a_prompt_that_asks_to_save_changes_asks_like_a_delete() {
+        let modern = dialog(
+            TreeQuality::Usable,
+            &[
+                (Role::Other, "Notepad"),
+                (Role::Other, "Do you want to save changes to Untitled?"),
+                (Role::Button, "Save"),
+                (Role::Button, "Don't Save"),
+                (Role::Button, "Cancel"),
+            ],
+        );
+        assert_eq!(
+            click(&modern, "Don't Save"),
+            Decision::Confirm(Impact::Delete)
+        );
+        assert_eq!(click(&modern, "Save"), Decision::Allow);
+        for text in [
+            "Do you want to save changes to Untitled?",
+            "Save changes to Untitled?",
+            "Want to save your changes to 'Book1.xlsx'?",
+            "Do you want to save the changes you made to Document1?",
+        ] {
+            let legacy = dialog(
+                TreeQuality::Usable,
+                &[
+                    (Role::Other, "Notepad"),
+                    (Role::Other, text),
+                    (Role::Button, "Yes"),
+                    (Role::Button, "&No"),
+                    (Role::Button, "Cancel"),
+                ],
+            );
+            for operation in [Operation::Invoke, Operation::Toggle, Operation::Select] {
+                assert_eq!(
+                    act(&legacy, "&No", operation),
+                    Decision::Confirm(Impact::Delete),
+                    "{text}"
+                );
+            }
+            assert_eq!(click(&legacy, "Yes"), Decision::Allow, "{text}");
+            assert_eq!(click(&legacy, "Cancel"), Decision::Allow, "{text}");
+        }
+        for text in [
+            "Do you want to continue?",
+            "The file was saved. Open it now?",
+            "Save failed. Try again later?",
+        ] {
+            let other = dialog(
+                TreeQuality::Usable,
+                &[
+                    (Role::Other, "Notepad"),
+                    (Role::Other, text),
+                    (Role::Button, "Yes"),
+                    (Role::Button, "No"),
+                ],
+            );
+            assert_eq!(click(&other, "No"), Decision::Allow, "{text}");
         }
     }
 

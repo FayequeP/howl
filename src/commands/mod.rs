@@ -592,6 +592,35 @@ pub(crate) fn text_impact(text: &str) -> Impact {
     }
 }
 
+/// A button named just "No". In a save prompt it closes without saving.
+pub(crate) fn names_only_no(name: &str) -> bool {
+    normalize_name(name)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .eq(["no"])
+}
+
+/// Text that asks whether to save changes, as a save prompt does: "Do you want to save
+/// changes to Untitled?" or "Want to save your changes to 'Book1.xlsx'?". The prompt's
+/// No button leaves the unsaved work behind, so it asks like a Delete.
+pub(crate) fn asks_to_save(text: &str) -> bool {
+    const ASKING: &[&[&str]] = &[
+        &["save", "changes"],
+        &["save", "the", "changes"],
+        &["save", "your", "changes"],
+        &["save", "all", "changes"],
+        &["want", "to", "save"],
+    ];
+    let text = normalize_name(text);
+    let words: Vec<&str> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    ASKING
+        .iter()
+        .any(|phrase| words.windows(phrase.len()).any(|window| window == *phrase))
+}
+
 /// Formatting a disk, drive, partition, volume or card erases it, and so does a name
 /// with a drive letter such as "E:". "Format" on its own opens the Format menu and
 /// formats text with a text word, as in "Format Painter" or "Format Cells...".

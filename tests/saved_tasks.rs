@@ -1167,6 +1167,60 @@ fn a_replayed_click_that_leaves_unsaved_work_behind_asks_like_a_delete() {
 }
 
 #[test]
+fn a_replayed_no_in_a_save_prompt_asks_like_a_delete_and_a_no_answer_leaves_it_unclicked() {
+    let prompt = window("Notepad", "notepad.exe");
+    let save_prompt = |question: &str| {
+        snapshot(
+            8,
+            &[
+                (Role::Other, "Notepad"),
+                (Role::Other, question),
+                (Role::Button, "Yes"),
+                (Role::Button, "No"),
+                (Role::Button, "Cancel"),
+            ],
+        )
+    };
+    let task = |button: &str| Task {
+        name: "close without saving".into(),
+        home: None,
+        steps: vec![routine(anchor(Role::Button, button), TaskOperation::Invoke)],
+    };
+    let run = |question: &str, button: &str, approve: bool| {
+        let mut desktop = Desktop::new(vec![prompt.clone()]);
+        desktop.controls = vec![("notepad.exe".into(), save_prompt(question))];
+        desktop.approve = approve;
+        let outcome = replay_task(&task(button), &[], &mut desktop, TIMEOUT);
+        (outcome, desktop)
+    };
+
+    let (outcome, declined) = run("Do you want to save changes to Untitled?", "No", false);
+    assert_eq!(declined.asked.len(), 1);
+    assert_eq!(declined.asked[0].impact, Impact::Delete);
+    assert!(matches!(
+        outcome,
+        ReplayOutcome::Stopped(stop) if stop.reason == StopReason::Declined(Impact::Delete)
+    ));
+    assert!(
+        declined.acted.is_empty(),
+        "a no answer leaves the prompt unclicked"
+    );
+
+    let (outcome, approved) = run("Do you want to save changes to Untitled?", "No", true);
+    assert_eq!(outcome, ReplayOutcome::Completed);
+    assert_eq!(approved.asked[0].impact, Impact::Delete);
+    assert_eq!(approved.acted.len(), 1);
+
+    let (outcome, saved) = run("Do you want to save changes to Untitled?", "Yes", true);
+    assert_eq!(outcome, ReplayOutcome::Completed);
+    assert!(saved.asked.is_empty(), "Yes saves, so it stays routine");
+
+    let (outcome, other) = run("Do you want to continue?", "No", true);
+    assert_eq!(outcome, ReplayOutcome::Completed);
+    assert!(other.asked.is_empty(), "No elsewhere stays routine");
+}
+
+#[test]
 fn a_replayed_format_menu_runs_but_formatting_a_disk_asks_like_a_delete() {
     for name in ["Format", "Format Painter", "Format Cells..."] {
         assert_eq!(

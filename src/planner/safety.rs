@@ -3,7 +3,7 @@ use super::{
     boundary::{Control, Snapshot},
 };
 use crate::{
-    commands::{named_impact, names_only_format},
+    commands::{asks_to_save, named_impact, names_only_format, names_only_no},
     safety::contract::Impact as ProductImpact,
 };
 
@@ -222,7 +222,7 @@ const TEXT_ROLES: &[&str] = &["edit", "document"];
 /// focused control. A key that can activate or commit something asks when
 /// that control is unknown, and access-key and Windows chords always ask,
 /// because they can reach controls other than the focused one.
-fn press_impact(keys: &str, target: Option<&Control>, window: &str) -> Impact {
+fn press_impact(keys: &str, target: Option<&Control>, screen: &Snapshot) -> Impact {
     let by_keys = by_keys(keys);
     if by_keys.needs_approval() {
         return by_keys;
@@ -254,14 +254,16 @@ fn press_impact(keys: &str, target: Option<&Control>, window: &str) -> Impact {
         }
         None => Impact::Unknown,
         Some(row) if TEXT_ROLES.contains(&row.role.to_lowercase().as_str()) => Impact::Routine,
-        Some(row) => activation(row, window),
+        Some(row) => activation(row, screen),
     }
 }
 
-/// Activating `row`: its own name decides; a permission switch asks; and a
+/// Activating `row`: its own name decides; a permission switch asks; a
 /// generic button such as OK or Yes takes the impact of what its window is
-/// about, such as "Delete File" or "Confirm purchase".
-fn activation(row: &Control, window: &str) -> Impact {
+/// about, such as "Delete File" or "Confirm purchase"; and No in a prompt that
+/// asks to save changes leaves the unsaved work behind.
+fn activation(row: &Control, screen: &Snapshot) -> Impact {
+    let window = screen.window.as_str();
     if row.role.eq_ignore_ascii_case("button") && names_only_format(&row.name) {
         return Impact::Delete;
     }
@@ -278,7 +280,26 @@ fn activation(row: &Control, window: &str) -> Impact {
     if GENERIC.contains(&words(&row.name).join(" ").as_str()) {
         return by_window(window);
     }
+    if names_only_no(&row.name) && asks_to_save_around(row, screen) {
+        return Impact::Delete;
+    }
     Impact::Routine
+}
+
+/// The window's title or any text row other than `row` asks to save changes.
+fn asks_to_save_around(row: &Control, screen: &Snapshot) -> bool {
+    std::iter::once(screen.window.as_str())
+        .chain(
+            screen
+                .controls
+                .iter()
+                .filter(|text| {
+                    text.id != row.id
+                        && matches!(text.role.to_lowercase().as_str(), "other" | "edit")
+                })
+                .map(|text| text.name.as_str()),
+        )
+        .any(asks_to_save)
 }
 
 fn switch_impact(name: &str) -> Impact {
@@ -368,15 +389,15 @@ pub fn classify(action: &Action, snapshot: &Snapshot) -> Impact {
     }
     let window = snapshot.window.as_str();
     match &action.op {
-        Op::Click { .. } => target.map_or(Impact::Routine, |row| activation(row, window)),
+        Op::Click { .. } => target.map_or(Impact::Routine, |row| activation(row, snapshot)),
         // A toggle or a choice can end in a real click on the control, so each
         // gets every rule a click gets, and any control it flips counts as a switch.
         Op::Toggle { .. } => first_sensitive([
-            target.map_or(Impact::Routine, |row| activation(row, window)),
+            target.map_or(Impact::Routine, |row| activation(row, snapshot)),
             target.map_or(Impact::Routine, |row| switch_impact(&row.name)),
         ]),
         Op::Select { option, .. } => first_sensitive([
-            target.map_or(Impact::Routine, |row| activation(row, window)),
+            target.map_or(Impact::Routine, |row| activation(row, snapshot)),
             target.map_or(Impact::Routine, |row| switch_impact(&row.name)),
             by_words(option),
             switch_impact(option),
@@ -388,7 +409,7 @@ pub fn classify(action: &Action, snapshot: &Snapshot) -> Impact {
         ]),
         Op::Type { text, .. } if text.contains(['\n', '\r']) => Impact::Send,
         Op::Type { .. } | Op::Scroll { .. } => Impact::Routine,
-        Op::Press { keys, .. } => press_impact(keys, target, window),
+        Op::Press { keys, .. } => press_impact(keys, target, snapshot),
         Op::Open { app } => app_impact(app),
     }
 }
@@ -675,6 +696,53 @@ mod tests {
                 Impact::Routine,
                 "{name}"
             );
+        }
+    }
+
+    #[test]
+    fn no_in_a_prompt_that_asks_to_save_changes_asks_like_a_delete() {
+        let screen = |window: &str, question: &str| Snapshot {
+            version: 1,
+            window: window.into(),
+            controls: vec![
+                Control {
+                    id: 6,
+                    role: "other".into(),
+                    ..control(question)
+                },
+                control("No"),
+                Control {
+                    id: 8,
+                    ..control("Yes")
+                },
+            ],
+            focus: Some(7),
+        };
+        let click = act(Op::Click { control: 7 });
+        let space = act(Op::Press {
+            control: None,
+            keys: "space".into(),
+        });
+        let yes = act(Op::Click { control: 8 });
+        for (window, question) in [
+            ("Notepad", "Do you want to save changes to Untitled?"),
+            (
+                "Microsoft Excel",
+                "Want to save your changes to 'Book1.xlsx'?",
+            ),
+            ("Save changes to Untitled?", ""),
+        ] {
+            let prompt = screen(window, question);
+            assert_eq!(classify(&click, &prompt), Impact::Delete, "{question}");
+            assert_eq!(classify(&space, &prompt), Impact::Delete, "{question}");
+            assert_eq!(classify(&yes, &prompt), Impact::Routine, "{question}");
+        }
+        for question in [
+            "Do you want to continue?",
+            "The file was saved. Open it now?",
+        ] {
+            let other = screen("Notepad", question);
+            assert_eq!(classify(&click, &other), Impact::Routine, "{question}");
         }
     }
 
