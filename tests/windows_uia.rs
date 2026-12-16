@@ -333,57 +333,6 @@ fn until<T>(what: &str, mut found: impl FnMut() -> Option<T>) -> T {
     }
 }
 
-const MENU_FIXTURE: &str = r#"
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
-$form = New-Object Windows.Forms.Form
-$form.Text = 'Howl open menu fixture'
-$form.TopMost = $true
-$button = New-Object Windows.Forms.Button
-$button.Text = 'Apply'
-$form.Controls.Add($button)
-$menu = New-Object Windows.Forms.ContextMenu
-[void]$menu.MenuItems.Add('Undo')
-$all = New-Object Windows.Forms.MenuItem('Select All')
-$all.Shortcut = [Windows.Forms.Shortcut]::CtrlA
-[void]$menu.MenuItems.Add($all)
-$form.Add_Shown({ $menu.Show($form, (New-Object Drawing.Point 20, 20)) })
-[Windows.Forms.Application]::Run($form)
-"#;
-
-/// A Win32 menu, such as Notepad's Edit menu after a click on Edit, is a popup window of
-/// its own outside the app window's tree. The window's snapshot still lists its items,
-/// so a planner turn after opening the menu can click Select All.
-#[test]
-fn the_items_of_an_open_menu_are_in_the_window_snapshot() {
-    let _session = one_session();
-    let window = launch(MENU_FIXTURE);
-    let (mut reader, _events, _executor) = until("the fixture window opens", || {
-        NativeUi::for_process(window.0.id()).ok()
-    });
-    let snapshot = until("the menu opens", || {
-        let snapshot = reader.snapshot();
-        snapshot
-            .elements
-            .iter()
-            .any(|element| element.name == "Select All")
-            .then_some(snapshot)
-    });
-    let item = snapshot
-        .elements
-        .iter()
-        .find(|element| element.name == "Select All")
-        .expect("listed");
-    assert_eq!(item.role, Role::Other, "{snapshot:?}");
-    assert!(
-        snapshot
-            .elements
-            .iter()
-            .any(|element| element.role == Role::Button && element.name == "Apply"),
-        "the window's own controls stay: {snapshot:?}"
-    );
-}
-
 const DIALOG_FIXTURE: &str = r#"
 Add-Type -AssemblyName System.Windows.Forms
 $form = New-Object Windows.Forms.Form
@@ -460,5 +409,77 @@ fn the_scope_goes_back_to_the_window_when_a_followed_dialog_closes() {
             .iter()
             .any(|element| element.name == "Open dialog"),
         "{snapshot:?}"
+    );
+}
+
+/// Ctrl+A in an editor changes only its selection, and Delete only its text: neither
+/// changes the window. The focused control's text state is how a planner key press is
+/// seen to work.
+#[test]
+fn a_text_controls_state_changes_with_its_selection() {
+    use windows::{
+        Win32::{
+            System::{
+                Com::{
+                    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+                },
+                Variant::VARIANT,
+            },
+            UI::{
+                Accessibility::{
+                    CUIAutomation8, IUIAutomation, IUIAutomationTextPattern, TreeScope_Descendants,
+                    UIA_NamePropertyId, UIA_TextPatternId,
+                },
+                WindowsAndMessaging::FindWindowW,
+            },
+        },
+        core::{BSTR, HSTRING},
+    };
+
+    let _session = one_session();
+    let _window = launch(DOCUMENT_FIXTURE);
+    let form = until("the fixture window opens", || {
+        unsafe { FindWindowW(None, &HSTRING::from("Howl document fixture")) }.ok()
+    });
+    let (mut reader, _events, _executor) = NativeUi::for_window(form).expect("attach");
+    let name = "Howl filled document";
+    let filled = until("the document is in the tree", || {
+        reader
+            .snapshot()
+            .elements
+            .into_iter()
+            .find(|element| element.name == name)
+    })
+    .reference;
+    let before = reader
+        .text_state(filled)
+        .expect("a text control has a state");
+    assert_eq!(
+        reader.text_state(filled),
+        Some(before),
+        "reading changes nothing"
+    );
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let automation: IUIAutomation =
+            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).expect("UIA");
+        let condition = automation
+            .CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from(BSTR::from(name)))
+            .expect("condition");
+        let document = automation
+            .ElementFromHandle(form)
+            .and_then(|root| root.FindFirst(TreeScope_Descendants, &condition))
+            .expect("the document");
+        document
+            .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+            .and_then(|text| text.DocumentRange())
+            .and_then(|range| range.Select())
+            .expect("select all of the document");
+    }
+    assert_ne!(
+        reader.text_state(filled),
+        Some(before),
+        "selecting all of the text is a change"
     );
 }

@@ -508,6 +508,30 @@ fn a_reply_cut_off_after_a_verified_action_can_finish_with_a_plain_done() {
     );
 }
 
+const FINISHED: &str = "Every step is done. If that carries out the instruction, reply with done. Add a step only for something the instruction still asks.";
+
+#[test]
+fn a_plan_whose_steps_are_all_done_is_told_it_can_reply_done() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"First name is Priya"}"#,
+                r#"{"act":1,"step":1,"do":"click","control":21}"#,
+            ])
+            .lines(&[r#"{"done":"Refreshed."}"#])
+    });
+    let mut task = task("Refresh the page");
+
+    assert_eq!(rig.run(&mut task), Outcome::Done("Refreshed.".into()));
+    assert!(!rig.prompt(1).contains(FINISHED), "{}", rig.prompt(1));
+    assert!(
+        rig.prompt(2)
+            .ends_with(&format!("{FINISHED}\nNext ids: step 2, act 2")),
+        "{}",
+        rig.prompt(2)
+    );
+}
+
 #[test]
 fn a_long_plan_of_one_action_per_reply_can_finish() {
     let mut rig = Rig::new(|model| {

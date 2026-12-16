@@ -241,6 +241,11 @@ impl WindowScope {
     pub fn focused_is_password(&self) -> Option<bool> {
         self.reader.focused_is_password()
     }
+
+    /// See [`NativeUi::focused_text_state`].
+    pub fn focused_text_state(&self) -> Option<u64> {
+        self.reader.focused_text_state()
+    }
 }
 
 #[allow(unsafe_code)]

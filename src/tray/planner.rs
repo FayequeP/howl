@@ -2331,11 +2331,15 @@ mod tray {
             }
             // Look again now that the window is in front, right before sending.
             press_check(chord, focus_in(window), self.scope.focused_is_password())?;
+            // A key such as Ctrl+A or Delete in an editor changes only the focused
+            // control's selection or text, not the window.
+            let text = self.scope.focused_text_state();
             match self.desktop.execute(&DesktopAction::Press {
                 target: WindowSelector::Window(target),
                 chord: *chord,
             }) {
-                Ok(DesktopReport::Pressed(report)) => Ok(!report.changes.is_empty()),
+                Ok(DesktopReport::Pressed(report)) => Ok(!report.changes.is_empty()
+                    || text.is_some_and(|before| self.scope.focused_text_state() != Some(before))),
                 Ok(_) => Ok(false),
                 Err(error) => Err(PressRefused::Other(format!(
                     "could not press {chord}: {error}"

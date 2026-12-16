@@ -269,6 +269,17 @@ impl Task {
             .is_some_and(|act| {
                 act.state == ActState::Unverified && matches!(act.action.op, Op::Press { .. })
             });
+            let finished = blocked.is_none()
+                && self
+                    .queue
+                    .steps()
+                    .iter()
+                    .any(|step| step.state == StepState::Done)
+                && self
+                    .queue
+                    .steps()
+                    .iter()
+                    .all(|step| matches!(step.state, StepState::Done | StepState::Cancelled));
             let prompt = prompt::build(&TurnInput {
                 instructions: &self.instructions,
                 snapshot: &table,
@@ -279,6 +290,7 @@ impl Task {
                 next_act: self.queue.next_act_id(),
                 blocked,
                 retry_without_keys,
+                finished,
             });
             self.feedback = None;
             self.turns += 1;
