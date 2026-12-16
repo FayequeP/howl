@@ -365,6 +365,9 @@ fn work(
                                 &mut ask,
                                 &stopped,
                             );
+                            if tasks.planned() {
+                                journal.note_planned(Instant::now());
+                            }
                             Finished::from_task(target, result, question)
                         }
                         None => Finished::without_action(None, NO_TARGET),
@@ -443,6 +446,9 @@ fn work(
                                     &mut ask,
                                     &stopped,
                                 );
+                                if tasks.planned() {
+                                    journal.note_planned(Instant::now());
+                                }
                                 Finished::from_task(target, result, question)
                             }
                             None => Finished::without_action(None, NO_TARGET),

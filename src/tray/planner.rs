@@ -1859,6 +1859,8 @@ mod tray {
         asked: Asked,
         /// The local model stays loaded between tasks.
         local: Option<LocalModel>,
+        /// The last request went to the planner and ran at least one step.
+        planned: bool,
     }
 
     impl Tasks {
@@ -1880,6 +1882,7 @@ mod tray {
             ask: &mut dyn FnMut(&Question) -> bool,
             stopped: &dyn Fn() -> bool,
         ) -> (TargetWindow, StepResult, bool) {
+            self.planned = false;
             let waiting = self.asked.take(target.hwnd, answer, Instant::now());
             let (window, result) = live::run_on_window(target, text, spoken, pending, presenter);
             if !takes_over(text, &result, pending, stopped()) {
@@ -1892,7 +1895,14 @@ mod tray {
                 }
                 None => (task(text), Some(result)),
             };
-            self.plan(&window, task, grammar, presenter, ask, stopped)
+            let planned = self.plan(&window, task, grammar, presenter, ask, stopped);
+            self.planned = planned.1.executed_any;
+            planned
+        }
+
+        /// Whether the last request went to the planner and ran at least one step.
+        pub fn planned(&self) -> bool {
+            self.planned
         }
 
         fn plan(
