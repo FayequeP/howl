@@ -201,8 +201,16 @@ pub fn execute_command_in_window(
             proposal,
             menu,
             item,
+            bounds,
         }) => {
-            return open_guided_menu(scope, presenter, snapshot, proposal, &menu, &item, timeout);
+            let opening = GuidedOpening {
+                proposal,
+                menu,
+                item,
+                bounds,
+                spoken,
+            };
+            return open_guided_menu(scope, presenter, snapshot, opening, approved, timeout);
         }
         None => {}
     }
@@ -275,38 +283,60 @@ pub fn execute_command_in_window(
     execute_spoken(scope, presenter, trimmed, approved, window_title, timeout)
 }
 
+/// A menu opening a guide answer asked for, and how to find its opener again.
+struct GuidedOpening {
+    proposal: Proposal,
+    menu: String,
+    item: String,
+    bounds: Bounds,
+    spoken: bool,
+}
+
 /// Open the menu a guide answer outlined, through the instruction loop: it is outlined
-/// and safety-checked like any click. The item inside it is never chosen.
+/// and safety-checked like any click. The item inside it is never chosen. When the click
+/// needs approval, the approved run repeats "open it" with the guide follow-up, so it
+/// lands on the same outlined opener or nowhere.
 fn open_guided_menu(
     scope: &mut dyn Scope,
     presenter: &mut dyn Presenter,
     snapshot: Snapshot,
-    proposal: Proposal,
-    menu: &str,
-    item: &str,
+    opening: GuidedOpening,
+    approved: Option<&ConfirmationDetail>,
     timeout: Duration,
 ) -> StepResult {
+    let GuidedOpening {
+        proposal,
+        menu,
+        item,
+        bounds,
+        spoken,
+    } = opening;
     let report = run_step(
         scope,
         presenter,
         snapshot,
         Step::new(move |_: &Snapshot| Resolved::Proposal(proposal.clone())),
-        None,
+        approved,
         timeout,
     );
-    let mut result = action_result(report, &format!("open {menu}"), "", None);
+    let shown_menu = brief(menu.trim(), NAME_LIMIT).replace('&', "");
+    let shown_item = brief(&item, NAME_LIMIT);
+    let follow_up = PendingClarification {
+        original_command: OPEN_IT.into(),
+        spoken,
+        remaining: String::new(),
+        guide: Some(Box::new(GuideFollowUp::OpenMenu { menu, item, bounds })),
+    };
+    let mut result = action_result(report, OPEN_IT, "", Some(follow_up));
     if result.outcome == StepOutcome::Completed(Verification::Verified) {
-        result.message = format!(
-            "Opened {}. \"{}\" is in this menu.",
-            brief(menu, NAME_LIMIT).replace('&', ""),
-            brief(item, NAME_LIMIT)
-        );
-    }
-    if matches!(result.outcome, StepOutcome::Completed(_)) {
-        result.executed_any = true;
+        result.message = format!("Opened {shown_menu}. \"{shown_item}\" is in this menu.");
     }
     result
 }
+
+/// The clause an approval of a guided menu opening runs again: "open it" with the
+/// guide follow-up, so the approved click lands on the same outlined opener or nowhere.
+const OPEN_IT: &str = "open it";
 
 /// Run a single previously confirmed sensitive action, then resume any remaining
 /// spoken clauses without carrying approval forward.
@@ -333,7 +363,7 @@ pub fn execute_approved_in_window(
             original_command: pending.original_command.clone(),
             spoken: pending.spoken,
             remaining: String::new(),
-            guide: None,
+            guide: pending.guide.clone(),
         };
         execute_command_in_window(
             scope,

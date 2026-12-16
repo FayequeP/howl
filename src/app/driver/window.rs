@@ -22,8 +22,8 @@ use windows::Win32::{
     System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
     UI::Accessibility::{
         CUIAutomation8, IUIAutomation, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
-        UIA_ButtonControlTypeId, UIA_ExpandCollapsePatternId, UIA_MenuItemControlTypeId,
-        UIA_SplitButtonControlTypeId,
+        UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID, UIA_ExpandCollapsePatternId,
+        UIA_MenuItemControlTypeId,
     },
     UI::WindowsAndMessaging::{
         GA_ROOT, GW_HWNDNEXT, GW_OWNER, GWL_STYLE, GetAncestor, GetClassNameW, GetTopWindow,
@@ -155,18 +155,17 @@ fn menu_opener_at(bounds: Bounds, name: &str) -> bool {
     false
 }
 
+/// Control types "open it" can open with a click. A split button is left out: invoking
+/// it runs its default command instead of opening its menu.
+fn opener_control(control: UIA_CONTROLTYPE_ID) -> bool {
+    [UIA_MenuItemControlTypeId, UIA_ButtonControlTypeId].contains(&control)
+}
+
 #[allow(unsafe_code)]
 fn is_menu_opener(element: &IUIAutomationElement, name: &str) -> bool {
     let named =
         unsafe { element.CurrentName() }.is_ok_and(|current| same_name(&current.to_string(), name));
-    let opener = unsafe { element.CurrentControlType() }.is_ok_and(|control| {
-        [
-            UIA_MenuItemControlTypeId,
-            UIA_ButtonControlTypeId,
-            UIA_SplitButtonControlTypeId,
-        ]
-        .contains(&control)
-    });
+    let opener = unsafe { element.CurrentControlType() }.is_ok_and(opener_control);
     named
         && opener
         && unsafe {
@@ -256,5 +255,28 @@ impl Scope for WindowScope {
         let followed = Self::attach(dialog, title.clone()).ok()?;
         *self = followed;
         Some(title)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::Accessibility::{
+        UIA_CheckBoxControlTypeId, UIA_HyperlinkControlTypeId, UIA_SplitButtonControlTypeId,
+        UIA_TabItemControlTypeId,
+    };
+
+    #[test]
+    fn only_controls_a_click_opens_count_as_menu_openers() {
+        assert!(opener_control(UIA_MenuItemControlTypeId));
+        assert!(opener_control(UIA_ButtonControlTypeId));
+        for other in [
+            UIA_SplitButtonControlTypeId,
+            UIA_HyperlinkControlTypeId,
+            UIA_TabItemControlTypeId,
+            UIA_CheckBoxControlTypeId,
+        ] {
+            assert!(!opener_control(other));
+        }
     }
 }

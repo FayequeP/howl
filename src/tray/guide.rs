@@ -29,11 +29,13 @@ pub(crate) enum Guided {
     /// The answer to show, with the control to outline. Nothing was acted on.
     Shown(Box<StepResult>),
     /// Open the menu the answer outlined: `proposal` clicks its opener in `snapshot`.
+    /// `menu` and `bounds` identify that opener again if the click needs approval first.
     OpenMenu {
         snapshot: Snapshot,
         proposal: Proposal,
         menu: String,
         item: String,
+        bounds: Bounds,
     },
 }
 
@@ -99,8 +101,9 @@ fn answer(scope: &mut dyn Scope, command: &str, spoken: bool, request: GuideRequ
         return Guided::OpenMenu {
             proposal: guide::open_menu_proposal(&found),
             snapshot,
-            menu: found.name.trim().to_string(),
+            menu: found.name.clone(),
             item: request.target,
+            bounds,
         };
     }
     let guide = GuideFollowUp::OpenMenu {
@@ -133,8 +136,9 @@ fn reopen(scope: &mut dyn Scope, menu: &str, item: &str, bounds: Bounds) -> Guid
         [opener] => Guided::OpenMenu {
             proposal: guide::open_menu_proposal(opener),
             snapshot,
-            menu: menu.trim().to_string(),
+            menu: menu.to_string(),
             item: item.to_string(),
+            bounds,
         },
         _ => shown(
             StepOutcome::Unmatched,
@@ -219,7 +223,8 @@ fn shown(
 #[cfg(test)]
 mod tests {
     use crate::shell::{
-        PendingClarification, Presenter, Preview, StepResult, execute_command_in_window,
+        PendingClarification, Presenter, Preview, StepResult, execute_approved_in_window,
+        execute_command_in_window,
     };
     use std::time::Duration;
     use zipline::{
@@ -598,6 +603,54 @@ mod tests {
         assert!(
             result.clarification.is_none(),
             "nothing to open later either"
+        );
+        assert!(window.executed.is_empty());
+    }
+
+    fn approve(window: &mut Window, confirmed: &crate::shell::ConfirmationDetail) -> StepResult {
+        execute_approved_in_window(
+            window,
+            &mut Shown::default(),
+            confirmed,
+            None,
+            Duration::from_millis(50),
+        )
+    }
+
+    #[test]
+    fn an_approved_risky_menu_opens_the_outlined_menu_not_a_button_of_that_name() {
+        let format_window = || {
+            Window::with(
+                &[(1, Role::Button, "Format"), (2, Role::Other, "Format")],
+                &[2],
+            )
+        };
+        let mut window = format_window();
+        let pending = run(&mut window, "where is Font", None)
+            .clarification
+            .expect("open-it follow-up");
+        let asked = run(&mut window, "open it", Some(&pending));
+        let confirmed = asked.confirmation.expect("Format asks first");
+        assert!(window.executed.is_empty());
+        approve(&mut window, &confirmed);
+        assert_eq!(
+            clicked(&window),
+            [2],
+            "the approved click lands on the outlined menu"
+        );
+
+        let mut window = format_window();
+        let asked = run(&mut window, "where is Font and open it", None);
+        let confirmed = asked.confirmation.expect("Format asks first");
+        approve(&mut window, &confirmed);
+        assert_eq!(clicked(&window), [2]);
+
+        let mut window = format_window();
+        window.controls.remove(1);
+        let result = approve(&mut window, &confirmed);
+        assert_eq!(
+            result.message,
+            "The Format menu is no longer where I pointed, so nothing was opened."
         );
         assert!(window.executed.is_empty());
     }
