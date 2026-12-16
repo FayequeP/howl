@@ -1122,16 +1122,18 @@ impl UiReader for NativeUi {
         super::shown_value(is_password, || unsafe {
             match handle.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
                 Ok(pattern) => Some(pattern.CurrentValue().ok()?.to_string()),
-                Err(_) => Some(
-                    handle
+                // A rich edit document always ends in a paragraph mark, even when empty.
+                Err(_) => {
+                    let text = handle
                         .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
                         .ok()?
                         .DocumentRange()
                         .ok()?
                         .GetText(-1)
                         .ok()?
-                        .to_string(),
-                ),
+                        .to_string();
+                    Some(text.strip_suffix('\r').unwrap_or(&text).to_owned())
+                }
             }
         })
     }
