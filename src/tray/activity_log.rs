@@ -95,6 +95,7 @@ impl Entry {
             (StepOutcome::NeedsConfirmation(impact), _) => format!("asked first ({impact:?})"),
             _ => "not needed".to_string(),
         };
+        let instruction = instruction_text(clause, operation);
         let (control, action) = match &report.gesture {
             Some(gesture) => {
                 let touched = gesture.touched();
@@ -105,21 +106,21 @@ impl Entry {
                     .filter(|element| touched.contains(&element.reference))
                     .cloned();
                 (
-                    gesture_controls(gesture, controls),
+                    gesture_controls(gesture, controls, &instruction),
                     gesture.words(&report.before).action.to_string(),
                 )
             }
             None => (
                 report.target.as_ref().map_or_else(
                     || "-".to_string(),
-                    |target| control_text(&target.name, target.role, operation),
+                    |target| control_text(&target.name, target.role, operation, &instruction),
                 ),
                 operation.map_or_else(|| "-".to_string(), action_text),
             ),
         };
         Self {
             at: SystemTime::now(),
-            instruction: instruction_text(clause, operation),
+            instruction,
             control,
             action,
             result: outcome_text(report.outcome).to_string(),
@@ -134,7 +135,13 @@ impl Entry {
             Answer::Declined => "declined by you".to_string(),
             Answer::TimedOut => format!("no answer in {limit_seconds} s, counted as no"),
         };
-        let target = control_text(&detail.target, detail.role, Some(&detail.operation));
+        let instruction = instruction_text(&detail.clause, Some(&detail.operation));
+        let target = control_text(
+            &detail.target,
+            detail.role,
+            Some(&detail.operation),
+            &instruction,
+        );
         let (control, action) = match &detail.gesture {
             Some(approval) => {
                 let controls = approval
@@ -150,7 +157,7 @@ impl Entry {
                 (
                     format!(
                         "{} (asked about {target})",
-                        gesture_controls(&approval.gesture, controls)
+                        gesture_controls(&approval.gesture, controls, &instruction)
                     ),
                     approval.words.action.to_string(),
                 )
@@ -159,7 +166,7 @@ impl Entry {
         };
         Self {
             at: SystemTime::now(),
-            instruction: instruction_text(&detail.clause, Some(&detail.operation)),
+            instruction,
             control,
             action,
             result: match answer {
@@ -211,34 +218,47 @@ pub fn instruction_text(clause: &str, operation: Option<&Operation>) -> String {
     }
 }
 
-/// A control's name as it may be written down. A text field (an edit box, document or
-/// editable combo box) is named by its kind, since its name can be what it holds; any
-/// other name has the value Howl typed in this step replaced.
-pub fn control_text(name: &str, role: Role, operation: Option<&Operation>) -> String {
+/// A control's name as it may be written down, beside `instruction` as it is written
+/// down. A text field (an edit box, document or editable combo box) is named by its
+/// kind, since its name can be what it holds. Any other control can be a read-only combo
+/// box, slider or spinner whose name is its value, so its name is kept only when the
+/// logged instruction already says it; a button's or checkbox's name is a label. The
+/// value Howl typed in this step is replaced in every name that is kept.
+pub fn control_text(
+    name: &str,
+    role: Role,
+    operation: Option<&Operation>,
+    instruction: &str,
+) -> String {
+    let label = match operation.and_then(typed_text).map(str::trim) {
+        Some(value) if !value.is_empty() => hide(name, value).unwrap_or_else(|| name.to_string()),
+        _ => name.to_string(),
+    };
     match role {
         Role::Edit => "edit box".into(),
         Role::Document => "document".into(),
-        Role::Button | Role::Checkbox | Role::Other => {
-            match operation.and_then(typed_text).map(str::trim) {
-                Some(value) if !value.is_empty() => {
-                    hide(name, value).unwrap_or_else(|| name.to_string())
-                }
-                _ => name.to_string(),
-            }
+        Role::Button | Role::Checkbox => label,
+        Role::Other if label.trim().is_empty() || hide(instruction, label.trim()).is_some() => {
+            label
         }
+        Role::Other => "control".into(),
     }
 }
 
 /// The controls a gesture touched, each named as [`control_text`] names it. A gesture
-/// types nothing, so only a text field's name is left out.
-fn gesture_controls(gesture: &Gesture, touched: impl IntoIterator<Item = Element>) -> String {
+/// types nothing, so no typed value is left out.
+fn gesture_controls(
+    gesture: &Gesture,
+    touched: impl IntoIterator<Item = Element>,
+    instruction: &str,
+) -> String {
     let labels = Snapshot {
         version: 0,
         quality: TreeQuality::Usable,
         elements: touched
             .into_iter()
             .map(|element| Element {
-                name: control_text(&element.name, element.role, None),
+                name: control_text(&element.name, element.role, None, instruction),
                 ..element
             })
             .collect(),
@@ -709,20 +729,92 @@ mod tests {
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
+    /// A read-only combo box, slider or spinner is an `Other` control whose name can be
+    /// its value, so its name is written only when the instruction already says it.
+    #[test]
+    fn a_value_control_s_name_is_logged_only_when_the_instruction_says_it() {
+        use howlpc::actions::gesture::{Gesture, MenuSource};
+        let value = "Confidential: Q3 layoffs";
+        let mut opened = report(
+            StepOutcome::Completed(Verification::Verified),
+            Role::Other,
+            value,
+            Operation::Invoke,
+            false,
+        );
+        let combo = opened.target.clone().unwrap();
+        let gesture = Gesture::OpenMenu(MenuSource::Opener(combo.reference));
+        opened.before.elements.push(combo);
+        opened.gesture = Some(gesture.clone());
+        let plain = report(
+            StepOutcome::Completed(Verification::Verified),
+            Role::Other,
+            value,
+            Operation::Select,
+            false,
+        );
+        let detail = ConfirmationDetail {
+            impact: Impact::Send,
+            target: value.into(),
+            role: Role::Other,
+            operation: Operation::Select,
+            clause: "select the label list".into(),
+            remaining: String::new(),
+            clarification: None,
+            gesture: None,
+        };
+        let asked = ConfirmationDetail {
+            clause: "open the label list".into(),
+            gesture: Some(crate::shell::GestureApproval {
+                words: gesture.words(&opened.before),
+                gesture: gesture.clone(),
+                touched: vec![(value.into(), Role::Other)],
+                identities: vec![None],
+                approved: Vec::new(),
+            }),
+            ..detail.clone()
+        };
+        let mut entries = vec![
+            Entry::step("open the label list", &opened),
+            Entry::step("select the label list", &plain),
+        ];
+        for answer in [Answer::Approved, Answer::Declined, Answer::TimedOut] {
+            entries.push(Entry::answer(&detail, answer, 30));
+            entries.push(Entry::answer(&asked, answer, 30));
+        }
+        for entry in &entries {
+            let line = entry.line();
+            assert!(!line.contains("layoffs"), "{line}");
+            assert!(entry.control.starts_with("control"), "{line}");
+        }
+        assert_eq!(entries[3].control, "control (asked about control)");
+
+        // A list item or menu the user named keeps its label.
+        let named = report(
+            StepOutcome::Completed(Verification::Verified),
+            Role::Other,
+            "Archive",
+            Operation::Select,
+            false,
+        );
+        assert_eq!(Entry::step("select Archive", &named).control, "Archive");
+    }
+
     #[test]
     fn labels_stay_readable_and_lose_only_the_typed_value() {
         let click = Some(&Operation::Invoke);
-        assert_eq!(control_text("Save", Role::Button, click), "Save");
-        assert_eq!(control_text("Bold", Role::Checkbox, click), "Bold");
+        let said = "choose Save as from the File menu";
+        assert_eq!(control_text("Save", Role::Button, click, said), "Save");
+        assert_eq!(control_text("Bold", Role::Checkbox, click, said), "Bold");
+        assert_eq!(control_text("File", Role::Other, click, said), "File");
+        assert_eq!(control_text("Subject", Role::Edit, click, said), "edit box");
         assert_eq!(
-            control_text("File > Save as", Role::Other, click),
-            "File > Save as"
+            control_text("Page", Role::Document, click, said),
+            "document"
         );
-        assert_eq!(control_text("Subject", Role::Edit, click), "edit box");
-        assert_eq!(control_text("Page", Role::Document, click), "document");
         let typed = Operation::SetValue("4417".into());
         assert_eq!(
-            control_text("Code 4417", Role::Other, Some(&typed)),
+            control_text("Code 4417", Role::Button, Some(&typed), said),
             "Code [typed text hidden]"
         );
         let detail = ConfirmationDetail {
