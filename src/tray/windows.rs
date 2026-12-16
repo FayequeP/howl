@@ -666,6 +666,15 @@ impl App {
         None
     }
 
+    /// The window the user was in: the one captured when they opened the typed box or the
+    /// tray menu, if it is still open, or else the app window in front now.
+    fn user_window(&mut self) -> Option<TargetWindow> {
+        self.target
+            .clone()
+            .filter(TargetWindow::is_alive)
+            .or_else(|| self.capture_target())
+    }
+
     fn update_target_label(&self) {
         let text = match &self.target {
             Some(target) => format!("Target: {}", target.title),
@@ -735,10 +744,7 @@ impl App {
         let target = if hold_mode == HoldMode::Hotkey {
             self.capture_target()
         } else {
-            self.target
-                .clone()
-                .filter(TargetWindow::is_alive)
-                .or_else(|| self.capture_target())
+            self.user_window()
         };
 
         self.clear_hint();
@@ -807,12 +813,7 @@ impl App {
             };
             return;
         }
-        let target = self
-            .target
-            .clone()
-            .filter(TargetWindow::is_alive)
-            .or_else(|| self.capture_target());
-        let Some(target) = target else {
+        let Some(target) = self.user_window() else {
             unsafe {
                 set_text(
                     self.result,
@@ -825,10 +826,7 @@ impl App {
         self.voice_status.update(Event::Submitted);
         self.clear_hint();
         self.typed = true;
-        unsafe {
-            let _ = SetForegroundWindow(HWND(target.hwnd as *mut _));
-            let _ = ShowWindow(self.command, SW_HIDE);
-        }
+        unsafe { hand_back(self.command, Some(&target)) };
         if self.overlay.is_none() {
             self.overlay = WindowsOverlay::new().ok();
         }
@@ -1130,7 +1128,7 @@ impl App {
                     return;
                 }
                 let reply = saved::delete_asking(Some(self.command), &name);
-                if !self.begin_saved_task() {
+                if !self.begin_saved_task(None) {
                     unsafe { set_text(self.result, &reply.message) };
                     return;
                 }
@@ -1140,13 +1138,15 @@ impl App {
         }
     }
 
-    /// Replay a saved task as a working command, so the stop key and the wolf apply.
+    /// Replay a saved task as a working command, so the stop key and the wolf apply. It
+    /// runs in the window the user was in, as a typed "run <name>" does.
     fn run_saved(&mut self, name: String) {
         if self.voice_status.is_active() {
             unsafe { set_text(self.result, STILL_WORKING) };
             return;
         }
-        if !self.begin_saved_task() {
+        let target = self.user_window();
+        if !self.begin_saved_task(target.as_ref()) {
             unsafe {
                 set_text(
                     self.result,
@@ -1162,8 +1162,8 @@ impl App {
     }
 
     /// Move to working for a saved-task command from the menu, whether or not the typed
-    /// box is open, and hide the box.
-    fn begin_saved_task(&mut self) -> bool {
+    /// box is open, hide the box, and bring `target` back to the front.
+    fn begin_saved_task(&mut self, target: Option<&TargetWindow>) -> bool {
         if self.voice_status != Status::Typing && !self.voice_status.update(Event::TypingOpened) {
             return false;
         }
@@ -1173,9 +1173,7 @@ impl App {
         }
         self.clear_hint();
         self.typed = false;
-        unsafe {
-            let _ = ShowWindow(self.command, SW_HIDE);
-        }
+        unsafe { hand_back(self.command, target) };
         if self.overlay.is_none() {
             self.overlay = WindowsOverlay::new().ok();
         }
@@ -2157,6 +2155,19 @@ unsafe extern "system" fn window_proc(
     }
 }
 
+/// Hide the command box and bring `target`, the window the user was in, to the front, so
+/// what runs next acts there. The tray's own thread does this right after the user clicked
+/// in the box or the tray menu, while Windows still lets it set the foreground; the command
+/// thread's later attempt can be refused, which failed a replay's first click.
+unsafe fn hand_back(command: HWND, target: Option<&TargetWindow>) {
+    unsafe {
+        if let Some(target) = target {
+            let _ = SetForegroundWindow(HWND(target.hwnd as *mut _));
+        }
+        let _ = ShowWindow(command, SW_HIDE);
+    }
+}
+
 unsafe fn show(window: HWND, focus: HWND) {
     unsafe {
         let _ = ShowWindow(window, SW_SHOW);
@@ -2305,6 +2316,109 @@ mod tests {
         remember_finished(&mut target, &mut pending, None, None);
         assert_eq!(target, Some(dialog));
         assert_eq!(pending, None);
+    }
+
+    unsafe extern "system" fn plain_window(
+        window: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe { DefWindowProcW(window, message, wparam, lparam) }
+    }
+
+    /// Activate a window from the test. A fresh test process has no foreground rights, so
+    /// this taps Alt first: Windows then allows activation.
+    fn bring_to_front(window: HWND) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
+            SendInput, VIRTUAL_KEY, VK_MENU,
+        };
+        let key = |flags| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(VK_MENU.0),
+                    dwFlags: flags,
+                    ..Default::default()
+                },
+            },
+        };
+        let start = Instant::now();
+        while unsafe { GetForegroundWindow() } != window {
+            unsafe {
+                SendInput(
+                    &[key(KEYBD_EVENT_FLAGS(0)), key(KEYEVENTF_KEYUP)],
+                    size_of::<INPUT>() as i32,
+                );
+                let _ = SetForegroundWindow(window);
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "the test can activate a window"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn a_saved_task_run_from_the_tray_menu_starts_in_the_window_the_user_was_in() -> Result<()> {
+        unsafe {
+            let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(plain_window),
+                hInstance: instance,
+                lpszClassName: w!("ZiplineHandBackTest"),
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&class), 0);
+            let open = |title| {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    class.lpszClassName,
+                    title,
+                    WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                    100,
+                    100,
+                    400,
+                    300,
+                    None,
+                    None,
+                    Some(instance),
+                    None,
+                )
+            };
+            let user = open(w!("Untitled - Notepad"))?;
+            let other = open(w!("Another app"))?;
+            let command = open(COMMAND_TITLE)?;
+            // The user was in Notepad when they opened the tray menu, which captured it.
+            // Another app sits next in line behind the command window, which the menu
+            // brings to the front.
+            bring_to_front(user);
+            let target = TargetWindow {
+                hwnd: user.0 as isize,
+                title: "Untitled - Notepad".into(),
+            };
+            bring_to_front(other);
+            bring_to_front(command);
+
+            // Run picked in Saved tasks hands the foreground back before the replay starts.
+            hand_back(command, Some(&target));
+            let front = GetForegroundWindow();
+            let command_hidden = !IsWindowVisible(command).as_bool();
+
+            for window in [user, other, command] {
+                DestroyWindow(window)?;
+            }
+            UnregisterClassW(class.lpszClassName, Some(instance))?;
+            assert_eq!(
+                front, user,
+                "the replay starts in the window the user was in"
+            );
+            assert!(command_hidden);
+            Ok(())
+        }
     }
 
     #[test]

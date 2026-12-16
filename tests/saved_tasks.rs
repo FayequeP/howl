@@ -2266,6 +2266,33 @@ mod tray_skills {
     }
 
     #[test]
+    fn a_refused_name_says_what_to_do_before_why() {
+        let mut store = FileSkills::open(temp_file("tray-refusal")).unwrap();
+        let mut refusal = |name: &str| {
+            let mut journal = Journal::default();
+            let reply = save(&mut store, &mut journal, name);
+            assert!(!reply.done, "{name}: {}", reply.message);
+            assert_eq!(reply.wolf, WolfState::Error);
+            reply.message
+        };
+        assert_eq!(
+            refusal("test"),
+            "Nothing saved: use two or more words, as \"test\" could be a button's name."
+        );
+        assert_eq!(
+            refusal("remember the milk"),
+            "Nothing saved: use two or more words, not starting with \"remember\" (an instruction)."
+        );
+        let long = refusal("Supercalifragilisticexpialidocious");
+        assert!(
+            long.starts_with("Nothing saved: use two or more words,"),
+            "{long}"
+        );
+        assert!(store.list().is_empty());
+        std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn the_stop_key_before_a_risky_step_reports_stopped_without_asking() {
         let mut desk = desk(&[]);
         let store = saved_store(
