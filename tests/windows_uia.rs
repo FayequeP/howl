@@ -344,7 +344,7 @@ $open.Add_Click({
     $dialog.Text = 'Howl fixture dialog'
     $ok = New-Object Windows.Forms.Button
     $ok.Text = 'Close dialog'
-    $ok.Add_Click({ $dialog.Close() })
+    $ok.Add_Click({ $this.FindForm().Close() })
     $dialog.Controls.Add($ok)
     $dialog.Show($form)
 })
