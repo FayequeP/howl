@@ -188,7 +188,7 @@ enum Opener<'a> {
 /// "the File menu" -> "File". None without a menu or list word. A bare "box" counts
 /// only after "from" or "open", so "click OK in the Settings box" is not a menu.
 fn menu_name(text: &str, allow_box: bool) -> Option<&str> {
-    let text = text.trim();
+    let text = text.trim().trim_end_matches(',').trim_end();
     let text = strip_prefix_ci(text, "the ").map_or(text, str::trim_start);
     MENU_SUFFIXES.iter().find_map(|suffix| {
         if *suffix == " box" && !allow_box {

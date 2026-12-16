@@ -4,9 +4,9 @@ use super::{
 };
 use std::fmt::Write;
 
-/// GBNF for llama.cpp that forces the structure and key order of a reply.
-/// The parser still checks ranges, lengths and ids. Kept identical to the
-/// grammar in docs/planner-reply-format.md.
+/// GBNF for llama.cpp that forces the structure and key order of a reply, the
+/// key names and the text lengths the parser accepts. The parser still checks
+/// ids. Kept identical to the grammar in docs/planner-reply-format.md.
 pub const GRAMMAR: &str = r#"root    ::= (body nl)* (body | end | step nl end) nl?
 body    ::= step nl (act | cancel) | act | cancel
 end     ::= ask | done
@@ -17,10 +17,10 @@ op      ::= click | type | toggle | select | press | scroll | open
 click   ::= "\"click\",\"control\":" control
 type    ::= "\"type\",\"control\":" control ",\"text\":" text
 toggle  ::= "\"toggle\",\"control\":" control
-select  ::= "\"select\",\"control\":" control ",\"option\":" text
+select  ::= "\"select\",\"control\":" control ",\"option\":" name
 press   ::= "\"press\"" (",\"control\":" control)? ",\"keys\":" keys
 scroll  ::= "\"scroll\",\"control\":" control ",\"lines\":" lines
-open    ::= "\"open\",\"app\":" text
+open    ::= "\"open\",\"app\":" name
 confirm ::= ",\"confirm\":" text
 cancel  ::= "{\"cancel\":" id "}"
 ask     ::= "{\"ask\":" text "}"
@@ -28,8 +28,11 @@ done    ::= "{\"done\":" text "}"
 control ::= id
 id      ::= [1-9] [0-9]? [0-9]? [0-9]?
 lines   ::= "-"? [1-9] [0-9]?
-keys    ::= "\"" [a-z0-9]+ ("+" [a-z0-9]+)* "\""
-text    ::= "\"" char+ "\""
+keys    ::= "\"" "ctrl+"? "alt+"? "shift+"? "win+"? key "\""
+key     ::= [a-z0-9] | "f" ([1-9] | "1" [0-9] | "2" [0-4]) | "enter" | "tab" | "esc" | "space" | "backspace" | "delete" | "insert" | "home" | "end" | "pageup" | "pagedown" | "up" | "down" | "left" | "right"
+text    ::= "\"" lead char{0,299} "\""
+name    ::= "\"" lead char{0,99} "\""
+lead    ::= [^"\\\x00-\x20\x7F\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000] | "\\" ["\\/]
 char    ::= [^"\\\x00-\x1F] | "\\" (["\\/bfnrt] | "u" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F])
 "#;
 
@@ -53,7 +56,7 @@ pub fn for_table(snapshot: &Snapshot) -> String {
 /// the terminals. The turn's grammar writes its own `root`.
 const KEPT: &[&str] = &[
     "nl", "click", "type", "toggle", "select", "press", "scroll", "open", "confirm", "cancel",
-    "ask", "done", "control", "id", "lines", "keys", "text", "char",
+    "ask", "done", "control", "id", "lines", "keys", "key", "text", "name", "lead", "char",
 ];
 
 /// Steps one reply may add, at most.
@@ -64,11 +67,21 @@ pub const STEPS_PER_REPLY: u32 = 8;
 pub struct Turn {
     pub next_step: StepId,
     pub next_act: ActId,
-    /// The first step that failed, was not confirmed or was declined.
-    pub held: Option<StepId>,
+    /// The first step that holds the plan, if any.
+    pub blocked: Option<Blocked>,
     /// The held step's last action was a key press that showed no change, so its
     /// retry must be something other than a key press.
     pub retry_without_keys: bool,
+}
+
+/// A step that holds every step behind it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Blocked {
+    /// It failed, was not confirmed or was declined: retrying it needs its step line.
+    Held(StepId),
+    /// It has no action yet, such as after its action line was rejected: an action
+    /// line for it may come with or without its step line again.
+    Empty(StepId),
 }
 
 /// The grammar for one turn, for a model that can constrain its output. It is stricter
@@ -81,7 +94,8 @@ pub struct Turn {
 ///   turn shows the new controls. At most [`STEPS_PER_REPLY`] steps fit in a reply, so
 ///   a model that repeats itself stops and sees the screen.
 /// - When a step holds the plan, the reply starts by retrying that step with one
-///   action, cancelling it, or asking.
+///   action, cancelling it, or asking. A step left with no action, such as after its
+///   action line was rejected, can get that action line directly.
 pub fn for_turn(snapshot: &Snapshot, turn: Turn) -> String {
     let ops = Ops::of(snapshot);
     let typing = ops.typing;
@@ -89,10 +103,10 @@ pub fn for_turn(snapshot: &Snapshot, turn: Turn) -> String {
     let Turn {
         next_step,
         next_act,
-        held,
+        blocked,
         retry_without_keys,
     } = turn;
-    match held {
+    match blocked {
         None => {
             grammar.push_str("root ::= (cancel nl){0,3} (p0 | end) nl?\n");
             chain(
@@ -104,7 +118,7 @@ pub fn for_turn(snapshot: &Snapshot, turn: Turn) -> String {
                 typing,
             );
         }
-        Some(step) => {
+        Some(Blocked::Held(step) | Blocked::Empty(step)) => {
             let _ = writeln!(
                 grammar,
                 r#"root ::= "{{\"cancel\":{step}}}" (nl (p0 | end))? nl? | retry nl? | ask nl?"#
@@ -114,11 +128,12 @@ pub fn for_turn(snapshot: &Snapshot, turn: Turn) -> String {
             } else {
                 "move"
             };
-            let _ = writeln!(
-                grammar,
-                "retry ::= {}",
-                pair(step, next_act, Some("q0"), typing, moves)
-            );
+            let mut retry = pair(step, next_act, Some("q0"), typing, moves);
+            if matches!(blocked, Some(Blocked::Empty(_))) {
+                retry = retry.replacen(" nl ", " nl)? ", 1);
+                retry.insert(0, '(');
+            }
+            let _ = writeln!(grammar, "retry ::= {retry}");
             chain(
                 &mut grammar,
                 "p",
@@ -139,7 +154,7 @@ pub fn for_turn(snapshot: &Snapshot, turn: Turn) -> String {
     }
     grammar.push_str("end ::= ask | done\n");
     let _ = writeln!(grammar, "move ::= {}", ops.moves.join(" | "));
-    if held.is_some() && retry_without_keys {
+    if blocked.is_some() && retry_without_keys {
         let unkeyed: Vec<_> = ops
             .moves
             .iter()
@@ -274,7 +289,11 @@ fn pair(step: StepId, act: ActId, next: Option<&str>, typing: bool, moves: &str)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::planner::boundary::Control;
+    use crate::planner::{
+        action::{MODIFIERS, NAMED_KEYS},
+        boundary::Control,
+        reply::{MAX_NAME, MAX_TEXT},
+    };
 
     fn table() -> Snapshot {
         Snapshot {
@@ -306,7 +325,7 @@ mod tests {
             Turn {
                 next_step: 1,
                 next_act: 1,
-                held: None,
+                blocked: None,
                 retry_without_keys: false,
             },
         );
@@ -328,7 +347,7 @@ mod tests {
             Turn {
                 next_step: 1,
                 next_act: 1,
-                held: None,
+                blocked: None,
                 retry_without_keys: false,
             },
         );
@@ -338,13 +357,35 @@ mod tests {
     }
 
     #[test]
+    fn the_grammar_allows_only_keys_and_text_lengths_the_parser_accepts() {
+        let rule = |name: &str| {
+            GRAMMAR
+                .lines()
+                .find(|line| line.split_whitespace().next() == Some(name))
+                .unwrap_or_else(|| panic!("no {name} rule"))
+        };
+        for key in NAMED_KEYS {
+            assert!(rule("key").contains(&format!("\"{key}\"")), "{key}");
+        }
+        for modifier in MODIFIERS {
+            assert!(
+                rule("keys").contains(&format!("\"{modifier}+\"?")),
+                "{modifier}"
+            );
+        }
+        assert!(rule("text").contains(&format!("lead char{{0,{}}}", MAX_TEXT - 1)));
+        assert!(rule("name").contains(&format!("lead char{{0,{}}}", MAX_NAME - 1)));
+        assert!(rule("lead").starts_with(r#"lead    ::= [^"\\\x00-\x20"#));
+    }
+
+    #[test]
     fn a_turn_grammar_numbers_steps_and_acts_and_ends_after_a_click() {
         let grammar = for_turn(
             &table(),
             Turn {
                 next_step: 4,
                 next_act: 9,
-                held: None,
+                blocked: None,
                 retry_without_keys: false,
             },
         );
@@ -370,7 +411,7 @@ mod tests {
             Turn {
                 next_step: 4,
                 next_act: 9,
-                held: Some(2),
+                blocked: Some(Blocked::Held(2)),
                 retry_without_keys: false,
             },
         );
@@ -388,7 +429,7 @@ mod tests {
             Turn {
                 next_step: 4,
                 next_act: 9,
-                held: Some(2),
+                blocked: Some(Blocked::Held(2)),
                 retry_without_keys: true,
             },
         );

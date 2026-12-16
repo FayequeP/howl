@@ -4,6 +4,7 @@ use super::{
         Approval, Approver, Boundaries, Clock, Evidence, Execution, Executor, Inbox, ModelError,
         Observer, Snapshot,
     },
+    grammar::Blocked,
     prompt::{self, TurnInput},
     queue::{ActState, Next, StepQueue, StepState},
     reply::{LineError, Record, ReplyParser},
@@ -13,7 +14,10 @@ use std::{collections::HashMap, fmt, time::Duration};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
-    /// Model replies per instruction, retries after an error included.
+    /// Model replies in a row, per instruction, after which no new action was
+    /// confirmed, retries after an error included. A reply that gets an action done
+    /// starts the count again, so a long plan of one action per reply can finish;
+    /// the step, action and time limits still bound it.
     pub max_turns: u32,
     pub max_steps: usize,
     /// Actions tried per instruction.
@@ -50,9 +54,10 @@ pub enum Stuck {
 impl fmt::Display for Stuck {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Stuck::TurnLimit(turns) => {
-                write!(f, "The task is not finished after {turns} model replies.")
-            }
+            Stuck::TurnLimit(turns) => write!(
+                f,
+                "The task is not finished: {turns} model replies in a row got no step done."
+            ),
             Stuck::StepLimit(steps) => write!(f, "The plan grew past {steps} steps."),
             Stuck::ActionLimit(actions) => {
                 write!(f, "The task is not finished after {actions} actions.")
@@ -118,6 +123,10 @@ pub struct Task {
     queue: StepQueue,
     limits: Limits,
     turns: u32,
+    /// Replies in a row after which no new action was confirmed.
+    stalled: u32,
+    /// Confirmed actions when the latest reply was asked for.
+    confirmed: usize,
     actions: usize,
     /// Steps added since the latest instruction.
     new_steps: usize,
@@ -142,6 +151,8 @@ impl Task {
             queue: StepQueue::default(),
             limits,
             turns: 0,
+            stalled: 0,
+            confirmed: 0,
             actions: 0,
             new_steps: 0,
             invalid_in_row: 0,
@@ -179,6 +190,7 @@ impl Task {
         self.instructions.push(text);
         self.hold = true;
         self.turns = 0;
+        self.stalled = 0;
         self.actions = 0;
         self.new_steps = 0;
         self.invalid_in_row = 0;
@@ -204,8 +216,20 @@ impl Task {
         };
         loop {
             self.writing = false;
-            if self.turns >= self.limits.max_turns {
-                return Outcome::Stuck(Stuck::TurnLimit(self.turns));
+            let confirmed = self
+                .queue
+                .acts()
+                .iter()
+                .filter(|act| matches!(act.state, ActState::Verified(_)))
+                .count();
+            if self.turns == 0 || confirmed > self.confirmed {
+                self.stalled = 0;
+            } else {
+                self.stalled += 1;
+            }
+            self.confirmed = confirmed;
+            if self.stalled >= self.limits.max_turns {
+                return Outcome::Stuck(Stuck::TurnLimit(self.stalled));
             }
             if hands.inbox.stopped() {
                 return Outcome::Stopped;
@@ -228,16 +252,21 @@ impl Task {
                 None => Vec::new(),
             };
             self.shown = Some(ids);
-            let held = match self.queue.next() {
-                Next::Held(step) => Some(step),
-                _ => None,
+            let blocked = match self.queue.next() {
+                Next::Held(step) => Some(Blocked::Held(step)),
+                Next::Waiting(step) => Some(Blocked::Empty(step)),
+                Next::Run(_) | Next::Idle => None,
             };
-            let retry_without_keys = held
-                .and_then(|step| self.queue.step(step)?.acts.last().copied())
-                .and_then(|act| self.queue.act(act))
-                .is_some_and(|act| {
-                    act.state == ActState::Unverified && matches!(act.action.op, Op::Press { .. })
-                });
+            let retry_without_keys = match blocked {
+                Some(Blocked::Held(step)) => {
+                    self.queue.step(step).and_then(|s| s.acts.last().copied())
+                }
+                _ => None,
+            }
+            .and_then(|act| self.queue.act(act))
+            .is_some_and(|act| {
+                act.state == ActState::Unverified && matches!(act.action.op, Op::Press { .. })
+            });
             let prompt = prompt::build(&TurnInput {
                 instructions: &self.instructions,
                 snapshot: &table,
@@ -246,7 +275,7 @@ impl Task {
                 feedback: self.feedback.as_deref(),
                 next_step: self.queue.next_step_id(),
                 next_act: self.queue.next_act_id(),
-                held,
+                blocked,
                 retry_without_keys,
             });
             self.feedback = None;

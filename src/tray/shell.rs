@@ -8,7 +8,7 @@ use howlpc::{
         clarifying_question,
         contract::{CommandResolver, Resolution},
         resolve_clarification,
-        speech::{SpeechResolver, is_command_wording, next_clause},
+        speech::{SpeechResolver, next_clause},
     },
     core::contract::{
         InstructionLoop, Operator, Planned, Report, Resolved, Scope, Settings, Step, StepOutcome,
@@ -17,7 +17,7 @@ use howlpc::{
         FixedPolicy,
         contract::{Impact, Proposal},
     },
-    uia::contract::{Bounds, ElementRef, Role, Snapshot},
+    uia::contract::{Bounds, Element, ElementRef, Role, Snapshot, TreeQuality},
     verification::{EventVerifier, contract::Verification},
 };
 use std::time::Duration;
@@ -268,13 +268,18 @@ pub fn execute_command_in_window(
 
 /// Whether `command` chains clauses that the fixed grammar cannot all carry out, judged
 /// on the window as it is now, before anything acts. Each clause up to the first one that
-/// may change the screen (a click, toggle or select, which can open a menu or dialog)
-/// must resolve to a control on the current screen; clauses after it must at least be
-/// worded as grammar commands, since their controls may appear only then. A single
-/// clause never falls short here: the grammar runs it and reports a miss itself.
+/// may change the screen (a click, toggle, select, scroll or gesture, which can open a
+/// menu or dialog or bring a control into view) must resolve to a control on the current
+/// screen. Each clause after it must be a command the grammar could run on a screen that
+/// has the control it names, since that control may appear only then. A single clause
+/// never falls short here: the grammar runs it and reports a miss itself. Neither does a
+/// window whose tree cannot be read yet, which the grammar reads again before giving up.
 pub fn grammar_falls_short(scope: &mut dyn Scope, command: &str) -> bool {
     let title = scope.title();
     let snapshot = scope.snapshot();
+    if snapshot.quality == TreeQuality::Unavailable {
+        return false;
+    }
     let resolver = resolver(title.as_deref());
     let mut remaining = command.trim();
     let mut clauses = 0;
@@ -284,17 +289,14 @@ pub fn grammar_falls_short(scope: &mut dyn Scope, command: &str) -> bool {
         let (clause, tail) = next_clause(remaining, &snapshot);
         clauses += 1;
         if screen_may_change {
-            covered &= is_command_wording(clause);
+            covered &= runs_somewhere(clause, &resolver);
         } else {
             match Step::command(clause, &resolver).resolve(&snapshot) {
                 Resolved::Unmatched => covered = false,
                 Resolved::Proposal(proposal)
                     if matches!(
                         proposal.action.operation,
-                        Operation::SetValue(_)
-                            | Operation::Append(_)
-                            | Operation::AppendSpoken(_)
-                            | Operation::Scroll { .. }
+                        Operation::SetValue(_) | Operation::Append(_) | Operation::AppendSpoken(_)
                     ) => {}
                 _ => screen_may_change = true,
             }
@@ -305,6 +307,40 @@ pub fn grammar_falls_short(scope: &mut dyn Scope, command: &str) -> bool {
         remaining = tail;
     }
     !covered && clauses > 1
+}
+
+/// Whether `clause` is a command the grammar could run on some screen: it resolves on a
+/// made-up window where a control of every role carries the clause's own words, so only
+/// its wording can make it fail, such as "scroll to the bottom", which names no
+/// direction.
+fn runs_somewhere(clause: &str, resolver: &dyn CommandResolver) -> bool {
+    let elements = [
+        Role::Button,
+        Role::Edit,
+        Role::Checkbox,
+        Role::Document,
+        Role::Other,
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(id, role)| Element {
+        reference: ElementRef {
+            snapshot: 0,
+            id: id as u64,
+        },
+        role,
+        name: clause.to_owned(),
+    })
+    .collect();
+    let anywhere = Snapshot {
+        version: 0,
+        quality: TreeQuality::Usable,
+        elements,
+    };
+    !matches!(
+        Step::command(clause, resolver).resolve(&anywhere),
+        Resolved::Unmatched
+    )
 }
 
 /// A menu opening a guide answer asked for, and how to find its opener again.
@@ -1783,6 +1819,16 @@ mod tests {
             "type Hello from Howl, then open the Insert menu and choose Table"
         ));
         assert!(falls_short(notepad(), "click Frobnicate then click Format"));
+        // After a click the next control may appear, but no screen can run wording the
+        // grammar does not have.
+        assert!(falls_short(
+            notepad(),
+            "click Format, then scroll to the bottom"
+        ));
+        assert!(falls_short(
+            notepad(),
+            "click Format, then set the font size"
+        ));
     }
 
     #[test]
@@ -1800,6 +1846,28 @@ mod tests {
         assert!(!falls_short(
             saving,
             "click Save as, then type todo.txt into File name"
+        ));
+        assert!(!falls_short(
+            notepad(),
+            "type Hello from Howl, then open the Format menu, then choose Font"
+        ));
+        assert!(!falls_short(
+            notepad(),
+            "click Format, then click Word Wrap"
+        ));
+        // A scroll can bring the next control into view.
+        assert!(!falls_short(
+            notepad(),
+            "scroll down in Text Editor, then click Quarterly report"
+        ));
+        // A tree that cannot be read yet is the grammar's to read again.
+        let unread = Snapshot {
+            quality: TreeQuality::Unavailable,
+            ..notepad()
+        };
+        assert!(!falls_short(
+            unread,
+            "type Hello from Howl, then click Word Wrap"
         ));
         // One clause is the grammar's to run and report.
         assert!(!falls_short(notepad(), "select all the text and delete it"));

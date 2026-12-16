@@ -443,6 +443,68 @@ fn a_malformed_reply_gets_one_specific_error_and_the_next_reply_recovers() {
 }
 
 #[test]
+fn a_step_whose_action_was_rejected_can_get_its_action_in_the_next_reply() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"First name is Priya"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":14,"text":" "}"#,
+            ])
+            .lines(&[
+                r#"{"act":1,"step":1,"do":"type","control":14,"text":"Priya"}"#,
+                r#"{"done":"Filled in the first name."}"#,
+            ])
+    });
+    let mut task = task("Put Priya in the first name");
+
+    assert_eq!(
+        rig.run(&mut task),
+        Outcome::Done("Filled in the first name.".into())
+    );
+    assert!(rig.prompt(2).contains(
+        "Step 1 has no action yet. Start your reply with an action for step 1, or cancel it."
+    ));
+    let grammar = &rig.model.prompts[1].grammar;
+    assert!(
+        grammar
+            .starts_with(r#"root ::= "{\"cancel\":1}" (nl (p0 | end))? nl? | retry nl? | ask nl?"#),
+        "{grammar}"
+    );
+    assert!(
+        grammar.contains(
+            r#"retry ::= ("{\"step\":1,\"goal\":" text "}" nl)? "{\"act\":1,\"step\":1,\"do\":""#
+        ),
+        "{grammar}"
+    );
+}
+
+#[test]
+fn a_long_plan_of_one_action_per_reply_can_finish() {
+    let mut rig = Rig::new(|model| {
+        let mut model = model;
+        for id in 1..=9u32 {
+            let step = format!(r#"{{"step":{id},"goal":"Option {id} is on"}}"#);
+            let act = format!(r#"{{"act":{id},"step":{id},"do":"toggle","control":{id}}}"#);
+            model = model.lines(&[step.as_str(), act.as_str()]);
+        }
+        model.lines(&[r#"{"done":"Turned on all nine options."}"#])
+    });
+    let names: Vec<String> = (1..=9).map(|id| format!("Option {id}")).collect();
+    let rows: Vec<(u32, &str, &str)> = (1..=9u32)
+        .map(|id| (id, "checkbox", names[id as usize - 1].as_str()))
+        .collect();
+    rig.screen = FakeScreen::new(&rig.trace, "Settings", &rows);
+    let mut task = task("Turn on all nine options");
+
+    assert_eq!(
+        rig.run(&mut task),
+        Outcome::Done("Turned on all nine options.".into())
+    );
+    assert_eq!(rig.executed().len(), 9);
+    assert_eq!(task.turns(), 10);
+}
+
+#[test]
 fn a_second_malformed_reply_in_a_row_stops_the_task() {
     let mut rig = Rig::new(|model| {
         model

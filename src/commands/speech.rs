@@ -414,12 +414,6 @@ fn conjunction<'a>(word: &str, tail: &'a str) -> Option<(bool, &'a str)> {
     }
 }
 
-/// Whether `clause` is worded as a grammar command: it starts with one of the
-/// grammar's verbs or a bare button word. Says nothing about what is on screen.
-pub fn is_command_wording(clause: &str) -> bool {
-    starts_command(clause, false)
-}
-
 fn starts_command(mut tail: &str, explorer: bool) -> bool {
     while let Some((verb, rest)) = spoken_verb(clean_start(tail)) {
         if explorer && is_explorer_verb(&verb) {

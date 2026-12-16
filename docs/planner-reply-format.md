@@ -149,11 +149,13 @@ Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
   one. So Tab then
   Space onto a focused Send button asks, just as naming the button does.
 - **Limits.** A task stops and asks the user when it reaches its turn, step,
-  action or time limit, when an action that changed nothing is tried a third
+  action or time limit (the turn limit counts replies in a row after which no
+  new action was confirmed, so a plan of one action per reply can finish), when an action that changed nothing is tried a third
   time on an unchanged screen, or when two replies in a row are invalid.
   Limits are per instruction: every new instruction, including a correction
   mid-task, starts them again and lets an action that changed nothing be
-  tried again. Defaults: 8 replies, 16 new steps, 48 actions and 180 seconds.
+  tried again. Defaults: 8 replies in a row with no new action confirmed, 16 new steps,
+  48 actions and 180 seconds.
 
 ## Errors
 
@@ -273,8 +275,10 @@ Cancel a step and ask:
 
 ## Grammar
 
-GBNF for llama.cpp. It forces the structure and key order; the parser still
-checks ranges, lengths, key names and ids. Every reply must fit it.
+GBNF for llama.cpp. It forces the structure, the key order, the key names the
+parser accepts (modifiers in the order ctrl, alt, shift, win), and text that
+is not blank and fits the parser's limits (300 characters, 100 for `option`
+and `app`). The parser still checks ids. Every reply must fit it.
 
 Each turn, `grammar::for_turn` sends the local model a stricter grammar built
 from this one for the current table and plan, because a small model given
@@ -290,8 +294,10 @@ limit with nothing done):
   press, scroll or app opening can change the screen, so it ends the reply
   and the next turn shows the new controls. A reply holds at most 8 steps.
 - When a step holds the plan, the reply starts by retrying it (its step line
-  and one action), cancelling it, or asking. When its last action was a key
-  press that showed no change, the retry cannot be another key press.
+  and one action), cancelling it, or asking. A step left with no action, such
+  as after its action line was rejected, may get that action line directly.
+  When the held step's last action was a key press that showed no change, the
+  retry cannot be another key press.
 
 ```gbnf
 root    ::= (body nl)* (body | end | step nl end) nl?
@@ -304,10 +310,10 @@ op      ::= click | type | toggle | select | press | scroll | open
 click   ::= "\"click\",\"control\":" control
 type    ::= "\"type\",\"control\":" control ",\"text\":" text
 toggle  ::= "\"toggle\",\"control\":" control
-select  ::= "\"select\",\"control\":" control ",\"option\":" text
+select  ::= "\"select\",\"control\":" control ",\"option\":" name
 press   ::= "\"press\"" (",\"control\":" control)? ",\"keys\":" keys
 scroll  ::= "\"scroll\",\"control\":" control ",\"lines\":" lines
-open    ::= "\"open\",\"app\":" text
+open    ::= "\"open\",\"app\":" name
 confirm ::= ",\"confirm\":" text
 cancel  ::= "{\"cancel\":" id "}"
 ask     ::= "{\"ask\":" text "}"
@@ -315,8 +321,11 @@ done    ::= "{\"done\":" text "}"
 control ::= id
 id      ::= [1-9] [0-9]? [0-9]? [0-9]?
 lines   ::= "-"? [1-9] [0-9]?
-keys    ::= "\"" [a-z0-9]+ ("+" [a-z0-9]+)* "\""
-text    ::= "\"" char+ "\""
+keys    ::= "\"" "ctrl+"? "alt+"? "shift+"? "win+"? key "\""
+key     ::= [a-z0-9] | "f" ([1-9] | "1" [0-9] | "2" [0-4]) | "enter" | "tab" | "esc" | "space" | "backspace" | "delete" | "insert" | "home" | "end" | "pageup" | "pagedown" | "up" | "down" | "left" | "right"
+text    ::= "\"" lead char{0,299} "\""
+name    ::= "\"" lead char{0,99} "\""
+lead    ::= [^"\\\x00-\x20\x7F\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000] | "\\" ["\\/]
 char    ::= [^"\\\x00-\x1F] | "\\" (["\\/bfnrt] | "u" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F])
 ```
 

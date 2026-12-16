@@ -1,7 +1,7 @@
 use super::{
     action::{ActId, ControlId, StepId},
     boundary::{Prompt, Snapshot},
-    grammar,
+    grammar::{self, Blocked},
 };
 
 /// Everything one turn's prompt is built from.
@@ -19,9 +19,9 @@ pub struct TurnInput<'a> {
     pub feedback: Option<&'a str>,
     pub next_step: StepId,
     pub next_act: ActId,
-    /// The first step that failed, was not confirmed or was declined, which the reply
-    /// must retry, cancel or ask about first.
-    pub held: Option<StepId>,
+    /// The first step that holds the plan, which the reply must retry, cancel or ask
+    /// about first.
+    pub blocked: Option<Blocked>,
     /// The held step's last action was a key press that showed no change.
     pub retry_without_keys: bool,
 }
@@ -122,15 +122,21 @@ pub fn build(input: &TurnInput<'_>) -> Prompt {
     if let Some(feedback) = input.feedback {
         user.push(format!("Last reply: {feedback}"));
     }
-    if let Some(step) = input.held {
-        let keys = if input.retry_without_keys {
-            " A key press shows no change here, so click or type instead."
-        } else {
-            ""
-        };
-        user.push(format!(
-            "Step {step} did not finish. Start your reply with step {step} again and a different action, or cancel it.{keys}"
-        ));
+    match input.blocked {
+        Some(Blocked::Held(step)) => {
+            let keys = if input.retry_without_keys {
+                " A key press shows no change here, so click or type instead."
+            } else {
+                ""
+            };
+            user.push(format!(
+                "Step {step} did not finish. Start your reply with step {step} again and a different action, or cancel it.{keys}"
+            ));
+        }
+        Some(Blocked::Empty(step)) => user.push(format!(
+            "Step {step} has no action yet. Start your reply with an action for step {step}, or cancel it."
+        )),
+        None => {}
     }
     user.push(format!(
         "Next ids: step {}, act {}",
@@ -145,7 +151,7 @@ pub fn build(input: &TurnInput<'_>) -> Prompt {
             grammar::Turn {
                 next_step: input.next_step,
                 next_act: input.next_act,
-                held: input.held,
+                blocked: input.blocked,
                 retry_without_keys: input.retry_without_keys,
             },
         ),
@@ -208,7 +214,7 @@ mod tests {
             feedback: Some("Line 2 was rejected: \"goal\" is missing."),
             next_step: 1,
             next_act: 1,
-            held: None,
+            blocked: None,
             retry_without_keys: false,
         });
         assert_eq!(
