@@ -8,7 +8,9 @@ if the name changes.
 
 The overlay draws the companion states from `windows/companion/`, and the
 installer uses `windows/installer/` for its wizard images, the app icon and the
-tray icons. The tray app does not load `tray-*.ico` yet.
+tray icons. The tray app loads `tray-light.ico` or `tray-dark.ico` from its own
+folder to match the taskbar theme, and shows `app-icon.ico` in the first-run
+wizard.
 
 ## Files
 

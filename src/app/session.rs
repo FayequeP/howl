@@ -19,7 +19,7 @@ use crate::{
         SkillStop, Step, StepOutcome,
     },
     ocr::contract::{OcrReader, Region},
-    overlay::contract::{Hint, HintKind, Overlay},
+    overlay::contract::{Hint, HintKind, Overlay, WolfState},
     safety::contract::{Impact, Proposal, SafetyGate},
     skills::{
         AnchorReplayer, FileSkills, MemoryRecorder, capture_verified,
@@ -200,9 +200,13 @@ impl AppSession {
                 Decision::Allow if !change.collision => {}
                 Decision::Allow | Decision::Block => return StepReport::Blocked,
                 Decision::Confirm(impact) => {
-                    self.show_hint(
-                        HintKind::ConfirmationRequired,
-                        "Confirm Explorer file operation.",
+                    self.overlay.show_wolf(
+                        WolfState::Asking,
+                        Hint {
+                            kind: HintKind::ConfirmationRequired,
+                            text: "Confirm Explorer file operation.",
+                        },
+                        None,
                     );
                     let replacement = if change.collision {
                         " This replaces the existing file and cannot be undone in Explorer."
@@ -210,7 +214,7 @@ impl AppSession {
                         ""
                     };
                     if !io.confirm(&format!("Safety confirmation required ({impact:?}) to {description}.{replacement} Proceed?")).unwrap_or(false) {
-                        self.show_hint(HintKind::Result, "Action cancelled.");
+                        self.show_result(WolfState::NotConfirmed, "Action cancelled.");
                         return StepReport::NeedsConfirmation(impact);
                     }
                 }
@@ -288,8 +292,8 @@ impl AppSession {
                 let valid =
                     matches!(values.next(), Some(first) if values.all(|other| other == first));
                 if !valid {
-                    self.show_hint(
-                        HintKind::Result,
+                    self.show_result(
+                        WolfState::Error,
                         &format!("Skill stopped: missing parameter '{parameter}'."),
                     );
                     return Ok(SkillOutcome::Stopped {
@@ -312,11 +316,11 @@ impl AppSession {
             let action = match resolution {
                 ReplayResolution::Check(true) => continue,
                 ReplayResolution::Check(false) => {
-                    self.show_hint(HintKind::Result, "Skill stopped: postcondition failed.");
+                    self.show_result(WolfState::Error, "Skill stopped: postcondition failed.");
                     return stop(SkillStop::PostconditionFailed);
                 }
                 ReplayResolution::Unresolved => {
-                    self.show_hint(HintKind::Result, "Skill stopped: target unresolved.");
+                    self.show_result(WolfState::Error, "Skill stopped: target unresolved.");
                     return stop(SkillStop::Unresolved);
                 }
                 ReplayResolution::Action(action) => action,
@@ -352,7 +356,7 @@ impl AppSession {
             };
             return stop(reason);
         }
-        self.show_hint(HintKind::Result, &format!("Skill '{name}' completed."));
+        self.show_result(WolfState::Done, &format!("Skill '{name}' completed."));
         Ok(SkillOutcome::Completed)
     }
 
@@ -840,12 +844,12 @@ impl AppSession {
         let Some(target) = report.target else {
             return match report.outcome {
                 StepOutcome::Ambiguous => {
-                    self.show_hint(HintKind::Result, "Ambiguous target; be more specific.");
+                    self.show_result(WolfState::Idle, "Ambiguous target; be more specific.");
                     StepReport::Ambiguous
                 }
                 StepOutcome::ActionFailed(error) => StepReport::ActionFailed(error),
                 _ => {
-                    self.show_hint(HintKind::Result, "No matching control found.");
+                    self.show_result(WolfState::Idle, "No matching control found.");
                     StepReport::Unmatched {
                         tree_quality: report.before.quality,
                     }
@@ -858,8 +862,8 @@ impl AppSession {
         let verification = match report.outcome {
             StepOutcome::Completed(verification) => verification,
             StepOutcome::Blocked => {
-                self.show_hint(
-                    HintKind::Result,
+                self.show_result(
+                    WolfState::Stopped,
                     &format!(
                         "Blocked by safety policy: '{}'",
                         sanitize_for_terminal(&target_name)
@@ -868,11 +872,11 @@ impl AppSession {
                 return StepReport::Blocked;
             }
             StepOutcome::NeedsConfirmation(impact) => {
-                self.show_hint(HintKind::Result, "Action cancelled.");
+                self.show_result(WolfState::NotConfirmed, "Action cancelled.");
                 return StepReport::NeedsConfirmation(impact);
             }
             StepOutcome::ActionFailed(error) => {
-                self.show_hint(HintKind::Result, &format!("Action failed: {error:?}"));
+                self.show_result(WolfState::Error, &format!("Action failed: {error:?}"));
                 return StepReport::ActionFailed(error);
             }
             StepOutcome::Stopped | StepOutcome::Unmatched | StepOutcome::Ambiguous => {
@@ -904,11 +908,11 @@ impl AppSession {
             false
         };
 
-        let result_hint = match verification {
-            Verification::Verified => format!("Verified: {op_desc}"),
-            Verification::Unknown => format!("Could not verify: {op_desc}"),
+        let (wolf, result_hint) = match verification {
+            Verification::Verified => (WolfState::Done, format!("Verified: {op_desc}")),
+            Verification::Unknown => (WolfState::Idle, format!("Could not verify: {op_desc}")),
         };
-        self.show_hint(HintKind::Result, &result_hint);
+        self.show_result(wolf, &result_hint);
 
         StepReport::Completed {
             verification,
@@ -939,8 +943,13 @@ impl AppSession {
         }
     }
 
-    fn show_hint(&mut self, kind: HintKind, text: &str) {
-        self.overlay.show(Hint { kind, text });
+    /// A result hint with the wolf that matches what really happened.
+    fn show_result(&mut self, wolf: WolfState, text: &str) {
+        let hint = Hint {
+            kind: HintKind::Result,
+            text,
+        };
+        self.overlay.show_wolf(wolf, hint, None);
     }
 
     fn print_report(&self, report: &StepReport, io: &mut dyn UserIo) {

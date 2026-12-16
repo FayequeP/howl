@@ -13,6 +13,7 @@ use crate::{
         self, LaunchOptions, MicTestOutcome, PracticeState, VoiceDownloadState, WizardState,
         WizardStep,
     },
+    wolf,
 };
 use std::{
     cell::RefCell,
@@ -61,7 +62,7 @@ use zipline::{
     core::contract::{SplitScope, StepOutcome},
     overlay::{
         WindowsOverlay,
-        contract::{Overlay, TargetRect},
+        contract::{Overlay, TargetRect, WolfState},
     },
     uia::{
         FixtureUi,
@@ -117,6 +118,8 @@ const WIZ_BACK: usize = 204;
 const WIZ_SKIP: usize = 205;
 const WIZ_NEXT: usize = 206;
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
+const SS_ICON: u32 = 0x03;
+const SS_REALSIZECONTROL: u32 = 0x40;
 const FRAME: WINDOW_STYLE = WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0);
 const FRAME_EX: WINDOW_EX_STYLE = WS_EX_TOOLWINDOW;
 static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
@@ -179,13 +182,9 @@ fn encode_setup_step(step: Option<WizardStep>) -> isize {
 }
 
 fn decode_setup_step(param: isize) -> Option<WizardStep> {
-    match param {
-        1 => Some(WizardStep::VoiceModel),
-        2 => Some(WizardStep::MicCheck),
-        3 => Some(WizardStep::QuickGuide),
-        4 => Some(WizardStep::TryVoice),
-        _ => None,
-    }
+    usize::try_from(param)
+        .ok()
+        .and_then(WizardStep::from_one_based)
 }
 
 fn activate_running_instance(open_setup: bool, setup_step: Option<WizardStep>) -> bool {
@@ -258,6 +257,9 @@ struct App {
     voice_status: Status,
     voice_hint_detail: Option<String>,
     hint_target: Option<TargetRect>,
+    /// The wolf for a request that stopped for input: how it ended, or Asking while
+    /// the confirmation box is open.
+    ended_wolf: WolfState,
     hide_hint_at: Option<Instant>,
     target: Option<TargetWindow>,
     pending_clarification: Option<(isize, PendingClarification)>,
@@ -282,7 +284,13 @@ impl App {
     unsafe fn new(launch: LaunchOptions) -> Result<Self> {
         unsafe {
             let instance = HINSTANCE(GetModuleHandleW(None)?.0);
-            let icon = LoadIconW(None, IDI_APPLICATION)?;
+            let icon = match wolf::load_icon(
+                wolf::tray_icon_name(wolf::light_taskbar()),
+                GetSystemMetrics(SM_CXSMICON),
+            ) {
+                Some(icon) => icon,
+                None => LoadIconW(None, IDI_APPLICATION)?,
+            };
             let _ = TASKBAR_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
             let window_class = WNDCLASSW {
                 lpfnWndProc: Some(window_proc),
@@ -444,9 +452,31 @@ impl App {
             )?;
 
             // First-run setup wizard controls
-            let wiz_badge =
-                layout.label(wizard_win, w!(""), [24, 16, 512, 20], fonts.subheading)?;
-            let wiz_heading = layout.label(wizard_win, w!(""), [24, 38, 512, 34], fonts.heading)?;
+            let wiz_badge = layout.label(wizard_win, w!(""), wizard::BADGE, fonts.subheading)?;
+            let wiz_heading = layout.label(wizard_win, w!(""), wizard::HEADING, fonts.heading)?;
+            let wiz_wolf_art = layout.control(
+                wizard_win,
+                w!("STATIC"),
+                w!(""),
+                WINDOW_EX_STYLE(0),
+                WINDOW_STYLE(SS_ICON | SS_REALSIZECONTROL),
+                wizard::WOLF_ART,
+                0,
+                fonts.body,
+            )?;
+            match wolf::load_icon(wizard::WOLF_ART_FILE, layout.scale(wizard::WOLF_ART[2])) {
+                Some(art) => {
+                    SendMessageW(
+                        wiz_wolf_art,
+                        STM_SETICON,
+                        Some(WPARAM(art.0 as usize)),
+                        None,
+                    );
+                }
+                None => {
+                    let _ = ShowWindow(wiz_wolf_art, SW_HIDE);
+                }
+            }
             let wiz_body = layout.label(wizard_win, w!(""), [24, 80, 512, 118], fonts.body)?;
             let wiz_primary = layout.button(
                 wizard_win,
@@ -574,6 +604,7 @@ impl App {
                 voice_status: Status::default(),
                 voice_hint_detail: None,
                 hint_target: None,
+                ended_wolf: WolfState::Idle,
                 hide_hint_at: None,
                 target: None,
                 pending_clarification: None,
@@ -941,6 +972,7 @@ impl App {
         if !self.voice_status.update(Event::Finished(finished.outcome)) {
             return;
         }
+        self.ended_wolf = wolf::finished(finished.outcome);
         unsafe { set_text(self.result, &finished.detail) };
         self.hint_target = finished.bounds.map(target_rect);
         remember_finished(
@@ -952,6 +984,7 @@ impl App {
         self.update_target_label();
         if let (Some(detail), Some(target)) = (finished.confirmation, finished.target) {
             self.voice_hint_detail = Some(finished.detail);
+            self.ended_wolf = WolfState::Asking;
             self.render_voice_status();
             let answer = unsafe { confirm(self.command, &target.title, &detail) };
             self.controls
@@ -971,6 +1004,7 @@ impl App {
                 unsafe { set_text(self.result, &canceled) };
                 self.voice_hint_detail = Some(canceled);
                 self.hint_target = None;
+                self.ended_wolf = WolfState::NotConfirmed;
                 self.render_voice_status();
                 self.schedule_hide(4);
             }
@@ -1023,6 +1057,7 @@ impl App {
             Status::Starting | Status::Listening => {
                 self.abandon_request();
                 self.voice_status.update(Event::Stopped);
+                self.ended_wolf = WolfState::Stopped;
                 let detail = "Stopped. Nothing was run.";
                 unsafe { set_text(self.result, detail) };
                 self.voice_hint_detail = Some(detail.into());
@@ -1081,6 +1116,7 @@ impl App {
     fn finish_unstarted(&mut self) {
         self.active_request = 0;
         if self.voice_status.update(Event::Finished(None)) {
+            self.ended_wolf = WolfState::Error;
             let detail = "Zipline could not start the command. Try again.";
             unsafe { set_text(self.result, detail) };
             self.voice_hint_detail = Some(detail.into());
@@ -1104,13 +1140,13 @@ impl App {
             &self.controls.pause,
         );
         if let Some(overlay) = &mut self.overlay {
-            match (
-                self.voice_status.hint(self.voice_hint_detail.as_deref()),
-                self.hint_target,
-            ) {
-                (Some(hint), Some(target)) => overlay.show_target(hint, target),
-                (Some(hint), None) => overlay.show(hint),
-                (None, _) => overlay.hide(),
+            match self.voice_status.hint(self.voice_hint_detail.as_deref()) {
+                Some(hint) => {
+                    let target = self.hint_target;
+                    let shown = wolf::shown(self.voice_status, target.is_some(), self.ended_wolf);
+                    overlay.show_wolf(shown, hint, target);
+                }
+                None => overlay.hide(),
             }
         }
     }
@@ -1298,6 +1334,7 @@ impl App {
                     wiz.step = target;
                 }
                 wiz.mic_status = probe_microphone();
+                wiz.models = wizard::saved_models();
             }
             self.render_wizard();
             show(self.wizard_ui.window, self.wizard_ui.next);
@@ -1352,7 +1389,10 @@ impl App {
                         self.start_mic_test();
                     }
                 }
-                WizardStep::QuickGuide => {}
+                WizardStep::Welcome
+                | WizardStep::TryIt
+                | WizardStep::QuickGuide
+                | WizardStep::Models => {}
                 WizardStep::TryVoice => {
                     let (is_starting, is_listening) = {
                         let wiz = self.wizard.borrow();
@@ -1650,12 +1690,9 @@ impl App {
             let ui = &self.wizard_ui;
             set_text(ui.badge, wiz.step.badge());
             set_text(ui.heading, wiz.step.heading());
-            let body_height = if wiz.step == WizardStep::QuickGuide {
-                196
-            } else {
-                118
-            };
-            move_control(&ui.layout, ui.body, [24, 80, 512, body_height]);
+            let layout = wiz.step.layout();
+            move_control(&ui.layout, ui.body, layout.body);
+            move_control(&ui.layout, ui.status, layout.status);
             set_text(ui.body, wiz.step.body());
             set_text(ui.status, &wiz.status_text());
             set_text(ui.next, wiz.step.next_button_label());
@@ -1674,13 +1711,7 @@ impl App {
 
             if let Some(label) = wiz.primary_button_label() {
                 set_text(ui.primary, label);
-                let width = match wiz.step {
-                    WizardStep::VoiceModel => 256,
-                    WizardStep::MicCheck => 150,
-                    WizardStep::TryVoice => 150,
-                    WizardStep::QuickGuide => 150,
-                };
-                move_control(&ui.layout, ui.primary, [24, 206, width, 30]);
+                move_control(&ui.layout, ui.primary, layout.primary);
                 let _ = ShowWindow(ui.primary, SW_SHOW);
                 let _ = EnableWindow(ui.primary, wiz.primary_button_enabled());
             } else {
