@@ -1119,23 +1119,23 @@ impl UiReader for NativeUi {
         let is_password = unsafe { handle.CurrentIsPassword() }
             .ok()
             .map(|password| password.as_bool());
-        super::shown_value(is_password, || unsafe {
+        let text = super::shown_value(is_password, || unsafe {
             match handle.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
                 Ok(pattern) => Some(pattern.CurrentValue().ok()?.to_string()),
-                // A rich edit document always ends in a paragraph mark, even when empty.
-                Err(_) => {
-                    let text = handle
+                Err(_) => Some(
+                    handle
                         .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
                         .ok()?
                         .DocumentRange()
                         .ok()?
                         .GetText(-1)
                         .ok()?
-                        .to_string();
-                    Some(text.strip_suffix('\r').unwrap_or(&text).to_owned())
-                }
+                        .to_string(),
+                ),
             }
-        })
+        })?;
+        // A rich edit document always ends in a paragraph mark, even when empty.
+        Some(text.strip_suffix('\r').unwrap_or(&text).to_owned())
     }
 
     fn is_save_file_name(&mut self, element: ElementRef) -> bool {
