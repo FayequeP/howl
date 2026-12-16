@@ -115,7 +115,7 @@ fn a_multi_step_form_fill_runs_to_done() {
             .iter()
             .all(|step| step.state == StepState::Done)
     );
-    assert!(rig.prompt(1).contains("14|edit|First name||yes"));
+    assert!(rig.prompt(1).contains("14|edit|First name\n"));
     assert!(
         rig.prompt(1)
             .ends_with("Plan: empty\nNext ids: step 1, act 1")

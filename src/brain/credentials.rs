@@ -15,9 +15,21 @@ use super::{BrainError, ByokProvider};
 pub struct CredentialStore {
     #[cfg(not(windows))]
     entries: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    #[cfg(not(windows))]
+    unreadable: bool,
 }
 
 impl CredentialStore {
+    /// A store whose every read fails, as a damaged Credential Manager entry
+    /// would. For tests; it exists only off Windows.
+    #[cfg(not(windows))]
+    pub fn unreadable() -> Self {
+        Self {
+            unreadable: true,
+            ..Self::default()
+        }
+    }
+
     pub fn set_api_key(&self, provider: ByokProvider, key: &str) -> Result<(), BrainError> {
         if key.is_empty() || key.len() > 2560 || !key.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(BrainError::InvalidConfig);
@@ -52,6 +64,10 @@ impl CredentialStore {
     pub(super) fn get(&self, name: &str) -> Result<Option<Vec<u8>>, BrainError> {
         #[cfg(windows)]
         return windows::get(name);
+        #[cfg(not(windows))]
+        if self.unreadable {
+            return Err(BrainError::CredentialStore);
+        }
         #[cfg(not(windows))]
         Ok(self
             .entries
