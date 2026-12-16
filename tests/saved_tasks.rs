@@ -2295,6 +2295,86 @@ mod tray_skills {
         std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
     }
 
+    /// A person whose task is paused while the switch to its window is shown: the
+    /// desktop's actions so far are noted at each preview, and `refuse` stops there.
+    struct PausedAtSwitch {
+        log: Log,
+        refuse: bool,
+        previews: Vec<(String, Vec<String>)>,
+    }
+
+    impl ReplayUi for PausedAtSwitch {
+        fn stopped(&self) -> bool {
+            false
+        }
+
+        fn progress(&mut self, _text: &str) {}
+
+        fn outline(&mut self, _planned: &Planned<'_>) -> bool {
+            true
+        }
+
+        fn announce_action(&mut self, text: &str) -> bool {
+            self.previews.push((text.into(), self.log.borrow().clone()));
+            !self.refuse
+        }
+
+        fn ask(&mut self, _request: &Confirmation) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn switching_to_the_tasks_window_is_previewed_and_held_like_opening_an_app() {
+        let chrome = WindowInfo {
+            window: WindowRef {
+                handle: 0x20,
+                process_id: 0x20,
+                thread_id: 0x21,
+            },
+            title: "News - Chrome".into(),
+            class: "Chrome_WidgetWin_1".into(),
+            process: "chrome.exe".into(),
+            owner: None,
+        };
+        for refuse in [true, false] {
+            let mut desk = desk(&[]);
+            let store = saved_store(
+                "tray-switch-held",
+                &mut desk,
+                &[("Save", Operation::Invoke)],
+            );
+            let task = store.task("weekly note").unwrap().clone();
+            desk.desktop.windows.insert(0, chrome.clone());
+            desk.log.borrow_mut().clear();
+            let mut person = PausedAtSwitch {
+                log: desk.log.clone(),
+                refuse,
+                previews: Vec::new(),
+            };
+            let result = replay(&task, &mut desk, &mut person, &FixedPolicy, TIMEOUT);
+            assert_eq!(
+                person.previews,
+                [("Switching to Untitled - Notepad".to_owned(), Vec::new())],
+                "the window is named, and nothing has switched while the preview waits"
+            );
+            let log = desk.log.borrow().clone();
+            if refuse {
+                assert!(
+                    log.is_empty(),
+                    "a refused preview switches nothing: {log:?}"
+                );
+                assert_eq!(result.reply.wolf, WolfState::Stopped);
+                assert_ne!(result.outcome, ReplayOutcome::Completed);
+            } else {
+                assert!(log[0].starts_with("SwitchTo"), "{log:?}");
+                assert_eq!(log[1], "Invoke Save");
+                assert_eq!(result.outcome, ReplayOutcome::Completed);
+            }
+            std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
+        }
+    }
+
     #[test]
     fn text_typed_into_a_password_field_never_reaches_the_file() {
         let secret = "hunter2-secret";

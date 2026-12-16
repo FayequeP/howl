@@ -77,6 +77,11 @@ pub trait Scope: UiReader + UiEvents {
         false
     }
 
+    /// What identifies the scope's window (its window handle), when it has one.
+    fn window_id(&mut self) -> Option<u64> {
+        None
+    }
+
     /// When the last action opened a dialog, make it the scope and return its title.
     fn follow_dialog(&mut self) -> Option<String> {
         None
@@ -150,7 +155,9 @@ impl<'a> Step<'a> {
         })
     }
 
-    pub(super) fn resolve(&mut self, snapshot: &Snapshot) -> Resolved {
+    /// What the step would act on in `snapshot`. The loop calls it before each run; a
+    /// caller may call it to judge a step before anything acts.
+    pub fn resolve(&mut self, snapshot: &Snapshot) -> Resolved {
         (self.resolve)(snapshot)
     }
 }

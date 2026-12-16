@@ -350,6 +350,12 @@ impl InputWatch {
         }
     }
 
+    /// Measure pointer travel from `cursor` from now on, as when a confirmation box
+    /// closes: travel to and from the box was not a touch.
+    pub fn reanchor(&mut self, cursor: Option<(i32, i32)>) {
+        self.anchor = cursor;
+    }
+
     /// True when `input` at `at` milliseconds is the user touching the mouse or keyboard.
     /// Howl's own input (`ours`, see [`howl_input`]) and Esc, which belongs to the
     /// double-Esc stop, never pause. Input other programs inject on the user's behalf,

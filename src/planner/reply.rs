@@ -5,8 +5,8 @@ use std::fmt;
 
 /// Longest line the parser accepts, in bytes.
 pub const MAX_LINE_BYTES: usize = 1000;
-const MAX_TEXT: usize = 300;
-const MAX_NAME: usize = 100;
+pub(crate) const MAX_TEXT: usize = 300;
+pub(crate) const MAX_NAME: usize = 100;
 const MAX_ID: u64 = 9999;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

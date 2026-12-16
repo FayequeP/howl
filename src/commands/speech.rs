@@ -286,7 +286,8 @@ fn split_clause<'a>(
 ) -> (&'a str, &'a str) {
     let transcript = transcript.trim();
     let (clause, tail) = split_words(transcript, snapshot, explorer);
-    if tail.is_empty() || !starts_right_click(clause) {
+    let opens_menu = starts_open(clause);
+    if tail.is_empty() || !(starts_right_click(clause) || opens_menu) {
         return (clause, tail);
     }
     let (next, rest) = split_words(tail, snapshot, explorer);
@@ -307,7 +308,7 @@ fn split_clause<'a>(
                     menu: MenuSource::ContextOf(_),
                     ..
                 }
-            ) =>
+            ) || (opens_menu && matches!(proposal.gesture, Gesture::Choose { .. })) =>
         {
             (whole, rest)
         }
@@ -323,6 +324,12 @@ fn starts_right_click(clause: &str) -> bool {
     ["right-click ", "right click ", "rightclick "]
         .iter()
         .any(|prefix| lower.starts_with(prefix))
+}
+
+fn starts_open(clause: &str) -> bool {
+    super::trim_command(clause)
+        .to_ascii_lowercase()
+        .starts_with("open ")
 }
 
 fn starts_choice(clause: &str) -> bool {

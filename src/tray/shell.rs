@@ -17,7 +17,7 @@ use howlpc::{
         FixedPolicy,
         contract::{Impact, Proposal},
     },
-    uia::contract::{Bounds, ElementRef, Role, Snapshot},
+    uia::contract::{Bounds, Element, ElementRef, Role, Snapshot, TreeQuality},
     verification::{EventVerifier, contract::Verification},
 };
 use std::time::Duration;
@@ -264,6 +264,100 @@ pub fn execute_command_in_window(
     }
 
     execute_spoken(scope, presenter, trimmed, approved, window_title, timeout)
+}
+
+/// Whether `command` chains clauses that the fixed grammar cannot all carry out, judged
+/// on the window as it is now, before anything acts. Each clause up to the first one that
+/// may change the screen (a click, toggle, select, scroll or gesture, which can open a
+/// menu or dialog or bring a control into view) must resolve to a control on the current
+/// screen. Each clause after it must resolve on the current screen or be a command the
+/// grammar could run on a screen that has the control it names, since that control may
+/// appear only then. A single clause never falls short here: the grammar runs it and
+/// reports a miss itself. On a window whose tree cannot be read yet, every chain falls
+/// short, since nothing shows the grammar can finish it. The answer comes with the
+/// quality of the tree it was judged on, so a caller can read a tree that was not ready
+/// again.
+pub fn grammar_falls_short(scope: &mut dyn Scope, command: &str) -> (TreeQuality, bool) {
+    let title = scope.title();
+    let snapshot = scope.snapshot();
+    let quality = snapshot.quality;
+    if quality == TreeQuality::Unavailable {
+        return (quality, is_chain(command));
+    }
+    let resolver = resolver(title.as_deref());
+    let mut remaining = command.trim();
+    let mut clauses = 0;
+    let mut screen_may_change = false;
+    let mut covered = true;
+    while !remaining.is_empty() {
+        let (clause, tail) = next_clause(remaining, &snapshot);
+        clauses += 1;
+        if screen_may_change {
+            covered &= !matches!(
+                Step::command(clause, &resolver).resolve(&snapshot),
+                Resolved::Unmatched
+            ) || runs_somewhere(clause, &resolver);
+        } else {
+            match Step::command(clause, &resolver).resolve(&snapshot) {
+                Resolved::Unmatched => covered = false,
+                Resolved::Proposal(proposal)
+                    if matches!(
+                        proposal.action.operation,
+                        Operation::SetValue(_) | Operation::Append(_) | Operation::AppendSpoken(_)
+                    ) => {}
+                _ => screen_may_change = true,
+            }
+        }
+        if !covered && clauses > 1 {
+            return (quality, true);
+        }
+        remaining = tail;
+    }
+    (quality, !covered && clauses > 1)
+}
+
+/// Whether `command` holds more than one clause, judged without a window to read.
+pub fn is_chain(command: &str) -> bool {
+    let unread = Snapshot {
+        version: 0,
+        quality: TreeQuality::Unavailable,
+        elements: Vec::new(),
+    };
+    !next_clause(command, &unread).1.is_empty()
+}
+
+/// Whether `clause` is a command the grammar could run on some screen: it resolves on a
+/// made-up window where a control of every role carries the clause's own words, so only
+/// its wording can make it fail, such as "scroll to the bottom", which names no
+/// direction.
+fn runs_somewhere(clause: &str, resolver: &dyn CommandResolver) -> bool {
+    let elements = [
+        Role::Button,
+        Role::Edit,
+        Role::Checkbox,
+        Role::Document,
+        Role::Other,
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(id, role)| Element {
+        reference: ElementRef {
+            snapshot: 0,
+            id: id as u64,
+        },
+        role,
+        name: clause.to_owned(),
+    })
+    .collect();
+    let anywhere = Snapshot {
+        version: 0,
+        quality: TreeQuality::Usable,
+        elements,
+    };
+    !matches!(
+        Step::command(clause, resolver).resolve(&anywhere),
+        Resolved::Unmatched
+    )
 }
 
 /// A menu opening a guide answer asked for, and how to find its opener again.
@@ -1929,5 +2023,122 @@ mod tests {
             "{:?}",
             through_tray.calls
         );
+    }
+
+    fn falls_short(snapshot: Snapshot, command: &str) -> bool {
+        let mut reader = FixtureUi::new(snapshot.clone(), []);
+        let mut events = FixtureUi::new(snapshot.clone(), []);
+        let mut actions = FixtureExecutor::new(snapshot, events.event_sink());
+        grammar_falls_short(
+            &mut SplitScope {
+                reader: &mut reader,
+                events: &mut events,
+                actions: &mut actions,
+            },
+            command,
+        )
+        .1
+    }
+
+    fn notepad() -> Snapshot {
+        fixture_snapshot(&[
+            (1, Role::Edit, "Text Editor"),
+            (2, Role::Other, "File"),
+            (3, Role::Other, "Edit"),
+            (4, Role::Other, "Format"),
+            (5, Role::Other, "View"),
+            (6, Role::Other, "Help"),
+        ])
+    }
+
+    #[test]
+    fn a_chain_with_a_clause_the_grammar_cannot_reach_falls_short_before_anything_acts() {
+        assert!(falls_short(
+            notepad(),
+            "type Hello from Howl, then click Word Wrap"
+        ));
+        assert!(falls_short(
+            notepad(),
+            "type Hello from Howl, then open the Insert menu and choose Table"
+        ));
+        assert!(falls_short(notepad(), "click Frobnicate then click Format"));
+        // After a click the next control may appear, but no screen can run wording the
+        // grammar does not have.
+        assert!(falls_short(
+            notepad(),
+            "click Format, then scroll to the bottom"
+        ));
+        assert!(falls_short(
+            notepad(),
+            "click Format, then set the font size"
+        ));
+    }
+
+    #[test]
+    fn a_chain_the_grammar_can_carry_stays_with_the_grammar() {
+        assert!(!falls_short(
+            notepad(),
+            "type Hello from Howl into Text Editor, then click Format"
+        ));
+        assert!(!falls_short(
+            notepad(),
+            "type Hello from Howl, then open the Format menu and choose Font"
+        ));
+        // A click may open the dialog that holds the next clause's control.
+        let saving = fixture_snapshot(&[(1, Role::Button, "Save as"), (2, Role::Edit, "Notes")]);
+        assert!(!falls_short(
+            saving,
+            "click Save as, then type todo.txt into File name"
+        ));
+        assert!(!falls_short(
+            notepad(),
+            "type Hello from Howl, then open the Format menu, then choose Font"
+        ));
+        assert!(!falls_short(
+            notepad(),
+            "click Format, then click Word Wrap"
+        ));
+        // A scroll can bring the next control into view.
+        assert!(!falls_short(
+            notepad(),
+            "scroll down in Text Editor, then click Quarterly report"
+        ));
+        // On a tree that cannot be read yet, only a single clause is the grammar's.
+        let unread = Snapshot {
+            quality: TreeQuality::Unavailable,
+            ..notepad()
+        };
+        assert!(falls_short(
+            unread.clone(),
+            "type Hello from Howl, then click Word Wrap"
+        ));
+        assert!(!falls_short(unread, "click Save"));
+        // One clause is the grammar's to run and report.
+        assert!(!falls_short(notepad(), "select all the text and delete it"));
+        assert!(!falls_short(notepad(), "click Frobnicate"));
+    }
+
+    #[test]
+    fn a_clause_after_a_click_that_resolves_on_the_screen_stays_with_the_grammar() {
+        let editor = fixture_snapshot(&[
+            (1, Role::Button, "Save"),
+            (2, Role::Edit, "Text Editor"),
+            (3, Role::Button, "+"),
+        ]);
+        assert!(!falls_short(editor.clone(), "click Save, then click +"));
+        assert!(!falls_short(
+            editor,
+            "click Save, then ty hi into Text Editor"
+        ));
+        let calculator = fixture_snapshot(&[
+            (1, Role::Button, "7"),
+            (2, Role::Button, "+"),
+            (3, Role::Button, "3"),
+            (4, Role::Button, "="),
+        ]);
+        assert!(!falls_short(
+            calculator,
+            "click 7, then click +, then click 3, then click ="
+        ));
     }
 }
