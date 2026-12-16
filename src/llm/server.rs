@@ -7,16 +7,19 @@ use super::{
     memory::{Memory, check_memory, system_memory},
 };
 use crate::planner::{Model, ModelError, Prompt};
-use ring::rand::{SecureRandom, SystemRandom};
+use ring::{
+    digest::{SHA256, digest},
+    rand::{SecureRandom, SystemRandom},
+};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File},
     io::{self, BufRead, BufReader, Read},
     net::{Ipv4Addr, TcpListener},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 use ureq::Agent;
 
@@ -28,6 +31,13 @@ pub const API_KEY_ENV: &str = "LLAMA_API_KEY";
 const HEALTH_POLL: Duration = Duration::from_millis(100);
 const EXIT_GRACE: Duration = Duration::from_secs(1);
 const LOG_FILE: &str = "llama-server.log";
+/// How long the model, and the tray's voice recogniser, stay loaded after
+/// their last use.
+pub const IDLE_UNLOAD: Duration = Duration::from_secs(300);
+/// Where the server keeps the system prompt's state between starts, under
+/// the install root.
+const PROMPT_STATE_DIR: &str = "prompt-state";
+const PROMPT_STATE_EXT: &str = "bin";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalModelConfig {
@@ -77,7 +87,8 @@ pub type Launch = Box<dyn Fn(&Installed, &LocalModelConfig, Endpoint) -> Command
 pub type MemoryProbe = Box<dyn Fn() -> Option<Memory>>;
 
 /// The llama-server command line: loopback only, offline, one slot, no web
-/// UI, no thinking, and weights left unrepacked to save memory.
+/// UI, no thinking, and weights left unrepacked to save memory. The model
+/// unloads after [`IDLE_UNLOAD`] without requests and reloads on the next.
 pub fn llama_command(
     installed: &Installed,
     config: &LocalModelConfig,
@@ -95,6 +106,9 @@ pub fn llama_command(
         .args(["--cache-ram", "0"])
         .args(["--reasoning", "off"])
         .args(["--fit", "off"])
+        .args(["--sleep-idle-seconds", &IDLE_UNLOAD.as_secs().to_string()])
+        .arg("--slot-save-path")
+        .arg(prompt_state_dir(config))
         .args(["--no-repack", "--no-webui", "--offline"]);
     if let Some(dir) = installed.server.parent() {
         command.current_dir(dir);
@@ -110,9 +124,68 @@ struct Server {
     api_key: String,
     log: PathBuf,
     agent: Agent,
+    installed: Installed,
+    /// The saved state the slot holds, if it holds the system prompt's.
+    prompt_state: Option<String>,
 }
 
 impl Server {
+    /// Whether the server unloaded the model after [`IDLE_UNLOAD`]. The
+    /// question itself does not wake it.
+    fn sleeping(&self) -> bool {
+        self.agent
+            .get(format!("{}/props", self.base))
+            .header("Authorization", format!("Bearer {}", self.api_key))
+            .config()
+            .timeout_global(Some(Duration::from_secs(2)))
+            .build()
+            .call()
+            .ok()
+            .filter(|response| response.status().as_u16() == 200)
+            .and_then(|response| response.into_body().read_to_string().ok())
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|props| props.get("is_sleeping").and_then(Value::as_bool))
+            .unwrap_or(false)
+    }
+
+    fn post_ok(&self, path: &str, body: &Value) -> bool {
+        self.agent
+            .post(format!("{}{path}", self.base))
+            .header("Authorization", format!("Bearer {}", self.api_key))
+            .header("Content-Type", "application/json")
+            .send(body.to_string())
+            .is_ok_and(|response| response.status().as_u16() == 200)
+    }
+
+    /// Put the system prompt's state in the slot, so the first reply after a
+    /// start or an idle unload reads only the new part of its prompt. The
+    /// state is restored from disk when saved before; otherwise the system
+    /// prompt is read once on its own and its state saved. Any failure only
+    /// costs time: the reply then reads the whole prompt.
+    fn load_prompt_state(&mut self, dir: &Path, spec: &ModelSpec, prompt: &Prompt) {
+        let file = prompt_state_file(&self.installed, spec, &prompt.system);
+        let path = dir.join(&file);
+        let action = |name: &str| format!("/slots/0?action={name}");
+        let restored =
+            path.is_file() && self.post_ok(&action("restore"), &json!({ "filename": file }));
+        if !restored {
+            let _ = fs::remove_file(&path);
+            let system_only = Prompt {
+                system: prompt.system.clone(),
+                user: String::new(),
+                grammar: String::new(),
+            };
+            let mut body = request_body(1, &system_only);
+            body["stream"] = Value::Bool(false);
+            if self.post_ok("/v1/chat/completions", &body)
+                && self.post_ok(&action("save"), &json!({ "filename": file }))
+            {
+                remove_other_states(dir, &file);
+            }
+        }
+        self.prompt_state = Some(file);
+    }
+
     /// Why the process is gone, if it is.
     fn exited(&mut self) -> Option<String> {
         match self.child.try_wait() {
@@ -144,6 +217,49 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+fn prompt_state_dir(config: &LocalModelConfig) -> PathBuf {
+    config.install.root.join(PROMPT_STATE_DIR)
+}
+
+/// The file name of the system prompt's saved state. It changes when the
+/// runtime, the model file or the system prompt does, so a stale state is
+/// never restored.
+fn prompt_state_file(installed: &Installed, spec: &ModelSpec, system: &str) -> String {
+    let (size, modified) = fs::metadata(&installed.model).map_or((0, 0), |meta| {
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |since| since.as_nanos());
+        (meta.len(), modified)
+    });
+    let identity = format!(
+        "{}\n{}\n{size}\n{modified}\n{}\n{system}",
+        installed.server.display(),
+        installed.model.display(),
+        spec.sha256,
+    );
+    let hash: String = digest(&SHA256, identity.as_bytes()).as_ref()[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("{hash}.{PROMPT_STATE_EXT}")
+}
+
+/// Delete every saved prompt state in `dir` except `keep`.
+fn remove_other_states(dir: &Path, keep: &str) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for path in entries.flatten().map(|entry| entry.path()) {
+        let stale = path.extension().is_some_and(|ext| ext == PROMPT_STATE_EXT)
+            && path.file_name().is_some_and(|name| name != keep);
+        if stale {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
@@ -199,6 +315,15 @@ impl LocalModel {
         }
     }
 
+    /// Whether the next reply can start without loading the model first: the
+    /// server runs and has not unloaded the model after [`IDLE_UNLOAD`].
+    pub fn is_loaded(&mut self) -> bool {
+        match &mut self.server {
+            Some(server) => server.exited().is_none() && !server.sleeping(),
+            None => false,
+        }
+    }
+
     /// The server's process id while it runs.
     pub fn process_id(&self) -> Option<u32> {
         self.server.as_ref().map(|server| server.child.id())
@@ -218,6 +343,8 @@ impl LocalModel {
 
         let port = free_port().map_err(|err| LocalModelError::StartFailed(err.to_string()))?;
         let api_key = new_api_key()?;
+        fs::create_dir_all(prompt_state_dir(&self.config))
+            .map_err(|err| LocalModelError::Disk(err.to_string()))?;
         let log = self.config.install.root.join(LOG_FILE);
         let log_file = File::create(&log).map_err(|err| LocalModelError::Disk(err.to_string()))?;
         let log_err = log_file
@@ -258,6 +385,8 @@ impl LocalModel {
             api_key,
             log,
             agent,
+            installed,
+            prompt_state: None,
         };
         wait_healthy(&mut server, self.config.start_timeout)?;
         self.server = Some(server);
@@ -272,9 +401,16 @@ impl LocalModel {
     /// Send `prompt` with its grammar and stream the reply text.
     pub fn complete(&mut self, prompt: &Prompt) -> Result<ReplyStream<'_>, LocalModelError> {
         self.start()?;
-        let body = request_body(&self.config, prompt);
+        let body = request_body(self.config.max_reply_tokens, prompt);
         let timeout = self.config.reply_timeout;
+        let dir = prompt_state_dir(&self.config);
         let server = self.server.as_mut().expect("started");
+        if server.sleeping() {
+            server.prompt_state = None;
+        }
+        if server.prompt_state.is_none() {
+            server.load_prompt_state(&dir, &self.config.model, prompt);
+        }
         let sent = server
             .agent
             .post(format!("{}/v1/chat/completions", server.base))
@@ -439,7 +575,7 @@ fn server_message(text: &str) -> String {
         .collect()
 }
 
-fn request_body(config: &LocalModelConfig, prompt: &Prompt) -> Value {
+fn request_body(max_tokens: u32, prompt: &Prompt) -> Value {
     let mut body = json!({
         "messages": [
             {"role": "system", "content": prompt.system},
@@ -448,7 +584,7 @@ fn request_body(config: &LocalModelConfig, prompt: &Prompt) -> Value {
         "stream": true,
         "temperature": 0,
         "top_k": 1,
-        "max_tokens": config.max_reply_tokens,
+        "max_tokens": max_tokens,
         "cache_prompt": true,
         "chat_template_kwargs": {"enable_thinking": false},
     });
@@ -617,6 +753,11 @@ mod tests {
         assert_eq!(after("--port"), "4321");
         assert_eq!(after("--ctx-size"), "4096");
         assert_eq!(after("--model"), "/llm/models/Qwen3.5-4B-Q3_K_M.gguf");
+        assert_eq!(after("--sleep-idle-seconds"), "300");
+        assert_eq!(
+            PathBuf::from(after("--slot-save-path")),
+            PathBuf::from("/llm").join("prompt-state")
+        );
         for flag in ["--offline", "--no-repack", "--no-webui"] {
             assert!(args.iter().any(|arg| arg == flag), "{flag}");
         }
@@ -632,7 +773,7 @@ mod tests {
             user: "user".into(),
             grammar: "root ::= \"x\"".into(),
         };
-        let body = request_body(&config(), &prompt);
+        let body = request_body(config().max_reply_tokens, &prompt);
         assert_eq!(body["grammar"], "root ::= \"x\"");
         assert_eq!(body["stream"], true);
         assert_eq!(body["temperature"], 0);

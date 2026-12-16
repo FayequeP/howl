@@ -890,6 +890,7 @@ impl App {
             match update.kind {
                 UpdateKind::CaptureStarted => {
                     if self.voice_status.update(Event::CaptureStarted) {
+                        self.clear_hint();
                         self.render_voice_status();
                     }
                 }
@@ -909,8 +910,10 @@ impl App {
                     }
                 }
                 UpdateKind::Wolf(wolf, text) => {
-                    if self.voice_status == Status::Working {
-                        unsafe { set_text(self.result, &text) };
+                    if matches!(self.voice_status, Status::Starting | Status::Working) {
+                        if self.voice_status == Status::Working {
+                            unsafe { set_text(self.result, &text) };
+                        }
                         self.voice_hint_detail = Some(text);
                         self.hint_target = None;
                         self.wolf = Some(wolf);
@@ -1013,14 +1016,7 @@ impl App {
     fn answer_step(&mut self, ask: planner::Ask) {
         self.voice_hint_detail = Some("Waiting for your answer".into());
         self.render_voice_status();
-        let answer = unsafe {
-            safety::confirm_in_task(
-                self.command,
-                &ask.question,
-                CONFIRM_TIMEOUT,
-                &self.controls.pause,
-            )
-        };
+        let answer = unsafe { safety::confirm_timed(self.command, &ask.question, CONFIRM_TIMEOUT) };
         ask.answer(answer == Answer::Approved);
     }
 
@@ -1124,14 +1120,8 @@ impl App {
         ));
         self.hint_target = None;
         self.render_voice_status();
-        let answer = unsafe {
-            safety::confirm_in_task(
-                self.command,
-                &question.question(),
-                CONFIRM_TIMEOUT,
-                &self.controls.pause,
-            )
-        };
+        let answer =
+            unsafe { safety::confirm_timed(self.command, &question.question(), CONFIRM_TIMEOUT) };
         self.controls
             .log
             .record(question.entry(answer, CONFIRM_TIMEOUT.as_secs()));

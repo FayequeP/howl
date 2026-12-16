@@ -1,5 +1,6 @@
 use howlpc::planner::{
-    ActState, Approval, Boundaries, Clock, Impact, Inbox, Limits, Outcome, StepState, Stuck, Task,
+    ActState, Action, Approval, Boundaries, Clock, Evidence, Impact, Inbox, Limits, Observer,
+    Outcome, Snapshot, StepState, Stuck, Task,
     fakes::{FakeClock, FakeScreen, ScriptedApprover, ScriptedInbox, ScriptedModel, Trace, trace},
     grammar::GRAMMAR,
     reply::parse_line,
@@ -114,7 +115,7 @@ fn a_multi_step_form_fill_runs_to_done() {
             .iter()
             .all(|step| step.state == StepState::Done)
     );
-    assert!(rig.prompt(1).contains("14|edit|First name||yes"));
+    assert!(rig.prompt(1).contains("14|edit|First name\n"));
     assert!(
         rig.prompt(1)
             .ends_with("Plan: empty\nNext ids: step 1, act 1")
@@ -182,8 +183,8 @@ fn a_correction_mid_task_changes_queued_steps_and_keeps_done_ones() {
     assert!(
         second.contains("Instruction 2 (later): Actually, use the other address: 5 New Street")
     );
-    assert!(second.contains("step 1 done: First name is Priya"));
-    assert!(second.contains("step 2 done: Last name is Sharma"));
+    assert!(second.contains("step 1 done (First name is \"Priya\"): First name is Priya"));
+    assert!(second.contains("step 2 done (Last name is \"Sharma\"): Last name is Sharma"));
     assert!(second.contains("step 3 queued (act 3 to play): Address is 12 Old Road"));
     assert_eq!(task.queue().act(3).unwrap().state, ActState::Dropped);
 }
@@ -440,6 +441,98 @@ fn a_malformed_reply_gets_one_specific_error_and_the_next_reply_recovers() {
         r#"Last reply: Line 2 was rejected: "do" must be one of click, type, toggle, select, press, scroll, open. Lines before it were kept; nothing after it was read. Reply again from that line."#
     ));
     assert!(second.contains("step 1 queued, no actions yet: First name is Priya"));
+}
+
+#[test]
+fn a_step_whose_action_was_rejected_can_get_its_action_in_the_next_reply() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"First name is Priya"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":14,"text":" "}"#,
+            ])
+            .lines(&[
+                r#"{"act":1,"step":1,"do":"type","control":14,"text":"Priya"}"#,
+                r#"{"done":"Filled in the first name."}"#,
+            ])
+    });
+    let mut task = task("Put Priya in the first name");
+
+    assert_eq!(
+        rig.run(&mut task),
+        Outcome::Done("Filled in the first name.".into())
+    );
+    assert!(rig.prompt(2).contains(
+        "Step 1 has no action yet. Start your reply with an action for step 1, or cancel it."
+    ));
+    let grammar = &rig.model.prompts[1].grammar;
+    assert!(
+        grammar
+            .starts_with(r#"root ::= "{\"cancel\":1}" (nl (p0 | end))? nl? | retry nl? | ask nl?"#),
+        "{grammar}"
+    );
+    assert!(
+        grammar.contains(
+            r#"retry ::= ("{\"step\":1,\"goal\":" text "}" nl)? "{\"act\":1,\"step\":1,\"do\":""#
+        ),
+        "{grammar}"
+    );
+}
+
+#[test]
+fn a_reply_cut_off_after_a_verified_action_can_finish_with_a_plain_done() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"First name is Priya"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":14,"text":"Priya"}"#,
+                r#"{"done":"Fil"#,
+            ])
+            .lines(&[r#"{"done":"Filled in the first name."}"#])
+    });
+    let mut task = task("Put Priya in the first name");
+
+    assert_eq!(
+        rig.run(&mut task),
+        Outcome::Done("Filled in the first name.".into())
+    );
+    assert_eq!(rig.executed().len(), 1);
+    assert!(
+        !rig.prompt(2).contains("has no action yet"),
+        "{}",
+        rig.prompt(2)
+    );
+    let grammar = &rig.model.prompts[1].grammar;
+    assert!(
+        grammar.starts_with("root ::= (cancel nl){0,3} (p0 | end) nl?"),
+        "{grammar}"
+    );
+}
+
+#[test]
+fn a_long_plan_of_one_action_per_reply_can_finish() {
+    let mut rig = Rig::new(|model| {
+        let mut model = model;
+        for id in 1..=9u32 {
+            let step = format!(r#"{{"step":{id},"goal":"Option {id} is on"}}"#);
+            let act = format!(r#"{{"act":{id},"step":{id},"do":"toggle","control":{id}}}"#);
+            model = model.lines(&[step.as_str(), act.as_str()]);
+        }
+        model.lines(&[r#"{"done":"Turned on all nine options."}"#])
+    });
+    let names: Vec<String> = (1..=9).map(|id| format!("Option {id}")).collect();
+    let rows: Vec<(u32, &str, &str)> = (1..=9u32)
+        .map(|id| (id, "checkbox", names[id as usize - 1].as_str()))
+        .collect();
+    rig.screen = FakeScreen::new(&rig.trace, "Settings", &rows);
+    let mut task = task("Turn on all nine options");
+
+    assert_eq!(
+        rig.run(&mut task),
+        Outcome::Done("Turned on all nine options.".into())
+    );
+    assert_eq!(rig.executed().len(), 9);
+    assert_eq!(task.turns(), 10);
 }
 
 #[test]
@@ -791,7 +884,10 @@ fn each_prompt_carries_the_grammar_for_its_table() {
         grammar.contains(r#"control ::= "14" | "15" | "16" | "17" | "20" | "21""#),
         "{grammar}"
     );
-    assert!(grammar.starts_with("root    ::= (body nl)* (body | end | step nl end) nl?"));
+    assert!(grammar.starts_with("root ::= (cancel nl){0,3} (p0 | end) nl?\n"));
+    assert!(
+        grammar.contains(r#"p0 ::= "{\"step\":1,\"goal\":" text "}" nl "{\"act\":1,\"step\":1,"#)
+    );
 }
 
 #[test]
@@ -871,4 +967,164 @@ fn a_stop_before_the_first_reply_asks_no_model() {
     assert_eq!(rig.run(&mut task("Fill this form")), Outcome::Stopped);
     assert!(rig.model.prompts.is_empty());
     assert!(rig.executed().is_empty());
+}
+
+/// The screen read under another window's title until the first `reads` reads are
+/// spent, as when the dialog a prompt showed closes before its key press runs.
+struct Retitled {
+    screen: FakeScreen,
+    title: &'static str,
+    reads: usize,
+}
+
+impl Observer for Retitled {
+    fn snapshot(&mut self) -> Snapshot {
+        let mut snapshot = self.screen.snapshot();
+        if self.reads > 0 {
+            self.reads -= 1;
+            snapshot.window = self.title.into();
+        }
+        snapshot
+    }
+
+    fn evidence(&mut self, action: &Action, before: &Snapshot) -> Evidence {
+        self.screen.evidence(action, before)
+    }
+}
+
+/// A window that is replaced by another with the same title once the trace holds a
+/// line starting with `after`.
+struct Reopened {
+    screen: FakeScreen,
+    trace: Trace,
+    after: &'static str,
+}
+
+impl Observer for Reopened {
+    fn snapshot(&mut self) -> Snapshot {
+        let replaced = self
+            .trace
+            .borrow()
+            .iter()
+            .any(|line| line.starts_with(self.after));
+        Snapshot {
+            window_id: Some(if replaced { 2 } else { 1 }),
+            ..self.screen.snapshot()
+        }
+    }
+
+    fn evidence(&mut self, action: &Action, before: &Snapshot) -> Evidence {
+        self.screen.evidence(action, before)
+    }
+}
+
+#[test]
+fn a_held_key_press_does_not_run_in_another_window_with_the_same_title() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"The name is filled in"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":14,"text":"Asha"}"#,
+                r#"{"step":2,"goal":"The name is selected"}"#,
+                r#"{"act":2,"step":2,"do":"press","keys":"ctrl+a"}"#,
+            ])
+            .lines(&[r#"{"cancel":1}"#])
+            .lines(&[r#"{"cancel":2}"#, r#"{"done":"Nothing left to do."}"#])
+    });
+    rig.screen = rig.screen.clone().ignore(14);
+    let mut task = task("select the name");
+    let mut executor = rig.screen.clone();
+    let mut observer = Reopened {
+        screen: rig.screen.clone(),
+        trace: rig.trace.clone(),
+        after: "exec act 1:",
+    };
+    let clock: &dyn Clock = &rig.clock;
+    let outcome = task.run(&mut Boundaries {
+        model: &mut rig.model,
+        executor: &mut executor,
+        observer: &mut observer,
+        approver: &mut rig.approver,
+        inbox: rig.inbox.as_mut(),
+        clock,
+    });
+
+    assert_eq!(outcome, Outcome::Done("Nothing left to do.".into()));
+    assert_eq!(rig.executed().len(), 1, "{:?}", rig.executed());
+    assert!(matches!(
+        task.queue().act(2).map(|act| &act.state),
+        Some(ActState::Failed(problem)) if problem.contains("not the one this key press was planned for")
+    ));
+}
+
+#[test]
+fn an_approved_key_press_does_not_run_in_another_window_with_the_same_title() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"The message is deleted"}"#,
+                r#"{"act":1,"step":1,"do":"press","keys":"ctrl+d"}"#,
+            ])
+            .lines(&[r#"{"cancel":1}"#, r#"{"done":"Nothing left to do."}"#])
+    });
+    let mut task = task("delete the message");
+    let mut executor = rig.screen.clone();
+    let mut observer = Reopened {
+        screen: rig.screen.clone(),
+        trace: rig.trace.clone(),
+        after: "approval act 1",
+    };
+    let clock: &dyn Clock = &rig.clock;
+    let outcome = task.run(&mut Boundaries {
+        model: &mut rig.model,
+        executor: &mut executor,
+        observer: &mut observer,
+        approver: &mut rig.approver,
+        inbox: rig.inbox.as_mut(),
+        clock,
+    });
+
+    assert_eq!(outcome, Outcome::Done("Nothing left to do.".into()));
+    assert_eq!(rig.approver.requests.len(), 1);
+    assert!(rig.executed().is_empty(), "{:?}", rig.executed());
+    assert!(matches!(
+        task.queue().act(1).map(|act| &act.state),
+        Some(ActState::Failed(problem)) if problem.contains("while waiting for approval")
+    ));
+}
+
+#[test]
+fn a_key_press_planned_for_a_dialog_does_not_run_after_the_dialog_closed() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"The size field is selected"}"#,
+                r#"{"act":1,"step":1,"do":"press","keys":"ctrl+a"}"#,
+            ])
+            .lines(&[r#"{"cancel":1}"#, r#"{"done":"Nothing left to do."}"#])
+    });
+    let mut task = task("select the size");
+    let mut executor = rig.screen.clone();
+    let mut observer = Retitled {
+        screen: rig.screen.clone(),
+        title: "Font",
+        reads: 1,
+    };
+    let clock: &dyn Clock = &rig.clock;
+    let outcome = task.run(&mut Boundaries {
+        model: &mut rig.model,
+        executor: &mut executor,
+        observer: &mut observer,
+        approver: &mut rig.approver,
+        inbox: rig.inbox.as_mut(),
+        clock,
+    });
+
+    assert_eq!(outcome, Outcome::Done("Nothing left to do.".into()));
+    assert!(rig.prompt(1).contains("Window: Font"));
+    assert!(rig.executed().is_empty(), "{:?}", rig.executed());
+    assert!(matches!(
+        task.queue().act(1).map(|act| &act.state),
+        Some(ActState::Failed(problem)) if problem.contains("not the one this key press was planned for")
+    ));
 }

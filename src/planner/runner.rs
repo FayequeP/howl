@@ -1,9 +1,10 @@
 use super::{
-    action::{ActId, StepId},
+    action::{ActId, ControlId, Op, StepId},
     boundary::{
         Approval, Approver, Boundaries, Clock, Evidence, Execution, Executor, Inbox, ModelError,
         Observer, Snapshot,
     },
+    grammar::Blocked,
     prompt::{self, TurnInput},
     queue::{ActState, Next, StepQueue, StepState},
     reply::{LineError, Record, ReplyParser},
@@ -13,7 +14,10 @@ use std::{collections::HashMap, fmt, time::Duration};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
-    /// Model replies per instruction, retries after an error included.
+    /// Model replies in a row, per instruction, after which no new action was
+    /// confirmed, retries after an error included. A reply that gets an action done
+    /// starts the count again, so a long plan of one action per reply can finish;
+    /// the step, action and time limits still bound it.
     pub max_turns: u32,
     pub max_steps: usize,
     /// Actions tried per instruction.
@@ -50,9 +54,10 @@ pub enum Stuck {
 impl fmt::Display for Stuck {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Stuck::TurnLimit(turns) => {
-                write!(f, "The task is not finished after {turns} model replies.")
-            }
+            Stuck::TurnLimit(turns) => write!(
+                f,
+                "The task is not finished: {turns} model replies in a row got no step done."
+            ),
             Stuck::StepLimit(steps) => write!(f, "The plan grew past {steps} steps."),
             Stuck::ActionLimit(actions) => {
                 write!(f, "The task is not finished after {actions} actions.")
@@ -118,6 +123,10 @@ pub struct Task {
     queue: StepQueue,
     limits: Limits,
     turns: u32,
+    /// Replies in a row after which no new action was confirmed.
+    stalled: u32,
+    /// Confirmed actions when the latest reply was asked for.
+    confirmed: usize,
     actions: usize,
     /// Steps added since the latest instruction.
     new_steps: usize,
@@ -131,6 +140,11 @@ pub struct Task {
     hold: bool,
     /// A model reply is being read, so more steps may still be added.
     writing: bool,
+    /// The control ids of the table the last prompt showed.
+    shown: Option<Vec<ControlId>>,
+    /// The window each key press without a control was planned in. A key press goes
+    /// wherever the focus is, so it runs only in that window.
+    planned_in: HashMap<ActId, (Option<u64>, String)>,
 }
 
 impl Task {
@@ -140,6 +154,8 @@ impl Task {
             queue: StepQueue::default(),
             limits,
             turns: 0,
+            stalled: 0,
+            confirmed: 0,
             actions: 0,
             new_steps: 0,
             invalid_in_row: 0,
@@ -148,6 +164,8 @@ impl Task {
             started: None,
             hold: false,
             writing: false,
+            shown: None,
+            planned_in: HashMap::new(),
         }
     }
 
@@ -176,6 +194,7 @@ impl Task {
         self.instructions.push(text);
         self.hold = true;
         self.turns = 0;
+        self.stalled = 0;
         self.actions = 0;
         self.new_steps = 0;
         self.invalid_in_row = 0;
@@ -201,8 +220,20 @@ impl Task {
         };
         loop {
             self.writing = false;
-            if self.turns >= self.limits.max_turns {
-                return Outcome::Stuck(Stuck::TurnLimit(self.turns));
+            let confirmed = self
+                .queue
+                .acts()
+                .iter()
+                .filter(|act| matches!(act.state, ActState::Verified(_)))
+                .count();
+            if self.turns == 0 || confirmed > self.confirmed {
+                self.stalled = 0;
+            } else {
+                self.stalled += 1;
+            }
+            self.confirmed = confirmed;
+            if self.stalled >= self.limits.max_turns {
+                return Outcome::Stuck(Stuck::TurnLimit(self.stalled));
             }
             if hands.inbox.stopped() {
                 return Outcome::Stopped;
@@ -215,13 +246,43 @@ impl Task {
             }
             let table = hands.observer.snapshot();
             let plan = self.queue.summary();
+            let ids: Vec<ControlId> = table.controls.iter().map(|control| control.id).collect();
+            let new_controls: Vec<ControlId> = match &self.shown {
+                Some(shown) => ids
+                    .iter()
+                    .copied()
+                    .filter(|id| !shown.contains(id))
+                    .collect(),
+                None => Vec::new(),
+            };
+            self.shown = Some(ids);
+            let blocked = match self.queue.next() {
+                Next::Held(step) => Some(Blocked::Held(step)),
+                Next::Waiting(step) if self.queue.step(step).is_some_and(|s| s.acts.is_empty()) => {
+                    Some(Blocked::Empty(step))
+                }
+                Next::Waiting(_) | Next::Run(_) | Next::Idle => None,
+            };
+            let retry_without_keys = match blocked {
+                Some(Blocked::Held(step)) => {
+                    self.queue.step(step).and_then(|s| s.acts.last().copied())
+                }
+                _ => None,
+            }
+            .and_then(|act| self.queue.act(act))
+            .is_some_and(|act| {
+                act.state == ActState::Unverified && matches!(act.action.op, Op::Press { .. })
+            });
             let prompt = prompt::build(&TurnInput {
                 instructions: &self.instructions,
                 snapshot: &table,
+                new_controls: &new_controls,
                 plan: &plan,
                 feedback: self.feedback.as_deref(),
                 next_step: self.queue.next_step_id(),
                 next_act: self.queue.next_act_id(),
+                blocked,
+                retry_without_keys,
             });
             self.feedback = None;
             self.turns += 1;
@@ -265,6 +326,12 @@ impl Task {
                             }
                             if new_step {
                                 self.new_steps += 1;
+                            }
+                            if let Record::Act(action) = &record
+                                && matches!(action.op, Op::Press { control: None, .. })
+                            {
+                                self.planned_in
+                                    .insert(action.id, (table.window_id, table.window.clone()));
                             }
                         }
                     }
@@ -383,6 +450,20 @@ impl Task {
             self.queue.record(act, ActState::Failed(problem));
             return Ok(());
         }
+        if self
+            .planned_in
+            .get(&act)
+            .is_some_and(|planned| !same_window(planned, &before))
+        {
+            self.queue.record(
+                act,
+                ActState::Failed(format!(
+                    "the window is now \"{}\", not the one this key press was planned for",
+                    before.window
+                )),
+            );
+            return Ok(());
+        }
 
         let attempt = (action.op.signature(), before.fingerprint());
         if self.attempts.get(&attempt).copied().unwrap_or_default() >= self.limits.max_repeats {
@@ -400,6 +481,10 @@ impl Task {
             let now = hands.observer.snapshot();
             if safety::describe(&action, &now) != request.description
                 || unusable_target(&action.op.control(), &now).is_some()
+                || self
+                    .planned_in
+                    .get(&act)
+                    .is_some_and(|planned| !same_window(planned, &now))
             {
                 self.queue.record(
                     act,
@@ -450,5 +535,14 @@ fn unusable_target(control: &Option<u32>, snapshot: &Snapshot) -> Option<String>
         None => Some(format!("control {id} is no longer on screen")),
         Some(row) if !row.enabled => Some(format!("control {id} is disabled")),
         Some(_) => None,
+    }
+}
+
+/// Whether `now` is the window a key press was planned in: the same window handle
+/// when both are known, else the same title.
+fn same_window((id, title): &(Option<u64>, String), now: &Snapshot) -> bool {
+    match (id, now.window_id) {
+        (Some(id), Some(now_id)) => *id == now_id,
+        _ => *title == now.window,
     }
 }
