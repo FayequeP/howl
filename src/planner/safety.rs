@@ -48,6 +48,8 @@ pub struct ApprovalRequest {
     pub description: String,
     /// The model's own question, shown as a note. Untrusted.
     pub model_note: Option<String>,
+    /// The action asked about, so a record of the answer can leave out text it types.
+    pub op: Op,
 }
 
 const INSTALL: &[&str] = &[
@@ -453,6 +455,7 @@ pub fn approval_for(action: &Action, snapshot: &Snapshot) -> Option<ApprovalRequ
         impact,
         description: describe(action, snapshot),
         model_note: action.confirm.clone(),
+        op: action.op.clone(),
     })
 }
 

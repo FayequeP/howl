@@ -118,11 +118,6 @@ impl Entry {
 
     /// The user's answer to a confirmation box.
     pub fn answer(detail: &ConfirmationDetail, answer: Answer, limit_seconds: u64) -> Self {
-        let approval = match answer {
-            Answer::Approved => "approved by you".to_string(),
-            Answer::Declined => "declined by you".to_string(),
-            Answer::TimedOut => format!("no answer in {limit_seconds} s, counted as no"),
-        };
         let (control, action) = match &detail.gesture {
             Some(approval) => (
                 format!(
@@ -133,9 +128,27 @@ impl Entry {
             ),
             None => (detail.target.clone(), action_text(&detail.operation)),
         };
+        Self::answered(
+            instruction_text(&detail.clause, Some(&detail.operation)),
+            control,
+            action,
+            answer,
+            limit_seconds,
+        )
+    }
+
+    /// The user's answer to a question about one step of a multi-step task.
+    /// `instruction`, `control` and `action` must already hold no typed text.
+    pub fn answered(
+        instruction: String,
+        control: String,
+        action: String,
+        answer: Answer,
+        limit_seconds: u64,
+    ) -> Self {
         Self {
             at: SystemTime::now(),
-            instruction: instruction_text(&detail.clause, Some(&detail.operation)),
+            instruction,
             control,
             action,
             result: match answer {
@@ -143,7 +156,36 @@ impl Entry {
                 Answer::Declined | Answer::TimedOut => "canceled, nothing was run",
             }
             .to_string(),
-            approval,
+            approval: match answer {
+                Answer::Approved => "approved by you".to_string(),
+                Answer::Declined => "declined by you".to_string(),
+                Answer::TimedOut => format!("no answer in {limit_seconds} s, counted as no"),
+            },
+        }
+    }
+
+    /// A step of a multi-step task that ran outside the instruction loop, such as a key
+    /// press or opening an app. `instruction`, `control` and `action` must already hold
+    /// no typed text.
+    pub fn window_step(
+        instruction: String,
+        control: String,
+        action: String,
+        outcome: StepOutcome,
+        approved: bool,
+    ) -> Self {
+        Self {
+            at: SystemTime::now(),
+            instruction,
+            control,
+            action,
+            result: outcome_text(outcome).to_string(),
+            approval: if approved {
+                "approved by you"
+            } else {
+                "not needed"
+            }
+            .to_string(),
         }
     }
 

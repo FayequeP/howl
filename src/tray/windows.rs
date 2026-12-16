@@ -1014,7 +1014,7 @@ impl App {
         self.voice_hint_detail = Some("Waiting for your answer".into());
         self.render_voice_status();
         let answer = unsafe { safety::confirm_timed(self.command, &ask.question, CONFIRM_TIMEOUT) };
-        ask.answer(answer == Answer::Approved);
+        ask.answer(answer);
     }
 
     fn schedule_hide(&mut self, seconds: u64) {

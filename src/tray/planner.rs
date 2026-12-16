@@ -4,10 +4,14 @@
 //! verification as a typed command. The planner's trusted safety decides what asks;
 //! a model can add a question but never remove one.
 
-use crate::shell::{self, Presenter, Preview, StepResult};
+use crate::{
+    activity_log::{self, Answer, Entry},
+    safety_controls::CONFIRM_TIMEOUT,
+    shell::{self, Presenter, Preview, StepResult},
+};
 use howlpc::{
     actions::{
-        contract::{Action as UiAction, Operation, Route},
+        contract::{Action as UiAction, ActionError, Operation, Route},
         desktop::Chord,
     },
     brain::models::{ModelFailure, ModelSettings},
@@ -173,9 +177,15 @@ impl Question {
 
 /// The user's side of a task.
 pub struct People<'a> {
+    /// Shows each action first. Its step hook writes each step the instruction loop
+    /// ran to the activity log, as for a single command.
     pub presenter: &'a mut dyn Presenter,
-    /// Ask a yes/no question; `true` only when the user said yes.
-    pub ask: &'a mut dyn FnMut(&Question) -> bool,
+    /// Ask a yes/no question. `None` when no answer came back, because the user stopped
+    /// the task or the question could not be shown; it counts as no and is not logged.
+    pub ask: &'a mut dyn FnMut(&Question) -> Option<Answer>,
+    /// Writes an activity-log entry the step hook does not: each answer to a question,
+    /// and each key press or app launch.
+    pub log: &'a dyn Fn(Entry),
     pub stopped: &'a dyn Fn() -> bool,
 }
 
@@ -183,6 +193,8 @@ pub struct People<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Halt {
     Declined(String),
+    /// Nobody answered the question about this step in time.
+    NoAnswer(String),
     Blocked(String),
     Password,
 }
@@ -266,6 +278,33 @@ fn planner_impact(impact: ProductImpact) -> Impact {
     }
 }
 
+/// The instruction loop's operation for a control action; `None` for a key press or
+/// opening an app, which run outside the loop.
+fn loop_operation(op: &Op) -> Option<Operation> {
+    match op {
+        Op::Click { .. } => Some(Operation::Invoke),
+        Op::Type { text, .. } => Some(Operation::SetValue(text.clone())),
+        Op::Toggle { .. } => Some(Operation::Toggle),
+        Op::Scroll { lines, .. } => Some(Operation::Scroll { lines: *lines }),
+        Op::Select { .. } => Some(Operation::Select),
+        Op::Open { .. } | Op::Press { .. } => None,
+    }
+}
+
+/// The activity log's instruction and action for `op`, described by Howl as
+/// `description`, with any text it types left out.
+fn log_words(description: &str, op: &Op) -> (String, String) {
+    match (op, loop_operation(op)) {
+        (_, Some(operation)) => (
+            activity_log::instruction_text(description, Some(&operation)),
+            activity_log::action_text(&operation),
+        ),
+        (Op::Press { keys, .. }, None) => (description.to_owned(), format!("press {keys}")),
+        (Op::Open { app }, None) => (description.to_owned(), format!("open {app}")),
+        (_, None) => (description.to_owned(), op.verb().to_owned()),
+    }
+}
+
 /// The latest table the planner was given and the loop's snapshot it was read from.
 #[derive(Clone)]
 struct Read {
@@ -292,6 +331,32 @@ struct State<'d, 'p> {
 impl State<'_, '_> {
     fn stopped(&self) -> bool {
         (self.people.stopped)()
+    }
+
+    /// The name of the control `op` acts on in the latest read, or "-".
+    fn control_name(&self, op: &Op) -> String {
+        op.control()
+            .zip(self.last.as_ref())
+            .and_then(|(id, read)| {
+                let reference = read.refs.get(&id)?;
+                read.snapshot
+                    .elements
+                    .iter()
+                    .find(|element| element.reference == *reference)
+            })
+            .map_or_else(|| "-".to_owned(), |element| element.name.clone())
+    }
+
+    /// Write the user's answer about `op` to the activity log.
+    fn log_answer(&self, description: &str, op: &Op, answer: Answer) {
+        let (instruction, action) = log_words(description, op);
+        (self.people.log)(Entry::answered(
+            instruction,
+            self.control_name(op),
+            action,
+            answer,
+            CONFIRM_TIMEOUT.as_secs(),
+        ));
     }
 
     fn snapshot(&mut self) -> Table {
@@ -343,51 +408,97 @@ impl State<'_, '_> {
             return Execution::Failed(STOPPED_BY_USER.into());
         }
         match &action.op {
+            Op::Open { .. } | Op::Press { .. } => {
+                let (execution, ran) = self.run_on_desk(&action.op);
+                if let Some(outcome) = ran {
+                    let (instruction, words) =
+                        log_words(&safety::describe(action, table), &action.op);
+                    (self.people.log)(Entry::window_step(
+                        instruction,
+                        self.control_name(&action.op),
+                        words,
+                        outcome,
+                        approved.is_some(),
+                    ));
+                }
+                execution
+            }
+            _ => self.run_in_loop(action, table, approved),
+        }
+    }
+
+    /// Open an app or press keys, outside the instruction loop. Also returns how the
+    /// action ended once it was shown, for the activity log; `None` when it was refused
+    /// before then.
+    fn run_on_desk(&mut self, op: &Op) -> (Execution, Option<StepOutcome>) {
+        let stopped = || {
+            (
+                Execution::Failed(STOPPED_BY_USER.into()),
+                Some(StepOutcome::Stopped),
+            )
+        };
+        let seen = |seen: bool| {
+            StepOutcome::Completed(if seen {
+                Verification::Verified
+            } else {
+                Verification::Unknown
+            })
+        };
+        let failed = |problem| {
+            (
+                Execution::Failed(problem),
+                Some(StepOutcome::ActionFailed(ActionError::Unavailable)),
+            )
+        };
+        match op {
             Op::Open { app } => {
                 if !self.show(format!("Opening \"{}\"", shell::brief(app, 28))) {
-                    return Execution::Failed(STOPPED_BY_USER.into());
+                    return stopped();
                 }
                 match self.desk.open(app) {
-                    Ok(seen) => {
-                        self.seen = seen.then(|| format!("{app} is open"));
-                        Execution::Performed
+                    Ok(opened) => {
+                        self.seen = opened.then(|| format!("{app} is open"));
+                        (Execution::Performed, Some(seen(opened)))
                     }
-                    Err(problem) => Execution::Failed(problem),
+                    Err(problem) => failed(problem),
                 }
             }
             Op::Press {
                 control: Some(_), ..
-            } => Execution::Failed(
+            } => (Execution::Failed(
                 "Howl cannot aim a key press at one control yet; click or type into it, or press keys without a control".into(),
-            ),
+            ), None),
             Op::Press {
                 control: None,
                 keys,
             } => {
                 let Ok(chord) = keys.parse::<Chord>() else {
-                    return Execution::Failed(format!("Howl cannot press {keys}"));
+                    return (Execution::Failed(format!("Howl cannot press {keys}")), None);
                 };
                 let focused = self.desk.focused_is_password();
                 if secret_field::check_chord_into_focus(&chord, focused).is_err() {
                     self.halt = Some(Halt::Password);
-                    return Execution::Failed(secret_field::PASSWORD_REFUSAL.into());
+                    return (Execution::Failed(secret_field::PASSWORD_REFUSAL.into()), None);
                 }
                 if !self.show(format!("Pressing {keys}")) {
-                    return Execution::Failed(STOPPED_BY_USER.into());
+                    return stopped();
                 }
                 match self.desk.press(&chord) {
-                    Ok(seen) => {
-                        self.seen = seen.then(|| format!("{keys} changed the window"));
-                        Execution::Performed
+                    Ok(changed) => {
+                        self.seen = changed.then(|| format!("{keys} changed the window"));
+                        (Execution::Performed, Some(seen(changed)))
                     }
                     Err(PressRefused::Password) => {
                         self.halt = Some(Halt::Password);
-                        Execution::Failed(secret_field::PASSWORD_REFUSAL.into())
+                        (
+                            Execution::Failed(secret_field::PASSWORD_REFUSAL.into()),
+                            Some(StepOutcome::Blocked),
+                        )
                     }
-                    Err(PressRefused::Other(problem)) => Execution::Failed(problem),
+                    Err(PressRefused::Other(problem)) => failed(problem),
                 }
             }
-            _ => self.run_in_loop(action, table, approved),
+            _ => (Execution::Failed("not a window action".into()), None),
         }
     }
 
@@ -412,23 +523,16 @@ impl State<'_, '_> {
         let Some(&target) = read.refs.get(&control) else {
             return Execution::Failed(format!("control {control} is no longer on screen"));
         };
-        let (target, operation) = match &action.op {
-            Op::Click { .. } => (target, Operation::Invoke),
-            Op::Type { text, .. } => (target, Operation::SetValue(text.clone())),
-            Op::Toggle { .. } => (target, Operation::Toggle),
-            Op::Scroll { lines, .. } => (target, Operation::Scroll { lines: *lines }),
-            Op::Select { option, .. } => {
-                let named = table.control(control).map(|row| row.name.trim());
-                if !named.is_some_and(|name| name.eq_ignore_ascii_case(option.trim())) {
-                    return Execution::Failed(format!(
-                        "select acts only on the list item itself: open the list, then select the control named \"{option}\""
-                    ));
-                }
-                (target, Operation::Select)
+        if let Op::Select { option, .. } = &action.op {
+            let named = table.control(control).map(|row| row.name.trim());
+            if !named.is_some_and(|name| name.eq_ignore_ascii_case(option.trim())) {
+                return Execution::Failed(format!(
+                    "select acts only on the list item itself: open the list, then select the control named \"{option}\""
+                ));
             }
-            Op::Open { .. } | Op::Press { .. } => {
-                return Execution::Failed("not a control action".into());
-            }
+        }
+        let Some(operation) = loop_operation(&action.op) else {
+            return Execution::Failed("not a control action".into());
         };
         if secret_field::check_secret_field(self.desk.is_password(target), &operation).is_err() {
             self.halt = Some(Halt::Password);
@@ -451,7 +555,7 @@ impl State<'_, '_> {
             approved,
             description: safety::describe(action, table),
             model_note: action.confirm.clone(),
-            declined: false,
+            halt: None,
         };
         let report = InstructionLoop {
             scope: desk.scope(),
@@ -468,8 +572,16 @@ impl State<'_, '_> {
             read.snapshot,
             Step::new(move |_: &Snapshot| Resolved::Proposal(proposal.clone())),
         );
-        if operator.declined {
-            self.halt = Some(Halt::Declined(operator.description));
+        // A step that waited for an approval it did not get never ran: the answer's own
+        // entry records it, or the stop's.
+        if !matches!(report.outcome, StepOutcome::NeedsConfirmation(_)) {
+            operator
+                .people
+                .presenter
+                .step_done(&operator.description, &report);
+        }
+        if let Some(halt) = operator.halt {
+            self.halt = Some(halt);
         }
         self.outcome(report)
     }
@@ -516,7 +628,8 @@ struct TaskOperator<'a, 'p> {
     approved: Option<Impact>,
     description: String,
     model_note: Option<String>,
-    declined: bool,
+    /// Why the task stops after the user did not say yes.
+    halt: Option<Halt>,
 }
 
 impl Operator for TaskOperator<'_, '_> {
@@ -528,13 +641,26 @@ impl Operator for TaskOperator<'_, '_> {
         if (self.people.stopped)() {
             return false;
         }
-        let yes = (self.people.ask)(&Question {
+        let answer = (self.people.ask)(&Question {
             description: self.description.clone(),
             reason: impact.reason(),
             model_note: self.model_note.clone(),
         });
-        self.declined = !yes;
-        yes
+        if let Some(answer) = answer {
+            (self.people.log)(Entry::answered(
+                activity_log::instruction_text(&self.description, Some(planned.operation)),
+                planned.target.name.clone(),
+                activity_log::action_text(planned.operation),
+                answer,
+                CONFIRM_TIMEOUT.as_secs(),
+            ));
+        }
+        self.halt = match answer {
+            Some(Answer::Approved) => None,
+            Some(Answer::TimedOut) => Some(Halt::NoAnswer(self.description.clone())),
+            Some(Answer::Declined) | None => Some(Halt::Declined(self.description.clone())),
+        };
+        answer == Some(Answer::Approved)
     }
 
     fn about_to_act(&mut self, planned: &Planned<'_>) -> bool {
@@ -591,11 +717,20 @@ impl Approver for Bridge<'_, '_, '_> {
         if state.stopped() {
             return Approval::Declined;
         }
-        if (state.people.ask)(&Question::from_request(request)) {
-            state.approved = Some((request.act, request.impact));
-            Approval::Approved
-        } else {
-            Approval::Declined
+        let answer = (state.people.ask)(&Question::from_request(request));
+        if let Some(answer) = answer {
+            state.log_answer(&request.description, &request.op, answer);
+        }
+        match answer {
+            Some(Answer::Approved) => {
+                state.approved = Some((request.act, request.impact));
+                Approval::Approved
+            }
+            Some(Answer::TimedOut) => {
+                state.halt = Some(Halt::NoAnswer(request.description.clone()));
+                Approval::Declined
+            }
+            Some(Answer::Declined) | None => Approval::Declined,
         }
     }
 }
@@ -853,6 +988,11 @@ fn ended(task: &Task, outcome: Outcome, halt: Option<Halt>, stopped: bool) -> En
             format!("{} {progress}", secret_field::PASSWORD_REFUSAL),
             false,
         ),
+        (_, Some(Halt::NoAnswer(description))) => stop(format!(
+            "Stopped: no answer in {} s, so Howl did not {}. {progress}",
+            CONFIRM_TIMEOUT.as_secs(),
+            shell::brief(&lowercase_first(&description), SUMMARY_LIMIT)
+        )),
         (_, Some(Halt::Declined(description)))
         | (Outcome::Declined(ApprovalRequest { description, .. }), None) => stop(format!(
             "Stopped: you declined to {}. {progress}",
@@ -1145,6 +1285,8 @@ mod tests {
         desk: FakeDesk,
         previews: Vec<String>,
         questions: Vec<Question>,
+        /// The activity-log entries the task wrote, through the step hook or its own log.
+        logged: RefCell<Vec<Entry>>,
         /// The focus moves to a password field while an action is outlined.
         focus_moves_to_password: bool,
     }
@@ -1170,6 +1312,7 @@ mod tests {
                 desk,
                 previews: Vec::new(),
                 questions: Vec::new(),
+                logged: RefCell::default(),
                 focus_moves_to_password: false,
             }
         }
@@ -1183,10 +1326,26 @@ mod tests {
             answer: bool,
             stop_after: usize,
         ) -> Ended {
+            let answer = if answer {
+                Answer::Approved
+            } else {
+                Answer::Declined
+            };
+            self.run_answering(task, model, answer, stop_after)
+        }
+
+        fn run_answering(
+            &mut self,
+            task: &mut PlanTask,
+            model: &mut dyn Model,
+            answer: Answer,
+            stop_after: usize,
+        ) -> Ended {
             let shown = Cell::new(0);
             let stopped = || shown.get() >= stop_after;
             let mut presenter = Recorder {
                 previews: &mut self.previews,
+                logged: &self.logged,
                 shown: &shown,
                 stop_after,
                 focus: self
@@ -1196,8 +1355,9 @@ mod tests {
             let questions = &mut self.questions;
             let mut ask = |question: &Question| {
                 questions.push(question.clone());
-                answer
+                Some(answer)
             };
+            let logged = &self.logged;
             run(
                 task,
                 model,
@@ -1205,6 +1365,7 @@ mod tests {
                 People {
                     presenter: &mut presenter,
                     ask: &mut ask,
+                    log: &|entry| logged.borrow_mut().push(entry),
                     stopped: &stopped,
                 },
                 &SystemClock::default(),
@@ -1215,12 +1376,18 @@ mod tests {
         fn actions(&self) -> Vec<String> {
             self.log.borrow().clone()
         }
+
+        /// The activity-log lines the task wrote, as they would appear in the file.
+        fn log_lines(&self) -> Vec<String> {
+            self.logged.borrow().iter().map(Entry::line).collect()
+        }
     }
 
     /// Records each outline; the user presses the stop key during outline number
     /// `stop_after`, as the live presenter would report it.
     struct Recorder<'a> {
         previews: &'a mut Vec<String>,
+        logged: &'a RefCell<Vec<Entry>>,
         shown: &'a Cell<usize>,
         stop_after: usize,
         focus: Option<Rc<Cell<bool>>>,
@@ -1242,6 +1409,10 @@ mod tests {
             self.previews.push(preview.text.clone());
             self.shown.set(self.shown.get() + 1);
             self.shown.get() < self.stop_after
+        }
+
+        fn step_done(&mut self, clause: &str, report: &Report) {
+            self.logged.borrow_mut().push(Entry::step(clause, report));
         }
     }
 
@@ -1273,6 +1444,7 @@ mod tests {
         let shown = Cell::new(0);
         let mut presenter = Recorder {
             previews: &mut rig.previews,
+            logged: &rig.logged,
             shown: &shown,
             stop_after: usize::MAX,
             focus: None,
@@ -1439,6 +1611,7 @@ mod tests {
             let shown = Cell::new(0);
             let mut presenter = Recorder {
                 previews: &mut rig.previews,
+                logged: &rig.logged,
                 shown: &shown,
                 stop_after: usize::MAX,
                 focus: None,
@@ -1686,6 +1859,219 @@ mod tests {
         assert_eq!(
             ended.result.outcome,
             StepOutcome::Completed(Verification::Verified)
+        );
+    }
+
+    /// The fields of an activity-log line after its time stamp.
+    fn fields(line: &str) -> Vec<&str> {
+        line.split(" | ").skip(1).collect()
+    }
+
+    #[test]
+    fn each_planner_step_is_logged_like_a_single_command_without_the_typed_text() {
+        let secret = "Hunter2-Correct-Horse";
+        let mut rig = Rig::new();
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"The name box has focus"}"#,
+            r#"{"act":1,"step":1,"do":"click","control":1}"#,
+            r#"{"step":2,"goal":"The email is filled in"}"#,
+            &format!(r#"{{"act":2,"step":2,"do":"type","control":2,"text":"{secret}"}}"#),
+            r#"{"done":"Filled in the form."}"#,
+        ]]);
+        let ended = rig.run(&mut task("fill in the form"), &mut model, false, usize::MAX);
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+
+        let lines = rig.log_lines();
+        assert_eq!(lines.len(), 2, "{lines:#?}");
+        assert_eq!(
+            fields(&lines[0]),
+            [
+                "instruction: Click \"Name\" (edit) in \"Contact us - Example Shop\"",
+                "control: Name",
+                "action: click",
+                "result: done",
+                "approval: not needed",
+            ]
+        );
+        assert_eq!(
+            fields(&lines[1]),
+            [
+                "instruction: Type \"[typed text hidden]\" into \"Email\" (edit) in \"Contact us - Example Shop\"",
+                "control: Email",
+                "action: type 21 characters (text not logged)",
+                "result: done",
+                "approval: not needed",
+            ]
+        );
+        for line in &lines {
+            let lower = line.to_lowercase();
+            for leak in ["hunter", "horse", "correct"] {
+                assert!(!lower.contains(leak), "{leak} leaked into {line}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_planner_key_press_and_app_launch_are_logged_too() {
+        let mut rig = Rig::new();
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Notepad is open"}"#,
+                r#"{"act":1,"step":1,"do":"open","app":"Notepad"}"#,
+            ],
+            &[
+                r#"{"step":2,"goal":"The file is saved"}"#,
+                r#"{"act":2,"step":2,"do":"press","keys":"ctrl+s"}"#,
+                r#"{"done":"Saved."}"#,
+            ],
+        ]);
+        rig.run(
+            &mut task("open Notepad and save"),
+            &mut model,
+            false,
+            usize::MAX,
+        );
+        let lines = rig.log_lines();
+        assert_eq!(rig.actions().len(), 2, "{:?}", rig.actions());
+        assert_eq!(lines.len(), 2, "{lines:#?}");
+        assert_eq!(
+            fields(&lines[0]),
+            [
+                "instruction: Open \"Notepad\"",
+                "control: -",
+                "action: open Notepad",
+                "result: done",
+                "approval: not needed",
+            ]
+        );
+        let press = fields(&lines[1]);
+        assert!(
+            press[0].starts_with("instruction: Press ctrl+s"),
+            "{press:?}"
+        );
+        assert_eq!(
+            press[1..],
+            [
+                "control: -",
+                "action: press ctrl+s",
+                "result: sent, no change confirmed",
+                "approval: not needed",
+            ]
+        );
+    }
+
+    /// A step the planner's safety asks about, answered each way.
+    fn send_answered(answer: Answer) -> (Rig, Ended) {
+        let mut rig = Rig::new();
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"The message is sent"}"#,
+            r#"{"act":1,"step":1,"do":"click","control":3}"#,
+            r#"{"done":"Sent."}"#,
+        ]]);
+        let ended = rig.run_answering(&mut task("send it"), &mut model, answer, usize::MAX);
+        (rig, ended)
+    }
+
+    #[test]
+    fn each_answer_to_a_planner_step_question_is_logged_with_its_own_wording() {
+        let asked = [
+            "instruction: Click \"Send message\" (button) in \"Contact us - Example Shop\"",
+            "control: Send message",
+            "action: click",
+        ];
+        for (answer, result, approval) in [
+            (
+                Answer::Approved,
+                "result: will run",
+                "approval: approved by you",
+            ),
+            (
+                Answer::Declined,
+                "result: canceled, nothing was run",
+                "approval: declined by you",
+            ),
+            (
+                Answer::TimedOut,
+                "result: canceled, nothing was run",
+                "approval: no answer in 30 s, counted as no",
+            ),
+        ] {
+            let (rig, _) = send_answered(answer);
+            let lines = rig.log_lines();
+            let answers: Vec<_> = lines
+                .iter()
+                .filter(|line| line.contains("result: will run") || line.contains("canceled"))
+                .collect();
+            assert_eq!(answers.len(), 1, "{answer:?}: {lines:#?}");
+            let mut expected = asked.to_vec();
+            expected.extend([result, approval]);
+            assert_eq!(fields(answers[0]), expected, "{answer:?}");
+            if answer == Answer::Approved {
+                assert_eq!(lines.len(), 2, "the click that ran is logged too");
+                assert!(lines[1].ends_with("result: done | approval: approved by you"));
+            } else {
+                assert_eq!(lines.len(), 1, "nothing ran: {lines:#?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_planner_step_question_that_times_out_reads_as_no_answer_not_a_decline() {
+        let (rig, ended) = send_answered(Answer::TimedOut);
+        assert!(rig.actions().is_empty(), "{:?}", rig.actions());
+        assert_eq!(ended.result.outcome, StepOutcome::Stopped);
+        assert!(!ended.result.executed_any);
+        let message = &ended.result.message;
+        assert!(
+            message
+                .starts_with("Stopped: no answer in 30 s, so Howl did not click \"Send message\""),
+            "{message}"
+        );
+        assert!(!message.contains("declined"), "{message}");
+
+        // The same for a risk only the shared loop sees.
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Clean up",
+            &[
+                (Role::Other, "These 3 files will be permanently deleted."),
+                (Role::Button, "OK"),
+            ],
+            &rig.log,
+        );
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"The dialog is confirmed"}"#,
+            r#"{"act":1,"step":1,"do":"click","control":2}"#,
+            r#"{"done":"Confirmed."}"#,
+        ]]);
+        let ended = rig.run_answering(
+            &mut task("press OK"),
+            &mut model,
+            Answer::TimedOut,
+            usize::MAX,
+        );
+        assert!(rig.actions().is_empty());
+        assert_eq!(rig.questions.len(), 1);
+        assert!(
+            ended
+                .result
+                .message
+                .starts_with("Stopped: no answer in 30 s"),
+            "{}",
+            ended.result.message
+        );
+        let lines = rig.log_lines();
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert!(
+            lines[0].ends_with(
+                "| control: OK | action: click | result: canceled, nothing was run \
+                 | approval: no answer in 30 s, counted as no"
+            ),
+            "{}",
+            lines[0]
         );
     }
 
@@ -2146,37 +2532,37 @@ mod tray {
     /// A question the worker waits on while the tray window shows it.
     pub struct Ask {
         pub question: String,
-        answer: mpsc::SyncSender<bool>,
+        answer: mpsc::SyncSender<Answer>,
     }
 
     impl Ask {
-        pub fn answer(self, yes: bool) {
-            let _ = self.answer.send(yes);
+        pub fn answer(self, answer: Answer) {
+            let _ = self.answer.send(answer);
         }
     }
 
     /// Hand `question` to the tray window and wait for the answer. A stop, or a tray
-    /// that cannot show the box, counts as no.
+    /// that cannot show the box, gives no answer, which counts as no.
     pub fn ask_on_ui(
         post: &dyn Fn(Ask) -> bool,
         stopped: &dyn Fn() -> bool,
         question: &Question,
-    ) -> bool {
+    ) -> Option<Answer> {
         let (answer, answered) = mpsc::sync_channel(1);
         if !post(Ask {
             question: question.text(),
             answer,
         }) {
-            return false;
+            return None;
         }
         loop {
             if stopped() {
-                return false;
+                return None;
             }
             match answered.recv_timeout(ANSWER_POLL) {
-                Ok(yes) => return yes,
+                Ok(answer) => return Some(answer),
                 Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return false,
+                Err(RecvTimeoutError::Disconnected) => return None,
             }
         }
     }
@@ -2319,7 +2705,8 @@ mod tray {
             pending: Option<&PendingClarification>,
             answer: bool,
             presenter: &mut dyn Presenter,
-            ask: &mut dyn FnMut(&Question) -> bool,
+            ask: &mut dyn FnMut(&Question) -> Option<Answer>,
+            log: &dyn Fn(Entry),
             stopped: &dyn Fn() -> bool,
         ) -> (TargetWindow, StepResult, bool) {
             self.planned = false;
@@ -2327,7 +2714,13 @@ mod tray {
             if waiting.is_none() {
                 match live::route(target, text, pending) {
                     Handler::Planner => {
-                        return self.plan(target, task(text), None, presenter, ask, stopped);
+                        let people = People {
+                            presenter,
+                            ask,
+                            log,
+                            stopped,
+                        };
+                        return self.plan(target, task(text), None, people);
                     }
                     Handler::Unread => return (target.clone(), unread_window(), false),
                     Handler::Grammar => {}
@@ -2344,7 +2737,13 @@ mod tray {
                 }
                 None => (task(text), Some(result)),
             };
-            let planned = self.plan(&window, task, grammar, presenter, ask, stopped);
+            let people = People {
+                presenter,
+                ask,
+                log,
+                stopped,
+            };
+            let planned = self.plan(&window, task, grammar, people);
             self.planned = planned.1.executed_any;
             planned
         }
@@ -2359,9 +2758,7 @@ mod tray {
             target: &TargetWindow,
             mut task: PlanTask,
             grammar: Option<StepResult>,
-            presenter: &mut dyn Presenter,
-            ask: &mut dyn FnMut(&Question) -> bool,
-            stopped: &dyn Fn() -> bool,
+            people: People<'_>,
         ) -> (TargetWindow, StepResult, bool) {
             let not_run = |message: String| {
                 let mut result = grammar.clone().unwrap_or_else(|| StepResult {
@@ -2429,11 +2826,7 @@ mod tray {
                 &mut task,
                 model,
                 &mut desk,
-                People {
-                    presenter,
-                    ask,
-                    stopped,
-                },
+                people,
                 &SystemClock::default(),
                 VERIFY_TIMEOUT,
             );

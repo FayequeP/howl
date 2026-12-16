@@ -352,6 +352,7 @@ fn work(
         let mut ask = |question: &Question| {
             planner::ask_on_ui(&|ask| post(UpdateKind::Ask(ask)), &stopped, question)
         };
+        let log = |entry| controls.log.record(entry);
         let target = request.target;
         let post_skill = |kind| {
             let _ = post(kind);
@@ -371,6 +372,7 @@ fn work(
                                 request.answer,
                                 &mut Recorder::new(&mut presenter, &mut journal),
                                 &mut ask,
+                                &log,
                                 &stopped,
                             );
                             if tasks.planned() {
@@ -452,6 +454,7 @@ fn work(
                                     request.answer,
                                     &mut Recorder::new(&mut presenter, &mut journal),
                                     &mut ask,
+                                    &log,
                                     &stopped,
                                 );
                                 if tasks.planned() {
