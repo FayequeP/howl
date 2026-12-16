@@ -1889,6 +1889,39 @@ mod tray_skills {
     }
 
     #[test]
+    fn steps_a_planner_task_ran_are_named_as_left_out_and_never_saved() {
+        let mut desk = desk(&[]);
+        let mut store = FileSkills::open(temp_file("tray-planned")).unwrap();
+        let mut journal = Journal::default();
+        run_instructions(&mut desk, &mut journal, &[("Save", Operation::Invoke)]);
+        journal.note_planned(Instant::now());
+        let reply = save(&mut store, &mut journal, "weekly note");
+        assert!(reply.done, "{}", reply.message);
+        assert_eq!(
+            reply.message,
+            "Saved \"weekly note\" (1 step). Say \"run weekly note\" to do it again. Left out the steps of a multi-step task: planner tasks can't be saved yet."
+        );
+        assert_eq!(store.task("weekly note").unwrap().steps.len(), 1);
+
+        journal.note_planned(Instant::now());
+        let only_planned = save(&mut store, &mut journal, "planned report");
+        assert!(!only_planned.done);
+        assert_eq!(
+            only_planned.message,
+            "Nothing saved: planner tasks can't be saved yet."
+        );
+        assert!(store.task("planned report").is_none());
+
+        journal.clear();
+        let empty = save(&mut store, &mut journal, "empty task");
+        assert_eq!(
+            empty.message,
+            "Nothing saved: no step was confirmed, so nothing was saved."
+        );
+        std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn a_long_pause_starts_a_new_task() {
         let mut desk = desk(&[]);
         let mut journal = Journal::default();
