@@ -282,7 +282,7 @@ pub fn grammar_falls_short(scope: &mut dyn Scope, command: &str) -> (TreeQuality
     let snapshot = scope.snapshot();
     let quality = snapshot.quality;
     if quality == TreeQuality::Unavailable {
-        return (quality, !next_clause(command, &snapshot).1.is_empty());
+        return (quality, is_chain(command));
     }
     let resolver = resolver(title.as_deref());
     let mut remaining = command.trim();
@@ -314,6 +314,16 @@ pub fn grammar_falls_short(scope: &mut dyn Scope, command: &str) -> (TreeQuality
         remaining = tail;
     }
     (quality, !covered && clauses > 1)
+}
+
+/// Whether `command` holds more than one clause, judged without a window to read.
+pub fn is_chain(command: &str) -> bool {
+    let unread = Snapshot {
+        version: 0,
+        quality: TreeQuality::Unavailable,
+        elements: Vec::new(),
+    };
+    !next_clause(command, &unread).1.is_empty()
 }
 
 /// Whether `clause` is a command the grammar could run on some screen: it resolves on a

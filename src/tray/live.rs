@@ -160,10 +160,10 @@ pub fn run_on_window(
 
 /// Who runs a new instruction in `target` (see [`crate::planner::route`]).
 pub fn route(target: &TargetWindow, text: &str, pending: Option<&PendingClarification>) -> Handler {
-    WindowScope::attach(HWND(target.hwnd as *mut _), target.title.clone())
-        .map_or(Handler::Grammar, |mut scope| {
-            crate::planner::route(&mut scope, text, pending, &mut wait_for_tree)
-        })
+    WindowScope::attach(HWND(target.hwnd as *mut _), target.title.clone()).map_or_else(
+        |_| crate::planner::route_unreached(text, pending),
+        |mut scope| crate::planner::route(&mut scope, text, pending, &mut wait_for_tree),
+    )
 }
 
 /// Browsers like Chrome lazily enable their web accessibility tree on the first UIA

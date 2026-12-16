@@ -729,6 +729,17 @@ pub fn route(
     Handler::Unread
 }
 
+/// Who runs a new instruction in a window that could not be reached, so nothing could be
+/// read: as on a tree that never became readable, a chain is [`Handler::Unread`] and a
+/// single clause the grammar's.
+pub fn route_unreached(text: &str, pending: Option<&shell::PendingClarification>) -> Handler {
+    if pending.is_none() && guide::parse(text).is_none() && shell::is_chain(text) {
+        Handler::Unread
+    } else {
+        Handler::Grammar
+    }
+}
+
 /// Reads of a window that [`route`] makes, at most, before it decides.
 pub const ROUTE_READS: usize = 3;
 
@@ -1389,6 +1400,31 @@ mod tests {
             ["click View"],
             "a single clause is the grammar's"
         );
+        assert_eq!(
+            result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+    }
+
+    #[test]
+    fn a_chain_in_a_window_that_could_not_be_reached_runs_nothing() {
+        let text = "type Hello from Howl, then click Word Wrap";
+        assert_eq!(route_unreached(text, None), Handler::Unread);
+        let mut rig = notepad_rig();
+        let mut model = model(&[]);
+        let result = match route_unreached(text, None) {
+            Handler::Unread => unread_window(),
+            _ => tray_instruction(&mut rig, text, &mut model),
+        };
+        assert_eq!(result.outcome, StepOutcome::Blocked);
+        assert!(
+            rig.actions().is_empty(),
+            "the next attach would have run clause 1"
+        );
+        assert!(model.prompts.is_empty());
+        assert_eq!(route_unreached("click View", None), Handler::Grammar);
+        let result = tray_instruction(&mut rig, "click View", &mut model);
+        assert_eq!(rig.actions(), ["click View"]);
         assert_eq!(
             result.outcome,
             StepOutcome::Completed(Verification::Verified)
