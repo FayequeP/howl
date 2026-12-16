@@ -384,7 +384,14 @@ impl PlannerModel {
         }
     }
 
-    fn start(&self, prompt: &Prompt) -> Result<(ureq::Body, Protocol, bool), ModelFailure> {
+    /// Sends `prompt` once `may_send` allows it. Keys and sign-ins, including a
+    /// sign-in renewal over the network, are prepared first, so the answer covers
+    /// the whole wait. `Ok(None)` means nothing was sent.
+    fn start(
+        &self,
+        prompt: &Prompt,
+        may_send: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<(ureq::Body, Protocol, bool)>, ModelFailure> {
         let loopback = !self.is_remote();
         let (url, headers, body, protocol) = match &self.backend {
             Backend::OpenAiCompatible {
@@ -474,6 +481,9 @@ impl PlannerModel {
         let request = builder
             .body(body.to_string())
             .map_err(|_| ModelFailure::InvalidSettings)?;
+        if !may_send() {
+            return Ok(None);
+        }
         let response = self
             .agent
             .run(request)
@@ -488,7 +498,7 @@ impl PlannerModel {
                 .unwrap_or_default();
             return Err(status_failure(status, &detail, protocol));
         }
-        Ok((response.into_body(), protocol, loopback))
+        Ok(Some((response.into_body(), protocol, loopback)))
     }
 }
 
@@ -497,9 +507,18 @@ impl Model for PlannerModel {
         &'a mut self,
         prompt: &Prompt,
     ) -> Box<dyn Iterator<Item = Result<String, ModelError>> + 'a> {
+        self.reply_if(prompt, &mut || true)
+    }
+
+    fn reply_if<'a>(
+        &'a mut self,
+        prompt: &Prompt,
+        may_send: &mut dyn FnMut() -> bool,
+    ) -> Box<dyn Iterator<Item = Result<String, ModelError>> + 'a> {
         self.last_failure = None;
-        match self.start(prompt) {
-            Ok((body, protocol, loopback)) => {
+        match self.start(prompt, may_send) {
+            Ok(None) => Box::new(std::iter::once(Err(ModelError::not_sent()))),
+            Ok(Some((body, protocol, loopback))) => {
                 let reader = body.into_with_config().limit(MAX_BODY_BYTES).reader();
                 Box::new(Reply {
                     events: sse::Events::new(BufReader::new(reader)),

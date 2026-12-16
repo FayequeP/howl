@@ -633,8 +633,9 @@ impl Inbox for Bridge<'_, '_, '_> {
     }
 }
 
-/// The task's model, asked only while the user keeps it switched on. A model switched
-/// off gets no request: the reply ends at once and the task stops.
+/// The task's model, sent a request only while the task is not stopped and the user
+/// keeps its model switched on. Both are checked immediately before the request
+/// leaves, after any sign-in renewal; otherwise nothing is sent and the task stops.
 struct Gate<'m, 's, 'd, 'p> {
     model: &'m mut dyn Model,
     state: &'s RefCell<State<'d, 'p>>,
@@ -645,11 +646,18 @@ impl Model for Gate<'_, '_, '_, '_> {
         &'a mut self,
         prompt: &Prompt,
     ) -> Box<dyn Iterator<Item = Result<String, ModelError>> + 'a> {
-        if !(self.state.borrow().people.model_on)() {
-            self.state.borrow_mut().halt = Some(Halt::ModelOff);
-            return Box::new(std::iter::once(Err(ModelError(MODEL_OFF.into()))));
-        }
-        self.model.reply(prompt)
+        let state = self.state;
+        self.model.reply_if(prompt, &mut || {
+            let mut state = state.borrow_mut();
+            if state.stopped() {
+                return false;
+            }
+            if !(state.people.model_on)() {
+                state.halt = Some(Halt::ModelOff);
+                return false;
+            }
+            true
+        })
     }
 }
 
@@ -1196,6 +1204,8 @@ mod tests {
         focus_moves_to_password: bool,
         /// Whether the task's model is still switched on, asked before each request.
         model_on: Box<dyn Fn() -> bool>,
+        /// The user pressed Stop.
+        stop: Rc<Cell<bool>>,
     }
 
     impl Rig {
@@ -1221,6 +1231,7 @@ mod tests {
                 questions: Vec::new(),
                 focus_moves_to_password: false,
                 model_on: Box::new(|| true),
+                stop: Rc::default(),
             }
         }
 
@@ -1234,7 +1245,8 @@ mod tests {
             stop_after: usize,
         ) -> Ended {
             let shown = Cell::new(0);
-            let stopped = || shown.get() >= stop_after;
+            let stop = self.stop.clone();
+            let stopped = || shown.get() >= stop_after || stop.get();
             let mut presenter = Recorder {
                 previews: &mut self.previews,
                 shown: &shown,
@@ -1723,6 +1735,69 @@ mod tests {
         assert_eq!(model.model.prompts.len(), 1, "the second turn sent nothing");
         assert_eq!(ended.result.outcome, StepOutcome::Stopped);
         assert_eq!(ended.result.message, format!("{MODEL_OFF} 1 step done."));
+    }
+
+    /// Renews its sign-in before sending, and while it renews the user does `meanwhile`.
+    struct RenewsFirst<F: FnMut()> {
+        meanwhile: F,
+        sent: usize,
+    }
+
+    impl<F: FnMut()> Model for RenewsFirst<F> {
+        fn reply<'a>(
+            &'a mut self,
+            _prompt: &Prompt,
+        ) -> Box<dyn Iterator<Item = Result<String, ModelError>> + 'a> {
+            self.sent += 1;
+            Box::new(std::iter::once(Ok(r#"{"done":"Done."}"#.to_owned() + "\n")))
+        }
+
+        fn reply_if<'a>(
+            &'a mut self,
+            prompt: &Prompt,
+            may_send: &mut dyn FnMut() -> bool,
+        ) -> Box<dyn Iterator<Item = Result<String, ModelError>> + 'a> {
+            (self.meanwhile)();
+            if !may_send() {
+                return Box::new(std::iter::once(Err(ModelError::not_sent())));
+            }
+            self.reply(prompt)
+        }
+    }
+
+    #[test]
+    fn a_stop_or_switch_off_during_the_sign_in_renewal_sends_nothing() {
+        let file = settings_file("renewal");
+        let cloud = ModelSettings::Anthropic {
+            model: "claude-x".into(),
+        };
+        let choice = Choice::Cloud(cloud.clone());
+
+        file.save(&cloud).expect("switched on");
+        let mut rig = Rig::new();
+        rig.model_on = Box::new({
+            let file = file.clone();
+            move || choice.still_on(file.load())
+        });
+        let mut model = RenewsFirst {
+            meanwhile: || file.save(&ModelSettings::Off).expect("switched off"),
+            sent: 0,
+        };
+        let ended = rig.run(&mut task("fill the form"), &mut model, true, usize::MAX);
+        assert_eq!(model.sent, 0, "switched off: nothing sent");
+        assert_eq!(ended.result.message, format!("{MODEL_OFF} 0 steps done."));
+
+        file.save(&cloud).expect("switched on");
+        let mut rig = Rig::new();
+        let stop = rig.stop.clone();
+        let mut model = RenewsFirst {
+            meanwhile: || stop.set(true),
+            sent: 0,
+        };
+        let ended = rig.run(&mut task("fill the form"), &mut model, true, usize::MAX);
+        assert_eq!(model.sent, 0, "stopped: nothing sent");
+        assert_eq!(ended.result.outcome, StepOutcome::Stopped);
+        assert_eq!(ended.result.message, "Stopped. 0 steps done.");
     }
 
     #[test]

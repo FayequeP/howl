@@ -65,6 +65,13 @@ pub struct Prompt {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelError(pub String);
 
+impl ModelError {
+    /// The reply to a request that was withheld before it was sent.
+    pub fn not_sent() -> Self {
+        Self("the request was not sent".into())
+    }
+}
+
 /// A model that streams text. Nothing else about it is assumed: no tools, no
 /// JSON mode, and the grammar in the prompt is optional to honour. Dropping
 /// the stream cancels the reply.
@@ -73,6 +80,21 @@ pub trait Model {
         &'a mut self,
         prompt: &Prompt,
     ) -> Box<dyn Iterator<Item = Result<String, ModelError>> + 'a>;
+
+    /// [`Model::reply`], asking `may_send` immediately before the request leaves,
+    /// after any preparation such as renewing a sign-in. When it answers no,
+    /// nothing is sent and the reply is [`ModelError::not_sent`]. A model that
+    /// prepares before sending asks after preparing.
+    fn reply_if<'a>(
+        &'a mut self,
+        prompt: &Prompt,
+        may_send: &mut dyn FnMut() -> bool,
+    ) -> Box<dyn Iterator<Item = Result<String, ModelError>> + 'a> {
+        if !may_send() {
+            return Box::new(std::iter::once(Err(ModelError::not_sent())));
+        }
+        self.reply(prompt)
+    }
 }
 
 /// The executor's own account of an attempt. `Performed` is a claim, not proof.
