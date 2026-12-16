@@ -340,6 +340,7 @@ impl Observer for FakeScreen {
         Snapshot {
             version: screen.version,
             window: screen.window.clone(),
+            window_id: None,
             controls: screen.controls.clone(),
             focus: screen.focus.filter(|_| screen.reports_focus),
         }

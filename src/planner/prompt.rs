@@ -50,7 +50,7 @@ Rules:
 - A click, toggle, select, press, scroll or open can change the screen, so it is the last line of your reply; the next turn shows the new screen. Only typing can be followed by another step.
 - Use only control ids from the Controls table. A row leaves out an empty value and enabled yes. Role "other" covers menus, menu items, links, tabs and labels.
 - A menu's items are not in the table until the menu is open. To choose one, click the menu; the next turn shows its items to click.
-- Prefer clicking a control to pressing keys: Howl sees a click work, but not a key press that only selects or moves, such as ctrl+a. Use a menu item such as Select All when there is one.
+- A key press goes where the keyboard focus is, such as ctrl+a to select all text in the focused field and delete to delete the selection. Howl sees it work when the window, or the focused text or selection, changes.
 - Use the next ids given. Act ids are never reused.
 - Howl checks every action. A step that failed or was not confirmed holds the steps after it, so your next reply must start with it: write its step line again with a different action, or cancel it.
 - Done steps cannot change. A later instruction corrects or adds to earlier ones; where they conflict the latest wins.
@@ -185,10 +185,18 @@ mod tests {
     }
 
     #[test]
+    fn the_rules_say_a_key_press_that_selects_text_can_be_seen() {
+        assert!(SYSTEM.contains("ctrl+a to select all text in the focused field"));
+        assert!(SYSTEM.contains("or the focused text or selection, changes"));
+        assert!(!SYSTEM.contains("not a key press that only selects"));
+    }
+
+    #[test]
     fn the_user_message_holds_a_compact_table_and_the_plan() {
         let snapshot = Snapshot {
             version: 3,
             window: "Contact us - Example Shop - Google Chrome".into(),
+            window_id: None,
             controls: vec![
                 Control {
                     id: 14,

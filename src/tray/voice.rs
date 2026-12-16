@@ -23,6 +23,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 
 use crate::{
+    activity_log::Entry,
     live::{self, TargetWindow},
     planner::{self, Question},
     push_to_talk::IdleVoice,
@@ -392,6 +393,9 @@ fn work(
                             if tasks.planned() {
                                 journal.note_planned(Instant::now());
                             }
+                            if let Some(note) = tasks.take_note() {
+                                controls.log.record(Entry::note(&note));
+                            }
                             Finished::from_task(target, result, question)
                         }
                         None => Finished::without_action(None, NO_TARGET),
@@ -475,6 +479,9 @@ fn work(
                                 );
                                 if tasks.planned() {
                                     journal.note_planned(Instant::now());
+                                }
+                                if let Some(note) = tasks.take_note() {
+                                    controls.log.record(Entry::note(&note));
                                 }
                                 Finished::from_task(target, result, question)
                             }
