@@ -298,6 +298,7 @@ impl State<'_, '_> {
         let scope = self.desk.scope();
         let snapshot = scope.snapshot();
         let window = scope.title().unwrap_or_default();
+        let window_id = scope.window_id();
         let desk = &mut *self.desk;
         let rows = self
             .ids
@@ -316,6 +317,7 @@ impl State<'_, '_> {
         Table {
             version: self.version,
             window,
+            window_id,
             controls,
             focus: None,
         }
@@ -882,9 +884,10 @@ fn stop_note(
         (_, Some(Halt::Declined(_))) => declined(latest()),
         (Outcome::Declined(request), None) => declined(Some(request.act)),
         _ if stopped => return None,
-        (Outcome::Stuck(Stuck::InvalidReplies(_)), None) => {
-            "The model's reply could not be used twice in a row.".to_owned()
-        }
+        (Outcome::Stuck(Stuck::InvalidReplies(problem)), None) => format!(
+            "The model's reply could not be used twice in a row: {}.",
+            reply_problem(problem)
+        ),
         (Outcome::Stuck(Stuck::Model(_)), None) => "The model stopped with an error.".to_owned(),
         (Outcome::Stuck(Stuck::Repeated { act, .. }), None) => match action(Some(*act)) {
             Some(words) => format!("The same action keeps changing nothing: {words}."),
@@ -893,6 +896,37 @@ fn stop_note(
         (Outcome::Stuck(stuck), None) => stuck.to_string(),
         _ => return None,
     })
+}
+
+/// The planner's reason for rejecting a reply when it is one of its own fixed
+/// sentences that differ only in numbers, such as a control id; otherwise only its
+/// category, since other reasons can quote the model's text.
+fn reply_problem(problem: &str) -> &str {
+    const FIXED: &[&str] = &[
+        "control N is not in the controls table",
+        "step N is not in the plan",
+        "step N is not in the plan; write its step line first",
+        "step N is done and cannot change",
+        "step N is cancelled; write its step line again to reuse it",
+        "step N did not finish; write its step line again to retry it",
+        "act N is used already; the next act id is N",
+        "it is longer than N bytes",
+        "the reply is empty; write at least one line",
+        "it is not one JSON object",
+    ];
+    let mut shape = String::new();
+    for c in problem.chars() {
+        if !c.is_ascii_digit() {
+            shape.push(c);
+        } else if !shape.ends_with('N') {
+            shape.push('N');
+        }
+    }
+    if FIXED.contains(&shape.as_str()) {
+        problem
+    } else {
+        "a line did not fit the reply format"
+    }
 }
 
 fn ended(
@@ -1944,7 +1978,24 @@ mod tests {
         assert_eq!(
             ended.note.as_deref(),
             Some(
-                "planner stopped: The model's reply could not be used twice in a row. 0 steps done."
+                "planner stopped: The model's reply could not be used twice in a row: control 78 is not in the controls table. 0 steps done."
+            )
+        );
+        let mut quoting = model(&[
+            &[
+                r#"{"step":1,"goal":"Saved"}"#,
+                r#"{"act":1,"step":1,"do":"press","keys":"secret-value"}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"Saved"}"#,
+                r#"{"act":1,"step":1,"do":"press","keys":"secret-value"}"#,
+            ],
+        ]);
+        let ended = Rig::new().run(&mut task("save it"), &mut quoting, true, usize::MAX);
+        assert_eq!(
+            ended.note.as_deref(),
+            Some(
+                "planner stopped: The model's reply could not be used twice in a row: a line did not fit the reply format. 0 steps done."
             )
         );
         assert!(

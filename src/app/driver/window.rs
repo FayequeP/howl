@@ -319,6 +319,10 @@ impl Scope for WindowScope {
         Some(self.title.clone())
     }
 
+    fn window_id(&mut self) -> Option<u64> {
+        Some(self.window.0 as usize as u64)
+    }
+
     fn before_action(&mut self, action: &Action, _target: &Element) {
         self.dialogs_before = can_open_dialog(&action.operation).then(|| dialogs_of(self.window));
     }

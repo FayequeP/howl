@@ -196,6 +196,7 @@ mod tests {
         let snapshot = Snapshot {
             version: 3,
             window: "Contact us - Example Shop - Google Chrome".into(),
+            window_id: None,
             controls: vec![
                 Control {
                     id: 14,

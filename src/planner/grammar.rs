@@ -310,6 +310,7 @@ mod tests {
         Snapshot {
             version: 1,
             window: "Untitled - Notepad".into(),
+            window_id: None,
             controls: vec![
                 control(3, "edit", "Text Editor"),
                 control(4, "other", "Font..."),

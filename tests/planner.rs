@@ -992,6 +992,68 @@ impl Observer for Retitled {
     }
 }
 
+/// A window that is replaced by another with the same title once act 1 has run.
+struct Reopened {
+    screen: FakeScreen,
+    trace: Trace,
+}
+
+impl Observer for Reopened {
+    fn snapshot(&mut self) -> Snapshot {
+        let replaced = self
+            .trace
+            .borrow()
+            .iter()
+            .any(|line| line.starts_with("exec act 1:"));
+        Snapshot {
+            window_id: Some(if replaced { 2 } else { 1 }),
+            ..self.screen.snapshot()
+        }
+    }
+
+    fn evidence(&mut self, action: &Action, before: &Snapshot) -> Evidence {
+        self.screen.evidence(action, before)
+    }
+}
+
+#[test]
+fn a_held_key_press_does_not_run_in_another_window_with_the_same_title() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"The name is filled in"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":14,"text":"Asha"}"#,
+                r#"{"step":2,"goal":"The name is selected"}"#,
+                r#"{"act":2,"step":2,"do":"press","keys":"ctrl+a"}"#,
+            ])
+            .lines(&[r#"{"cancel":1}"#])
+            .lines(&[r#"{"cancel":2}"#, r#"{"done":"Nothing left to do."}"#])
+    });
+    rig.screen = rig.screen.clone().ignore(14);
+    let mut task = task("select the name");
+    let mut executor = rig.screen.clone();
+    let mut observer = Reopened {
+        screen: rig.screen.clone(),
+        trace: rig.trace.clone(),
+    };
+    let clock: &dyn Clock = &rig.clock;
+    let outcome = task.run(&mut Boundaries {
+        model: &mut rig.model,
+        executor: &mut executor,
+        observer: &mut observer,
+        approver: &mut rig.approver,
+        inbox: rig.inbox.as_mut(),
+        clock,
+    });
+
+    assert_eq!(outcome, Outcome::Done("Nothing left to do.".into()));
+    assert_eq!(rig.executed().len(), 1, "{:?}", rig.executed());
+    assert!(matches!(
+        task.queue().act(2).map(|act| &act.state),
+        Some(ActState::Failed(problem)) if problem.contains("not the one this key press was planned for")
+    ));
+}
+
 #[test]
 fn a_key_press_planned_for_a_dialog_does_not_run_after_the_dialog_closed() {
     let mut rig = Rig::new(|model| {
