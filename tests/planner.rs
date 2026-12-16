@@ -125,7 +125,9 @@ fn a_multi_step_form_fill_runs_to_done() {
 #[test]
 fn the_first_action_starts_before_the_reply_has_ended() {
     let mut rig = Rig::new(|model| model.lines(&FILL));
-    rig.run(&mut task("Fill this form"));
+    rig.run(&mut task(
+        "Fill this form for Priya Sharma, 12 Old Road, then 5 New Street",
+    ));
 
     // Lines arrive in two chunks each: chunk 4 completes the first act line.
     assert_eq!(
@@ -235,7 +237,10 @@ fn a_sensitive_step_asks_although_the_model_did_not() {
         r#"{"done":"Sent."}"#,
     ];
     let mut rig = Rig::new(|model| model.lines(&reply));
-    assert_eq!(rig.run(&mut task("Send it")), Outcome::Done("Sent.".into()));
+    assert_eq!(
+        rig.run(&mut task("Send it from priya@example.com")),
+        Outcome::Done("Sent.".into())
+    );
     let requests = &rig.approver.requests;
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0].impact, Impact::Routine);
@@ -251,7 +256,7 @@ fn a_sensitive_step_asks_although_the_model_did_not() {
     let mut declined = Rig::new(|model| model.lines(&reply));
     declined.approver =
         ScriptedApprover::new(&declined.trace, &[Approval::Approved, Approval::Declined]);
-    let mut task = task("Send it");
+    let mut task = task("Send it from priya@example.com");
     let Outcome::Declined(request) = declined.run(&mut task) else {
         panic!("expected a decline");
     };

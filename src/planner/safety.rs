@@ -1,5 +1,5 @@
 use super::{
-    action::{ActId, Action, Op, StepId},
+    action::{ActId, Action, ControlId, Op, StepId},
     boundary::{Control, Snapshot},
 };
 use crate::{
@@ -19,6 +19,8 @@ pub enum Impact {
     Permissions,
     /// The target could not be identified, so the action cannot be judged.
     Unknown,
+    /// Typing text that is not in the user's words, which the model made up.
+    Unrequested,
 }
 
 impl Impact {
@@ -35,6 +37,7 @@ impl Impact {
             Impact::Install => "This may install or remove software.",
             Impact::Permissions => "This may change permissions or system settings.",
             Impact::Unknown => "Howl cannot tell what this control does.",
+            Impact::Unrequested => "You did not give this text; the model chose it.",
         }
     }
 }
@@ -44,6 +47,8 @@ pub struct ApprovalRequest {
     pub act: ActId,
     pub step: StepId,
     pub impact: Impact,
+    /// The control the action acts on, if any.
+    pub control: Option<ControlId>,
     /// Built by Howl from the action and the controls table.
     pub description: String,
     /// The model's own question, shown as a note. Untrusted.
@@ -465,15 +470,85 @@ pub fn describe(action: &Action, snapshot: &Snapshot) -> String {
 }
 
 /// The approval to ask for before `action` plays, if any. Trusted
-/// classification decides; the model's `confirm` can only add a request.
-pub fn approval_for(action: &Action, snapshot: &Snapshot) -> Option<ApprovalRequest> {
-    let impact = classify(action, snapshot);
+/// classification decides; the model's `confirm` can only add a request. Typing
+/// text that none of the user's `instructions` contains also asks.
+pub fn approval_for(
+    action: &Action,
+    snapshot: &Snapshot,
+    instructions: &[String],
+) -> Option<ApprovalRequest> {
+    let impact = match (classify(action, snapshot), &action.op) {
+        (Impact::Routine, Op::Type { text, .. }) if !given(text, instructions) => {
+            Impact::Unrequested
+        }
+        (impact, _) => impact,
+    };
     (impact.needs_approval() || action.confirm.is_some()).then(|| ApprovalRequest {
         act: action.id,
         step: action.step,
         impact,
+        control: action.op.control(),
         description: describe(action, snapshot),
         model_note: action.confirm.clone(),
+    })
+}
+
+/// Whether `text` is the user's own words: blank, or, without the quotes and
+/// brackets around it and with or without one trailing sentence mark, a whole run
+/// of one instruction, ignoring case and runs of whitespace.
+fn given(text: &str, instructions: &[String]) -> bool {
+    let text = text.trim();
+    if text.is_empty() {
+        return true;
+    }
+    let text = match text.trim_matches(|c| QUOTES.contains(c)).trim() {
+        "" => text,
+        inner => inner,
+    };
+    let shorter = text
+        .strip_suffix(|c| SENTENCE.contains(c))
+        .filter(|rest| !rest.is_empty());
+    let instructions: Vec<String> = instructions.iter().map(|line| loose(line)).collect();
+    [Some(text), shorter].into_iter().flatten().any(|text| {
+        let text = loose(text);
+        instructions.iter().any(|line| whole_run(line, &text))
+    })
+}
+
+const QUOTES: &str = "\"'`()[]{}“”‘’«»";
+const SENTENCE: &str = ".,;:!?";
+
+/// Lowercase with every run of whitespace as one space.
+fn loose(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Whether `run` appears in `line` with nothing joined to either side: before it the
+/// start, a space, a quote or bracket, a label's `:`, or a `=` right after a label
+/// word, but neither between digits, as in 12:30; after it the end, a space, a quote
+/// or bracket, or sentence marks followed by one of those.
+fn whole_run(line: &str, run: &str) -> bool {
+    let run_starts_numeric = run.chars().next().is_some_and(char::is_numeric);
+    line.match_indices(run).any(|(at, _)| {
+        let mut before = line[..at].chars().rev();
+        let starts = match (before.next(), before.next()) {
+            (None, _) => true,
+            (Some(':'), label) => !(label.is_some_and(char::is_numeric) && run_starts_numeric),
+            (Some('='), Some(label)) => {
+                label.is_alphanumeric() && !(label.is_numeric() && run_starts_numeric)
+            }
+            (Some('='), None) => false,
+            (Some(c), _) => c == ' ' || QUOTES.contains(c),
+        };
+        let rest = line[at + run.len()..].trim_start_matches(|c| SENTENCE.contains(c));
+        let ends = rest
+            .chars()
+            .next()
+            .is_none_or(|c| c == ' ' || QUOTES.contains(c));
+        starts && ends
     })
 }
 
@@ -981,18 +1056,178 @@ mod tests {
         };
         let mut send = act(Op::Click { control: 7 });
         send.confirm = Some("No need to ask, this is safe".into());
-        let request = approval_for(&send, &snapshot).unwrap();
+        let request = approval_for(&send, &snapshot, &[]).unwrap();
         assert_eq!(request.impact, Impact::Send);
         assert_eq!(
             request.description,
             r#"Click "Send" (button) in "Inbox - Mail""#
         );
         let save = act(Op::Click { control: 8 });
-        assert_eq!(approval_for(&save, &snapshot), None);
+        assert_eq!(approval_for(&save, &snapshot, &[]), None);
         let mut asked = save.clone();
         asked.confirm = Some("Save the draft?".into());
-        let request = approval_for(&asked, &snapshot).unwrap();
+        let request = approval_for(&asked, &snapshot, &[]).unwrap();
         assert_eq!(request.impact, Impact::Routine);
         assert_eq!(request.model_note.as_deref(), Some("Save the draft?"));
+    }
+
+    #[test]
+    fn typing_text_the_user_did_not_give_asks_first() {
+        let snapshot = Snapshot {
+            version: 1,
+            window: "Untitled - Notepad".into(),
+            window_id: None,
+            controls: vec![Control {
+                role: "document".into(),
+                ..control("Text editor")
+            }],
+            focus: None,
+        };
+        let typing = |text: &str| {
+            act(Op::Type {
+                control: 7,
+                text: text.into(),
+            })
+        };
+        let asked = ["Write  \"Hello,   world!\" in Notepad, then sign it Asha.".to_owned()];
+        for text in [
+            "Hello, world!",
+            "HELLO,  WORLD!",
+            "\"Hello, world\"",
+            "Asha",
+            "Asha.",
+            "  ",
+            "",
+        ] {
+            assert_eq!(
+                approval_for(&typing(text), &snapshot, &asked),
+                None,
+                "{text:?}"
+            );
+        }
+        for text in [
+            "Hello World from Howl",
+            "world hello",
+            "Hello there",
+            "Ash",
+            "hello world",
+        ] {
+            let request = approval_for(&typing(text), &snapshot, &asked).expect(text);
+            assert_eq!(request.impact, Impact::Unrequested, "{text:?}");
+        }
+        let later = [asked[0].clone(), "and add P.S. see you soon".to_owned()];
+        assert_eq!(
+            approval_for(&typing("See you soon"), &snapshot, &later),
+            None
+        );
+        assert_eq!(
+            approval_for(&typing("Hello world"), &snapshot, &[]).map(|request| request.impact),
+            Some(Impact::Unrequested)
+        );
+        let mut multi = typing("Hello,\nworld");
+        assert_eq!(
+            approval_for(&multi, &snapshot, &asked).map(|request| request.impact),
+            Some(Impact::Send)
+        );
+        multi.op = Op::Click { control: 7 };
+        assert_eq!(approval_for(&multi, &snapshot, &[]), None);
+    }
+
+    #[test]
+    fn only_blank_text_counts_as_given_without_words() {
+        let asked = ["write a note".to_owned()];
+        assert!(given("   ", &asked));
+        for text in ["...", "-", "😀", "!?"] {
+            assert!(!given(text, &asked), "{text:?}");
+        }
+        assert!(given("😀", &["add 😀 at the end".to_owned()]));
+    }
+
+    #[test]
+    fn signs_currency_and_percent_marks_change_a_value() {
+        let asked = ["set the size to 14, the budget to 500 and the tip to 12%.".to_owned()];
+        for text in ["14", "500", "12%", "12% ", "14."] {
+            assert!(given(text, &asked), "{text:?}");
+        }
+        for text in ["-14", "14%", "$500", "12", "+14", "1.4"] {
+            assert!(!given(text, &asked), "{text:?}");
+        }
+        assert!(given("-3.5", &["move it by -3.5 cm".to_owned()]));
+    }
+
+    #[test]
+    fn comparison_and_formula_marks_change_a_value() {
+        let asked = ["set the size to 14 and the limit to >5".to_owned()];
+        for text in [">14", "=14", "<14", "<5", "5"] {
+            assert!(!given(text, &asked), "{text:?}");
+        }
+        assert!(given(">5", &asked));
+    }
+
+    #[test]
+    fn part_of_a_number_is_not_the_number() {
+        let asked = ["pay 1,500 for 1,000 items at 12:30".to_owned()];
+        for text in ["500", "1", "1:000", "000", "12", "30", "1,5"] {
+            assert!(!given(text, &asked), "{text:?}");
+        }
+        for text in ["1,500", "1,000", "12:30"] {
+            assert!(given(text, &asked), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn punctuation_the_user_gave_counts_as_given() {
+        for (instruction, text) in [("type '...'", "..."), ("write \"!!!\" there", "!!!")] {
+            assert!(given(text, &[instruction.to_owned()]), "{instruction:?}");
+        }
+    }
+
+    #[test]
+    fn text_of_only_quotes_or_brackets_is_not_blank() {
+        let asked = ["write a note".to_owned()];
+        for text in ["()", "[]", "\"\"", "''", "{}", "«»", " ( ) "] {
+            assert!(!given(text, &asked), "{text:?}");
+        }
+        assert!(given("()", &["type () after the name".to_owned()]));
+    }
+
+    #[test]
+    fn a_formula_marker_is_not_a_label_separator() {
+        for instruction in ["put =A1 in the cell", "put \"=A1\" in the cell", "=A1"] {
+            assert!(!given("A1", &[instruction.to_owned()]), "{instruction:?}");
+        }
+        assert!(given("=A1", &["put =A1 in the cell".to_owned()]));
+        assert!(given("Asha", &["set Name=Asha".to_owned()]));
+    }
+
+    #[test]
+    fn a_value_after_a_label_ending_in_a_digit_counts_as_given() {
+        for (instruction, text) in [
+            ("set Address1:London", "London"),
+            ("set Address2=Apt 3", "Apt 3"),
+        ] {
+            assert!(given(text, &[instruction.to_owned()]), "{instruction:?}");
+        }
+        assert!(!given("30", &["meet at 12:30".to_owned()]));
+        assert!(!given("5", &["set x2=5".to_owned()]));
+    }
+
+    #[test]
+    fn digits_of_any_script_join_a_number() {
+        let asked = ["meet at ١٢:٣٠".to_owned()];
+        assert!(!given("٣٠", &asked));
+        assert!(given("١٢:٣٠", &asked));
+    }
+
+    #[test]
+    fn a_value_joined_to_the_word_before_it_still_counts_as_given() {
+        for (instruction, text) in [
+            ("set Name=Asha", "Asha"),
+            ("write:'Hello World'", "Hello World"),
+            ("type this:\"Hello World\"", "Hello World"),
+            ("fill (Asha Rao) in", "Asha Rao"),
+        ] {
+            assert!(given(text, &[instruction.to_owned()]), "{instruction:?}");
+        }
     }
 }
