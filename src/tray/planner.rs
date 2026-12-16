@@ -1574,7 +1574,7 @@ mod tests {
 }
 
 #[cfg(windows)]
-pub(super) use tray::{Ask, Tasks, ask_box, ask_on_ui};
+pub(super) use tray::{Ask, Tasks, ask_on_ui};
 
 /// The tray's live side: the window and desktop, the chosen model, the question box,
 /// and the task kept while the model waits for the user's answer.
@@ -1587,16 +1587,12 @@ mod tray {
         shell::PendingClarification,
     };
     use std::sync::mpsc::{self, RecvTimeoutError};
-    use windows::{
-        Win32::{
-            Foundation::HWND,
-            UI::WindowsAndMessaging::{
-                GA_ROOT, GUITHREADINFO, GetAncestor, GetForegroundWindow, GetGUIThreadInfo,
-                GetWindowThreadProcessId, IDOK, MB_DEFBUTTON2, MB_ICONWARNING, MB_OKCANCEL,
-                MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW,
-            },
+    use windows::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{
+            GA_ROOT, GUITHREADINFO, GetAncestor, GetForegroundWindow, GetGUIThreadInfo,
+            GetWindowThreadProcessId,
         },
-        core::{PCWSTR, w},
     };
     use zipline::{
         actions::{
@@ -1671,22 +1667,6 @@ mod tray {
                     foreground
                 };
             !focus.is_invalid() && GetAncestor(focus, GA_ROOT) == window
-        }
-    }
-
-    /// The confirmation box for a step. Cancel is the default button.
-    ///
-    /// # Safety
-    /// `owner` must be a window of the calling thread or null.
-    pub unsafe fn ask_box(owner: HWND, question: &str) -> bool {
-        let text: Vec<u16> = question.encode_utf16().chain([0]).collect();
-        unsafe {
-            MessageBoxW(
-                Some(owner),
-                PCWSTR(text.as_ptr()),
-                w!("Zipline · Confirm step"),
-                MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
-            ) == IDOK
         }
     }
 
