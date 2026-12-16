@@ -1120,8 +1120,13 @@ impl App {
         ));
         self.hint_target = None;
         self.render_voice_status();
-        let answer =
-            unsafe { safety::confirm_timed(self.command, &question.question(), CONFIRM_TIMEOUT) };
+        let answer = unsafe {
+            self.safety.confirm_replay_step(
+                &question.question(),
+                CONFIRM_TIMEOUT,
+                &self.controls.pause,
+            )
+        };
         self.controls
             .log
             .record(question.entry(answer, CONFIRM_TIMEOUT.as_secs()));
