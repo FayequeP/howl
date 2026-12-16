@@ -23,6 +23,7 @@ use zipline::{
 
 use crate::{
     live::{self, TargetWindow},
+    planner::{self, Question},
     safety_controls::{GuardedPresenter, PREVIEW_DWELL, TaskControls},
     shell::{ConfirmationDetail, PendingClarification, Presenter, Preview, StepResult},
     skills::{self, Recorder},
@@ -52,6 +53,8 @@ pub(super) struct Request {
     pub id: u64,
     pub target: Option<TargetWindow>,
     pub pending: Option<PendingClarification>,
+    /// The instruction answers the planner's open question in this window.
+    pub answer: bool,
     pub job: Job,
 }
 
@@ -69,6 +72,8 @@ pub(super) enum UpdateKind {
     Wolf(WolfState, String),
     /// A saved-task replay asks about a risky step; the window thread answers.
     Confirm(Box<SavedStepQuestion>),
+    /// A step of a multi-step task waits for the user's yes or no.
+    Ask(planner::Ask),
     Finished(Box<Finished>),
 }
 
@@ -83,6 +88,8 @@ pub(super) struct Finished {
     pub voice_unavailable: bool,
     /// The wolf to show with the result, when the hint alone does not say.
     pub wolf: Option<WolfState>,
+    /// The planner's model asked the user a question in `target`.
+    pub question: bool,
 }
 
 impl Finished {
@@ -96,6 +103,7 @@ impl Finished {
             target,
             voice_unavailable: false,
             wolf: None,
+            question: false,
         }
     }
 
@@ -109,6 +117,14 @@ impl Finished {
             target: Some(target),
             voice_unavailable: false,
             wolf: None,
+            question: false,
+        }
+    }
+
+    fn from_task(target: TargetWindow, result: StepResult, question: bool) -> Self {
+        Self {
+            question,
+            ..Self::from_step(target, result)
         }
     }
 }
@@ -300,6 +316,7 @@ fn work(
 ) {
     let mut voice = None;
     let mut journal = Journal::default();
+    let mut tasks = planner::Tasks::default();
     while let Ok(message) = requests.recv() {
         if stopping.load(Ordering::Relaxed) {
             break;
@@ -324,6 +341,9 @@ fn work(
             stopped: &stopped,
             controls,
         };
+        let mut ask = |question: &Question| {
+            planner::ask_on_ui(&|ask| post(UpdateKind::Ask(ask)), &stopped, question)
+        };
         let target = request.target;
         let post_skill = |kind| {
             let _ = post(kind);
@@ -335,14 +355,17 @@ fn work(
                     None => match target {
                         Some(target) => {
                             journal.begin(Instant::now());
-                            let (target, result) = live::run_on_window(
+                            let (target, result, question) = tasks.run(
                                 &target,
                                 &text,
                                 false,
                                 request.pending.as_ref(),
+                                request.answer,
                                 &mut Recorder::new(&mut presenter, &mut journal),
+                                &mut ask,
+                                &stopped,
                             );
-                            Finished::from_step(target, result)
+                            Finished::from_task(target, result, question)
                         }
                         None => Finished::without_action(None, NO_TARGET),
                     },
@@ -410,14 +433,17 @@ fn work(
                         None => match target {
                             Some(target) => {
                                 journal.begin(Instant::now());
-                                let (target, result) = live::run_on_window(
+                                let (target, result, question) = tasks.run(
                                     &target,
                                     &text,
                                     true,
                                     request.pending.as_ref(),
+                                    request.answer,
                                     &mut Recorder::new(&mut presenter, &mut journal),
+                                    &mut ask,
+                                    &stopped,
                                 );
-                                Finished::from_step(target, result)
+                                Finished::from_task(target, result, question)
                             }
                             None => Finished::without_action(None, NO_TARGET),
                         },

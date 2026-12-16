@@ -1,11 +1,11 @@
 use super::{
-    action::ActId,
+    action::{ActId, StepId},
     boundary::{
         Approval, Approver, Boundaries, Clock, Evidence, Execution, Executor, Inbox, ModelError,
         Observer, Snapshot,
     },
     prompt::{self, TurnInput},
-    queue::{ActState, Next, StepQueue},
+    queue::{ActState, Next, StepQueue, StepState},
     reply::{LineError, Record, ReplyParser},
     safety::{self, ApprovalRequest},
 };
@@ -88,6 +88,8 @@ pub enum Outcome {
     Declined(ApprovalRequest),
     /// Stuck: ask the user what to do.
     Stuck(Stuck),
+    /// The user stopped the task. Done steps stay done; nothing else runs.
+    Stopped,
 }
 
 enum Interrupt {
@@ -127,6 +129,8 @@ pub struct Task {
     /// Set by a new instruction: nothing plays until the next reply has ended,
     /// so the model can replace or cancel queued steps first.
     hold: bool,
+    /// A model reply is being read, so more steps may still be added.
+    writing: bool,
 }
 
 impl Task {
@@ -143,6 +147,7 @@ impl Task {
             attempts: HashMap::new(),
             started: None,
             hold: false,
+            writing: false,
         }
     }
 
@@ -195,8 +200,12 @@ impl Task {
             clock: *clock,
         };
         loop {
+            self.writing = false;
             if self.turns >= self.limits.max_turns {
                 return Outcome::Stuck(Stuck::TurnLimit(self.turns));
+            }
+            if hands.inbox.stopped() {
+                return Outcome::Stopped;
             }
             if let Err(Interrupt::Stop(outcome)) = self.check_time(hands.clock) {
                 return outcome;
@@ -219,6 +228,7 @@ impl Task {
 
             let mut parser = ReplyParser::new();
             let mut stream = model.reply(&prompt);
+            self.writing = true;
             let mut stream_ended = false;
             let mut end = None;
             let mut error: Option<LineError> = None;
@@ -272,6 +282,9 @@ impl Task {
                 if stream_ended {
                     break;
                 }
+                if hands.inbox.stopped() {
+                    return Outcome::Stopped;
+                }
                 match stream.next() {
                     Some(Ok(chunk)) => parser.push(&chunk),
                     Some(Err(ModelError(message))) => return Outcome::Stuck(Stuck::Model(message)),
@@ -285,6 +298,7 @@ impl Task {
                 }
             }
             drop(stream);
+            self.writing = false;
             // A cut-off or rejected reply leaves the step it was writing open,
             // so the next reply can still add to it; steps before it are done.
             self.queue.seal_all();
@@ -337,6 +351,9 @@ impl Task {
     /// empty or held, or the user speaks.
     fn play_ready(&mut self, hands: &mut Hands<'_>) -> Result<(), Interrupt> {
         while let Next::Run(act) = self.queue.next() {
+            if hands.inbox.stopped() {
+                return Err(Interrupt::Stop(Outcome::Stopped));
+            }
             if let Some(text) = hands.inbox.poll() {
                 self.add_instruction(text);
                 return Err(Interrupt::Correction);
@@ -393,6 +410,8 @@ impl Task {
             before = now;
         }
 
+        let (number, steps, goal) = self.progress(action.step);
+        hands.executor.progress(number, steps, &goal);
         let state = match hands.executor.execute(&action, &before) {
             Execution::Failed(reason) => ActState::Failed(reason),
             Execution::Performed => match hands.observer.evidence(&action, &before) {
@@ -405,6 +424,23 @@ impl Task {
         }
         self.queue.record(act, state);
         Ok(())
+    }
+}
+
+impl Task {
+    /// Where `step` stands in the plan, cancelled steps left out. The length is
+    /// known only once the reply that writes the plan has ended.
+    fn progress(&self, step: StepId) -> (usize, Option<usize>, String) {
+        let live: Vec<_> = self
+            .queue
+            .steps()
+            .iter()
+            .filter(|s| s.state != StepState::Cancelled)
+            .collect();
+        let index = live.iter().position(|s| s.id == step).unwrap_or(0);
+        let goal = live.get(index).map(|s| s.goal.clone()).unwrap_or_default();
+        let steps = (!self.writing).then_some(live.len());
+        (index + 1, steps, goal)
     }
 }
 

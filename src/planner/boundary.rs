@@ -85,6 +85,12 @@ pub enum Execution {
 pub trait Executor {
     /// `table` is the snapshot the action was checked against.
     fn execute(&mut self, action: &Action, table: &Snapshot) -> Execution;
+
+    /// Called just before an action of plan step `number` (1-based) runs, after
+    /// any approval, so the host can show progress. `steps` is the plan's length,
+    /// or `None` while the model is still writing the plan. `goal` is the model's
+    /// own words.
+    fn progress(&mut self, _number: usize, _steps: Option<usize>, _goal: &str) {}
 }
 
 /// What the observer saw after an action. Only `Changed` counts as progress.
@@ -115,6 +121,12 @@ pub trait Approver {
 /// New words from the user while a task runs, such as a correction.
 pub trait Inbox {
     fn poll(&mut self) -> Option<String>;
+
+    /// The user asked to stop the whole task. Checked before each model reply,
+    /// between streamed chunks and before each action.
+    fn stopped(&mut self) -> bool {
+        false
+    }
 }
 
 impl Inbox for () {

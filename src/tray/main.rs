@@ -16,6 +16,9 @@ mod live;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod models_window;
 #[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod planner;
+#[cfg(any(windows, test))]
 mod push_to_talk;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]

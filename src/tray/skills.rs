@@ -161,6 +161,7 @@ pub(super) fn finished(reply: SkillReply) -> Finished {
         target: None,
         voice_unavailable: false,
         wolf: Some(reply.wolf),
+        question: false,
     }
 }
 

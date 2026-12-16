@@ -607,6 +607,34 @@ mod tests {
         assert!(window.executed.is_empty());
     }
 
+    #[test]
+    fn a_guide_question_that_finds_nothing_never_goes_to_the_planner() {
+        let mut window = Window::default();
+        for command in ["where is Setings", "where is Frobnicate and open it"] {
+            let result = run(&mut window, command, None);
+            assert_eq!(result.outcome, StepOutcome::Unmatched, "{command}");
+            assert!(
+                !crate::planner::takes_over(command, &result, None, false),
+                "{command}"
+            );
+        }
+
+        window.hidden.push(SETTINGS);
+        let command = "where is Settings";
+        let result = run(&mut window, command, None);
+        assert_eq!(result.outcome, StepOutcome::Unmatched);
+        assert!(!crate::planner::takes_over(command, &result, None, false));
+        assert!(window.executed.is_empty());
+
+        let command = "open Frobnicate";
+        let result = run(&mut window, command, None);
+        assert_eq!(result.outcome, StepOutcome::Unmatched);
+        assert!(
+            crate::planner::takes_over(command, &result, None, false),
+            "an ordinary instruction the grammar cannot run still goes to the planner"
+        );
+    }
+
     fn approve(window: &mut Window, confirmed: &crate::shell::ConfirmationDetail) -> StepResult {
         execute_approved_in_window(
             window,
