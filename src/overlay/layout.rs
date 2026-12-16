@@ -197,29 +197,49 @@ pub(super) fn marker(
         }
     });
     let reach = metrics.outline_reach();
-    let across = || {
+    let area = |rect: TargetRect| i64::from(rect.width()) * i64::from(rect.height());
+    let covered = |strip: TargetRect| {
         screens
             .iter()
-            .filter(|screen| screen.left < target.right && screen.right > target.left)
+            .filter_map(|screen| screen.intersection(strip))
+            .map(area)
+            .sum::<i64>()
+            == area(strip)
     };
-    let along = || {
-        screens
-            .iter()
-            .filter(|screen| screen.top < target.bottom && screen.bottom > target.top)
+    let pull = |strip: &dyn Fn(i32) -> TargetRect| {
+        (0..reach).find(|&by| covered(strip(by))).unwrap_or(reach)
     };
+    let TargetRect {
+        left,
+        top,
+        right,
+        bottom,
+    } = target;
     let inside = TargetRect {
-        left: target
-            .left
-            .max(along().map(|s| s.left).min().unwrap_or(desktop.left) + reach),
-        top: target
-            .top
-            .max(across().map(|s| s.top).min().unwrap_or(desktop.top) + reach),
-        right: target
-            .right
-            .min(along().map(|s| s.right).max().unwrap_or(desktop.right) - reach),
-        bottom: target
-            .bottom
-            .min(across().map(|s| s.bottom).max().unwrap_or(desktop.bottom) - reach),
+        left: left
+            + pull(&|by| TargetRect {
+                left: left + by - reach,
+                right: left + by,
+                ..target
+            }),
+        top: top
+            + pull(&|by| TargetRect {
+                top: top + by - reach,
+                bottom: top + by,
+                ..target
+            }),
+        right: right
+            - pull(&|by| TargetRect {
+                left: right - by,
+                right: right - by + reach,
+                ..target
+            }),
+        bottom: bottom
+            - pull(&|by| TargetRect {
+                top: bottom - by,
+                bottom: bottom - by + reach,
+                ..target
+            }),
     };
     let outline = if inside.width() > 0 && inside.height() > 0 {
         inside
@@ -468,6 +488,26 @@ mod tests {
         .unwrap();
         assert!(marked.window.top >= screen.top, "{:?}", marked.window);
         assert!(marked.window.right <= screen.right, "{:?}", marked.window);
+    }
+
+    #[test]
+    fn a_target_beside_a_gap_between_monitors_keeps_its_outline_on_screen() {
+        let desktop = rect(0, 0, 2200, 1400);
+        let screens = [
+            rect(0, 0, 1000, 700),
+            rect(1200, 0, 2200, 700),
+            rect(900, 700, 1900, 1400),
+        ];
+        let target = rect(1200, 200, 1360, 270);
+        for dpi in [96, 144] {
+            let metrics = Metrics::at_dpi(dpi);
+            let marked = marker(target, desktop, &screens, false, &metrics).unwrap();
+            assert_eq!(
+                marked.outline,
+                rect(1200 + metrics.outline_reach(), 200, 1360, 270),
+                "{dpi} DPI"
+            );
+        }
     }
 
     #[test]
