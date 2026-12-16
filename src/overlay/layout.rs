@@ -1,21 +1,44 @@
-use super::contract::TargetRect;
+use super::{companion::cursor_tip, contract::TargetRect, label::Metrics};
 
-const GAP: i32 = 8;
-pub(super) const BORDER: i32 = 3;
-/// The label is this wide unless its text needs more room.
-pub(super) const LABEL_WIDTH: i32 = 340;
-/// Text that would need a wider label than this is shortened with an ellipsis.
-pub(super) const MAX_LABEL_WIDTH: i32 = 720;
-/// The wolf companion is drawn at this size, in physical pixels.
-pub(super) const WOLF_SIZE: i32 = 48;
-/// Space between the wolf and the label.
-const WOLF_GAP: i32 = 4;
-
-pub(super) struct Layout {
-    pub target: Option<TargetRect>,
-    pub label: TargetRect,
-    /// Absent only when no spot in the work area stays off the label and the target.
+/// The wolf head above the status pill, placed together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Companion {
+    pub pill: TargetRect,
+    /// The pill with room around it for its shadow: the pill window.
+    pub shadow: TargetRect,
+    /// The head centred above the pill. Absent only when the work area is too
+    /// short for it.
     pub wolf: Option<TargetRect>,
+}
+
+impl Companion {
+    /// Everything the companion draws on.
+    pub fn bounds(&self) -> TargetRect {
+        self.wolf
+            .map_or(self.shadow, |wolf| self.shadow.union(wolf))
+    }
+
+    /// Where the head's top-left corner is, or would be when it is left out:
+    /// the spot a drag moves and that [`companion_at`] places from.
+    pub fn anchor(&self, metrics: &Metrics) -> (i32, i32) {
+        let bounds = self.bounds();
+        (
+            bounds.left + (bounds.width() - metrics.wolf) / 2,
+            bounds.top,
+        )
+    }
+}
+
+/// The target outline and cursor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Marker {
+    pub target: TargetRect,
+    /// The rectangle the outline is drawn just outside of: the target, pulled
+    /// in from any desktop edge it touches so the outline stays on screen.
+    pub outline: TargetRect,
+    /// The target cursor, its tip at the target's centre.
+    pub cursor: Option<TargetRect>,
+    /// The target with room for the outline outside it, and the cursor.
     pub window: TargetRect,
 }
 
@@ -38,7 +61,7 @@ impl TargetRect {
         (rect.width() > 0 && rect.height() > 0).then_some(rect)
     }
 
-    fn union(self, other: Self) -> Self {
+    pub(super) fn union(self, other: Self) -> Self {
         Self {
             left: self.left.min(other.left),
             top: self.top.min(other.top),
@@ -46,145 +69,190 @@ impl TargetRect {
             bottom: self.bottom.max(other.bottom),
         }
     }
+
+    pub(super) fn grown(self, by: i32) -> Self {
+        Self {
+            left: self.left - by,
+            top: self.top - by,
+            right: self.right + by,
+            bottom: self.bottom + by,
+        }
+    }
 }
 
-pub(super) fn layout(
-    target: Option<TargetRect>,
-    desktop: TargetRect,
-    work_area: TargetRect,
-    label_width: i32,
-) -> Option<Layout> {
-    let area = work_area.intersection(desktop)?;
-    let target = target.and_then(|rect| rect.intersection(desktop));
-    let width = label_width
-        .clamp(LABEL_WIDTH, MAX_LABEL_WIDTH)
-        .min(area.width());
-    let height = 38.min(area.height());
-    let fallback_left = area.right.saturating_sub(width + GAP).max(area.left);
-    let fallback_top = area.top.saturating_add(GAP).min(area.bottom - height);
-    let (left, top) = target.map_or((fallback_left, fallback_top), |rect| {
-        let left = rect.left.clamp(area.left, area.right - width);
-        let above = rect.top.saturating_sub(height + GAP);
-        let below = rect.bottom.saturating_add(GAP).max(area.top);
-        if (area.top..=area.bottom - height).contains(&above) {
-            (left, above)
-        } else if below <= area.bottom - height {
-            (left, below)
-        } else {
-            let right = rect.right.saturating_add(GAP).max(area.left);
-            let left_side = rect
-                .left
-                .saturating_sub(width + GAP)
-                .min(area.right - width);
-            let top = rect.top.clamp(area.top, area.bottom - height);
-            if right <= area.right - width {
-                (right, top)
-            } else if left_side >= area.left {
-                (left_side, top)
-            } else {
-                (left, fallback_top)
-            }
+/// The companion with a pill `pill` pixels in size, the head's top-left corner
+/// at `origin` (see [`Companion::anchor`]) so the head stays put when the text
+/// changes, or without one at the top centre of `work`. It is clamped into the
+/// work area, and the head is left out when the work area is too short.
+pub(super) fn companion_at(
+    work: TargetRect,
+    origin: Option<(i32, i32)>,
+    pill: (i32, i32),
+    metrics: &Metrics,
+) -> Option<Companion> {
+    if work.width() <= 0 || work.height() <= 0 {
+        return None;
+    }
+    let shadow = metrics.shadow;
+    let pill_width = pill.0.min(work.width() - 2 * shadow).max(1);
+    let pill_height = pill.1.min(work.height() - 2 * shadow).max(1);
+    let tall = metrics.wolf + metrics.wolf_gap + pill_height + shadow;
+    let head = tall <= work.height() && metrics.wolf <= work.width();
+    let width = if head {
+        (pill_width + 2 * shadow).max(metrics.wolf)
+    } else {
+        pill_width + 2 * shadow
+    };
+    let height = if head { tall } else { pill_height + 2 * shadow };
+    let (left, top) = origin.map_or(
+        (
+            work.left + (work.width() - width) / 2,
+            work.top + metrics.gap,
+        ),
+        |(x, y)| (x - (width - metrics.wolf) / 2, y),
+    );
+    let left = left.clamp(work.left, (work.right - width).max(work.left));
+    let top = top.clamp(work.top, (work.bottom - height).max(work.top));
+    let pill_left = left + (width - pill_width) / 2;
+    let pill_top = top + height - shadow - pill_height;
+    let pill = TargetRect {
+        left: pill_left,
+        top: pill_top,
+        right: pill_left + pill_width,
+        bottom: pill_top + pill_height,
+    };
+    let wolf = head.then(|| {
+        let wolf_left = left + (width - metrics.wolf) / 2;
+        TargetRect {
+            left: wolf_left,
+            top,
+            right: wolf_left + metrics.wolf,
+            bottom: top + metrics.wolf,
         }
     });
-    let label = TargetRect {
-        left,
-        top,
-        right: left + width,
-        bottom: top + height,
-    };
-    let wolf = wolf_rect(label, target, area);
-    let window = [target, wolf]
-        .into_iter()
-        .flatten()
-        .fold(label, TargetRect::union);
-    Some(Layout {
-        target,
-        label,
+    Some(Companion {
+        pill,
+        shadow: pill.grown(shadow),
         wolf,
-        window,
     })
 }
 
-/// Beside the label, else above or below it: the first of those spots that fits
-/// in the work area without covering the label or the target. When none does,
-/// the free spot nearest the label, if there is one.
-fn wolf_rect(
-    label: TargetRect,
+/// The companion where [`companion_at`] puts it, unless that covers the
+/// target: then nudged just left of the target, else right of it, below it or
+/// above it, whichever first stays in the work area and a gap away from the
+/// target, or failing that just clear of its outline.
+pub(super) fn companion(
+    work: TargetRect,
     target: Option<TargetRect>,
-    area: TargetRect,
-) -> Option<TargetRect> {
-    if area.width() < WOLF_SIZE || area.height() < WOLF_SIZE {
-        return None;
+    origin: Option<(i32, i32)>,
+    pill: (i32, i32),
+    metrics: &Metrics,
+) -> Option<Companion> {
+    let placed = companion_at(work, origin, pill, metrics)?;
+    let Some(target) = target else {
+        return Some(placed);
+    };
+    let bounds = placed.bounds();
+    if bounds.intersection(target.grown(metrics.gap)).is_none() {
+        return Some(placed);
     }
-    let place = |left: i32, top: i32| {
-        let left = left.clamp(area.left, area.right - WOLF_SIZE);
-        let top = top.clamp(area.top, area.bottom - WOLF_SIZE);
+    let head = |left: i32, top: i32| (left + (bounds.width() - metrics.wolf) / 2, top);
+    [metrics.gap, metrics.outline_reach(), 0]
+        .into_iter()
+        .flat_map(|spacing| {
+            let keep_off = target.grown(spacing);
+            [
+                head(keep_off.left - bounds.width(), bounds.top),
+                head(keep_off.right, bounds.top),
+                head(bounds.left, keep_off.bottom),
+                head(bounds.left, keep_off.top - bounds.height()),
+            ]
+            .into_iter()
+            .filter_map(move |origin| companion_at(work, Some(origin), pill, metrics))
+            .filter(move |nudged| nudged.bounds().intersection(keep_off).is_none())
+        })
+        .next()
+        .or(Some(placed))
+}
+
+/// The outline around `target`, clipped to the desktop and pulled in from any
+/// edge that faces no monitor in `screens`, and with `pointer` the target
+/// cursor pointing at its centre.
+pub(super) fn marker(
+    target: TargetRect,
+    desktop: TargetRect,
+    screens: &[TargetRect],
+    pointer: bool,
+    metrics: &Metrics,
+) -> Option<Marker> {
+    let target = target.intersection(desktop)?;
+    let cursor = pointer.then(|| {
+        let left = target.left + target.width() / 2 - cursor_tip(metrics.cursor);
+        let top = target.top + target.height() / 2 - cursor_tip(metrics.cursor);
         TargetRect {
             left,
             top,
-            right: left + WOLF_SIZE,
-            bottom: top + WOLF_SIZE,
+            right: left + metrics.cursor,
+            bottom: top + metrics.cursor,
         }
+    });
+    let reach = metrics.outline_reach();
+    let area = |rect: TargetRect| i64::from(rect.width()) * i64::from(rect.height());
+    let covered = |strip: TargetRect| {
+        screens
+            .iter()
+            .filter_map(|screen| screen.intersection(strip))
+            .map(area)
+            .sum::<i64>()
+            == area(strip)
     };
-    let free = |wolf: &TargetRect| {
-        wolf.intersection(label).is_none()
-            && target.is_none_or(|target| wolf.intersection(target).is_none())
+    let pull = |strip: &dyn Fn(i32) -> TargetRect| {
+        (0..reach).find(|&by| covered(strip(by))).unwrap_or(reach)
     };
-    let middle = label.top + (label.height() - WOLF_SIZE) / 2;
-    let preferred = [
-        (label.left - WOLF_GAP - WOLF_SIZE, middle),
-        (label.right + WOLF_GAP, middle),
-        (label.left, label.top - WOLF_GAP - WOLF_SIZE),
-        (label.left, label.bottom + WOLF_GAP),
-    ];
-    if let Some(wolf) = preferred
-        .into_iter()
-        .map(|(left, top)| place(left, top))
-        .find(free)
-    {
-        return Some(wolf);
-    }
-    // Any free spot can slide left and up until it meets an edge of the work
-    // area, the label or the target, so trying every pair of those edges finds
-    // one whenever one exists. The nearest spot to the label wins, counting the
-    // gap as free space, so a spot that keeps the gap beats one that touches
-    // the label or target at the same distance.
-    [WOLF_GAP, 0]
-        .into_iter()
-        .flat_map(|spacing| {
-            let mut lefts = vec![area.left, area.right - WOLF_SIZE];
-            let mut tops = vec![area.top, area.bottom - WOLF_SIZE];
-            for rect in [Some(label), target].into_iter().flatten() {
-                lefts.extend([rect.right + spacing, rect.left - spacing - WOLF_SIZE]);
-                tops.extend([rect.bottom + spacing, rect.top - spacing - WOLF_SIZE]);
-            }
-            tops.into_iter()
-                .flat_map(move |top| lefts.clone().into_iter().map(move |left| (left, top)))
-                .map(move |(left, top)| (place(left, top), spacing))
-        })
-        .filter(|&(wolf, spacing)| {
-            let around = TargetRect {
-                left: wolf.left - spacing,
-                top: wolf.top - spacing,
-                right: wolf.right + spacing,
-                bottom: wolf.bottom + spacing,
-            };
-            free(&around) && free(&wolf)
-        })
-        .min_by_key(|&(wolf, spacing)| {
-            (
-                (distance(wolf, label) - spacing).max(0),
-                spacing != WOLF_GAP,
-            )
-        })
-        .map(|(wolf, _)| wolf)
-}
-
-/// Manhattan distance between the nearest edges of two rectangles.
-fn distance(a: TargetRect, b: TargetRect) -> i32 {
-    let dx = (b.left - a.right).max(a.left - b.right).max(0);
-    let dy = (b.top - a.bottom).max(a.top - b.bottom).max(0);
-    dx + dy
+    let TargetRect {
+        left,
+        top,
+        right,
+        bottom,
+    } = target;
+    let inside = TargetRect {
+        left: left
+            + pull(&|by| TargetRect {
+                left: left + by - reach,
+                right: left + by,
+                ..target
+            }),
+        top: top
+            + pull(&|by| TargetRect {
+                top: top + by - reach,
+                bottom: top + by,
+                ..target
+            }),
+        right: right
+            - pull(&|by| TargetRect {
+                left: right - by,
+                right: right - by + reach,
+                ..target
+            }),
+        bottom: bottom
+            - pull(&|by| TargetRect {
+                top: bottom - by,
+                bottom: bottom - by + reach,
+                ..target
+            }),
+    };
+    let outline = if inside.width() > 0 && inside.height() > 0 {
+        inside
+    } else {
+        target
+    };
+    let room = outline.grown(reach);
+    Some(Marker {
+        target,
+        outline,
+        cursor,
+        window: cursor.map_or(room, |cursor| room.union(cursor)),
+    })
 }
 
 #[cfg(test)]
@@ -200,250 +268,255 @@ mod tests {
         }
     }
 
-    #[test]
-    fn label_sits_above_the_target_when_there_is_room() {
-        let target = rect(400, 380, 520, 420);
-        let desktop = rect(0, 0, 800, 600);
-        let layout = layout(Some(target), desktop, desktop, LABEL_WIDTH).unwrap();
-        assert_eq!(layout.target, Some(target));
-        assert_eq!(layout.label, rect(400, 334, 740, 372));
-        assert_eq!(layout.wolf, Some(rect(348, 329, 396, 377)));
-        assert_eq!(layout.window, rect(348, 329, 740, 420));
-    }
+    const PILL: (i32, i32) = (100, 28);
+    const WORK: TargetRect = rect(0, 0, 1920, 1040);
 
-    #[test]
-    fn clips_the_outline_and_places_the_label_below_on_a_negative_origin_monitor() {
-        let desktop = rect(-800, 0, 1000, 600);
-        let work = rect(-800, 0, 0, 560);
-        let layout = layout(Some(rect(-810, -10, -650, 20)), desktop, work, LABEL_WIDTH).unwrap();
-        assert_eq!(layout.target, Some(rect(-800, 0, -650, 20)));
-        assert_eq!(layout.label, rect(-800, 28, -460, 66));
-        assert_eq!(layout.wolf, Some(rect(-456, 23, -408, 71)));
-        assert_eq!(layout.window, rect(-800, 0, -408, 71));
-    }
-
-    #[test]
-    fn tall_targets_prefer_the_right_side_then_the_left() {
-        let desktop = rect(0, 0, 1200, 600);
-        for (target, expected_label) in [
-            (rect(400, 10, 700, 590), rect(708, 10, 1048, 48)),
-            (rect(700, 10, 1000, 590), rect(352, 10, 692, 48)),
-        ] {
-            let layout = layout(Some(target), desktop, desktop, LABEL_WIDTH).unwrap();
-            assert_eq!(layout.label, expected_label);
-            assert_eq!(layout.label.intersection(target), None);
+    /// The pill and head stay in the work area, the head sits centred just
+    /// above the pill, and the shadow room surrounds the pill.
+    fn assert_placed(placed: &Companion, work: TargetRect, metrics: &Metrics) {
+        assert_eq!(placed.shadow, placed.pill.grown(metrics.shadow));
+        assert_eq!(placed.bounds().intersection(work), Some(placed.bounds()));
+        if let Some(wolf) = placed.wolf {
+            assert_eq!((wolf.width(), wolf.height()), (metrics.wolf, metrics.wolf));
+            assert_eq!(wolf.bottom + metrics.wolf_gap, placed.pill.top);
+            assert!((wolf.left + wolf.right - placed.pill.left - placed.pill.right).abs() <= 1);
         }
     }
 
-    #[test]
-    fn invalid_or_absent_target_renders_only_the_label() {
-        let desktop = rect(0, 0, 800, 600);
-        for target in [
-            None,
-            Some(rect(20, 20, 20, 40)),
-            Some(rect(900, 10, 930, 20)),
-        ] {
-            let layout = layout(target, desktop, desktop, LABEL_WIDTH).unwrap();
-            assert_eq!(layout.target, None);
-            assert_eq!(layout.label, rect(452, 8, 792, 46));
-            assert_eq!(layout.wolf, Some(rect(400, 3, 448, 51)));
-            assert_eq!(layout.window, rect(400, 3, 792, 51));
-        }
+    fn place(target: Option<TargetRect>, origin: Option<(i32, i32)>) -> Companion {
+        let metrics = Metrics::at_dpi(96);
+        let placed = companion(WORK, target, origin, PILL, &metrics).unwrap();
+        assert_placed(&placed, WORK, &metrics);
+        placed
     }
 
     #[test]
-    fn a_long_hint_widens_the_label_but_keeps_it_in_the_work_area() {
-        let desktop = rect(0, 0, 1200, 600);
-        let target = rect(1000, 300, 1100, 330);
-        let wide = layout(Some(target), desktop, desktop, 520).unwrap();
-        assert_eq!(wide.label, rect(680, 254, 1200, 292));
-        assert_eq!(wide.label.intersection(target), None);
-
-        let short = layout(Some(target), desktop, desktop, 80).unwrap();
-        assert_eq!(short.label.width(), LABEL_WIDTH);
-        let capped = layout(Some(target), desktop, desktop, 5_000).unwrap();
-        assert_eq!(capped.label.width(), MAX_LABEL_WIDTH);
-        let narrow = rect(0, 0, 500, 600);
-        let squeezed = layout(Some(rect(100, 300, 200, 330)), narrow, narrow, 5_000).unwrap();
-        assert_eq!(squeezed.label, rect(0, 254, 500, 292));
-    }
-
-    fn assert_wolf_placed(layout: &Layout, target: Option<TargetRect>, work: TargetRect) {
-        let wolf = layout.wolf.expect("the wolf has room");
-        assert_eq!((wolf.width(), wolf.height()), (WOLF_SIZE, WOLF_SIZE));
-        assert_eq!(
-            wolf.intersection(work),
-            Some(wolf),
-            "wolf {wolf:?} leaves {work:?}"
-        );
-        assert_eq!(wolf.intersection(layout.label), None);
-        if let Some(target) = target {
-            assert_eq!(wolf.intersection(target), None, "wolf covers {target:?}");
-        }
-        assert_eq!(layout.window.union(wolf), layout.window);
+    fn the_companion_sits_at_the_top_centre_of_the_work_area_by_default() {
+        let placed = place(None, None);
+        assert_eq!(placed.wolf, Some(rect(936, 8, 984, 56)));
+        assert_eq!(placed.pill, rect(910, 58, 1010, 86));
+        assert_eq!(placed.bounds(), rect(902, 8, 1018, 94));
     }
 
     #[test]
-    fn wolf_moves_to_the_free_side_of_the_label_at_screen_edges() {
-        let desktop = rect(0, 0, 1200, 600);
-        for (target, expected_label, expected_wolf) in [
-            (
-                rect(0, 300, 100, 330),
-                rect(0, 254, 340, 292),
-                rect(344, 249, 392, 297),
-            ),
-            (
-                rect(1100, 300, 1200, 330),
-                rect(860, 254, 1200, 292),
-                rect(808, 249, 856, 297),
-            ),
-            (
-                rect(600, 0, 700, 30),
-                rect(600, 38, 940, 76),
-                rect(548, 33, 596, 81),
-            ),
-            (
-                rect(600, 570, 700, 600),
-                rect(600, 524, 940, 562),
-                rect(548, 519, 596, 567),
-            ),
-        ] {
-            let placed = layout(Some(target), desktop, desktop, LABEL_WIDTH).unwrap();
-            assert_eq!(placed.label, expected_label);
-            assert_eq!(placed.wolf, Some(expected_wolf));
-            assert_wolf_placed(&placed, Some(target), desktop);
-        }
-    }
-
-    #[test]
-    fn wolf_stays_off_a_tall_target_on_either_side() {
-        let desktop = rect(0, 0, 1200, 600);
-        for (target, expected_wolf) in [
-            (rect(400, 10, 700, 590), rect(1052, 5, 1100, 53)),
-            (rect(700, 10, 1000, 590), rect(300, 5, 348, 53)),
-        ] {
-            let layout = layout(Some(target), desktop, desktop, LABEL_WIDTH).unwrap();
-            assert_eq!(layout.wolf, Some(expected_wolf));
-            assert_wolf_placed(&layout, Some(target), desktop);
-        }
-    }
-
-    #[test]
-    fn wolf_goes_above_or_below_a_label_as_wide_as_the_work_area() {
-        let narrow = rect(0, 0, 500, 600);
-        let target = rect(100, 300, 200, 330);
-        let layout = layout(Some(target), narrow, narrow, 5_000).unwrap();
-        assert_eq!(layout.label, rect(0, 254, 500, 292));
-        assert_eq!(layout.wolf, Some(rect(0, 202, 48, 250)));
-        assert_wolf_placed(&layout, Some(target), narrow);
-    }
-
-    #[test]
-    fn wolf_is_left_out_rather_than_covering_a_target_that_fills_the_screen() {
-        let desktop = rect(0, 0, 800, 600);
-        let target = rect(0, 0, 800, 600);
-        let layout = layout(Some(target), desktop, desktop, LABEL_WIDTH).unwrap();
-        assert_eq!(layout.wolf, None);
-        assert_eq!(layout.window, target);
-    }
-
-    #[test]
-    fn wolf_stays_in_the_work_area_and_off_the_target_across_a_monitor() {
-        let desktop = rect(-1920, 0, 1920, 1080);
+    fn the_top_centre_follows_the_monitor() {
+        let metrics = Metrics::at_dpi(96);
         let work = rect(-1920, 40, 0, 1040);
-        for left in (-1960..40).step_by(37) {
-            for top in (0..1080).step_by(29) {
-                for (width, height) in [(24, 24), (160, 32), (60, 700), (900, 120)] {
-                    let target = rect(left, top, left + width, top + height);
-                    let placed = layout(Some(target), desktop, work, LABEL_WIDTH).unwrap();
-                    if width < 200 && height < 200 {
-                        assert!(placed.wolf.is_some(), "no wolf beside {target:?}");
-                    }
-                    if placed.wolf.is_some() {
-                        assert_wolf_placed(&placed, placed.target, work);
-                    }
-                }
-            }
-        }
+        let placed = companion(work, None, None, PILL, &metrics).unwrap();
+        assert_eq!(placed.bounds(), rect(-1018, 48, -902, 134));
+        assert_placed(&placed, work, &metrics);
     }
 
     #[test]
-    fn wolf_finds_the_free_spot_beside_a_wide_target_just_below_the_top() {
-        let desktop = rect(0, 0, 1920, 1080);
-        let work = rect(0, 0, 1920, 1040);
-        for top in [46, 47] {
-            let target = rect(0, top, 600, top + 32);
-            let placed = layout(Some(target), desktop, work, LABEL_WIDTH).unwrap();
-            assert_eq!(placed.label, rect(0, top - 46, 340, top - 8));
-            assert_eq!(
-                placed.wolf,
-                Some(rect(0, top + 32 + WOLF_GAP, 48, top + 84))
+    fn a_remembered_spot_is_clamped_back_into_the_work_area() {
+        assert_eq!(
+            place(None, Some((334, 500))).bounds(),
+            rect(300, 500, 416, 586)
+        );
+        assert_eq!(
+            place(None, Some((1900, 1000))).bounds(),
+            rect(1804, 954, 1920, 1040)
+        );
+        assert_eq!(place(None, Some((-50, -50))).bounds(), rect(0, 0, 116, 86));
+    }
+
+    #[test]
+    fn the_companion_is_nudged_off_a_target_it_would_cover() {
+        let target = rect(900, 20, 1000, 60);
+        let placed = place(Some(target), None);
+        assert_eq!(placed.bounds(), rect(776, 8, 892, 94));
+        let at_edge = place(Some(rect(0, 0, 120, 40)), Some((0, 0)));
+        assert_eq!(at_edge.bounds(), rect(128, 0, 244, 86));
+        let wide = place(Some(rect(0, 0, 1920, 40)), None);
+        assert_eq!(wide.bounds(), rect(902, 48, 1018, 134));
+    }
+
+    #[test]
+    fn the_head_stays_put_when_the_text_width_changes() {
+        let metrics = Metrics::at_dpi(96);
+        for dpi in [96, 144] {
+            let metrics = Metrics::at_dpi(dpi);
+            let heads: Vec<_> = [(98, 28), (200, 28), (340, 46)]
+                .into_iter()
+                .map(|pill| {
+                    companion_at(WORK, Some((300, 500)), pill, &metrics)
+                        .unwrap()
+                        .wolf
+                })
+                .collect();
+            let expected = rect(300, 500, 300 + metrics.wolf, 500 + metrics.wolf);
+            assert!(
+                heads.iter().all(|&head| head == Some(expected)),
+                "{heads:?}"
             );
-            assert_wolf_placed(&placed, Some(target), work);
         }
+        let placed = place(None, Some((300, 500)));
+        assert_eq!(placed.anchor(&metrics), (300, 500));
     }
 
     #[test]
-    fn wolf_finds_a_free_spot_beside_a_long_hint_on_a_narrow_work_area() {
-        let desktop = rect(0, 0, 1000, 700);
-        let work = rect(100, 40, 900, 640);
-        let target = rect(60, 86, 850, 586);
-        let placed = layout(Some(target), desktop, work, 700).unwrap();
-        assert_eq!(placed.label, rect(100, 40, 800, 78));
-        assert_wolf_placed(&placed, Some(target), work);
+    fn a_target_too_big_for_the_gap_still_gets_a_clear_spot_when_one_fits() {
+        let metrics = Metrics::at_dpi(96);
+        let work = rect(0, 0, 800, 600);
+        let target = rect(0, 0, 800, 510);
+        let placed = companion(work, Some(target), None, PILL, &metrics).unwrap();
+        assert_eq!(placed.bounds(), rect(342, 513, 458, 599));
+        assert_eq!(
+            placed
+                .bounds()
+                .intersection(target.grown(metrics.outline_reach())),
+            None
+        );
+        assert_placed(&placed, work, &metrics);
     }
 
     #[test]
-    fn wolf_takes_the_nearest_free_spot_even_without_the_gap() {
-        let desktop = rect(0, 0, 800, 600);
-        for (target, expected_wolf) in [
-            (rect(40, 46, 748, 546), rect(752, 42, 800, 90)),
-            (rect(40, 46, 749, 546), rect(752, 38, 800, 86)),
-            (rect(40, 46, 750, 500), rect(752, 38, 800, 86)),
+    fn a_target_too_big_for_any_margin_still_gets_a_spot_off_it_when_one_fits() {
+        for (dpi, work, pill, target) in [
+            (96, rect(0, 0, 800, 600), PILL, rect(0, 0, 800, 512)),
+            (144, rect(0, 0, 1200, 900), (150, 43), rect(0, 0, 1200, 766)),
         ] {
-            let placed = layout(Some(target), desktop, desktop, MAX_LABEL_WIDTH).unwrap();
-            assert_eq!(placed.label, rect(40, 0, 760, 38));
-            assert_eq!(placed.wolf, Some(expected_wolf), "beside {target:?}");
-            assert_wolf_placed(&placed, Some(target), desktop);
+            let metrics = Metrics::at_dpi(dpi);
+            let placed = companion(work, Some(target), None, pill, &metrics).unwrap();
+            assert_eq!(placed.bounds().intersection(target), None, "{dpi} DPI");
+            assert_placed(&placed, work, &metrics);
         }
     }
 
-    /// Whether any spot in the work area leaves the label and target uncovered.
-    fn has_free_spot(placed: &Layout, work: TargetRect) -> bool {
-        (work.top..=work.bottom - WOLF_SIZE).any(|top| {
-            (work.left..=work.right - WOLF_SIZE).any(|left| {
-                let wolf = rect(left, top, left + WOLF_SIZE, top + WOLF_SIZE);
-                wolf.intersection(placed.label).is_none()
-                    && placed
-                        .target
-                        .is_none_or(|target| wolf.intersection(target).is_none())
-            })
-        })
+    #[test]
+    fn a_target_elsewhere_leaves_the_companion_at_the_top() {
+        assert_eq!(
+            place(Some(rect(400, 600, 520, 640)), None),
+            place(None, None)
+        );
     }
 
     #[test]
-    fn wolf_is_only_left_out_when_no_free_spot_exists() {
-        let desktop = rect(0, 0, 1000, 700);
-        let work = rect(100, 40, 900, 640);
-        for label_width in [LABEL_WIDTH, 700, 5_000] {
-            for left in (60..940).step_by(23).chain(95..105) {
-                // Labels just fit above targets that start 46 px below the work area's top.
-                for top in (0..700).step_by(17).chain(80..92) {
-                    for (width, height) in [(30, 30), (345, 32), (620, 40), (80, 560), (790, 500)] {
-                        let target = rect(left, top, left + width, top + height);
-                        let placed = layout(Some(target), desktop, work, label_width).unwrap();
-                        match placed.wolf {
-                            Some(_) => assert_wolf_placed(&placed, placed.target, work),
-                            None => {
-                                assert!(
-                                    !has_free_spot(&placed, work),
-                                    "wolf dropped beside {target:?}"
-                                );
-                            }
-                        }
-                    }
+    fn the_companion_stays_put_when_a_target_leaves_no_free_spot() {
+        assert_eq!(place(Some(WORK), None), place(None, None));
+    }
+
+    #[test]
+    fn the_head_is_left_out_of_a_work_area_too_short_for_it() {
+        let metrics = Metrics::at_dpi(96);
+        let strip = rect(0, 0, 800, 60);
+        let placed = companion(strip, None, None, PILL, &metrics).unwrap();
+        assert_eq!(placed.wolf, None);
+        assert_eq!(placed.pill, rect(350, 16, 450, 44));
+        assert_placed(&placed, strip, &metrics);
+    }
+
+    #[test]
+    fn a_wide_pill_stays_in_a_narrow_work_area() {
+        let metrics = Metrics::at_dpi(96);
+        let narrow = rect(0, 0, 300, 600);
+        let placed = companion(narrow, None, None, (340, 46), &metrics).unwrap();
+        assert_eq!(placed.pill.width(), 284);
+        assert_placed(&placed, narrow, &metrics);
+    }
+
+    #[test]
+    fn the_companion_stays_in_the_work_area_and_off_small_targets_across_a_monitor() {
+        let metrics = Metrics::at_dpi(96);
+        let work = rect(-1920, 40, 0, 1040);
+        for origin in [None, Some((-1000, 300)), Some((-200, 900))] {
+            for left in (-1960..40).step_by(37) {
+                for top in (0..1080).step_by(29) {
+                    let target = rect(left, top, left + 120, top + 32);
+                    let placed = companion(work, Some(target), origin, PILL, &metrics).unwrap();
+                    assert_placed(&placed, work, &metrics);
+                    assert_eq!(
+                        placed.bounds().intersection(target.grown(metrics.gap)),
+                        None,
+                        "covers {target:?} from {origin:?}"
+                    );
                 }
             }
         }
+    }
+
+    #[test]
+    fn every_size_scales_at_150_percent() {
+        let metrics = Metrics::at_dpi(144);
+        let placed = companion(WORK, None, None, (150, 43), &metrics).unwrap();
+        assert_eq!(placed.pill, rect(885, 87, 1035, 130));
+        assert_eq!(placed.wolf, Some(rect(924, 12, 996, 84)));
+        assert_placed(&placed, WORK, &metrics);
+    }
+
+    #[test]
+    fn the_marker_leaves_room_for_the_outline_and_points_the_cursor_at_the_centre() {
+        let metrics = Metrics::at_dpi(96);
+        let desktop = rect(0, 0, 800, 600);
+        let target = rect(400, 380, 520, 420);
+        let marked = marker(target, desktop, &[desktop], true, &metrics).unwrap();
+        assert_eq!(marked.cursor, Some(rect(458, 398, 490, 430)));
+        assert_eq!(marked.window, rect(397, 377, 523, 430));
+        let plain = marker(target, desktop, &[desktop], false, &metrics).unwrap();
+        assert_eq!(
+            (plain.cursor, plain.window),
+            (None, rect(397, 377, 523, 423))
+        );
+        let clipped = marker(rect(-10, -10, 30, 20), desktop, &[desktop], false, &metrics).unwrap();
+        assert_eq!(clipped.target, rect(0, 0, 30, 20));
+        assert_eq!(
+            clipped.outline,
+            rect(3, 3, 30, 20),
+            "pulled in from the edges"
+        );
+        assert_eq!(clipped.window, rect(0, 0, 33, 23));
+        assert_eq!(plain.outline, target);
+        assert_eq!(
+            marker(rect(900, 10, 930, 20), desktop, &[desktop], false, &metrics),
+            None
+        );
+    }
+
+    #[test]
+    fn a_target_at_its_monitors_edge_keeps_its_outline_on_that_monitor() {
+        let metrics = Metrics::at_dpi(96);
+        let desktop = rect(0, 0, 3520, 1080);
+        let screen = rect(1920, 180, 3520, 1080);
+        let close = rect(3474, 180, 3520, 210);
+        let marked = marker(
+            close,
+            desktop,
+            &[rect(0, 0, 1920, 1080), screen],
+            false,
+            &metrics,
+        )
+        .unwrap();
+        assert!(marked.window.top >= screen.top, "{:?}", marked.window);
+        assert!(marked.window.right <= screen.right, "{:?}", marked.window);
+    }
+
+    #[test]
+    fn a_target_beside_a_gap_between_monitors_keeps_its_outline_on_screen() {
+        let desktop = rect(0, 0, 2200, 1400);
+        let screens = [
+            rect(0, 0, 1000, 700),
+            rect(1200, 0, 2200, 700),
+            rect(900, 700, 1900, 1400),
+        ];
+        let target = rect(1200, 200, 1360, 270);
+        for dpi in [96, 144] {
+            let metrics = Metrics::at_dpi(dpi);
+            let marked = marker(target, desktop, &screens, false, &metrics).unwrap();
+            assert_eq!(
+                marked.outline,
+                rect(1200 + metrics.outline_reach(), 200, 1360, 270),
+                "{dpi} DPI"
+            );
+        }
+    }
+
+    #[test]
+    fn a_target_across_two_monitors_keeps_its_whole_outline() {
+        let metrics = Metrics::at_dpi(96);
+        let desktop = rect(0, 0, 3840, 1080);
+        let screens = [rect(0, 0, 1920, 1080), rect(1920, 0, 3840, 1080)];
+        let spanning = rect(1800, 300, 2000, 340);
+        let marked = marker(spanning, desktop, &screens, false, &metrics).unwrap();
+        assert_eq!(marked.outline, spanning);
     }
 }

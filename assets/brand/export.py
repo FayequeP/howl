@@ -43,7 +43,8 @@ STATES = ["idle", "listening", "working", "targeting", "asking", "done", "not-co
           "stopped", "error"]
 # The overlay draws the companion at this size from raw RGBA files, so it needs
 # no image decoder.
-OVERLAY_COMPANION = 48
+OVERLAY_COMPANION = 96
+OVERLAY_CURSOR = 64
 # Inno Setup 6.7 wizard images, (width, height), smallest first. The side image
 # keeps Inno's 164:314 shape and the header image is square; Inno picks the size
 # closest to what the display needs.
@@ -161,6 +162,7 @@ def main():
 
     for size in CURSOR_HOTSPOT:
         save_png(render("cursor.svg", size), WIN / f"cursor-{size}.png")
+    save_rgba(render("cursor.svg", OVERLAY_CURSOR), WIN / f"cursor-{OVERLAY_CURSOR}.rgba")
 
     for state in STATES:
         for size in (48, 72, 96):

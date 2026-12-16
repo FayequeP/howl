@@ -267,24 +267,27 @@ different features: `core::Engine` (tests and benchmarks only),
 | Skills | `src/skills/` | Saved tasks: the app and window a task runs in, control steps as role/name anchors, open/switch/key/wait-for-window steps, `{parameter}` text filled at replay, and the impact class recorded with each step. `record_task` turns an engine's journal of verified steps into a task, dropping failures and corrections; `replay_task` drives a `ReplayHost`, opening or switching to the app first, asking only for steps whose recorded or live class is not routine, and stopping at the first step it cannot find or confirm. The store reads version 1 and 2 files, writes version 1 while every task fits it, and lists, renames and deletes. Not yet wired to the tray or CLI: the CLI still records from tests only and replays through the older skill path. |
 | Brain | `src/brain/` | Suggest one typed action for an unmatched step via `Brain`; providers never dispatch actions. Not wired into the tray; see [Status](#status). |
 | Voice | `src/voice/` | CPU-only push-to-talk transcription with Vosk via `VoiceInput`. |
-| Overlay | `src/overlay/` | Click-through target outline with progress, confirmation, and result hints via `Overlay`. |
+| Overlay | `src/overlay/` | Click-through target outline and cursor, and the wolf companion with its status pill at the top of the screen (draggable by the head), for progress, confirmation, and result hints via `Overlay`. |
 | Tray | `src/tray/` | Native Windows notification icon, global shortcut (hold to talk, tap to type), stop keys and Stop bar, pause when the user touches the mouse or keyboard, outline before acting, voice setup, confirmation dialog that counts no answer in 30 s as no, a local text-only activity log (`%LOCALAPPDATA%\HowlPC\activity.log`, never typed text), and the Models window that chooses the model for multi-step tasks. |
 | Safety | `src/safety/` | Classify send, delete, pay, permissions and installer actions from English words in the control's name (or, for a click, toggle or select on a plain OK, Yes or Continue, in its window's text), require confirmation, veto admin/UAC, and audit decisions via `SafetyGate`. |
 | Benchmarks | `src/bench/`, `benchmarks/` | Time in-memory task fixtures and run the Windows spoken latency and memory gates. |
 | Distribution | `packaging/` | Build and test the unsigned Windows installer; no runtime interface. |
 
 On Windows, the standalone overlay example steps the wolf companion and its
-label through every state, outlining the target while it is targeting or
-asking:
+status pill through every state at the top of the screen. It outlines the
+target while targeting (with the target cursor) or asking, and flashes the
+outline once for a guide answer or a result. Drag the wolf's head to move the
+companion:
 
 ```sh
 cargo run --locked --example overlay -- 360 315 520 361
 ```
 
 Replace the four example coordinates with a visible target's left, top, right
-and bottom edges in physical desktop pixels. Add a state name (`idle`,
-`listening`, `working`, `targeting`, `asking`, `done`, `not-confirmed`,
-`stopped` or `error`) to show only that state with the outline for 60 seconds. The example does not click or
+and bottom edges in physical desktop pixels. Add a sample name (`idle`,
+`listening`, `working`, `targeting`, `paused`, `asking`, `guide`, `done`,
+`unverified`, `not-confirmed`, `stopped`, `error` or `long`) to show only that
+sample for 60 seconds, re-shown every 3 seconds. The example does not click or
 activate the target. The tray draws the same outline on the control it is
 about to act on; the voice CLI does not draw it.
 

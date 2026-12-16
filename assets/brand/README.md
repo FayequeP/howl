@@ -29,9 +29,10 @@ wizard.
 | `windows/app-icon.ico` | App, Start menu and taskbar icon: 16, 20, 24, 32, 40, 48, 64 and 256 px. |
 | `windows/tray-light.ico`, `windows/tray-dark.ico` | Notification area icon for light and dark taskbars: 16, 20, 24 and 32 px (100, 125, 150 and 200% scaling). |
 | `windows/cursor-32.png`, `cursor-48.png`, `cursor-64.png` | Target cursor rasters. |
+| `windows/cursor-64.rgba` | The 64 px cursor as raw straight RGBA rows, which the overlay embeds and scales to the monitor's DPI. |
 | `windows/app-icon/`, `windows/tray/` | Each ICO frame as a PNG, for review and for code that loads PNGs. |
 | `png/companion/companion-<state>-<size>.png` | Companion states at 48, 72 and 96 px (100, 150 and 200% scaling). |
-| `windows/companion/companion-<state>-48.rgba` | The 48 px companion states as raw straight RGBA rows, top row first, which the overlay embeds so it needs no image decoder. |
+| `windows/companion/companion-<state>-96.rgba` | The companion states at 96 px as raw straight RGBA rows, top row first, which the overlay embeds so it needs no image decoder and scales down to the monitor's DPI (48 px at 100%, 72 px at 150%). |
 | `windows/installer/wizard-image-<w>x<h>.bmp`, `wizard-small-image-<w>x<h>.bmp` | Inno Setup 6.7 wizard images in four sizes; Inno picks the one closest to the display's scaling. The side panel (202 × 386 to 430 × 824, Inno's 164:314 shape) has the head with keyline on ink; the square header (58 to 124 px) has the plain head on white. 24-bit BMP. |
 | `png/` | Large PNG copies of the marks, wordmark and lockups. |
 
@@ -83,13 +84,30 @@ of the screen, centred, above a 28 px tall status pill. That matches the size
 and position of the Skydive companion in the reference screenshot. The
 `asking` badge is a hint, not an approval control.
 
-In the overlay the companion sits beside the hint label, on the side away from
-the target, and moves above or below the label when neither side has room in
-the work area. If none of those spots is free, it takes the free spot nearest
-the label, keeping a 4 px gap when that costs no distance, and it is left out
-only when the label and target leave no room. It is drawn without anti-aliased
-edges, because the overlay window uses a colour key for transparency; the cream
-keyline hides the hard edge.
+In the overlay the wolf head sits centred 2 px above a frosted status pill,
+the same shape as the Skydive reference. On Windows 11 22H2 and later the pill
+sits on the system's acrylic backdrop for transient windows under a 72% light
+tint (`#FCFBF9`); elsewhere, or if Windows refuses the backdrop, it is the same
+light surface at 94%. Either way ink text keeps at least 8:1 contrast, even
+over black. The pill has a faint ink keyline and a soft shadow, and holds a
+status dot and the hint in ink, Segoe UI Semibold 13 px; at 100% scaling it is
+28 px tall for one line and 46 px for two, and grows with its text up to 340 px
+wide. Longer text wraps between words onto a second line and then ends with an
+ellipsis after a whole word. The dot is orange while listening or working,
+amber while it needs the user, green only for a confirmed success, red for an
+error, slate for a neutral or unconfirmed result and ink once stopped; the text
+always names the state too.
+
+The companion sits 8 px below the top of the work area, centred, on the monitor
+of the control it is about to use. The user can drag it by the head to another
+spot, which it keeps on that monitor for the session, clamped back into the
+work area; if it would cover the control, it moves just beside it. The control
+gets a 2 px rounded outline in the dot's colour just outside its edges, with a
+1 px light halo so it shows on dark controls; while targeting, the target
+cursor points at the control's centre. A result's outline flashes for a quarter
+of a second and fades out. Every size scales with the monitor's DPI. The
+overlay uses per-pixel alpha, so edges are smooth; only the head takes the
+mouse, everything else is click-through, and nothing takes focus.
 
 ## Cursor hotspot
 
