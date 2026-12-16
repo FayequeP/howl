@@ -578,6 +578,30 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_save_name_fits_in_the_label() {
+        use crate::{
+            overlay::layout::MAX_LABEL_WIDTH,
+            skills::{
+                FileSkills,
+                session::{Journal, save},
+            },
+        };
+        let dir = std::env::temp_dir().join(format!("zipline-label-fit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = FileSkills::open(dir.join("skills.txt")).unwrap();
+        for name in ["test", "remember the milk", "continue later", "uncheck all"] {
+            let reply = save(&mut store, &mut Journal::default(), name);
+            assert!(!reply.done, "{name}: {}", reply.message);
+            let text: Vec<u16> = reply.message.encode_utf16().collect();
+            let width = unsafe { text_width(&text) };
+            assert!(width > 0, "the label font measures text");
+            let needed = width.saturating_add(2 * LABEL_PADDING + 1);
+            assert!(needed <= MAX_LABEL_WIDTH, "{needed} px: {}", reply.message);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn an_early_timer_tick_rearms_for_only_the_remaining_time() {
         let now = Instant::now();
         let deadline = now + Duration::from_millis(u64::from(RESULT_EXPIRY_MS));
