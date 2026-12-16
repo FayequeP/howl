@@ -173,6 +173,15 @@ impl DispatchWindow {
     }
 }
 
+/// Windows marks mouse events it makes from a touchscreen or pen with this signature in
+/// `dwExtraInfo`, low byte excepted. They arrive flagged as injected, but they are the
+/// user's hand.
+const PEN_OR_TOUCH_SIGNATURE: usize = 0xFF51_5700;
+
+pub fn from_pen_or_touch(extra_info: usize) -> bool {
+    extra_info & 0xFFFF_FF00 == PEN_OR_TOUCH_SIGNATURE
+}
+
 /// Whether an input event belongs to Zipline rather than the user: it carries the action
 /// layer's tag, or it was injected without one while Zipline's own action was being
 /// dispatched. Untagged injected input outside that window, such as the On-Screen
@@ -552,6 +561,27 @@ mod tests {
         window.begin();
         window.clear();
         assert!(!ours(false, true, at), "the command ended");
+    }
+
+    #[test]
+    fn a_touch_or_pen_tap_is_the_user_s_hand_even_while_zipline_dispatches() {
+        assert!(from_pen_or_touch(0xFF51_5700));
+        assert!(
+            from_pen_or_touch(0xFF51_5780),
+            "touch, with the low byte set"
+        );
+        assert!(!from_pen_or_touch(0));
+        assert!(!from_pen_or_touch(zipline::actions::SYNTHETIC_INPUT_TAG));
+        assert!(!from_pen_or_touch(0x7F51_5700));
+        let window = DispatchWindow::default();
+        window.begin();
+        let injected = |extra| !from_pen_or_touch(extra);
+        assert!(
+            !zipline_input(false, injected(0xFF51_5780), || window
+                .covers(Instant::now())),
+            "a tap during an action pauses it"
+        );
+        assert!(zipline_input(false, injected(0), || window.covers(Instant::now())));
     }
 
     #[test]
