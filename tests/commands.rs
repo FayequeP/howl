@@ -1160,8 +1160,18 @@ fn menu_choices_keep_the_item_name_as_given() {
         ),
         (
             "pick the Delete item from the File menu",
-            choose(file, "Delete"),
+            choose(file, "the Delete item"),
             Impact::Delete,
+        ),
+        (
+            "choose Run command from the File menu",
+            choose(file, "Run command"),
+            Impact::Routine,
+        ),
+        (
+            "choose New Item from the File menu",
+            choose(file, "New Item"),
+            Impact::Routine,
         ),
         (
             "choose 12 from Font size",

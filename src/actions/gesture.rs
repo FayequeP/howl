@@ -4,8 +4,11 @@
 //! [`run`] is the trusted entry point. It assesses every control a gesture touches
 //! exactly as a click on that control (the same `assess_resolved_target` and safety
 //! gate as `Operation::Invoke`), including the menu item once the menu is open, and
-//! only then lets the executor act. A menu item is chosen only when its name equals the
-//! name the user gave; otherwise the menu is closed and nothing is chosen.
+//! only then lets the executor act. The menu item is assessed in its window, as a
+//! button of that window would be. A menu item is chosen only when its name equals the
+//! name the user gave; otherwise the menu is closed and nothing is chosen. An item that
+//! pastes or types is refused when the control it would put text into is a password
+//! field, and so is a drop onto one.
 
 use super::{
     contract::{Action, ActionError, Operation},
@@ -16,6 +19,7 @@ use crate::{
     safety::{
         assess_resolved_target,
         contract::{Decision, Impact, Proposal, SafetyGate},
+        secret_field::PasswordRefused,
     },
     uia::contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
     verification::contract::Verification,
@@ -85,6 +89,8 @@ pub enum Method {
     ShowContextMenu,
     /// Synthesized mouse or keyboard input under a foreground lease.
     Input,
+    /// Nothing: the list's items were already on screen.
+    AlreadyShown,
 }
 
 /// The change in the UI that shows the gesture took effect.
@@ -135,6 +141,8 @@ pub enum GestureError {
     Stopped,
     /// The input did not finish in time. Held input was released.
     TimedOut,
+    /// A key or mouse button could not be released. No more input is sent until it is.
+    InputStuck,
 }
 
 impl From<ActionError> for GestureError {
@@ -152,6 +160,7 @@ impl From<PlayError> for GestureError {
             PlayError::Stopped => Self::Stopped,
             PlayError::TimedOut => Self::TimedOut,
             PlayError::Rejected => Self::Unavailable,
+            PlayError::StillHeld => Self::InputStuck,
         }
     }
 }
@@ -193,6 +202,16 @@ pub trait GestureExecutor {
 
     /// Close the open menu without choosing anything. Does nothing when none is open.
     fn close_menu(&mut self);
+
+    /// UI Automation's `IsPassword` for a control of the window snapshot, or for the
+    /// control with keyboard focus. `None` when it cannot be read.
+    fn is_password(&mut self, field: Field) -> Option<bool>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Field {
+    Control(ElementRef),
+    Focused,
 }
 
 /// Why a gesture did not run to the end.
@@ -208,6 +227,9 @@ pub enum GestureStop {
     },
     /// Several items of the open menu have that name. Nothing was chosen.
     AmbiguousItem,
+    /// The gesture would paste, type or drop into a password field, or into a control
+    /// that cannot be shown not to be one.
+    PasswordField(PasswordRefused),
     Failed(GestureError),
 }
 
@@ -255,6 +277,7 @@ pub fn run(
         Gesture::Drag { from, to } => {
             clear(snapshot, *from, "drag", &mut guard)?;
             clear(snapshot, *to, "drop onto", &mut guard)?;
+            refuse_password(executor.is_password(Field::Control(*to)))?;
             stopped(&guard)?;
             Ok(executor.drag(*from, *to, guard.stop)?)
         }
@@ -265,12 +288,20 @@ pub fn run(
         }
         Gesture::Choose { menu, item } => {
             clear(snapshot, menu.target(), opening(*menu), &mut guard)?;
+            let receiver = password_receiver(executor, *menu);
+            if puts_text(item) {
+                refuse_password(receiver)?;
+            }
             stopped(&guard)?;
             let opened = executor.open_menu(*menu, guard.stop)?;
             let chosen = (|| {
                 stopped(&guard)?;
-                let target = menu_item(&opened.items, item)?.reference;
-                clear(&opened.items, target, "choose", &mut guard)?;
+                let chosen = menu_item(&opened.items, item)?;
+                if puts_text(&chosen.name) {
+                    refuse_password(receiver)?;
+                }
+                let target = chosen.reference;
+                clear(&in_window(snapshot, chosen), target, "choose", &mut guard)?;
                 stopped(&guard)?;
                 Ok(executor.choose(target, guard.stop)?)
             })();
@@ -279,6 +310,76 @@ pub fn run(
             }
             chosen
         }
+    }
+}
+
+/// Whether the control a menu's paste or typing item would put text into is a password
+/// field, read before the menu opens and takes focus: the control with focus, and for a
+/// context menu, its control too (a right click focuses it).
+fn password_receiver(executor: &mut dyn GestureExecutor, menu: MenuSource) -> Option<bool> {
+    let focused = executor.is_password(Field::Focused);
+    match menu {
+        MenuSource::Opener(_) => focused,
+        MenuSource::ContextOf(target) => {
+            match (focused, executor.is_password(Field::Control(target))) {
+                (Some(false), Some(false)) => Some(false),
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                _ => None,
+            }
+        }
+    }
+}
+
+fn refuse_password(is_password: Option<bool>) -> Result<(), GestureStop> {
+    if is_password == Some(false) {
+        Ok(())
+    } else {
+        Err(GestureStop::PasswordField(PasswordRefused))
+    }
+}
+
+/// A menu item that puts text into the focused control: any paste, and inserting,
+/// typing or filling in.
+fn puts_text(name: &str) -> bool {
+    let name = normalize_name(name);
+    let words: Vec<&str> = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    words.iter().any(|word| word.starts_with("paste"))
+        || words.first().is_some_and(|first| {
+            ["insert", "type", "autotype", "autofill", "fill", "emoji"].contains(first)
+        })
+}
+
+/// The window snapshot with the chosen menu item in it and the menu's other items left
+/// out, so the item is assessed as a button of the window would be: an agreeing name
+/// such as OK does whatever the window's text is about, and the menu's other items are
+/// separate actions that say nothing about it.
+fn in_window(window: &Snapshot, item: &Element) -> Snapshot {
+    let version = item.reference.snapshot;
+    let mut elements: Vec<Element> = window
+        .elements
+        .iter()
+        .enumerate()
+        .map(|(index, element)| Element {
+            reference: ElementRef {
+                snapshot: version,
+                id: u64::MAX - index as u64,
+            },
+            ..element.clone()
+        })
+        .filter(|element| element.reference.id != item.reference.id)
+        .collect();
+    elements.push(item.clone());
+    Snapshot {
+        version,
+        quality: if window.quality == TreeQuality::Usable {
+            TreeQuality::Usable
+        } else {
+            TreeQuality::Partial
+        },
+        elements,
     }
 }
 
@@ -321,17 +422,36 @@ fn clear(
 
 /// The one item of an open menu whose name is the name the user gave. Case, spacing,
 /// access-key `&` and a trailing ellipsis are ignored; nothing else is: no partial or
-/// fuzzy match, so an item the user did not name is never chosen.
+/// fuzzy match, so an item the user did not name is never chosen. Only when no item has
+/// the name as given do a leading "the" and a trailing "item", "option", "entry" or
+/// "command" count as the user's wording rather than the name, and then only one item
+/// may match: "Run command" is the Run command item when there is no "Run command".
 pub fn menu_item<'s>(items: &'s Snapshot, name: &str) -> Result<&'s Element, GestureStop> {
-    let wanted = normalize_name(name);
-    let mut matches = items
-        .elements
-        .iter()
-        .filter(|item| !wanted.is_empty() && normalize_name(&item.name) == wanted);
-    match (matches.next(), matches.next()) {
-        (Some(item), None) => Ok(item),
-        (Some(_), Some(_)) => Err(GestureStop::AmbiguousItem),
-        (None, _) => Err(GestureStop::NoSuchItem {
+    let named = |wanted: &str| -> Vec<&'s Element> {
+        let wanted = normalize_name(wanted);
+        items
+            .elements
+            .iter()
+            .filter(|item| !wanted.is_empty() && normalize_name(&item.name) == wanted)
+            .collect()
+    };
+    let mut matches = named(name);
+    if matches.is_empty() {
+        for wording in loose_wordings(name) {
+            for item in named(&wording) {
+                if !matches
+                    .iter()
+                    .any(|known| known.reference == item.reference)
+                {
+                    matches.push(item);
+                }
+            }
+        }
+    }
+    match matches[..] {
+        [item] => Ok(item),
+        [_, _, ..] => Err(GestureStop::AmbiguousItem),
+        [] => Err(GestureStop::NoSuchItem {
             offered: items
                 .elements
                 .iter()
@@ -340,6 +460,32 @@ pub fn menu_item<'s>(items: &'s Snapshot, name: &str) -> Result<&'s Element, Ges
                 .collect(),
         }),
     }
+}
+
+/// The name without the wording around it: "the Bold item" -> "the Bold", "Bold item",
+/// "Bold".
+fn loose_wordings(name: &str) -> Vec<String> {
+    let name = name.trim();
+    let without_the = name
+        .get(..4)
+        .filter(|head| head.eq_ignore_ascii_case("the "))
+        .map(|_| name[4..].trim_start());
+    let without_suffix = |text: &str| -> Option<String> {
+        [" item", " option", " entry", " command"]
+            .iter()
+            .find_map(|suffix| {
+                let split = text.len().checked_sub(suffix.len())?;
+                let (head, tail) = (text.get(..split)?, text.get(split..)?);
+                (tail.eq_ignore_ascii_case(suffix) && !head.trim().is_empty())
+                    .then(|| head.trim_end().to_owned())
+            })
+    };
+    let mut wordings: Vec<String> = Vec::new();
+    wordings.extend(without_the.map(str::to_owned));
+    wordings.extend(without_suffix(name));
+    wordings.extend(without_the.and_then(without_suffix));
+    wordings.retain(|wording| !wording.trim().is_empty());
+    wordings
 }
 
 /// What a [`FixtureGestures`] did, in order.
@@ -360,6 +506,8 @@ pub struct FixtureGestures {
     next_version: u64,
     /// Whether gestures show their expected effect.
     pub effective: bool,
+    /// The fields that read as password fields; every other reads as not one.
+    pub password_fields: Vec<Field>,
     pub log: Vec<FixtureStep>,
 }
 
@@ -372,6 +520,7 @@ impl FixtureGestures {
             open: None,
             next_version,
             effective: true,
+            password_fields: Vec::new(),
             log: Vec::new(),
         }
     }
@@ -504,6 +653,10 @@ impl GestureExecutor for FixtureGestures {
         if self.open.take().is_some() {
             self.log.push(FixtureStep::Closed);
         }
+    }
+
+    fn is_password(&mut self, field: Field) -> Option<bool> {
+        Some(self.password_fields.contains(&field))
     }
 }
 

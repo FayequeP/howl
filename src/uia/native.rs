@@ -822,6 +822,12 @@ pub(crate) struct Observation {
 }
 
 impl Observation {
+    /// Take the foreground from a later reading: Zipline brought the window forward to
+    /// act, which is not the action's effect.
+    pub(crate) fn take_foreground(&mut self, now: &Self) {
+        self.foreground = now.foreground;
+    }
+
     pub(crate) fn changed_to(&self, after: &Self) -> bool {
         let caption = matches!(
             (&self.caption, &after.caption),
