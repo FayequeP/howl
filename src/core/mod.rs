@@ -9,6 +9,7 @@ use crate::{
     safety::{
         assess_resolved_target,
         contract::{Decision, Impact, Proposal},
+        typing_impact,
     },
     skills::contract::{ReplayResolution, Skill, SkillReplayer, SkillStep},
     uia::contract::{Bounds, Element, ElementRef, Snapshot, UiEvent, UiEvents, UiReader},
@@ -182,7 +183,7 @@ impl InstructionLoop<'_> {
         report.operation = Some(proposal.action.operation.clone());
         let require_confirmation =
             suggested || (self.settings.confirm_live && !self.scope.is_simulated());
-        let (proposal, element) =
+        let (mut proposal, element) =
             match assess_resolved_target(&report.before, proposal, require_confirmation) {
                 Ok((proposal, element)) => (proposal, element.clone()),
                 Err(error) => {
@@ -191,6 +192,14 @@ impl InstructionLoop<'_> {
                 }
             };
         let target = proposal.action.target;
+        let typing = typing_impact(&proposal.action.operation, &element, || {
+            self.scope.value(target)
+        });
+        proposal.impact = match (proposal.impact, typing) {
+            (Impact::Routine | Impact::Unknown, Impact::Delete) => Impact::Delete,
+            (Impact::Routine, typing) => typing,
+            (impact, _) => impact,
+        };
         report.target = Some(element.clone());
         report.impact = Some(proposal.impact);
 
@@ -486,6 +495,10 @@ impl UiReader for SplitScope<'_> {
 
     fn identity(&mut self, element: ElementRef) -> Option<Vec<i32>> {
         self.reader.identity(element)
+    }
+
+    fn value(&mut self, element: ElementRef) -> Option<String> {
+        self.reader.value(element)
     }
 }
 

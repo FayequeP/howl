@@ -6,7 +6,7 @@ use crate::{
     },
     uia::{
         NativeUi, NativeUiEvents,
-        contract::{Snapshot, UiEvent},
+        contract::{ElementRef, Snapshot, UiEvent},
     },
 };
 use std::{
@@ -56,6 +56,10 @@ impl UiDriver for Desktop {
 
     fn snapshot(&mut self) -> Snapshot {
         self.inner.snapshot()
+    }
+
+    fn value(&mut self, element: ElementRef) -> Option<String> {
+        self.inner.value(element)
     }
 
     fn discard_pending(&mut self) {

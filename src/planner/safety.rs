@@ -663,13 +663,38 @@ mod tests {
     }
 
     #[test]
+    fn the_planner_opens_the_format_menu_without_asking_but_asks_before_formatting_a_disk() {
+        let click = act(Op::Click { control: 7 });
+        for name in ["Format", "Format Painter", "Format Cells..."] {
+            assert_eq!(
+                judge(&click, Some(&control(name))),
+                Impact::Routine,
+                "{name}"
+            );
+        }
+        for name in [
+            "Format...",
+            "Format disk",
+            "Format USB Drive (E:)",
+            "Format SD card",
+        ] {
+            assert_eq!(
+                judge(&click, Some(&control(name))),
+                Impact::Delete,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn the_planner_is_never_less_strict_than_the_product_classifier() {
         let click = act(Op::Click { control: 7 });
         for (name, impact) in [
             ("Order", Impact::Pay),
             ("Confirm order", Impact::Pay),
             ("Reset this PC", Impact::Delete),
-            ("Format", Impact::Delete),
+            ("Format USB Drive (E:)", Impact::Delete),
+            ("Format...", Impact::Delete),
             ("Empty", Impact::Delete),
             ("Overwrite", Impact::Delete),
             ("Accept", Impact::Permissions),

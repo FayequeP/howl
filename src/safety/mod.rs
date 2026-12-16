@@ -50,6 +50,27 @@ pub fn assess_resolved_target(
     Ok((proposal, element))
 }
 
+/// Typing sets a field's whole value: into a field that holds text it deletes that text,
+/// and into a field whose text cannot be read (`current` gives `None`) nobody can tell.
+/// A save or open dialog's "File name" box holds only the name the dialog suggests, and
+/// clearing a field is what the user asked for. `current` is read only for typing.
+pub fn typing_impact(
+    operation: &Operation,
+    target: &Element,
+    current: impl FnOnce() -> Option<String>,
+) -> Impact {
+    if !matches!(operation, Operation::SetValue(text) if !text.is_empty())
+        || crate::commands::same_name(&target.name, "File name")
+    {
+        return Impact::Routine;
+    }
+    match current().as_deref() {
+        Some("") => Impact::Routine,
+        Some(_) => Impact::Delete,
+        None => Impact::Unknown,
+    }
+}
+
 /// Invoke, toggle and select can all end in a mouse click on the control when it has
 /// no pattern for them, so each gets the decision a click would.
 fn can_click(operation: &Operation) -> bool {
@@ -782,6 +803,90 @@ mod tests {
             ("Replace the files in the destination", Impact::Delete),
         ] {
             assert_eq!(named_impact(name), impact, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_format_menu_and_text_formatting_stay_routine_but_formatting_storage_asks() {
+        for name in [
+            "Format",
+            "&Format",
+            "Format Painter",
+            "Format Cells...",
+            "Format Cells\u{2026}",
+            "Format Text",
+            "Format Document",
+            "Format as Table",
+        ] {
+            assert_eq!(named_impact(name), Impact::Routine, "{name}");
+        }
+        for name in [
+            "Format...",
+            "Format\u{2026}",
+            "Format disk",
+            "Format drive",
+            "Format USB Drive (E:)",
+            "Format C:",
+            "Format partition",
+            "Format partition table",
+            "Format volume",
+            "Format SD card",
+            "Format the USB stick",
+            "Quick format",
+        ] {
+            assert_eq!(named_impact(name), Impact::Delete, "{name}");
+        }
+        let menu = dialog(
+            TreeQuality::Usable,
+            &[(Role::Other, "Format"), (Role::Other, "Format Painter")],
+        );
+        assert_eq!(click(&menu, "Format"), Decision::Allow);
+        assert_eq!(click(&menu, "Format Painter"), Decision::Allow);
+        let drive = dialog(
+            TreeQuality::Usable,
+            &[(Role::Other, "Format..."), (Role::Button, "Format disk")],
+        );
+        assert_eq!(
+            click(&drive, "Format..."),
+            Decision::Confirm(Impact::Delete)
+        );
+        assert_eq!(
+            click(&drive, "Format disk"),
+            Decision::Confirm(Impact::Delete)
+        );
+    }
+
+    #[test]
+    fn typing_over_text_deletes_it_and_typing_into_an_unreadable_field_is_unknown() {
+        let field = |name: &str| Element {
+            reference: ElementRef { snapshot: 1, id: 1 },
+            role: Role::Edit,
+            name: name.into(),
+        };
+        let held = |text: &'static str| move || Some(text.to_owned());
+        let typed = Operation::SetValue("Hello".into());
+        let notes = field("Notes");
+        assert_eq!(
+            typing_impact(&typed, &notes, held("Keep me")),
+            Impact::Delete
+        );
+        assert_eq!(typing_impact(&typed, &notes, || None), Impact::Unknown);
+        assert_eq!(typing_impact(&typed, &notes, held("")), Impact::Routine);
+        assert_eq!(
+            typing_impact(&typed, &field("File name"), held("*.txt")),
+            Impact::Routine
+        );
+        for keeps in [
+            Operation::SetValue(String::new()),
+            Operation::Append("Hello".into()),
+            Operation::AppendSpoken("Hello".into()),
+            Operation::Invoke,
+        ] {
+            assert_eq!(
+                typing_impact(&keeps, &notes, held("Keep me")),
+                Impact::Routine,
+                "{keeps:?}"
+            );
         }
     }
 

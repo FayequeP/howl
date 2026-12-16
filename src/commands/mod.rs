@@ -492,7 +492,6 @@ pub(crate) fn named_impact(name: &str) -> Impact {
                 "erase",
                 "discard",
                 "empty",
-                "format",
                 "wipe",
                 "reset",
                 "overwrite",
@@ -548,6 +547,7 @@ pub(crate) fn named_impact(name: &str) -> Impact {
     const WHOLE_NAMES: &[(Impact, &[&str])] = &[(Impact::Install, &["get"])];
     // Modifier-letter apostrophes, as in "Donʼt", count as letters to Rust.
     const APOSTROPHES: &[char] = &['\u{2B9}', '\u{2BB}', '\u{2BC}', '\u{2BD}'];
+    let shown = name;
     let name = normalize_name(name);
     let words: Vec<&str> = name
         .split(|c: char| !c.is_alphanumeric() || APOSTROPHES.contains(&c))
@@ -565,11 +565,61 @@ pub(crate) fn named_impact(name: &str) -> Impact {
         if keywords
             .iter()
             .any(|keyword| phrase.contains(&format!(" {keyword} ")))
+            || (*impact == Impact::Delete && formats_storage(shown, &words))
         {
             return *impact;
         }
     }
     Impact::Routine
+}
+
+/// Formatting a disk, drive, partition, volume or card erases it. "Format" on its own
+/// opens the Format menu and formats text with a text word, as in "Format Painter" or
+/// "Format Cells...". Explorer's drive command is "Format..." on its own, and any other
+/// "Format ..." name still asks.
+fn formats_storage(name: &str, words: &[&str]) -> bool {
+    const STORAGE: &[&str] = &[
+        "disk",
+        "disks",
+        "drive",
+        "drives",
+        "partition",
+        "partitions",
+        "volume",
+        "volumes",
+        "usb",
+        "sd",
+        "card",
+        "cards",
+    ];
+    const TEXT: &[&str] = &[
+        "painter",
+        "cell",
+        "cells",
+        "text",
+        "font",
+        "paragraph",
+        "selection",
+        "document",
+        "code",
+        "shape",
+        "picture",
+        "table",
+        "chart",
+        "number",
+        "numbers",
+        "page",
+    ];
+    if !words.contains(&"format") {
+        return false;
+    }
+    if words.iter().any(|word| STORAGE.contains(word)) {
+        return true;
+    }
+    match words {
+        ["format"] => name.trim_end().ends_with(['.', '\u{2026}']),
+        _ => !words.iter().any(|word| TEXT.contains(word)),
+    }
 }
 
 fn trim_command(command: &str) -> &str {

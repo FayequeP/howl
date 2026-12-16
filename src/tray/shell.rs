@@ -919,6 +919,13 @@ mod tests {
         fn bounds(&mut self, element: ElementRef) -> Option<Bounds> {
             (element.id == 1).then_some(SAVE_BOUNDS)
         }
+
+        fn value(&mut self, element: ElementRef) -> Option<String> {
+            match element.id {
+                11 => Some("Draft I want to keep".into()),
+                _ => self.0.value(element),
+            }
+        }
     }
 
     /// An executor that is not flagged as a simulation, so the policy treats it as a
@@ -986,6 +993,8 @@ mod tests {
                 Role::Button,
                 "Export the quarterly report to the shared finance folder",
             ),
+            (11, Role::Edit, "Notes"),
+            (12, Role::Edit, "Subject"),
         ])
     }
 
@@ -1076,6 +1085,44 @@ mod tests {
                 }),
                 Seen::Acted(Operation::SetValue("quarterly report".into())),
             ]
+        );
+    }
+
+    #[test]
+    fn typing_over_a_field_that_holds_text_asks_as_delete_and_an_empty_field_does_not() {
+        let (asked, seen) = run_live("type Hello into Notes", usize::MAX, None);
+        assert_eq!(
+            asked.outcome,
+            StepOutcome::NeedsConfirmation(Impact::Delete)
+        );
+        assert_eq!(seen, [], "the text is not replaced before a yes");
+        let detail = asked.confirmation.expect("the exact action to approve");
+        let (approved, seen) = run_live("", usize::MAX, Some(&detail));
+        assert_eq!(
+            approved.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+        assert!(
+            matches!(&seen[..], [Seen::Preview(preview), Seen::Acted(Operation::SetValue(text))] if preview.approved && text == "Hello"),
+            "{seen:?}"
+        );
+
+        let (typed, seen) = run_live("type Hello into Subject", usize::MAX, None);
+        assert_eq!(
+            typed.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+        assert_eq!(typed.confirmation, None);
+        assert_eq!(
+            seen.last(),
+            Some(&Seen::Acted(Operation::SetValue("Hello".into())))
+        );
+
+        let (cleared, _) = run_live("clear Notes", usize::MAX, None);
+        assert_eq!(
+            cleared.outcome,
+            StepOutcome::Completed(Verification::Verified),
+            "clearing is what the user asked for"
         );
     }
 
@@ -1312,6 +1359,35 @@ mod tests {
             approved,
             Duration::from_millis(200),
         )
+    }
+
+    #[test]
+    fn a_typed_click_on_the_format_menu_runs_but_formatting_a_disk_asks() {
+        let notepad = fixture_snapshot(&[
+            (1, Role::Other, "Format"),
+            (2, Role::Other, "Format Painter"),
+        ]);
+        for command in ["click Format", "click Format Painter"] {
+            let result = run_fixture(notepad.clone(), command, None, None);
+            assert_eq!(
+                result.outcome,
+                StepOutcome::Completed(Verification::Verified),
+                "{command}"
+            );
+            assert_eq!(result.confirmation, None, "{command}");
+        }
+        let explorer = fixture_snapshot(&[
+            (1, Role::Other, "Format..."),
+            (2, Role::Button, "Format USB Drive (E:)"),
+        ]);
+        for command in ["click Format...", "click Format USB Drive"] {
+            let result = run_fixture(explorer.clone(), command, None, None);
+            assert_eq!(
+                result.outcome,
+                StepOutcome::NeedsConfirmation(Impact::Delete),
+                "{command}"
+            );
+        }
     }
 
     #[test]

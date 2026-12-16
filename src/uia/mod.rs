@@ -6,7 +6,7 @@ pub(crate) mod native;
 #[cfg(windows)]
 pub use native::{NativeUi, NativeUiEvents};
 
-use contract::{Snapshot, TreeQuality, UiEvent, UiEvents, UiReader};
+use contract::{ElementRef, Snapshot, TreeQuality, UiEvent, UiEvents, UiReader};
 use std::{cell::RefCell, collections::VecDeque, rc::Rc, time::Duration};
 
 /// A field's value as a controls table may show it: \`read\` runs only for a field known
@@ -66,6 +66,15 @@ impl Default for FixtureUi {
 impl UiReader for FixtureUi {
     fn snapshot(&mut self) -> Snapshot {
         self.snapshot.clone()
+    }
+
+    /// A fixture's fields hold no text.
+    fn value(&mut self, element: ElementRef) -> Option<String> {
+        self.snapshot
+            .elements
+            .iter()
+            .any(|known| known.reference == element)
+            .then(String::new)
     }
 }
 

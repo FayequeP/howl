@@ -136,6 +136,10 @@ impl UiReader for SharedReader {
     fn snapshot(&mut self) -> Snapshot {
         self.0.borrow().clone()
     }
+
+    fn value(&mut self, _element: ElementRef) -> Option<String> {
+        Some(String::new())
+    }
 }
 
 fn replay(

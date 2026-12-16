@@ -34,6 +34,10 @@ pub trait UiDriver {
         false
     }
     fn snapshot(&mut self) -> Snapshot;
+    /// See [`UiReader::value`].
+    fn value(&mut self, _element: ElementRef) -> Option<String> {
+        None
+    }
     fn discard_pending(&mut self);
     fn next_event(&mut self, timeout: Duration) -> Option<UiEvent>;
     fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError>;
@@ -331,6 +335,10 @@ where
 
     fn snapshot(&mut self) -> Snapshot {
         self.reader.snapshot()
+    }
+
+    fn value(&mut self, element: ElementRef) -> Option<String> {
+        self.reader.value(element)
     }
 
     fn discard_pending(&mut self) {
