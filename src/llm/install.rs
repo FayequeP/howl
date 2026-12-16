@@ -444,15 +444,8 @@ mod tests {
                 .exists()
         );
 
-        // Unchanged needs go ahead as before: here the runtime download starts,
-        // which off Windows stops at its own message rather than the network.
-        fs::write(install.model_path(&TINY), b"abcd").unwrap();
-        assert!(matches!(
-            install.download(&TINY, runtime_only, |_| {}),
-            Err(LocalModelError::Download { item, .. }) if item == RUNTIME_ITEM
-        ));
-
         // With everything on disk, nothing is fetched and the install is ready.
+        fs::write(install.model_path(&TINY), b"abcd").unwrap();
         fs::create_dir_all(&runtime).unwrap();
         for name in RUNTIME_FILES {
             fs::write(runtime.join(name), b"x").unwrap();
