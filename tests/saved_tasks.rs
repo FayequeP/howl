@@ -1461,3 +1461,820 @@ fn a_save_that_would_not_read_back_is_refused_and_the_file_is_kept() {
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }
+
+/// Save, list, replay and delete as the tray does them, against fake windows.
+mod tray_skills {
+    use super::temp_file;
+    use std::{
+        cell::{Cell, RefCell},
+        collections::{HashMap, VecDeque},
+        rc::Rc,
+        time::{Duration, Instant},
+    };
+    use zipline::{
+        actions::{
+            contract::{Action, ActionError, Operation, Receipt, Route},
+            desktop::{
+                DesktopAction, DesktopError, DesktopExecutor, DesktopReport, FixtureDesktop,
+                WindowInfo, WindowRef,
+            },
+        },
+        core::contract::{InstructionLoop, Operator, Planned, Resolved, Scope, Settings, Step},
+        overlay::contract::WolfState,
+        safety::{
+            FixedPolicy,
+            contract::{Impact, Proposal},
+        },
+        skills::{
+            FileSkills, TaskStore,
+            replay::{Confirmation, ReplayOutcome},
+            session::{
+                FieldReading, Journal, REPLAY_TIMEOUT, ReplayDesktop, ReplayUi, SkillCommand,
+                delete, is_saved, list, parse_command, password_evidence, replay, save,
+            },
+            task::WindowView,
+        },
+        uia::contract::{
+            ChangeKind, Element, ElementRef, Role, Snapshot, TreeQuality, UiEvent, UiEvents,
+            UiReader,
+        },
+        verification::EventVerifier,
+    };
+
+    const NOTEPAD: usize = 0x10;
+    const TIMEOUT: Duration = Duration::from_millis(50);
+
+    type Log = Rc<RefCell<Vec<String>>>;
+
+    /// A window's controls. A control named in `silent` shows no effect when used.
+    struct Win {
+        version: u64,
+        elements: Vec<(Role, String)>,
+        silent: Vec<String>,
+        /// How long after an action its effect shows.
+        delay: Duration,
+    }
+
+    type Windows = Rc<RefCell<HashMap<usize, Win>>>;
+
+    fn snapshot_of(win: &Win) -> Snapshot {
+        Snapshot {
+            version: win.version,
+            quality: TreeQuality::Usable,
+            elements: win
+                .elements
+                .iter()
+                .zip(1..)
+                .map(|((role, name), id)| Element {
+                    reference: ElementRef {
+                        snapshot: win.version,
+                        id,
+                    },
+                    role: *role,
+                    name: name.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    /// One fake window's controls, read and used the way the tray's window scope is.
+    struct FakeScope {
+        handle: usize,
+        windows: Windows,
+        events: VecDeque<UiEvent>,
+        log: Log,
+        /// Set when an action runs, as a stop key pressed while it runs would be.
+        stop_on_action: Option<Rc<Cell<bool>>>,
+    }
+
+    impl UiReader for FakeScope {
+        fn snapshot(&mut self) -> Snapshot {
+            self.windows
+                .borrow()
+                .get(&self.handle)
+                .map(snapshot_of)
+                .unwrap_or(Snapshot {
+                    version: 0,
+                    quality: TreeQuality::Unavailable,
+                    elements: Vec::new(),
+                })
+        }
+    }
+
+    impl UiEvents for FakeScope {
+        fn discard_pending(&mut self) {
+            self.events.clear();
+        }
+
+        fn next_event(&mut self, timeout: Duration) -> Option<UiEvent> {
+            let event = self.events.pop_front()?;
+            let delay = self.windows.borrow().get(&self.handle)?.delay;
+            if delay > timeout {
+                std::thread::sleep(timeout);
+                return None;
+            }
+            std::thread::sleep(delay);
+            Some(event)
+        }
+    }
+
+    impl Scope for FakeScope {
+        fn execute(&mut self, action: &Action, _route: Route) -> Result<Receipt, ActionError> {
+            let windows = self.windows.borrow();
+            let win = windows.get(&self.handle).ok_or(ActionError::Unavailable)?;
+            if action.target.snapshot != win.version {
+                return Err(ActionError::StaleTarget);
+            }
+            let (_, name) = win
+                .elements
+                .get(action.target.id as usize - 1)
+                .ok_or(ActionError::StaleTarget)?;
+            self.log
+                .borrow_mut()
+                .push(format!("{:?} {name}", action.operation));
+            let kind = match action.operation {
+                Operation::SetValue(_) | Operation::Append(_) => ChangeKind::ValueChanged,
+                _ => ChangeKind::Invoked,
+            };
+            let expected = UiEvent {
+                source: action.target,
+                kind,
+            };
+            if !win.silent.contains(name) {
+                self.events.push_back(expected);
+            }
+            if let Some(stop) = &self.stop_on_action {
+                stop.set(true);
+            }
+            Ok(Receipt { expected })
+        }
+    }
+
+    struct Desk {
+        desktop: FixtureDesktop,
+        windows: Windows,
+        log: Log,
+        stop_on_action: Option<Rc<Cell<bool>>>,
+    }
+
+    impl ReplayDesktop for Desk {
+        fn windows(&mut self) -> Vec<WindowInfo> {
+            self.desktop.windows.clone()
+        }
+
+        fn execute(&mut self, action: &DesktopAction) -> Result<DesktopReport, DesktopError> {
+            self.log.borrow_mut().push(format!("{action:?}"));
+            self.desktop.execute(action)
+        }
+
+        fn attach(&mut self, window: &WindowInfo) -> Option<Box<dyn Scope>> {
+            Some(Box::new(FakeScope {
+                handle: window.window.handle,
+                windows: self.windows.clone(),
+                events: VecDeque::new(),
+                log: self.log.clone(),
+                stop_on_action: self.stop_on_action.clone(),
+            }))
+        }
+    }
+
+    fn notepad_info() -> WindowInfo {
+        WindowInfo {
+            window: WindowRef {
+                handle: NOTEPAD,
+                process_id: 0x10,
+                thread_id: 0x11,
+            },
+            title: "Untitled - Notepad".into(),
+            class: "Notepad".into(),
+            process: "notepad.exe".into(),
+            owner: None,
+        }
+    }
+
+    fn desk(silent: &[&str]) -> Desk {
+        let mut desktop = FixtureDesktop::new([]);
+        desktop.windows.push(notepad_info());
+        let win = Win {
+            version: 7,
+            elements: [
+                (Role::Edit, "Text editor"),
+                (Role::Button, "Save"),
+                (Role::Button, "Export"),
+                (Role::Button, "Delete draft"),
+                (Role::Edit, "Password"),
+            ]
+            .into_iter()
+            .map(|(role, name)| (role, name.to_owned()))
+            .collect(),
+            silent: silent.iter().map(|name| (*name).to_owned()).collect(),
+            delay: Duration::ZERO,
+        };
+        Desk {
+            desktop,
+            windows: Rc::new(RefCell::new(HashMap::from([(NOTEPAD, win)]))),
+            log: Log::default(),
+            stop_on_action: None,
+        }
+    }
+
+    /// The person: answers questions in order, and can press the stop key while the
+    /// `stop_at`-th outline is shown.
+    #[derive(Default)]
+    struct Person {
+        answers: VecDeque<bool>,
+        asked: Vec<Confirmation>,
+        outlined: Vec<String>,
+        progress: Vec<String>,
+        stop_at: Option<usize>,
+        stop: Rc<Cell<bool>>,
+    }
+
+    impl ReplayUi for Person {
+        fn stopped(&self) -> bool {
+            self.stop.get()
+        }
+
+        fn progress(&mut self, text: &str) {
+            self.progress.push(text.into());
+        }
+
+        fn outline(&mut self, planned: &Planned<'_>) -> bool {
+            self.outlined.push(planned.target.name.clone());
+            if self.stop_at == Some(self.outlined.len()) {
+                self.stop.set(true);
+                return false;
+            }
+            true
+        }
+
+        fn announce_action(&mut self, text: &str) -> bool {
+            self.outlined.push(text.into());
+            true
+        }
+
+        fn ask(&mut self, request: &Confirmation) -> bool {
+            self.asked.push(request.clone());
+            self.answers.pop_front().unwrap_or(false)
+        }
+    }
+
+    /// Approves what the person approved in the tray's confirmation box.
+    struct Approving;
+
+    impl Operator for Approving {
+        fn confirm(&mut self, _planned: &Planned<'_>) -> bool {
+            true
+        }
+    }
+
+    /// Run instructions on the desk's Notepad through the instruction loop, noting each
+    /// step in the journal the way the tray does.
+    fn run_instructions(desk: &mut Desk, journal: &mut Journal, steps: &[(&str, Operation)]) {
+        let mut scope = desk.attach(&notepad_info()).unwrap();
+        for (name, operation) in steps {
+            let snapshot = scope.snapshot();
+            let target = snapshot
+                .elements
+                .iter()
+                .find(|element| element.name == *name)
+                .unwrap()
+                .reference;
+            let impact = if name.starts_with("Delete") {
+                Impact::Delete
+            } else {
+                Impact::Routine
+            };
+            journal.begin(Instant::now());
+            let report = InstructionLoop {
+                scope: &mut *scope,
+                safety: &FixedPolicy,
+                verifier: &mut EventVerifier,
+                operator: &mut Approving,
+                settings: Settings {
+                    route: Route::ForegroundAllowed,
+                    confirm_live: false,
+                    timeout: TIMEOUT,
+                },
+            }
+            .run_on(
+                snapshot,
+                Step::new(|_: &Snapshot| {
+                    Resolved::Proposal(Proposal {
+                        action: Action {
+                            target,
+                            operation: operation.clone(),
+                        },
+                        impact,
+                    })
+                }),
+            );
+            let after = scope.snapshot();
+            journal.note(
+                WindowView {
+                    title: "Untitled - Notepad".into(),
+                    class: "Notepad".into(),
+                    process: "notepad.exe".into(),
+                },
+                &report,
+                after,
+                Some(*name == "Password"),
+                Instant::now(),
+            );
+        }
+        desk.log.borrow_mut().clear();
+    }
+
+    fn typed(text: &str) -> Operation {
+        Operation::SetValue(text.into())
+    }
+
+    fn saved_store(name: &str, desk: &mut Desk, steps: &[(&str, Operation)]) -> FileSkills {
+        let mut store = FileSkills::open(temp_file(name)).unwrap();
+        let mut journal = Journal::default();
+        run_instructions(desk, &mut journal, steps);
+        let reply = save(&mut store, &mut journal, "weekly note");
+        assert!(reply.done, "{}", reply.message);
+        store
+    }
+
+    #[test]
+    fn reads_save_list_replay_and_delete_without_taking_ordinary_instructions() {
+        let saved = |name: &str| name.eq_ignore_ascii_case("weekly note");
+        assert_eq!(
+            parse_command("Remember this as \"weekly note\".", saved),
+            Some(SkillCommand::Save("weekly note".into()))
+        );
+        assert_eq!(
+            parse_command("what have I saved?", saved),
+            Some(SkillCommand::List)
+        );
+        assert_eq!(
+            parse_command("Weekly Note", saved),
+            Some(SkillCommand::Replay("Weekly Note".into()))
+        );
+        assert_eq!(
+            parse_command("run weekly note", saved),
+            Some(SkillCommand::Replay("weekly note".into()))
+        );
+        assert_eq!(
+            parse_command("forget weekly note", saved),
+            Some(SkillCommand::Delete("weekly note".into()))
+        );
+        for instruction in ["run", "click Run", "run tests", "delete draft", "save"] {
+            assert_eq!(parse_command(instruction, saved), None, "{instruction}");
+        }
+    }
+
+    #[test]
+    fn saves_the_steps_just_run_lists_them_replays_them_and_deletes_them() {
+        let mut desk = desk(&[]);
+        let mut store = saved_store(
+            "tray-roundtrip",
+            &mut desk,
+            &[
+                ("Text editor", typed("Monday notes")),
+                ("Save", Operation::Invoke),
+            ],
+        );
+        let path = store.path().to_owned();
+        assert!(is_saved(&store, "Weekly  note"));
+
+        let reloaded = FileSkills::open(&path).unwrap();
+        let listed = list(&reloaded);
+        assert!(
+            listed.message.contains("weekly note (2 steps)"),
+            "{}",
+            listed.message
+        );
+
+        let task = reloaded.task("weekly note").unwrap().clone();
+        let mut person = Person::default();
+        let result = replay(&task, &mut desk, &mut person, &FixedPolicy, TIMEOUT);
+        assert_eq!(
+            result.outcome,
+            ReplayOutcome::Completed,
+            "{}",
+            result.reply.message
+        );
+        assert_eq!(result.reply.wolf, WolfState::Done);
+        assert_eq!(
+            *desk.log.borrow(),
+            ["SetValue(\"Monday notes\") Text editor", "Invoke Save"]
+        );
+        assert_eq!(person.outlined, ["Text editor", "Save"]);
+        assert!(person.asked.is_empty());
+        assert_eq!(person.progress, ["Replaying \"weekly note\""]);
+
+        let deleted = delete(&mut store, "WEEKLY NOTE");
+        assert!(deleted.done, "{}", deleted.message);
+        assert!(FileSkills::open(&path).unwrap().list().is_empty());
+        assert!(!delete(&mut store, "weekly note").done);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn nothing_is_saved_from_steps_that_did_not_run_or_were_not_confirmed() {
+        let mut desk = desk(&["Export"]);
+        let mut store = FileSkills::open(temp_file("tray-unconfirmed")).unwrap();
+        let mut journal = Journal::default();
+        let empty = save(&mut store, &mut journal, "empty task");
+        assert!(!empty.done);
+        assert_eq!(empty.wolf, WolfState::Error);
+        run_instructions(&mut desk, &mut journal, &[("Export", Operation::Invoke)]);
+        assert_eq!(journal.entries().len(), 1);
+        assert!(!save(&mut store, &mut journal, "export report").done);
+        assert!(store.list().is_empty());
+        std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_long_pause_starts_a_new_task() {
+        let mut desk = desk(&[]);
+        let mut journal = Journal::default();
+        run_instructions(&mut desk, &mut journal, &[("Save", Operation::Invoke)]);
+        journal.begin(Instant::now() + Journal::GAP / 2);
+        assert_eq!(journal.entries().len(), 1);
+        journal.begin(Instant::now() + Journal::GAP * 2);
+        assert!(journal.entries().is_empty());
+    }
+
+    #[test]
+    fn replay_stops_at_the_first_unconfirmed_step_and_says_which() {
+        let mut desk = desk(&[]);
+        let store = saved_store(
+            "tray-unverified",
+            &mut desk,
+            &[("Export", Operation::Invoke), ("Save", Operation::Invoke)],
+        );
+        let task = store.task("weekly note").unwrap().clone();
+        desk.windows
+            .borrow_mut()
+            .get_mut(&NOTEPAD)
+            .unwrap()
+            .silent
+            .push("Export".into());
+        let mut person = Person::default();
+        let result = replay(&task, &mut desk, &mut person, &FixedPolicy, TIMEOUT);
+        assert!(matches!(result.outcome, ReplayOutcome::Stopped(ref stop) if stop.step == 0));
+        assert_eq!(
+            result.reply.message,
+            "\"weekly note\": Stopped at step 1 (press button \"Export\"): its effect could not be confirmed."
+        );
+        assert_eq!(result.reply.wolf, WolfState::Error);
+        assert_eq!(*desk.log.borrow(), ["Invoke Export"]);
+        std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn replay_stops_when_a_control_is_gone_and_runs_nothing_after_it() {
+        let mut desk = desk(&[]);
+        let store = saved_store(
+            "tray-missing",
+            &mut desk,
+            &[("Save", Operation::Invoke), ("Export", Operation::Invoke)],
+        );
+        let task = store.task("weekly note").unwrap().clone();
+        desk.windows
+            .borrow_mut()
+            .get_mut(&NOTEPAD)
+            .unwrap()
+            .elements
+            .retain(|(_, name)| name != "Save");
+        let result = replay(
+            &task,
+            &mut desk,
+            &mut Person::default(),
+            &FixedPolicy,
+            TIMEOUT,
+        );
+        assert!(
+            result
+                .reply
+                .message
+                .contains("step 1 (press button \"Save\")"),
+            "{}",
+            result.reply.message
+        );
+        assert!(desk.log.borrow().is_empty());
+        std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_risky_step_asks_once_on_every_replay_and_a_no_runs_nothing() {
+        let mut desk = desk(&[]);
+        let store = saved_store(
+            "tray-risky",
+            &mut desk,
+            &[
+                ("Save", Operation::Invoke),
+                ("Delete draft", Operation::Invoke),
+            ],
+        );
+        let task = store.task("weekly note").unwrap().clone();
+
+        for _ in 0..2 {
+            let mut person = Person {
+                answers: VecDeque::from([true]),
+                ..Person::default()
+            };
+            let result = replay(&task, &mut desk, &mut person, &FixedPolicy, TIMEOUT);
+            assert_eq!(
+                result.outcome,
+                ReplayOutcome::Completed,
+                "{}",
+                result.reply.message
+            );
+            assert_eq!(person.asked.len(), 1, "one question per replay");
+            assert_eq!(person.asked[0].impact, Impact::Delete);
+            assert_eq!(person.outlined, ["Save", "Delete draft"]);
+            assert_eq!(
+                desk.log.borrow_mut().drain(..).collect::<Vec<_>>(),
+                ["Invoke Save", "Invoke Delete draft"]
+            );
+        }
+
+        let mut person = Person::default();
+        let result = replay(&task, &mut desk, &mut person, &FixedPolicy, TIMEOUT);
+        assert_eq!(person.asked.len(), 1);
+        assert_eq!(result.reply.wolf, WolfState::NotConfirmed);
+        assert!(
+            result
+                .reply
+                .message
+                .contains("step 2 (press button \"Delete draft\")"),
+            "{}",
+            result.reply.message
+        );
+        assert_eq!(*desk.log.borrow(), ["Invoke Save"]);
+        std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn the_stop_key_during_an_outline_ends_the_replay_before_that_step_runs() {
+        let mut desk = desk(&[]);
+        let store = saved_store(
+            "tray-stop",
+            &mut desk,
+            &[
+                ("Text editor", typed("Monday notes")),
+                ("Save", Operation::Invoke),
+                ("Export", Operation::Invoke),
+            ],
+        );
+        let task = store.task("weekly note").unwrap().clone();
+        let mut person = Person {
+            stop_at: Some(2),
+            ..Person::default()
+        };
+        let result = replay(&task, &mut desk, &mut person, &FixedPolicy, TIMEOUT);
+        assert_eq!(result.reply.wolf, WolfState::Stopped);
+        assert_eq!(
+            result.reply.message,
+            "\"weekly note\": Stopped at step 2 (press button \"Save\"): you stopped the replay."
+        );
+        assert_eq!(
+            *desk.log.borrow(),
+            ["SetValue(\"Monday notes\") Text editor"]
+        );
+        assert_eq!(person.outlined, ["Text editor", "Save"]);
+        std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn replay_switches_back_to_the_saved_app_first() {
+        let mut desk = desk(&[]);
+        let store = saved_store("tray-switch", &mut desk, &[("Save", Operation::Invoke)]);
+        let task = store.task("weekly note").unwrap().clone();
+        let other = WindowInfo {
+            window: WindowRef {
+                handle: 0x20,
+                process_id: 0x20,
+                thread_id: 0x21,
+            },
+            title: "News - Chrome".into(),
+            class: "Chrome_WidgetWin_1".into(),
+            process: "chrome.exe".into(),
+            owner: None,
+        };
+        desk.desktop.windows.insert(0, other);
+        let mut person = Person::default();
+        let result = replay(&task, &mut desk, &mut person, &FixedPolicy, TIMEOUT);
+        assert_eq!(
+            result.outcome,
+            ReplayOutcome::Completed,
+            "{}",
+            result.reply.message
+        );
+        let log = desk.log.borrow();
+        assert!(log[0].starts_with("SwitchTo"), "{log:?}");
+        assert_eq!(log[1], "Invoke Save");
+        assert!(
+            person
+                .progress
+                .iter()
+                .any(|text| text.starts_with("Switching to"))
+        );
+        drop(log);
+        std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn text_typed_into_a_password_field_never_reaches_the_file() {
+        let secret = "hunter2-secret";
+        let mut desk = desk(&[]);
+        let mut store = FileSkills::open(temp_file("tray-password")).unwrap();
+        let path = store.path().to_owned();
+        let mut journal = Journal::default();
+        run_instructions(
+            &mut desk,
+            &mut journal,
+            &[("Password", typed(secret)), ("Save", Operation::Invoke)],
+        );
+        let reply = save(&mut store, &mut journal, "log in");
+        assert!(reply.done, "{}", reply.message);
+        assert!(
+            reply.message.contains("may be a password field"),
+            "{}",
+            reply.message
+        );
+        assert!(!reply.message.contains(secret));
+        let file = std::fs::read_to_string(&path).unwrap();
+        assert!(!file.contains(secret), "{file}");
+        assert_eq!(store.task("log in").unwrap().steps.len(), 1);
+
+        run_instructions(&mut desk, &mut journal, &[("Password", typed(secret))]);
+        let only_secret = save(&mut store, &mut journal, "just the password");
+        assert!(!only_secret.done);
+        assert!(only_secret.message.contains("may be a password field"));
+        assert!(!std::fs::read_to_string(&path).unwrap().contains(secret));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_field_that_cannot_be_shown_safe_keeps_its_text_out_of_the_journal() {
+        let mut desk = desk(&[]);
+        let mut scope = desk.attach(&notepad_info()).unwrap();
+        let snapshot = scope.snapshot();
+        let report = InstructionLoop {
+            scope: &mut *scope,
+            safety: &FixedPolicy,
+            verifier: &mut EventVerifier,
+            operator: &mut Approving,
+            settings: Settings {
+                route: Route::ForegroundAllowed,
+                confirm_live: false,
+                timeout: TIMEOUT,
+            },
+        }
+        .run_on(
+            snapshot.clone(),
+            Step::new(|_: &Snapshot| {
+                Resolved::Proposal(Proposal {
+                    action: Action {
+                        target: snapshot.elements[0].reference,
+                        operation: typed("token 1234"),
+                    },
+                    impact: Impact::Routine,
+                })
+            }),
+        );
+        let mut journal = Journal::default();
+        let window = WindowView {
+            title: "Untitled - Notepad".into(),
+            class: "Notepad".into(),
+            process: "notepad.exe".into(),
+        };
+        journal.note(
+            window.clone(),
+            &report,
+            snapshot.clone(),
+            None,
+            Instant::now(),
+        );
+        assert!(journal.entries().is_empty());
+        journal.note(window, &report, snapshot, Some(false), Instant::now());
+        assert_eq!(journal.entries().len(), 1);
+    }
+
+    #[test]
+    fn a_name_that_reads_as_an_instruction_or_a_button_word_is_refused() {
+        let mut desk = desk(&[]);
+        let mut store = FileSkills::open(temp_file("tray-names")).unwrap();
+        for name in [
+            "send",
+            "Save",
+            "ok",
+            "click Save",
+            "Delete draft",
+            "run report",
+        ] {
+            let mut journal = Journal::default();
+            run_instructions(&mut desk, &mut journal, &[("Save", Operation::Invoke)]);
+            let reply = save(&mut store, &mut journal, name);
+            assert!(!reply.done, "{name}: {}", reply.message);
+            assert!(
+                reply.message.contains("two or more words"),
+                "{}",
+                reply.message
+            );
+        }
+        assert!(store.list().is_empty());
+
+        let saved =
+            |name: &str| ["save", "ok", "click save"].contains(&name.to_lowercase().as_str());
+        for instruction in ["save", "Save.", "OK", "click save"] {
+            assert_eq!(parse_command(instruction, saved), None, "{instruction}");
+        }
+        assert_eq!(
+            parse_command("run click save", saved),
+            Some(SkillCommand::Replay("click save".into()))
+        );
+        std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn the_stop_key_before_a_risky_step_reports_stopped_without_asking() {
+        let mut desk = desk(&[]);
+        let store = saved_store(
+            "tray-stop-risky",
+            &mut desk,
+            &[
+                ("Save", Operation::Invoke),
+                ("Delete draft", Operation::Invoke),
+            ],
+        );
+        let task = store.task("weekly note").unwrap().clone();
+        let mut person = Person::default();
+        desk.stop_on_action = Some(person.stop.clone());
+        let result = replay(&task, &mut desk, &mut person, &FixedPolicy, TIMEOUT);
+        assert!(person.asked.is_empty());
+        assert_eq!(result.reply.wolf, WolfState::Stopped);
+        assert_eq!(
+            result.reply.message,
+            "\"weekly note\": Stopped at step 2 (press button \"Delete draft\"): you stopped the replay."
+        );
+        assert_eq!(*desk.log.borrow(), ["Invoke Save"]);
+        std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn only_a_fully_read_text_control_shows_a_field_is_not_a_password_field() {
+        let reading = |name: Option<&str>, takes_text: Option<bool>, is_password: Option<bool>| {
+            FieldReading {
+                name: name.map(str::to_owned),
+                takes_text,
+                is_password,
+            }
+        };
+        let label = reading(Some("Password"), Some(false), Some(false));
+        let edit = |is_password| reading(Some("Password"), Some(true), is_password);
+        assert_eq!(password_evidence("Password", [label.clone()]), None);
+        assert_eq!(
+            password_evidence("Password", [label.clone(), edit(None)]),
+            None
+        );
+        assert_eq!(
+            password_evidence(
+                "Password",
+                [label.clone(), reading(None, Some(true), Some(false))]
+            ),
+            None
+        );
+        assert_eq!(
+            password_evidence("Password", [reading(Some("Password"), None, Some(false))]),
+            None
+        );
+        assert_eq!(
+            password_evidence("Password", [label.clone(), edit(Some(true))]),
+            Some(true)
+        );
+        assert_eq!(
+            password_evidence("Password", [label, edit(Some(false))]),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn replay_waits_as_long_as_a_live_instruction_for_a_slow_effect() {
+        let mut desk = desk(&[]);
+        let store = saved_store("tray-slow", &mut desk, &[("Save", Operation::Invoke)]);
+        let task = store.task("weekly note").unwrap().clone();
+        desk.windows.borrow_mut().get_mut(&NOTEPAD).unwrap().delay = Duration::from_millis(1_200);
+        let result = replay(
+            &task,
+            &mut desk,
+            &mut Person::default(),
+            &FixedPolicy,
+            REPLAY_TIMEOUT,
+        );
+        assert_eq!(
+            result.outcome,
+            ReplayOutcome::Completed,
+            "{}",
+            result.reply.message
+        );
+        assert_eq!(*desk.log.borrow(), ["Invoke Save"]);
+        std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
+    }
+}
