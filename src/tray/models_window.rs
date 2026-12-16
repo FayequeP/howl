@@ -277,6 +277,26 @@ fn gigabytes(bytes: u64) -> String {
     }
 }
 
+/// The window's client size in 96-dpi units. It fits a 1366x768 screen at 125%, whose
+/// work area is 708 px tall.
+pub const WIDTH: i32 = 620;
+pub const HEIGHT: i32 = 520;
+/// The top of the Download and Close row, the lowest controls.
+pub const BOTTOM_ROW: i32 = 476;
+pub const BUTTON_HEIGHT: i32 = 30;
+const _: () = assert!(BOTTOM_ROW + BUTTON_HEIGHT < HEIGHT);
+
+/// Where a `width` by `height` window goes in a work area given as left, top, right,
+/// bottom: centred, and moved inside it where it would stick out, so its caption and
+/// bottom buttons stay on screen.
+pub fn place(work: [i32; 4], width: i32, height: i32) -> (i32, i32) {
+    let [left, top, right, bottom] = work;
+    let fit = |start: i32, end: i32, size: i32| {
+        (start + (end - start - size) / 2).clamp(start, (end - size).max(start))
+    };
+    (fit(left, right, width), fit(top, bottom, height))
+}
+
 /// One local model as the list shows it.
 pub fn model_line(spec: &ModelSpec) -> String {
     format!(
@@ -492,6 +512,30 @@ mod tests {
     }
 
     #[test]
+    fn the_window_fits_a_1366x768_screen_at_125_percent_with_its_buttons_on_screen() {
+        let at_125 = |value: i32| (value * 120 + 48) / 96;
+        // A tool window's caption and fixed frame at 125% stay under 40 px.
+        let (width, height) = (at_125(WIDTH) + 16, at_125(HEIGHT) + 40);
+        assert!(
+            height <= 708,
+            "{height} px is taller than the 708 px work area"
+        );
+        assert!(width <= 1366);
+
+        let work = [0, 0, 1366, 708];
+        let (x, y) = place(work, width, height);
+        assert!(x >= 0 && x + width <= 1366);
+        assert!(y >= 0 && y + height <= 708);
+        assert_eq!(place([0, 0, 1000, 800], 600, 400), (200, 200));
+        assert_eq!(
+            place([100, 50, 700, 450], 800, 500),
+            (100, 50),
+            "too big: the caption stays on screen"
+        );
+        assert_eq!(place([-1920, 0, 0, 1040], 800, 600), (-1360, 220));
+    }
+
+    #[test]
     fn the_local_model_shows_its_size_and_state_before_any_download() {
         assert_eq!(
             model_line(&QWEN3_5_4B),
@@ -603,8 +647,6 @@ mod ui {
     const LOCAL_MODEL: usize = 1009;
     const DOWNLOAD: usize = 1010;
     const CLOSE: usize = 1011;
-    const WIDTH: i32 = 560;
-    const HEIGHT: i32 = 612;
     /// One line of body text (15 px Segoe UI) in 96-dpi units; scaled with the rest.
     const LINE: i32 = 21;
 
@@ -797,15 +839,33 @@ mod ui {
                 ..Default::default()
             };
             AdjustWindowRectEx(&mut frame, style, false, WS_EX_TOOLWINDOW)?;
+            let (width, height) = (frame.right - frame.left, frame.bottom - frame.top);
+            let mut work = RECT::default();
+            let (x, y) = if SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some(&mut work as *mut RECT as *mut _),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+            .is_ok()
+            {
+                place(
+                    [work.left, work.top, work.right, work.bottom],
+                    width,
+                    height,
+                )
+            } else {
+                (CW_USEDEFAULT, CW_USEDEFAULT)
+            };
             let window = CreateWindowExW(
                 WS_EX_TOOLWINDOW,
                 CLASS,
                 w!("Zipline · Models"),
                 style,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                frame.right - frame.left,
-                frame.bottom - frame.top,
+                x,
+                y,
+                width,
+                height,
                 None,
                 None,
                 Some(instance),
@@ -871,10 +931,10 @@ mod ui {
             let combo = tab | WS_VSCROLL.0 | CBS_DROPDOWNLIST as u32;
             let push = tab | BS_PUSHBUTTON as u32;
 
-            label("Model for multi-step tasks", [24, 16, 512, 22], heading)?;
+            label("Model for multi-step tasks", [24, 16, 572, 22], heading)?;
             label(
                 "Single commands always use Zipline's own rules. A model plans tasks with several steps.",
-                [24, 40, 512, 2 * LINE],
+                [24, 40, 572, 2 * LINE],
                 body,
             )?;
             label("&Use:", [24, 92, 120, 20], body)?;
@@ -882,29 +942,29 @@ mod ui {
                 w!("COMBOBOX"),
                 "",
                 combo,
-                [150, 88, 386, 200],
+                [150, 88, 446, 200],
                 PROVIDER,
                 body,
             )?;
-            label("Model &name:", [24, 126, 120, 20], body)?;
-            let model = control(w!("EDIT"), "", edit, [150, 122, 386, 26], MODEL, body)?;
-            label("Server &address:", [24, 160, 120, 20], body)?;
-            let address = control(w!("EDIT"), "", edit, [150, 156, 386, 26], ADDRESS, body)?;
-            label("API &key:", [24, 194, 120, 20], body)?;
+            label("Model &name:", [24, 122, 120, 20], body)?;
+            let model = control(w!("EDIT"), "", edit, [150, 118, 446, 26], MODEL, body)?;
+            label("Server &address:", [24, 152, 120, 20], body)?;
+            let address = control(w!("EDIT"), "", edit, [150, 148, 446, 26], ADDRESS, body)?;
+            label("API &key:", [24, 182, 120, 20], body)?;
             let key = control(
                 w!("EDIT"),
                 "",
                 edit | ES_PASSWORD as u32,
-                [150, 190, 386, 26],
+                [150, 178, 446, 26],
                 KEY,
                 body,
             )?;
-            let account = label("", [150, 220, 386, 2 * LINE], body)?;
+            let account = label("", [150, 208, 446, 2 * LINE], body)?;
             let sign_in = control(
                 w!("BUTTON"),
                 "&Sign in with ChatGPT...",
                 push,
-                [150, 266, 190, 30],
+                [24, 256, 200, BUTTON_HEIGHT],
                 SIGN_IN,
                 body,
             )?;
@@ -912,7 +972,7 @@ mod ui {
                 w!("BUTTON"),
                 "&Forget saved key",
                 push,
-                [346, 266, 190, 30],
+                [232, 256, 180, BUTTON_HEIGHT],
                 FORGET,
                 body,
             )?;
@@ -920,36 +980,35 @@ mod ui {
                 w!("BUTTON"),
                 "S&witch on",
                 tab | BS_DEFPUSHBUTTON as u32,
-                [386, 304, 150, 30],
+                [446, 256, 150, BUTTON_HEIGHT],
                 APPLY,
                 body,
             )?;
-            let status = label("", [24, 340, 512, 3 * LINE], body)?;
+            let status = label("", [24, 292, 572, 3 * LINE], body)?;
 
-            label("Local model", [24, 410, 512, 22], heading)?;
             let local_on = control(
                 w!("BUTTON"),
                 "Use the &local model (it runs on this PC; nothing leaves the PC)",
                 tab | BS_AUTOCHECKBOX as u32,
-                [24, 436, 512, 24],
+                [24, 364, 572, 24],
                 LOCAL_ON,
-                body,
+                heading,
             )?;
-            label("&Model:", [24, 466, 512, 20], body)?;
+            label("&Model:", [24, 398, 56, 20], body)?;
             let local_model = control(
                 w!("COMBOBOX"),
                 "",
                 combo,
-                [24, 488, 512, 200],
+                [84, 394, 512, 200],
                 LOCAL_MODEL,
                 body,
             )?;
-            let local_status = label("", [24, 520, 512, 2 * LINE], body)?;
+            let local_status = label("", [24, 426, 572, 2 * LINE], body)?;
             let download = control(
                 w!("BUTTON"),
                 "&Download...",
                 push,
-                [24, 568, 150, 30],
+                [24, BOTTOM_ROW, 150, BUTTON_HEIGHT],
                 DOWNLOAD,
                 body,
             )?;
@@ -957,7 +1016,7 @@ mod ui {
                 w!("BUTTON"),
                 "Close",
                 push,
-                [386, 568, 150, 30],
+                [446, BOTTOM_ROW, 150, BUTTON_HEIGHT],
                 CLOSE,
                 body,
             )?;
