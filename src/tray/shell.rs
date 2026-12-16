@@ -273,15 +273,16 @@ pub fn execute_command_in_window(
 /// screen. Each clause after it must resolve on the current screen or be a command the
 /// grammar could run on a screen that has the control it names, since that control may
 /// appear only then. A single clause never falls short here: the grammar runs it and
-/// reports a miss itself. Neither does a window whose tree cannot be read yet. The answer
-/// comes with the quality of the tree it was judged on, so a caller can read a tree that
-/// was not ready again.
+/// reports a miss itself. On a window whose tree cannot be read yet, every chain falls
+/// short, since nothing shows the grammar can finish it. The answer comes with the
+/// quality of the tree it was judged on, so a caller can read a tree that was not ready
+/// again.
 pub fn grammar_falls_short(scope: &mut dyn Scope, command: &str) -> (TreeQuality, bool) {
     let title = scope.title();
     let snapshot = scope.snapshot();
     let quality = snapshot.quality;
     if quality == TreeQuality::Unavailable {
-        return (quality, false);
+        return (quality, !next_clause(command, &snapshot).1.is_empty());
     }
     let resolver = resolver(title.as_deref());
     let mut remaining = command.trim();
@@ -1867,15 +1868,16 @@ mod tests {
             notepad(),
             "scroll down in Text Editor, then click Quarterly report"
         ));
-        // A tree that cannot be read yet is read again before anything acts.
+        // On a tree that cannot be read yet, only a single clause is the grammar's.
         let unread = Snapshot {
             quality: TreeQuality::Unavailable,
             ..notepad()
         };
-        assert!(!falls_short(
-            unread,
+        assert!(falls_short(
+            unread.clone(),
             "type Hello from Howl, then click Word Wrap"
         ));
+        assert!(!falls_short(unread, "click Save"));
         // One clause is the grammar's to run and report.
         assert!(!falls_short(notepad(), "select all the text and delete it"));
         assert!(!falls_short(notepad(), "click Frobnicate"));

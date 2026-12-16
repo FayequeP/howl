@@ -1,4 +1,5 @@
 use crate::{
+    planner::Handler,
     shell::{self, ConfirmationDetail, PendingClarification, Presenter, StepResult},
     target_filter,
 };
@@ -145,51 +146,28 @@ pub fn run_on_window(
         return (target.clone(), unreachable_window(target));
     };
 
-    let mut result = shell::execute_command_in_window(
+    let result = crate::planner::run_in_grammar(
         &mut scope,
         presenter,
         command,
         spoken,
         pending,
-        None,
-        None,
         LIVE_TIMEOUT,
+        &mut wait_for_tree,
     );
-    if result.outcome == StepOutcome::Unmatched && !result.executed_any {
-        // Browsers like Chrome lazily enable their web accessibility tree on the first
-        // UIA query; wait briefly and retry once before reporting unmatched. The tree
-        // read now may hold a chain the grammar cannot finish, which goes to the planner
-        // before anything acts, as it would have on a readable first read.
-        thread::sleep(CHROME_LAZY_UIA_RETRY);
-        if crate::planner::plans_first(&mut scope, command, pending, &mut wait_for_tree) {
-            return (scope_window(&scope), result);
-        }
-        result = shell::execute_command_in_window(
-            &mut scope,
-            presenter,
-            command,
-            spoken,
-            pending,
-            None,
-            None,
-            LIVE_TIMEOUT,
-        );
-    }
     (scope_window(&scope), result)
 }
 
-/// Whether `text` goes to the planner before the grammar runs any of it (see
-/// [`crate::planner::plans_first`]).
-pub fn plans_first(
-    target: &TargetWindow,
-    text: &str,
-    pending: Option<&PendingClarification>,
-) -> bool {
-    WindowScope::attach(HWND(target.hwnd as *mut _), target.title.clone()).is_ok_and(|mut scope| {
-        crate::planner::plans_first(&mut scope, text, pending, &mut wait_for_tree)
-    })
+/// Who runs a new instruction in `target` (see [`crate::planner::route`]).
+pub fn route(target: &TargetWindow, text: &str, pending: Option<&PendingClarification>) -> Handler {
+    WindowScope::attach(HWND(target.hwnd as *mut _), target.title.clone())
+        .map_or(Handler::Grammar, |mut scope| {
+            crate::planner::route(&mut scope, text, pending, &mut wait_for_tree)
+        })
 }
 
+/// Browsers like Chrome lazily enable their web accessibility tree on the first UIA
+/// query, so a tree that cannot be read yet is read again after this.
 fn wait_for_tree() {
     thread::sleep(CHROME_LAZY_UIA_RETRY);
 }
@@ -466,17 +444,23 @@ $form.Add_Shown($report)
     #[test]
     fn a_chain_the_grammar_cannot_finish_goes_to_the_planner_before_anything_runs() {
         let form = Form::open();
-        assert!(plans_first(
-            &form.target,
-            "type quarterly report into File name, then click Archive",
-            None,
-        ));
-        assert!(!plans_first(
-            &form.target,
-            "type quarterly report into File name, then click Save",
-            None,
-        ));
-        assert!(!plans_first(&form.target, "click Archive", None));
+        assert_eq!(
+            route(
+                &form.target,
+                "type quarterly report into File name, then click Archive",
+                None,
+            ),
+            Handler::Planner
+        );
+        assert_eq!(
+            route(
+                &form.target,
+                "type quarterly report into File name, then click Save",
+                None,
+            ),
+            Handler::Grammar
+        );
+        assert_eq!(route(&form.target, "click Archive", None), Handler::Grammar);
         assert_eq!(form.field("name"), "", "deciding ran nothing");
         assert_eq!(form.field("saved"), "0");
     }
