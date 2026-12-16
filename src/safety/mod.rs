@@ -490,6 +490,42 @@ mod tests {
     }
 
     #[test]
+    fn leaving_unsaved_work_behind_asks_like_a_delete() {
+        let notepad = dialog(
+            TreeQuality::Usable,
+            &[
+                (Role::Other, "Notepad"),
+                (Role::Other, "Do you want to save changes to Untitled?"),
+                (Role::Button, "Save"),
+                (Role::Button, "Don't Save"),
+                (Role::Button, "Cancel"),
+            ],
+        );
+        assert_eq!(
+            click(&notepad, "Don't Save"),
+            Decision::Confirm(Impact::Delete)
+        );
+        assert_eq!(click(&notepad, "Save"), Decision::Allow);
+        assert_eq!(click(&notepad, "Cancel"), Decision::Allow);
+        for name in [
+            "Don't Save",
+            "&Don't Save",
+            "Don\u{2019}t save",
+            "Dont save",
+            "Do not save",
+            "Discard",
+            "Discard changes",
+            "Close without saving",
+            "Exit without saving",
+        ] {
+            assert_eq!(named_impact(name), Impact::Delete, "{name}");
+        }
+        for name in ["Save", "Save as", "&Save", "Save changes", "Close"] {
+            assert_eq!(named_impact(name), Impact::Routine, "{name}");
+        }
+    }
+
+    #[test]
     fn a_button_that_only_agrees_carries_the_risk_of_its_dialog() {
         let deleting = dialog(
             TreeQuality::Usable,
