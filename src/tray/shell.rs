@@ -270,15 +270,18 @@ pub fn execute_command_in_window(
 /// on the window as it is now, before anything acts. Each clause up to the first one that
 /// may change the screen (a click, toggle, select, scroll or gesture, which can open a
 /// menu or dialog or bring a control into view) must resolve to a control on the current
-/// screen. Each clause after it must be a command the grammar could run on a screen that
-/// has the control it names, since that control may appear only then. A single clause
-/// never falls short here: the grammar runs it and reports a miss itself. Neither does a
-/// window whose tree cannot be read yet, which the grammar reads again before giving up.
-pub fn grammar_falls_short(scope: &mut dyn Scope, command: &str) -> bool {
+/// screen. Each clause after it must resolve on the current screen or be a command the
+/// grammar could run on a screen that has the control it names, since that control may
+/// appear only then. A single clause never falls short here: the grammar runs it and
+/// reports a miss itself. Neither does a window whose tree cannot be read yet. The answer
+/// comes with the quality of the tree it was judged on, so a caller can read a tree that
+/// was not ready again.
+pub fn grammar_falls_short(scope: &mut dyn Scope, command: &str) -> (TreeQuality, bool) {
     let title = scope.title();
     let snapshot = scope.snapshot();
-    if snapshot.quality == TreeQuality::Unavailable {
-        return false;
+    let quality = snapshot.quality;
+    if quality == TreeQuality::Unavailable {
+        return (quality, false);
     }
     let resolver = resolver(title.as_deref());
     let mut remaining = command.trim();
@@ -289,7 +292,10 @@ pub fn grammar_falls_short(scope: &mut dyn Scope, command: &str) -> bool {
         let (clause, tail) = next_clause(remaining, &snapshot);
         clauses += 1;
         if screen_may_change {
-            covered &= runs_somewhere(clause, &resolver);
+            covered &= !matches!(
+                Step::command(clause, &resolver).resolve(&snapshot),
+                Resolved::Unmatched
+            ) || runs_somewhere(clause, &resolver);
         } else {
             match Step::command(clause, &resolver).resolve(&snapshot) {
                 Resolved::Unmatched => covered = false,
@@ -302,11 +308,11 @@ pub fn grammar_falls_short(scope: &mut dyn Scope, command: &str) -> bool {
             }
         }
         if !covered && clauses > 1 {
-            return true;
+            return (quality, true);
         }
         remaining = tail;
     }
-    !covered && clauses > 1
+    (quality, !covered && clauses > 1)
 }
 
 /// Whether `clause` is a command the grammar could run on some screen: it resolves on a
@@ -1795,6 +1801,7 @@ mod tests {
             },
             command,
         )
+        .1
     }
 
     fn notepad() -> Snapshot {
@@ -1860,7 +1867,7 @@ mod tests {
             notepad(),
             "scroll down in Text Editor, then click Quarterly report"
         ));
-        // A tree that cannot be read yet is the grammar's to read again.
+        // A tree that cannot be read yet is read again before anything acts.
         let unread = Snapshot {
             quality: TreeQuality::Unavailable,
             ..notepad()
@@ -1872,5 +1879,29 @@ mod tests {
         // One clause is the grammar's to run and report.
         assert!(!falls_short(notepad(), "select all the text and delete it"));
         assert!(!falls_short(notepad(), "click Frobnicate"));
+    }
+
+    #[test]
+    fn a_clause_after_a_click_that_resolves_on_the_screen_stays_with_the_grammar() {
+        let editor = fixture_snapshot(&[
+            (1, Role::Button, "Save"),
+            (2, Role::Edit, "Text Editor"),
+            (3, Role::Button, "+"),
+        ]);
+        assert!(!falls_short(editor.clone(), "click Save, then click +"));
+        assert!(!falls_short(
+            editor,
+            "click Save, then ty hi into Text Editor"
+        ));
+        let calculator = fixture_snapshot(&[
+            (1, Role::Button, "7"),
+            (2, Role::Button, "+"),
+            (3, Role::Button, "3"),
+            (4, Role::Button, "="),
+        ]);
+        assert!(!falls_short(
+            calculator,
+            "click 7, then click +, then click 3, then click ="
+        ));
     }
 }

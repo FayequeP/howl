@@ -157,8 +157,13 @@ pub fn run_on_window(
     );
     if result.outcome == StepOutcome::Unmatched && !result.executed_any {
         // Browsers like Chrome lazily enable their web accessibility tree on the first
-        // UIA query; wait briefly and retry once before reporting unmatched.
+        // UIA query; wait briefly and retry once before reporting unmatched. The tree
+        // read now may hold a chain the grammar cannot finish, which goes to the planner
+        // before anything acts, as it would have on a readable first read.
         thread::sleep(CHROME_LAZY_UIA_RETRY);
+        if crate::planner::plans_first(&mut scope, command, pending, &mut wait_for_tree) {
+            return (scope_window(&scope), result);
+        }
         result = shell::execute_command_in_window(
             &mut scope,
             presenter,
@@ -180,8 +185,13 @@ pub fn plans_first(
     text: &str,
     pending: Option<&PendingClarification>,
 ) -> bool {
-    WindowScope::attach(HWND(target.hwnd as *mut _), target.title.clone())
-        .is_ok_and(|mut scope| crate::planner::plans_first(&mut scope, text, pending))
+    WindowScope::attach(HWND(target.hwnd as *mut _), target.title.clone()).is_ok_and(|mut scope| {
+        crate::planner::plans_first(&mut scope, text, pending, &mut wait_for_tree)
+    })
+}
+
+fn wait_for_tree() {
+    thread::sleep(CHROME_LAZY_UIA_RETRY);
 }
 
 /// Execute a single previously confirmed sensitive action against `target`, then

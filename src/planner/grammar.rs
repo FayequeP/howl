@@ -5,8 +5,10 @@ use super::{
 use std::fmt::Write;
 
 /// GBNF for llama.cpp that forces the structure and key order of a reply, the
-/// key names and the text lengths the parser accepts. The parser still checks
-/// ids. Kept identical to the grammar in docs/planner-reply-format.md.
+/// key names the parser accepts, and text that is not all blank and fits its
+/// length. Text may start with up to 16 blanks, and then holds 17 fewer
+/// characters. The parser still checks ids. Kept identical to the grammar in
+/// docs/planner-reply-format.md.
 pub const GRAMMAR: &str = r#"root    ::= (body nl)* (body | end | step nl end) nl?
 body    ::= step nl (act | cancel) | act | cancel
 end     ::= ask | done
@@ -30,9 +32,10 @@ id      ::= [1-9] [0-9]? [0-9]? [0-9]?
 lines   ::= "-"? [1-9] [0-9]?
 keys    ::= "\"" "ctrl+"? "alt+"? "shift+"? "win+"? key "\""
 key     ::= [a-z0-9] | "f" ([1-9] | "1" [0-9] | "2" [0-4]) | "enter" | "tab" | "esc" | "space" | "backspace" | "delete" | "insert" | "home" | "end" | "pageup" | "pagedown" | "up" | "down" | "left" | "right"
-text    ::= "\"" lead char{0,299} "\""
-name    ::= "\"" lead char{0,99} "\""
+text    ::= "\"" (lead char{0,299} | blank{1,16} lead char{0,283}) "\""
+name    ::= "\"" (lead char{0,99} | blank{1,16} lead char{0,83}) "\""
 lead    ::= [^"\\\x00-\x20\x7F\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000] | "\\" ["\\/]
+blank   ::= [\x20\x85\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000] | "\\" [tnrf]
 char    ::= [^"\\\x00-\x1F] | "\\" (["\\/bfnrt] | "u" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F])
 "#;
 
@@ -56,7 +59,8 @@ pub fn for_table(snapshot: &Snapshot) -> String {
 /// the terminals. The turn's grammar writes its own `root`.
 const KEPT: &[&str] = &[
     "nl", "click", "type", "toggle", "select", "press", "scroll", "open", "confirm", "cancel",
-    "ask", "done", "control", "id", "lines", "keys", "key", "text", "name", "lead", "char",
+    "ask", "done", "control", "id", "lines", "keys", "key", "text", "name", "lead", "blank",
+    "char",
 ];
 
 /// Steps one reply may add, at most.
@@ -373,9 +377,40 @@ mod tests {
                 "{modifier}"
             );
         }
-        assert!(rule("text").contains(&format!("lead char{{0,{}}}", MAX_TEXT - 1)));
-        assert!(rule("name").contains(&format!("lead char{{0,{}}}", MAX_NAME - 1)));
+        for (field, max) in [("text", MAX_TEXT), ("name", MAX_NAME)] {
+            let rule = rule(field);
+            assert!(
+                rule.contains(&format!("(lead char{{0,{}}} ", max - 1)),
+                "{rule}"
+            );
+            assert!(
+                rule.contains(&format!("blank{{1,16}} lead char{{0,{}}})", max - 17)),
+                "{rule}"
+            );
+        }
         assert!(rule("lead").starts_with(r#"lead    ::= [^"\\\x00-\x20"#));
+    }
+
+    #[test]
+    fn indented_text_fits_the_grammar_and_the_parser_but_blank_text_fits_neither() {
+        use crate::planner::reply::{Record, parse_line};
+        let blank = GRAMMAR
+            .lines()
+            .find(|line| line.starts_with("blank "))
+            .expect("blank rule");
+        assert!(
+            blank.contains(r"[\x20") && blank.contains(r#""\\" [tnrf]"#),
+            "{blank}"
+        );
+        assert!(GRAMMAR.contains("text    ::= \"\\\"\" (lead char{0,299} | blank{1,16} lead"));
+        assert_eq!(
+            parse_line(r#"{"step":1,"goal":"    Hello"}"#),
+            Ok(Record::Step {
+                id: 1,
+                goal: "    Hello".into()
+            })
+        );
+        assert!(parse_line(r#"{"step":1,"goal":"    "}"#).is_err());
     }
 
     #[test]

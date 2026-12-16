@@ -479,6 +479,36 @@ fn a_step_whose_action_was_rejected_can_get_its_action_in_the_next_reply() {
 }
 
 #[test]
+fn a_reply_cut_off_after_a_verified_action_can_finish_with_a_plain_done() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"First name is Priya"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":14,"text":"Priya"}"#,
+                r#"{"done":"Fil"#,
+            ])
+            .lines(&[r#"{"done":"Filled in the first name."}"#])
+    });
+    let mut task = task("Put Priya in the first name");
+
+    assert_eq!(
+        rig.run(&mut task),
+        Outcome::Done("Filled in the first name.".into())
+    );
+    assert_eq!(rig.executed().len(), 1);
+    assert!(
+        !rig.prompt(2).contains("has no action yet"),
+        "{}",
+        rig.prompt(2)
+    );
+    let grammar = &rig.model.prompts[1].grammar;
+    assert!(
+        grammar.starts_with("root ::= (cancel nl){0,3} (p0 | end) nl?"),
+        "{grammar}"
+    );
+}
+
+#[test]
 fn a_long_plan_of_one_action_per_reply_can_finish() {
     let mut rig = Rig::new(|model| {
         let mut model = model;

@@ -690,14 +690,33 @@ pub fn takes_over(
 /// of it: when it chains clauses the grammar cannot all carry out on this window (see
 /// [`shell::grammar_falls_short`]). Running the clauses it can and stopping at the first
 /// it cannot would leave the task half done. An answer to a question, a pending
-/// clarification and a guide question stay with the grammar.
+/// clarification and a guide question stay with the grammar. A tree that cannot be read
+/// yet, or reads partly and falls short, is read again after `wait`, up to
+/// [`ROUTE_READS`] reads, so the decision rests on a readable tree such as a browser's
+/// lazily built one.
 pub fn plans_first(
     scope: &mut dyn Scope,
     text: &str,
     pending: Option<&shell::PendingClarification>,
+    wait: &mut dyn FnMut(),
 ) -> bool {
-    pending.is_none() && guide::parse(text).is_none() && shell::grammar_falls_short(scope, text)
+    if pending.is_some() || guide::parse(text).is_some() {
+        return false;
+    }
+    for read in 1..=ROUTE_READS {
+        let (quality, falls_short) = shell::grammar_falls_short(scope, text);
+        let settled =
+            quality == TreeQuality::Usable || (quality == TreeQuality::Partial && !falls_short);
+        if settled || read == ROUTE_READS {
+            return falls_short;
+        }
+        wait();
+    }
+    false
 }
+
+/// Reads of a window that [`plans_first`] makes, at most, before it decides.
+pub const ROUTE_READS: usize = 3;
 
 /// Run `planned` until it is done or needs the user.
 pub fn run(
@@ -853,6 +872,9 @@ mod tests {
         remove_first_after_action: bool,
         /// Clicking the named control shows these, as opening a menu does.
         menu: Option<(&'static str, &'static [(Role, &'static str)])>,
+        /// The first reads show no controls at this quality, as a browser's lazily built
+        /// tree does.
+        cold: Vec<TreeQuality>,
     }
 
     impl Window {
@@ -872,6 +894,7 @@ mod tests {
                 clock: None,
                 remove_first_after_action: false,
                 menu: None,
+                cold: Vec::new(),
             }
         }
 
@@ -886,6 +909,13 @@ mod tests {
     impl UiReader for Window {
         fn snapshot(&mut self) -> Snapshot {
             self.version += 1;
+            if !self.cold.is_empty() {
+                return Snapshot {
+                    version: self.version,
+                    quality: self.cold.remove(0),
+                    elements: Vec::new(),
+                };
+            }
             if let Some(tick) = &mut self.clock {
                 *tick += 1;
                 let label = format!("12:{tick:02}");
@@ -1152,7 +1182,7 @@ mod tests {
     /// The tray's path for a new instruction: the planner gets the whole sentence when
     /// the grammar cannot carry every clause, and the grammar runs it otherwise.
     fn tray_instruction(rig: &mut Rig, text: &str, model: &mut dyn Model) -> StepResult {
-        if plans_first(rig.desk.scope(), text, None) {
+        if plans_first(rig.desk.scope(), text, None, &mut || {}) {
             return rig.run(&mut task(text), model, true, usize::MAX).result;
         }
         let shown = Cell::new(0);
@@ -1235,12 +1265,49 @@ mod tests {
     }
 
     #[test]
+    fn the_route_waits_for_a_readable_tree_before_anything_acts() {
+        let text = "type Hello from Howl, then click Word Wrap";
+        for cold in [
+            vec![TreeQuality::Unavailable],
+            vec![TreeQuality::Unavailable, TreeQuality::Unavailable],
+            vec![TreeQuality::Partial],
+        ] {
+            let mut rig = notepad_rig();
+            rig.desk.windows[1].cold = cold.clone();
+            let mut waits = 0;
+            assert!(
+                plans_first(rig.desk.scope(), text, None, &mut || waits += 1),
+                "{cold:?}"
+            );
+            assert_eq!(waits, cold.len(), "{cold:?}");
+            assert!(rig.actions().is_empty(), "{cold:?}");
+        }
+        for cold in [vec![TreeQuality::Unavailable], vec![TreeQuality::Partial]] {
+            let mut rig = notepad_rig();
+            rig.desk.windows[1].cold = cold.clone();
+            assert!(
+                !plans_first(
+                    rig.desk.scope(),
+                    "type Hello from Howl into Text Editor, then click View",
+                    None,
+                    &mut || {}
+                ),
+                "{cold:?}"
+            );
+        }
+        let mut rig = notepad_rig();
+        rig.desk.windows[1].cold = vec![TreeQuality::Unavailable; ROUTE_READS];
+        assert!(!plans_first(rig.desk.scope(), text, None, &mut || {}));
+    }
+
+    #[test]
     fn a_chain_the_grammar_can_finish_runs_without_a_model() {
         let mut rig = notepad_rig();
         assert!(!plans_first(
             rig.desk.scope(),
             "type Hello from Howl, then open the Format menu and choose Font",
-            None
+            None,
+            &mut || {}
         ));
         let mut model = model(&[]);
         let result = tray_instruction(

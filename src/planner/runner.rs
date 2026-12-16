@@ -254,8 +254,10 @@ impl Task {
             self.shown = Some(ids);
             let blocked = match self.queue.next() {
                 Next::Held(step) => Some(Blocked::Held(step)),
-                Next::Waiting(step) => Some(Blocked::Empty(step)),
-                Next::Run(_) | Next::Idle => None,
+                Next::Waiting(step) if self.queue.step(step).is_some_and(|s| s.acts.is_empty()) => {
+                    Some(Blocked::Empty(step))
+                }
+                Next::Waiting(_) | Next::Run(_) | Next::Idle => None,
             };
             let retry_without_keys = match blocked {
                 Some(Blocked::Held(step)) => {

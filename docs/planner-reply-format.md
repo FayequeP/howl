@@ -277,8 +277,9 @@ Cancel a step and ask:
 
 GBNF for llama.cpp. It forces the structure, the key order, the key names the
 parser accepts (modifiers in the order ctrl, alt, shift, win), and text that
-is not blank and fits the parser's limits (300 characters, 100 for `option`
-and `app`). The parser still checks ids. Every reply must fit it.
+is not all blank and fits the parser's limits (300 characters, 100 for
+`option` and `app`). Text may start with up to 16 blanks, and then holds up
+to 17 fewer characters. The parser still checks ids. Every reply must fit it.
 
 Each turn, `grammar::for_turn` sends the local model a stricter grammar built
 from this one for the current table and plan, because a small model given
@@ -323,9 +324,10 @@ id      ::= [1-9] [0-9]? [0-9]? [0-9]?
 lines   ::= "-"? [1-9] [0-9]?
 keys    ::= "\"" "ctrl+"? "alt+"? "shift+"? "win+"? key "\""
 key     ::= [a-z0-9] | "f" ([1-9] | "1" [0-9] | "2" [0-4]) | "enter" | "tab" | "esc" | "space" | "backspace" | "delete" | "insert" | "home" | "end" | "pageup" | "pagedown" | "up" | "down" | "left" | "right"
-text    ::= "\"" lead char{0,299} "\""
-name    ::= "\"" lead char{0,99} "\""
+text    ::= "\"" (lead char{0,299} | blank{1,16} lead char{0,283}) "\""
+name    ::= "\"" (lead char{0,99} | blank{1,16} lead char{0,83}) "\""
 lead    ::= [^"\\\x00-\x20\x7F\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000] | "\\" ["\\/]
+blank   ::= [\x20\x85\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000] | "\\" [tnrf]
 char    ::= [^"\\\x00-\x1F] | "\\" (["\\/bfnrt] | "u" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F])
 ```
 
