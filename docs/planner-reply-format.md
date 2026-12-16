@@ -288,7 +288,9 @@ limit with nothing done):
 
 - `control` is narrowed to the ids in the table, `type` to its text fields,
   `toggle` to its other controls, and `select` to a list or menu item with
-  that item's own name as `option`. `press` takes no control.
+  that item's own name as `option`. `press` takes no control. An empty
+  table allows no action on a control: only `press`, `open`, `cancel`, `ask`
+  and `done`.
 - Step and act ids are the next ones, in order, and each step has exactly one
   action, right after its step line.
 - Only typing may be followed by another step. A click, toggle, select, key

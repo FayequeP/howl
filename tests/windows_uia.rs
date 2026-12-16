@@ -311,3 +311,154 @@ fn typing_into_a_document_asks_only_when_it_holds_text() {
     );
     assert!(!reader.is_save_file_name(empty));
 }
+
+fn launch(fixture: &str) -> TestWindow {
+    TestWindow(
+        Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", fixture])
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("launch a native Windows Forms fixture"),
+    )
+}
+
+fn until<T>(what: &str, mut found: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(value) = found() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "{what}");
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+const MENU_FIXTURE: &str = r#"
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$form = New-Object Windows.Forms.Form
+$form.Text = 'Howl open menu fixture'
+$form.TopMost = $true
+$button = New-Object Windows.Forms.Button
+$button.Text = 'Apply'
+$form.Controls.Add($button)
+$menu = New-Object Windows.Forms.ContextMenu
+[void]$menu.MenuItems.Add('Undo')
+$all = New-Object Windows.Forms.MenuItem('Select All')
+$all.Shortcut = [Windows.Forms.Shortcut]::CtrlA
+[void]$menu.MenuItems.Add($all)
+$form.Add_Shown({ $menu.Show($form, (New-Object Drawing.Point 20, 20)) })
+[Windows.Forms.Application]::Run($form)
+"#;
+
+/// A Win32 menu, such as Notepad's Edit menu after a click on Edit, is a popup window of
+/// its own outside the app window's tree. The window's snapshot still lists its items,
+/// so a planner turn after opening the menu can click Select All.
+#[test]
+fn the_items_of_an_open_menu_are_in_the_window_snapshot() {
+    let _session = one_session();
+    let window = launch(MENU_FIXTURE);
+    let (mut reader, _events, _executor) = until("the fixture window opens", || {
+        NativeUi::for_process(window.0.id()).ok()
+    });
+    let snapshot = until("the menu opens", || {
+        let snapshot = reader.snapshot();
+        snapshot
+            .elements
+            .iter()
+            .any(|element| element.name == "Select All")
+            .then_some(snapshot)
+    });
+    let item = snapshot
+        .elements
+        .iter()
+        .find(|element| element.name == "Select All")
+        .expect("listed");
+    assert_eq!(item.role, Role::Other, "{snapshot:?}");
+    assert!(
+        snapshot
+            .elements
+            .iter()
+            .any(|element| element.role == Role::Button && element.name == "Apply"),
+        "the window's own controls stay: {snapshot:?}"
+    );
+}
+
+const DIALOG_FIXTURE: &str = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$form = New-Object Windows.Forms.Form
+$form.Text = 'Howl dialog owner fixture'
+$open = New-Object Windows.Forms.Button
+$open.Text = 'Open dialog'
+$open.Add_Click({
+    $dialog = New-Object Windows.Forms.Form
+    $dialog.Text = 'Howl fixture dialog'
+    $ok = New-Object Windows.Forms.Button
+    $ok.Text = 'Close dialog'
+    $ok.Add_Click({ $dialog.Close() })
+    $dialog.Controls.Add($ok)
+    $dialog.Show($form)
+})
+$form.Controls.Add($open)
+[Windows.Forms.Application]::Run($form)
+"#;
+
+/// After OK closes a dialog the scope followed, such as Notepad's Font dialog, the next
+/// read is of the window the dialog came from, not of the closed dialog.
+#[test]
+fn the_scope_goes_back_to_the_window_when_a_followed_dialog_closes() {
+    use howlpc::{app::driver::window::WindowScope, core::contract::Scope};
+    use windows::{Win32::UI::WindowsAndMessaging::FindWindowW, core::HSTRING};
+
+    let _session = one_session();
+    let _window = launch(DIALOG_FIXTURE);
+    let owner_title = "Howl dialog owner fixture";
+    let owner = until("the fixture window opens", || {
+        unsafe { FindWindowW(None, &HSTRING::from(owner_title)) }.ok()
+    });
+    let mut scope = WindowScope::attach(owner, owner_title.into()).expect("attach");
+    let click = |scope: &mut WindowScope, name: &str| {
+        let element = until(name, || {
+            scope
+                .snapshot()
+                .elements
+                .into_iter()
+                .find(|element| element.role == Role::Button && element.name == name)
+        });
+        let action = Action {
+            target: element.reference,
+            operation: Operation::Invoke,
+        };
+        scope.before_action(&action, &element);
+        scope
+            .execute(&action, Route::BackgroundOnly)
+            .expect("dispatch InvokePattern");
+    };
+
+    click(&mut scope, "Open dialog");
+    until("the dialog opens", || {
+        (!howlpc::app::driver::window::dialogs_of(owner).is_empty()).then_some(())
+    });
+    assert_eq!(
+        scope.follow_dialog().as_deref(),
+        Some("Howl fixture dialog")
+    );
+    assert_ne!(scope.window(), owner);
+
+    click(&mut scope, "Close dialog");
+    until("the dialog closes", || {
+        howlpc::app::driver::window::dialogs_of(owner)
+            .is_empty()
+            .then_some(())
+    });
+    let snapshot = scope.snapshot();
+    assert_eq!(scope.window(), owner);
+    assert_eq!(scope.title().as_deref(), Some(owner_title));
+    assert!(
+        snapshot
+            .elements
+            .iter()
+            .any(|element| element.name == "Open dialog"),
+        "{snapshot:?}"
+    );
+}

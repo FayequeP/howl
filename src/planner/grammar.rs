@@ -181,7 +181,7 @@ pub fn for_turn(snapshot: &Snapshot, turn: Turn) -> String {
 /// The actions this turn's table allows, each aimed only at controls it can work on:
 /// typing at text fields, a toggle at anything else, and a choice at a list or menu item
 /// with that item's own name, which is what the executor accepts. A key press goes
-/// where the keyboard focus is.
+/// where the keyboard focus is. An empty table allows no action on a control.
 struct Ops {
     moves: Vec<&'static str>,
     typing: bool,
@@ -221,7 +221,10 @@ impl Ops {
             })
             .collect();
         let mut rules = String::new();
-        let mut moves = vec!["click"];
+        let mut moves = Vec::new();
+        if !snapshot.controls.is_empty() {
+            moves.push("click");
+        }
         if !fields.is_empty() {
             let _ = writeln!(
                 rules,
@@ -245,7 +248,11 @@ impl Ops {
                 items.join(" | ")
             );
         }
-        moves.extend(["press", "scroll", "open"]);
+        moves.push("press");
+        if !snapshot.controls.is_empty() {
+            moves.push("scroll");
+        }
+        moves.push("open");
         rules.push_str(r#"press ::= "\"press\",\"keys\":" keys"#);
         rules.push('\n');
         Self {
@@ -411,6 +418,35 @@ mod tests {
             })
         );
         assert!(parse_line(r#"{"step":1,"goal":"    "}"#).is_err());
+    }
+
+    #[test]
+    fn an_empty_table_allows_no_action_on_a_control() {
+        let empty = Snapshot {
+            controls: Vec::new(),
+            ..table()
+        };
+        for blocked in [None, Some(Blocked::Held(2))] {
+            let grammar = for_turn(
+                &empty,
+                Turn {
+                    next_step: 4,
+                    next_act: 9,
+                    blocked,
+                    retry_without_keys: false,
+                },
+            );
+            assert!(grammar.contains("move ::= press | open\n"), "{grammar}");
+            for rule in ["move", "retry", "p0", "q0"] {
+                let line = grammar
+                    .lines()
+                    .find(|line| line.starts_with(&format!("{rule} ::=")))
+                    .unwrap_or_default();
+                for op in ["click", "scroll", "toggle", "select", "type"] {
+                    assert!(!line.contains(op), "{line}");
+                }
+            }
+        }
     }
 
     #[test]

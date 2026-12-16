@@ -640,6 +640,9 @@ pub struct Ended {
     pub result: StepResult,
     /// The model asked the user something; the answer continues this task.
     pub asked: bool,
+    /// Why a task stopped on its own, in full for the activity log, as the pill may cut
+    /// it short. It never holds text Howl typed.
+    pub note: Option<String>,
 }
 
 /// A task and the control ids its model has seen. The ids stay with the task, so
@@ -838,6 +841,16 @@ fn ended(task: &Task, outcome: Outcome, halt: Option<Halt>, stopped: bool) -> En
         1 => "1 step done.".to_owned(),
         done => format!("{done} steps done."),
     };
+    let note = match (&outcome, &halt) {
+        (Outcome::Stuck(stuck), None) if !stopped => Some(format!(
+            "planner stopped: {} {progress}",
+            match stuck {
+                Stuck::Repeated { .. } => "The same action keeps changing nothing.".to_owned(),
+                stuck => stuck.to_string(),
+            }
+        )),
+        _ => None,
+    };
     let stop = |message: String| (StepOutcome::Stopped, message, false);
     let (outcome, message, asked) = match (outcome, halt) {
         (_, Some(Halt::Blocked(name))) => (
@@ -894,6 +907,7 @@ fn ended(task: &Task, outcome: Outcome, halt: Option<Halt>, stopped: bool) -> En
             dialog: None,
         },
         asked,
+        note,
     }
 }
 
@@ -1806,6 +1820,63 @@ mod tests {
     }
 
     #[test]
+    fn a_task_that_stops_on_its_own_keeps_the_full_reason_for_the_log_without_typed_text() {
+        let mut rig = Rig::new();
+        let mut invalid = model(&[
+            &[
+                r#"{"step":1,"goal":"Saved"}"#,
+                r#"{"act":1,"step":1,"do":"click","control":77}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"Saved"}"#,
+                r#"{"act":1,"step":1,"do":"click","control":78}"#,
+            ],
+        ]);
+        let ended = rig.run(&mut task("save it"), &mut invalid, true, usize::MAX);
+        assert_eq!(
+            ended.note.as_deref(),
+            Some(
+                "planner stopped: The model's reply could not be used twice in a row (control 78 is not in the controls table). 0 steps done."
+            )
+        );
+        assert!(
+            ended
+                .result
+                .message
+                .starts_with("Stopped: The model's reply")
+        );
+
+        let mut rig = Rig::new();
+        rig.desk.windows[0].silent = true;
+        let typing = [
+            r#"{"step":1,"goal":"Name is secret-value"}"#,
+            r#"{"act":1,"step":1,"do":"type","control":1,"text":"secret-value"}"#,
+        ];
+        let retry = [
+            r#"{"step":1,"goal":"Name is secret-value"}"#,
+            r#"{"act":2,"step":1,"do":"type","control":1,"text":"secret-value"}"#,
+        ];
+        let again = [
+            r#"{"step":1,"goal":"Name is secret-value"}"#,
+            r#"{"act":3,"step":1,"do":"type","control":1,"text":"secret-value"}"#,
+        ];
+        let mut repeating = model(&[&typing, &retry, &again]);
+        let ended = rig.run(
+            &mut task("fill in my name"),
+            &mut repeating,
+            true,
+            usize::MAX,
+        );
+        let note = ended.note.expect("a repeated action stops the task");
+        assert!(note.contains("keeps changing nothing"), "{note}");
+        assert!(!note.contains("secret-value"), "{note}");
+
+        let mut finishing = model(&[&[r#"{"done":"Nothing to do."}"#]]);
+        let ended = Rig::new().run(&mut task("save it"), &mut finishing, true, usize::MAX);
+        assert_eq!(ended.note, None);
+    }
+
+    #[test]
     fn an_id_never_moves_to_another_control() {
         let mut rig = Rig::new();
         rig.desk.windows[0] = Window::new(
@@ -2293,6 +2364,8 @@ mod tray {
         local: Option<LocalModel>,
         /// The last request went to the planner and ran at least one step.
         planned: bool,
+        /// See [`Ended::note`].
+        note: Option<String>,
     }
 
     impl Tasks {
@@ -2317,6 +2390,7 @@ mod tray {
             stopped: &dyn Fn() -> bool,
         ) -> (TargetWindow, StepResult, bool) {
             self.planned = false;
+            self.note = None;
             let waiting = self.asked.take(target.hwnd, answer, Instant::now());
             if waiting.is_none() {
                 match live::route(target, text, pending) {
@@ -2346,6 +2420,11 @@ mod tray {
         /// Whether the last request went to the planner and ran at least one step.
         pub fn planned(&self) -> bool {
             self.planned
+        }
+
+        /// Why the last task stopped on its own, for the activity log (see [`Ended::note`]).
+        pub fn take_note(&mut self) -> Option<String> {
+            self.note.take()
         }
 
         fn plan(
@@ -2432,6 +2511,7 @@ mod tray {
                 VERIFY_TIMEOUT,
             );
             let window = desk.window();
+            self.note = ended.note;
             if ended.asked {
                 self.asked.keep(window.hwnd, task, Instant::now());
             }

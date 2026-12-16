@@ -27,7 +27,7 @@ use windows::Win32::{
     },
     UI::WindowsAndMessaging::{
         GA_ROOT, GW_HWNDNEXT, GW_OWNER, GWL_STYLE, GetAncestor, GetClassNameW, GetTopWindow,
-        GetWindow, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+        GetWindow, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
         IsWindowVisible, WS_CAPTION,
     },
 };
@@ -177,7 +177,8 @@ fn is_menu_opener(element: &IUIAutomationElement, name: &str) -> bool {
 }
 
 /// One top-level window read and driven through UI Automation. When an action opens a
-/// dialog of this window, the scope moves to the dialog.
+/// dialog of this window, the scope moves to the dialog; when that dialog closes, the
+/// scope moves back to the window it came from.
 pub struct WindowScope {
     window: HWND,
     title: String,
@@ -185,6 +186,8 @@ pub struct WindowScope {
     events: NativeUiEvents,
     actions: NativeExecutor,
     dialogs_before: Option<Vec<isize>>,
+    /// The windows whose dialogs the scope followed, the nearest last.
+    came_from: Vec<(HWND, String)>,
 }
 
 impl WindowScope {
@@ -198,7 +201,22 @@ impl WindowScope {
             events,
             actions,
             dialogs_before: None,
+            came_from: Vec::new(),
         })
+    }
+
+    /// When the window is a followed dialog that has closed, move back to the nearest
+    /// window it came from that is still open.
+    fn leave_closed_dialog(&mut self) {
+        while !is_shown(self.window) {
+            let Some((window, title)) = self.came_from.pop() else {
+                return;
+            };
+            if let Ok(mut back) = Self::attach(window, title) {
+                back.came_from = std::mem::take(&mut self.came_from);
+                *self = back;
+            }
+        }
     }
 
     pub fn window(&self) -> HWND {
@@ -225,8 +243,14 @@ impl WindowScope {
     }
 }
 
+#[allow(unsafe_code)]
+fn is_shown(window: HWND) -> bool {
+    unsafe { IsWindow(Some(window)).as_bool() && IsWindowVisible(window).as_bool() }
+}
+
 impl UiReader for WindowScope {
     fn snapshot(&mut self) -> Snapshot {
+        self.leave_closed_dialog();
         self.reader.snapshot()
     }
 
@@ -279,7 +303,9 @@ impl Scope for WindowScope {
     fn follow_dialog(&mut self) -> Option<String> {
         let before = self.dialogs_before.take()?;
         let (dialog, title) = opened_dialog(self.window, &before, DIALOG_WAIT)?;
-        let followed = Self::attach(dialog, title.clone()).ok()?;
+        let mut followed = Self::attach(dialog, title.clone()).ok()?;
+        followed.came_from = std::mem::take(&mut self.came_from);
+        followed.came_from.push((self.window, self.title.clone()));
         *self = followed;
         Some(title)
     }

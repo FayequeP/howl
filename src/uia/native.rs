@@ -816,6 +816,29 @@ impl Session {
             handles.push(handle);
             index.insert(runtime_id, reference);
         }
+        // An open menu of the window, such as a menu bar's drop-down, is a popup of its
+        // own outside the window's tree, yet its items are on screen to be clicked.
+        for item in self.open_menu_items() {
+            let (Ok(runtime_id), Ok(name)) =
+                (cached_runtime_id(&item), unsafe { item.CachedName() })
+            else {
+                continue;
+            };
+            if index.contains_key(&runtime_id) {
+                continue;
+            }
+            let reference = ElementRef {
+                snapshot: version,
+                id: handles.len() as u64,
+            };
+            elements.push(Element {
+                reference,
+                role: Role::Other,
+                name: menu_item_name(&name.to_string()),
+            });
+            handles.push(item);
+            index.insert(runtime_id, reference);
+        }
         *self.elements.borrow_mut() = (version, handles);
         *self.index.lock().unwrap() = index;
         *self.seen_text.borrow_mut() = text;
@@ -986,38 +1009,75 @@ impl Session {
                 }
             }
         }
-        if let Some(pid) = self.process_id()
-            && let Ok(process) = unsafe {
-                self.automation
-                    .CreatePropertyCondition(UIA_ProcessIdPropertyId, &VARIANT::from(pid as i32))
-            }
-            && let Ok(popups) = unsafe { self.automation.CreateAndCondition(&process, &menu) }
-            && let Ok(desktop) = unsafe { self.automation.GetRootElement() }
-            && let Ok(menus) = unsafe { desktop.FindAll(TreeScope_Children, &popups) }
-        {
-            let count = unsafe { menus.Length() }.unwrap_or(0).min(MAX_MENU_ITEMS);
-            for i in 0..count {
-                if let Ok(popup) = unsafe { menus.GetElement(i) } {
-                    add(
-                        unsafe { popup.FindAll(TreeScope_Children, &menu_item) },
-                        false,
-                    );
-                }
-            }
+        for popup in self.process_popups() {
+            add(
+                unsafe { popup.FindAll(TreeScope_Children, &menu_item) },
+                false,
+            );
         }
         found
             .into_iter()
             .filter_map(|item| {
                 let name = unsafe { item.CurrentName() }.ok()?.to_string();
-                let name = name
-                    .split('\t')
-                    .next()
-                    .unwrap_or_default()
-                    .trim()
-                    .to_owned();
-                Some((item, name))
+                Some((item, menu_item_name(&name)))
             })
             .collect()
+    }
+
+    /// The top-level popup menus of this window's process that are open now, such as a
+    /// Win32 menu bar's drop-down or a context menu.
+    fn process_popups(&self) -> Vec<IUIAutomationElement> {
+        let mut popups = Vec::new();
+        if let Some(pid) = self.process_id()
+            && let Ok(process) = unsafe {
+                self.automation
+                    .CreatePropertyCondition(UIA_ProcessIdPropertyId, &VARIANT::from(pid as i32))
+            }
+            && let Ok(menu) = unsafe {
+                self.automation.CreatePropertyCondition(
+                    UIA_ControlTypePropertyId,
+                    &VARIANT::from(UIA_MenuControlTypeId.0),
+                )
+            }
+            && let Ok(condition) = unsafe { self.automation.CreateAndCondition(&process, &menu) }
+            && let Ok(desktop) = unsafe { self.automation.GetRootElement() }
+            && let Ok(menus) = unsafe { desktop.FindAll(TreeScope_Children, &condition) }
+        {
+            let count = unsafe { menus.Length() }.unwrap_or(0).min(MAX_MENU_ITEMS);
+            popups.extend((0..count).filter_map(|i| unsafe { menus.GetElement(i) }.ok()));
+        }
+        popups
+    }
+
+    /// The shown items of [`Self::process_popups`], read with the snapshot's cache.
+    fn open_menu_items(&self) -> Vec<IUIAutomationElement> {
+        let Ok(menu_item) = (unsafe {
+            self.automation.CreatePropertyCondition(
+                UIA_ControlTypePropertyId,
+                &VARIANT::from(UIA_MenuItemControlTypeId.0),
+            )
+        }) else {
+            return Vec::new();
+        };
+        let mut items = Vec::new();
+        for popup in self.process_popups() {
+            let Ok(list) =
+                (unsafe { popup.FindAllBuildCache(TreeScope_Children, &menu_item, &self.cache) })
+            else {
+                continue;
+            };
+            let count = unsafe { list.Length() }.unwrap_or(0).min(MAX_MENU_ITEMS);
+            items.extend(
+                (0..count)
+                    .filter_map(|i| unsafe { list.GetElement(i) }.ok())
+                    .filter(|item| {
+                        !unsafe { item.CurrentIsOffscreen() }
+                            .map(|offscreen| offscreen.as_bool())
+                            .unwrap_or(true)
+                    }),
+            );
+        }
+        items
     }
 
     /// Make an open menu's items the current snapshot, so actions can name them.
@@ -1047,6 +1107,15 @@ impl Session {
 }
 
 const MAX_MENU_ITEMS: i32 = 512;
+
+/// A menu item's name without the accelerator text Win32 menus put after a tab.
+fn menu_item_name(name: &str) -> String {
+    name.split('\t')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
+}
 
 /// Reads which control has keyboard focus, on whatever thread it was made on.
 pub(crate) struct FocusReader {
