@@ -7,7 +7,7 @@ use std::{
         mpsc::{self, Receiver, Sender, TryRecvError},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SPACE,
@@ -15,6 +15,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use zipline::{
     commands,
     core::contract::StepOutcome,
+    overlay::contract::WolfState,
+    skills::session::Journal,
     uia::contract::{Bounds, Snapshot, TreeQuality},
     voice::{contract::VoiceUnavailable, diag, windows::DesktopVoice},
 };
@@ -23,6 +25,7 @@ use crate::{
     live::{self, TargetWindow},
     safety_controls::{GuardedPresenter, PREVIEW_DWELL, TaskControls},
     shell::{ConfirmationDetail, PendingClarification, Presenter, Preview, StepResult},
+    skills::{self, Recorder},
 };
 
 const STOP_POLL: Duration = Duration::from_millis(15);
@@ -40,6 +43,8 @@ pub(super) enum Job {
     Typed(String),
     /// Run the one action the user has just approved.
     Approved(ConfirmationDetail),
+    /// Replay the saved task with this name.
+    Replay(String),
 }
 
 pub(super) struct Request {
@@ -59,6 +64,8 @@ pub(super) enum UpdateKind {
     CaptureStarted,
     Released,
     Preview(Preview),
+    /// What a saved-task replay is doing, with the wolf to show.
+    Wolf(WolfState, String),
     Finished(Box<Finished>),
 }
 
@@ -71,6 +78,8 @@ pub(super) struct Finished {
     pub target: Option<TargetWindow>,
     /// Speech could not be captured at all, so typing is the way to give the instruction.
     pub voice_unavailable: bool,
+    /// The wolf to show with the result, when the hint alone does not say.
+    pub wolf: Option<WolfState>,
 }
 
 impl Finished {
@@ -83,6 +92,7 @@ impl Finished {
             bounds: None,
             target,
             voice_unavailable: false,
+            wolf: None,
         }
     }
 
@@ -95,6 +105,7 @@ impl Finished {
             bounds: result.bounds,
             target: Some(target),
             voice_unavailable: false,
+            wolf: None,
         }
     }
 }
@@ -285,6 +296,7 @@ fn work(
     controls: &TaskControls,
 ) {
     let mut voice = None;
+    let mut journal = Journal::default();
     while let Ok(message) = requests.recv() {
         if stopping.load(Ordering::Relaxed) {
             break;
@@ -310,27 +322,43 @@ fn work(
             controls,
         };
         let target = request.target;
+        let post_skill = |kind| {
+            let _ = post(kind);
+        };
         let finished = match request.job {
-            Job::Typed(text) => match target {
+            Job::Typed(text) => {
+                match skills::handle(&text, &mut journal, &mut presenter, &post_skill, &stopped) {
+                    Some(finished) => finished,
+                    None => match target {
+                        Some(target) => {
+                            journal.begin(Instant::now());
+                            let (target, result) = live::run_on_window(
+                                &target,
+                                &text,
+                                false,
+                                request.pending.as_ref(),
+                                &mut Recorder::new(&mut presenter, &mut journal),
+                            );
+                            Finished::from_step(target, result)
+                        }
+                        None => Finished::without_action(None, NO_TARGET),
+                    },
+                }
+            }
+            Job::Approved(confirmed) => match target {
                 Some(target) => {
-                    let (target, result) = live::run_on_window(
+                    let (target, result) = live::run_approved(
                         &target,
-                        &text,
-                        false,
-                        request.pending.as_ref(),
-                        &mut presenter,
+                        &confirmed,
+                        &mut Recorder::new(&mut presenter, &mut journal),
                     );
                     Finished::from_step(target, result)
                 }
                 None => Finished::without_action(None, NO_TARGET),
             },
-            Job::Approved(confirmed) => match target {
-                Some(target) => {
-                    let (target, result) = live::run_approved(&target, &confirmed, &mut presenter);
-                    Finished::from_step(target, result)
-                }
-                None => Finished::without_action(None, NO_TARGET),
-            },
+            Job::Replay(name) => {
+                skills::replay_by_name(&name, &mut journal, &mut presenter, &post_skill, &stopped)
+            }
             Job::Listen(hold_mode) => {
                 let voice = match &mut voice {
                     Some(voice) => voice,
@@ -368,18 +396,28 @@ fn work(
                         outcome: Some(StepOutcome::Stopped),
                         ..Finished::without_action(target, "Stopped. Nothing was run.")
                     },
-                    Ok(Some(text)) => match target {
-                        Some(target) => {
-                            let (target, result) = live::run_on_window(
-                                &target,
-                                &text,
-                                true,
-                                request.pending.as_ref(),
-                                &mut presenter,
-                            );
-                            Finished::from_step(target, result)
-                        }
-                        None => Finished::without_action(None, NO_TARGET),
+                    Ok(Some(text)) => match skills::handle(
+                        &text,
+                        &mut journal,
+                        &mut presenter,
+                        &post_skill,
+                        &stopped,
+                    ) {
+                        Some(finished) => finished,
+                        None => match target {
+                            Some(target) => {
+                                journal.begin(Instant::now());
+                                let (target, result) = live::run_on_window(
+                                    &target,
+                                    &text,
+                                    true,
+                                    request.pending.as_ref(),
+                                    &mut Recorder::new(&mut presenter, &mut journal),
+                                );
+                                Finished::from_step(target, result)
+                            }
+                            None => Finished::without_action(None, NO_TARGET),
+                        },
                     },
                     Ok(None) => Finished::without_action(
                         target,

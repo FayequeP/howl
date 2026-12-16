@@ -141,6 +141,9 @@ pub trait Presenter {
 
     /// A step of the instruction ended, run or not. `clause` is the words it came from.
     fn step_done(&mut self, _clause: &str, _report: &Report) {}
+
+    /// What the instruction loop reported for one step, with the scope it ran in.
+    fn reported(&mut self, _scope: &mut dyn Scope, _report: &Report) {}
 }
 
 /// Runs every action without showing it first.
@@ -545,7 +548,7 @@ fn run_step(
     timeout: Duration,
 ) -> Report {
     let report = InstructionLoop {
-        scope,
+        scope: &mut *scope,
         safety: &FixedPolicy,
         verifier: &mut EventVerifier,
         operator: &mut TrayOperator {
@@ -556,6 +559,7 @@ fn run_step(
     }
     .run_on(snapshot, step);
     presenter.step_done(clause, &report);
+    presenter.reported(scope, &report);
     report
 }
 
@@ -623,9 +627,9 @@ fn action_result(
 const PREVIEW_TEXT_LIMIT: usize = 28;
 /// A control's name is cut to this many characters in a hint, so the words after it,
 /// which say what happened, always fit in the label.
-const NAME_LIMIT: usize = 32;
+pub(crate) const NAME_LIMIT: usize = 32;
 
-fn brief(text: &str, limit: usize) -> String {
+pub(crate) fn brief(text: &str, limit: usize) -> String {
     if text.chars().count() > limit {
         let head: String = text.chars().take(limit - 1).collect();
         format!("{}…", head.trim_end())
@@ -634,7 +638,7 @@ fn brief(text: &str, limit: usize) -> String {
     }
 }
 
-fn intent(target: &str, operation: &Operation) -> String {
+pub(crate) fn intent(target: &str, operation: &Operation) -> String {
     let shown = |text: &str| brief(text, PREVIEW_TEXT_LIMIT);
     match operation {
         Operation::Invoke => format!("Clicking \"{target}\""),
@@ -899,6 +903,65 @@ mod tests {
             "Blocked: Zipline never runs administrator actions."
         );
         assert_eq!(seen, []);
+    }
+
+    /// Notes what the loop reported for each step, as the tray's saved-task journal does.
+    struct Reports(Vec<(StepOutcome, Option<String>)>);
+
+    impl Presenter for Reports {
+        fn about_to_act(&mut self, _preview: &Preview) -> bool {
+            true
+        }
+
+        fn reported(&mut self, _scope: &mut dyn Scope, report: &Report) {
+            self.0.push((
+                report.outcome,
+                report.target.as_ref().map(|target| target.name.clone()),
+            ));
+        }
+    }
+
+    #[test]
+    fn every_step_the_tray_runs_is_reported_once_with_its_target() {
+        let snapshot = form();
+        let mut reader = PlacedUi(FixtureUi::new(snapshot.clone(), []));
+        let mut events = FixtureUi::new(snapshot.clone(), []);
+        let mut actions = LiveLike {
+            inner: FixtureExecutor::new(snapshot, events.event_sink()),
+            log: Log::default(),
+        };
+        let mut reports = Reports(Vec::new());
+        let result = execute_command_in_window(
+            &mut SplitScope {
+                reader: &mut reader,
+                events: &mut events,
+                actions: &mut actions,
+            },
+            &mut reports,
+            "click Save and click Delete draft",
+            false,
+            None,
+            None,
+            None,
+            Duration::from_millis(200),
+        );
+        assert_eq!(
+            result.outcome,
+            StepOutcome::NeedsConfirmation(Impact::Delete)
+        );
+        assert_eq!(
+            reports.0,
+            [
+                (
+                    StepOutcome::Completed(Verification::Verified),
+                    Some("Save".into())
+                ),
+                (
+                    StepOutcome::NeedsConfirmation(Impact::Delete),
+                    Some("Delete draft".into())
+                ),
+            ]
+        );
     }
 
     #[test]

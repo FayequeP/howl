@@ -9,6 +9,7 @@ use crate::{
         native::{self as safety, SafetyControls},
     },
     shell::{self, ConfirmationDetail, MODES, PendingClarification},
+    skills::{self as saved, MenuChoice},
     voice::{self, Finished, HoldMode, Job, Request, UpdateKind, Worker},
     wizard::{
         self, LaunchOptions, MicTestOutcome, PracticeState, VoiceDownloadState, WizardState,
@@ -98,6 +99,7 @@ const STOP_WHILE_HELD_HOTKEY: i32 = 3;
 /// A press of the shortcut released within this time opens the typed box instead of
 /// being treated as push to talk.
 const TAP_LIMIT: Duration = Duration::from_millis(350);
+const STILL_WORKING: &str = "Still working on the last command. Press Esc twice to stop it.";
 const TYPING_PROMPT: &str = "Type what to do, then press Enter. Esc closes this box.";
 const VOICE_TIMER: usize = 1;
 const SETTINGS: usize = 102;
@@ -278,6 +280,11 @@ struct App {
     controls: Arc<TaskControls>,
     /// The Stop bar and the input hooks that pause a command.
     safety: SafetyControls,
+    /// The wolf a running saved-task replay asked for, such as Asking while its
+    /// confirmation box is open; shown instead of the status's wolf.
+    wolf: Option<WolfState>,
+    /// The saved task names in the tray menu that is open.
+    menu_tasks: Vec<String>,
     _fonts: Fonts,
 }
 
@@ -617,6 +624,8 @@ impl App {
                 stop_keys: None,
                 safety: SafetyControls::new(command, STOP_EVENT, controls.clone()),
                 controls,
+                wolf: None,
+                menu_tasks: Vec::new(),
                 _fonts: fonts,
                 preference_path: env::var_os("LOCALAPPDATA")
                     .map(|root| PathBuf::from(root).join("Zipline").join("provider")),
@@ -771,6 +780,7 @@ impl App {
     }
 
     fn clear_hint(&mut self) {
+        self.wolf = None;
         self.hide_hint_at = None;
         self.voice_hint_detail = None;
         self.hint_target = None;
@@ -945,9 +955,19 @@ impl App {
                 }
                 UpdateKind::Preview(preview) => {
                     if self.voice_status == Status::Working {
+                        self.wolf = None;
                         unsafe { set_text(self.result, &preview.text) };
                         self.voice_hint_detail = Some(preview.text);
                         self.hint_target = preview.bounds.map(target_rect);
+                        self.render_voice_status();
+                    }
+                }
+                UpdateKind::Wolf(wolf, text) => {
+                    if self.voice_status == Status::Working {
+                        unsafe { set_text(self.result, &text) };
+                        self.voice_hint_detail = Some(text);
+                        self.hint_target = None;
+                        self.wolf = Some(wolf);
                         self.render_voice_status();
                     }
                 }
@@ -973,7 +993,10 @@ impl App {
         if !self.voice_status.update(Event::Finished(finished.outcome)) {
             return;
         }
-        self.ended_wolf = wolf::finished(finished.outcome);
+        self.ended_wolf = finished
+            .wolf
+            .unwrap_or_else(|| wolf::finished(finished.outcome));
+        self.wolf = None;
         unsafe { set_text(self.result, &finished.detail) };
         self.hint_target = finished.bounds.map(target_rect);
         remember_finished(
@@ -1113,6 +1136,68 @@ impl App {
         }
     }
 
+    /// Run or delete a saved task picked from the tray menu.
+    fn saved_task(&mut self, id: usize) {
+        match saved::menu_choice(id, &std::mem::take(&mut self.menu_tasks)) {
+            Some(MenuChoice::Run(name)) => self.run_saved(name),
+            Some(MenuChoice::Delete(name)) => {
+                if self.voice_status.is_active() {
+                    unsafe { set_text(self.result, STILL_WORKING) };
+                    return;
+                }
+                let reply = saved::delete_asking(Some(self.command), &name);
+                if !self.begin_saved_task() {
+                    unsafe { set_text(self.result, &reply.message) };
+                    return;
+                }
+                self.finish(saved::finished(reply));
+            }
+            None => {}
+        }
+    }
+
+    /// Replay a saved task as a working command, so the stop key and the wolf apply.
+    fn run_saved(&mut self, name: String) {
+        if self.voice_status.is_active() {
+            unsafe { set_text(self.result, STILL_WORKING) };
+            return;
+        }
+        if !self.begin_saved_task() {
+            unsafe {
+                set_text(
+                    self.result,
+                    "Zipline could not start the saved task. Try again.",
+                )
+            };
+            return;
+        }
+        self.render_voice_status();
+        if !self.send(None, Job::Replay(name)) {
+            self.finish_unstarted();
+        }
+    }
+
+    /// Move to working for a saved-task command from the menu, whether or not the typed
+    /// box is open, and hide the box.
+    fn begin_saved_task(&mut self) -> bool {
+        if self.voice_status != Status::Typing && !self.voice_status.update(Event::TypingOpened) {
+            return false;
+        }
+        self.abandon_request();
+        if !self.voice_status.update(Event::Submitted) {
+            return false;
+        }
+        self.clear_hint();
+        self.typed = false;
+        unsafe {
+            let _ = ShowWindow(self.command, SW_HIDE);
+        }
+        if self.overlay.is_none() {
+            self.overlay = WindowsOverlay::new().ok();
+        }
+        true
+    }
+
     /// The worker could not take the request, so nothing ran.
     fn finish_unstarted(&mut self) {
         self.active_request = 0;
@@ -1144,7 +1229,9 @@ impl App {
             match self.voice_status.hint(self.voice_hint_detail.as_deref()) {
                 Some(hint) => {
                     let target = self.hint_target;
-                    let shown = wolf::shown(self.voice_status, target.is_some(), self.ended_wolf);
+                    let shown = self.wolf.unwrap_or_else(|| {
+                        wolf::shown(self.voice_status, target.is_some(), self.ended_wolf)
+                    });
                     overlay.show_wolf(shown, hint, target);
                 }
                 None => overlay.hide(),
@@ -1224,6 +1311,7 @@ impl App {
             let menu = CreatePopupMenu()?;
             let selection: Result<usize> = (|| {
                 AppendMenuW(menu, MF_STRING, OPEN, w!("Type a command..."))?;
+                self.menu_tasks = saved::append_menu(menu)?;
                 AppendMenuW(menu, MF_STRING, TALK, w!("Push to talk"))?;
                 AppendMenuW(menu, MF_STRING, SETUP, w!("Setup guide && voice..."))?;
                 AppendMenuW(menu, MF_STRING, SETTINGS, w!("Models..."))?;
@@ -1286,6 +1374,7 @@ impl App {
                     self.stop_active_audio();
                     PostQuitMessage(0);
                 }
+                id if id >= saved::MENU_FIRST => self.saved_task(id),
                 _ => {}
             }
         }

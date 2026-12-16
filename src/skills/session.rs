@@ -1,0 +1,702 @@
+//! Saving, listing and replaying tasks from a front end such as the tray. The steps a
+//! person just ran are kept in a [`Journal`]; "remember this as <name>" turns them into a
+//! saved task, and a replay runs every control step through the shared
+//! [`InstructionLoop`], so each one is outlined, can be stopped, and is safety-checked
+//! again. Replay never stores an approval: a risky step asks on every replay.
+
+use super::{
+    StoreError, TaskStore,
+    record::{Executed, JournalEntry, Outcome, record_task},
+    replay::{Confirmation, DesktopOperation, ReplayHost, ReplayOutcome, StopReason, replay_task},
+    task::{AppRef, Task, TitleMatch, WindowMatch, WindowView, parameter_key},
+};
+use crate::{
+    actions::{
+        contract::{Action, ExplorerCommand, Route},
+        desktop::{
+            AppSpec, Chord, DesktopAction, DesktopError, DesktopReport, MAX_WAIT, WaitCondition,
+            WindowInfo, WindowQuery, WindowRef, WindowSelector,
+        },
+    },
+    app::cli::DEFAULT_TIMEOUT_MS,
+    core::contract::{
+        InstructionLoop, Operator, Planned, Report, Resolved, Scope, Settings, Step, StepOutcome,
+    },
+    overlay::contract::WolfState,
+    safety::{
+        contract::{Impact, Proposal, SafetyGate},
+        secret_field::check_secret_field,
+    },
+    uia::contract::{Snapshot, TreeQuality},
+    verification::{EventVerifier, contract::Verification},
+};
+use std::{
+    fmt::Write as _,
+    time::{Duration, Instant},
+};
+
+/// What a person asked to do with saved tasks instead of running an instruction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SkillCommand {
+    /// "remember this as <name>": save the steps just run.
+    Save(String),
+    /// "what have I saved"
+    List,
+    /// "<name>" or "run <name>" for a saved task.
+    Replay(String),
+    /// "forget <name>" or "delete saved task <name>"
+    Delete(String),
+}
+
+const SAVE_PREFIXES: [&str; 6] = [
+    "remember this as ",
+    "remember that as ",
+    "remember it as ",
+    "save this as ",
+    "save that as ",
+    "save it as ",
+];
+const LIST_PHRASES: [&str; 8] = [
+    "what have i saved",
+    "what did i save",
+    "what have i remembered",
+    "list saved tasks",
+    "show saved tasks",
+    "saved tasks",
+    "list my saved tasks",
+    "show my saved tasks",
+];
+const DELETE_PREFIXES: [&str; 4] = [
+    "forget ",
+    "delete saved task ",
+    "delete the saved task ",
+    "delete saved ",
+];
+const RUN_PREFIXES: [&str; 3] = ["run ", "replay ", "do "];
+
+/// Read `text` as a saved-task command. `saved` says whether a saved task has a name; a
+/// bare name or "run <name>" replays only a name that is saved, so instructions such as
+/// "run" on a Run button still reach the window.
+pub fn parse_command(text: &str, saved: impl Fn(&str) -> bool) -> Option<SkillCommand> {
+    let text = text.trim().trim_end_matches(['.', '?', '!']).trim();
+    let lower = text.to_lowercase();
+    let rest = |prefix: &str| {
+        lower
+            .starts_with(prefix)
+            .then(|| unquote(&text[prefix.len()..]))
+    };
+    if let Some(name) = SAVE_PREFIXES.iter().find_map(|prefix| rest(prefix)) {
+        return Some(SkillCommand::Save(name));
+    }
+    if LIST_PHRASES.contains(&lower.as_str()) {
+        return Some(SkillCommand::List);
+    }
+    if let Some(name) = DELETE_PREFIXES.iter().find_map(|prefix| rest(prefix)) {
+        return Some(SkillCommand::Delete(name));
+    }
+    if let Some(name) = RUN_PREFIXES
+        .iter()
+        .filter_map(|prefix| rest(prefix))
+        .find(|name| saved(name))
+    {
+        return Some(SkillCommand::Replay(name));
+    }
+    let name = unquote(text);
+    (!name.is_empty() && name_problem(&name).is_none() && saved(&name))
+        .then_some(SkillCommand::Replay(name))
+}
+
+/// Words an instruction can start with, and answers to Zipline's questions. A saved
+/// name starting with one would take over that instruction when said on its own.
+const INSTRUCTION_WORDS: [&str; 64] = [
+    "click", "press", "tap", "push", "hit", "select", "choose", "pick", "check", "uncheck", "tick",
+    "untick", "toggle", "type", "enter", "write", "set", "fill", "clear", "append", "add",
+    "scroll", "open", "close", "send", "save", "delete", "remove", "cancel", "ok", "okay", "yes",
+    "no", "submit", "pay", "install", "allow", "deny", "run", "replay", "do", "remember", "forget",
+    "switch", "go", "focus", "find", "search", "copy", "paste", "undo", "redo", "rename", "move",
+    "create", "new", "what", "list", "show", "stop", "apply", "continue", "next", "back",
+];
+
+/// Why `name` cannot be a saved task's name, when it cannot: a bare name replays the
+/// task, so it must not read as an instruction or a single button word.
+pub fn name_problem(name: &str) -> Option<String> {
+    let words: Vec<String> = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    let first = words.first()?;
+    if INSTRUCTION_WORDS.contains(&first.as_str()) {
+        return Some(format!(
+            "\"{name}\" starts like an instruction (\"{first}\"), so saying it would replay the task instead of acting in the window"
+        ));
+    }
+    if words.len() < 2 {
+        return Some(format!(
+            "\"{name}\" is one word and could be a button's name"
+        ));
+    }
+    None
+}
+
+fn unquote(text: &str) -> String {
+    text.trim()
+        .trim_matches(['"', '\'', '\u{201c}', '\u{201d}', '\u{2018}', '\u{2019}'])
+        .trim()
+        .to_owned()
+}
+
+/// The steps a person ran recently, oldest first, for "remember this as <name>". An
+/// instruction given more than [`Journal::GAP`] after the last step starts a new task.
+#[derive(Debug, Default)]
+pub struct Journal {
+    entries: Vec<JournalEntry>,
+    /// Typing steps left out because the field may be a password field, to tell.
+    withheld: Vec<String>,
+    last: Option<Instant>,
+}
+
+impl Journal {
+    pub const GAP: Duration = Duration::from_secs(5 * 60);
+    pub const LIMIT: usize = 100;
+
+    /// A new instruction starts at `now`.
+    pub fn begin(&mut self, now: Instant) {
+        if self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) > Self::GAP)
+        {
+            self.clear();
+        }
+    }
+
+    /// Note a step the instruction loop reported. Steps that never ran (unmatched,
+    /// ambiguous, waiting for approval, stopped or blocked) are not noted. `window` is the
+    /// window the step ran in and `after` the window's controls once it finished.
+    /// `is_password` says whether the target is a password field; a step that types text
+    /// is kept only when the target is known not to be one, so no secret is ever saved.
+    pub fn note(
+        &mut self,
+        window: WindowView,
+        report: &Report,
+        after: Snapshot,
+        is_password: Option<bool>,
+        now: Instant,
+    ) {
+        let outcome = match report.outcome {
+            StepOutcome::Completed(Verification::Verified) => Outcome::Verified,
+            StepOutcome::Completed(Verification::Unknown) => Outcome::Unconfirmed,
+            StepOutcome::ActionFailed(_) => Outcome::Failed,
+            _ => return,
+        };
+        let (Some(target), Some(operation)) = (&report.target, &report.operation) else {
+            return;
+        };
+        if check_secret_field(is_password, operation).is_err() {
+            self.withheld.push(format!(
+                "typing into \"{}\": it may be a password field, and Zipline never saves what is typed there",
+                target.name
+            ));
+            self.last = Some(now);
+            return;
+        }
+        if self.entries.len() == Self::LIMIT {
+            self.entries.remove(0);
+        }
+        self.entries.push(JournalEntry {
+            window,
+            step: Executed::Control {
+                action: Action {
+                    target: target.reference,
+                    operation: operation.clone(),
+                },
+                before: report.before.clone(),
+                after,
+            },
+            outcome,
+            impact: report.impact.unwrap_or(Impact::Unknown),
+        });
+        self.last = Some(now);
+    }
+
+    pub fn entries(&self) -> &[JournalEntry] {
+        &self.entries
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.withheld.clear();
+        self.last = None;
+    }
+}
+
+/// What UI Automation said about one control while checking for a password field.
+/// `None` in any field means it could not be read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldReading {
+    pub name: Option<String>,
+    /// The control can hold typed text: an edit, document or combo box.
+    pub takes_text: Option<bool>,
+    pub is_password: Option<bool>,
+}
+
+/// Whether the control named `name` that text was typed into is a password field, from
+/// the window's controls. `Some(false)` only when every control that could be it was
+/// read in full, at least one text control has that name, and none of those is a
+/// password field. A control whose name, kind or password flag cannot be read makes the
+/// answer unknown, and a label with the same name is never evidence.
+pub fn password_evidence(
+    name: &str,
+    controls: impl IntoIterator<Item = FieldReading>,
+) -> Option<bool> {
+    let mut found = false;
+    for control in controls {
+        let control_name = control.name?;
+        if control_name.trim() != name.trim() {
+            continue;
+        }
+        match control.takes_text? {
+            false => continue,
+            true => match control.is_password? {
+                true => return Some(true),
+                false => found = true,
+            },
+        }
+    }
+    found.then_some(false)
+}
+
+/// What a saved-task command did, to show the person.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkillReply {
+    pub message: String,
+    pub wolf: WolfState,
+    /// The command did what was asked.
+    pub done: bool,
+}
+
+impl SkillReply {
+    fn done(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            wolf: WolfState::Done,
+            done: true,
+        }
+    }
+
+    fn error(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            wolf: WolfState::Error,
+            done: false,
+        }
+    }
+}
+
+fn steps(count: usize) -> String {
+    if count == 1 {
+        "1 step".into()
+    } else {
+        format!("{count} steps")
+    }
+}
+
+/// Save the journal's steps as `name`, replacing a saved task with the same name. The
+/// journal is cleared once the task is saved.
+pub fn save(store: &mut dyn TaskStore, journal: &mut Journal, name: &str) -> SkillReply {
+    let name = unquote(name);
+    if let Some(problem) = name_problem(&name) {
+        return SkillReply::error(format!(
+            "Nothing saved: {problem}. Pick a name of two or more words, such as \"weekly report\"."
+        ));
+    }
+    let withheld = journal.withheld.clone();
+    let recording = match record_task(&name, &journal.entries, &[]) {
+        Ok(recording) => recording,
+        Err(error) => {
+            let mut message = format!("Nothing saved: {error}.");
+            if !withheld.is_empty() {
+                let _ = write!(message, " Left out {}.", withheld.join("; "));
+            }
+            return SkillReply::error(message);
+        }
+    };
+    let task = recording.task;
+    let replaced = store.task(&task.name).is_some();
+    let (name, count) = (task.name.clone(), task.steps.len());
+    if let Err(error) = store.save_task(task) {
+        return SkillReply::error(format!("Nothing saved: {error}."));
+    }
+    journal.clear();
+    let mut message = format!(
+        "{} \"{name}\" ({}). Say \"run {name}\" to do it again.",
+        if replaced { "Replaced" } else { "Saved" },
+        steps(count)
+    );
+    let skipped: Vec<String> = withheld.into_iter().chain(recording.skipped).collect();
+    if !skipped.is_empty() {
+        let _ = write!(
+            message,
+            " Left out {}: {}.",
+            steps(skipped.len()),
+            skipped.join("; ")
+        );
+    }
+    SkillReply::done(message)
+}
+
+/// The saved tasks, by name, as one line.
+pub fn list(store: &dyn TaskStore) -> SkillReply {
+    let tasks = store.list();
+    if tasks.is_empty() {
+        return SkillReply::done(
+            "No saved tasks yet. Do something, then say \"remember this as <name>\".",
+        );
+    }
+    let names: Vec<String> = tasks
+        .iter()
+        .map(|task| format!("{} ({})", task.name, steps(task.steps.len())))
+        .collect();
+    SkillReply::done(format!(
+        "Saved: {}. Say \"run <name>\" to replay one.",
+        names.join(", ")
+    ))
+}
+
+/// Delete one saved task. The caller asks the person first.
+pub fn delete(store: &mut dyn TaskStore, name: &str) -> SkillReply {
+    let stored = store.task(name).map(|task| task.name.clone());
+    match store.delete(name) {
+        Ok(()) => SkillReply::done(format!(
+            "Deleted \"{}\".",
+            stored.as_deref().unwrap_or(name)
+        )),
+        Err(error @ StoreError::NotFound(_)) => SkillReply::error(format!("{error}.")),
+        Err(error) => SkillReply::error(format!("Nothing deleted: {error}.")),
+    }
+}
+
+/// The desktop a replay runs on: its windows, window-level actions, and a scope for any
+/// one window's controls.
+pub trait ReplayDesktop {
+    /// Visible application windows, front first, never Zipline's own.
+    fn windows(&mut self) -> Vec<WindowInfo>;
+    fn execute(&mut self, action: &DesktopAction) -> Result<DesktopReport, DesktopError>;
+    /// Read and act on `window`'s controls.
+    fn attach(&mut self, window: &WindowInfo) -> Option<Box<dyn Scope>>;
+}
+
+/// The person's side of a replay.
+pub trait ReplayUi {
+    /// The person pressed the stop key.
+    fn stopped(&self) -> bool;
+    /// Say what the replay is doing, with the wolf working.
+    fn progress(&mut self, text: &str);
+    /// Outline a control action for a second before it runs. `false` stops the replay.
+    fn outline(&mut self, planned: &Planned<'_>) -> bool;
+    /// Show a key press or app launch for a second before it runs. `false` stops.
+    fn announce_action(&mut self, text: &str) -> bool;
+    /// Ask about one risky step; `true` only on an explicit yes. Never remembered.
+    fn ask(&mut self, request: &Confirmation) -> bool;
+}
+
+const STOPPED: &str = "you stopped the replay";
+/// How long replay waits for each step's effect: the same as a live instruction, so a
+/// step that verified when it was recorded also verifies when it replays.
+pub const REPLAY_TIMEOUT: Duration = Duration::from_millis(DEFAULT_TIMEOUT_MS);
+const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A replay's result for the person.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplayReply {
+    pub outcome: ReplayOutcome,
+    pub reply: SkillReply,
+}
+
+/// Replay `task`: control steps run through the shared instruction loop with `safety`,
+/// window steps through the desktop. Stops on the first failed or unconfirmed step.
+pub fn replay(
+    task: &Task,
+    desktop: &mut dyn ReplayDesktop,
+    ui: &mut dyn ReplayUi,
+    safety: &dyn SafetyGate,
+    timeout: Duration,
+) -> ReplayReply {
+    ui.progress(&format!("Replaying \"{}\"", task.name));
+    let mut host = LoopHost {
+        desktop,
+        ui,
+        safety,
+        timeout,
+        scope: None,
+        snapshot: None,
+        approved: None,
+        stopped: false,
+    };
+    let mut outcome = replay_task(task, &[], &mut host, timeout.max(Duration::from_secs(2)));
+    if let ReplayOutcome::Stopped(stop) = &mut outcome
+        && host.stopped
+        && matches!(stop.reason, StopReason::Declined(_))
+    {
+        stop.reason = StopReason::Failed(STOPPED.into());
+    }
+    let name = &task.name;
+    let reply = match &outcome {
+        ReplayOutcome::Completed => SkillReply::done(format!(
+            "Replayed \"{name}\" ({}).",
+            steps(task.steps.len())
+        )),
+        ReplayOutcome::NotStarted { .. } => SkillReply::error(outcome.to_string()),
+        ReplayOutcome::Stopped(stop) => SkillReply {
+            message: format!("\"{name}\": {stop}."),
+            wolf: match &stop.reason {
+                StopReason::Failed(reason) if reason == STOPPED => WolfState::Stopped,
+                StopReason::Blocked(_) => WolfState::Stopped,
+                StopReason::Declined(_) => WolfState::NotConfirmed,
+                _ => WolfState::Error,
+            },
+            done: false,
+        },
+    };
+    ReplayReply { outcome, reply }
+}
+
+struct LoopHost<'a> {
+    desktop: &'a mut dyn ReplayDesktop,
+    ui: &'a mut dyn ReplayUi,
+    safety: &'a dyn SafetyGate,
+    timeout: Duration,
+    scope: Option<(WindowRef, Box<dyn Scope>)>,
+    /// The snapshot replay last resolved a step against.
+    snapshot: Option<Snapshot>,
+    /// The step the person just approved, for the next action only.
+    approved: Option<Confirmation>,
+    /// A question was not asked because the person had pressed the stop key.
+    stopped: bool,
+}
+
+impl LoopHost<'_> {
+    fn check_stop(&self) -> Result<(), String> {
+        if self.ui.stopped() {
+            Err(STOPPED.into())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn find_window(&mut self, view: &WindowView) -> Result<WindowRef, String> {
+        self.desktop
+            .windows()
+            .into_iter()
+            .find(|info| view_of(info) == *view)
+            .map(|info| info.window)
+            .ok_or_else(|| format!("the window \"{}\" closed", view.title))
+    }
+}
+
+fn view_of(info: &WindowInfo) -> WindowView {
+    WindowView {
+        title: info.title.clone(),
+        class: info.class.clone(),
+        process: info.process.clone(),
+    }
+}
+
+impl ReplayHost for LoopHost<'_> {
+    fn windows(&mut self) -> Vec<WindowView> {
+        self.desktop.windows().iter().map(view_of).collect()
+    }
+
+    fn snapshot(&mut self) -> Snapshot {
+        let unavailable = Snapshot {
+            version: 0,
+            quality: TreeQuality::Unavailable,
+            elements: Vec::new(),
+        };
+        let Some(front) = self.desktop.windows().into_iter().next() else {
+            self.scope = None;
+            return unavailable;
+        };
+        if self
+            .scope
+            .as_ref()
+            .is_none_or(|(window, _)| *window != front.window)
+        {
+            self.scope = self
+                .desktop
+                .attach(&front)
+                .map(|scope| (front.window, scope));
+        }
+        let snapshot = match &mut self.scope {
+            Some((_, scope)) => scope.snapshot(),
+            None => unavailable,
+        };
+        self.snapshot = Some(snapshot.clone());
+        snapshot
+    }
+
+    fn act(&mut self, action: &Action) -> Result<Verification, String> {
+        let approved = self.approved.take();
+        self.check_stop()?;
+        let snapshot = self
+            .snapshot
+            .take()
+            .ok_or("the window's controls were not read")?;
+        let (_, scope) = self
+            .scope
+            .as_mut()
+            .ok_or("the window's controls could not be read")?;
+        let impact = approved
+            .as_ref()
+            .map_or(Impact::Routine, |approved| approved.impact);
+        let proposal = Proposal {
+            action: action.clone(),
+            impact,
+        };
+        let mut operator = ReplayOperator {
+            ui: &mut *self.ui,
+            approved,
+        };
+        let report = InstructionLoop {
+            scope: &mut **scope,
+            safety: self.safety,
+            verifier: &mut EventVerifier,
+            operator: &mut operator,
+            settings: Settings {
+                route: Route::ForegroundAllowed,
+                confirm_live: false,
+                timeout: self.timeout,
+            },
+        }
+        .run_on(
+            snapshot,
+            Step::new(move |_: &Snapshot| Resolved::Proposal(proposal.clone())),
+        );
+        match report.outcome {
+            StepOutcome::Completed(verification) => Ok(verification),
+            StepOutcome::Stopped => Err(STOPPED.into()),
+            StepOutcome::NeedsConfirmation(_) if self.ui.stopped() => Err(STOPPED.into()),
+            StepOutcome::NeedsConfirmation(_) => Err("it was not approved".into()),
+            StepOutcome::Blocked => Err("Zipline never runs administrator actions".into()),
+            StepOutcome::ActionFailed(error) => Err(format!("the action failed ({error:?})")),
+            StepOutcome::Unmatched | StepOutcome::Ambiguous => {
+                Err("the control changed before it could run".into())
+            }
+        }
+    }
+
+    fn desktop(&mut self, operation: &DesktopOperation) -> Result<Verification, String> {
+        self.approved = None;
+        self.check_stop()?;
+        let action = match operation {
+            DesktopOperation::Open(app) => {
+                if !self.ui.announce_action(&format!("Opening {}", app.label())) {
+                    return Err(STOPPED.into());
+                }
+                DesktopAction::Open {
+                    app: match app {
+                        AppRef::Name(name) => AppSpec::Name(name.clone()),
+                        AppRef::Path(path) => AppSpec::Path(path.clone()),
+                    },
+                    timeout: OPEN_TIMEOUT.min(MAX_WAIT),
+                }
+            }
+            DesktopOperation::SwitchTo(view) => {
+                DesktopAction::SwitchTo(WindowSelector::Window(self.find_window(view)?))
+            }
+            DesktopOperation::Press { window, chord } => {
+                let parsed: Chord = chord.parse().map_err(|error| {
+                    format!("\"{chord}\" is not a key Zipline can press ({error})")
+                })?;
+                let target = self.find_window(window)?;
+                if !self.ui.announce_action(&format!("Pressing {chord}")) {
+                    return Err(STOPPED.into());
+                }
+                DesktopAction::Press {
+                    target: WindowSelector::Window(target),
+                    chord: parsed,
+                }
+            }
+            DesktopOperation::WaitFor { window, timeout } => DesktopAction::Wait {
+                condition: WaitCondition::Appears(query(window)),
+                timeout: (*timeout).min(MAX_WAIT),
+            },
+        };
+        self.scope = None;
+        self.snapshot = None;
+        self.desktop
+            .execute(&action)
+            .map(|report| report.verification())
+            .map_err(|error| error.to_string())
+    }
+
+    fn replaces_existing(&mut self, _command: &ExplorerCommand) -> Result<bool, String> {
+        Err("not checked during a replay".into())
+    }
+
+    fn confirm(&mut self, request: &Confirmation) -> bool {
+        self.approved = None;
+        if self.ui.stopped() {
+            self.stopped = true;
+            return false;
+        }
+        if !self.ui.ask(request) {
+            return false;
+        }
+        self.approved = Some(request.clone());
+        true
+    }
+
+    fn announce(&mut self, message: &str) {
+        self.ui.progress(message);
+    }
+}
+
+fn query(window: &WindowMatch<String>) -> WindowQuery {
+    WindowQuery {
+        title: window.title.as_ref().map(|title| match title {
+            TitleMatch::Exact(text) => crate::actions::desktop::TitleMatch::Exact(text.clone()),
+            TitleMatch::Contains(text) => {
+                crate::actions::desktop::TitleMatch::Contains(text.clone())
+            }
+        }),
+        process: window.process.clone(),
+    }
+}
+
+/// Answers the instruction loop's question with the person's approval of this exact
+/// step when replay just asked about it with the same class, and asks again otherwise.
+struct ReplayOperator<'a> {
+    ui: &'a mut dyn ReplayUi,
+    approved: Option<Confirmation>,
+}
+
+impl Operator for ReplayOperator<'_> {
+    fn confirm(&mut self, planned: &Planned<'_>) -> bool {
+        match self.approved.take() {
+            Some(approved) if approved.impact == planned.impact => true,
+            approved => {
+                let (step, description, value) = approved.map_or_else(
+                    || (0, format!("act on \"{}\"", planned.target.name), None),
+                    |approved| (approved.step, approved.description, approved.value),
+                );
+                !self.ui.stopped()
+                    && self.ui.ask(&Confirmation {
+                        step,
+                        description,
+                        impact: planned.impact,
+                        value,
+                    })
+            }
+        }
+    }
+
+    fn about_to_act(&mut self, planned: &Planned<'_>) -> bool {
+        !self.ui.stopped() && self.ui.outline(planned) && !self.ui.stopped()
+    }
+}
+
+/// Whether a saved task has this name, ignoring case, spacing and punctuation.
+pub fn is_saved(store: &dyn TaskStore, name: &str) -> bool {
+    !parameter_key(name).is_empty() && store.task(name).is_some()
+}

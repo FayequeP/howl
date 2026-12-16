@@ -23,6 +23,9 @@ mod safety_controls;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod shell;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod skills;
 #[cfg(any(windows, test))]
 mod target_filter;
 #[cfg(windows)]
