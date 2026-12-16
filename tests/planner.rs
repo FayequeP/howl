@@ -992,10 +992,12 @@ impl Observer for Retitled {
     }
 }
 
-/// A window that is replaced by another with the same title once act 1 has run.
+/// A window that is replaced by another with the same title once the trace holds a
+/// line starting with `after`.
 struct Reopened {
     screen: FakeScreen,
     trace: Trace,
+    after: &'static str,
 }
 
 impl Observer for Reopened {
@@ -1004,7 +1006,7 @@ impl Observer for Reopened {
             .trace
             .borrow()
             .iter()
-            .any(|line| line.starts_with("exec act 1:"));
+            .any(|line| line.starts_with(self.after));
         Snapshot {
             window_id: Some(if replaced { 2 } else { 1 }),
             ..self.screen.snapshot()
@@ -1035,6 +1037,7 @@ fn a_held_key_press_does_not_run_in_another_window_with_the_same_title() {
     let mut observer = Reopened {
         screen: rig.screen.clone(),
         trace: rig.trace.clone(),
+        after: "exec act 1:",
     };
     let clock: &dyn Clock = &rig.clock;
     let outcome = task.run(&mut Boundaries {
@@ -1051,6 +1054,42 @@ fn a_held_key_press_does_not_run_in_another_window_with_the_same_title() {
     assert!(matches!(
         task.queue().act(2).map(|act| &act.state),
         Some(ActState::Failed(problem)) if problem.contains("not the one this key press was planned for")
+    ));
+}
+
+#[test]
+fn an_approved_key_press_does_not_run_in_another_window_with_the_same_title() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"The message is deleted"}"#,
+                r#"{"act":1,"step":1,"do":"press","keys":"ctrl+d"}"#,
+            ])
+            .lines(&[r#"{"cancel":1}"#, r#"{"done":"Nothing left to do."}"#])
+    });
+    let mut task = task("delete the message");
+    let mut executor = rig.screen.clone();
+    let mut observer = Reopened {
+        screen: rig.screen.clone(),
+        trace: rig.trace.clone(),
+        after: "approval act 1",
+    };
+    let clock: &dyn Clock = &rig.clock;
+    let outcome = task.run(&mut Boundaries {
+        model: &mut rig.model,
+        executor: &mut executor,
+        observer: &mut observer,
+        approver: &mut rig.approver,
+        inbox: rig.inbox.as_mut(),
+        clock,
+    });
+
+    assert_eq!(outcome, Outcome::Done("Nothing left to do.".into()));
+    assert_eq!(rig.approver.requests.len(), 1);
+    assert!(rig.executed().is_empty(), "{:?}", rig.executed());
+    assert!(matches!(
+        task.queue().act(1).map(|act| &act.state),
+        Some(ActState::Failed(problem)) if problem.contains("while waiting for approval")
     ));
 }
 

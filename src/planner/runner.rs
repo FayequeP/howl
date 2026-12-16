@@ -481,6 +481,10 @@ impl Task {
             let now = hands.observer.snapshot();
             if safety::describe(&action, &now) != request.description
                 || unusable_target(&action.op.control(), &now).is_some()
+                || self
+                    .planned_in
+                    .get(&act)
+                    .is_some_and(|planned| !same_window(planned, &now))
             {
                 self.queue.record(
                     act,
