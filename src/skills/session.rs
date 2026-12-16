@@ -688,7 +688,13 @@ impl ReplayHost for LoopHost<'_> {
             self.stopped = true;
             return false;
         }
-        if !self.ui.ask(request) {
+        let approved = self.ui.ask(request);
+        // Stop closes an open question as a no, and the replay ends as stopped, not declined.
+        if self.ui.stopped() {
+            self.stopped = true;
+            return false;
+        }
+        if !approved {
             return false;
         }
         self.approved = Some(request.clone());

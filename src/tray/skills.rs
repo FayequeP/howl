@@ -303,7 +303,7 @@ impl ReplayUi for TrayReplay<'_> {
     }
 
     fn ask(&mut self, request: &Confirmation) -> bool {
-        ask_through(self.task, request, &|question| {
+        ask_through(self.task, request, self.stopped, &|question| {
             (self.post)(UpdateKind::Confirm(question));
         })
     }

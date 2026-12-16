@@ -72,7 +72,12 @@ pub enum Answer {
     Declined,
     /// Nobody answered in time, which counts as no.
     TimedOut,
+    /// The user stopped the request while it asked, which counts as no.
+    Stopped,
 }
+
+/// How the log records a question that Stop closed or kept from opening.
+pub const STOPPED_ANSWER: &str = "stopped by you, counted as no";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -122,6 +127,7 @@ impl Entry {
             Answer::Approved => "approved by you".to_string(),
             Answer::Declined => "declined by you".to_string(),
             Answer::TimedOut => format!("no answer in {limit_seconds} s, counted as no"),
+            Answer::Stopped => STOPPED_ANSWER.to_string(),
         };
         let (control, action) = match &detail.gesture {
             Some(approval) => (
@@ -140,7 +146,9 @@ impl Entry {
             action,
             result: match answer {
                 Answer::Approved => "will run",
-                Answer::Declined | Answer::TimedOut => "canceled, nothing was run",
+                Answer::Declined | Answer::TimedOut | Answer::Stopped => {
+                    "canceled, nothing was run"
+                }
             }
             .to_string(),
             approval,
@@ -556,6 +564,26 @@ mod tests {
         assert!(text.contains(NOT_UNDERSTOOD));
         assert!(text.contains("no answer in 30 s, counted as no"));
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_live_question_closed_by_stop_is_logged_as_stopped() {
+        let detail = ConfirmationDetail {
+            impact: Impact::Delete,
+            target: "Delete draft".into(),
+            operation: Operation::Invoke,
+            clause: "click delete draft".into(),
+            remaining: String::new(),
+            clarification: None,
+            gesture: None,
+        };
+        let entry = Entry::answer(&detail, Answer::Stopped, 30);
+        assert_eq!(entry.approval, STOPPED_ANSWER);
+        assert_eq!(entry.result, "canceled, nothing was run");
+        let line = entry.line();
+        for wrong in ["approved", "declined", "no answer in", "will run"] {
+            assert!(!line.contains(wrong), "{line}");
+        }
     }
 
     #[test]

@@ -5,7 +5,7 @@ use crate::{
     models_window, planner,
     push_to_talk::{DoubleTap, Event, Status},
     safety_controls::{
-        CONFIRM_TIMEOUT, PAUSED_HINT, TaskControls,
+        CONFIRM_TIMEOUT, PAUSED_HINT, StopCheck, TaskControls,
         native::{self as safety, SafetyControls},
     },
     shell::{self, ConfirmationDetail, PendingClarification},
@@ -967,7 +967,8 @@ impl App {
             self.voice_hint_detail = Some(finished.detail);
             self.ended_wolf = WolfState::Asking;
             self.render_voice_status();
-            let answer = unsafe { confirm(self.command, &target.title, &detail) };
+            let stop = self.controls.stop_check(self.active_request);
+            let answer = unsafe { confirm(self.command, &target.title, &detail, &stop) };
             self.controls
                 .log
                 .record(Entry::answer(&detail, answer, CONFIRM_TIMEOUT.as_secs()));
@@ -980,12 +981,17 @@ impl App {
                         CONFIRM_TIMEOUT.as_secs(),
                         detail.target
                     ),
+                    Answer::Stopped => "Stopped. Nothing was run.".to_owned(),
                     _ => format!("Canceled \"{}\".", detail.target),
                 };
                 unsafe { set_text(self.result, &canceled) };
                 self.voice_hint_detail = Some(canceled);
                 self.hint_target = None;
-                self.ended_wolf = WolfState::NotConfirmed;
+                self.ended_wolf = if answer == Answer::Stopped {
+                    WolfState::Stopped
+                } else {
+                    WolfState::NotConfirmed
+                };
                 self.render_voice_status();
                 self.schedule_hide(4);
             }
@@ -1013,7 +1019,9 @@ impl App {
     fn answer_step(&mut self, ask: planner::Ask) {
         self.voice_hint_detail = Some("Waiting for your answer".into());
         self.render_voice_status();
-        let answer = unsafe { safety::confirm_timed(self.command, &ask.question, CONFIRM_TIMEOUT) };
+        let stop = self.controls.stop_check(self.active_request);
+        let answer =
+            unsafe { safety::confirm_timed(self.command, &ask.question, CONFIRM_TIMEOUT, &stop) };
         ask.answer(answer == Answer::Approved);
     }
 
@@ -1118,8 +1126,10 @@ impl App {
         self.hint_target = None;
         self.render_voice_status();
         self.safety.sync(true, false, &self.controls.pause);
-        let answer =
-            unsafe { safety::confirm_timed(self.command, &question.question(), CONFIRM_TIMEOUT) };
+        let stop = self.controls.stop_check(self.active_request);
+        let answer = unsafe {
+            safety::confirm_timed(self.command, &question.question(), CONFIRM_TIMEOUT, &stop)
+        };
         self.controls
             .log
             .record(question.entry(answer, CONFIRM_TIMEOUT.as_secs()));
@@ -2198,12 +2208,18 @@ unsafe fn show(window: HWND, focus: HWND) {
     }
 }
 
-/// Ask before a sensitive action. No answer within `CONFIRM_TIMEOUT` counts as no.
-unsafe fn confirm(owner: HWND, window_title: &str, prompt: &ConfirmationDetail) -> Answer {
+/// Ask before a sensitive action. No answer within `CONFIRM_TIMEOUT` counts as no, and
+/// so does a Stop of the request that asks.
+unsafe fn confirm(
+    owner: HWND,
+    window_title: &str,
+    prompt: &ConfirmationDetail,
+    stop: &StopCheck,
+) -> Answer {
     let Some(question) = confirmation_question(window_title, prompt) else {
         return Answer::Declined;
     };
-    unsafe { safety::confirm_timed(owner, &question, CONFIRM_TIMEOUT) }
+    unsafe { safety::confirm_timed(owner, &question, CONFIRM_TIMEOUT, stop) }
 }
 
 fn confirmation_question(window_title: &str, prompt: &ConfirmationDetail) -> Option<String> {

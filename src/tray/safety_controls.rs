@@ -79,6 +79,47 @@ impl TaskControls {
     pub fn is_stopped(&self, id: u64) -> bool {
         self.stopped_through.load(Ordering::SeqCst) >= id
     }
+
+    /// Whether request `id` has been stopped, for a question it asks.
+    pub fn stop_check(&self, id: u64) -> StopCheck {
+        StopCheck {
+            through: self.stopped_through.clone(),
+            id,
+        }
+    }
+}
+
+/// Whether the request a step question belongs to has been stopped. It can be read from
+/// any thread, including the timer that runs while the question's box is open.
+#[derive(Clone, Debug)]
+pub struct StopCheck {
+    through: Arc<AtomicU64>,
+    id: u64,
+}
+
+impl StopCheck {
+    pub fn stopped(&self) -> bool {
+        self.through.load(Ordering::SeqCst) >= self.id
+    }
+}
+
+/// Ask a step question for the request `stop` follows. `show` puts the box up and returns
+/// whether OK was clicked and how long the box was open. A stopped request opens no box,
+/// and an answer that comes once the request is stopped is no, so Stop only ever turns a
+/// question into a no.
+pub fn ask_timed(
+    stop: &StopCheck,
+    limit: Duration,
+    show: impl FnOnce() -> (bool, Duration),
+) -> Answer {
+    if stop.stopped() {
+        return Answer::Stopped;
+    }
+    let (clicked_ok, waited) = show();
+    if stop.stopped() {
+        return Answer::Stopped;
+    }
+    timed_answer(clicked_ok, waited, limit)
 }
 
 const OFF: u8 = 0;
@@ -816,6 +857,34 @@ mod tests {
             "Howl · Confirm action · 7 s left, then Cancel"
         );
         assert!(confirm_note(limit).contains("30 seconds"));
+    }
+
+    #[test]
+    fn a_stopped_request_opens_no_question_and_an_ok_after_stop_is_no() {
+        let controls = TaskControls::new(ActivityLog::new(None));
+        controls.active.store(2, Ordering::SeqCst);
+        let stop = controls.stop_check(2);
+
+        let shown = std::cell::Cell::new(false);
+        let answer = ask_timed(&stop, CONFIRM_TIMEOUT, || {
+            shown.set(true);
+            controls.request_stop();
+            (true, Duration::from_secs(1))
+        });
+        assert!(shown.get());
+        assert_eq!(answer, Answer::Stopped, "OK pressed as Stop closed the box");
+
+        let shown = std::cell::Cell::new(false);
+        let answer = ask_timed(&stop, CONFIRM_TIMEOUT, || {
+            shown.set(true);
+            (true, Duration::from_secs(1))
+        });
+        assert_eq!(answer, Answer::Stopped);
+        assert!(!shown.get(), "a stopped request never opens a question");
+
+        let later = controls.stop_check(3);
+        let answer = ask_timed(&later, CONFIRM_TIMEOUT, || (true, Duration::from_secs(1)));
+        assert_eq!(answer, Answer::Approved, "a later request is not stopped");
     }
 
     #[test]
