@@ -1,7 +1,10 @@
 use crate::guide::{self, GuideFollowUp, Guided};
 use std::time::Duration;
 use zipline::{
-    actions::contract::{Operation, Route},
+    actions::{
+        contract::{ActionError, Operation, Route},
+        gesture::{Gesture, GestureWords, MenuSource},
+    },
     commands::{
         clarifying_question,
         contract::{CommandResolver, Resolution},
@@ -15,7 +18,7 @@ use zipline::{
         FixedPolicy,
         contract::{Impact, Proposal},
     },
-    uia::contract::{Bounds, Snapshot},
+    uia::contract::{Bounds, ElementRef, Role, Snapshot},
     verification::{EventVerifier, contract::Verification},
 };
 
@@ -36,6 +39,28 @@ pub struct ConfirmationDetail {
     pub clause: String,
     pub remaining: String,
     pub clarification: Option<PendingClarification>,
+    /// Set when the question came from a right or double click, drag or menu choice.
+    pub gesture: Option<GestureApproval>,
+}
+
+/// What a gesture's approval covers. The approved run resolves the words again and
+/// runs only when they name the same gesture on the same controls; each control the
+/// user approved is approved once, so one yes never covers two controls.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GestureApproval {
+    /// The gesture in words, for the question, the log and the terminal.
+    pub words: GestureWords,
+    /// The gesture as it resolved when it asked.
+    pub gesture: Gesture,
+    /// The window controls it touched then, by name and role, in `Gesture::touched`
+    /// order: its target, both ends of a drag, or a menu's opener.
+    pub touched: Vec<(String, Role)>,
+    /// Each touched control's identity then (UI Automation's runtime id), in the same
+    /// order, when it could be read. Another control with the same name and role is
+    /// not the one approved.
+    pub identities: Vec<Option<Vec<i32>>>,
+    /// Every control the user approved so far, by name and impact, in the order asked.
+    pub approved: Vec<(String, Impact)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,12 +108,28 @@ pub trait Presenter {
 
     /// What the instruction loop reported for one step, with the scope it ran in.
     fn reported(&mut self, _scope: &mut dyn Scope, _report: &Report) {}
+
+    /// The user pressed the stop key. A drag checks this while it holds the button.
+    /// Required, so a presenter that wraps another one cannot silently drop it.
+    fn stopped(&self) -> bool;
+
+    /// The command is paused because the user touched the mouse or keyboard. A drag in
+    /// progress cancels on it. Required for the same reason as `stopped`.
+    fn paused(&self) -> bool;
 }
 
 /// Runs every action without showing it first.
 pub struct NoPresenter;
 
 impl Presenter for NoPresenter {
+    fn stopped(&self) -> bool {
+        false
+    }
+
+    fn paused(&self) -> bool {
+        false
+    }
+
     fn about_to_act(&mut self, _preview: &Preview) -> bool {
         true
     }
@@ -393,7 +434,7 @@ fn execute_spoken(
             clause_approval,
             timeout,
         );
-        if matches!(last.outcome, StepOutcome::Completed(_)) {
+        if last.executed_any || matches!(last.outcome, StepOutcome::Completed(_)) {
             executed_any = true;
         }
         last.executed_any = executed_any;
@@ -418,15 +459,28 @@ fn execute_clause(
     approved: Option<&ConfirmationDetail>,
     timeout: Duration,
 ) -> StepResult {
-    let report = run_step(
-        scope,
-        presenter,
-        clause,
-        snapshot,
-        Step::command(clause, resolver),
-        approved,
-        timeout,
-    );
+    let identities = touched_identities(scope, clause, &snapshot);
+    let step = match approved.and_then(|confirmed| confirmed.gesture.as_ref()) {
+        Some(approval) => match same_gesture(clause, &snapshot, approval, &identities) {
+            Some(gesture) => Step::new(move |_: &Snapshot| Resolved::Gesture(gesture.clone())),
+            None => {
+                return StepResult::simple(
+                    StepOutcome::ActionFailed(ActionError::StaleTarget),
+                    format!(
+                        "{} no longer matches what you approved. Nothing was run; ask again.",
+                        approval.words.sentence
+                    ),
+                );
+            }
+        },
+        None => Step::command(clause, resolver),
+    };
+    let report = run_step(scope, presenter, clause, snapshot, step, approved, timeout);
+    if let (Some(gesture), StepOutcome::Unmatched | StepOutcome::Ambiguous) =
+        (&report.gesture, report.outcome)
+    {
+        return no_menu_item(&report, gesture);
+    }
     match report.outcome {
         StepOutcome::Ambiguous => {
             let message = clarifying_question(clause, &report.before, true)
@@ -445,8 +499,171 @@ fn execute_clause(
             StepOutcome::Unmatched,
             format!("Heard \"{clause}\". No matching control in the active window."),
         ),
-        _ => action_result(report, clause, tail, None),
+        _ => {
+            let earlier = approved.and_then(|confirmed| confirmed.gesture.as_ref());
+            gesture_result(
+                action_result(report.clone(), clause, tail, None),
+                &report,
+                earlier,
+                &identities,
+            )
+        }
     }
+}
+
+/// The gesture `clause` names in `snapshot`, when it is the gesture `approval` was given
+/// for: the same kind, menu item and controls. `None` when the words now name another
+/// gesture or other controls, such as a second file with a similar name.
+fn same_gesture(
+    clause: &str,
+    snapshot: &Snapshot,
+    approval: &GestureApproval,
+    identities: &[(ElementRef, Option<Vec<i32>>)],
+) -> Option<Gesture> {
+    let Some(Resolved::Gesture(gesture)) = Resolved::gesture(clause, snapshot) else {
+        return None;
+    };
+    let now = identities_of(&gesture, identities);
+    let same_controls = approval
+        .identities
+        .iter()
+        .zip(now.iter().chain(std::iter::repeat(&None)))
+        .all(|(then, now)| match (then, now) {
+            (Some(then), Some(now)) => then == now,
+            (Some(_), None) => false,
+            (None, _) => true,
+        });
+    (same_kind(&gesture, &approval.gesture)
+        && touched_controls(&gesture, snapshot) == approval.touched
+        && same_controls)
+        .then_some(gesture)
+}
+
+/// The identity of every control the gesture `clause` names in `snapshot`, read now,
+/// while `snapshot` is the scope's latest.
+fn touched_identities(
+    scope: &mut dyn Scope,
+    clause: &str,
+    snapshot: &Snapshot,
+) -> Vec<(ElementRef, Option<Vec<i32>>)> {
+    match Resolved::gesture(clause, snapshot) {
+        Some(Resolved::Gesture(gesture)) => gesture
+            .touched()
+            .into_iter()
+            .map(|target| (target, scope.identity(target)))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn identities_of(
+    gesture: &Gesture,
+    identities: &[(ElementRef, Option<Vec<i32>>)],
+) -> Vec<Option<Vec<i32>>> {
+    gesture
+        .touched()
+        .into_iter()
+        .map(|target| {
+            identities
+                .iter()
+                .find(|(reference, _)| *reference == target)
+                .and_then(|(_, identity)| identity.clone())
+        })
+        .collect()
+}
+
+fn same_kind(a: &Gesture, b: &Gesture) -> bool {
+    match (a, b) {
+        (Gesture::Click { click: a, .. }, Gesture::Click { click: b, .. }) => a == b,
+        (Gesture::Drag { .. }, Gesture::Drag { .. }) => true,
+        (Gesture::OpenMenu(a), Gesture::OpenMenu(b)) => same_source(*a, *b),
+        (
+            Gesture::Choose {
+                menu: a,
+                item: item_a,
+            },
+            Gesture::Choose {
+                menu: b,
+                item: item_b,
+            },
+        ) => same_source(*a, *b) && item_a == item_b,
+        _ => false,
+    }
+}
+
+fn same_source(a: MenuSource, b: MenuSource) -> bool {
+    matches!(
+        (a, b),
+        (MenuSource::Opener(_), MenuSource::Opener(_))
+            | (MenuSource::ContextOf(_), MenuSource::ContextOf(_))
+    )
+}
+
+fn touched_controls(gesture: &Gesture, snapshot: &Snapshot) -> Vec<(String, Role)> {
+    gesture
+        .touched()
+        .into_iter()
+        .map(|target| {
+            snapshot
+                .elements
+                .iter()
+                .find(|element| element.reference == target)
+                .map_or_else(
+                    || (String::new(), Role::Other),
+                    |element| (element.name.clone(), element.role),
+                )
+        })
+        .collect()
+}
+
+/// A menu that opened without an item of that name, or with several: it was opened
+/// and closed again, so this is not "nothing matched" and is not tried again.
+fn no_menu_item(report: &Report, gesture: &Gesture) -> StepResult {
+    let item = match gesture {
+        Gesture::Choose { item, .. } => brief(item, NAME_LIMIT),
+        _ => String::new(),
+    };
+    let opener = report
+        .target
+        .as_ref()
+        .map_or_else(String::new, |target| brief(&target.name, NAME_LIMIT));
+    let message = if report.outcome == StepOutcome::Ambiguous {
+        format!("Opened \"{opener}\": more than one item is named \"{item}\". Nothing was chosen.")
+    } else {
+        format!("Opened \"{opener}\": no item named \"{item}\". Nothing was chosen.")
+    };
+    StepResult {
+        executed_any: true,
+        bounds: report.bounds,
+        ..StepResult::simple(report.outcome, message)
+    }
+}
+
+/// A gesture's result: its question names the gesture and carries every approval so
+/// far, so the approved run can complete a gesture with two risky controls.
+fn gesture_result(
+    mut result: StepResult,
+    report: &Report,
+    earlier: Option<&GestureApproval>,
+    identities: &[(ElementRef, Option<Vec<i32>>)],
+) -> StepResult {
+    let (Some(gesture), Some(confirmation)) = (&report.gesture, result.confirmation.as_mut())
+    else {
+        return result;
+    };
+    let mut approved = earlier
+        .filter(|earlier| same_kind(&earlier.gesture, gesture))
+        .map(|earlier| earlier.approved.clone())
+        .unwrap_or_default();
+    approved.push((confirmation.target.clone(), confirmation.impact));
+    confirmation.gesture = Some(GestureApproval {
+        words: gesture.words(&report.before),
+        gesture: gesture.clone(),
+        touched: touched_controls(gesture, &report.before),
+        identities: identities_of(gesture, identities),
+        approved,
+    });
+    result
 }
 
 /// The tray's side of the instruction loop: a sensitive action runs only when the user
@@ -454,23 +671,51 @@ fn execute_clause(
 struct TrayOperator<'a> {
     presenter: &'a mut dyn Presenter,
     approved: Option<&'a ConfirmationDetail>,
+    /// A gesture's approvals not yet used in this run. Each covers one control once.
+    unused: Vec<(String, Impact)>,
 }
 
 impl Operator for TrayOperator<'_> {
     fn confirm(&mut self, planned: &Planned<'_>) -> bool {
-        self.approved.is_some_and(|confirmed| {
-            confirmed.impact == planned.impact
-                && confirmed.target == planned.target.name
-                && confirmed.operation == *planned.operation
-        })
+        let Some(confirmed) = self.approved else {
+            return false;
+        };
+        match (planned.gesture, &confirmed.gesture) {
+            (Some(_), Some(_)) => {
+                let Some(index) = self.unused.iter().position(|(name, impact)| {
+                    *name == planned.target.name && *impact == planned.impact
+                }) else {
+                    return false;
+                };
+                self.unused.remove(index);
+                true
+            }
+            (None, None) => {
+                confirmed.impact == planned.impact
+                    && confirmed.target == planned.target.name
+                    && confirmed.operation == *planned.operation
+            }
+            _ => false,
+        }
     }
 
     fn about_to_act(&mut self, planned: &Planned<'_>) -> bool {
         self.presenter.about_to_act(&Preview {
-            text: preview_text(&planned.target.name, planned.operation),
+            text: match planned.gesture {
+                Some(gesture) => gesture.doing(&brief(&planned.target.name, NAME_LIMIT)),
+                None => preview_text(&planned.target.name, planned.operation),
+            },
             bounds: planned.bounds,
             approved: planned.approved,
         })
+    }
+
+    fn stopped(&self) -> bool {
+        self.presenter.stopped()
+    }
+
+    fn paused(&self) -> bool {
+        self.presenter.paused()
     }
 }
 
@@ -493,6 +738,10 @@ fn run_step(
         operator: &mut TrayOperator {
             presenter: &mut *presenter,
             approved,
+            unused: approved
+                .and_then(|confirmed| confirmed.gesture.as_ref())
+                .map(|approval| approval.approved.clone())
+                .unwrap_or_default(),
         },
         settings: tray_settings(timeout),
     }
@@ -530,10 +779,19 @@ fn action_result(
     let shown_name = brief(&target.name, NAME_LIMIT);
     let message = match report.outcome {
         StepOutcome::Blocked => "Blocked: Zipline never runs administrator actions.".to_string(),
-        StepOutcome::NeedsConfirmation(_) => format!("Confirm \"{shown_name}\" to run."),
+        StepOutcome::NeedsConfirmation(_) => match &report.gesture {
+            Some(gesture) => format!(
+                "{}: confirm \"{shown_name}\" to run.",
+                gesture.words(&report.before).sentence
+            ),
+            None => format!("Confirm \"{shown_name}\" to run."),
+        },
         StepOutcome::Stopped => format!("Stopped before acting on \"{shown_name}\"."),
         StepOutcome::ActionFailed(_) => format!("Could not act on \"{shown_name}\"."),
-        StepOutcome::Completed(Verification::Verified) => verified_summary(&shown_name, &operation),
+        StepOutcome::Completed(Verification::Verified) => match &report.gesture {
+            Some(gesture) => gesture.done(&shown_name),
+            None => verified_summary(&shown_name, &operation),
+        },
         StepOutcome::Completed(Verification::Unknown) => {
             format!("Sent to \"{shown_name}\", but no change was confirmed.")
         }
@@ -549,6 +807,7 @@ fn action_result(
             clause: clause.to_string(),
             remaining: remaining.trim().to_string(),
             clarification,
+            gesture: None,
         }),
         _ => None,
     };
@@ -612,6 +871,10 @@ fn verified_summary(target: &str, operation: &Operation) -> String {
         Operation::Explorer(_) => format!("Done: changed \"{target}\"."),
     }
 }
+
+#[cfg(test)]
+#[path = "shell_gestures.rs"]
+mod gesture_tests;
 
 #[cfg(test)]
 mod tests {
@@ -681,6 +944,14 @@ mod tests {
     }
 
     impl Presenter for Watcher {
+        fn stopped(&self) -> bool {
+            false
+        }
+
+        fn paused(&self) -> bool {
+            false
+        }
+
         fn about_to_act(&mut self, preview: &Preview) -> bool {
             self.log.borrow_mut().push(Seen::Preview(preview.clone()));
             let go = self.allow > 0;
@@ -852,6 +1123,14 @@ mod tests {
     struct Reports(Vec<(StepOutcome, Option<String>)>);
 
     impl Presenter for Reports {
+        fn stopped(&self) -> bool {
+            false
+        }
+
+        fn paused(&self) -> bool {
+            false
+        }
+
         fn about_to_act(&mut self, _preview: &Preview) -> bool {
             true
         }

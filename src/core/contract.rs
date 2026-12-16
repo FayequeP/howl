@@ -1,6 +1,12 @@
 use crate::{
-    actions::contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route},
-    commands::contract::{CommandResolver, Resolution},
+    actions::{
+        contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route},
+        gesture::{Gesture, GestureExecutor, GestureWords},
+    },
+    commands::{
+        contract::{CommandResolver, Resolution},
+        gestures::{GestureResolution, resolve_gesture},
+    },
     safety::contract::{Decision, Impact, Proposal, SafetyGate},
     uia::contract::{Bounds, Element, Snapshot, UiEvents, UiReader},
     verification::contract::{Verification, Verifier},
@@ -81,6 +87,11 @@ pub trait Scope: UiReader + UiEvents {
     fn opens_menu(&mut self, _element: &Element) -> bool {
         false
     }
+
+    /// The executor for clicks, drags and menus in this scope, when it has one.
+    fn gestures(&mut self) -> Option<&mut dyn GestureExecutor> {
+        None
+    }
 }
 
 /// What a resolver found for one step.
@@ -89,8 +100,23 @@ pub enum Resolved {
     Proposal(Proposal),
     /// An action a model suggested. It always asks before running.
     Suggested(Action),
+    /// A right or double click, drag or menu choice. Every control it touches is
+    /// checked as a click on that control.
+    Gesture(Gesture),
     Ambiguous,
     Unmatched,
+}
+
+impl Resolved {
+    /// The gesture or menu choice `command` names, or `None` when it is not gesture
+    /// wording or names no control.
+    pub fn gesture(command: &str, snapshot: &Snapshot) -> Option<Self> {
+        match resolve_gesture(command, snapshot) {
+            GestureResolution::Gesture(proposal) => Some(Resolved::Gesture(proposal.gesture)),
+            GestureResolution::Ambiguous(_) => Some(Resolved::Ambiguous),
+            GestureResolution::Unmatched => None,
+        }
+    }
 }
 
 impl From<Resolution> for Resolved {
@@ -116,8 +142,12 @@ impl<'a> Step<'a> {
         }
     }
 
+    /// A command in words: gesture and menu wording first, then `resolver`.
     pub fn command(command: &'a str, resolver: &'a dyn CommandResolver) -> Self {
-        Self::new(move |snapshot| resolver.resolve(command, snapshot).into())
+        Self::new(move |snapshot| {
+            Resolved::gesture(command, snapshot)
+                .unwrap_or_else(|| resolver.resolve(command, snapshot).into())
+        })
     }
 
     pub(super) fn resolve(&mut self, snapshot: &Snapshot) -> Resolved {
@@ -129,7 +159,12 @@ impl<'a> Step<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Planned<'a> {
     pub target: &'a Element,
+    /// For a gesture, `Invoke`: each control it touches is checked as a click.
     pub operation: &'a Operation,
+    /// The gesture this control is part of, when the step is a gesture.
+    pub gesture: Option<&'a Gesture>,
+    /// That gesture in words, naming every control it touches.
+    pub words: Option<&'a GestureWords>,
     pub impact: Impact,
     pub bounds: Option<Bounds>,
     /// The user approved this exact action.
@@ -149,6 +184,17 @@ pub trait Operator {
 
     /// Each stage of the loop as it happens.
     fn stage(&mut self, _stage: Stage) {}
+
+    /// The user asked to stop. A gesture checks this while it holds a key or button.
+    fn stopped(&self) -> bool {
+        false
+    }
+
+    /// The command is paused because the user touched the mouse or keyboard. A drag in
+    /// progress cancels on it, as on a stop.
+    fn paused(&self) -> bool {
+        false
+    }
 }
 
 /// Asks nobody: every sensitive action stops with `NeedsConfirmation`.
@@ -186,6 +232,11 @@ pub struct Report {
     pub before: Snapshot,
     pub target: Option<Element>,
     pub operation: Option<Operation>,
+    /// The gesture the step ran. `target` is then the control it last checked, such as
+    /// the menu item that needed confirmation. A gesture that ends `Unmatched` or
+    /// `Ambiguous` opened its menu and found no item, or several, with the name given:
+    /// the menu was opened and closed again, and nothing was chosen.
+    pub gesture: Option<Gesture>,
     pub impact: Option<Impact>,
     /// Where the target is on screen, read when the step ended.
     pub bounds: Option<Bounds>,

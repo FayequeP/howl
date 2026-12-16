@@ -866,6 +866,27 @@ impl Observation {
 }
 
 impl Session {
+    /// Where an element of the latest snapshot is on screen, clipped to its window, or
+    /// `None` when none of it is inside the window. With `popup`, for the items of an open
+    /// menu, whose popup lies outside the window, the element's own rectangle counts.
+    pub(crate) fn bounds(&self, element: ElementRef, popup: bool) -> Option<Bounds> {
+        let handle = self.element(element)?;
+        if unsafe { handle.CurrentIsOffscreen() }.ok()?.as_bool() {
+            return None;
+        }
+        let rect = unsafe { handle.CurrentBoundingRectangle() }.ok()?;
+        let mut window = RECT::default();
+        unsafe { GetWindowRect(self.window, &mut window) }.ok()?;
+        visible_bounds(rect, window).or_else(|| {
+            (popup && rect.left < rect.right && rect.top < rect.bottom).then_some(Bounds {
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom,
+            })
+        })
+    }
+
     pub(crate) fn process_id(&self) -> Option<u32> {
         self.bound_owner
             .or_else(|| window_owner(self.window))
@@ -1078,14 +1099,11 @@ impl UiReader for NativeUi {
     }
 
     fn bounds(&mut self, element: ElementRef) -> Option<Bounds> {
-        let handle = self.shared.element(element)?;
-        if unsafe { handle.CurrentIsOffscreen() }.ok()?.as_bool() {
-            return None;
-        }
-        let rect = unsafe { handle.CurrentBoundingRectangle() }.ok()?;
-        let mut window = RECT::default();
-        unsafe { GetWindowRect(self.shared.window, &mut window) }.ok()?;
-        visible_bounds(rect, window)
+        self.shared.bounds(element, false)
+    }
+
+    fn identity(&mut self, element: ElementRef) -> Option<Vec<i32>> {
+        self.runtime_id(element)
     }
 
     fn value(&mut self, element: ElementRef) -> Option<String> {

@@ -1085,6 +1085,14 @@ mod tests {
     }
 
     impl Presenter for Recorder<'_> {
+        fn stopped(&self) -> bool {
+            false
+        }
+
+        fn paused(&self) -> bool {
+            false
+        }
+
         fn about_to_act(&mut self, preview: &Preview) -> bool {
             if let Some(focus) = &self.focus {
                 focus.set(true);

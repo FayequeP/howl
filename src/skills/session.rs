@@ -194,6 +194,14 @@ impl Journal {
         let (Some(target), Some(operation)) = (&report.target, &report.operation) else {
             return;
         };
+        if report.gesture.is_some() {
+            self.withheld.push(format!(
+                "a right or double click, drag or menu choice on \"{}\": saved tasks replay only plain control actions",
+                target.name
+            ));
+            self.last = Some(now);
+            return;
+        }
         if check_secret_field(is_password, operation).is_err() {
             self.withheld.push(format!(
                 "typing into \"{}\": it may be a password field, and Zipline never saves what is typed there",

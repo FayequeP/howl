@@ -17,7 +17,10 @@ use crate::{
     },
     commands::same_name,
     safety::windows::is_password_field,
-    uia::{contract::ElementRef, native::Observation},
+    uia::{
+        contract::{Bounds, ElementRef},
+        native::Observation,
+    },
 };
 use std::{
     thread,
@@ -336,6 +339,9 @@ impl NativeExecutor {
         &self,
         duration: Duration,
     ) -> Result<(ForegroundLease, Observation), GestureError> {
+        if !self.gesture_foreground {
+            return Err(GestureError::Unavailable);
+        }
         let mut forward = ForegroundLease::acquire_for(self.session.window, duration)?;
         forward.restore = false;
         drop(forward);
@@ -353,6 +359,9 @@ impl NativeExecutor {
     fn focused(&self) -> Option<IUIAutomationElement> {
         let window = self.session.window;
         if unsafe { GetForegroundWindow() } != window {
+            if !self.gesture_foreground {
+                return None;
+            }
             let mut lease = ForegroundLease::acquire_for(window, LEASE_DURATION).ok()?;
             lease.restore = false;
         }
@@ -420,6 +429,9 @@ impl NativeExecutor {
         if wait_for(EFFECT_TIMEOUT / 4, &never, || {
             !self.menu_shown(&menu.opener, menu.context)
         }) {
+            return;
+        }
+        if !self.gesture_foreground {
             return;
         }
         if let Ok(mut lease) = ForegroundLease::acquire_for(self.session.window, LEASE_DURATION) {
@@ -675,8 +687,25 @@ impl GestureExecutor for NativeExecutor {
     fn is_password(&mut self, field: Field) -> Option<bool> {
         let element = match field {
             Field::Control(target) => self.session.element(target)?,
-            Field::Focused => self.focused()?,
+            Field::Focused => {
+                self.receiver = self.focused();
+                self.receiver.clone()?
+            }
+            Field::Receiver => self.receiver.clone()?,
+            Field::MenuControl => self
+                .menu
+                .as_ref()
+                .filter(|menu| menu.context)
+                .map(|menu| menu.opener.clone())?,
         };
         is_password_field(&element)
+    }
+
+    fn bounds(&mut self, element: ElementRef) -> Option<Bounds> {
+        self.session.bounds(element, self.menu.is_some())
+    }
+
+    fn allow_foreground(&mut self, allowed: bool) {
+        self.gesture_foreground = allowed;
     }
 }

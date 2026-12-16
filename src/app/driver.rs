@@ -67,6 +67,11 @@ pub trait UiDriver {
     fn screenshot_png(&mut self) -> Result<Vec<u8>, String> {
         Err("screenshots are only supported on browser targets".into())
     }
+
+    /// Clicks, drags and menus on this target, when it supports them.
+    fn gestures(&mut self) -> Option<&mut dyn crate::actions::gesture::GestureExecutor> {
+        None
+    }
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
