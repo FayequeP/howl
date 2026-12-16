@@ -400,6 +400,7 @@ mod tests {
         Snapshot {
             version: 1,
             window: "Form".into(),
+            window_id: None,
             controls: (1..=5)
                 .map(|id| Control {
                     id,

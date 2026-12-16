@@ -26,7 +26,9 @@ pub fn art_path(exe: &Path, name: &str) -> Option<PathBuf> {
 pub fn finished(outcome: Option<StepOutcome>) -> WolfState {
     match outcome {
         Some(StepOutcome::Completed(Verification::Verified)) => WolfState::Done,
-        Some(StepOutcome::Blocked | StepOutcome::Stopped) => WolfState::Stopped,
+        Some(StepOutcome::Blocked | StepOutcome::Stopped | StepOutcome::PasswordField) => {
+            WolfState::Stopped
+        }
         Some(StepOutcome::ActionFailed(_)) => WolfState::Error,
         Some(
             StepOutcome::Completed(Verification::Unknown)
