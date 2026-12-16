@@ -1,5 +1,6 @@
 use howlpc::planner::{
-    ActState, Approval, Boundaries, Clock, Impact, Inbox, Limits, Outcome, StepState, Stuck, Task,
+    ActState, Action, Approval, Boundaries, Clock, Evidence, Impact, Inbox, Limits, Observer,
+    Outcome, Snapshot, StepState, Stuck, Task,
     fakes::{FakeClock, FakeScreen, ScriptedApprover, ScriptedInbox, ScriptedModel, Trace, trace},
     grammar::GRAMMAR,
     reply::parse_line,
@@ -966,4 +967,63 @@ fn a_stop_before_the_first_reply_asks_no_model() {
     assert_eq!(rig.run(&mut task("Fill this form")), Outcome::Stopped);
     assert!(rig.model.prompts.is_empty());
     assert!(rig.executed().is_empty());
+}
+
+/// The screen read under another window's title until the first `reads` reads are
+/// spent, as when the dialog a prompt showed closes before its key press runs.
+struct Retitled {
+    screen: FakeScreen,
+    title: &'static str,
+    reads: usize,
+}
+
+impl Observer for Retitled {
+    fn snapshot(&mut self) -> Snapshot {
+        let mut snapshot = self.screen.snapshot();
+        if self.reads > 0 {
+            self.reads -= 1;
+            snapshot.window = self.title.into();
+        }
+        snapshot
+    }
+
+    fn evidence(&mut self, action: &Action, before: &Snapshot) -> Evidence {
+        self.screen.evidence(action, before)
+    }
+}
+
+#[test]
+fn a_key_press_planned_for_a_dialog_does_not_run_after_the_dialog_closed() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"The size field is selected"}"#,
+                r#"{"act":1,"step":1,"do":"press","keys":"ctrl+a"}"#,
+            ])
+            .lines(&[r#"{"cancel":1}"#, r#"{"done":"Nothing left to do."}"#])
+    });
+    let mut task = task("select the size");
+    let mut executor = rig.screen.clone();
+    let mut observer = Retitled {
+        screen: rig.screen.clone(),
+        title: "Font",
+        reads: 1,
+    };
+    let clock: &dyn Clock = &rig.clock;
+    let outcome = task.run(&mut Boundaries {
+        model: &mut rig.model,
+        executor: &mut executor,
+        observer: &mut observer,
+        approver: &mut rig.approver,
+        inbox: rig.inbox.as_mut(),
+        clock,
+    });
+
+    assert_eq!(outcome, Outcome::Done("Nothing left to do.".into()));
+    assert!(rig.prompt(1).contains("Window: Font"));
+    assert!(rig.executed().is_empty(), "{:?}", rig.executed());
+    assert!(matches!(
+        task.queue().act(1).map(|act| &act.state),
+        Some(ActState::Failed(problem)) if problem.contains("not the one this key press was planned for")
+    ));
 }

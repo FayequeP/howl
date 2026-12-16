@@ -208,15 +208,17 @@ impl WindowScope {
     /// When the window is a followed dialog that has closed, move back to the nearest
     /// window it came from that is still open.
     fn leave_closed_dialog(&mut self) {
-        while !is_shown(self.window) {
-            let Some((window, title)) = self.came_from.pop() else {
-                return;
-            };
-            if let Ok(mut back) = Self::attach(window, title) {
-                back.came_from = std::mem::take(&mut self.came_from);
-                *self = back;
-            }
+        if is_shown(self.window) {
+            return;
         }
+        let mut came_from = std::mem::take(&mut self.came_from);
+        let back = return_to(&mut came_from, is_shown, |window, title| {
+            Self::attach(window, title).ok()
+        });
+        if let Some(back) = back {
+            *self = back;
+        }
+        self.came_from = came_from;
     }
 
     pub fn window(&self) -> HWND {
@@ -246,6 +248,28 @@ impl WindowScope {
     pub fn focused_text_state(&self) -> Option<u64> {
         self.reader.focused_text_state()
     }
+}
+
+/// The scope for the nearest window in `came_from` that is still shown, which is left
+/// at the top of `came_from` no longer. Closed windows are dropped. When attaching to a
+/// shown window fails, it stays in `came_from` for the next read and nothing is
+/// returned: a failed attach is no sign that the window closed.
+fn return_to<S>(
+    came_from: &mut Vec<(HWND, String)>,
+    shown: impl Fn(HWND) -> bool,
+    mut attach: impl FnMut(HWND, String) -> Option<S>,
+) -> Option<S> {
+    while let Some((window, title)) = came_from.pop() {
+        if !shown(window) {
+            continue;
+        }
+        let back = attach(window, title.clone());
+        if back.is_none() {
+            came_from.push((window, title));
+        }
+        return back;
+    }
+    None
 }
 
 #[allow(unsafe_code)]
@@ -327,6 +351,36 @@ mod tests {
         UIA_CheckBoxControlTypeId, UIA_HyperlinkControlTypeId, UIA_SplitButtonControlTypeId,
         UIA_TabItemControlTypeId,
     };
+
+    #[test]
+    fn a_failed_attach_to_an_open_window_is_retried_not_skipped() {
+        let window = |n: usize| HWND(n as *mut _);
+        let chain = || {
+            vec![
+                (window(1), "Parent".to_owned()),
+                (window(2), "Inner".to_owned()),
+            ]
+        };
+        let shown = |hwnd: HWND| hwnd != window(2);
+
+        let mut came_from = chain();
+        let mut tried = Vec::new();
+        let back = return_to(&mut came_from, shown, |hwnd, _| {
+            tried.push(hwnd);
+            None::<String>
+        });
+        assert_eq!(back, None);
+        assert_eq!(tried, [window(1)], "the closed inner window is skipped");
+        assert_eq!(
+            came_from,
+            [(window(1), "Parent".to_owned())],
+            "kept for the next read"
+        );
+
+        let back = return_to(&mut came_from, shown, |_, title| Some(title));
+        assert_eq!(back.as_deref(), Some("Parent"));
+        assert!(came_from.is_empty());
+    }
 
     #[test]
     fn only_controls_a_click_opens_count_as_menu_openers() {

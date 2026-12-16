@@ -823,10 +823,55 @@ pub fn run(
     let state = state.into_inner();
     let stopped = (state.people.stopped)();
     planned.ids = state.ids;
-    ended(&planned.task, outcome, state.halt, stopped)
+    let last = state.last;
+    let name_of = |id: u32| {
+        let read = last.as_ref()?;
+        let reference = read.refs.get(&id)?;
+        read.snapshot
+            .elements
+            .iter()
+            .find(|element| element.reference == *reference)
+            .map(|element| element.name.clone())
+    };
+    ended(&planned.task, outcome, state.halt, stopped, &name_of)
 }
 
-fn ended(task: &Task, outcome: Outcome, halt: Option<Halt>, stopped: bool) -> Ended {
+/// What the activity log keeps of why a task stopped on its own. It is written by Howl
+/// alone: model output and the text of a typing action may hold text Howl typed, so
+/// neither appears. A repeated action keeps its kind, step and control name.
+fn stop_note(task: &Task, stuck: &Stuck, name_of: &dyn Fn(u32) -> Option<String>) -> String {
+    match stuck {
+        Stuck::InvalidReplies(_) => {
+            "The model's reply could not be used twice in a row.".to_owned()
+        }
+        Stuck::Model(_) => "The model stopped with an error.".to_owned(),
+        Stuck::Repeated { act, .. } => {
+            let Some(action) = task.queue().act(*act).map(|act| &act.action) else {
+                return "The same action keeps changing nothing.".to_owned();
+            };
+            let target = action
+                .op
+                .control()
+                .and_then(name_of)
+                .map(|name| format!(" on \"{}\"", shell::brief(&name, 60)))
+                .unwrap_or_default();
+            format!(
+                "The same action keeps changing nothing: {}{target} in step {}.",
+                action.op.verb(),
+                action.step
+            )
+        }
+        stuck => stuck.to_string(),
+    }
+}
+
+fn ended(
+    task: &Task,
+    outcome: Outcome,
+    halt: Option<Halt>,
+    stopped: bool,
+    name_of: &dyn Fn(u32) -> Option<String>,
+) -> Ended {
     let queue = task.queue();
     let done = queue
         .steps()
@@ -844,10 +889,7 @@ fn ended(task: &Task, outcome: Outcome, halt: Option<Halt>, stopped: bool) -> En
     let note = match (&outcome, &halt) {
         (Outcome::Stuck(stuck), None) if !stopped => Some(format!(
             "planner stopped: {} {progress}",
-            match stuck {
-                Stuck::Repeated { .. } => "The same action keeps changing nothing.".to_owned(),
-                stuck => stuck.to_string(),
-            }
+            stop_note(task, stuck, name_of)
         )),
         _ => None,
     };
@@ -1836,7 +1878,7 @@ mod tests {
         assert_eq!(
             ended.note.as_deref(),
             Some(
-                "planner stopped: The model's reply could not be used twice in a row (control 78 is not in the controls table). 0 steps done."
+                "planner stopped: The model's reply could not be used twice in a row. 0 steps done."
             )
         );
         assert!(
@@ -1868,8 +1910,10 @@ mod tests {
             usize::MAX,
         );
         let note = ended.note.expect("a repeated action stops the task");
-        assert!(note.contains("keeps changing nothing"), "{note}");
-        assert!(!note.contains("secret-value"), "{note}");
+        assert_eq!(
+            note,
+            "planner stopped: The same action keeps changing nothing: type on \"Name\" in step 1. 0 steps done."
+        );
 
         let mut finishing = model(&[&[r#"{"done":"Nothing to do."}"#]]);
         let ended = Rig::new().run(&mut task("save it"), &mut finishing, true, usize::MAX);

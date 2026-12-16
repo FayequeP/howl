@@ -71,8 +71,8 @@ static WATCH: Mutex<Option<InputWatch>> = Mutex::new(None);
 static HELD: Mutex<HeldInputs> = Mutex::new(HeldInputs(Vec::new()));
 /// A pause was posted and not yet answered, so the hooks post no more.
 static PAUSE_POSTED: AtomicBool = AtomicBool::new(false);
-/// A confirmation box is open: the command waits for the user's answer, so reaching for
-/// the box and answering it is not a touch.
+/// A confirmation box is open: the command waits for the user's answer, so moving the
+/// pointer to the box and answering it is not a touch. A click or key elsewhere still is.
 static ASKING: AtomicBool = AtomicBool::new(false);
 static CLOCK: OnceLock<Instant> = OnceLock::new();
 static CONFIRMING: Mutex<Option<Confirming>> = Mutex::new(None);
@@ -297,8 +297,8 @@ impl Drop for Hooks {
 }
 
 /// `tagged`: the event carries the action layer's tag, so Howl sent it. `injected`:
-/// software sent it rather than a mouse or keyboard. `to_howl`: a click, wheel or key
-/// that went to one of Howl's own windows (see [`howl_window`]).
+/// software sent it rather than a mouse or keyboard. `to_howl`: a click or key that went
+/// to one of Howl's own windows (see [`aimed_at_howl`]).
 fn observe(
     input: Option<Input>,
     held: Option<(Held, bool)>,
@@ -315,7 +315,7 @@ fn observe(
     let Some(input) = input else {
         return;
     };
-    if ASKING.load(Ordering::SeqCst) {
+    if ASKING.load(Ordering::SeqCst) && (to_howl || matches!(input, Input::MouseMove { .. })) {
         return;
     }
     let ours = to_howl
@@ -355,8 +355,7 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
             let injected =
                 event.flags & LLMHF_INJECTED != 0 && !from_pen_or_touch(event.dwExtraInfo);
             let button = |button, down| Some((Held::Button(button), down));
-            let message = wparam.0 as u32;
-            let (input, held) = match message {
+            let (input, held) = match wparam.0 as u32 {
                 WM_MOUSEMOVE => (
                     Some(Input::MouseMove {
                         x: event.pt.x,
@@ -374,9 +373,7 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
                 WM_MOUSEWHEEL | WM_MOUSEHWHEEL => (Some(Input::Wheel), None),
                 _ => (None, None),
             };
-            let to_howl = message != WM_MOUSEMOVE
-                && input.is_some()
-                && howl_window(WindowFromPoint(event.pt));
+            let to_howl = aimed_at_howl(input, || WindowFromPoint(event.pt));
             observe(input, held, tagged, injected, to_howl);
         }
         CallNextHookEx(None, code, wparam, lparam)
@@ -410,6 +407,13 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         }
         CallNextHookEx(None, code, wparam, lparam)
     }
+}
+
+/// Whether a mouse event went to one of Howl's own windows: only a button press goes to
+/// the window under the pointer. A wheel goes where Windows routes it, often the focused
+/// app, so it never counts as Howl's.
+fn aimed_at_howl(input: Option<Input>, window_at_pointer: impl FnOnce() -> HWND) -> bool {
+    input == Some(Input::MouseButton) && howl_window(window_at_pointer())
 }
 
 /// Whether `window` belongs to one of Howl's own windows that take input: a confirmation
@@ -768,15 +772,15 @@ pub unsafe fn confirm_timed(owner: HWND, question: &str, limit: Duration) -> Ans
     }
 }
 
-/// The box closed: watch the user's hand again from where it is now, with the same
-/// settling time a command gets when it starts acting.
+/// The box closed: pointer travel to and from it is not a touch, so measure the next
+/// move from where the pointer is now. No new settling time starts.
 fn end_asking() {
     if let Some(watch) = WATCH
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .as_mut()
     {
-        *watch = InputWatch::new(now_ms(), cursor());
+        watch.reanchor(cursor());
     }
     ASKING.store(false, Ordering::SeqCst);
 }
@@ -1033,9 +1037,11 @@ mod tests {
     }
 
     static ASK_STEP: AtomicU32 = AtomicU32::new(0);
-    static POSTED_WHILE_ASKING: AtomicBool = AtomicBool::new(true);
+    static POSTED_FOR_THE_BOX: AtomicBool = AtomicBool::new(true);
+    static POSTED_FOR_ELSEWHERE: AtomicBool = AtomicBool::new(false);
 
-    /// Runs inside the confirmation box's loop: the user moves to the box and clicks it.
+    /// Runs inside the confirmation box's loop: the user moves to the box and answers it,
+    /// then clicks in another app while the box is still open.
     unsafe extern "system" fn answer_tick(_: HWND, _: u32, _: usize, _: u32) {
         let window = TEST_WINDOW.load(Ordering::SeqCst);
         match ASK_STEP.fetch_add(1, Ordering::SeqCst) {
@@ -1052,10 +1058,14 @@ mod tests {
                     Some((Held::Button(MouseButton::Left), true)),
                     false,
                     false,
-                    false,
+                    true,
                 );
-                observe(Some(Input::KeyDown(0x0D)), None, false, false, false);
-                POSTED_WHILE_ASKING.store(PAUSE_POSTED.load(Ordering::SeqCst), Ordering::SeqCst);
+                observe(Some(Input::KeyDown(0x0D)), None, false, false, true);
+                POSTED_FOR_THE_BOX.store(PAUSE_POSTED.load(Ordering::SeqCst), Ordering::SeqCst);
+            }
+            1 => {
+                observe(Some(Input::MouseButton), None, false, false, false);
+                POSTED_FOR_ELSEWHERE.store(PAUSE_POSTED.load(Ordering::SeqCst), Ordering::SeqCst);
             }
             _ => {
                 if let Some(dialog) = unsafe { find_box(window) } {
@@ -1066,7 +1076,7 @@ mod tests {
     }
 
     #[test]
-    fn answering_a_confirmation_box_does_not_pause_the_command() {
+    fn answering_a_confirmation_box_does_not_pause_the_command_but_other_input_does() {
         let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
         unsafe {
             let window = test_window(WINDOW_EX_STYLE(0));
@@ -1081,25 +1091,24 @@ mod tests {
                 Some(InputWatch::new(now_ms().wrapping_sub(60_000), Some((0, 0))));
             let timer = SetTimer(None, 0, 60, Some(answer_tick));
             assert_ne!(timer, 0);
-            let answer = confirm_timed(window, "Press delete?", Duration::from_secs(5));
+            confirm_timed(window, "Press delete?", Duration::from_secs(5));
             let _ = KillTimer(None, timer);
-            assert_eq!(answer, Answer::Declined);
-            assert!(ASK_STEP.load(Ordering::SeqCst) >= 2, "the box was open");
+            assert!(ASK_STEP.load(Ordering::SeqCst) >= 3, "the box was open");
             assert!(
-                !POSTED_WHILE_ASKING.load(Ordering::SeqCst),
+                !POSTED_FOR_THE_BOX.load(Ordering::SeqCst),
                 "moving to the box and answering it is not a touch"
             );
-            // Letting go of the button that answered, right after the box closed.
+            assert!(
+                POSTED_FOR_ELSEWHERE.load(Ordering::SeqCst),
+                "a click in another app pauses even while the box is open"
+            );
+            // After the box closes, no new settling time hides a click elsewhere.
+            PAUSE_POSTED.store(false, Ordering::SeqCst);
             observe(Some(Input::MouseButton), None, false, false, false);
             assert!(
-                !PAUSE_POSTED.load(Ordering::SeqCst),
-                "the hand settles first"
+                PAUSE_POSTED.load(Ordering::SeqCst),
+                "a click right after pauses"
             );
-            // The user's hand in another window later still pauses the command.
-            *WATCH.lock().unwrap_or_else(PoisonError::into_inner) =
-                Some(InputWatch::new(now_ms().wrapping_sub(60_000), Some((0, 0))));
-            observe(Some(Input::MouseButton), None, false, false, false);
-            assert!(PAUSE_POSTED.load(Ordering::SeqCst), "a later click pauses");
             *WATCH.lock().unwrap_or_else(PoisonError::into_inner) = None;
             PAUSE_POSTED.store(false, Ordering::SeqCst);
             drop(safety);
@@ -1120,6 +1129,11 @@ mod tests {
             );
             assert!(!howl_window(GetDesktopWindow()), "another process's window");
             assert!(!howl_window(HWND::default()));
+            assert!(aimed_at_howl(Some(Input::MouseButton), || own));
+            assert!(
+                !aimed_at_howl(Some(Input::Wheel), || own),
+                "a wheel goes where Windows routes it, not to the bar under the pointer"
+            );
 
             let controls = Arc::new(TaskControls::new(ActivityLog::new(None)));
             let safety = SafetyControls::new(own, TEST_STOP, controls.clone());

@@ -142,6 +142,9 @@ pub struct Task {
     writing: bool,
     /// The control ids of the table the last prompt showed.
     shown: Option<Vec<ControlId>>,
+    /// The window the last prompt showed. A key press goes wherever the focus is, so it
+    /// runs only in the window it was planned for.
+    planned_in: Option<String>,
 }
 
 impl Task {
@@ -162,6 +165,7 @@ impl Task {
             hold: false,
             writing: false,
             shown: None,
+            planned_in: None,
         }
     }
 
@@ -252,6 +256,7 @@ impl Task {
                 None => Vec::new(),
             };
             self.shown = Some(ids);
+            self.planned_in = Some(table.window.clone());
             let blocked = match self.queue.next() {
                 Next::Held(step) => Some(Blocked::Held(step)),
                 Next::Waiting(step) if self.queue.step(step).is_some_and(|s| s.acts.is_empty()) => {
@@ -438,6 +443,21 @@ impl Task {
         let mut before = hands.observer.snapshot();
         if let Some(problem) = unusable_target(&action.op.control(), &before) {
             self.queue.record(act, ActState::Failed(problem));
+            return Ok(());
+        }
+        if matches!(action.op, Op::Press { control: None, .. })
+            && self
+                .planned_in
+                .as_ref()
+                .is_some_and(|window| *window != before.window)
+        {
+            self.queue.record(
+                act,
+                ActState::Failed(format!(
+                    "the window is now \"{}\", not the one this key press was planned for",
+                    before.window
+                )),
+            );
             return Ok(());
         }
 
