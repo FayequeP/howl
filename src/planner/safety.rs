@@ -476,10 +476,14 @@ pub fn approval_for(
 /// brackets around it and with or without one trailing sentence mark, a whole run
 /// of one instruction, ignoring case and runs of whitespace.
 fn given(text: &str, instructions: &[String]) -> bool {
-    let text = text.trim().trim_matches(|c| QUOTES.contains(c)).trim();
+    let text = text.trim();
     if text.is_empty() {
         return true;
     }
+    let text = match text.trim_matches(|c| QUOTES.contains(c)).trim() {
+        "" => text,
+        inner => inner,
+    };
     let shorter = text
         .strip_suffix(|c| SENTENCE.contains(c))
         .filter(|rest| !rest.is_empty());
@@ -502,16 +506,21 @@ fn loose(text: &str) -> String {
 }
 
 /// Whether `run` appears in `line` with nothing joined to either side: before it the
-/// start, a space, a quote or bracket, or a label's `=` or `:` (not one between
-/// digits, as in 12:30); after it the end, a space, a quote or bracket, or sentence
-/// marks followed by one of those.
+/// start, a space, a quote or bracket, a label's `:`, or a `=` right after a label
+/// word, but neither between digits, as in 12:30; after it the end, a space, a quote
+/// or bracket, or sentence marks followed by one of those.
 fn whole_run(line: &str, run: &str) -> bool {
+    let run_starts_numeric = run.chars().next().is_some_and(char::is_numeric);
     line.match_indices(run).any(|(at, _)| {
         let mut before = line[..at].chars().rev();
-        let starts = match before.next() {
-            None => true,
-            Some('=' | ':') => !before.next().is_some_and(|c| c.is_ascii_digit()),
-            Some(c) => c == ' ' || QUOTES.contains(c),
+        let starts = match (before.next(), before.next()) {
+            (None, _) => true,
+            (Some(':'), label) => !(label.is_some_and(char::is_numeric) && run_starts_numeric),
+            (Some('='), Some(label)) => {
+                label.is_alphanumeric() && !(label.is_numeric() && run_starts_numeric)
+            }
+            (Some('='), None) => false,
+            (Some(c), _) => c == ' ' || QUOTES.contains(c),
         };
         let rest = line[at + run.len()..].trim_start_matches(|c| SENTENCE.contains(c));
         let ends = rest
@@ -1087,6 +1096,43 @@ mod tests {
         for (instruction, text) in [("type '...'", "..."), ("write \"!!!\" there", "!!!")] {
             assert!(given(text, &[instruction.to_owned()]), "{instruction:?}");
         }
+    }
+
+    #[test]
+    fn text_of_only_quotes_or_brackets_is_not_blank() {
+        let asked = ["write a note".to_owned()];
+        for text in ["()", "[]", "\"\"", "''", "{}", "«»", " ( ) "] {
+            assert!(!given(text, &asked), "{text:?}");
+        }
+        assert!(given("()", &["type () after the name".to_owned()]));
+    }
+
+    #[test]
+    fn a_formula_marker_is_not_a_label_separator() {
+        for instruction in ["put =A1 in the cell", "put \"=A1\" in the cell", "=A1"] {
+            assert!(!given("A1", &[instruction.to_owned()]), "{instruction:?}");
+        }
+        assert!(given("=A1", &["put =A1 in the cell".to_owned()]));
+        assert!(given("Asha", &["set Name=Asha".to_owned()]));
+    }
+
+    #[test]
+    fn a_value_after_a_label_ending_in_a_digit_counts_as_given() {
+        for (instruction, text) in [
+            ("set Address1:London", "London"),
+            ("set Address2=Apt 3", "Apt 3"),
+        ] {
+            assert!(given(text, &[instruction.to_owned()]), "{instruction:?}");
+        }
+        assert!(!given("30", &["meet at 12:30".to_owned()]));
+        assert!(!given("5", &["set x2=5".to_owned()]));
+    }
+
+    #[test]
+    fn digits_of_any_script_join_a_number() {
+        let asked = ["meet at ١٢:٣٠".to_owned()];
+        assert!(!given("٣٠", &asked));
+        assert!(given("١٢:٣٠", &asked));
     }
 
     #[test]
