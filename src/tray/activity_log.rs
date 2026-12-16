@@ -208,7 +208,7 @@ impl Entry {
             field(&self.instruction),
             field(&self.control),
             field(&self.action),
-            field(&self.result),
+            whole(&self.result),
             field(&self.approval),
         )
     }
@@ -333,19 +333,25 @@ fn outcome_text(outcome: StepOutcome) -> &'static str {
 /// One line per entry: no line breaks, tabs or separators from the text itself, and a
 /// bounded length.
 fn field(text: &str) -> String {
-    let clean: String = text
-        .chars()
-        .map(|c| if c.is_control() || c == '|' { ' ' } else { c })
-        .collect();
-    let clean = clean.trim();
-    if clean.is_empty() {
-        return "-".into();
-    }
+    let clean = whole(text);
     if clean.chars().count() > FIELD_LIMIT {
         let head: String = clean.chars().take(FIELD_LIMIT - 1).collect();
         format!("{}…", head.trim_end())
     } else {
-        clean.to_string()
+        clean
+    }
+}
+
+/// A field as [`field`] writes it, but whole: the result is always Howl's own words, such
+/// as why a task stopped, and is kept to the end.
+fn whole(text: &str) -> String {
+    let clean: String = text
+        .chars()
+        .map(|c| if c.is_control() || c == '|' { ' ' } else { c })
+        .collect();
+    match clean.trim() {
+        "" => "-".into(),
+        clean => clean.to_owned(),
     }
 }
 
@@ -736,6 +742,16 @@ mod tests {
         assert!(text.contains("3999 "));
         assert!(!text.contains("| result: 0 x"));
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_result_is_kept_whole_while_other_fields_stay_bounded() {
+        let reason = format!("planner stopped: {} 2 steps done.", "x".repeat(FIELD_LIMIT));
+        let mut entry = Entry::note(&reason);
+        entry.control = "y".repeat(FIELD_LIMIT + 10);
+        let line = entry.line();
+        assert!(line.contains(&format!("| result: {reason} |")), "{line}");
+        assert!(line.contains(&format!("| control: {}… |", "y".repeat(FIELD_LIMIT - 1))));
     }
 
     #[test]

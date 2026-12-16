@@ -311,3 +311,175 @@ fn typing_into_a_document_asks_only_when_it_holds_text() {
     );
     assert!(!reader.is_save_file_name(empty));
 }
+
+fn launch(fixture: &str) -> TestWindow {
+    TestWindow(
+        Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", fixture])
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("launch a native Windows Forms fixture"),
+    )
+}
+
+fn until<T>(what: &str, mut found: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(value) = found() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "{what}");
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+const DIALOG_FIXTURE: &str = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$form = New-Object Windows.Forms.Form
+$form.Text = 'Howl dialog owner fixture'
+$open = New-Object Windows.Forms.Button
+$open.Text = 'Open dialog'
+$open.Add_Click({
+    $dialog = New-Object Windows.Forms.Form
+    $dialog.Text = 'Howl fixture dialog'
+    $ok = New-Object Windows.Forms.Button
+    $ok.Text = 'Close dialog'
+    $ok.Add_Click({ $this.FindForm().Close() })
+    $dialog.Controls.Add($ok)
+    $dialog.Show($form)
+})
+$form.Controls.Add($open)
+[Windows.Forms.Application]::Run($form)
+"#;
+
+/// After OK closes a dialog the scope followed, such as Notepad's Font dialog, the next
+/// read is of the window the dialog came from, not of the closed dialog.
+#[test]
+fn the_scope_goes_back_to_the_window_when_a_followed_dialog_closes() {
+    use howlpc::{app::driver::window::WindowScope, core::contract::Scope};
+    use windows::{Win32::UI::WindowsAndMessaging::FindWindowW, core::HSTRING};
+
+    let _session = one_session();
+    let _window = launch(DIALOG_FIXTURE);
+    let owner_title = "Howl dialog owner fixture";
+    let owner = until("the fixture window opens", || {
+        unsafe { FindWindowW(None, &HSTRING::from(owner_title)) }.ok()
+    });
+    let mut scope = WindowScope::attach(owner, owner_title.into()).expect("attach");
+    let click = |scope: &mut WindowScope, name: &str| {
+        let element = until(name, || {
+            scope
+                .snapshot()
+                .elements
+                .into_iter()
+                .find(|element| element.role == Role::Button && element.name == name)
+        });
+        let action = Action {
+            target: element.reference,
+            operation: Operation::Invoke,
+        };
+        scope.before_action(&action, &element);
+        scope
+            .execute(&action, Route::BackgroundOnly)
+            .expect("dispatch InvokePattern");
+    };
+
+    click(&mut scope, "Open dialog");
+    until("the dialog opens", || {
+        (!howlpc::app::driver::window::dialogs_of(owner).is_empty()).then_some(())
+    });
+    assert_eq!(
+        scope.follow_dialog().as_deref(),
+        Some("Howl fixture dialog")
+    );
+    assert_ne!(scope.window(), owner);
+
+    click(&mut scope, "Close dialog");
+    until("the dialog closes", || {
+        howlpc::app::driver::window::dialogs_of(owner)
+            .is_empty()
+            .then_some(())
+    });
+    let snapshot = scope.snapshot();
+    assert_eq!(scope.window(), owner);
+    assert_eq!(scope.title().as_deref(), Some(owner_title));
+    assert!(
+        snapshot
+            .elements
+            .iter()
+            .any(|element| element.name == "Open dialog"),
+        "{snapshot:?}"
+    );
+}
+
+/// Ctrl+A in an editor changes only its selection, and Delete only its text: neither
+/// changes the window. The focused control's text state is how a planner key press is
+/// seen to work.
+#[test]
+fn a_text_controls_state_changes_with_its_selection() {
+    use windows::{
+        Win32::{
+            System::{
+                Com::{
+                    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+                },
+                Variant::VARIANT,
+            },
+            UI::{
+                Accessibility::{
+                    CUIAutomation8, IUIAutomation, IUIAutomationTextPattern, TreeScope_Descendants,
+                    UIA_NamePropertyId, UIA_TextPatternId,
+                },
+                WindowsAndMessaging::FindWindowW,
+            },
+        },
+        core::{BSTR, HSTRING},
+    };
+
+    let _session = one_session();
+    let _window = launch(DOCUMENT_FIXTURE);
+    let form = until("the fixture window opens", || {
+        unsafe { FindWindowW(None, &HSTRING::from("Howl document fixture")) }.ok()
+    });
+    let (mut reader, _events, _executor) = NativeUi::for_window(form).expect("attach");
+    let name = "Howl filled document";
+    let filled = until("the document is in the tree", || {
+        reader
+            .snapshot()
+            .elements
+            .into_iter()
+            .find(|element| element.name == name)
+    })
+    .reference;
+    let before = reader
+        .text_state(filled)
+        .expect("a text control has a state");
+    assert_eq!(
+        reader.text_state(filled),
+        Some(before),
+        "reading changes nothing"
+    );
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let automation: IUIAutomation =
+            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).expect("UIA");
+        let condition = automation
+            .CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from(BSTR::from(name)))
+            .expect("condition");
+        let document = automation
+            .ElementFromHandle(form)
+            .and_then(|root| root.FindFirst(TreeScope_Descendants, &condition))
+            .expect("the document");
+        document
+            .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+            .and_then(|text| text.DocumentRange())
+            .and_then(|range| range.Select())
+            .expect("select all of the document");
+    }
+    assert_ne!(
+        reader.text_state(filled),
+        Some(before),
+        "selecting all of the text is a change"
+    );
+}

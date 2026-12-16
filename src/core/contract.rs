@@ -77,6 +77,11 @@ pub trait Scope: UiReader + UiEvents {
         false
     }
 
+    /// What identifies the scope's window (its window handle), when it has one.
+    fn window_id(&mut self) -> Option<u64> {
+        None
+    }
+
     /// When the last action opened a dialog, make it the scope and return its title.
     fn follow_dialog(&mut self) -> Option<String> {
         None

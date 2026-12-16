@@ -1,6 +1,7 @@
 use howlpc::{
     commands,
     core::contract::StepOutcome,
+    llm::server::IDLE_UNLOAD,
     overlay::contract::WolfState,
     skills::session::Journal,
     uia::contract::{Bounds, Snapshot, TreeQuality},
@@ -12,7 +13,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, Receiver, Sender, TryRecvError},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
     },
     thread,
     time::{Duration, Instant},
@@ -22,8 +23,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 
 use crate::{
+    activity_log::Entry,
     live::{self, TargetWindow},
     planner::{self, Question},
+    push_to_talk::IdleVoice,
     safety_controls::{GuardedPresenter, PREVIEW_DWELL, TaskControls},
     shell::{ConfirmationDetail, PendingClarification, Presenter, Preview, StepResult},
     skills::{self, Recorder},
@@ -31,6 +34,7 @@ use crate::{
 };
 
 const STOP_POLL: Duration = Duration::from_millis(15);
+const LOADING_VOICE: &str = "Loading voice...";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum HoldMode {
@@ -322,16 +326,27 @@ fn work(
     stopped_through: &AtomicU64,
     controls: &TaskControls,
 ) {
-    let mut voice = None;
+    let mut voice = IdleVoice::new(IDLE_UNLOAD);
     let mut journal = Journal::default();
     let mut tasks = planner::Tasks::default();
-    while let Ok(message) = requests.recv() {
+    loop {
+        let message = match voice.wait(Instant::now()) {
+            Some(left) => match requests.recv_timeout(left) {
+                Ok(message) => message,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            },
+            None => match requests.recv() {
+                Ok(message) => message,
+                Err(_) => break,
+            },
+        };
         if stopping.load(Ordering::Relaxed) {
             break;
         }
         let request = match message {
             WorkerMessage::Unload(done) => {
-                voice = None;
+                voice.unload();
                 let _ = done.send(());
                 continue;
             }
@@ -357,6 +372,7 @@ fn work(
         let post_skill = |kind| {
             let _ = post(kind);
         };
+        let status = |text: &str| post_skill(UpdateKind::Wolf(WolfState::Working, text.to_owned()));
         let finished = match request.job {
             Job::Typed(text) => {
                 match skills::handle(&text, &mut journal, &mut presenter, &post_skill, &stopped) {
@@ -374,9 +390,13 @@ fn work(
                                 &mut ask,
                                 &log,
                                 &stopped,
+                                &status,
                             );
                             if tasks.planned() {
                                 journal.note_planned(Instant::now());
+                            }
+                            if let Some(note) = tasks.take_note() {
+                                controls.log.record(Entry::note(&note));
                             }
                             Finished::from_task(target, result, question)
                         }
@@ -399,20 +419,21 @@ fn work(
                 skills::replay_by_name(&name, &mut journal, &mut presenter, &post_skill, &stopped)
             }
             Job::Listen(hold_mode) => {
-                let voice = match &mut voice {
-                    Some(voice) => voice,
-                    slot @ None => match load() {
-                        Ok(voice) => slot.insert(voice),
-                        Err(detail) => {
-                            if !post(UpdateKind::Finished(Box::new(Finished {
-                                voice_unavailable: true,
-                                ..Finished::without_action(target, detail)
-                            }))) {
-                                break;
-                            }
-                            continue;
+                let loaded = voice.get_or_load(Instant::now(), || {
+                    status(LOADING_VOICE);
+                    load()
+                });
+                let listener = match loaded {
+                    Ok(listener) => listener,
+                    Err(detail) => {
+                        if !post(UpdateKind::Finished(Box::new(Finished {
+                            voice_unavailable: true,
+                            ..Finished::without_action(target, detail)
+                        }))) {
+                            break;
                         }
-                    },
+                        continue;
+                    }
                 };
                 let held = || {
                     !stopped()
@@ -421,7 +442,7 @@ fn work(
                             HoldMode::Button => !release_button.load(Ordering::Relaxed),
                         }
                 };
-                let heard = voice.listen_while_held(
+                let heard = listener.listen_while_held(
                     held,
                     || {
                         let _ = post(UpdateKind::CaptureStarted);
@@ -430,6 +451,7 @@ fn work(
                         let _ = post(UpdateKind::Released);
                     },
                 );
+                voice.listened(Instant::now());
                 match heard {
                     _ if stopped() => Finished {
                         outcome: Some(StepOutcome::Stopped),
@@ -456,9 +478,13 @@ fn work(
                                     &mut ask,
                                     &log,
                                     &stopped,
+                                    &status,
                                 );
                                 if tasks.planned() {
                                     journal.note_planned(Instant::now());
+                                }
+                                if let Some(note) = tasks.take_note() {
+                                    controls.log.record(Entry::note(&note));
                                 }
                                 Finished::from_task(target, result, question)
                             }

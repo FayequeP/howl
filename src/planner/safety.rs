@@ -482,6 +482,7 @@ mod tests {
         let snapshot = Snapshot {
             version: 1,
             window: window.into(),
+            window_id: None,
             controls: row.into_iter().cloned().collect(),
             focus: row.map(|row| row.id),
         };
@@ -887,6 +888,7 @@ mod tests {
         let snapshot = Snapshot {
             version: 1,
             window: "Inbox - Mail".into(),
+            window_id: None,
             controls: vec![
                 control("Send"),
                 Control {
