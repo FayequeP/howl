@@ -1113,6 +1113,33 @@ fn a_plain_confirmation_on_a_standard_dialog_asks_like_enter_does() {
 }
 
 #[test]
+fn a_replayed_click_that_leaves_unsaved_work_behind_asks_like_a_delete() {
+    let prompt = window("Notepad", "notepad.exe");
+    for name in [
+        "Don't Save",
+        "Don\u{2BC}t Save",
+        "Close w/o saving",
+        "Close w/o Saving Changes",
+        "Close and lose changes",
+    ] {
+        for window in [Some(&prompt), Some(&notepad()), None] {
+            assert_eq!(
+                classify_control(name, &Operation::Invoke, window),
+                Impact::Delete,
+                "{name}"
+            );
+        }
+    }
+    for name in ["Save", "Save as", "Save all", "Cancel", "Close"] {
+        assert_eq!(
+            classify_control(name, &Operation::Invoke, Some(&notepad())),
+            Impact::Routine,
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn keys_are_classed_the_same_whatever_their_spelling() {
     for (same, window) in [
         (["Shift+Delete", "Delete+Shift", "del+SHIFT"], notepad()),

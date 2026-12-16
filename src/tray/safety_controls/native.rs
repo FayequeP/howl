@@ -229,6 +229,15 @@ impl SafetyControls {
         }
     }
 
+    /// Where the Stop bar is on screen while it shows, so a menu can open clear of it.
+    pub fn bar_rect(&self) -> Option<RECT> {
+        let bar = self.bar.as_ref().filter(|_| self.shown.is_some())?;
+        let mut rect = RECT::default();
+        unsafe { GetWindowRect(bar.window, &mut rect) }
+            .ok()
+            .map(|()| rect)
+    }
+
     /// The command is being stopped: let go of anything Zipline still holds.
     pub fn stopping(&mut self) {
         release_held();

@@ -637,6 +637,32 @@ mod tests {
     }
 
     #[test]
+    fn the_planner_asks_before_leaving_unsaved_work_behind() {
+        let click = act(Op::Click { control: 7 });
+        for name in [
+            "Don't Save",
+            "Don\u{2BC}t Save",
+            "Close w/o saving",
+            "Close w/o Saving Changes",
+            "Close and lose changes",
+            "Discard",
+        ] {
+            assert_eq!(
+                judge(&click, Some(&control(name))),
+                Impact::Delete,
+                "{name}"
+            );
+        }
+        for name in ["Save", "Save as", "Save all", "Cancel", "Close"] {
+            assert_eq!(
+                judge(&click, Some(&control(name))),
+                Impact::Routine,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn the_planner_is_never_less_strict_than_the_product_classifier() {
         let click = act(Op::Click { control: 7 });
         for (name, impact) in [

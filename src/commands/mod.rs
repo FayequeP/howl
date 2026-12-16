@@ -499,6 +499,14 @@ pub(crate) fn named_impact(name: &str) -> Impact {
                 "get rid of",
                 "replace the file",
                 "replace the files",
+                "don t save",
+                "dont save",
+                "do not save",
+                "without saving",
+                "lose changes",
+                "lose your changes",
+                "lose all changes",
+                "lose unsaved",
             ],
         ),
         (
@@ -538,9 +546,11 @@ pub(crate) fn named_impact(name: &str) -> Impact {
         ),
     ];
     const WHOLE_NAMES: &[(Impact, &[&str])] = &[(Impact::Install, &["get"])];
+    // Modifier-letter apostrophes, as in "Donʼt", count as letters to Rust.
+    const APOSTROPHES: &[char] = &['\u{2B9}', '\u{2BB}', '\u{2BC}', '\u{2BD}'];
     let name = normalize_name(name);
     let words: Vec<&str> = name
-        .split(|c: char| !c.is_alphanumeric())
+        .split(|c: char| !c.is_alphanumeric() || APOSTROPHES.contains(&c))
         .filter(|word| !word.is_empty())
         .collect();
     let joined = words.join(" ");
@@ -550,7 +560,7 @@ pub(crate) fn named_impact(name: &str) -> Impact {
     {
         return impact;
     }
-    let phrase = format!(" {joined} ");
+    let phrase = format!(" {joined} ").replace(" w o ", " without ");
     for (impact, keywords) in RULES {
         if keywords
             .iter()

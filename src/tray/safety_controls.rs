@@ -139,11 +139,12 @@ impl PauseLatch {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Dispatch {
     Running(Instant),
-    Ended(Instant),
+    /// The step ended; the window stays open until this instant.
+    Settling(Instant),
 }
 
 /// The time from an approved action's dispatch to the end of its step, plus
-/// [`DISPATCH_SETTLE`]. UI Automation providers may carry out Zipline's action with
+/// [`DISPATCH_SETTLE`], and never past [`DISPATCH_LIMIT`] after dispatch. UI Automation providers may carry out Zipline's action with
 /// input of their own: the classic Win32 menu proxy invokes a menu item by sending
 /// keys and clicks without Zipline's tag. Inside this window such injected input is the
 /// action's, not the user's. Hardware input always counts as the user's.
@@ -158,7 +159,8 @@ impl DispatchWindow {
     pub fn end(&self, at: Instant) {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(Dispatch::Running(began)) = *state {
-            *state = Some(Dispatch::Ended(at.min(began + DISPATCH_LIMIT)));
+            let open_until = (at + DISPATCH_SETTLE).min(began + DISPATCH_LIMIT);
+            *state = Some(Dispatch::Settling(open_until));
         }
     }
 
@@ -169,8 +171,8 @@ impl DispatchWindow {
 
     pub fn covers(&self, at: Instant) -> bool {
         match *self.0.lock().unwrap_or_else(PoisonError::into_inner) {
-            Some(Dispatch::Running(began)) => at.saturating_duration_since(began) < DISPATCH_LIMIT,
-            Some(Dispatch::Ended(ended)) => at.saturating_duration_since(ended) < DISPATCH_SETTLE,
+            Some(Dispatch::Running(began)) => at < began + DISPATCH_LIMIT,
+            Some(Dispatch::Settling(open_until)) => at < open_until,
             None => false,
         }
     }
@@ -565,6 +567,21 @@ mod tests {
         assert!(
             !ours(false, true, at + Duration::from_secs(9)),
             "a step end without a dispatch opens nothing"
+        );
+        window.begin(at);
+        window.end(at + DISPATCH_LIMIT + DISPATCH_SETTLE);
+        for late in [DISPATCH_LIMIT, DISPATCH_LIMIT + DISPATCH_SETTLE / 2] {
+            assert!(
+                !ours(false, true, at + late),
+                "a late step end does not reopen the window"
+            );
+        }
+        window.begin(at);
+        window.end(at + DISPATCH_LIMIT - DISPATCH_SETTLE / 2);
+        assert!(ours(false, true, at + DISPATCH_LIMIT - DISPATCH_SETTLE / 4));
+        assert!(
+            !ours(false, true, at + DISPATCH_LIMIT),
+            "settling never runs past the limit"
         );
         window.begin(at);
         window.clear();
