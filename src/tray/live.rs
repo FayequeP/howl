@@ -419,6 +419,14 @@ $form.Add_Shown($report)
     }
 
     impl Presenter for Watcher<'_> {
+        fn stopped(&self) -> bool {
+            false
+        }
+
+        fn paused(&self) -> bool {
+            false
+        }
+
         fn about_to_act(&mut self, preview: &Preview) -> bool {
             self.shown.push((preview.clone(), self.form.title()));
             !self.stop

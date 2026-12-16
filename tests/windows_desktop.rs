@@ -25,8 +25,8 @@ use zipline::{
             process_stem,
         },
         gesture::{
-            Click, Effect, Gesture, GestureError, GestureReport, GestureStop, Guard, MenuSource,
-            Method,
+            Click, Effect, Gesture, GestureError, GestureOperator, GestureReport, GestureStop,
+            Guard, MenuSource, Method,
         },
     },
     safety::{FixedPolicy, contract::Impact},
@@ -673,7 +673,11 @@ impl GestureFixture {
     ) -> (Result<GestureReport, GestureStop>, Vec<String>) {
         let snapshot = self.snapshot();
         let gesture = gesture(&snapshot);
-        let mut asked = Vec::new();
+        let mut operator = Asker {
+            approve,
+            asked: Vec::new(),
+            stop,
+        };
         let result = zipline::actions::gesture::run(
             &mut self.executor,
             &snapshot,
@@ -681,13 +685,10 @@ impl GestureFixture {
             Guard {
                 gate: &FixedPolicy,
                 require_confirmation: false,
-                confirm: &mut |impact, what: &str| {
-                    asked.push(format!("{impact:?}: {what}"));
-                    approve
-                },
-                stop,
+                operator: &mut operator,
             },
         );
+        let asked = operator.asked;
         println!("  {gesture:?}\n    -> {result:?} asked {asked:?}");
         (result, asked)
     }
@@ -709,6 +710,29 @@ impl Drop for GestureFixture {
             },
         };
         unsafe { SendInput(&[still], size_of::<INPUT>() as i32) };
+    }
+}
+
+struct Asker<'a> {
+    approve: bool,
+    asked: Vec<String>,
+    stop: &'a dyn Fn() -> bool,
+}
+
+impl GestureOperator for Asker<'_> {
+    fn confirm(
+        &mut self,
+        _target: &zipline::uia::contract::Element,
+        impact: Impact,
+        what: &str,
+        _bounds: Option<zipline::uia::contract::Bounds>,
+    ) -> bool {
+        self.asked.push(format!("{impact:?}: {what}"));
+        self.approve
+    }
+
+    fn stopped(&self) -> bool {
+        (self.stop)()
     }
 }
 
@@ -871,15 +895,12 @@ fn double_click_and_drag_take_effect_and_hold_nothing() {
 #[ignore = "requires an interactive Windows desktop"]
 fn a_drag_stopped_midway_releases_the_mouse_button() {
     let mut fixture = GestureFixture::launch();
-    let checks = std::cell::Cell::new(0);
     let held_when_stopped = std::cell::Cell::new(false);
     let stop = || {
-        checks.set(checks.get() + 1);
-        let stop = checks.get() > 12;
-        if stop && checks.get() == 13 {
-            held_when_stopped.set(!left_button_up());
+        if !left_button_up() {
+            held_when_stopped.set(true);
         }
-        stop
+        held_when_stopped.get()
     };
     let (result, _) = fixture.run(
         |s| Gesture::Drag {
@@ -1026,6 +1047,11 @@ fn paste_from_a_menu_is_refused_into_a_wpf_password_box_behind_another_window() 
         menu: MenuSource::Opener(named(&snapshot, "Edit")),
         item: "Paste".into(),
     };
+    let mut operator = Asker {
+        approve: true,
+        asked: Vec::new(),
+        stop: &|| false,
+    };
     let result = zipline::actions::gesture::run(
         &mut executor,
         &snapshot,
@@ -1033,8 +1059,7 @@ fn paste_from_a_menu_is_refused_into_a_wpf_password_box_behind_another_window() 
         Guard {
             gate: &FixedPolicy,
             require_confirmation: false,
-            confirm: &mut |_, _: &str| true,
-            stop: &|| false,
+            operator: &mut operator,
         },
     );
     println!("  {gesture:?}\n    -> {result:?}");

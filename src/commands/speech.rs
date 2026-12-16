@@ -6,7 +6,10 @@ use super::{
     strip_target, target_words, unquote,
 };
 use crate::{
-    actions::contract::Operation,
+    actions::{
+        contract::Operation,
+        gesture::{Gesture, MenuSource},
+    },
     uia::contract::{Element, Role, Snapshot, TreeQuality},
 };
 
@@ -274,11 +277,62 @@ pub(crate) fn next_desktop_clause<'a>(
     split_clause(transcript, snapshot, true)
 }
 
+/// The first clause and the rest. "right-click X and choose Y" stays one clause: it is
+/// one gesture, and split in two, "choose Y" would click a window control named Y.
 fn split_clause<'a>(
     transcript: &'a str,
     snapshot: &Snapshot,
     explorer: bool,
 ) -> (&'a str, &'a str) {
+    let transcript = transcript.trim();
+    let (clause, tail) = split_words(transcript, snapshot, explorer);
+    if tail.is_empty() || !starts_right_click(clause) {
+        return (clause, tail);
+    }
+    let (next, rest) = split_words(tail, snapshot, explorer);
+    if !starts_choice(next) {
+        return (clause, tail);
+    }
+    let end = transcript.len() - tail.len()
+        + (next.as_ptr() as usize - tail.as_ptr() as usize)
+        + next.len();
+    let Some(whole) = transcript.get(..end) else {
+        return (clause, tail);
+    };
+    match super::gestures::resolve_gesture(whole, snapshot) {
+        super::gestures::GestureResolution::Gesture(proposal)
+            if matches!(
+                proposal.gesture,
+                Gesture::Choose {
+                    menu: MenuSource::ContextOf(_),
+                    ..
+                }
+            ) =>
+        {
+            (whole, rest)
+        }
+        // The gesture wording matched the whole instruction more than one way: it stops
+        // there with the question rather than being split into a click on a control.
+        super::gestures::GestureResolution::Ambiguous(_) => (whole, rest),
+        _ => (clause, tail),
+    }
+}
+
+fn starts_right_click(clause: &str) -> bool {
+    let lower = super::trim_command(clause).to_ascii_lowercase();
+    ["right-click ", "right click ", "rightclick "]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+}
+
+fn starts_choice(clause: &str) -> bool {
+    let lower = super::trim_command(clause).to_ascii_lowercase();
+    ["choose ", "select ", "pick "]
+        .iter()
+        .any(|verb| lower.starts_with(verb))
+}
+
+fn split_words<'a>(transcript: &'a str, snapshot: &Snapshot, explorer: bool) -> (&'a str, &'a str) {
     let transcript = transcript.trim();
     let payload = spoken_verb(clean_start(transcript))
         .is_some_and(|(verb, _)| is_payload(&verb) || (explorer && is_explorer_verb(&verb)));

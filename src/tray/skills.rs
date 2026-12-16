@@ -329,6 +329,14 @@ impl<'a> Recorder<'a> {
 }
 
 impl Presenter for Recorder<'_> {
+    fn stopped(&self) -> bool {
+        self.inner.stopped()
+    }
+
+    fn paused(&self) -> bool {
+        self.inner.paused()
+    }
+
     fn about_to_act(&mut self, preview: &Preview) -> bool {
         self.window = NativeDesktop::new()
             .windows()
@@ -420,5 +428,182 @@ mod tests {
         );
         assert_eq!(menu_choice(MENU_FIRST + 4, &names), None);
         assert_eq!(menu_choice(MENU_FIRST - 1, &names), None);
+    }
+
+    use crate::shell::execute_command_in_window;
+    use std::{cell::Cell, time::Duration};
+    use zipline::{
+        actions::{
+            contract::{Action, ActionError, Receipt, Route},
+            gesture::{FixtureGestures, FixtureStep, GestureExecutor, MenuSource},
+        },
+        safety::contract::Impact,
+        skills::session::Journal,
+        uia::{
+            FixtureUi,
+            contract::{
+                Element, ElementRef, Role, Snapshot, TreeQuality, UiEvent, UiEvents, UiReader,
+            },
+        },
+    };
+
+    /// A window whose gestures run in memory: File opens a menu with Delete in it.
+    struct Desk {
+        ui: FixtureUi,
+        gestures: FixtureGestures,
+    }
+
+    impl Desk {
+        fn new() -> Self {
+            let reference = |id| ElementRef { snapshot: 7, id };
+            let snapshot = Snapshot {
+                version: 7,
+                quality: TreeQuality::Usable,
+                elements: ["File", "Report", "Archive"]
+                    .iter()
+                    .enumerate()
+                    .map(|(id, name)| Element {
+                        reference: reference(id as u64),
+                        role: Role::Other,
+                        name: (*name).into(),
+                    })
+                    .collect(),
+            };
+            Self {
+                ui: FixtureUi::new(snapshot.clone(), []),
+                gestures: FixtureGestures::new(
+                    snapshot,
+                    vec![(
+                        MenuSource::Opener(reference(0)),
+                        vec!["Save as".into(), "Delete".into()],
+                    )],
+                ),
+            }
+        }
+    }
+
+    impl UiReader for Desk {
+        fn snapshot(&mut self) -> Snapshot {
+            self.ui.snapshot()
+        }
+    }
+
+    impl UiEvents for Desk {
+        fn discard_pending(&mut self) {
+            self.ui.discard_pending();
+        }
+
+        fn next_event(&mut self, timeout: Duration) -> Option<UiEvent> {
+            self.ui.next_event(timeout)
+        }
+    }
+
+    impl Scope for Desk {
+        fn execute(&mut self, _action: &Action, _route: Route) -> Result<Receipt, ActionError> {
+            Err(ActionError::Unavailable)
+        }
+
+        fn is_simulated(&self) -> bool {
+            true
+        }
+
+        fn gestures(&mut self) -> Option<&mut dyn GestureExecutor> {
+            Some(&mut self.gestures)
+        }
+    }
+
+    /// The live presenter's controls: the stop key goes down once `stop_after` outlines
+    /// were shown, and the pause can be held from the start.
+    struct Controls {
+        outlines: Cell<usize>,
+        stop_after: Option<usize>,
+        paused: bool,
+    }
+
+    impl Presenter for Controls {
+        fn about_to_act(&mut self, _preview: &Preview) -> bool {
+            self.outlines.set(self.outlines.get() + 1);
+            true
+        }
+
+        fn stopped(&self) -> bool {
+            self.stop_after
+                .is_some_and(|after| self.outlines.get() >= after)
+        }
+
+        fn paused(&self) -> bool {
+            self.paused
+        }
+    }
+
+    fn through_recorder(desk: &mut Desk, controls: &mut Controls, command: &str) -> StepOutcome {
+        let mut journal = Journal::default();
+        let mut recorder = Recorder::new(controls, &mut journal);
+        execute_command_in_window(
+            desk,
+            &mut recorder,
+            command,
+            false,
+            None,
+            None,
+            None,
+            Duration::from_millis(50),
+        )
+        .outcome
+    }
+
+    #[test]
+    fn the_recorder_passes_the_stop_key_and_the_pause_through() {
+        let mut journal = Journal::default();
+        let mut controls = Controls {
+            outlines: Cell::new(1),
+            stop_after: Some(1),
+            paused: true,
+        };
+        let recorder = Recorder::new(&mut controls, &mut journal);
+        assert!(recorder.stopped());
+        assert!(recorder.paused());
+    }
+
+    #[test]
+    fn a_pause_cancels_a_drag_run_through_the_recorder() {
+        let mut desk = Desk::new();
+        let mut controls = Controls {
+            outlines: Cell::new(0),
+            stop_after: None,
+            paused: true,
+        };
+        let outcome = through_recorder(&mut desk, &mut controls, "drag Report to Archive");
+        assert_eq!(outcome, StepOutcome::Stopped);
+        assert!(
+            !desk
+                .gestures
+                .log
+                .iter()
+                .any(|step| matches!(step, FixtureStep::Dragged(..))),
+            "nothing was dropped"
+        );
+    }
+
+    #[test]
+    fn a_stop_after_the_menu_opener_is_outlined_reaches_the_gesture_through_the_recorder() {
+        let mut desk = Desk::new();
+        let mut controls = Controls {
+            outlines: Cell::new(0),
+            stop_after: Some(1),
+            paused: false,
+        };
+        let outcome =
+            through_recorder(&mut desk, &mut controls, "choose Delete from the File menu");
+        assert_eq!(outcome, StepOutcome::Stopped);
+        assert_ne!(outcome, StepOutcome::NeedsConfirmation(Impact::Delete));
+        assert!(
+            !desk
+                .gestures
+                .log
+                .iter()
+                .any(|step| matches!(step, FixtureStep::Chose(_))),
+            "nothing was chosen"
+        );
     }
 }

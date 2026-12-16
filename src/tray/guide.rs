@@ -353,6 +353,14 @@ mod tests {
     struct Shown(Vec<Preview>);
 
     impl Presenter for Shown {
+        fn stopped(&self) -> bool {
+            false
+        }
+
+        fn paused(&self) -> bool {
+            false
+        }
+
         fn about_to_act(&mut self, preview: &Preview) -> bool {
             self.0.push(preview.clone());
             true

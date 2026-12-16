@@ -159,7 +159,10 @@ retried: `GestureReport::verification` is then `Unknown` (not confirmed).
   inside it with no action of its own (no Invoke, Toggle, SelectionItem,
   ExpandCollapse or Value) counts as the element, as a list item's text does; a
   control inside it with an action does not.
-- The grammar wording is in `commands::gestures`.
+- The grammar wording is in `commands::gestures`. The instruction loop
+  (`core::contract::Step::command`, and the CLI's resolver) tries it before the
+  grammar, and runs a gesture through `gesture::run` with the loop's operator: its
+  outline, questions and stop key, and the scope's `Scope::gestures` executor.
 
 ## Password fields
 
@@ -175,7 +178,6 @@ retried: `GestureReport::verification` is then `Unknown` (not confirmed).
 
 ## Not covered yet
 
-Submenus, drags between windows, and dispatch of gestures from the session and tray
-(they resolve through `commands::gestures::resolve_gesture`) are not covered yet. Opening a Start-menu
+Submenus and drags between windows are not covered yet. Opening a Start-menu
 app by display name ("Calculator", "Visual Studio Code") or passing arguments are not
 supported.

@@ -1,19 +1,22 @@
 pub mod contract;
 
 use crate::{
-    actions::contract::{Action, ActionError, Receipt, Route},
+    actions::{
+        contract::{Action, ActionError, Operation, Receipt, Route},
+        gesture::{self, Gesture, GestureError, GestureOperator, GestureStop, GestureWords, Guard},
+    },
     commands::speech::{SpeechResolver, next_clause},
     safety::{
         assess_resolved_target,
         contract::{Decision, Impact, Proposal},
     },
     skills::contract::{ReplayResolution, Skill, SkillReplayer, SkillStep},
-    uia::contract::{Bounds, ElementRef, Snapshot, UiEvent, UiEvents, UiReader},
+    uia::contract::{Bounds, Element, ElementRef, Snapshot, UiEvent, UiEvents, UiReader},
     verification::contract::Verification,
 };
 use contract::{
-    Engine, InstructionLoop, NoOperator, Planned, Report, Resolved, Scope, Settings, SkillOutcome,
-    SkillStop, SplitScope, Stage, Step, StepOutcome,
+    Engine, InstructionLoop, NoOperator, Operator, Planned, Report, Resolved, Scope, Settings,
+    SkillOutcome, SkillStop, SplitScope, Stage, Step, StepOutcome,
 };
 use std::time::{Duration, Instant};
 
@@ -151,6 +154,7 @@ impl InstructionLoop<'_> {
             before: snapshot,
             target: None,
             operation: None,
+            gesture: None,
             impact: None,
             bounds: None,
             approved: false,
@@ -166,6 +170,7 @@ impl InstructionLoop<'_> {
                 },
                 true,
             ),
+            Resolved::Gesture(gesture) => return self.run_gesture(report, gesture),
             Resolved::Ambiguous => {
                 report.outcome = StepOutcome::Ambiguous;
                 return report;
@@ -267,7 +272,7 @@ impl InstructionLoop<'_> {
 }
 
 fn planned<'a>(
-    target: &'a crate::uia::contract::Element,
+    target: &'a Element,
     proposal: &'a Proposal,
     bounds: Option<Bounds>,
     approved: bool,
@@ -275,9 +280,198 @@ fn planned<'a>(
     Planned {
         target,
         operation: &proposal.action.operation,
+        gesture: None,
+        words: None,
         impact: proposal.impact,
         bounds,
         approved,
+    }
+}
+
+/// Each control a gesture touches is checked as a click on it.
+const CLICK: Operation = Operation::Invoke;
+
+/// Hands the gesture runner's questions, outlines and stop checks to the loop's
+/// operator, and records what was asked in the report.
+struct GestureSide<'a, 'b> {
+    operator: &'a mut dyn Operator,
+    gesture: &'a Gesture,
+    words: GestureWords,
+    report: &'b mut Report,
+    /// Where the menu's opener is. A question about a menu item is answered after the
+    /// menu closed, so it points at the opener rather than at where the item was.
+    opener_bounds: Option<Bounds>,
+}
+
+impl GestureOperator for GestureSide<'_, '_> {
+    fn confirm(
+        &mut self,
+        target: &Element,
+        impact: Impact,
+        _what: &str,
+        bounds: Option<Bounds>,
+    ) -> bool {
+        self.operator
+            .stage(Stage::Checked(Decision::Confirm(impact)));
+        self.report.target = Some(target.clone());
+        self.report.impact = Some(impact);
+        let window_control = self
+            .report
+            .before
+            .elements
+            .iter()
+            .any(|element| element.reference == target.reference);
+        self.report.bounds = if window_control {
+            bounds
+        } else {
+            self.opener_bounds
+        };
+        let approved = self.operator.confirm(&Planned {
+            target,
+            operation: &CLICK,
+            gesture: Some(self.gesture),
+            words: Some(&self.words),
+            impact,
+            bounds,
+            approved: false,
+        });
+        self.report.approved |= approved;
+        approved
+    }
+
+    fn about_to_act(&mut self, target: &Element, _what: &str, bounds: Option<Bounds>) -> bool {
+        let approved = self.report.approved;
+        let shown = self.operator.about_to_act(&Planned {
+            target,
+            operation: &CLICK,
+            gesture: Some(self.gesture),
+            words: Some(&self.words),
+            impact: self.report.impact.unwrap_or(Impact::Routine),
+            bounds,
+            approved,
+        });
+        if shown {
+            self.operator.stage(Stage::Outlined);
+        }
+        shown
+    }
+
+    fn stopped(&self) -> bool {
+        self.operator.stopped()
+    }
+
+    fn paused(&self) -> bool {
+        self.operator.paused()
+    }
+}
+
+impl InstructionLoop<'_> {
+    /// Run a gesture: each control it touches is checked as a click (and asked about
+    /// when the policy says so), outlined, then acted on; the gesture's own effect check
+    /// verifies it, and a dialog it opened becomes the scope.
+    fn run_gesture(&mut self, mut report: Report, gesture: Gesture) -> Report {
+        self.operator.stage(Stage::Resolved);
+        report.gesture = Some(gesture.clone());
+        report.operation = Some(CLICK);
+        let first = gesture.touched()[0];
+        let Some(element) = report
+            .before
+            .elements
+            .iter()
+            .find(|element| element.reference == first)
+            .cloned()
+        else {
+            report.outcome = StepOutcome::ActionFailed(ActionError::StaleTarget);
+            return report;
+        };
+        report.target = Some(element.clone());
+        report.impact = Some(Impact::Routine);
+        let require_confirmation = self.settings.confirm_live && !self.scope.is_simulated();
+        self.scope.before_action(
+            &Action {
+                target: first,
+                operation: CLICK,
+            },
+            &element,
+        );
+        self.scope.discard_pending();
+        let snapshot = report.before.clone();
+        let opener_bounds = match &gesture {
+            Gesture::Choose { menu, .. } => self.scope.bounds(menu.target()),
+            _ => None,
+        };
+        let foreground = self.settings.route == Route::ForegroundAllowed;
+        let InstructionLoop {
+            scope,
+            safety,
+            operator,
+            ..
+        } = self;
+        let Some(executor) = scope.gestures() else {
+            report.outcome = StepOutcome::ActionFailed(ActionError::Unavailable);
+            return report;
+        };
+        executor.allow_foreground(foreground);
+        let result = {
+            let mut side = GestureSide {
+                operator: &mut **operator,
+                gesture: &gesture,
+                words: gesture.words(&snapshot),
+                report: &mut report,
+                opener_bounds,
+            };
+            gesture::run(
+                executor,
+                &snapshot,
+                &gesture,
+                Guard {
+                    gate: *safety,
+                    require_confirmation,
+                    operator: &mut side,
+                },
+            )
+        };
+        let target = report
+            .target
+            .as_ref()
+            .map_or(first, |target| target.reference);
+        report.outcome = match result {
+            Ok(done) => {
+                self.operator.stage(Stage::Acted);
+                let mut verification = done.verification();
+                report.bounds = self.scope.bounds(target).or(report.bounds);
+                if let Some(title) = self.scope.follow_dialog() {
+                    self.operator.stage(Stage::DialogFollowed);
+                    report.dialog = Some(title);
+                    verification = Verification::Verified;
+                }
+                self.operator.stage(Stage::Verified(verification));
+                StepOutcome::Completed(verification)
+            }
+            Err(stop) => {
+                report.bounds = report.bounds.or_else(|| self.scope.bounds(target));
+                match stop {
+                    GestureStop::Blocked => {
+                        self.operator.stage(Stage::Checked(Decision::Block));
+                        StepOutcome::Blocked
+                    }
+                    GestureStop::Declined(impact) => StepOutcome::NeedsConfirmation(impact),
+                    GestureStop::NoSuchItem { .. } => StepOutcome::Unmatched,
+                    GestureStop::AmbiguousItem => StepOutcome::Ambiguous,
+                    GestureStop::Failed(GestureError::Stopped) => StepOutcome::Stopped,
+                    GestureStop::Failed(GestureError::StaleTarget) => {
+                        StepOutcome::ActionFailed(ActionError::StaleTarget)
+                    }
+                    GestureStop::PasswordField(_)
+                    | GestureStop::Failed(
+                        GestureError::Unavailable
+                        | GestureError::TimedOut
+                        | GestureError::InputStuck,
+                    ) => StepOutcome::ActionFailed(ActionError::Unavailable),
+                }
+            }
+        };
+        report
     }
 }
 
@@ -288,6 +482,10 @@ impl UiReader for SplitScope<'_> {
 
     fn bounds(&mut self, element: ElementRef) -> Option<Bounds> {
         self.reader.bounds(element)
+    }
+
+    fn identity(&mut self, element: ElementRef) -> Option<Vec<i32>> {
+        self.reader.identity(element)
     }
 }
 

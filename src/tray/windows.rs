@@ -1021,7 +1021,7 @@ impl App {
         self.hide_hint_at = None;
         self.voice_hint_detail = None;
         self.render_voice_status();
-        if !self.send(Some(target), Job::Approved(confirmed)) {
+        if !self.send(Some(target), Job::Approved(Box::new(confirmed))) {
             self.finish_unstarted();
         }
     }
@@ -2186,6 +2186,12 @@ unsafe fn confirm(owner: HWND, window_title: &str, prompt: &ConfirmationDetail) 
 
 fn confirmation_question(window_title: &str, prompt: &ConfirmationDetail) -> Option<String> {
     let target = &prompt.target;
+    if let Some(approval) = &prompt.gesture {
+        return Some(format!(
+            "{} in “{window_title}”?\r\n\r\nThis asks about “{target}”. Safety category: {:?}. This will act on the live window.",
+            approval.words.sentence, prompt.impact
+        ));
+    }
     let action = match &prompt.operation {
         Operation::Invoke => format!("Activate “{target}”"),
         Operation::SetValue(text) if text.is_empty() => format!("Clear “{target}”"),
