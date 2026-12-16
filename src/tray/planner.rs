@@ -686,6 +686,19 @@ pub fn takes_over(
         && guide::parse(text).is_none()
 }
 
+/// Whether a new instruction goes straight to the planner, before the grammar runs any
+/// of it: when it chains clauses the grammar cannot all carry out on this window (see
+/// [`shell::grammar_falls_short`]). Running the clauses it can and stopping at the first
+/// it cannot would leave the task half done. An answer to a question, a pending
+/// clarification and a guide question stay with the grammar.
+pub fn plans_first(
+    scope: &mut dyn Scope,
+    text: &str,
+    pending: Option<&shell::PendingClarification>,
+) -> bool {
+    pending.is_none() && guide::parse(text).is_none() && shell::grammar_falls_short(scope, text)
+}
+
 /// Run `planned` until it is done or needs the user.
 pub fn run(
     planned: &mut PlanTask,
@@ -838,6 +851,8 @@ mod tests {
         clock: Option<u32>,
         /// Remove the first control after the first action.
         remove_first_after_action: bool,
+        /// Clicking the named control shows these, as opening a menu does.
+        menu: Option<(&'static str, &'static [(Role, &'static str)])>,
     }
 
     impl Window {
@@ -856,6 +871,7 @@ mod tests {
                 silent: false,
                 clock: None,
                 remove_first_after_action: false,
+                menu: None,
             }
         }
 
@@ -924,6 +940,19 @@ mod tests {
             self.log.borrow_mut().push(format!("{verb} {name}"));
             if std::mem::take(&mut self.remove_first_after_action) {
                 self.controls.remove(0);
+            }
+            if action.operation == Operation::Invoke
+                && let Some((opener, items)) = self.menu.filter(|(opener, _)| *opener == name)
+            {
+                let base = 9000 + self.controls.len() as i32;
+                self.controls.extend(
+                    items
+                        .iter()
+                        .enumerate()
+                        .map(|(index, (role, item))| (base + index as i32, *role, (*item).into())),
+                );
+                self.menu = None;
+                let _ = opener;
             }
             let expected = UiEvent {
                 source: action.target,
@@ -1109,6 +1138,125 @@ mod tests {
             .fold(ScriptedModel::new(&trace()), |model, lines| {
                 model.lines(lines)
             })
+    }
+
+    const NOTEPAD: &[(Role, &str)] = &[
+        (Role::Edit, "Text Editor"),
+        (Role::Other, "File"),
+        (Role::Other, "Edit"),
+        (Role::Other, "Format"),
+        (Role::Other, "View"),
+        (Role::Other, "Help"),
+    ];
+
+    /// The tray's path for a new instruction: the planner gets the whole sentence when
+    /// the grammar cannot carry every clause, and the grammar runs it otherwise.
+    fn tray_instruction(rig: &mut Rig, text: &str, model: &mut dyn Model) -> StepResult {
+        if plans_first(rig.desk.scope(), text, None) {
+            return rig.run(&mut task(text), model, true, usize::MAX).result;
+        }
+        let shown = Cell::new(0);
+        let mut presenter = Recorder {
+            previews: &mut rig.previews,
+            shown: &shown,
+            stop_after: usize::MAX,
+            focus: None,
+        };
+        shell::execute_command_in_window(
+            rig.desk.scope(),
+            &mut presenter,
+            text,
+            false,
+            None,
+            None,
+            None,
+            Duration::from_millis(50),
+        )
+    }
+
+    fn notepad_rig() -> Rig {
+        let mut rig = Rig::new();
+        let mut window = Window::new("Untitled - Notepad", NOTEPAD, &rig.log);
+        window.menu = Some((
+            "Format",
+            &[(Role::Other, "Word Wrap"), (Role::Other, "Font...")],
+        ));
+        rig.desk.windows[1] = window;
+        rig.desk.current = 1;
+        rig
+    }
+
+    #[test]
+    fn a_chain_the_grammar_cannot_finish_goes_to_the_planner_before_anything_types() {
+        let mut rig = notepad_rig();
+        let text = "type Hello from Howl, then click Word Wrap";
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"The note says Hello from Howl"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":1,"text":"Hello from Howl"}"#,
+                r#"{"step":2,"goal":"The Format menu is open"}"#,
+                r#"{"act":2,"step":2,"do":"click","control":4}"#,
+            ],
+            &[
+                r#"{"step":3,"goal":"Word Wrap is on"}"#,
+                r#"{"act":3,"step":3,"do":"click","control":7}"#,
+                r#"{"done":"Typed the text and turned on Word Wrap."}"#,
+            ],
+        ]);
+        let result = tray_instruction(&mut rig, text, &mut model);
+
+        assert_eq!(model.prompts.len(), 2, "the planner wrote the plan");
+        assert!(model.prompts[0].user.contains(text));
+        assert_eq!(
+            rig.actions(),
+            [
+                "type \"Hello from Howl\" into Text Editor",
+                "click Format",
+                "click Word Wrap",
+            ]
+        );
+        assert!(model.prompts[1].user.contains("7|other|Word Wrap||yes"));
+        assert_eq!(
+            rig.questions
+                .iter()
+                .map(|question| question.reason)
+                .collect::<Vec<_>>(),
+            ["This may delete something."],
+            "trusted safety still judges each step; \"Format\" reads as a delete word"
+        );
+        assert_eq!(
+            result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+        assert_eq!(
+            result.message,
+            "Done: Typed the text and turned on Word Wrap."
+        );
+    }
+
+    #[test]
+    fn a_chain_the_grammar_can_finish_runs_without_a_model() {
+        let mut rig = notepad_rig();
+        assert!(!plans_first(
+            rig.desk.scope(),
+            "type Hello from Howl, then open the Format menu and choose Font",
+            None
+        ));
+        let mut model = model(&[]);
+        let result = tray_instruction(
+            &mut rig,
+            "type Hello from Howl into Text Editor, then click View",
+            &mut model,
+        );
+        assert!(model.prompts.is_empty());
+        assert_eq!(
+            rig.actions(),
+            ["type \"Hello from Howl\" into Text Editor", "click View"]
+        );
+        assert_eq!(
+            result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
     }
 
     #[test]
@@ -1873,8 +2021,10 @@ mod tray {
 
     impl Tasks {
         /// Run a typed or spoken instruction. The fixed grammar runs it first, so a
-        /// single command always runs as itself. When the grammar finds nothing to do
-        /// and nothing ran, the planner takes over: `answer` continues the task whose
+        /// single command always runs as itself, unless it chains clauses the grammar
+        /// cannot all carry out: then the planner gets the whole sentence before
+        /// anything acts. When the grammar finds nothing to do and nothing ran, the
+        /// planner takes over: `answer` continues the task whose
         /// question the user is answering in this window; otherwise a new task starts.
         /// Returns the window the request ended in, its result, and whether the model
         /// asked a question.
@@ -1892,6 +2042,9 @@ mod tray {
         ) -> (TargetWindow, StepResult, bool) {
             self.planned = false;
             let waiting = self.asked.take(target.hwnd, answer, Instant::now());
+            if waiting.is_none() && live::plans_first(target, text, pending) {
+                return self.plan(target, task(text), None, presenter, ask, stopped);
+            }
             let (window, result) = live::run_on_window(target, text, spoken, pending, presenter);
             if !takes_over(text, &result, pending, stopped()) {
                 return (window, result, false);

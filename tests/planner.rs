@@ -182,8 +182,8 @@ fn a_correction_mid_task_changes_queued_steps_and_keeps_done_ones() {
     assert!(
         second.contains("Instruction 2 (later): Actually, use the other address: 5 New Street")
     );
-    assert!(second.contains("step 1 done: First name is Priya"));
-    assert!(second.contains("step 2 done: Last name is Sharma"));
+    assert!(second.contains("step 1 done (First name is \"Priya\"): First name is Priya"));
+    assert!(second.contains("step 2 done (Last name is \"Sharma\"): Last name is Sharma"));
     assert!(second.contains("step 3 queued (act 3 to play): Address is 12 Old Road"));
     assert_eq!(task.queue().act(3).unwrap().state, ActState::Dropped);
 }
@@ -791,7 +791,10 @@ fn each_prompt_carries_the_grammar_for_its_table() {
         grammar.contains(r#"control ::= "14" | "15" | "16" | "17" | "20" | "21""#),
         "{grammar}"
     );
-    assert!(grammar.starts_with("root    ::= (body nl)* (body | end | step nl end) nl?"));
+    assert!(grammar.starts_with("root ::= (cancel nl){0,3} (p0 | end) nl?\n"));
+    assert!(
+        grammar.contains(r#"p0 ::= "{\"step\":1,\"goal\":" text "}" nl "{\"act\":1,\"step\":1,"#)
+    );
 }
 
 #[test]

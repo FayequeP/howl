@@ -150,7 +150,9 @@ impl<'a> Step<'a> {
         })
     }
 
-    pub(super) fn resolve(&mut self, snapshot: &Snapshot) -> Resolved {
+    /// What the step would act on in `snapshot`. The loop calls it before each run; a
+    /// caller may call it to judge a step before anything acts.
+    pub fn resolve(&mut self, snapshot: &Snapshot) -> Resolved {
         (self.resolve)(snapshot)
     }
 }

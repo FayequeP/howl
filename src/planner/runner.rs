@@ -1,5 +1,5 @@
 use super::{
-    action::{ActId, StepId},
+    action::{ActId, ControlId, Op, StepId},
     boundary::{
         Approval, Approver, Boundaries, Clock, Evidence, Execution, Executor, Inbox, ModelError,
         Observer, Snapshot,
@@ -131,6 +131,8 @@ pub struct Task {
     hold: bool,
     /// A model reply is being read, so more steps may still be added.
     writing: bool,
+    /// The control ids of the table the last prompt showed.
+    shown: Option<Vec<ControlId>>,
 }
 
 impl Task {
@@ -148,6 +150,7 @@ impl Task {
             started: None,
             hold: false,
             writing: false,
+            shown: None,
         }
     }
 
@@ -215,13 +218,36 @@ impl Task {
             }
             let table = hands.observer.snapshot();
             let plan = self.queue.summary();
+            let ids: Vec<ControlId> = table.controls.iter().map(|control| control.id).collect();
+            let new_controls: Vec<ControlId> = match &self.shown {
+                Some(shown) => ids
+                    .iter()
+                    .copied()
+                    .filter(|id| !shown.contains(id))
+                    .collect(),
+                None => Vec::new(),
+            };
+            self.shown = Some(ids);
+            let held = match self.queue.next() {
+                Next::Held(step) => Some(step),
+                _ => None,
+            };
+            let retry_without_keys = held
+                .and_then(|step| self.queue.step(step)?.acts.last().copied())
+                .and_then(|act| self.queue.act(act))
+                .is_some_and(|act| {
+                    act.state == ActState::Unverified && matches!(act.action.op, Op::Press { .. })
+                });
             let prompt = prompt::build(&TurnInput {
                 instructions: &self.instructions,
                 snapshot: &table,
+                new_controls: &new_controls,
                 plan: &plan,
                 feedback: self.feedback.as_deref(),
                 next_step: self.queue.next_step_id(),
                 next_act: self.queue.next_act_id(),
+                held,
+                retry_without_keys,
             });
             self.feedback = None;
             self.turns += 1;

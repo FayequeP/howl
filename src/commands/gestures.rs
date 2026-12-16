@@ -8,7 +8,8 @@
 //!   `open the context menu of|for|on <name>`
 //! - `choose|select|pick|click <item> from|in|on the <name> menu|list|drop-down|box`,
 //!   `choose <item> from <name>`, `choose <item> from the context menu of <name>`, and
-//!   `right-click <name> and choose <item>`
+//!   `right-click <name> and choose <item>`, and
+//!   `open the <name> menu and choose|select|pick <item>`
 //!
 //! Window controls match as elsewhere in the grammar (exactly first, then by whole
 //! words when unambiguous). A menu item is not on screen until its menu opens, so its
@@ -68,6 +69,15 @@ const CONTEXT_MENU: &[&str] = &[
     "the right-click menu for ",
 ];
 const CHOOSE_VERBS: &[&str] = &["choose", "select", "pick"];
+/// "open the File menu and choose Save as" is one menu choice, as "choose Save as from
+/// the File menu" is.
+const CHOOSE_AFTER_OPEN: &[&str] = &[
+    " and choose ",
+    " and select ",
+    " and pick ",
+    " then choose ",
+    " and then choose ",
+];
 
 /// The words gesture commands use beyond the main grammar's, for speech vocabularies.
 pub const GESTURE_WORDS: &[&str] = &[
@@ -125,6 +135,19 @@ pub fn resolve_gesture(command: &str, snapshot: &Snapshot) -> GestureResolution 
         );
     }
     if let Some(rest) = after(&["open "]) {
+        let chosen: Vec<_> = splits(rest, CHOOSE_AFTER_OPEN)
+            .into_iter()
+            .filter_map(|(menu, item)| {
+                if let Some(target) = context_target(menu) {
+                    Some(choose(targets, Opener::Context(target), item))
+                } else {
+                    menu_name(menu, true).map(|name| choose(targets, Opener::Named(name), item))
+                }
+            })
+            .collect();
+        if !chosen.is_empty() {
+            return one_of(chosen);
+        }
         if let Some(target) = context_target(rest) {
             return opener(targets, Opener::Context(target));
         }

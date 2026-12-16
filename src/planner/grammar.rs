@@ -1,4 +1,8 @@
-use super::boundary::Snapshot;
+use super::{
+    action::{ActId, StepId},
+    boundary::Snapshot,
+};
+use std::fmt::Write;
 
 /// GBNF for llama.cpp that forces the structure and key order of a reply.
 /// The parser still checks ranges, lengths and ids. Kept identical to the
@@ -43,4 +47,354 @@ pub fn for_table(snapshot: &Snapshot) -> String {
         "control ::= id",
         &format!("control ::= {}", ids.join(" | ")),
     )
+}
+
+/// Rules of [`GRAMMAR`] that a turn's grammar keeps: the actions, the end records and
+/// the terminals. The turn's grammar writes its own `root`.
+const KEPT: &[&str] = &[
+    "nl", "click", "type", "toggle", "select", "press", "scroll", "open", "confirm", "cancel",
+    "ask", "done", "control", "id", "lines", "keys", "text", "char",
+];
+
+/// Steps one reply may add, at most.
+pub const STEPS_PER_REPLY: u32 = 8;
+
+/// Where one turn's reply starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Turn {
+    pub next_step: StepId,
+    pub next_act: ActId,
+    /// The first step that failed, was not confirmed or was declined.
+    pub held: Option<StepId>,
+    /// The held step's last action was a key press that showed no change, so its
+    /// retry must be something other than a key press.
+    pub retry_without_keys: bool,
+}
+
+/// The grammar for one turn, for a model that can constrain its output. It is stricter
+/// than [`GRAMMAR`], which stays the format every reply must fit:
+///
+/// - Step and act ids are the next ones, in order, so none is reused or skipped.
+/// - Each step has one action, right after its step line.
+/// - Only typing may be followed by another step. A click, toggle, select, key press,
+///   scroll or app opening can change the screen, so it ends the reply and the next
+///   turn shows the new controls. At most [`STEPS_PER_REPLY`] steps fit in a reply, so
+///   a model that repeats itself stops and sees the screen.
+/// - When a step holds the plan, the reply starts by retrying that step with one
+///   action, cancelling it, or asking.
+pub fn for_turn(snapshot: &Snapshot, turn: Turn) -> String {
+    let ops = Ops::of(snapshot);
+    let typing = ops.typing;
+    let mut grammar = String::new();
+    let Turn {
+        next_step,
+        next_act,
+        held,
+        retry_without_keys,
+    } = turn;
+    match held {
+        None => {
+            grammar.push_str("root ::= (cancel nl){0,3} (p0 | end) nl?\n");
+            chain(
+                &mut grammar,
+                "p",
+                next_step,
+                next_act,
+                STEPS_PER_REPLY,
+                typing,
+            );
+        }
+        Some(step) => {
+            let _ = writeln!(
+                grammar,
+                r#"root ::= "{{\"cancel\":{step}}}" (nl (p0 | end))? nl? | retry nl? | ask nl?"#
+            );
+            let moves = if retry_without_keys {
+                "unkeyed"
+            } else {
+                "move"
+            };
+            let _ = writeln!(
+                grammar,
+                "retry ::= {}",
+                pair(step, next_act, Some("q0"), typing, moves)
+            );
+            chain(
+                &mut grammar,
+                "p",
+                next_step,
+                next_act,
+                STEPS_PER_REPLY,
+                typing,
+            );
+            chain(
+                &mut grammar,
+                "q",
+                next_step,
+                next_act + 1,
+                STEPS_PER_REPLY - 1,
+                typing,
+            );
+        }
+    }
+    grammar.push_str("end ::= ask | done\n");
+    let _ = writeln!(grammar, "move ::= {}", ops.moves.join(" | "));
+    if held.is_some() && retry_without_keys {
+        let unkeyed: Vec<_> = ops
+            .moves
+            .iter()
+            .filter(|op| **op != "press")
+            .copied()
+            .collect();
+        let _ = writeln!(grammar, "unkeyed ::= {}", unkeyed.join(" | "));
+    }
+    grammar.push_str(&ops.rules);
+    for line in for_table(snapshot).lines() {
+        let name = line.split_whitespace().next().unwrap_or_default();
+        if KEPT.contains(&name) && !ops.replaces(name) {
+            grammar.push_str(line);
+            grammar.push('\n');
+        }
+    }
+    grammar
+}
+
+/// The actions this turn's table allows, each aimed only at controls it can work on:
+/// typing at text fields, a toggle at anything else, and a choice at a list or menu item
+/// with that item's own name, which is what the executor accepts. A key press goes
+/// where the keyboard focus is.
+struct Ops {
+    moves: Vec<&'static str>,
+    typing: bool,
+    rules: String,
+}
+
+const REPLACED: &[&str] = &["type", "toggle", "select", "press"];
+
+impl Ops {
+    fn of(snapshot: &Snapshot) -> Self {
+        let fields: Vec<_> = snapshot
+            .controls
+            .iter()
+            .filter(|control| matches!(control.role.as_str(), "edit" | "document"))
+            .map(|control| format!("\"{}\"", control.id))
+            .collect();
+        let others: Vec<_> = snapshot
+            .controls
+            .iter()
+            .filter(|control| !matches!(control.role.as_str(), "edit" | "document"))
+            .map(|control| format!("\"{}\"", control.id))
+            .collect();
+        let items: Vec<_> = snapshot
+            .controls
+            .iter()
+            .filter(|control| control.role == "other")
+            .filter(|control| {
+                let name = control.name.trim();
+                !name.is_empty() && name == control.name && name.chars().count() <= 100
+            })
+            .map(|control| {
+                let option = serde_json::to_string(&control.name).expect("a string serializes");
+                let literal = format!("{},\"option\":{option}", control.id)
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"");
+                format!("\"{literal}\"")
+            })
+            .collect();
+        let mut rules = String::new();
+        let mut moves = vec!["click"];
+        if !fields.is_empty() {
+            let _ = writeln!(
+                rules,
+                r#"type ::= "\"type\",\"control\":" ({}) ",\"text\":" text"#,
+                fields.join(" | ")
+            );
+        }
+        if !others.is_empty() {
+            moves.push("toggle");
+            let _ = writeln!(
+                rules,
+                r#"toggle ::= "\"toggle\",\"control\":" ({})"#,
+                others.join(" | ")
+            );
+        }
+        if !items.is_empty() {
+            moves.push("select");
+            let _ = writeln!(
+                rules,
+                r#"select ::= "\"select\",\"control\":" ({})"#,
+                items.join(" | ")
+            );
+        }
+        moves.extend(["press", "scroll", "open"]);
+        rules.push_str(r#"press ::= "\"press\",\"keys\":" keys"#);
+        rules.push('\n');
+        Self {
+            moves,
+            typing: !fields.is_empty(),
+            rules,
+        }
+    }
+
+    fn replaces(&self, rule: &str) -> bool {
+        REPLACED.contains(&rule)
+    }
+}
+
+/// Rules `{prefix}0` to `{prefix}{count - 1}`: step `step + k` with act `act + k`, each
+/// followed by the next only after typing.
+fn chain(grammar: &mut String, prefix: &str, step: StepId, act: ActId, count: u32, typing: bool) {
+    for k in 0..count {
+        let next = (k + 1 < count).then(|| format!("{prefix}{}", k + 1));
+        let _ = writeln!(
+            grammar,
+            "{prefix}{k} ::= {}",
+            pair(step + k, act + k, next.as_deref(), typing, "move")
+        );
+    }
+}
+
+/// A step line and its one action. Typing may go on to `next` or end the reply with
+/// `end`; any other action, one of the rule `moves`, ends the reply.
+fn pair(step: StepId, act: ActId, next: Option<&str>, typing: bool, moves: &str) -> String {
+    let after_typing = match next {
+        Some(next) => format!("(nl {next} | nl end)?"),
+        None => "(nl end)?".to_owned(),
+    };
+    let typed = if typing {
+        format!(r#"type confirm? "}}" {after_typing} | "#)
+    } else {
+        String::new()
+    };
+    format!(
+        r#""{{\"step\":{step},\"goal\":" text "}}" nl "{{\"act\":{act},\"step\":{step},\"do\":" ({typed}{moves} confirm? "}}")"#
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::planner::boundary::Control;
+
+    fn table() -> Snapshot {
+        Snapshot {
+            version: 1,
+            window: "Untitled - Notepad".into(),
+            controls: vec![
+                control(3, "edit", "Text Editor"),
+                control(4, "other", "Font..."),
+                control(5, "button", "Say \"hi\""),
+            ],
+            focus: None,
+        }
+    }
+
+    fn control(id: u32, role: &str, name: &str) -> Control {
+        Control {
+            id,
+            role: role.into(),
+            name: name.into(),
+            value: String::new(),
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn each_action_is_aimed_only_at_controls_it_can_work_on() {
+        let grammar = for_turn(
+            &table(),
+            Turn {
+                next_step: 1,
+                next_act: 1,
+                held: None,
+                retry_without_keys: false,
+            },
+        );
+        assert!(grammar.contains(r#"type ::= "\"type\",\"control\":" ("3") ",\"text\":" text"#));
+        assert!(grammar.contains(r#"toggle ::= "\"toggle\",\"control\":" ("4" | "5")"#));
+        assert!(
+            grammar
+                .contains(r#"select ::= "\"select\",\"control\":" ("4,\"option\":\"Font...\"")"#)
+        );
+        assert!(grammar.contains(r#"press ::= "\"press\",\"keys\":" keys"#));
+        assert!(grammar.contains("move ::= click | toggle | select | press | scroll | open\n"));
+
+        let no_fields = Snapshot {
+            controls: vec![control(5, "button", "OK")],
+            ..table()
+        };
+        let grammar = for_turn(
+            &no_fields,
+            Turn {
+                next_step: 1,
+                next_act: 1,
+                held: None,
+                retry_without_keys: false,
+            },
+        );
+        assert!(!grammar.contains("type"));
+        assert!(!grammar.contains("select"));
+        assert!(grammar.contains("move ::= click | toggle | press | scroll | open\n"));
+    }
+
+    #[test]
+    fn a_turn_grammar_numbers_steps_and_acts_and_ends_after_a_click() {
+        let grammar = for_turn(
+            &table(),
+            Turn {
+                next_step: 4,
+                next_act: 9,
+                held: None,
+                retry_without_keys: false,
+            },
+        );
+        assert!(grammar.starts_with("root ::= (cancel nl){0,3} (p0 | end) nl?\n"));
+        assert!(grammar.contains(
+            r#"p0 ::= "{\"step\":4,\"goal\":" text "}" nl "{\"act\":9,\"step\":4,\"do\":" (type confirm? "}" (nl p1 | nl end)? | move confirm? "}")"#
+        ));
+        assert!(grammar.contains(
+            r#"p7 ::= "{\"step\":11,\"goal\":" text "}" nl "{\"act\":16,\"step\":11,\"do\":" (type confirm? "}" (nl end)? | move confirm? "}")"#
+        ));
+        assert!(!grammar.contains("p8 ::="));
+        assert!(grammar.contains(r#"control ::= "3" | "4" | "5""#));
+        assert!(!grammar.contains("body"));
+        for kept in KEPT {
+            assert!(grammar.contains(&format!("\n{kept} ")), "{kept}");
+        }
+    }
+
+    #[test]
+    fn a_held_step_must_be_retried_cancelled_or_asked_about_first() {
+        let grammar = for_turn(
+            &table(),
+            Turn {
+                next_step: 4,
+                next_act: 9,
+                held: Some(2),
+                retry_without_keys: false,
+            },
+        );
+        assert!(grammar.starts_with(
+            "root ::= \"{\\\"cancel\\\":2}\" (nl (p0 | end))? nl? | retry nl? | ask nl?\n"
+        ));
+        assert!(grammar.contains(
+            r#"retry ::= "{\"step\":2,\"goal\":" text "}" nl "{\"act\":9,\"step\":2,\"do\":" (type confirm? "}" (nl q0 | nl end)? | move confirm? "}")"#
+        ));
+        assert!(grammar.contains(r#"q0 ::= "{\"step\":4,\"goal\":" text "}" nl "{\"act\":10,"#));
+        assert!(!grammar.contains("unkeyed"));
+
+        let grammar = for_turn(
+            &table(),
+            Turn {
+                next_step: 4,
+                next_act: 9,
+                held: Some(2),
+                retry_without_keys: true,
+            },
+        );
+        assert!(
+            grammar.contains(r#"(type confirm? "}" (nl q0 | nl end)? | unkeyed confirm? "}")"#)
+        );
+        assert!(grammar.contains("unkeyed ::= click | toggle | select | scroll | open\n"));
+    }
 }

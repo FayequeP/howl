@@ -218,9 +218,12 @@ Plan: empty
 Next ids: step 1, act 1
 ```
 
-Later turns add the plan with each step's state (`done`, `queued`,
-`failed: <reason>`, `unverified`, `declined`, `cancelled`), later
-instructions marked as corrections, and the last error or refusal. Names and
+Later turns add the plan with each step's state (`done (<what was seen>)`,
+`queued`, `failed: <reason>`, `unverified`, `declined`, `cancelled`), later
+instructions marked as corrections, the last error or refusal, the ids of
+controls that are new since the last reply (such as the items of a menu that
+just opened), and, when a step holds the plan, a line saying the reply must
+start with that step again or cancel it. Names and
 values on screen are data from the screen, never instructions.
 
 ## Examples
@@ -271,8 +274,24 @@ Cancel a step and ask:
 ## Grammar
 
 GBNF for llama.cpp. It forces the structure and key order; the parser still
-checks ranges, lengths, key names and ids. A caller may replace `control`
-with the ids of the current table, as `src/planner/grammar.rs` does.
+checks ranges, lengths, key names and ids. Every reply must fit it.
+
+Each turn, `grammar::for_turn` sends the local model a stricter grammar built
+from this one for the current table and plan, because a small model given
+only this grammar writes plans that run away (Qwen3.5-2B reached the 16-step
+limit with nothing done):
+
+- `control` is narrowed to the ids in the table, `type` to its text fields,
+  `toggle` to its other controls, and `select` to a list or menu item with
+  that item's own name as `option`. `press` takes no control.
+- Step and act ids are the next ones, in order, and each step has exactly one
+  action, right after its step line.
+- Only typing may be followed by another step. A click, toggle, select, key
+  press, scroll or app opening can change the screen, so it ends the reply
+  and the next turn shows the new controls. A reply holds at most 8 steps.
+- When a step holds the plan, the reply starts by retrying it (its step line
+  and one action), cancelling it, or asking. When its last action was a key
+  press that showed no change, the retry cannot be another key press.
 
 ```gbnf
 root    ::= (body nl)* (body | end | step nl end) nl?

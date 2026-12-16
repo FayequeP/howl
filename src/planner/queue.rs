@@ -342,6 +342,13 @@ impl StepQueue {
         for step in &self.steps {
             let last = step.acts.last().and_then(|id| self.act(*id));
             let status = match (&step.state, last) {
+                (
+                    StepState::Done,
+                    Some(Act {
+                        state: ActState::Verified(seen),
+                        ..
+                    }),
+                ) => format!("done ({})", seen.replace('\n', " ")),
                 (StepState::Done, _) => "done".to_owned(),
                 (StepState::Cancelled, _) => "cancelled".to_owned(),
                 (StepState::Declined, _) => "declined by the user".to_owned(),
@@ -504,7 +511,7 @@ mod tests {
         );
         assert_eq!(
             queue.summary(),
-            "Plan:\nstep 1 done: A\nstep 2 queued, no actions yet: B\nstep 3 queued (act 2 to play): C"
+            "Plan:\nstep 1 done (clicked): A\nstep 2 queued, no actions yet: B\nstep 3 queued (act 2 to play): C"
         );
         assert!(matches!(
             queue.act(2).unwrap().action.op,

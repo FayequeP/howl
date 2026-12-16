@@ -173,6 +173,17 @@ pub fn run_on_window(
     (scope_window(&scope), result)
 }
 
+/// Whether `text` goes to the planner before the grammar runs any of it (see
+/// [`crate::planner::plans_first`]).
+pub fn plans_first(
+    target: &TargetWindow,
+    text: &str,
+    pending: Option<&PendingClarification>,
+) -> bool {
+    WindowScope::attach(HWND(target.hwnd as *mut _), target.title.clone())
+        .is_ok_and(|mut scope| crate::planner::plans_first(&mut scope, text, pending))
+}
+
 /// Execute a single previously confirmed sensitive action against `target`, then
 /// continue any remaining clauses without carrying approval forward.
 pub fn run_approved(
@@ -440,6 +451,24 @@ $form.Add_Shown($report)
             && inner.bottom <= outer.bottom
             && inner.left < inner.right
             && inner.top < inner.bottom
+    }
+
+    #[test]
+    fn a_chain_the_grammar_cannot_finish_goes_to_the_planner_before_anything_runs() {
+        let form = Form::open();
+        assert!(plans_first(
+            &form.target,
+            "type quarterly report into File name, then click Archive",
+            None,
+        ));
+        assert!(!plans_first(
+            &form.target,
+            "type quarterly report into File name, then click Save",
+            None,
+        ));
+        assert!(!plans_first(&form.target, "click Archive", None));
+        assert_eq!(form.field("name"), "", "deciding ran nothing");
+        assert_eq!(form.field("saved"), "0");
     }
 
     #[test]
