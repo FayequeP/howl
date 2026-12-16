@@ -311,15 +311,16 @@ fn open_guided_menu(
         bounds,
         spoken,
     } = opening;
+    let shown_menu = brief(menu.trim(), NAME_LIMIT).replace('&', "");
     let report = run_step(
         scope,
         presenter,
+        &format!("open the {shown_menu} menu"),
         snapshot,
         Step::new(move |_: &Snapshot| Resolved::Proposal(proposal.clone())),
         approved,
         timeout,
     );
-    let shown_menu = brief(menu.trim(), NAME_LIMIT).replace('&', "");
     let shown_item = brief(&item, NAME_LIMIT);
     let follow_up = PendingClarification {
         original_command: OPEN_IT.into(),
