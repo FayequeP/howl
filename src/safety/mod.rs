@@ -490,6 +490,76 @@ mod tests {
     }
 
     #[test]
+    fn leaving_unsaved_work_behind_asks_like_a_delete() {
+        let notepad = dialog(
+            TreeQuality::Usable,
+            &[
+                (Role::Other, "Notepad"),
+                (Role::Other, "Do you want to save changes to Untitled?"),
+                (Role::Button, "Save"),
+                (Role::Button, "Don't Save"),
+                (Role::Button, "Cancel"),
+            ],
+        );
+        assert_eq!(
+            click(&notepad, "Don't Save"),
+            Decision::Confirm(Impact::Delete)
+        );
+        assert_eq!(click(&notepad, "Save"), Decision::Allow);
+        assert_eq!(click(&notepad, "Cancel"), Decision::Allow);
+        for name in [
+            "Don't Save",
+            "&Don't Save",
+            "Don\u{2019}t save",
+            "Dont save",
+            "Do not save",
+            "Discard",
+            "Discard changes",
+            "Close without saving",
+            "Exit without saving",
+            "Don\u{2BC}t Save",
+            "Close w/o saving",
+            "Close w/o Saving Changes",
+            "Close and lose changes",
+        ] {
+            assert_eq!(named_impact(name), Impact::Delete, "{name}");
+        }
+        for button in [
+            "Don\u{2BC}t Save",
+            "Close w/o Saving Changes",
+            "Close and lose changes",
+        ] {
+            let prompt = dialog(
+                TreeQuality::Usable,
+                &[
+                    (Role::Other, "You have unsaved changes"),
+                    (Role::Button, button),
+                    (Role::Button, "Save all"),
+                ],
+            );
+            assert_eq!(
+                click(&prompt, button),
+                Decision::Confirm(Impact::Delete),
+                "{button}"
+            );
+            assert_eq!(click(&prompt, "Save all"), Decision::Allow);
+        }
+        for name in [
+            "Save",
+            "Save as",
+            "Save all",
+            "&Save",
+            "Save changes",
+            "Cancel",
+            "Close",
+            "Show window",
+            "W/O number",
+        ] {
+            assert_eq!(named_impact(name), Impact::Routine, "{name}");
+        }
+    }
+
+    #[test]
     fn a_button_that_only_agrees_carries_the_risk_of_its_dialog() {
         let deleting = dialog(
             TreeQuality::Usable,
