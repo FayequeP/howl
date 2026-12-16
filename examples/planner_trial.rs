@@ -120,6 +120,7 @@ mod trial {
             Snapshot {
                 version: self.version,
                 window: self.window.into(),
+                window_id: None,
                 controls: self
                     .rows
                     .iter()

@@ -415,10 +415,35 @@ impl NativeUi {
         crate::safety::windows::is_password_field(&self.shared.element(reference)?)
     }
 
-    /// `IsPassword` of the control with keyboard focus; `None` when unreadable.
+    /// `IsPassword` of the control with keyboard focus in this window; `None` when
+    /// unreadable, or when the focus may be in another window.
     pub fn focused_is_password(&self) -> Option<bool> {
+        let session = &self.shared;
+        let focused = unsafe { session.automation.GetFocusedElement() }.ok()?;
+        let in_front = unsafe { GetForegroundWindow() } == session.window;
+        let process = unsafe { focused.CurrentProcessId() }
+            .ok()
+            .and_then(|process| u32::try_from(process).ok());
+        super::focus_in_window(in_front, process, session.process_id(), || {
+            crate::safety::windows::is_password_field(&focused)
+        })
+    }
+
+    /// See [`Self::text_state`], for the control with keyboard focus when it is in this
+    /// window's process.
+    pub fn focused_text_state(&self) -> Option<u64> {
         let focused = unsafe { self.shared.automation.GetFocusedElement() }.ok()?;
-        crate::safety::windows::is_password_field(&focused)
+        let process = unsafe { focused.CurrentProcessId() }.ok()? as u32;
+        (Some(process) == self.shared.process_id()).then_some(())?;
+        text_state(&focused)
+    }
+
+    /// A fingerprint of a text control's text and selection, so a key press that only
+    /// selects or deletes text, such as Ctrl+A or Delete in an editor, can be seen to
+    /// change it. Neither text is kept. `None` for a password field or a control
+    /// without text.
+    pub fn text_state(&self, reference: ElementRef) -> Option<u64> {
+        text_state(&self.shared.element(reference)?)
     }
 
     /// Bind the reader, events and executor to the foreground window at open.
@@ -1077,6 +1102,32 @@ impl FocusReader {
     }
 }
 
+/// Text read for [`NativeUi::text_state`], at most.
+const TEXT_STATE_CHARS: i32 = 1 << 20;
+
+fn text_state(element: &IUIAutomationElement) -> Option<u64> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    if crate::safety::windows::is_password_field(element) != Some(false) {
+        return None;
+    }
+    let pattern =
+        unsafe { element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
+            .ok()?;
+    let mut hasher = DefaultHasher::new();
+    unsafe { pattern.DocumentRange().ok()?.GetText(TEXT_STATE_CHARS) }
+        .ok()?
+        .to_string()
+        .hash(&mut hasher);
+    let selection = unsafe { pattern.GetSelection() }.ok()?;
+    for i in 0..unsafe { selection.Length() }.ok()? {
+        unsafe { selection.GetElement(i).ok()?.GetText(TEXT_STATE_CHARS) }
+            .ok()?
+            .to_string()
+            .hash(&mut hasher);
+    }
+    Some(hasher.finish())
+}
+
 /// The visible top-level windows of a process, tooltips excluded, in z-order.
 fn process_windows(pid: u32) -> Vec<isize> {
     let mut windows = Vec::new();
@@ -1136,6 +1187,10 @@ impl UiReader for NativeUi {
         })?;
         // A rich edit document always ends in a paragraph mark, even when empty.
         Some(text.strip_suffix('\r').unwrap_or(&text).to_owned())
+    }
+
+    fn focus_is_password(&mut self) -> Option<bool> {
+        self.focused_is_password()
     }
 
     fn is_save_file_name(&mut self, element: ElementRef) -> bool {

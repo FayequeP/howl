@@ -23,7 +23,10 @@ use crate::{
     },
     ocr::contract::{OcrReader, Region},
     overlay::contract::{Hint, HintKind, Overlay, WolfState},
-    safety::contract::{Impact, Proposal, SafetyGate},
+    safety::{
+        contract::{Impact, Proposal, SafetyGate},
+        secret_field::PASSWORD_REFUSAL,
+    },
     skills::{
         AnchorReplayer, FileSkills, MemoryRecorder, capture_verified,
         contract::{ReplayResolution, SkillRecorder, SkillReplayer, SkillStep, SkillStore},
@@ -934,6 +937,10 @@ impl AppSession {
                 );
                 return StepReport::Blocked;
             }
+            StepOutcome::PasswordField => {
+                self.show_result(WolfState::Stopped, PASSWORD_REFUSAL);
+                return StepReport::Blocked;
+            }
             StepOutcome::NeedsConfirmation(impact) => {
                 self.show_result(WolfState::NotConfirmed, "Action cancelled.");
                 return StepReport::NeedsConfirmation(impact);
@@ -1224,6 +1231,10 @@ impl UiReader for DriverScope<'_> {
 
     fn is_save_file_name(&mut self, element: ElementRef) -> bool {
         self.driver.is_save_file_name(element)
+    }
+
+    fn focus_is_password(&mut self) -> Option<bool> {
+        self.driver.focus_is_password()
     }
 }
 

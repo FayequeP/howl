@@ -25,6 +25,9 @@ pub enum StepOutcome {
     Stopped,
     /// A guide answer outlined a control and ran nothing.
     Shown,
+    /// Refused before anything was outlined or run: the step would put text into a
+    /// password field, or into a focused control that cannot be shown not to be one.
+    PasswordField,
 }
 
 pub struct Engine<'a> {
@@ -77,6 +80,11 @@ pub trait Scope: UiReader + UiEvents {
     /// showing the folder that was opened.
     fn effect_seen(&mut self) -> bool {
         false
+    }
+
+    /// What identifies the scope's window (its window handle), when it has one.
+    fn window_id(&mut self) -> Option<u64> {
+        None
     }
 
     /// When the last action opened a dialog, make it the scope and return its title.
