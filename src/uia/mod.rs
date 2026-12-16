@@ -10,17 +10,18 @@ use contract::{ElementRef, Snapshot, TreeQuality, UiEvent, UiEvents, UiReader};
 use std::{cell::RefCell, collections::VecDeque, rc::Rc, time::Duration};
 
 /// A field's value as a controls table may show it: \`read\` runs only for a field known
-/// not to be a password field. A password field, or one whose kind is unknown, shows
-/// as empty; a failed read is `None`, not empty.
+/// not to be a password field. A password field shows as empty; a field whose kind is
+/// unknown, or whose read fails, is `None`, not empty.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn shown_value(
     is_password: Option<bool>,
     read: impl FnOnce() -> Option<String>,
 ) -> Option<String> {
-    if is_password != Some(false) {
-        return Some(String::new());
+    match is_password {
+        Some(true) => Some(String::new()),
+        Some(false) => read(),
+        None => None,
     }
-    read()
 }
 
 #[derive(Clone)]
@@ -101,7 +102,11 @@ mod tests {
                 read.set(true);
                 Some("hunter2".into())
             });
-            assert_eq!(shown.as_deref(), Some(""), "{is_password:?}");
+            let blank = (is_password == Some(true)).then(String::new);
+            assert_eq!(
+                shown, blank,
+                "{is_password:?}: a field of unknown kind is unreadable, not empty"
+            );
             assert!(!read.get(), "{is_password:?} read the value");
         }
         assert_eq!(

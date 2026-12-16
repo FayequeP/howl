@@ -173,6 +173,16 @@ fn by_words(text: &str) -> Impact {
     first_sensitive([by_own_words(text), by_product_words(text)])
 }
 
+/// What a window title names, as for a generic button in it. A dialog titled
+/// just "Format" is about formatting a disk, not the Format menu.
+fn by_window(window: &str) -> Impact {
+    if names_only_format(window) {
+        Impact::Delete
+    } else {
+        by_words(window)
+    }
+}
+
 fn by_own_words(text: &str) -> Impact {
     let words = words(text);
     [
@@ -266,7 +276,7 @@ fn activation(row: &Control, window: &str) -> Impact {
         }
     }
     if GENERIC.contains(&words(&row.name).join(" ").as_str()) {
-        return by_words(window);
+        return by_window(window);
     }
     Impact::Routine
 }
@@ -371,7 +381,7 @@ pub fn classify(action: &Action, snapshot: &Snapshot) -> Impact {
             by_words(option),
             switch_impact(option),
             if GENERIC.contains(&words(option).join(" ").as_str()) {
-                by_words(window)
+                by_window(window)
             } else {
                 Impact::Routine
             },
@@ -675,6 +685,15 @@ mod tests {
             role: "other".into(),
             ..control(name)
         };
+        assert_eq!(
+            judge_in(&click, Some(&control("OK")), "Format"),
+            Impact::Delete,
+            "OK in a dialog titled Format formats a disk"
+        );
+        assert_eq!(
+            judge_in(&click, Some(&menu("Format")), "Untitled - Notepad"),
+            Impact::Routine
+        );
         for name in ["Format", "Format Painter", "Format Cells..."] {
             assert_eq!(judge(&click, Some(&menu(name))), Impact::Routine, "{name}");
         }

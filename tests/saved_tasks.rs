@@ -1175,6 +1175,11 @@ fn a_replayed_format_menu_runs_but_formatting_a_disk_asks_like_a_delete() {
             "{name}"
         );
     }
+    assert_eq!(
+        classify_control("OK", &Operation::Invoke, Some(&dialog("Format"))),
+        Impact::Delete,
+        "OK in a dialog titled Format formats a disk"
+    );
     let explorer = window("This PC", "explorer.exe");
     for name in ["Format...", "Format USB Drive (E:)", "Format SD card"] {
         assert_eq!(

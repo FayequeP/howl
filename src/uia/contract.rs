@@ -73,10 +73,10 @@ pub trait UiReader {
         None
     }
 
-    /// The current value of an element of the latest snapshot, for a controls table.
-    /// Empty for a password field, whose value is never read, and for a field that
-    /// could not be confirmed not to be one. `None` when the reference is stale or the
-    /// element has no value.
+    /// The current value of an element of the latest snapshot. Empty for a password
+    /// field, whose value is never read. `None` when the reference is stale, the element
+    /// has no value, it cannot be confirmed not to be a password field, or the read
+    /// fails.
     fn value(&mut self, _element: ElementRef) -> Option<String> {
         None
     }

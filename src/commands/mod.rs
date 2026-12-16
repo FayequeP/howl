@@ -582,6 +582,16 @@ pub(crate) fn names_only_format(name: &str) -> bool {
         .eq(["format"])
 }
 
+/// What a window's title or message names. A dialog that says just "Format" or
+/// "Format?" is about formatting a disk, not the Format menu.
+pub(crate) fn text_impact(text: &str) -> Impact {
+    if names_only_format(text) {
+        Impact::Delete
+    } else {
+        named_impact(text)
+    }
+}
+
 /// Formatting a disk, drive, partition, volume or card erases it, and so does a name
 /// with a drive letter such as "E:". "Format" on its own opens the Format menu and
 /// formats text with a text word, as in "Format Painter" or "Format Cells...".

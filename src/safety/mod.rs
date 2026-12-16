@@ -6,7 +6,7 @@ pub mod windows;
 
 use crate::{
     actions::contract::{ActionError, Operation},
-    commands::{named_impact, names_only_format, normalize_name},
+    commands::{named_impact, names_only_format, normalize_name, text_impact},
     uia::contract::{Element, ElementRef, Role, Snapshot, TreeQuality, UiReader},
 };
 use contract::{Decision, Impact, Proposal, SafetyGate};
@@ -142,7 +142,7 @@ fn window_impact(snapshot: &Snapshot, target: ElementRef) -> Impact {
         })
         .flat_map(|element| {
             [
-                named_impact(&element.name),
+                text_impact(&element.name),
                 worded_impact(&element.name),
                 if shows_money(&element.name) {
                     Impact::Pay
@@ -848,6 +848,24 @@ mod tests {
         );
         assert_eq!(click(&menu, "Format"), Decision::Allow);
         assert_eq!(click(&menu, "Format Painter"), Decision::Allow);
+        let format_prompt = dialog(
+            TreeQuality::Usable,
+            &[
+                (Role::Button, "Yes"),
+                (Role::Other, "Format?"),
+                (Role::Other, "USB Drive (E:)"),
+            ],
+        );
+        assert_eq!(
+            click(&format_prompt, "Yes"),
+            Decision::Confirm(Impact::Delete),
+            "a Yes in a dialog asking to format takes its Delete"
+        );
+        let titled = dialog(
+            TreeQuality::Usable,
+            &[(Role::Other, "Format"), (Role::Button, "OK")],
+        );
+        assert_eq!(click(&titled, "OK"), Decision::Confirm(Impact::Delete));
         let disks_and_volumes = dialog(
             TreeQuality::Usable,
             &[(Role::Other, "Format volume"), (Role::Button, "Format")],

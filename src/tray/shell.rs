@@ -1480,6 +1480,16 @@ mod tests {
             (2, Role::Button, "Format USB Drive (E:)"),
             (3, Role::Button, "Format Code (E:)"),
         ]);
+        let format_prompt = fixture_snapshot(&[
+            (1, Role::Button, "Yes"),
+            (2, Role::Other, "Format?"),
+            (3, Role::Other, "USB Drive (E:)"),
+        ]);
+        let result = run_fixture(format_prompt, "click Yes", None, None);
+        assert_eq!(
+            result.outcome,
+            StepOutcome::NeedsConfirmation(Impact::Delete)
+        );
         let disks_and_volumes = fixture_snapshot(&[(1, Role::Button, "Format")]);
         let result = run_fixture(disks_and_volumes, "click Format", None, None);
         assert_eq!(

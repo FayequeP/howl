@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     actions::contract::{Action, ExplorerCommand, Operation},
-    commands::named_impact,
+    commands::{named_impact, text_impact},
     safety::{
         assess_resolved_target,
         contract::{Impact, Proposal},
@@ -509,7 +509,7 @@ pub fn classify_control(name: &str, operation: &Operation, window: Option<&Windo
     if types_text(operation) {
         return named;
     }
-    let title = named_impact(&dialog.title);
+    let title = text_impact(&dialog.title);
     let confirmation = CONFIRM_BUTTONS.contains(&parameter_key(name).as_str());
     let dialog_impact = match title {
         Impact::Routine if confirmation => Impact::Unknown,
@@ -670,7 +670,7 @@ pub fn classify_press(chord: &str, window: &WindowView) -> Impact {
     } else {
         Impact::Routine
     };
-    let title = named_impact(&window.title);
+    let title = text_impact(&window.title);
     let presses_focus = matches!(key, "enter" | "space") && !ctrl && !alt;
     let presses_button = matches!(key, "enter" | "space") || (alt && key.chars().count() == 1);
     if window.class.trim() == DIALOG_CLASS && presses_button {
