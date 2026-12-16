@@ -3,7 +3,10 @@ use super::{
     driver::{UiDriver, connect_target},
 };
 use crate::{
-    actions::contract::{Action, ActionError, ExplorerCommand, Operation, Receipt, Route},
+    actions::{
+        contract::{Action, ActionError, ExplorerCommand, Operation, Receipt, Route},
+        gesture::GestureWords,
+    },
     brain::{
         CredentialStore, ProviderBrain, ProviderConfig,
         contract::{Brain, BrainMode, DecisionContext},
@@ -92,6 +95,18 @@ pub enum StepReport {
         simulated: bool,
         recorded: bool,
         used_brain: bool,
+    },
+    /// A right or double click, drag or menu choice ran.
+    Gesture {
+        verification: Verification,
+        words: GestureWords,
+        simulated: bool,
+    },
+    /// A menu opened without an item of the name given (or with several): it was
+    /// closed again and nothing was chosen.
+    NoSuchItem {
+        words: GestureWords,
+        several: bool,
     },
 }
 
@@ -248,15 +263,18 @@ impl AppSession {
         io: &mut dyn UserIo,
     ) -> StepReport {
         let brain = self.brain.as_mut();
-        let step = Step::new(
-            |snapshot: &Snapshot| match resolver.resolve(command, snapshot) {
+        let step = Step::new(|snapshot: &Snapshot| {
+            if let Some(gesture) = Resolved::gesture(command, snapshot) {
+                return gesture;
+            }
+            match resolver.resolve(command, snapshot) {
                 Resolution::Unmatched => match suggest_with_brain(brain, command, snapshot) {
                     Some(action) => Resolved::Suggested(action),
                     None => Resolved::Unmatched,
                 },
                 resolution => resolution.into(),
-            },
-        );
+            }
+        });
         let report = run_cli_step(
             self.driver.as_mut(),
             self.safety.as_ref(),
@@ -349,10 +367,20 @@ impl AppSession {
                     verification: Verification::Unknown,
                     ..
                 } => SkillStop::Unverified,
+                StepReport::Gesture {
+                    verification: Verification::Verified,
+                    ..
+                } => continue,
+                StepReport::Gesture {
+                    verification: Verification::Unknown,
+                    ..
+                } => SkillStop::Unverified,
                 StepReport::NeedsConfirmation(impact) => SkillStop::NeedsConfirmation(impact),
                 StepReport::Blocked => SkillStop::Blocked,
                 StepReport::ActionFailed(error) => SkillStop::ActionFailed(error),
-                StepReport::Unmatched { .. } | StepReport::Ambiguous => SkillStop::Unresolved,
+                StepReport::Unmatched { .. }
+                | StepReport::Ambiguous
+                | StepReport::NoSuchItem { .. } => SkillStop::Unresolved,
             };
             return stop(reason);
         }
@@ -856,9 +884,42 @@ impl AppSession {
                 }
             };
         };
+        if let Some(gesture) = &report.gesture {
+            let words = gesture.words(&report.before);
+            let sentence = sanitize_for_terminal(&words.sentence);
+            match report.outcome {
+                StepOutcome::Unmatched | StepOutcome::Ambiguous => {
+                    self.show_result(WolfState::Idle, &format!("Nothing chosen: {sentence}"));
+                    return StepReport::NoSuchItem {
+                        words,
+                        several: report.outcome == StepOutcome::Ambiguous,
+                    };
+                }
+                StepOutcome::Completed(verification) => {
+                    let (wolf, hint) = match verification {
+                        Verification::Verified => {
+                            (WolfState::Done, format!("Verified: {sentence}"))
+                        }
+                        Verification::Unknown => {
+                            (WolfState::Idle, format!("Could not verify: {sentence}"))
+                        }
+                    };
+                    self.show_result(wolf, &hint);
+                    return StepReport::Gesture {
+                        verification,
+                        words,
+                        simulated: self.driver.is_simulated(),
+                    };
+                }
+                _ => {}
+            }
+        }
         let target_name = target.name;
         let operation = report.operation.unwrap_or(Operation::Invoke);
-        let op_desc = describe_operation(&operation, &target_name);
+        let op_desc = match &report.gesture {
+            Some(gesture) => gesture.doing(&sanitize_for_terminal(&target_name)),
+            None => describe_operation(&operation, &target_name),
+        };
         let verification = match report.outcome {
             StepOutcome::Completed(verification) => verification,
             StepOutcome::Blocked => {
@@ -884,7 +945,11 @@ impl AppSession {
             }
         };
 
-        let recorded = if verification == Verification::Verified && self.recorder.is_recording() {
+        // A recorded step replays as an element operation, which a gesture is not.
+        let recorded = if verification == Verification::Verified
+            && report.gesture.is_none()
+            && self.recorder.is_recording()
+        {
             let after = self.driver.snapshot();
             let param_refs: Vec<(&str, &str)> = self
                 .record_params
@@ -1019,6 +1084,34 @@ impl AppSession {
             StepReport::Blocked => {
                 io.println("Blocked: action vetoed by safety policy.");
             }
+            StepReport::Gesture {
+                verification,
+                words,
+                simulated,
+            } => {
+                let sentence = sanitize_for_terminal(&words.sentence);
+                io.println(&match (verification, simulated) {
+                    (Verification::Verified, true) => {
+                        format!("Verified: {sentence} (simulated; no desktop changes).")
+                    }
+                    (Verification::Verified, false) => format!("Verified: {sentence}."),
+                    (Verification::Unknown, _) => {
+                        format!("Could not verify: {sentence}. Check the target before retrying.")
+                    }
+                });
+            }
+            StepReport::NoSuchItem { words, several } => {
+                let sentence = sanitize_for_terminal(&words.sentence);
+                io.println(&if *several {
+                    format!(
+                        "Nothing chosen: {sentence}. The menu opened, but more than one item has that name."
+                    )
+                } else {
+                    format!(
+                        "Nothing chosen: {sentence}. The menu opened, but no item has that name."
+                    )
+                });
+            }
             StepReport::ActionFailed(error) => {
                 io.eprintln(&format!("Action failed: {error:?}"));
             }
@@ -1062,10 +1155,30 @@ struct CliOperator<'a> {
     io: &'a mut dyn UserIo,
 }
 
+fn describe_planned(planned: &Planned<'_>) -> String {
+    match planned.gesture {
+        Some(gesture) => gesture.doing(&sanitize_for_terminal(&planned.target.name)),
+        None => describe_operation(planned.operation, &planned.target.name),
+    }
+}
+
+/// What a confirmation is about: for a gesture, the whole gesture and the control that
+/// asks.
+fn describe_confirmation(planned: &Planned<'_>) -> String {
+    match planned.words {
+        Some(words) => format!(
+            "{} (asking about '{}')",
+            sanitize_for_terminal(&words.sentence),
+            sanitize_for_terminal(&planned.target.name)
+        ),
+        None => describe_planned(planned),
+    }
+}
+
 impl Operator for CliOperator<'_> {
     fn confirm(&mut self, planned: &Planned<'_>) -> bool {
         let impact = planned.impact;
-        let op_desc = describe_operation(planned.operation, &planned.target.name);
+        let op_desc = describe_confirmation(planned);
         self.overlay.show(Hint {
             kind: HintKind::ConfirmationRequired,
             text: &format!("Confirm ({impact:?}): {op_desc}"),
@@ -1079,7 +1192,7 @@ impl Operator for CliOperator<'_> {
     }
 
     fn about_to_act(&mut self, planned: &Planned<'_>) -> bool {
-        let op_desc = describe_operation(planned.operation, &planned.target.name);
+        let op_desc = describe_planned(planned);
         self.overlay.show(Hint {
             kind: HintKind::Progress,
             text: &format!("Running: {op_desc}"),
@@ -1140,6 +1253,10 @@ impl Scope for DriverScope<'_> {
 
     fn follow_dialog(&mut self) -> Option<String> {
         self.driver.follow_dialog()
+    }
+
+    fn gestures(&mut self) -> Option<&mut dyn crate::actions::gesture::GestureExecutor> {
+        self.driver.gestures()
     }
 }
 
@@ -1235,6 +1352,9 @@ fn is_verified(report: &StepReport) -> bool {
     matches!(
         report,
         StepReport::Completed {
+            verification: Verification::Verified,
+            ..
+        } | StepReport::Gesture {
             verification: Verification::Verified,
             ..
         }

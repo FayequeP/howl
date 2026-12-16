@@ -387,7 +387,13 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
 }
 
 /// Let go of every key and button Zipline's own input pressed and that is still down.
+/// Release what Zipline's input still holds. While a gesture is playing its input, it
+/// owns what it holds: it sees the stop or pause itself, cancels (a drag sends Escape
+/// and returns to its start) and releases, so releasing here would drop at the pointer.
 fn release_held() {
+    if zipline::actions::input::playing() {
+        return;
+    }
     let held = HELD.lock().unwrap_or_else(PoisonError::into_inner).take();
     let inputs: Vec<INPUT> = held
         .into_iter()

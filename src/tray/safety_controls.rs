@@ -238,6 +238,14 @@ pub struct GuardedPresenter<'a> {
 }
 
 impl Presenter for GuardedPresenter<'_> {
+    fn stopped(&self) -> bool {
+        (self.stopped)()
+    }
+
+    fn paused(&self) -> bool {
+        self.controls.pause.is_paused()
+    }
+
     fn about_to_act(&mut self, preview: &Preview) -> bool {
         self.controls.dispatch.end(Instant::now());
         let go = show_then_wait(

@@ -1258,3 +1258,49 @@ fn speech_vocabulary_includes_gesture_words() {
         assert!(words.contains(&word.to_string()), "{word}");
     }
 }
+
+#[test]
+fn right_click_and_choose_stays_one_clause() {
+    let editor = editor();
+    assert_eq!(
+        clauses("right-click Report.txt and choose Delete", &editor).collect::<Vec<_>>(),
+        ["right-click Report.txt and choose Delete"]
+    );
+    assert_eq!(
+        clauses(
+            "right-click Report.txt and choose Delete then click OK",
+            &editor
+        )
+        .collect::<Vec<_>>(),
+        ["right-click Report.txt and choose Delete", "click OK"]
+    );
+    assert_eq!(
+        clauses("right-click Report.txt and click OK", &editor).collect::<Vec<_>>(),
+        ["right-click Report.txt", "click OK"],
+        "only a choice from its context menu joins a right-click"
+    );
+}
+
+#[test]
+fn an_ambiguous_right_click_and_choose_is_still_one_clause() {
+    let window = Snapshot {
+        version: 1,
+        quality: TreeQuality::Usable,
+        elements: ["Notes", "Notes and choose Rename", "Rename"]
+            .iter()
+            .enumerate()
+            .map(|(id, name)| Element {
+                reference: ElementRef {
+                    snapshot: 1,
+                    id: id as u64,
+                },
+                role: Role::Other,
+                name: (*name).into(),
+            })
+            .collect(),
+    };
+    assert_eq!(
+        clauses("right-click Notes and choose Rename", &window).collect::<Vec<_>>(),
+        ["right-click Notes and choose Rename"]
+    );
+}

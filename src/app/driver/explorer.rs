@@ -88,6 +88,10 @@ impl UiDriver for Desktop {
         folder(self.window)
     }
 
+    fn gestures(&mut self) -> Option<&mut dyn crate::actions::gesture::GestureExecutor> {
+        Some(&mut self.inner.actions)
+    }
+
     fn execute_explorer(&mut self, change: &ExplorerChange) -> Result<bool, ActionError> {
         if self.explorer_folder().as_ref() != Some(&change.directory)
             || ExplorerChange::prepare(change.directory.clone(), change.command.clone())? != *change

@@ -41,6 +41,11 @@ pub struct NativeExecutor {
     session: Rc<Session>,
     menu: Option<gesture::OpenMenu>,
     refused: Option<PasswordRefused>,
+    /// Whether gestures may bring the window forward and send input.
+    gesture_foreground: bool,
+    /// The control that had focus when a gesture last read the focus, for
+    /// [`gesture::Field::Receiver`](crate::actions::gesture::Field::Receiver).
+    receiver: Option<windows::Win32::UI::Accessibility::IUIAutomationElement>,
 }
 
 impl NativeExecutor {
@@ -49,6 +54,8 @@ impl NativeExecutor {
             session,
             menu: None,
             refused: None,
+            gesture_foreground: true,
+            receiver: None,
         }
     }
 

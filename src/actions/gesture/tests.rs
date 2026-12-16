@@ -35,16 +35,53 @@ struct Run {
     result: Result<GestureReport, GestureStop>,
 }
 
+#[derive(Default)]
+struct Asker {
+    approve: bool,
+    asked: Vec<(Impact, String)>,
+    outlined: Vec<String>,
+    /// Refuse to outline (the user stopped) after this many outlines.
+    outline_limit: Option<usize>,
+    stop_checks: Cell<usize>,
+    /// Report a stop once `stopped` was asked this many times.
+    stop_after: Option<usize>,
+    /// The user touched the mouse or keyboard.
+    paused: bool,
+}
+
+impl GestureOperator for Asker {
+    fn confirm(&mut self, _: &Element, impact: Impact, what: &str, _: Option<Bounds>) -> bool {
+        self.asked.push((impact, what.to_owned()));
+        self.approve
+    }
+
+    fn about_to_act(&mut self, target: &Element, _: &str, _: Option<Bounds>) -> bool {
+        if self.outline_limit == Some(self.outlined.len()) {
+            return false;
+        }
+        self.outlined.push(target.name.clone());
+        true
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop_checks.set(self.stop_checks.get() + 1);
+        self.stop_after
+            .is_some_and(|after| self.stop_checks.get() > after)
+    }
+    fn paused(&self) -> bool {
+        self.paused
+    }
+}
+
 fn run_with(
     executor: &mut FixtureGestures,
     snapshot: &Snapshot,
     gesture: &Gesture,
     approve: bool,
 ) -> Run {
-    let mut asked = Vec::new();
-    let mut confirm = |impact, what: &str| {
-        asked.push((impact, what.to_owned()));
-        approve
+    let mut asker = Asker {
+        approve,
+        ..Asker::default()
     };
     let result = run(
         executor,
@@ -53,11 +90,13 @@ fn run_with(
         Guard {
             gate: &FixedPolicy,
             require_confirmation: false,
-            confirm: &mut confirm,
-            stop: &|| false,
+            operator: &mut asker,
         },
     );
-    Run { asked, result }
+    Run {
+        asked: asker.asked,
+        result,
+    }
 }
 
 /// The decision the dispatcher gives a plain click on `target`.
@@ -368,10 +407,9 @@ fn a_context_menu_and_a_combo_box_choose_through_the_same_checks() {
 fn a_stop_between_opening_and_choosing_closes_the_menu() {
     let window = file_window();
     let (menu, mut executor) = file_menu(&window, &["Save"]);
-    let checks = Cell::new(0);
-    let stop = || {
-        checks.set(checks.get() + 1);
-        checks.get() > 1
+    let mut asker = Asker {
+        outline_limit: Some(1),
+        ..Asker::default()
     };
     let result = run(
         &mut executor,
@@ -383,15 +421,64 @@ fn a_stop_between_opening_and_choosing_closes_the_menu() {
         Guard {
             gate: &FixedPolicy,
             require_confirmation: false,
-            confirm: &mut |_, _| true,
-            stop: &stop,
+            operator: &mut asker,
         },
     );
     assert_eq!(result, Err(GestureStop::Failed(GestureError::Stopped)));
+    assert_eq!(asker.outlined, ["File"]);
     assert_eq!(
         executor.log,
         [FixtureStep::Opened(menu), FixtureStep::Closed]
     );
+}
+
+fn guard(asker: &mut Asker) -> Guard<'_> {
+    Guard {
+        gate: &FixedPolicy,
+        require_confirmation: false,
+        operator: asker,
+    }
+}
+
+#[test]
+fn each_control_is_outlined_before_it_is_acted_on_and_a_stop_acts_on_nothing() {
+    let window = file_window();
+    let (menu, mut executor) = file_menu(&window, &["Save as"]);
+    let mut asker = Asker::default();
+    let gesture = Gesture::Choose {
+        menu,
+        item: "Save as".into(),
+    };
+    assert!(run(&mut executor, &window, &gesture, guard(&mut asker)).is_ok());
+    assert_eq!(asker.outlined, ["File", "Save as"]);
+
+    let notes = find(&window, "Notes");
+    let archive = find(&window, "Archive");
+    let mut asker = Asker::default();
+    let drag = Gesture::Drag {
+        from: notes,
+        to: archive,
+    };
+    assert!(run(&mut executor, &window, &drag, guard(&mut asker)).is_ok());
+    assert_eq!(asker.outlined, ["Notes", "Archive"]);
+
+    executor.log.clear();
+    let mut asker = Asker {
+        stop_after: Some(0),
+        ..Asker::default()
+    };
+    let result = run(
+        &mut executor,
+        &window,
+        &Gesture::Click {
+            target: notes,
+            click: Click::Double,
+        },
+        guard(&mut asker),
+    );
+    assert_eq!(result, Err(GestureStop::Failed(GestureError::Stopped)));
+    assert!(asker.outlined.is_empty());
+    assert!(executor.log.is_empty());
 }
 
 #[test]
@@ -430,7 +517,7 @@ fn stale_targets_and_unproven_effects_are_reported_honestly() {
 fn a_real_executor_asks_before_every_gesture_as_it_does_before_a_click() {
     let window = file_window();
     let mut executor = FixtureGestures::new(window.clone(), Vec::new());
-    let mut asked = Vec::new();
+    let mut asker = Asker::default();
     let result = run(
         &mut executor,
         &window,
@@ -441,15 +528,14 @@ fn a_real_executor_asks_before_every_gesture_as_it_does_before_a_click() {
         Guard {
             gate: &FixedPolicy,
             require_confirmation: true,
-            confirm: &mut |impact, what: &str| {
-                asked.push((impact, what.to_owned()));
-                false
-            },
-            stop: &|| false,
+            operator: &mut asker,
         },
     );
     assert_eq!(result, Err(GestureStop::Declined(Impact::Unknown)));
-    assert_eq!(asked, [(Impact::Unknown, "right-click 'Notes'".into())]);
+    assert_eq!(
+        asker.asked,
+        [(Impact::Unknown, "right-click 'Notes'".into())]
+    );
 }
 
 #[test]
@@ -713,4 +799,273 @@ fn a_paste_is_refused_when_the_focused_control_cannot_be_identified() {
         executor.password_reads.is_empty(),
         "focus is read only for an item that puts text in"
     );
+}
+
+fn run_as(
+    executor: &mut FixtureGestures,
+    snapshot: &Snapshot,
+    gesture: &Gesture,
+    asker: &mut Asker,
+) -> Result<GestureReport, GestureStop> {
+    run(
+        executor,
+        snapshot,
+        gesture,
+        Guard {
+            gate: &FixedPolicy,
+            require_confirmation: false,
+            operator: asker,
+        },
+    )
+}
+
+#[test]
+fn a_drop_destination_is_checked_for_a_password_again_just_before_the_drag() {
+    let window = snapshot(&[("Report.txt", Role::Other), ("User name", Role::Edit)]);
+    let user = find(&window, "User name");
+    let mut executor = FixtureGestures::new(window.clone(), Vec::new());
+    executor.password_after_reads = Some((1, Field::Control(user)));
+    let run = run_with(
+        &mut executor,
+        &window,
+        &Gesture::Drag {
+            from: find(&window, "Report.txt"),
+            to: user,
+        },
+        true,
+    );
+    assert_eq!(run.result, Err(GestureStop::PasswordField(PasswordRefused)));
+    assert_eq!(
+        executor.password_reads,
+        [Field::Control(user), Field::Control(user)],
+        "read before the outlines and again after them"
+    );
+    assert!(executor.log.is_empty());
+}
+
+#[test]
+fn a_paste_receiver_is_checked_again_just_before_the_menu_opens() {
+    let window = snapshot(&[("Edit", Role::Other)]);
+    let edit = MenuSource::Opener(find(&window, "Edit"));
+    let mut executor = FixtureGestures::new(window.clone(), vec![(edit, vec!["Paste".into()])]);
+    executor.password_after_reads = Some((1, Field::Focused));
+    let mut asker = Asker::default();
+    let result = run_as(
+        &mut executor,
+        &window,
+        &Gesture::Choose {
+            menu: edit,
+            item: "Paste".into(),
+        },
+        &mut asker,
+    );
+    assert_eq!(result, Err(GestureStop::PasswordField(PasswordRefused)));
+    assert_eq!(
+        asker.outlined,
+        ["Edit"],
+        "the second reading follows the outline"
+    );
+    assert!(executor.log.is_empty(), "the menu never opened");
+}
+
+#[test]
+fn a_stop_while_the_menu_opens_ends_the_gesture_without_a_question() {
+    let window = file_window();
+    let (menu, mut executor) = file_menu(&window, &["Save as", "Delete"]);
+    let mut asker = Asker {
+        // Two checks around the opener's outline; the next comes once the menu is open.
+        stop_after: Some(2),
+        ..Asker::default()
+    };
+    let result = run_as(
+        &mut executor,
+        &window,
+        &Gesture::Choose {
+            menu,
+            item: "Delete".into(),
+        },
+        &mut asker,
+    );
+    assert_eq!(result, Err(GestureStop::Failed(GestureError::Stopped)));
+    assert!(
+        asker.asked.is_empty(),
+        "a stop is not turned into a question"
+    );
+    assert_eq!(
+        executor.log,
+        [FixtureStep::Opened(menu), FixtureStep::Closed]
+    );
+}
+
+#[test]
+fn a_pause_cancels_a_drag_in_progress() {
+    let window = file_window();
+    let mut executor = FixtureGestures::new(window.clone(), Vec::new());
+    let mut asker = Asker {
+        paused: true,
+        ..Asker::default()
+    };
+    let result = run_as(
+        &mut executor,
+        &window,
+        &Gesture::Drag {
+            from: find(&window, "Notes"),
+            to: find(&window, "Archive"),
+        },
+        &mut asker,
+    );
+    assert_eq!(result, Err(GestureStop::Failed(GestureError::Stopped)));
+    assert!(executor.log.is_empty(), "nothing was dropped");
+}
+
+#[test]
+fn a_gesture_in_words_names_every_control_it_touches() {
+    let window = file_window();
+    let (file, notes, archive) = (
+        find(&window, "File"),
+        find(&window, "Notes"),
+        find(&window, "Archive"),
+    );
+    let words = |gesture: Gesture| {
+        let words = gesture.words(&window);
+        (words.action, words.controls, words.sentence)
+    };
+    assert_eq!(
+        words(Gesture::Drag {
+            from: notes,
+            to: archive
+        }),
+        (
+            "drag",
+            "Notes onto Archive".into(),
+            "Drag \"Notes\" onto \"Archive\"".into()
+        )
+    );
+    assert_eq!(
+        words(Gesture::Choose {
+            menu: MenuSource::Opener(file),
+            item: "Save as".into()
+        }),
+        (
+            "choose from menu",
+            "File > Save as".into(),
+            "Choose \"Save as\" from the \"File\" menu".into()
+        )
+    );
+    assert_eq!(
+        words(Gesture::Choose {
+            menu: MenuSource::ContextOf(notes),
+            item: "Delete".into()
+        }),
+        (
+            "choose from context menu",
+            "Notes > Delete".into(),
+            "Choose \"Delete\" from the context menu of \"Notes\"".into()
+        )
+    );
+    assert_eq!(
+        words(Gesture::Click {
+            target: notes,
+            click: Click::Right
+        })
+        .2,
+        "Right-click \"Notes\""
+    );
+}
+
+#[test]
+fn a_paste_receiver_is_checked_again_just_before_the_item_is_chosen() {
+    let window = snapshot(&[("Edit", Role::Other)]);
+    let edit = MenuSource::Opener(find(&window, "Edit"));
+    let mut executor = FixtureGestures::new(window.clone(), vec![(edit, vec!["Paste".into()])]);
+    executor.password_after_reads = Some((2, Field::Focused));
+    let mut asker = Asker::default();
+    let result = run_as(
+        &mut executor,
+        &window,
+        &Gesture::Choose {
+            menu: edit,
+            item: "Paste".into(),
+        },
+        &mut asker,
+    );
+    assert_eq!(result, Err(GestureStop::PasswordField(PasswordRefused)));
+    assert_eq!(
+        executor.password_reads,
+        [Field::Focused, Field::Focused, Field::Receiver],
+        "the last reading is of the receiver, not the open menu's focus"
+    );
+    assert_eq!(
+        asker.outlined,
+        ["Edit", "Paste"],
+        "it follows the item's outline"
+    );
+    assert_eq!(
+        executor.log,
+        [FixtureStep::Opened(edit), FixtureStep::Closed],
+        "nothing was pasted"
+    );
+}
+
+#[test]
+fn a_context_menu_paste_rechecks_its_control_just_before_the_item_is_chosen() {
+    let window = snapshot(&[("User name", Role::Edit)]);
+    let user = find(&window, "User name");
+    let menu = MenuSource::ContextOf(user);
+    let mut executor = FixtureGestures::new(window.clone(), vec![(menu, vec!["Paste".into()])]);
+    executor.password_after_reads = Some((5, Field::Control(user)));
+    let result = run_as(
+        &mut executor,
+        &window,
+        &Gesture::Choose {
+            menu,
+            item: "Paste".into(),
+        },
+        &mut Asker::default(),
+    );
+    assert_eq!(result, Err(GestureStop::PasswordField(PasswordRefused)));
+    assert_eq!(executor.password_reads.len(), 6);
+    assert_eq!(
+        executor.log,
+        [FixtureStep::Opened(menu), FixtureStep::Closed]
+    );
+}
+
+#[test]
+fn an_ordinary_fields_context_menu_paste_goes_through_after_the_menu_renews_the_window() {
+    let window = snapshot(&[("Notes", Role::Edit)]);
+    let notes = find(&window, "Notes");
+    let menu = MenuSource::ContextOf(notes);
+    let mut executor = FixtureGestures::new(window.clone(), vec![(menu, vec!["Paste".into()])]);
+    let result = run_as(
+        &mut executor,
+        &window,
+        &Gesture::Choose {
+            menu,
+            item: "Paste".into(),
+        },
+        &mut Asker::default(),
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        executor.password_reads.last(),
+        Some(&Field::MenuControl),
+        "the menu's control is read as itself, not by its stale reference"
+    );
+    assert_eq!(
+        executor.log.last(),
+        Some(&FixtureStep::Chose("Paste".into()))
+    );
+}
+
+#[test]
+fn a_reference_from_before_the_menu_opened_does_not_read_while_it_is_open() {
+    let window = snapshot(&[("Notes", Role::Edit)]);
+    let notes = find(&window, "Notes");
+    let menu = MenuSource::ContextOf(notes);
+    let mut executor = FixtureGestures::new(window, vec![(menu, vec!["Paste".into()])]);
+    assert_eq!(executor.is_password(Field::Control(notes)), Some(false));
+    executor.open_menu(menu, &|| false).unwrap();
+    assert_eq!(executor.is_password(Field::Control(notes)), None);
+    assert_eq!(executor.is_password(Field::MenuControl), Some(false));
 }

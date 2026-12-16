@@ -21,7 +21,7 @@ use crate::{
         contract::{Decision, Impact, Proposal, SafetyGate},
         secret_field::PasswordRefused,
     },
-    uia::contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
+    uia::contract::{Bounds, Element, ElementRef, Role, Snapshot, TreeQuality},
     verification::contract::Verification,
 };
 
@@ -76,6 +76,144 @@ impl Gesture {
             Self::Click { target, .. } => vec![*target],
             Self::Drag { from, to } => vec![*from, *to],
             Self::OpenMenu(menu) | Self::Choose { menu, .. } => vec![menu.target()],
+        }
+    }
+}
+
+impl Gesture {
+    /// What is happening to `target`, for an outline hint: "Right-clicking \"Notes\"".
+    pub fn doing(&self, target: &str) -> String {
+        match self {
+            Self::Click {
+                click: Click::Left, ..
+            } => format!("Clicking \"{target}\""),
+            Self::Click {
+                click: Click::Right,
+                ..
+            } => format!("Right-clicking \"{target}\""),
+            Self::Click {
+                click: Click::Double,
+                ..
+            } => format!("Double-clicking \"{target}\""),
+            Self::Drag { .. } => format!("Dragging with \"{target}\""),
+            Self::OpenMenu(_) => format!("Opening \"{target}\""),
+            Self::Choose { item, .. } if crate::commands::same_name(item, target) => {
+                format!("Choosing \"{target}\"")
+            }
+            Self::Choose { item, .. } => format!("Opening \"{target}\" to choose \"{item}\""),
+        }
+    }
+
+    /// What was done, for a result hint: "Done: right-clicked \"Notes\"."
+    pub fn done(&self, target: &str) -> String {
+        match self {
+            Self::Click {
+                click: Click::Left, ..
+            } => format!("Done: clicked \"{target}\"."),
+            Self::Click {
+                click: Click::Right,
+                ..
+            } => format!("Done: right-clicked \"{target}\"."),
+            Self::Click {
+                click: Click::Double,
+                ..
+            } => format!("Done: double-clicked \"{target}\"."),
+            Self::Drag { .. } => format!("Done: dragged \"{target}\"."),
+            Self::OpenMenu(_) => format!("Done: opened \"{target}\"."),
+            Self::Choose { item, .. } => format!("Done: chose \"{item}\"."),
+        }
+    }
+}
+
+/// A gesture in words for a log, a terminal or a confirmation question: what it does
+/// and every control it touches, by name. A gesture types nothing, so there is no text
+/// to leave out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GestureWords {
+    /// "click", "right-click", "double-click", "drag", "open menu", "open context menu",
+    /// "choose from menu" or "choose from context menu".
+    pub action: &'static str,
+    /// "Notes", "Report.txt onto Archive" or "File > Save as".
+    pub controls: String,
+    /// `Drag "Report.txt" onto "Archive"` or `Choose "Save as" from the "File" menu`.
+    pub sentence: String,
+}
+
+impl Gesture {
+    /// The gesture in words, naming its controls from `snapshot`, the snapshot it was
+    /// resolved against.
+    pub fn words(&self, snapshot: &Snapshot) -> GestureWords {
+        let name = |target: ElementRef| {
+            snapshot
+                .elements
+                .iter()
+                .find(|element| element.reference == target)
+                .map_or_else(
+                    || "?".to_string(),
+                    |element| element.name.trim().to_string(),
+                )
+        };
+        let (action, controls, sentence) = match self {
+            Self::Click { target, click } => {
+                let target = name(*target);
+                let (action, verb) = match click {
+                    Click::Left => ("click", "Click"),
+                    Click::Right => ("right-click", "Right-click"),
+                    Click::Double => ("double-click", "Double-click"),
+                };
+                (action, target.clone(), format!("{verb} \"{target}\""))
+            }
+            Self::Drag { from, to } => {
+                let (from, to) = (name(*from), name(*to));
+                (
+                    "drag",
+                    format!("{from} onto {to}"),
+                    format!("Drag \"{from}\" onto \"{to}\""),
+                )
+            }
+            Self::OpenMenu(MenuSource::Opener(opener)) => {
+                let opener = name(*opener);
+                (
+                    "open menu",
+                    opener.clone(),
+                    format!("Open the \"{opener}\" menu"),
+                )
+            }
+            Self::OpenMenu(MenuSource::ContextOf(target)) => {
+                let target = name(*target);
+                (
+                    "open context menu",
+                    target.clone(),
+                    format!("Open the context menu of \"{target}\""),
+                )
+            }
+            Self::Choose {
+                menu: MenuSource::Opener(opener),
+                item,
+            } => {
+                let opener = name(*opener);
+                (
+                    "choose from menu",
+                    format!("{opener} > {item}"),
+                    format!("Choose \"{item}\" from the \"{opener}\" menu"),
+                )
+            }
+            Self::Choose {
+                menu: MenuSource::ContextOf(target),
+                item,
+            } => {
+                let target = name(*target);
+                (
+                    "choose from context menu",
+                    format!("{target} > {item}"),
+                    format!("Choose \"{item}\" from the context menu of \"{target}\""),
+                )
+            }
+        };
+        GestureWords {
+            action,
+            controls,
+            sentence,
         }
     }
 }
@@ -206,12 +344,29 @@ pub trait GestureExecutor {
     /// UI Automation's `IsPassword` for a control of the window snapshot, or for the
     /// control with keyboard focus. `None` when it cannot be read.
     fn is_password(&mut self, field: Field) -> Option<bool>;
+
+    /// Where an element of the latest snapshot (or open menu) is on screen.
+    fn bounds(&mut self, _element: ElementRef) -> Option<Bounds> {
+        None
+    }
+
+    /// Whether the gesture may bring its window to the front and send input there.
+    /// When not, only UI Automation patterns are used, and a gesture that needs input
+    /// (a drag, a click with no pattern) fails as `Unavailable`.
+    fn allow_foreground(&mut self, _allowed: bool) {}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Field {
     Control(ElementRef),
     Focused,
+    /// The control that had focus when [`Field::Focused`] was last read, read again
+    /// now. An open menu takes focus, so this is how its paste or typing item's
+    /// receiver is read just before the item is chosen.
+    Receiver,
+    /// The control whose context menu is open, read again. Opening a menu reads the
+    /// window anew, so the control's reference from before the menu opened is stale.
+    MenuControl,
 }
 
 /// Why a gesture did not run to the end.
@@ -239,14 +394,41 @@ impl From<GestureError> for GestureStop {
     }
 }
 
+/// The user's side of a gesture: questions, the outline before each act, and the stop.
+pub trait GestureOperator {
+    /// The policy wants `target` confirmed before `what` runs. Return `true` only when
+    /// the user approved it.
+    fn confirm(
+        &mut self,
+        target: &Element,
+        impact: Impact,
+        what: &str,
+        bounds: Option<Bounds>,
+    ) -> bool;
+
+    /// Outline `target` before the executor acts on it. Return `false` to stop.
+    fn about_to_act(&mut self, _target: &Element, _what: &str, _bounds: Option<Bounds>) -> bool {
+        true
+    }
+
+    /// The user asked to stop. Checked before each act and while input is held.
+    fn stopped(&self) -> bool {
+        false
+    }
+
+    /// The command is paused because the user touched the mouse or keyboard. A drag in
+    /// progress takes this as a stop and cancels; before an act, the outline waits it out.
+    fn paused(&self) -> bool {
+        false
+    }
+}
+
 /// What trusted code supplies to run a gesture.
 pub struct Guard<'a> {
     pub gate: &'a dyn SafetyGate,
     /// Passed to `assess_resolved_target` as for a click.
     pub require_confirmation: bool,
-    /// Asked for each control the policy wants confirmed, with a short description.
-    pub confirm: &'a mut dyn FnMut(Impact, &str) -> bool,
-    pub stop: &'a dyn Fn() -> bool,
+    pub operator: &'a mut dyn GestureOperator,
 }
 
 pub fn run(
@@ -256,58 +438,71 @@ pub fn run(
     guard: Guard,
 ) -> Result<GestureReport, GestureStop> {
     let mut guard = guard;
-    let stopped = |guard: &Guard| {
-        if (guard.stop)() {
-            Err(GestureStop::Failed(GestureError::Stopped))
-        } else {
-            Ok(())
-        }
-    };
     match gesture {
         Gesture::Click { target, click } => {
-            let verb = match click {
+            let what = match click {
                 Click::Left => "click",
                 Click::Right => "right-click",
                 Click::Double => "double-click",
             };
-            clear(snapshot, *target, verb, &mut guard)?;
-            stopped(&guard)?;
-            Ok(executor.click(*target, *click, guard.stop)?)
+            let element = clear(executor, snapshot, *target, what, &mut guard)?;
+            outline(executor, element, what, &mut guard)?;
+            let stop = || guard.operator.stopped();
+            Ok(executor.click(*target, *click, &stop)?)
         }
         Gesture::Drag { from, to } => {
-            clear(snapshot, *from, "drag", &mut guard)?;
-            clear(snapshot, *to, "drop onto", &mut guard)?;
+            let source = clear(executor, snapshot, *from, "drag", &mut guard)?;
+            let destination = clear(executor, snapshot, *to, "drop onto", &mut guard)?;
             refuse_password(executor.is_password(Field::Control(*to)))?;
-            stopped(&guard)?;
-            Ok(executor.drag(*from, *to, guard.stop)?)
+            outline(executor, source, "drag", &mut guard)?;
+            outline(executor, destination, "drop onto", &mut guard)?;
+            refuse_password(executor.is_password(Field::Control(*to)))?;
+            let stop = || guard.operator.stopped() || guard.operator.paused();
+            Ok(executor.drag(*from, *to, &stop)?)
         }
         Gesture::OpenMenu(menu) => {
-            clear(snapshot, menu.target(), opening(*menu), &mut guard)?;
-            stopped(&guard)?;
-            Ok(executor.open_menu(*menu, guard.stop)?.report)
+            let what = opening(*menu);
+            let opener = clear(executor, snapshot, menu.target(), what, &mut guard)?;
+            outline(executor, opener, what, &mut guard)?;
+            let stop = || guard.operator.stopped();
+            Ok(executor.open_menu(*menu, &stop)?.report)
         }
         Gesture::Choose { menu, item } => {
-            clear(snapshot, menu.target(), opening(*menu), &mut guard)?;
+            let what = opening(*menu);
+            let opener = clear(executor, snapshot, menu.target(), what, &mut guard)?;
             let typing = puts_text(item) || loose_wordings(item).iter().any(|w| puts_text(w));
+            if typing {
+                refuse_password(password_receiver(executor, *menu, Field::Focused))?;
+            }
+            outline(executor, opener, what, &mut guard)?;
             let receiver = if typing {
-                let receiver = password_receiver(executor, *menu);
+                let receiver = password_receiver(executor, *menu, Field::Focused);
                 refuse_password(receiver)?;
                 receiver
             } else {
                 None
             };
-            stopped(&guard)?;
-            let opened = executor.open_menu(*menu, guard.stop)?;
+            let opened = {
+                let stop = || guard.operator.stopped();
+                executor.open_menu(*menu, &stop)?
+            };
             let chosen = (|| {
-                stopped(&guard)?;
+                if guard.operator.stopped() {
+                    return Err(GestureStop::Failed(GestureError::Stopped));
+                }
                 let chosen = menu_item(&opened.items, item)?;
                 if puts_text(&chosen.name) {
                     refuse_password(receiver)?;
                 }
                 let target = chosen.reference;
-                clear(&in_window(snapshot, chosen), target, "choose", &mut guard)?;
-                stopped(&guard)?;
-                Ok(executor.choose(target, guard.stop)?)
+                let context = in_window(snapshot, chosen);
+                let element = clear(executor, &context, target, "choose", &mut guard)?;
+                outline(executor, element, "choose", &mut guard)?;
+                if typing || puts_text(&chosen.name) {
+                    refuse_password(password_receiver(executor, *menu, Field::Receiver))?;
+                }
+                let stop = || guard.operator.stopped();
+                Ok(executor.choose(target, &stop)?)
             })();
             if chosen.is_err() {
                 executor.close_menu();
@@ -318,15 +513,27 @@ pub fn run(
 }
 
 /// Whether the control a menu's paste or typing item would put text into is a password
-/// field, read before the menu opens and takes focus: the control with focus, and for a
-/// context menu, its control too (a right click focuses it). Read only for an item that
-/// would put text in; any other item is refused as one if it turns out to.
-fn password_receiver(executor: &mut dyn GestureExecutor, menu: MenuSource) -> Option<bool> {
-    let focused = executor.is_password(Field::Focused);
+/// field: the control with focus, and for a context menu, its control too (a right
+/// click focuses it). Read only for an item that would put text in (any other item is
+/// refused as one if it turns out to): once before the opener is outlined, again just
+/// before the menu opens and takes focus, and a last time, as [`Field::Receiver`], just
+/// before the item is chosen (with the menu's control as [`Field::MenuControl`]), so
+/// neither outline's wait can leave the reading stale. A drop's destination is likewise
+/// read again just before the drag.
+fn password_receiver(
+    executor: &mut dyn GestureExecutor,
+    menu: MenuSource,
+    focus: Field,
+) -> Option<bool> {
+    let focused = executor.is_password(focus);
     match menu {
         MenuSource::Opener(_) => focused,
         MenuSource::ContextOf(target) => {
-            match (focused, executor.is_password(Field::Control(target))) {
+            let control = match focus {
+                Field::Receiver => Field::MenuControl,
+                _ => Field::Control(target),
+            };
+            match (focused, executor.is_password(control)) {
                 (Some(false), Some(false)) => Some(false),
                 (Some(true), _) | (_, Some(true)) => Some(true),
                 _ => None,
@@ -395,13 +602,32 @@ fn opening(menu: MenuSource) -> &'static str {
     }
 }
 
-/// Assess `target` exactly as a click on it, and ask when the policy says to.
-fn clear(
-    snapshot: &Snapshot,
-    target: ElementRef,
-    verb: &str,
+/// Show the user what is about to be acted on; a stop or a refusal to outline ends the
+/// gesture before the executor acts.
+fn outline(
+    executor: &mut dyn GestureExecutor,
+    element: &Element,
+    what: &str,
     guard: &mut Guard,
 ) -> Result<(), GestureStop> {
+    let bounds = executor.bounds(element.reference);
+    if guard.operator.stopped() || !guard.operator.about_to_act(element, what, bounds) {
+        return Err(GestureStop::Failed(GestureError::Stopped));
+    }
+    if guard.operator.stopped() {
+        return Err(GestureStop::Failed(GestureError::Stopped));
+    }
+    Ok(())
+}
+
+/// Assess `target` exactly as a click on it, and ask when the policy says to.
+fn clear<'s>(
+    executor: &mut dyn GestureExecutor,
+    snapshot: &'s Snapshot,
+    target: ElementRef,
+    what: &str,
+    guard: &mut Guard,
+) -> Result<&'s Element, GestureStop> {
     let proposal = Proposal {
         action: Action {
             target,
@@ -413,11 +639,13 @@ fn clear(
         assess_resolved_target(snapshot, proposal, guard.require_confirmation)
             .map_err(|error| GestureStop::Failed(error.into()))?;
     match guard.gate.assess(&proposal) {
-        Decision::Allow => Ok(()),
+        Decision::Allow => Ok(element),
         Decision::Block => Err(GestureStop::Blocked),
         Decision::Confirm(impact) => {
-            if (guard.confirm)(impact, &format!("{verb} '{}'", element.name)) {
-                Ok(())
+            let what = format!("{what} '{}'", element.name);
+            let bounds = executor.bounds(target);
+            if guard.operator.confirm(element, impact, &what, bounds) {
+                Ok(element)
             } else {
                 Err(GestureStop::Declined(impact))
             }
@@ -508,6 +736,8 @@ pub struct FixtureGestures {
     snapshot: Snapshot,
     menus: Vec<(MenuSource, Vec<String>)>,
     open: Option<Snapshot>,
+    /// What the open menu was opened from.
+    opened_from: Option<MenuSource>,
     next_version: u64,
     /// Whether gestures show their expected effect.
     pub effective: bool,
@@ -517,6 +747,10 @@ pub struct FixtureGestures {
     pub unreadable_fields: Vec<Field>,
     /// Every field whose kind was read, in order.
     pub password_reads: Vec<Field>,
+    /// A field that reads as a password field once this many fields have been read.
+    pub password_after_reads: Option<(usize, Field)>,
+    /// What [`GestureExecutor::allow_foreground`] was last told.
+    pub foreground_allowed: Option<bool>,
     pub log: Vec<FixtureStep>,
 }
 
@@ -527,11 +761,14 @@ impl FixtureGestures {
             snapshot,
             menus,
             open: None,
+            opened_from: None,
             next_version,
             effective: true,
             password_fields: Vec::new(),
             unreadable_fields: Vec::new(),
             password_reads: Vec::new(),
+            password_after_reads: None,
+            foreground_allowed: None,
             log: Vec::new(),
         }
     }
@@ -587,12 +824,16 @@ impl GestureExecutor for FixtureGestures {
         &mut self,
         from: ElementRef,
         to: ElementRef,
-        _stop: &dyn Fn() -> bool,
+        stop: &dyn Fn() -> bool,
     ) -> Result<GestureReport, GestureError> {
         self.live(from)?;
         self.live(to)?;
         if from == to {
             return Err(GestureError::Unavailable);
+        }
+        // A drag checks `stop` while it holds the button; a stop then drops nothing.
+        if stop() {
+            return Err(GestureError::Stopped);
         }
         self.log.push(FixtureStep::Dragged(from, to));
         Ok(self.report(Method::Input, Effect::WindowChanged))
@@ -629,6 +870,7 @@ impl GestureExecutor for FixtureGestures {
                 .collect(),
         };
         self.open = Some(items.clone());
+        self.opened_from = Some(menu);
         self.log.push(FixtureStep::Opened(menu));
         Ok(OpenedMenu {
             items,
@@ -661,13 +903,44 @@ impl GestureExecutor for FixtureGestures {
     }
 
     fn close_menu(&mut self) {
+        self.opened_from = None;
         if self.open.take().is_some() {
             self.log.push(FixtureStep::Closed);
         }
     }
 
+    fn allow_foreground(&mut self, allowed: bool) {
+        self.foreground_allowed = Some(allowed);
+    }
+
     fn is_password(&mut self, field: Field) -> Option<bool> {
+        let reads = self.password_reads.len();
         self.password_reads.push(field);
+        let read = match (field, self.opened_from, &self.open) {
+            (Field::Receiver, ..) => Field::Focused,
+            (Field::MenuControl, Some(MenuSource::ContextOf(target)), _) => Field::Control(target),
+            (Field::MenuControl, ..) => return None,
+            // An open menu's reading of the window renews its references, as in the
+            // native session: one from before the menu opened no longer reads.
+            (Field::Control(target), _, Some(open)) if target.snapshot != open.version => {
+                return None;
+            }
+            (field, ..) => field,
+        };
+        self.read_password(read, reads)
+    }
+}
+
+impl FixtureGestures {
+    /// Whether `field` reads as a password field after `reads` earlier readings. The
+    /// focus does not move in memory, so the receiver reads as the focused field.
+    fn read_password(&self, field: Field, reads: usize) -> Option<bool> {
+        if self
+            .password_after_reads
+            .is_some_and(|(after, changed)| changed == field && reads >= after)
+        {
+            return Some(true);
+        }
         (!self.unreadable_fields.contains(&field)).then(|| self.password_fields.contains(&field))
     }
 }

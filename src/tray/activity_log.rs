@@ -90,14 +90,24 @@ impl Entry {
             (StepOutcome::NeedsConfirmation(impact), _) => format!("asked first ({impact:?})"),
             _ => "not needed".to_string(),
         };
+        let (control, action) = match &report.gesture {
+            Some(gesture) => {
+                let words = gesture.words(&report.before);
+                (words.controls, words.action.to_string())
+            }
+            None => (
+                report
+                    .target
+                    .as_ref()
+                    .map_or_else(|| "-".to_string(), |target| target.name.clone()),
+                operation.map_or_else(|| "-".to_string(), action_text),
+            ),
+        };
         Self {
             at: SystemTime::now(),
             instruction: instruction_text(clause, operation),
-            control: report
-                .target
-                .as_ref()
-                .map_or_else(|| "-".to_string(), |target| target.name.clone()),
-            action: operation.map_or_else(|| "-".to_string(), action_text),
+            control,
+            action,
             result: outcome_text(report.outcome).to_string(),
             approval,
         }
@@ -110,11 +120,21 @@ impl Entry {
             Answer::Declined => "declined by you".to_string(),
             Answer::TimedOut => format!("no answer in {limit_seconds} s, counted as no"),
         };
+        let (control, action) = match &detail.gesture {
+            Some(approval) => (
+                format!(
+                    "{} (asked about {})",
+                    approval.words.controls, detail.target
+                ),
+                approval.words.action.to_string(),
+            ),
+            None => (detail.target.clone(), action_text(&detail.operation)),
+        };
         Self {
             at: SystemTime::now(),
             instruction: instruction_text(&detail.clause, Some(&detail.operation)),
-            control: detail.target.clone(),
-            action: action_text(&detail.operation),
+            control,
+            action,
             result: match answer {
                 Answer::Approved => "will run",
                 Answer::Declined | Answer::TimedOut => "canceled, nothing was run",
@@ -446,6 +466,7 @@ mod tests {
                 name: name.into(),
             }),
             operation: Some(operation),
+            gesture: None,
             impact: Some(Impact::Routine),
             bounds: None,
             approved,
@@ -505,6 +526,7 @@ mod tests {
             clause: format!("write {secret} in message"),
             remaining: String::new(),
             clarification: None,
+            gesture: None,
         };
         log.append(&Entry::answer(&detail, Answer::TimedOut, 30))
             .unwrap();

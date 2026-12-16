@@ -1607,3 +1607,127 @@ fn the_cli_follows_a_dialog_its_click_opened_and_asks_for_its_risky_ok() {
         ["before_action", "execute Clean up", "follow_dialog"]
     );
 }
+
+/// A desktop window whose gestures run in memory, so the CLI's gesture reports can
+/// be read without a desktop.
+struct GestureDesk {
+    gestures: zipline::actions::gesture::FixtureGestures,
+    snapshot: Snapshot,
+    log: Rc<RefCell<Vec<zipline::actions::gesture::FixtureStep>>>,
+    foreground: Rc<RefCell<Option<bool>>>,
+}
+
+impl GestureDesk {
+    fn new() -> Self {
+        use zipline::actions::gesture::{FixtureGestures, MenuSource};
+        let snapshot = Snapshot {
+            version: 1,
+            quality: TreeQuality::Usable,
+            elements: ["File", "Report", "Archive"]
+                .iter()
+                .enumerate()
+                .map(|(id, name)| Element {
+                    reference: ElementRef {
+                        snapshot: 1,
+                        id: id as u64,
+                    },
+                    role: Role::Other,
+                    name: (*name).into(),
+                })
+                .collect(),
+        };
+        Self {
+            gestures: FixtureGestures::new(
+                snapshot.clone(),
+                vec![(
+                    MenuSource::Opener(ElementRef { snapshot: 1, id: 0 }),
+                    vec!["Save as".into()],
+                )],
+            ),
+            snapshot,
+            log: Rc::default(),
+            foreground: Rc::default(),
+        }
+    }
+}
+
+impl UiDriver for GestureDesk {
+    fn label(&self) -> &str {
+        "gesture-desk"
+    }
+
+    fn is_simulated(&self) -> bool {
+        true
+    }
+
+    fn snapshot(&mut self) -> Snapshot {
+        self.snapshot.clone()
+    }
+
+    fn discard_pending(&mut self) {}
+
+    fn next_event(&mut self, _timeout: Duration) -> Option<UiEvent> {
+        None
+    }
+
+    fn execute(&mut self, _action: &Action, _route: Route) -> Result<Receipt, ActionError> {
+        Err(ActionError::Unavailable)
+    }
+
+    fn gestures(&mut self) -> Option<&mut dyn zipline::actions::gesture::GestureExecutor> {
+        *self.log.borrow_mut() = self.gestures.log.clone();
+        *self.foreground.borrow_mut() = self.gestures.foreground_allowed;
+        Some(&mut self.gestures)
+    }
+}
+
+#[test]
+fn the_cli_describes_gestures_and_a_menu_without_the_item_in_their_own_words() {
+    let dir = TestDir::new("gesture-cli");
+    let desk = GestureDesk::new();
+    let (log, foreground) = (desk.log.clone(), desk.foreground.clone());
+    let mut session = AppSession::new(
+        Box::new(desk),
+        Box::new(FixedPolicy),
+        Box::new(RecordingOverlay::default()),
+        Box::new(zipline::ocr::NoOcr),
+        Box::new(zipline::brain::DisabledBrain),
+        CredentialStore::default(),
+        FileSkills::open(dir.0.join("skills")).unwrap(),
+        Route::BackgroundOnly,
+        Duration::from_millis(1),
+    );
+    let mut io = ScriptedIo::new(Vec::<&str>::new(), []);
+
+    let report = session.run_command("drag Report to Archive", &mut io);
+    assert!(matches!(report, StepReport::Gesture { .. }), "{report:?}");
+    let report = session.run_command("choose Open from the File menu", &mut io);
+    assert!(
+        matches!(report, StepReport::NoSuchItem { several: false, .. }),
+        "{report:?}"
+    );
+    assert_eq!(
+        session.run_spoken_request("drag Report to Archive", &mut io),
+        std::process::ExitCode::SUCCESS
+    );
+    let _ = session.run_spoken_request("choose Open from the File menu", &mut io);
+    session.run_command("right-click Report", &mut io);
+    assert_eq!(
+        *foreground.borrow(),
+        Some(false),
+        "without --allow-foreground a gesture may not take the foreground"
+    );
+    assert!(
+        log.borrow()
+            .contains(&zipline::actions::gesture::FixtureStep::Dragged(
+                ElementRef { snapshot: 1, id: 1 },
+                ElementRef { snapshot: 1, id: 2 },
+            ))
+    );
+    assert!(io.stdout.iter().any(|line| line.contains("\"Report\"")
+        && line.contains("\"Archive\"")
+        && line.starts_with("Verified:")));
+    assert!(io.stdout.iter().any(|line| line.contains("\"Open\"")
+        && line.contains("\"File\"")
+        && line.contains("The menu opened, but no item has that name.")));
+}
