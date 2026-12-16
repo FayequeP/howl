@@ -11,6 +11,7 @@
 use super::{
     Held, HeldInputs, Input, InputWatch, MouseButton, PAUSED_TEXT, PauseLatch, TaskControls,
     WORKING_TEXT, bar_origin, confirm_caption, confirm_note, seconds_left, timed_answer,
+    zipline_input,
 };
 use crate::activity_log::Answer;
 use std::{
@@ -202,6 +203,9 @@ impl SafetyControls {
         } else {
             pause.disarm();
             self.hooks = None;
+            if let Some(controls) = controls() {
+                controls.dispatch.clear();
+            }
         }
         let wanted = active.then(|| pause.is_paused());
         if wanted == self.shown {
@@ -277,16 +281,21 @@ impl Drop for Hooks {
     }
 }
 
-/// `ours`: the event carries the action layer's tag, so Zipline sent it.
-fn observe(input: Option<Input>, held: Option<(Held, bool)>, ours: bool) {
+/// `tagged`: the event carries the action layer's tag, so Zipline sent it. `injected`:
+/// software sent it rather than a mouse or keyboard.
+fn observe(input: Option<Input>, held: Option<(Held, bool)>, tagged: bool, injected: bool) {
     if let Some((key, down)) = held {
+        // Only keys and buttons Zipline itself pressed are ever released by Zipline.
         HELD.lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .observe(key, down, ours);
+            .observe(key, down, tagged);
     }
     let Some(input) = input else {
         return;
     };
+    let ours = zipline_input(tagged, injected, || {
+        controls().is_some_and(|controls| controls.dispatch.covers(Instant::now()))
+    });
     let touched = WATCH
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -312,9 +321,11 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
     unsafe {
         if code >= 0 {
             let event = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-            // Only the action layer's tag marks Zipline's own input. Other injected input,
-            // such as the On-Screen Keyboard or a remote-desktop tool, is the user's.
-            let ours = is_synthetic_input(event.dwExtraInfo);
+            // The action layer's tag marks Zipline's own input. Other injected input, such
+            // as the On-Screen Keyboard or a remote-desktop tool, is the user's unless it
+            // arrives while Zipline dispatches its own action.
+            let tagged = is_synthetic_input(event.dwExtraInfo);
+            let injected = event.flags & LLMHF_INJECTED != 0;
             let button = |button, down| Some((Held::Button(button), down));
             let (input, held) = match wparam.0 as u32 {
                 WM_MOUSEMOVE => (
@@ -334,7 +345,7 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
                 WM_MOUSEWHEEL | WM_MOUSEHWHEEL => (Some(Input::Wheel), None),
                 _ => (None, None),
             };
-            observe(input, held, ours);
+            observe(input, held, tagged, injected);
         }
         CallNextHookEx(None, code, wparam, lparam)
     }
@@ -345,14 +356,18 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     unsafe {
         if code >= 0 {
             let key = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-            let ours = is_synthetic_input(key.dwExtraInfo);
+            let tagged = is_synthetic_input(key.dwExtraInfo);
+            let injected = key.flags.contains(LLKHF_INJECTED);
             match wparam.0 as u32 {
                 WM_KEYDOWN | WM_SYSKEYDOWN => observe(
                     Some(Input::KeyDown(key.vkCode)),
                     Some((Held::Key(key.vkCode), true)),
-                    ours,
+                    tagged,
+                    injected,
                 ),
-                WM_KEYUP | WM_SYSKEYUP => observe(None, Some((Held::Key(key.vkCode), false)), ours),
+                WM_KEYUP | WM_SYSKEYUP => {
+                    observe(None, Some((Held::Key(key.vkCode), false)), tagged, injected)
+                }
                 _ => {}
             }
         }
