@@ -245,6 +245,10 @@ impl UiReader for WindowScope {
     fn is_save_file_name(&mut self, element: ElementRef) -> bool {
         self.reader.is_save_file_name(element)
     }
+
+    fn focus_is_password(&mut self) -> Option<bool> {
+        self.reader.focused_is_password()
+    }
 }
 
 impl UiEvents for WindowScope {

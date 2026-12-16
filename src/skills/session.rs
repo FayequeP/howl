@@ -25,7 +25,7 @@ use crate::{
     overlay::contract::WolfState,
     safety::{
         contract::{Impact, Proposal, SafetyGate},
-        secret_field::check_secret_field,
+        secret_field::{PASSWORD_REFUSAL, check_secret_field},
     },
     uia::contract::{Snapshot, TreeQuality},
     verification::{EventVerifier, contract::Verification},
@@ -626,6 +626,7 @@ impl ReplayHost for LoopHost<'_> {
             StepOutcome::NeedsConfirmation(_) if self.ui.stopped() => Err(STOPPED.into()),
             StepOutcome::NeedsConfirmation(_) => Err("it was not approved".into()),
             StepOutcome::Blocked => Err("Howl never runs administrator actions".into()),
+            StepOutcome::PasswordField => Err(PASSWORD_REFUSAL.into()),
             StepOutcome::ActionFailed(error) => Err(format!("the action failed ({error:?})")),
             StepOutcome::Unmatched | StepOutcome::Ambiguous => {
                 Err("the control changed before it could run".into())

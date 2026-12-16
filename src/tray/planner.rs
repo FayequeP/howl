@@ -492,6 +492,10 @@ impl State<'_, '_> {
             StepOutcome::NeedsConfirmation(_) => {
                 Execution::Failed("the user declined this action".into())
             }
+            StepOutcome::PasswordField => {
+                self.halt = Some(Halt::Password);
+                Execution::Failed(secret_field::PASSWORD_REFUSAL.into())
+            }
             StepOutcome::Blocked => {
                 self.halt = Some(Halt::Blocked(name));
                 Execution::Failed("Howl never runs administrator actions".into())
@@ -840,6 +844,8 @@ mod tests {
         remove_first_after_action: bool,
         /// Text a control already holds, by identity; every other control is empty.
         texts: Vec<(i32, String)>,
+        /// Whether the focused control is a password field; unreadable when unset.
+        focus: Option<Rc<Cell<bool>>>,
     }
 
     impl Window {
@@ -859,6 +865,7 @@ mod tests {
                 clock: None,
                 remove_first_after_action: false,
                 texts: Vec::new(),
+                focus: None,
             }
         }
 
@@ -909,6 +916,10 @@ mod tests {
                     .map(|(_, text)| text.clone())
                     .unwrap_or_default(),
             )
+        }
+
+        fn focus_is_password(&mut self) -> Option<bool> {
+            self.focus.as_ref().map(|focus| focus.get())
         }
     }
 
@@ -1406,6 +1417,52 @@ mod tests {
                 .result
                 .message
                 .starts_with(secret_field::PASSWORD_REFUSAL)
+        );
+    }
+
+    #[test]
+    fn a_model_cannot_click_paste_while_a_password_field_has_focus() {
+        /// The model clicks Paste; `focus` is whether the focused control is a password
+        /// field, or `None` when it cannot be read.
+        fn paste(field: &'static str, focus: Option<bool>) -> (Rig, Ended) {
+            let mut rig = Rig::new();
+            rig.desk.windows[0] = Window::new(
+                "Sign in",
+                &[(Role::Edit, field), (Role::Button, "Paste")],
+                &rig.log,
+            );
+            if let Some(focus) = focus {
+                rig.desk.focused_password.set(focus);
+                rig.desk.windows[0].focus = Some(rig.desk.focused_password.clone());
+            }
+            let mut model = model(&[&[
+                r#"{"step":1,"goal":"The field is pasted into"}"#,
+                r#"{"act":1,"step":1,"do":"click","control":2}"#,
+                r#"{"done":"Done."}"#,
+            ]]);
+            let ended = rig.run(&mut task("paste it"), &mut model, true, usize::MAX);
+            (rig, ended)
+        }
+
+        for focus in [Some(true), None] {
+            let (rig, ended) = paste("Password", focus);
+            assert!(rig.actions().is_empty(), "{:?}", rig.actions());
+            assert!(rig.previews.is_empty(), "nothing is even outlined");
+            assert!(
+                ended
+                    .result
+                    .message
+                    .starts_with(secret_field::PASSWORD_REFUSAL),
+                "{focus:?}: {}",
+                ended.result.message
+            );
+        }
+
+        let (rig, _) = paste("User name", Some(false));
+        assert_eq!(
+            rig.actions(),
+            ["click Paste"],
+            "a plain field takes the paste"
         );
     }
 

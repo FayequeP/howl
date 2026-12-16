@@ -1138,6 +1138,10 @@ impl UiReader for NativeUi {
         Some(text.strip_suffix('\r').unwrap_or(&text).to_owned())
     }
 
+    fn focus_is_password(&mut self) -> Option<bool> {
+        self.focused_is_password()
+    }
+
     fn is_save_file_name(&mut self, element: ElementRef) -> bool {
         self.shared.save_dialog_button().is_some()
             && self
