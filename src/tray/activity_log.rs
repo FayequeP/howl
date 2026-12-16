@@ -11,7 +11,7 @@ use howlpc::{
     skills::{
         replay::{DesktopOperation, ReplayOutcome, StopReason},
         session::{ReplayEvent, stopped_by_user},
-        task::process_stem,
+        task::{TaskStep, process_stem},
     },
     verification::contract::Verification,
 };
@@ -203,6 +203,10 @@ impl Entry {
                 .into(),
                 ..Self::note_for(step(*index))
             },
+            ReplayEvent::Passed {
+                step: index,
+                task_step,
+            } => passed(task_step, step(*index)),
             ReplayEvent::Ended(outcome) => Self {
                 result: ended_text(outcome),
                 ..Self::note_for(replay)
@@ -328,25 +332,48 @@ pub fn action_text(operation: &Operation) -> String {
 
 /// A replayed window action, by program and key, never with a window title.
 fn desktop_action(operation: &DesktopOperation) -> String {
-    let window = |process: &str| match process_stem(process) {
-        stem if stem.is_empty() => "a window".to_string(),
-        stem => format!("the {stem} window"),
-    };
     match operation {
         DesktopOperation::Open(app) => format!("open {}", app.label()),
-        DesktopOperation::SwitchTo(view) => format!("switch to {}", window(&view.process)),
+        DesktopOperation::SwitchTo(view) => {
+            format!("switch to {}", window_label(Some(&view.process)))
+        }
         DesktopOperation::Press { chord, .. } => format!("press {chord}"),
         DesktopOperation::WaitFor { window: wanted, .. } => {
-            format!(
-                "wait for {}",
-                window(wanted.process.as_deref().unwrap_or(""))
-            )
+            format!("wait for {}", window_label(wanted.process.as_deref()))
         }
     }
 }
 
-/// How a replay ended. A window it could not find is not named: its title can hold a
-/// filled-in parameter.
+/// A window by its program, never by its title.
+fn window_label(process: Option<&str>) -> String {
+    match process_stem(process.unwrap_or("")) {
+        stem if stem.is_empty() => "a window".to_string(),
+        stem => format!("the {stem} window"),
+    }
+}
+
+/// A replayed step that finished without an action: a check, named by its saved control
+/// with any parameter left unfilled, or a switch to a window already in front.
+fn passed(task_step: &TaskStep, instruction: String) -> Entry {
+    let (control, action, result) = match task_step {
+        TaskStep::Check { name, .. } => (name.to_string(), "check it appears".into(), "done"),
+        TaskStep::SwitchTo(window) => (
+            "-".into(),
+            format!("switch to {}", window_label(window.process.as_deref())),
+            "already in front",
+        ),
+        _ => ("-".into(), "-".into(), "done"),
+    };
+    Entry {
+        control,
+        action,
+        result: result.into(),
+        ..Entry::note_for(instruction)
+    }
+}
+
+/// How a replay ended. Neither a window title nor an engine's error text is written:
+/// either can hold a filled-in parameter or text the replay typed.
 fn ended_text(outcome: &ReplayOutcome) -> String {
     let stop = match outcome {
         ReplayOutcome::Completed => return "completed".into(),
@@ -361,6 +388,7 @@ fn ended_text(outcome: &ReplayOutcome) -> String {
         StopReason::WindowNotFound(_) => {
             format!("failed at step {at}: the window it needs is not open")
         }
+        StopReason::Failed(_) => format!("failed at step {at}: it could not be carried out"),
         reason => format!("failed at step {at}: {reason}"),
     }
 }
@@ -966,7 +994,7 @@ mod tests {
 
         /// The person and the tray's window thread: answers each question with `answer`
         /// and logs it as the tray does, and presses the stop key while the control named
-        /// `stop_at` is outlined.
+        /// `stop_at` is outlined or asked about.
         struct Person<'a> {
             log: &'a ActivityLog,
             answer: Answer,
@@ -993,6 +1021,12 @@ mod tests {
             }
 
             fn ask(&mut self, request: &Confirmation) -> bool {
+                if self
+                    .stop_at
+                    .is_some_and(|name| request.description.contains(name))
+                {
+                    self.stopped.set(true);
+                }
                 let question = SavedStepQuestion {
                     task: TASK.into(),
                     request: request.clone(),
@@ -1205,6 +1239,62 @@ mod tests {
                 line.contains("failed at step 2: the window it needs is not open"),
                 "{line}"
             );
+
+            let closed = ReplayOutcome::Stopped(howlpc::skills::replay::ReplayStop {
+                step: 2,
+                description: "press Ctrl+S".into(),
+                reason: StopReason::Failed(format!("the window \"{filled} - Notepad\" closed")),
+            });
+            let line = Entry::replay(TASK, &ReplayEvent::Ended(&closed)).line();
+            assert!(!line.contains("4417"), "{line}");
+            assert!(
+                line.contains("failed at step 3: it could not be carried out"),
+                "{line}"
+            );
+        }
+
+        #[test]
+        fn a_check_or_a_switch_to_the_window_in_front_still_logs_its_step() {
+            let mut steps = task("Save").steps;
+            steps.insert(
+                2,
+                TaskStep::Check {
+                    role: Role::Button,
+                    name: Template::literal("Save"),
+                },
+            );
+            steps.insert(3, TaskStep::SwitchTo(WindowMatch::process("notepad")));
+            let task = Task {
+                name: TASK.into(),
+                home: None,
+                steps,
+            };
+            let lines = replay_logged("replay-passed", &task, Answer::Declined, None);
+            assert_eq!(
+                columns(&lines[3..5]),
+                [
+                    "instruction: replay \"weekly note\", step 3 | control: Save | action: check it appears | result: done | approval: -",
+                    "instruction: replay \"weekly note\", step 4 | control: - | action: switch to the notepad window | result: already in front | approval: -",
+                ]
+            );
+            assert!(lines[5].contains("step 5 | control: Save"), "{lines:#?}");
+            assert!(lines[6].contains("result: completed"), "{lines:#?}");
+            assert_eq!(lines.len(), 7, "{lines:#?}");
+        }
+
+        #[test]
+        fn stopping_while_a_question_is_open_is_logged_as_a_stop() {
+            let lines = replay_logged(
+                "replay-stop-asked",
+                &task("Delete draft"),
+                Answer::Declined,
+                Some("Delete draft"),
+            );
+            assert!(
+                lines[4].contains("result: stopped by you at step 3 |"),
+                "{lines:#?}"
+            );
+            assert_eq!(lines.len(), 5, "{lines:#?}");
         }
     }
 

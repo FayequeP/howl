@@ -8,7 +8,7 @@ use super::{
     StoreError, TaskStore,
     record::{Executed, JournalEntry, Outcome, RecordError, record_task},
     replay::{Confirmation, DesktopOperation, ReplayHost, ReplayOutcome, StopReason, replay_task},
-    task::{AppRef, Task, TitleMatch, WindowMatch, WindowView, parameter_key},
+    task::{AppRef, Task, TaskStep, TitleMatch, WindowMatch, WindowView, parameter_key},
 };
 use crate::{
     actions::{
@@ -470,6 +470,12 @@ pub enum ReplayEvent<'a> {
         approved: bool,
         verification: Option<Verification>,
     },
+    /// The zero-based `step` finished without an action of its own: a check, or a switch
+    /// to a window that was already in front.
+    Passed {
+        step: usize,
+        task_step: &'a TaskStep,
+    },
     Ended(&'a ReplayOutcome),
 }
 
@@ -513,6 +519,7 @@ pub fn replay(
         approved: None,
         stopped: false,
         step: 0,
+        logged: false,
     };
     let mut outcome = replay_task(task, &[], &mut host, timeout.max(Duration::from_secs(2)));
     if let ReplayOutcome::Stopped(stop) = &mut outcome
@@ -557,6 +564,8 @@ struct LoopHost<'a> {
     stopped: bool,
     /// The zero-based step being replayed.
     step: usize,
+    /// Whether that step has written an action line.
+    logged: bool,
 }
 
 impl LoopHost<'_> {
@@ -657,6 +666,7 @@ impl ReplayHost for LoopHost<'_> {
             Step::new(move |_: &Snapshot| Resolved::Proposal(proposal.clone())),
         );
         if !matches!(report.outcome, StepOutcome::NeedsConfirmation(_)) {
+            self.logged = true;
             self.ui.record(ReplayEvent::Acted {
                 step: self.step,
                 report: &report,
@@ -726,6 +736,7 @@ impl ReplayHost for LoopHost<'_> {
             .execute(&action)
             .map(|report| report.verification())
             .map_err(|error| error.to_string());
+        self.logged = true;
         self.ui.record(ReplayEvent::Desktop {
             step: self.step,
             operation,
@@ -746,6 +757,8 @@ impl ReplayHost for LoopHost<'_> {
             return false;
         }
         if !self.ui.ask(request) {
+            // The stop key closes an open question too: that is a stop, not a decline.
+            self.stopped = self.ui.stopped();
             return false;
         }
         self.approved = Some(request.clone());
@@ -758,6 +771,16 @@ impl ReplayHost for LoopHost<'_> {
 
     fn begin_step(&mut self, step: usize) {
         self.step = step;
+        self.logged = false;
+    }
+
+    fn end_step(&mut self, task_step: &TaskStep) {
+        if !self.logged {
+            self.ui.record(ReplayEvent::Passed {
+                step: self.step,
+                task_step,
+            });
+        }
     }
 }
 

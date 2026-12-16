@@ -71,6 +71,8 @@ pub trait ReplayHost {
     fn announce(&mut self, _message: &str) {}
     /// The zero-based step that the host calls that follow belong to.
     fn begin_step(&mut self, _step: usize) {}
+    /// The step that `begin_step` named finished without stopping the replay.
+    fn end_step(&mut self, _step: &TaskStep) {}
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -194,6 +196,7 @@ pub fn replay_task(
                 reason,
             });
         }
+        replay.host.end_step(step);
     }
     ReplayOutcome::Completed
 }
