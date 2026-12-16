@@ -42,7 +42,9 @@ const STOPPED_BY_USER: &str = "the user stopped the task";
 const SUMMARY_LIMIT: usize = 120;
 
 /// Which model a task uses: the cloud model the user switched on, else the local model
-/// when it is on and downloaded, else nothing, with the reason in plain words.
+/// when it is on and downloaded, else nothing, with the reason in plain words. Cloud
+/// settings that cannot be read choose nothing, so the user's cloud choice is never
+/// silently replaced by the local model.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Choice {
     Cloud(ModelSettings),
@@ -71,20 +73,18 @@ pub fn choose(
     local: Option<&'static ModelSpec>,
     local_ready: impl Fn(&ModelSpec) -> Result<(), LocalModelError>,
 ) -> Choice {
-    let unreadable = match cloud {
-        Ok(ModelSettings::Off) => None,
+    match cloud {
+        Ok(ModelSettings::Off) => {}
         Ok(settings) => return Choice::Cloud(settings),
-        Err(failure) => Some(failure),
-    };
-    let missing = |text: &str| match unreadable {
-        Some(failure) => Choice::None(format!("{} {text}", failure.message())),
-        None => Choice::None(text.to_owned()),
-    };
+        Err(failure) => return Choice::None(format!("{} Nothing was run.", failure.message())),
+    }
     match local.map(|spec| (spec, local_ready(spec))) {
         Some((spec, Ok(()))) => Choice::Local(spec),
-        Some((_, Err(LocalModelError::NotDownloaded { .. }))) => missing(NOT_DOWNLOADED),
-        Some((_, Err(error))) => missing(&sentence(&error.to_string())),
-        None => missing(NEEDS_MODEL),
+        Some((_, Err(LocalModelError::NotDownloaded { .. }))) => {
+            Choice::None(NOT_DOWNLOADED.into())
+        }
+        Some((_, Err(error))) => Choice::None(sentence(&error.to_string())),
+        None => Choice::None(NEEDS_MODEL.into()),
     }
 }
 
@@ -2018,12 +2018,18 @@ mod tests {
             choose(Ok(ModelSettings::Off), saved_local(None, None), ready),
             Choice::None(NEEDS_MODEL.into())
         );
+        let unreadable = Choice::None(format!(
+            "{} Nothing was run.",
+            ModelFailure::InvalidSettings.message()
+        ));
         assert_eq!(
             choose(Err(ModelFailure::InvalidSettings), small, ready),
-            Choice::None(format!(
-                "{} {NEEDS_MODEL}",
-                ModelFailure::InvalidSettings.message()
-            ))
+            unreadable
+        );
+        assert_eq!(
+            choose(Err(ModelFailure::InvalidSettings), big, ready),
+            unreadable,
+            "unreadable cloud settings never fall back to a ready local model"
         );
     }
 
