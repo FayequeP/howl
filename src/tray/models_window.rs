@@ -280,7 +280,7 @@ fn gigabytes(bytes: u64) -> String {
 /// One local model as the list shows it.
 pub fn model_line(spec: &ModelSpec) -> String {
     format!(
-        "{} · {} to download · needs {} free",
+        "{} · {} download · needs {} free",
         spec.name,
         gigabytes(spec.bytes),
         gigabytes(spec.min_available)
@@ -495,7 +495,7 @@ mod tests {
     fn the_local_model_shows_its_size_and_state_before_any_download() {
         assert_eq!(
             model_line(&QWEN3_5_4B),
-            "Qwen3.5-4B · 2.1 GB to download · needs 3.5 GB free"
+            "Qwen3.5-4B · 2.1 GB download · needs 3.5 GB free"
         );
         let nothing = OnDisk {
             runtime: false,
@@ -604,7 +604,9 @@ mod ui {
     const DOWNLOAD: usize = 1010;
     const CLOSE: usize = 1011;
     const WIDTH: i32 = 560;
-    const HEIGHT: i32 = 564;
+    const HEIGHT: i32 = 612;
+    /// One line of body text (15 px Segoe UI) in 96-dpi units; scaled with the rest.
+    const LINE: i32 = 21;
 
     /// Results from the sign-in and download threads.
     enum Event {
@@ -872,37 +874,37 @@ mod ui {
             label("Model for multi-step tasks", [24, 16, 512, 22], heading)?;
             label(
                 "Single commands always use Zipline's own rules. A model plans tasks with several steps.",
-                [24, 40, 512, 36],
+                [24, 40, 512, 2 * LINE],
                 body,
             )?;
-            label("&Use:", [24, 84, 120, 20], body)?;
+            label("&Use:", [24, 92, 120, 20], body)?;
             let provider = control(
                 w!("COMBOBOX"),
                 "",
                 combo,
-                [150, 80, 386, 200],
+                [150, 88, 386, 200],
                 PROVIDER,
                 body,
             )?;
-            label("Model &name:", [24, 118, 120, 20], body)?;
-            let model = control(w!("EDIT"), "", edit, [150, 114, 386, 26], MODEL, body)?;
-            label("Server &address:", [24, 152, 120, 20], body)?;
-            let address = control(w!("EDIT"), "", edit, [150, 148, 386, 26], ADDRESS, body)?;
-            label("API &key:", [24, 186, 120, 20], body)?;
+            label("Model &name:", [24, 126, 120, 20], body)?;
+            let model = control(w!("EDIT"), "", edit, [150, 122, 386, 26], MODEL, body)?;
+            label("Server &address:", [24, 160, 120, 20], body)?;
+            let address = control(w!("EDIT"), "", edit, [150, 156, 386, 26], ADDRESS, body)?;
+            label("API &key:", [24, 194, 120, 20], body)?;
             let key = control(
                 w!("EDIT"),
                 "",
                 edit | ES_PASSWORD as u32,
-                [150, 182, 386, 26],
+                [150, 190, 386, 26],
                 KEY,
                 body,
             )?;
-            let account = label("", [150, 212, 386, 36], body)?;
+            let account = label("", [150, 220, 386, 2 * LINE], body)?;
             let sign_in = control(
                 w!("BUTTON"),
                 "&Sign in with ChatGPT...",
                 push,
-                [150, 250, 190, 30],
+                [150, 266, 190, 30],
                 SIGN_IN,
                 body,
             )?;
@@ -910,7 +912,7 @@ mod ui {
                 w!("BUTTON"),
                 "&Forget saved key",
                 push,
-                [346, 250, 190, 30],
+                [346, 266, 190, 30],
                 FORGET,
                 body,
             )?;
@@ -918,36 +920,36 @@ mod ui {
                 w!("BUTTON"),
                 "S&witch on",
                 tab | BS_DEFPUSHBUTTON as u32,
-                [386, 288, 150, 30],
+                [386, 304, 150, 30],
                 APPLY,
                 body,
             )?;
-            let status = label("", [24, 324, 512, 54], body)?;
+            let status = label("", [24, 340, 512, 3 * LINE], body)?;
 
-            label("Local model", [24, 386, 512, 22], heading)?;
+            label("Local model", [24, 410, 512, 22], heading)?;
             let local_on = control(
                 w!("BUTTON"),
                 "Use the &local model (it runs on this PC; nothing leaves the PC)",
                 tab | BS_AUTOCHECKBOX as u32,
-                [24, 412, 512, 24],
+                [24, 436, 512, 24],
                 LOCAL_ON,
                 body,
             )?;
-            label("&Model:", [24, 446, 60, 20], body)?;
+            label("&Model:", [24, 466, 512, 20], body)?;
             let local_model = control(
                 w!("COMBOBOX"),
                 "",
                 combo,
-                [90, 442, 446, 200],
+                [24, 488, 512, 200],
                 LOCAL_MODEL,
                 body,
             )?;
-            let local_status = label("", [24, 476, 512, 36], body)?;
+            let local_status = label("", [24, 520, 512, 2 * LINE], body)?;
             let download = control(
                 w!("BUTTON"),
                 "&Download...",
                 push,
-                [24, 518, 150, 30],
+                [24, 568, 150, 30],
                 DOWNLOAD,
                 body,
             )?;
@@ -955,7 +957,7 @@ mod ui {
                 w!("BUTTON"),
                 "Close",
                 push,
-                [386, 518, 150, 30],
+                [386, 568, 150, 30],
                 CLOSE,
                 body,
             )?;
