@@ -32,7 +32,7 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::{Error, PCWSTR, w},
+    core::{BOOL, Error, PCWSTR, w},
 };
 
 use super::{
@@ -95,7 +95,7 @@ struct Windows {
 struct Scene {
     hint: DisplayHint,
     desktop: TargetRect,
-    screen: TargetRect,
+    screens: Vec<TargetRect>,
     work: TargetRect,
     monitor: String,
     metrics: Metrics,
@@ -554,6 +554,27 @@ unsafe fn hide(windows: &Windows) {
     }
 }
 
+/// The rectangle of every monitor on the desktop.
+fn screens() -> Vec<TargetRect> {
+    unsafe extern "system" fn add(_: HMONITOR, _: HDC, rect: *mut RECT, data: LPARAM) -> BOOL {
+        unsafe {
+            let rect = *rect;
+            (*(data.0 as *mut Vec<TargetRect>)).push(TargetRect {
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom,
+            });
+        }
+        true.into()
+    }
+    let mut screens = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(add), LPARAM((&raw mut screens) as isize));
+    }
+    screens
+}
+
 /// Whether the primary mouse button is down right now.
 fn primary_button_held() -> bool {
     unsafe {
@@ -601,13 +622,6 @@ unsafe fn prepare(
         if !GetMonitorInfoW(monitor, (&raw mut info).cast()).as_bool() {
             return None;
         }
-        let rect = info.monitorInfo.rcMonitor;
-        let screen = TargetRect {
-            left: rect.left,
-            top: rect.top,
-            right: rect.right,
-            bottom: rect.bottom,
-        };
         let rect = info.monitorInfo.rcWork;
         let work = TargetRect {
             left: rect.left,
@@ -643,7 +657,7 @@ unsafe fn prepare(
         Some(Scene {
             hint,
             desktop,
-            screen,
+            screens: screens(),
             work,
             monitor: monitor_name,
             metrics,
@@ -718,7 +732,7 @@ unsafe fn present_marker(windows: &Windows, scene: &Scene, opacity: f32) -> Opti
         let marked = hint
             .target
             .filter(|_| opacity > 0.0)
-            .and_then(|target| marker(target, scene.desktop, scene.screen, pointing, metrics));
+            .and_then(|target| marker(target, scene.desktop, &scene.screens, pointing, metrics));
         let Some(marked) = marked else {
             let _ = ShowWindow(windows.marker, SW_HIDE);
             return Some(());
@@ -1104,7 +1118,7 @@ mod tests {
                 target: Some(target),
             },
             desktop: work,
-            screen: work,
+            screens: vec![work],
             work,
             monitor: "DISPLAY1".into(),
             metrics,

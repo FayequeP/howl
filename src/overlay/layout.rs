@@ -175,13 +175,13 @@ pub(super) fn companion(
         .or(Some(placed))
 }
 
-/// The outline around `target`, clipped to the desktop and kept on its
-/// monitor's `screen` at its edges, and with `pointer` the target cursor
-/// pointing at its centre.
+/// The outline around `target`, clipped to the desktop and pulled in from any
+/// edge that faces no monitor in `screens`, and with `pointer` the target
+/// cursor pointing at its centre.
 pub(super) fn marker(
     target: TargetRect,
     desktop: TargetRect,
-    screen: TargetRect,
+    screens: &[TargetRect],
     pointer: bool,
     metrics: &Metrics,
 ) -> Option<Marker> {
@@ -197,11 +197,29 @@ pub(super) fn marker(
         }
     });
     let reach = metrics.outline_reach();
+    let across = || {
+        screens
+            .iter()
+            .filter(|screen| screen.left < target.right && screen.right > target.left)
+    };
+    let along = || {
+        screens
+            .iter()
+            .filter(|screen| screen.top < target.bottom && screen.bottom > target.top)
+    };
     let inside = TargetRect {
-        left: target.left.max(screen.left + reach),
-        top: target.top.max(screen.top + reach),
-        right: target.right.min(screen.right - reach),
-        bottom: target.bottom.min(screen.bottom - reach),
+        left: target
+            .left
+            .max(along().map(|s| s.left).min().unwrap_or(desktop.left) + reach),
+        top: target
+            .top
+            .max(across().map(|s| s.top).min().unwrap_or(desktop.top) + reach),
+        right: target
+            .right
+            .min(along().map(|s| s.right).max().unwrap_or(desktop.right) - reach),
+        bottom: target
+            .bottom
+            .min(across().map(|s| s.bottom).max().unwrap_or(desktop.bottom) - reach),
     };
     let outline = if inside.width() > 0 && inside.height() > 0 {
         inside
@@ -411,15 +429,15 @@ mod tests {
         let metrics = Metrics::at_dpi(96);
         let desktop = rect(0, 0, 800, 600);
         let target = rect(400, 380, 520, 420);
-        let marked = marker(target, desktop, desktop, true, &metrics).unwrap();
+        let marked = marker(target, desktop, &[desktop], true, &metrics).unwrap();
         assert_eq!(marked.cursor, Some(rect(458, 398, 490, 430)));
         assert_eq!(marked.window, rect(397, 377, 523, 430));
-        let plain = marker(target, desktop, desktop, false, &metrics).unwrap();
+        let plain = marker(target, desktop, &[desktop], false, &metrics).unwrap();
         assert_eq!(
             (plain.cursor, plain.window),
             (None, rect(397, 377, 523, 423))
         );
-        let clipped = marker(rect(-10, -10, 30, 20), desktop, desktop, false, &metrics).unwrap();
+        let clipped = marker(rect(-10, -10, 30, 20), desktop, &[desktop], false, &metrics).unwrap();
         assert_eq!(clipped.target, rect(0, 0, 30, 20));
         assert_eq!(
             clipped.outline,
@@ -429,7 +447,7 @@ mod tests {
         assert_eq!(clipped.window, rect(0, 0, 33, 23));
         assert_eq!(plain.outline, target);
         assert_eq!(
-            marker(rect(900, 10, 930, 20), desktop, desktop, false, &metrics),
+            marker(rect(900, 10, 930, 20), desktop, &[desktop], false, &metrics),
             None
         );
     }
@@ -440,8 +458,25 @@ mod tests {
         let desktop = rect(0, 0, 3520, 1080);
         let screen = rect(1920, 180, 3520, 1080);
         let close = rect(3474, 180, 3520, 210);
-        let marked = marker(close, desktop, screen, false, &metrics).unwrap();
+        let marked = marker(
+            close,
+            desktop,
+            &[rect(0, 0, 1920, 1080), screen],
+            false,
+            &metrics,
+        )
+        .unwrap();
         assert!(marked.window.top >= screen.top, "{:?}", marked.window);
         assert!(marked.window.right <= screen.right, "{:?}", marked.window);
+    }
+
+    #[test]
+    fn a_target_across_two_monitors_keeps_its_whole_outline() {
+        let metrics = Metrics::at_dpi(96);
+        let desktop = rect(0, 0, 3840, 1080);
+        let screens = [rect(0, 0, 1920, 1080), rect(1920, 0, 3840, 1080)];
+        let spanning = rect(1800, 300, 2000, 340);
+        let marked = marker(spanning, desktop, &screens, false, &metrics).unwrap();
+        assert_eq!(marked.outline, spanning);
     }
 }
