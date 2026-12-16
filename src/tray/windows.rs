@@ -8,7 +8,7 @@ use crate::{
         CONFIRM_TIMEOUT, PAUSED_HINT, TaskControls,
         native::{self as safety, SafetyControls},
     },
-    shell::{self, ConfirmationDetail, MODES, PendingClarification},
+    shell::{self, ConfirmationDetail, PendingClarification},
     skills::{self as saved, MenuChoice},
     skills_confirm::SavedStepQuestion,
     voice::{self, Finished, HoldMode, Job, Request, UpdateKind, Worker},
@@ -104,13 +104,11 @@ const STILL_WORKING: &str = "Still working on the last command. Press Esc twice 
 const TYPING_PROMPT: &str = "Type what to do, then press Enter. Esc closes this box.";
 const VOICE_TIMER: usize = 1;
 const SETTINGS: usize = 102;
-const SAVE: usize = 103;
 const OPEN: usize = 104;
 const EXIT: usize = 105;
 const TALK: usize = 106;
 const SETUP: usize = 107;
 const WINDOW_CLOSED: usize = 108;
-const PROVIDER: usize = 109;
 const RUN: usize = 110;
 const STOP: usize = 111;
 const ACTIVITY_LOG: usize = 112;
@@ -237,15 +235,11 @@ struct WizardUi {
 
 struct App {
     command: HWND,
-    settings: HWND,
     wizard_ui: WizardUi,
     target_label: HWND,
     command_edit: HWND,
     talk_button: HWND,
     result: HWND,
-    provider: HWND,
-    settings_status: HWND,
-    preference_path: Option<PathBuf>,
     first_run_marker: Option<PathBuf>,
     voice_root: Option<PathBuf>,
     wizard: RefCell<WizardState>,
@@ -325,9 +319,8 @@ impl App {
                 subheading: layout.font(15, FW_SEMIBOLD.0 as i32),
                 heading: layout.font(25, FW_SEMIBOLD.0 as i32),
             };
-            let (command, settings, wizard_win) = (
+            let (command, wizard_win) = (
                 layout.window(COMMAND_TITLE, 520, 298)?,
-                layout.window(w!("Zipline · Provider settings"), 520, 270)?,
                 layout.window(WIZARD_TITLE, 560, 398)?,
             );
             let controls = Arc::new(TaskControls::new(ActivityLog::new(
@@ -402,64 +395,6 @@ impl App {
                 SETTINGS,
                 fonts.body,
                 false,
-            )?;
-
-            // Provider settings controls
-            layout.label(
-                settings,
-                w!("Provider settings"),
-                [24, 18, 472, 34],
-                fonts.heading,
-            )?;
-            layout.label(
-                settings,
-                w!("Zipline currently runs with rules only. Optional providers are not connected."),
-                [24, 61, 472, 42],
-                fonts.body,
-            )?;
-            layout.label(
-                settings,
-                w!("&Preferred provider"),
-                [24, 109, 472, 22],
-                fonts.body,
-            )?;
-            let provider = layout.control(
-                settings,
-                w!("COMBOBOX"),
-                w!(""),
-                WINDOW_EX_STYLE(0),
-                WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
-                [24, 133, 472, 156],
-                PROVIDER,
-                fonts.body,
-            )?;
-            for mode in MODES {
-                let label = wide(shell::mode_label(mode));
-                if SendMessageW(
-                    provider,
-                    CB_ADDSTRING,
-                    None,
-                    Some(LPARAM(label.as_ptr() as isize)),
-                )
-                .0 < 0
-                {
-                    return Err(Error::new(E_FAIL, "Could not populate providers."));
-                }
-            }
-            layout.label(
-                settings,
-                w!("Saving a preference does not enable network requests or share data."),
-                [24, 171, 472, 42],
-                fonts.body,
-            )?;
-            let settings_status = layout.label(settings, w!(""), [24, 224, 326, 38], fonts.body)?;
-            layout.button(
-                settings,
-                w!("&Save preference"),
-                [366, 224, 130, 30],
-                SAVE,
-                fonts.body,
-                true,
             )?;
 
             // First-run setup wizard controls
@@ -600,14 +535,11 @@ impl App {
 
             let app = Self {
                 command,
-                settings,
                 wizard_ui,
                 target_label,
                 command_edit,
                 talk_button,
                 result,
-                provider,
-                settings_status,
                 tray,
                 hotkey,
                 voice: None,
@@ -631,8 +563,6 @@ impl App {
                 wolf: None,
                 menu_tasks: Vec::new(),
                 _fonts: fonts,
-                preference_path: env::var_os("LOCALAPPDATA")
-                    .map(|root| PathBuf::from(root).join("Zipline").join("provider")),
                 first_run_marker,
                 voice_root,
                 wizard: RefCell::new(wizard_state),
@@ -1308,16 +1238,11 @@ impl App {
         }
         unsafe {
             let foreground = GetForegroundWindow();
-            if foreground != self.command
-                && foreground != self.settings
-                && foreground != self.wizard_ui.window
-            {
+            if foreground != self.command && foreground != self.wizard_ui.window {
                 return false;
             }
             if msg.message == WM_KEYDOWN {
-                let combo_open = foreground == self.settings
-                    && SendMessageW(self.provider, CB_GETDROPPEDSTATE, None, None).0 != 0;
-                if !combo_open && msg.wParam.0 == VK_ESCAPE.0 as usize {
+                if msg.wParam.0 == VK_ESCAPE.0 as usize {
                     self.stop_active_audio();
                     if foreground == self.command {
                         self.close_typing();
@@ -1410,8 +1335,6 @@ impl App {
                 OPEN => self.open_command(),
                 SETTINGS => self.open_settings(),
                 SETUP => self.open_wizard(decode_setup_step(param)),
-                SAVE => self.save_settings(),
-                PROVIDER => set_text(self.settings_status, ""),
                 WIZ_PRIMARY => self.wizard_primary_action(),
                 WIZ_SECONDARY => self.wizard_secondary_action(),
                 WIZ_SETTINGS => self.open_mic_settings(),
@@ -1490,40 +1413,6 @@ impl App {
 
     unsafe fn open_settings(&self) {
         models_window::open();
-    }
-
-    #[allow(dead_code)]
-    unsafe fn open_provider_preference(&self) {
-        unsafe {
-            let Some((mode, status)) = shell::preference_on_open(
-                IsWindowVisible(self.settings).as_bool(),
-                self.preference_path.as_deref(),
-            ) else {
-                let _ = SetForegroundWindow(self.settings);
-                return;
-            };
-            let selected = MODES.iter().position(|&choice| choice == mode).unwrap_or(0);
-            SendMessageW(self.provider, CB_SETCURSEL, Some(WPARAM(selected)), None);
-            set_text(self.settings_status, status);
-            show(self.settings, self.provider);
-        }
-    }
-
-    unsafe fn save_settings(&self) {
-        unsafe {
-            let selected = SendMessageW(self.provider, CB_GETCURSEL, None, None).0 as usize;
-            let Some((&mode, path)) = MODES.get(selected).zip(self.preference_path.as_deref())
-            else {
-                set_text(self.settings_status, "Could not save preference.");
-                return;
-            };
-            let status = if shell::save_preference(path, mode).is_ok() {
-                "Preference saved. Rules only remains active."
-            } else {
-                "Could not save preference."
-            };
-            set_text(self.settings_status, status);
-        }
     }
 
     unsafe fn wizard_primary_action(&self) {
@@ -1953,7 +1842,6 @@ impl Drop for App {
                 let _ = UnregisterHotKey(Some(self.command), HOTKEY);
             }
             let _ = DestroyWindow(self.command);
-            let _ = DestroyWindow(self.settings);
             let _ = DestroyWindow(self.wizard_ui.window);
         }
     }
@@ -2249,9 +2137,6 @@ unsafe extern "system" fn window_proc(
             DM_GETDEFID if GetDlgItem(Some(hwnd), RUN as i32).is_ok() => {
                 return LRESULT(((DC_HASDEFID as isize) << 16) | RUN as isize);
             }
-            DM_GETDEFID if GetDlgItem(Some(hwnd), SAVE as i32).is_ok() => {
-                return LRESULT(((DC_HASDEFID as isize) << 16) | SAVE as isize);
-            }
             DM_GETDEFID if GetDlgItem(Some(hwnd), WIZ_NEXT as i32).is_ok() => {
                 return LRESULT(((DC_HASDEFID as isize) << 16) | WIZ_NEXT as isize);
             }
@@ -2340,8 +2225,7 @@ fn control_notification(wparam: WPARAM) -> Option<usize> {
     let id = wparam.0 & 0xffff;
     let code = (wparam.0 >> 16) as u32;
     match (id, code) {
-        (PROVIDER, CBN_SELCHANGE) => Some(id),
-        (id, BN_CLICKED) if id != PROVIDER => Some(id),
+        (id, BN_CLICKED) => Some(id),
         _ => None,
     }
 }
@@ -2424,20 +2308,15 @@ mod tests {
     }
 
     #[test]
-    fn provider_selection_does_not_trigger_save() {
-        let change = (CBN_SELCHANGE as usize) << 16;
-        assert_eq!(
-            control_notification(WPARAM(PROVIDER | change)),
-            Some(PROVIDER)
-        );
-        assert_eq!(control_notification(WPARAM(PROVIDER)), None);
-        assert_eq!(control_notification(WPARAM(SAVE | change)), None);
-        assert_eq!(control_notification(WPARAM(SAVE)), Some(SAVE));
+    fn only_button_clicks_become_control_events() {
+        let change = (EN_CHANGE as usize) << 16;
         assert_eq!(control_notification(WPARAM(WIZ_NEXT)), Some(WIZ_NEXT));
+        assert_eq!(control_notification(WPARAM(RUN)), Some(RUN));
+        assert_eq!(control_notification(WPARAM(RUN | change)), None);
     }
 
     #[test]
-    fn settings_and_wizard_advertise_their_default_buttons() -> Result<()> {
+    fn command_box_and_wizard_advertise_their_default_buttons() -> Result<()> {
         unsafe {
             let instance = HINSTANCE(GetModuleHandleW(None)?.0);
             let class = WNDCLASSW {
@@ -2448,17 +2327,17 @@ mod tests {
             };
             assert_ne!(RegisterClassW(&class), 0);
             let layout = Layout { instance, dpi: 96 };
-            let settings = layout.window(w!("Zipline test settings"), 520, 100)?;
-            let before = SendMessageW(settings, DM_GETDEFID, None, None);
+            let command = layout.window(w!("Zipline test command"), 520, 100)?;
+            let before = SendMessageW(command, DM_GETDEFID, None, None);
             layout.button(
-                settings,
-                w!("Save preference"),
-                [8, 8, 130, 30],
-                SAVE,
+                command,
+                w!("&Run"),
+                [8, 8, 100, 30],
+                RUN,
                 HFONT::default(),
                 true,
             )?;
-            let after_settings = SendMessageW(settings, DM_GETDEFID, None, None);
+            let after_command = SendMessageW(command, DM_GETDEFID, None, None);
 
             let wizard = layout.window(w!("Zipline test wizard"), 560, 100)?;
             layout.button(
@@ -2471,13 +2350,13 @@ mod tests {
             )?;
             let after_wizard = SendMessageW(wizard, DM_GETDEFID, None, None);
 
-            DestroyWindow(settings)?;
+            DestroyWindow(command)?;
             DestroyWindow(wizard)?;
             UnregisterClassW(CLASS, Some(instance))?;
 
             assert_eq!(before.0, 0);
-            assert_eq!(after_settings.0 & 0xffff, SAVE as isize);
-            assert_eq!(after_settings.0 >> 16, DC_HASDEFID as isize);
+            assert_eq!(after_command.0 & 0xffff, RUN as isize);
+            assert_eq!(after_command.0 >> 16, DC_HASDEFID as isize);
             assert_eq!(after_wizard.0 & 0xffff, WIZ_NEXT as isize);
             assert_eq!(after_wizard.0 >> 16, DC_HASDEFID as isize);
             Ok(())

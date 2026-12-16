@@ -1888,6 +1888,78 @@ mod tray_skills {
         std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
     }
 
+    /// Whether `text` fits the tray's one-line wolf label: 696 px of 18 px Segoe UI,
+    /// which averages under 9 px a character with room for capitals.
+    fn fits_wolf_label(text: &str) -> bool {
+        text.chars().count() * 9 <= 696
+    }
+
+    #[test]
+    fn steps_a_planner_task_ran_are_named_as_left_out_and_never_saved() {
+        let mut desk = desk(&[]);
+        let mut store = FileSkills::open(temp_file("tray-planned")).unwrap();
+        let mut journal = Journal::default();
+        run_instructions(&mut desk, &mut journal, &[("Save", Operation::Invoke)]);
+        journal.note_planned(Instant::now());
+        let reply = save(&mut store, &mut journal, "weekly note");
+        assert!(reply.done, "{}", reply.message);
+        assert_eq!(
+            reply.message,
+            "Planner steps were left out. Saved \"weekly note\" (1 step)."
+        );
+        assert!(fits_wolf_label(&reply.message), "{}", reply.message);
+        assert_eq!(store.task("weekly note").unwrap().steps.len(), 1);
+
+        let long_names = [
+            "monthly expense report for the international sales and marketing team",
+            "weekly accounts receivable reconciliation and overdue invoice follow up report",
+        ];
+        let mut replies = Vec::new();
+        for name in long_names {
+            run_instructions(&mut desk, &mut journal, &[("Save", Operation::Invoke)]);
+            run_instructions(&mut desk, &mut journal, &[("Text editor", typed("x"))]);
+            journal.note_planned(Instant::now());
+            let saved = save(&mut store, &mut journal, name);
+            assert!(saved.done, "{}", saved.message);
+            assert!(store.task(name).is_some(), "the full name is saved");
+            assert!(
+                saved.message.starts_with("Planner steps were left out. "),
+                "the note comes before the name: {}",
+                saved.message
+            );
+            assert!(!saved.message.contains(name), "{}", saved.message);
+            assert!(fits_wolf_label(&saved.message), "{}", saved.message);
+            replies.push(saved.message);
+        }
+        assert_eq!(
+            replies[0],
+            "Planner steps were left out. Saved \"monthly expense rep…\" (2 steps)."
+        );
+        assert_eq!(
+            replies[0].chars().count(),
+            replies[1].chars().count(),
+            "a longer name makes the reply no longer"
+        );
+
+        journal.note_planned(Instant::now());
+        let only_planned = save(&mut store, &mut journal, "planned report");
+        assert!(!only_planned.done);
+        assert_eq!(
+            only_planned.message,
+            "Nothing saved: planner tasks can't be saved yet."
+        );
+        assert!(fits_wolf_label(&only_planned.message));
+        assert!(store.task("planned report").is_none());
+
+        journal.clear();
+        let empty = save(&mut store, &mut journal, "empty task");
+        assert_eq!(
+            empty.message,
+            "Nothing saved: no step was confirmed, so nothing was saved."
+        );
+        std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
+    }
+
     #[test]
     fn a_long_pause_starts_a_new_task() {
         let mut desk = desk(&[]);

@@ -6,7 +6,7 @@
 
 use super::{
     StoreError, TaskStore,
-    record::{Executed, JournalEntry, Outcome, record_task},
+    record::{Executed, JournalEntry, Outcome, RecordError, record_task},
     replay::{Confirmation, DesktopOperation, ReplayHost, ReplayOutcome, StopReason, replay_task},
     task::{AppRef, Task, TitleMatch, WindowMatch, WindowView, parameter_key},
 };
@@ -153,6 +153,8 @@ pub struct Journal {
     entries: Vec<JournalEntry>,
     /// Typing steps left out because the field may be a password field, to tell.
     withheld: Vec<String>,
+    /// A multi-step planner task ran steps since the journal last cleared.
+    planned: bool,
     last: Option<Instant>,
 }
 
@@ -219,6 +221,13 @@ impl Journal {
         self.last = Some(now);
     }
 
+    /// A multi-step planner task ran steps at `now`. Its steps are not kept: saving says
+    /// they were left out.
+    pub fn note_planned(&mut self, now: Instant) {
+        self.planned = true;
+        self.last = Some(now);
+    }
+
     pub fn entries(&self) -> &[JournalEntry] {
         &self.entries
     }
@@ -226,6 +235,7 @@ impl Journal {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.withheld.clear();
+        self.planned = false;
         self.last = None;
     }
 }
@@ -301,6 +311,22 @@ fn steps(count: usize) -> String {
     }
 }
 
+/// The most characters of a task's name the reply after a planner task shows, so the
+/// whole reply stays in the tray's one-line label.
+const PLANNED_NAME_LIMIT: usize = 20;
+
+/// `text`, cut to `limit` characters with an ellipsis when longer.
+fn shortened(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_owned();
+    }
+    let head: String = text.chars().take(limit - 1).collect();
+    format!("{}…", head.trim_end())
+}
+
+/// Why the steps a multi-step planner task ran are not saved.
+const PLANNER_NOT_SAVED: &str = "planner tasks can't be saved yet";
+
 /// Save the journal's steps as `name`, replacing a saved task with the same name. The
 /// journal is cleared once the task is saved.
 pub fn save(store: &mut dyn TaskStore, journal: &mut Journal, name: &str) -> SkillReply {
@@ -314,7 +340,12 @@ pub fn save(store: &mut dyn TaskStore, journal: &mut Journal, name: &str) -> Ski
     let recording = match record_task(&name, &journal.entries, &[]) {
         Ok(recording) => recording,
         Err(error) => {
-            let mut message = format!("Nothing saved: {error}.");
+            let mut message = match error {
+                RecordError::NothingToSave if journal.planned => {
+                    format!("Nothing saved: {PLANNER_NOT_SAVED}.")
+                }
+                error => format!("Nothing saved: {error}."),
+            };
             if !withheld.is_empty() {
                 let _ = write!(message, " Left out {}.", withheld.join("; "));
             }
@@ -327,12 +358,21 @@ pub fn save(store: &mut dyn TaskStore, journal: &mut Journal, name: &str) -> Ski
     if let Err(error) = store.save_task(task) {
         return SkillReply::error(format!("Nothing saved: {error}."));
     }
+    let planned = journal.planned;
     journal.clear();
-    let mut message = format!(
-        "{} \"{name}\" ({}). Say \"run {name}\" to do it again.",
-        if replaced { "Replaced" } else { "Saved" },
-        steps(count)
-    );
+    let saved = if replaced { "Replaced" } else { "Saved" };
+    let mut message = if planned {
+        format!(
+            "Planner steps were left out. {saved} \"{}\" ({}).",
+            shortened(&name, PLANNED_NAME_LIMIT),
+            steps(count)
+        )
+    } else {
+        format!(
+            "{saved} \"{name}\" ({}). Say \"run {name}\" to do it again.",
+            steps(count)
+        )
+    };
     let skipped: Vec<String> = withheld.into_iter().chain(recording.skipped).collect();
     if !skipped.is_empty() {
         let _ = write!(

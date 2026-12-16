@@ -168,9 +168,12 @@ Omit the field name only when there is one editable element.
 
 Use **Open Zipline** from the notification area icon (check the hidden icons
 menu if needed) to open the voice controls, or **Quit Zipline** to exit.
-**Provider settings** saves a word in `%LOCALAPPDATA%\Zipline\provider` that
-nothing reads: no provider is connected to the tray and the setting sends no
-data anywhere.
+**Models...** in the tray menu or the command box chooses the model for
+multi-step tasks. Cloud models are off until you switch one on there. The
+local model runs on this PC and is on by default with 8 GB of memory or more
+(off below); it downloads only when you press Download. No task data (your
+instructions or the window's controls) leaves the PC unless you switch on a
+cloud model, and ChatGPT sign-in contacts OpenAI only when you press it.
 
 ## Voice CLI
 
@@ -261,7 +264,7 @@ different features: `core::Engine` (tests and benchmarks only),
 | Brain | `src/brain/` | Suggest one typed action for an unmatched step via `Brain`; providers never dispatch actions. Not wired into the tray; see [Status](#status). |
 | Voice | `src/voice/` | CPU-only push-to-talk transcription with Vosk via `VoiceInput`. |
 | Overlay | `src/overlay/` | Click-through target outline with progress, confirmation, and result hints via `Overlay`. |
-| Tray | `src/tray/` | Native Windows notification icon, global shortcut (hold to talk, tap to type), stop keys and Stop bar, pause when the user touches the mouse or keyboard, outline before acting, voice setup, confirmation dialog that counts no answer in 30 s as no, a local text-only activity log (`%LOCALAPPDATA%\Zipline\activity.log`, never typed text), and the unused provider preference. |
+| Tray | `src/tray/` | Native Windows notification icon, global shortcut (hold to talk, tap to type), stop keys and Stop bar, pause when the user touches the mouse or keyboard, outline before acting, voice setup, confirmation dialog that counts no answer in 30 s as no, a local text-only activity log (`%LOCALAPPDATA%\Zipline\activity.log`, never typed text), and the Models window that chooses the model for multi-step tasks. |
 | Safety | `src/safety/` | Classify send, delete, pay, permissions and installer actions from English words in the control's name (or, for a click, toggle or select on a plain OK, Yes or Continue, in its window's text), require confirmation, veto admin/UAC, and audit decisions via `SafetyGate`. |
 | Benchmarks | `src/bench/`, `benchmarks/` | Time in-memory task fixtures and run the Windows spoken latency and memory gates. |
 | Distribution | `packaging/` | Build and test the unsigned Windows installer; no runtime interface. |
