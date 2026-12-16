@@ -28,8 +28,8 @@ user's key (streamed chat completions), Anthropic with the user's key
 **Status: not wired into the product yet.** This module is kept so that
 opt-in models can be added later.
 
-- The tray app constructs no provider. Its **Provider settings** dialog saves
-  a preference that nothing reads.
+- The tray app constructs no `ProviderBrain`. Its **Models** window chooses
+  the model for the planner's multi-step tasks, not for these suggestions.
 - The voice CLI reaches the local and BYOK providers through `--brain`, for
   one suggested action after a grammar miss. It calls `suggest`, which turns
   every provider error (timeout, refused connection, bad key, malformed
