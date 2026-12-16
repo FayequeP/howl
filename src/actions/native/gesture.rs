@@ -34,6 +34,8 @@ use windows::{
 const DRAG_LEASE: Duration = Duration::from_secs(3);
 const EFFECT_TIMEOUT: Duration = Duration::from_millis(1_000);
 const EFFECT_POLL: Duration = Duration::from_millis(50);
+/// How many passive parts (text, images) may lie between the hit point and the element.
+const MAX_PART_DEPTH: usize = 2;
 
 pub(crate) struct OpenMenu {
     opener: IUIAutomationElement,
@@ -173,6 +175,25 @@ fn combo_shows(combo: &IUIAutomationElement, item: &str) -> bool {
         .is_some_and(|shown| same_name(&shown, item))
 }
 
+/// Text or an image with no action of its own: a click on it is a click on what
+/// contains it.
+#[allow(non_upper_case_globals)]
+fn is_passive_part(element: &IUIAutomationElement) -> bool {
+    let has = |id| unsafe { element.GetCurrentPattern(id) }.is_ok();
+    matches!(
+        control_type(element),
+        Some(UIA_TextControlTypeId | UIA_ImageControlTypeId)
+    ) && ![
+        UIA_InvokePatternId,
+        UIA_TogglePatternId,
+        UIA_SelectionItemPatternId,
+        UIA_ExpandCollapsePatternId,
+        UIA_ValuePatternId,
+    ]
+    .into_iter()
+    .any(has)
+}
+
 /// A list, tree or grid shows its items without being opened, and a click on it would
 /// pick whichever item is under the pointer.
 #[allow(non_upper_case_globals)]
@@ -230,8 +251,10 @@ impl NativeExecutor {
         })
     }
 
-    /// The point lands on the element itself, as click requires, in this window, or for
-    /// a popup menu, in a window of the same process.
+    /// The point lands on the element itself, in this window, or for a popup menu, in a
+    /// window of the same process. A label or image drawn inside the element (with no
+    /// action of its own) counts as the element, as a list item's text does; any other
+    /// control inside it does not, since it was not assessed.
     fn hit(
         &self,
         element: &IUIAutomationElement,
@@ -250,14 +273,21 @@ impl NativeExecutor {
             return Err(GestureError::Unavailable);
         }
         let automation = &self.session.automation;
-        let hit = unsafe { automation.ElementFromPoint(point) }.map_err(failed)?;
-        if !unsafe { automation.CompareElements(element, &hit) }
-            .map_err(failed)?
-            .as_bool()
-        {
-            return Err(GestureError::Unavailable);
+        let walker = unsafe { automation.ControlViewWalker() }.map_err(failed)?;
+        let mut node = unsafe { automation.ElementFromPoint(point) }.map_err(failed)?;
+        for depth in 0..=MAX_PART_DEPTH {
+            if unsafe { automation.CompareElements(element, &node) }
+                .map_err(failed)?
+                .as_bool()
+            {
+                return Ok(());
+            }
+            if depth == MAX_PART_DEPTH || !is_passive_part(&node) {
+                break;
+            }
+            node = unsafe { walker.GetParentElement(&node) }.map_err(failed)?;
         }
-        Ok(())
+        Err(GestureError::Unavailable)
     }
 
     fn play(
