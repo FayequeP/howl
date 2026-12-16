@@ -20,6 +20,9 @@ pub trait LocalSpeechFallback {
     fn suggest_command(&self, clause: &str, snapshot: &Snapshot) -> Option<String>;
 }
 
+/// The field "search for X", "google X" and "look up X" type into.
+pub(super) const SEARCH_FIELD: &str = "Search";
+
 /// Resolve one spoken clause. No model or network access is used by default.
 #[derive(Default)]
 pub struct SpeechResolver<'a> {
@@ -149,7 +152,7 @@ fn resolve_spoken_detailed_in_window<'s>(
             mode: MatchMode::Partial,
             window_title,
         }
-        .pick_detailed("Search", &[Role::Edit], |_| {
+        .pick_detailed(SEARCH_FIELD, &[Role::Edit], |_| {
             Operation::SetValue(unquote(rest).into())
         })
     } else {

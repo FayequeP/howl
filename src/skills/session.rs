@@ -19,6 +19,7 @@ use crate::{
         },
     },
     app::cli::DEFAULT_TIMEOUT_MS,
+    commands::reads_as_instruction,
     core::contract::{
         InstructionLoop, Operator, Planned, Report, Resolved, Scope, Settings, Step, StepOutcome,
     },
@@ -79,6 +80,17 @@ const RUN_PREFIXES: [&str; 3] = ["run ", "replay ", "do "];
 /// "run" on a Run button still reach the window.
 pub fn parse_command(text: &str, saved: impl Fn(&str) -> bool) -> Option<SkillCommand> {
     let text = text.trim().trim_end_matches(['.', '?', '!']).trim();
+    if let Some(command) = worded_command(text, &saved) {
+        return Some(command);
+    }
+    let name = unquote(text);
+    (!name.is_empty() && saved(&name) && name_problem(&name).is_none())
+        .then_some(SkillCommand::Replay(name))
+}
+
+/// `text` as a saved-task command in words: save, list, delete, or "run <name>" for a
+/// saved name. A bare name is not one.
+fn worded_command(text: &str, saved: &impl Fn(&str) -> bool) -> Option<SkillCommand> {
     let lower = text.to_lowercase();
     let rest = |prefix: &str| {
         lower
@@ -94,20 +106,17 @@ pub fn parse_command(text: &str, saved: impl Fn(&str) -> bool) -> Option<SkillCo
     if let Some(name) = DELETE_PREFIXES.iter().find_map(|prefix| rest(prefix)) {
         return Some(SkillCommand::Delete(name));
     }
-    if let Some(name) = RUN_PREFIXES
+    RUN_PREFIXES
         .iter()
         .filter_map(|prefix| rest(prefix))
         .find(|name| saved(name))
-    {
-        return Some(SkillCommand::Replay(name));
-    }
-    let name = unquote(text);
-    (!name.is_empty() && name_problem(&name).is_none() && saved(&name))
-        .then_some(SkillCommand::Replay(name))
+        .map(SkillCommand::Replay)
 }
 
-/// Words an instruction can start with, and answers to Howl's questions. A saved
-/// name starting with one would take over that instruction when said on its own.
+/// Words an instruction to the planner can start with, and answers to Howl's questions.
+/// A saved name starting with one would take over that instruction when said on its
+/// own. What the guide, gesture and command resolvers read as an instruction is asked of
+/// them instead, in [`name_problem`], so this list does not have to follow them.
 const INSTRUCTION_WORDS: [&str; 64] = [
     "click", "press", "tap", "push", "hit", "select", "choose", "pick", "check", "uncheck", "tick",
     "untick", "toggle", "type", "enter", "write", "set", "fill", "clear", "append", "add",
@@ -118,9 +127,10 @@ const INSTRUCTION_WORDS: [&str; 64] = [
 ];
 
 /// What to change about `name` before it can be a saved task's name, and why, when it
-/// cannot be one: a bare name replays the task, so it must not read as an instruction or a
-/// single button word. What to do comes first, so a long name never pushes it out of the
-/// tray's one-line label.
+/// cannot be one: a bare name replays the task, so it must not read as an instruction,
+/// a saved-task command or a single button word. Whether the guide, gesture and command
+/// resolvers act on it is asked of them, so the check follows them as they change. What
+/// to do comes first, so a long name never pushes it out of the tray's one-line label.
 pub fn name_problem(name: &str) -> Option<String> {
     let words: Vec<String> = name
         .split(|c: char| !c.is_alphanumeric())
@@ -131,6 +141,12 @@ pub fn name_problem(name: &str) -> Option<String> {
     if INSTRUCTION_WORDS.contains(&first.as_str()) {
         return Some(format!(
             "use two or more words, not starting with \"{first}\" (an instruction)"
+        ));
+    }
+    let text = name.trim().trim_end_matches(['.', '?', '!']).trim();
+    if reads_as_instruction(text) || worded_command(text, &|_: &str| true).is_some() {
+        return Some(format!(
+            "use two or more words that are not an instruction, as \"{name}\" is one"
         ));
     }
     if words.len() < 2 {
