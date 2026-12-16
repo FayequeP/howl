@@ -93,9 +93,12 @@ pub trait Desk {
     /// Open or switch to an app by name. On success the scope is its window; `true`
     /// when its window was seen.
     fn open(&mut self, app: &str) -> Result<bool, String>;
-    /// Press keys in the scope's window, wherever its focus is; `true` when a change
-    /// was seen.
-    fn press(&mut self, keys: &str) -> Result<bool, String>;
+    /// Press `chord` in the scope's window, wherever its focus is; `true` when a change
+    /// was seen. Immediately before sending, after bringing the window to the front,
+    /// the desk must look again: it refuses when the keyboard focus is outside the
+    /// scope's window, or when the chord types or pastes and the focused control is,
+    /// or may be, a password field.
+    fn press(&mut self, chord: &Chord) -> Result<bool, PressRefused>;
     /// What identifies an element of the latest snapshot across snapshots (UI
     /// Automation's runtime id), when it can be read.
     fn identity(&mut self, element: ElementRef) -> Option<Vec<i32>>;
@@ -103,6 +106,29 @@ pub trait Desk {
     fn is_password(&mut self, element: ElementRef) -> Option<bool>;
     /// Whether the control with keyboard focus is a password field.
     fn focused_is_password(&mut self) -> Option<bool>;
+}
+
+/// Why a key press was not sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PressRefused {
+    /// The chord would type or paste into a password field.
+    Password,
+    Other(String),
+}
+
+/// The check a desk makes right before sending `chord`.
+pub fn press_check(
+    chord: &Chord,
+    focus_in_window: bool,
+    focused_is_password: Option<bool>,
+) -> Result<(), PressRefused> {
+    if !focus_in_window {
+        return Err(PressRefused::Other(
+            "the keyboard focus is not in the window".into(),
+        ));
+    }
+    secret_field::check_chord_into_focus(chord, focused_is_password)
+        .map_err(|_| PressRefused::Password)
 }
 
 /// A question for the user before a step runs. Zipline builds it from the action and
@@ -337,12 +363,16 @@ impl State<'_, '_> {
                 if !self.show(format!("Pressing {keys}")) {
                     return Execution::Failed(STOPPED_BY_USER.into());
                 }
-                match self.desk.press(keys) {
+                match self.desk.press(&chord) {
                     Ok(seen) => {
                         self.seen = seen.then(|| format!("{keys} changed the window"));
                         Execution::Performed
                     }
-                    Err(problem) => Execution::Failed(problem),
+                    Err(PressRefused::Password) => {
+                        self.halt = Some(Halt::Password);
+                        Execution::Failed(secret_field::PASSWORD_REFUSAL.into())
+                    }
+                    Err(PressRefused::Other(problem)) => Execution::Failed(problem),
                 }
             }
             _ => self.run_in_loop(action, table, approved),
@@ -577,15 +607,15 @@ pub const ANSWER_WINDOW: Duration = Duration::from_secs(300);
 /// it; any other request drops it.
 #[derive(Default)]
 pub struct Asked {
-    waiting: Option<(isize, Instant, Task)>,
+    waiting: Option<(isize, Instant, PlanTask)>,
 }
 
 impl Asked {
-    pub fn keep(&mut self, window: isize, task: Task, now: Instant) {
+    pub fn keep(&mut self, window: isize, task: PlanTask, now: Instant) {
         self.waiting = Some((window, now, task));
     }
 
-    pub fn take(&mut self, window: isize, answer: bool, now: Instant) -> Option<Task> {
+    pub fn take(&mut self, window: isize, answer: bool, now: Instant) -> Option<PlanTask> {
         let (asked_in, at, task) = self.waiting.take()?;
         (answer && asked_in == window && now.saturating_duration_since(at) < ANSWER_WINDOW)
             .then_some(task)
@@ -600,14 +630,36 @@ pub struct Ended {
     pub asked: bool,
 }
 
-/// A fresh task for `instruction` with the planner's default limits.
-pub fn task(instruction: &str) -> Task {
-    Task::new(instruction, Limits::default())
+/// A task and the control ids its model has seen. The ids stay with the task, so
+/// steps queued before a question still reach the same controls after the answer.
+pub struct PlanTask {
+    task: Task,
+    ids: Ids,
 }
 
-/// Run `task` until it is done or needs the user.
+impl PlanTask {
+    #[cfg(test)]
+    pub fn queue(&self) -> &zipline::planner::StepQueue {
+        self.task.queue()
+    }
+
+    /// The user's answer or a new instruction for the same task.
+    pub fn instruct(&mut self, text: &str) {
+        self.task.instruct(text);
+    }
+}
+
+/// A fresh task for `instruction` with the planner's default limits.
+pub fn task(instruction: &str) -> PlanTask {
+    PlanTask {
+        task: Task::new(instruction, Limits::default()),
+        ids: Ids::default(),
+    }
+}
+
+/// Run `planned` until it is done or needs the user.
 pub fn run(
-    task: &mut Task,
+    planned: &mut PlanTask,
     model: &mut dyn Model,
     desk: &mut dyn Desk,
     people: People<'_>,
@@ -617,7 +669,7 @@ pub fn run(
     let state = RefCell::new(State {
         desk,
         people,
-        ids: Ids::default(),
+        ids: std::mem::take(&mut planned.ids),
         version: 0,
         last: None,
         approved: None,
@@ -626,6 +678,7 @@ pub fn run(
         halt: None,
         timeout,
     });
+    let task = &mut planned.task;
     let outcome = task.run(&mut Boundaries {
         model,
         executor: &mut Bridge(&state),
@@ -636,7 +689,8 @@ pub fn run(
     });
     let state = state.into_inner();
     let stopped = (state.people.stopped)();
-    ended(task, outcome, state.halt, stopped)
+    planned.ids = state.ids;
+    ended(&planned.task, outcome, state.halt, stopped)
 }
 
 fn ended(task: &Task, outcome: Outcome, halt: Option<Halt>, stopped: bool) -> Ended {
@@ -861,7 +915,8 @@ mod tests {
         windows: Vec<Window>,
         current: usize,
         log: Log,
-        focused_password: bool,
+        /// Shared, so a test can move the focus while an action is outlined.
+        focused_password: Rc<Cell<bool>>,
     }
 
     impl FakeDesk {
@@ -886,8 +941,9 @@ mod tests {
             Ok(true)
         }
 
-        fn press(&mut self, keys: &str) -> Result<bool, String> {
-            self.log.borrow_mut().push(format!("press {keys}"));
+        fn press(&mut self, chord: &Chord) -> Result<bool, PressRefused> {
+            press_check(chord, true, Some(self.focused_password.get()))?;
+            self.log.borrow_mut().push(format!("press {chord}"));
             Ok(false)
         }
 
@@ -902,7 +958,7 @@ mod tests {
         }
 
         fn focused_is_password(&mut self) -> Option<bool> {
-            Some(self.focused_password)
+            Some(self.focused_password.get())
         }
     }
 
@@ -918,6 +974,8 @@ mod tests {
         desk: FakeDesk,
         previews: Vec<String>,
         questions: Vec<Question>,
+        /// The focus moves to a password field while an action is outlined.
+        focus_moves_to_password: bool,
     }
 
     impl Rig {
@@ -934,13 +992,14 @@ mod tests {
                 ],
                 current: 0,
                 log: log.clone(),
-                focused_password: false,
+                focused_password: Rc::default(),
             };
             Self {
                 log,
                 desk,
                 previews: Vec::new(),
                 questions: Vec::new(),
+                focus_moves_to_password: false,
             }
         }
 
@@ -948,7 +1007,7 @@ mod tests {
         /// `stop_after` actions have been shown.
         fn run(
             &mut self,
-            task: &mut Task,
+            task: &mut PlanTask,
             model: &mut dyn Model,
             answer: bool,
             stop_after: usize,
@@ -959,6 +1018,9 @@ mod tests {
                 previews: &mut self.previews,
                 shown: &shown,
                 stop_after,
+                focus: self
+                    .focus_moves_to_password
+                    .then(|| self.desk.focused_password.clone()),
             };
             let questions = &mut self.questions;
             let mut ask = |question: &Question| {
@@ -990,10 +1052,14 @@ mod tests {
         previews: &'a mut Vec<String>,
         shown: &'a Cell<usize>,
         stop_after: usize,
+        focus: Option<Rc<Cell<bool>>>,
     }
 
     impl Presenter for Recorder<'_> {
         fn about_to_act(&mut self, preview: &Preview) -> bool {
+            if let Some(focus) = &self.focus {
+                focus.set(true);
+            }
             self.previews.push(preview.text.clone());
             self.shown.set(self.shown.get() + 1);
             self.shown.get() < self.stop_after
@@ -1242,7 +1308,7 @@ mod tests {
         );
 
         let mut rig = Rig::new();
-        rig.desk.focused_password = true;
+        rig.desk.focused_password.set(true);
         let mut model = model(&[&[
             r#"{"step":1,"goal":"The password is pasted"}"#,
             r#"{"act":1,"step":1,"do":"press","keys":"ctrl+v"}"#,
@@ -1344,6 +1410,67 @@ mod tests {
         assert!(
             asked.take(7, true, now + ANSWER_WINDOW).is_none(),
             "it expires"
+        );
+    }
+
+    #[test]
+    fn focus_moving_to_a_password_field_during_the_outline_stops_the_key_press() {
+        let mut rig = Rig::new();
+        rig.focus_moves_to_password = true;
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"The text is pasted"}"#,
+            r#"{"act":1,"step":1,"do":"press","keys":"ctrl+v"}"#,
+            r#"{"done":"Done."}"#,
+        ]]);
+        let ended = rig.run(&mut task("paste it"), &mut model, true, usize::MAX);
+        assert_eq!(rig.previews.len(), 1, "the press was outlined");
+        assert!(rig.actions().is_empty(), "{:?}", rig.actions());
+        assert!(
+            ended
+                .result
+                .message
+                .starts_with(secret_field::PASSWORD_REFUSAL)
+        );
+        assert_eq!(
+            press_check(&"ctrl+v".parse().unwrap(), false, Some(false)),
+            Err(PressRefused::Other(
+                "the keyboard focus is not in the window".into()
+            ))
+        );
+        assert_eq!(press_check(&"tab".parse().unwrap(), true, None), Ok(()));
+    }
+
+    #[test]
+    fn steps_queued_before_a_question_reach_the_same_controls_after_each_answer() {
+        let mut rig = Rig::new();
+        let mut model = model(&[
+            &[r#"{"ask":"Which email should I use?"}"#],
+            &[
+                r#"{"step":1,"goal":"Email is set"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":2,"text":"asha@example.com"}"#,
+                r#"{"ask":"Should I also fill in your name?"}"#,
+            ],
+            &[r#"{"done":"Filled in the email."}"#],
+        ]);
+        let mut task = task("fill in my email");
+        assert!(rig.run(&mut task, &mut model, true, usize::MAX).asked);
+        task.instruct("asha@example.com");
+        assert!(rig.run(&mut task, &mut model, true, usize::MAX).asked);
+        assert!(
+            rig.actions().is_empty(),
+            "the write queued after an answer waits for the reply to end"
+        );
+
+        rig.desk.windows[0]
+            .controls
+            .insert(0, (900, Role::Edit, "Search".to_owned()));
+        task.instruct("no");
+        let ended = rig.run(&mut task, &mut model, true, usize::MAX);
+
+        assert_eq!(rig.actions(), ["type \"asha@example.com\" into Email"]);
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified)
         );
     }
 
@@ -1464,8 +1591,9 @@ mod tray {
         Win32::{
             Foundation::HWND,
             UI::WindowsAndMessaging::{
-                IDOK, MB_DEFBUTTON2, MB_ICONWARNING, MB_OKCANCEL, MB_SETFOREGROUND, MB_TOPMOST,
-                MessageBoxW,
+                GA_ROOT, GUITHREADINFO, GetAncestor, GetForegroundWindow, GetGUIThreadInfo,
+                GetWindowThreadProcessId, IDOK, MB_DEFBUTTON2, MB_ICONWARNING, MB_OKCANCEL,
+                MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW,
             },
         },
         core::{PCWSTR, w},
@@ -1473,9 +1601,7 @@ mod tray {
     use zipline::{
         actions::{
             NativeDesktop,
-            desktop::{
-                AppSpec, Chord, DesktopAction, DesktopExecutor, DesktopReport, WindowSelector,
-            },
+            desktop::{AppSpec, DesktopAction, DesktopExecutor, DesktopReport, WindowSelector},
         },
         app::driver::window::WindowScope,
         brain::{
@@ -1525,6 +1651,26 @@ mod tray {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return false,
             }
+        }
+    }
+
+    /// Whether the keyboard focus is in `window` itself, not in another window or one
+    /// of its dialogs.
+    fn focus_in(window: HWND) -> bool {
+        unsafe {
+            let foreground = GetForegroundWindow();
+            let thread = GetWindowThreadProcessId(foreground, None);
+            let mut info = GUITHREADINFO {
+                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            let focus =
+                if GetGUIThreadInfo(thread, &mut info).is_ok() && !info.hwndFocus.is_invalid() {
+                    info.hwndFocus
+                } else {
+                    foreground
+                };
+            !focus.is_invalid() && GetAncestor(focus, GA_ROOT) == window
         }
     }
 
@@ -1582,12 +1728,10 @@ mod tray {
             Ok(true)
         }
 
-        fn press(&mut self, keys: &str) -> Result<bool, String> {
-            let chord: Chord = keys
-                .parse()
-                .map_err(|error| format!("cannot press {keys}: {error}"))?;
-            let handle = self.scope.window().0 as usize;
-            let window = self
+        fn press(&mut self, chord: &Chord) -> Result<bool, PressRefused> {
+            let window = self.scope.window();
+            let handle = window.0 as usize;
+            let target = self
                 .desktop
                 .windows()
                 .ok()
@@ -1596,14 +1740,30 @@ mod tray {
                         .into_iter()
                         .find(|info| info.window.handle == handle)
                 })
-                .ok_or_else(|| "the window is no longer open".to_owned())?;
+                .ok_or_else(|| PressRefused::Other("the window is no longer open".into()))?
+                .window;
+            match self
+                .desktop
+                .execute(&DesktopAction::SwitchTo(WindowSelector::Window(target)))
+            {
+                Ok(DesktopReport::Switched(report)) if report.activated() => {}
+                _ => {
+                    return Err(PressRefused::Other(
+                        "the window could not be brought to the front".into(),
+                    ));
+                }
+            }
+            // Look again now that the window is in front, right before sending.
+            press_check(chord, focus_in(window), self.scope.focused_is_password())?;
             match self.desktop.execute(&DesktopAction::Press {
-                target: WindowSelector::Window(window.window),
-                chord,
+                target: WindowSelector::Window(target),
+                chord: *chord,
             }) {
                 Ok(DesktopReport::Pressed(report)) => Ok(!report.changes.is_empty()),
                 Ok(_) => Ok(false),
-                Err(error) => Err(format!("could not press {keys}: {error}")),
+                Err(error) => Err(PressRefused::Other(format!(
+                    "could not press {chord}: {error}"
+                ))),
             }
         }
 
@@ -1669,7 +1829,7 @@ mod tray {
         fn plan(
             &mut self,
             target: &TargetWindow,
-            mut task: Task,
+            mut task: PlanTask,
             grammar: Option<StepResult>,
             presenter: &mut dyn Presenter,
             ask: &mut dyn FnMut(&Question) -> bool,
