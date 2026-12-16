@@ -97,7 +97,7 @@ impl WizardStep {
                 "Tell the wolf what to do in the app you are using. ",
                 "It finds the button or box, outlines it, and does it for you.\r\n\r\n",
                 "Howl is free and runs on this PC. ",
-                "It goes online only for a cloud model you switch on ",
+                "It goes online only when you sign in to or switch on a cloud model, ",
                 "and for downloads you agree to."
             ),
             Self::TryIt => concat!(
@@ -110,7 +110,8 @@ impl WizardStep {
                 "Before each action the wolf outlines the control for one second. ",
                 "Press Esc twice to stop it before it acts.\r\n\r\n",
                 "It asks first for Send, Delete, Pay, Install or permission controls, ",
-                "and before it clicks a plain OK, Yes or Continue in a window that mentions one. ",
+                "and before it clicks, ticks or selects any button that only agrees, ",
+                "such as OK, Yes, Continue, Confirm, Next or Apply, in a window that mentions one. ",
                 "It refuses admin prompts.\r\n\r\n",
                 "It says Done only when it sees the change happen."
             ),
@@ -581,36 +582,41 @@ mod tests {
         let guide = WizardStep::QuickGuide.body().to_lowercase();
         assert!(!guide.contains("always"), "{guide}");
         assert!(
-            guide.contains("plain ok, yes or continue in a window"),
+            guide.contains("clicks, ticks or selects any button that only agrees"),
             "{guide}"
         );
         assert!(guide.contains("one second"), "{guide}");
     }
 
-    /// The buttons the safety page names are the ones the safety check asks about: a
-    /// click on each in a window that mentions a delete asks like a delete, and the same
-    /// button with nothing risky in its window does not ask.
+    /// The safety page and the safety check agree: every button it names only agrees,
+    /// and every agreeing button, clicked, ticked or selected, asks like a delete in a
+    /// window that mentions one and does not ask with nothing risky in its window.
     #[test]
     fn the_buttons_the_guide_names_ask_in_a_window_that_mentions_a_risk() {
         use howlpc::{
             actions::contract::{Action, Operation},
             safety::{
-                assess_resolved_target,
+                AGREEING, assess_resolved_target,
                 contract::{Impact, Proposal},
             },
             uia::contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
         };
         let guide = WizardStep::QuickGuide.body();
+        assert!(guide.contains("clicks, ticks or selects"), "{guide}");
         let named = guide
-            .split("a plain ")
+            .split("such as ")
             .nth(1)
-            .and_then(|rest| rest.split(" in a window").next())
+            .and_then(|rest| rest.split(", in a window").next())
             .expect(guide);
-        let buttons: Vec<&str> = named
+        let buttons: Vec<String> = named
             .split([',', ' '])
             .filter(|word| !word.is_empty() && *word != "or")
+            .map(str::to_lowercase)
             .collect();
-        assert_eq!(buttons, ["OK", "Yes", "Continue"]);
+        assert_eq!(buttons.len(), 6, "{named}");
+        for button in &buttons {
+            assert!(AGREEING.contains(&button.as_str()), "{button}");
+        }
 
         let impact = |message: &str, button: &str, operation: Operation| {
             let snapshot = Snapshot {
@@ -641,7 +647,7 @@ mod tests {
                 .0
                 .impact
         };
-        for button in buttons {
+        for &button in AGREEING {
             for operation in [Operation::Invoke, Operation::Toggle, Operation::Select] {
                 assert_eq!(
                     impact("This item will be permanently deleted.", button, operation),
@@ -663,7 +669,7 @@ mod tests {
         assert!(welcome.contains("wolf"), "{welcome}");
         assert!(!welcome.contains("Nothing leaves"), "{welcome}");
         assert!(
-            welcome.contains("online only for a cloud model you switch on"),
+            welcome.contains("online only when you sign in to or switch on a cloud model"),
             "{welcome}"
         );
         assert!(welcome.contains("downloads you agree to"), "{welcome}");
