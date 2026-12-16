@@ -8,7 +8,7 @@ use crate::{
 };
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicU8, AtomicU64, Ordering},
     },
     thread,
@@ -33,6 +33,12 @@ pub const TOUCH_GRACE_MS: u32 = 400;
 pub const RESUME_GRACE_MS: u32 = 300;
 /// The pointer must move this far, in pixels, before it counts as the user's hand.
 pub const TOUCH_DISTANCE: i32 = 16;
+/// After Zipline's own action is dispatched, untagged injected input that arrives this
+/// soon is still that action's side effect, not the user's.
+pub const DISPATCH_SETTLE: Duration = Duration::from_millis(250);
+/// A dispatch whose step never reports its end stops covering injected input after this
+/// long, so a caller that shows actions without ending steps cannot widen the window.
+pub const DISPATCH_LIMIT: Duration = Duration::from_secs(2);
 /// The Stop bar's text while a command is paused, and the overlay label's.
 pub const PAUSED_TEXT: &str = "Paused: you used the mouse or keyboard.";
 pub const PAUSED_HINT: &str = "Paused. Continue or Stop?";
@@ -47,6 +53,8 @@ pub struct TaskControls {
     pub stopped_through: Arc<AtomicU64>,
     /// The id of the request the window thread last started.
     pub active: AtomicU64,
+    /// While Zipline's own action is being dispatched.
+    pub dispatch: DispatchWindow,
 }
 
 impl TaskControls {
@@ -56,6 +64,7 @@ impl TaskControls {
             log,
             stopped_through: Arc::new(AtomicU64::new(0)),
             active: AtomicU64::new(0),
+            dispatch: DispatchWindow::default(),
         }
     }
 
@@ -127,6 +136,63 @@ impl PauseLatch {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dispatch {
+    Running(Instant),
+    Ended(Instant),
+}
+
+/// The time from an approved action's dispatch to the end of its step, plus
+/// [`DISPATCH_SETTLE`]. UI Automation providers may carry out Zipline's action with
+/// input of their own: the classic Win32 menu proxy invokes a menu item by sending
+/// keys and clicks without Zipline's tag. Inside this window such injected input is the
+/// action's, not the user's. Hardware input always counts as the user's.
+#[derive(Debug, Default)]
+pub struct DispatchWindow(Mutex<Option<Dispatch>>);
+
+impl DispatchWindow {
+    pub fn begin(&self, at: Instant) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(Dispatch::Running(at));
+    }
+
+    pub fn end(&self, at: Instant) {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(Dispatch::Running(began)) = *state {
+            *state = Some(Dispatch::Ended(at.min(began + DISPATCH_LIMIT)));
+        }
+    }
+
+    /// The command ended: nothing of it is being dispatched.
+    pub fn clear(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    pub fn covers(&self, at: Instant) -> bool {
+        match *self.0.lock().unwrap_or_else(PoisonError::into_inner) {
+            Some(Dispatch::Running(began)) => at.saturating_duration_since(began) < DISPATCH_LIMIT,
+            Some(Dispatch::Ended(ended)) => at.saturating_duration_since(ended) < DISPATCH_SETTLE,
+            None => false,
+        }
+    }
+}
+
+/// Windows marks mouse events it makes from a touchscreen or pen with this signature in
+/// `dwExtraInfo`, low byte excepted. They arrive flagged as injected, but they are the
+/// user's hand.
+const PEN_OR_TOUCH_SIGNATURE: usize = 0xFF51_5700;
+
+pub fn from_pen_or_touch(extra_info: usize) -> bool {
+    extra_info & 0xFFFF_FF00 == PEN_OR_TOUCH_SIGNATURE
+}
+
+/// Whether an input event belongs to Zipline rather than the user: it carries the action
+/// layer's tag, or it was injected without one while Zipline's own action was being
+/// dispatched. Untagged injected input outside that window, such as the On-Screen
+/// Keyboard or a remote-desktop tool, and all hardware input are the user's.
+pub fn zipline_input(tagged: bool, injected: bool, dispatching: impl FnOnce() -> bool) -> bool {
+    tagged || (injected && dispatching())
+}
+
 /// Show the action that is about to run for `dwell`, then let it run, unless the command
 /// is stopped first. A pause holds the action; after Continue it is shown for the full
 /// time again, so the user sees what is about to happen before it does.
@@ -171,16 +237,22 @@ pub struct GuardedPresenter<'a> {
 
 impl Presenter for GuardedPresenter<'_> {
     fn about_to_act(&mut self, preview: &Preview) -> bool {
-        show_then_wait(
+        self.controls.dispatch.end(Instant::now());
+        let go = show_then_wait(
             &|| (self.show)(preview.clone()),
             self.stopped,
             &self.controls.pause,
             self.dwell,
             self.poll,
-        )
+        );
+        if go {
+            self.controls.dispatch.begin(Instant::now());
+        }
+        go
     }
 
     fn step_done(&mut self, clause: &str, report: &Report) {
+        self.controls.dispatch.end(Instant::now());
         self.controls.log.record(Entry::step(clause, report));
     }
 }
@@ -223,9 +295,9 @@ impl InputWatch {
     }
 
     /// True when `input` at `at` milliseconds is the user touching the mouse or keyboard.
-    /// Input Zipline's action layer sent (`ours`) and Esc, which belongs to the double-Esc
-    /// stop, never pause. Input other programs inject on the user's behalf, such as the
-    /// On-Screen Keyboard or a remote-desktop tool, does.
+    /// Zipline's own input (`ours`, see [`zipline_input`]) and Esc, which belongs to the
+    /// double-Esc stop, never pause. Input other programs inject on the user's behalf,
+    /// such as the On-Screen Keyboard or a remote-desktop tool, does.
     pub fn touched(&mut self, input: Input, at: u32, ours: bool) -> bool {
         if ours {
             return false;
@@ -463,6 +535,179 @@ mod tests {
         assert!(watch.touched(Input::KeyDown(0x41), 2_000, false));
         assert!(watch.touched(Input::Wheel, 2_000, false));
         assert!(watch.touched(Input::MouseButton, 2_000, false));
+    }
+
+    #[test]
+    fn injected_input_is_zipline_s_only_while_its_own_action_is_dispatched() {
+        let window = DispatchWindow::default();
+        let at = Instant::now();
+        let ours = |tagged, injected, at| zipline_input(tagged, injected, || window.covers(at));
+        // Outside a dispatch: the On-Screen Keyboard or a remote tool is the user.
+        assert!(!ours(false, true, at));
+        assert!(!ours(false, false, at), "hardware is the user");
+        assert!(ours(true, true, at), "the action layer's tag is Zipline");
+        window.begin(at);
+        // A UI Automation provider's keys and clicks for Zipline's Invoke.
+        assert!(ours(false, true, at + DISPATCH_LIMIT / 2));
+        assert!(
+            !ours(false, true, at + DISPATCH_LIMIT),
+            "a step that never ends stops covering"
+        );
+        assert!(!ours(false, false, at), "hardware still is the user");
+        window.end(at);
+        assert!(
+            ours(false, true, at + DISPATCH_SETTLE / 2),
+            "still settling"
+        );
+        assert!(!ours(false, true, at + DISPATCH_SETTLE));
+        assert!(!ours(false, false, at + DISPATCH_SETTLE / 2));
+        window.end(at + Duration::from_secs(9));
+        assert!(
+            !ours(false, true, at + Duration::from_secs(9)),
+            "a step end without a dispatch opens nothing"
+        );
+        window.begin(at);
+        window.clear();
+        assert!(!ours(false, true, at), "the command ended");
+    }
+
+    #[test]
+    fn a_caller_that_never_ends_its_steps_does_not_keep_the_window_open() {
+        let (controls, path) = controls("planner-like");
+        let outline_ended_dispatching = std::cell::Cell::new(true);
+        let stopped = || {
+            outline_ended_dispatching.set(controls.dispatch.covers(Instant::now()));
+            false
+        };
+        let mut presenter = GuardedPresenter {
+            show: &|_| {},
+            stopped: &stopped,
+            controls: &controls,
+            dwell: DISPATCH_SETTLE + DWELL,
+            poll: POLL,
+        };
+        let preview = Preview {
+            text: "Opening Notepad".into(),
+            bounds: None,
+            approved: false,
+        };
+        assert!(presenter.about_to_act(&preview));
+        assert!(controls.dispatch.covers(Instant::now()));
+        assert!(presenter.about_to_act(&preview));
+        assert!(
+            !outline_ended_dispatching.get(),
+            "the next outline closes the last dispatch"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_touch_or_pen_tap_is_the_user_s_hand_even_while_zipline_dispatches() {
+        assert!(from_pen_or_touch(0xFF51_5700));
+        assert!(
+            from_pen_or_touch(0xFF51_5780),
+            "touch, with the low byte set"
+        );
+        assert!(!from_pen_or_touch(0));
+        assert!(!from_pen_or_touch(zipline::actions::SYNTHETIC_INPUT_TAG));
+        assert!(!from_pen_or_touch(0x7F51_5700));
+        let window = DispatchWindow::default();
+        window.begin(Instant::now());
+        let injected = |extra| !from_pen_or_touch(extra);
+        assert!(
+            !zipline_input(false, injected(0xFF51_5780), || window
+                .covers(Instant::now())),
+            "a tap during an action pauses it"
+        );
+        assert!(zipline_input(false, injected(0), || window.covers(Instant::now())));
+    }
+
+    #[test]
+    fn a_hands_off_multi_step_instruction_never_reads_its_own_dispatch_as_a_touch() {
+        struct Provider<'a> {
+            inner: FixtureExecutor,
+            controls: &'a TaskControls,
+            watch: &'a RefCell<InputWatch>,
+            acted: Acted,
+            outline_ended_dispatching: &'a std::cell::Cell<bool>,
+            outlines: &'a RefCell<Vec<bool>>,
+        }
+        impl ActionExecutor for Provider<'_> {
+            fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError> {
+                self.acted.borrow_mut().push(action.operation.clone());
+                self.outlines
+                    .borrow_mut()
+                    .push(self.outline_ended_dispatching.get());
+                // The provider carries out the action with untagged injected keys.
+                let ours = zipline_input(false, true, || {
+                    self.controls.dispatch.covers(Instant::now())
+                });
+                if self
+                    .watch
+                    .borrow_mut()
+                    .touched(Input::KeyDown(0x0D), 5_000, ours)
+                {
+                    self.controls.pause.touched();
+                }
+                self.inner.execute(action, route)
+            }
+        }
+        let (controls, path) = controls("dispatch");
+        controls.pause.arm();
+        let watch = RefCell::new(InputWatch::new(0, Some((10, 10))));
+        let outline_ended_dispatching = std::cell::Cell::new(true);
+        let outlines = RefCell::new(Vec::new());
+        let snapshot = form();
+        let acted = Acted::default();
+        let mut reader = FixtureUi::new(snapshot.clone(), []);
+        let mut events = FixtureUi::new(snapshot.clone(), []);
+        let mut actions = Provider {
+            inner: FixtureExecutor::new(snapshot, events.event_sink()),
+            controls: &controls,
+            watch: &watch,
+            acted: acted.clone(),
+            outline_ended_dispatching: &outline_ended_dispatching,
+            outlines: &outlines,
+        };
+        let mut scope = SplitScope {
+            reader: &mut reader,
+            events: &mut events,
+            actions: &mut actions,
+        };
+        let started = Instant::now();
+        let stopped = || {
+            outline_ended_dispatching.set(controls.dispatch.covers(Instant::now()));
+            started.elapsed() > Duration::from_secs(5)
+        };
+        let mut presenter = GuardedPresenter {
+            show: &|_| {},
+            stopped: &stopped,
+            controls: &controls,
+            dwell: DISPATCH_SETTLE + DWELL,
+            poll: POLL,
+        };
+        let result = execute_command_in_window(
+            &mut scope,
+            &mut presenter,
+            "click save and type report.txt into file name",
+            false,
+            None,
+            None,
+            None,
+            Duration::from_millis(50),
+        );
+        assert_eq!(
+            result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+        assert_eq!(
+            *acted.borrow(),
+            vec![Operation::Invoke, Operation::SetValue("report.txt".into())]
+        );
+        assert!(!controls.pause.is_paused(), "Zipline paused itself");
+        // By the end of each outline, other programs' injected input pauses again.
+        assert_eq!(*outlines.borrow(), vec![false, false]);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
