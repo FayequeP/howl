@@ -472,28 +472,54 @@ pub fn approval_for(
     })
 }
 
-/// Whether `text` is the user's own words: blank, or its words, ignoring case,
-/// appear in that order in one instruction.
+/// Whether `text` is the user's own words: blank, or, without the quotes and
+/// brackets around it and with or without one trailing sentence mark, a whole run
+/// of one instruction, ignoring case and runs of whitespace.
 fn given(text: &str, instructions: &[String]) -> bool {
-    let wanted = loose_words(text);
-    text.trim().is_empty()
-        || !wanted.is_empty()
-            && instructions.iter().any(|instruction| {
-                loose_words(instruction)
-                    .windows(wanted.len())
-                    .any(|run| run == wanted.as_slice())
-            })
+    let text = text.trim().trim_matches(|c| QUOTES.contains(c)).trim();
+    if text.is_empty() {
+        return true;
+    }
+    let shorter = text
+        .strip_suffix(|c| SENTENCE.contains(c))
+        .filter(|rest| !rest.is_empty());
+    let instructions: Vec<String> = instructions.iter().map(|line| loose(line)).collect();
+    [Some(text), shorter].into_iter().flatten().any(|text| {
+        let text = loose(text);
+        instructions.iter().any(|line| whole_run(line, &text))
+    })
 }
 
-/// Lowercase words split at spaces, quotes, brackets and punctuation that joins or
-/// ends words. Signs, currency and percent marks and inner points stay part of a
-/// word, so "-14", "14%" and "$500" each differ from "14" and "500".
-fn loose_words(text: &str) -> Vec<String> {
-    const SEPARATORS: &str = "=:\"'`()[]{}<>,;!?|“”‘’«»…";
-    text.split(|c: char| c.is_whitespace() || SEPARATORS.contains(c))
-        .map(|word| word.trim_end_matches('.').to_lowercase())
-        .filter(|word| !word.is_empty())
-        .collect()
+const QUOTES: &str = "\"'`()[]{}“”‘’«»";
+const SENTENCE: &str = ".,;:!?";
+
+/// Lowercase with every run of whitespace as one space.
+fn loose(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Whether `run` appears in `line` with nothing joined to either side: before it the
+/// start, a space, a quote or bracket, or a label's `=` or `:` (not one between
+/// digits, as in 12:30); after it the end, a space, a quote or bracket, or sentence
+/// marks followed by one of those.
+fn whole_run(line: &str, run: &str) -> bool {
+    line.match_indices(run).any(|(at, _)| {
+        let mut before = line[..at].chars().rev();
+        let starts = match before.next() {
+            None => true,
+            Some('=' | ':') => !before.next().is_some_and(|c| c.is_ascii_digit()),
+            Some(c) => c == ' ' || QUOTES.contains(c),
+        };
+        let rest = line[at + run.len()..].trim_start_matches(|c| SENTENCE.contains(c));
+        let ends = rest
+            .chars()
+            .next()
+            .is_none_or(|c| c == ' ' || QUOTES.contains(c));
+        starts && ends
+    })
 }
 
 #[cfg(test)]
@@ -973,9 +999,10 @@ mod tests {
         let asked = ["Write  \"Hello,   world!\" in Notepad, then sign it Asha.".to_owned()];
         for text in [
             "Hello, world!",
-            "hello world",
-            "HELLO WORLD.",
+            "HELLO,  WORLD!",
+            "\"Hello, world\"",
             "Asha",
+            "Asha.",
             "  ",
             "",
         ] {
@@ -985,7 +1012,13 @@ mod tests {
                 "{text:?}"
             );
         }
-        for text in ["Hello World from Howl", "world hello", "Hello there", "Ash"] {
+        for text in [
+            "Hello World from Howl",
+            "world hello",
+            "Hello there",
+            "Ash",
+            "hello world",
+        ] {
             let request = approval_for(&typing(text), &snapshot, &asked).expect(text);
             assert_eq!(request.impact, Impact::Unrequested, "{text:?}");
         }
@@ -1027,6 +1060,33 @@ mod tests {
             assert!(!given(text, &asked), "{text:?}");
         }
         assert!(given("-3.5", &["move it by -3.5 cm".to_owned()]));
+    }
+
+    #[test]
+    fn comparison_and_formula_marks_change_a_value() {
+        let asked = ["set the size to 14 and the limit to >5".to_owned()];
+        for text in [">14", "=14", "<14", "<5", "5"] {
+            assert!(!given(text, &asked), "{text:?}");
+        }
+        assert!(given(">5", &asked));
+    }
+
+    #[test]
+    fn part_of_a_number_is_not_the_number() {
+        let asked = ["pay 1,500 for 1,000 items at 12:30".to_owned()];
+        for text in ["500", "1", "1:000", "000", "12", "30", "1,5"] {
+            assert!(!given(text, &asked), "{text:?}");
+        }
+        for text in ["1,500", "1,000", "12:30"] {
+            assert!(given(text, &asked), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn punctuation_the_user_gave_counts_as_given() {
+        for (instruction, text) in [("type '...'", "..."), ("write \"!!!\" there", "!!!")] {
+            assert!(given(text, &[instruction.to_owned()]), "{instruction:?}");
+        }
     }
 
     #[test]

@@ -24,7 +24,7 @@ use howlpc::{
     safety::{
         FixedPolicy,
         contract::{Impact as ProductImpact, Proposal},
-        replacing_impact, secret_field,
+        secret_field, typing_into,
     },
     uia::contract::{ElementRef, Role, Snapshot, TreeQuality},
     verification::{EventVerifier, contract::Verification},
@@ -595,18 +595,15 @@ impl Approver for Bridge<'_, '_, '_> {
             return Approval::Declined;
         }
         let mut request = request.clone();
-        if request.impact == Impact::Unrequested {
-            // Text over a field that holds text asks as a delete: one question, the
-            // delete first, which the loop then does not ask again.
-            let target = request
-                .control
-                .and_then(|control| state.last.as_ref()?.refs.get(&control).copied());
-            if let Some(target) = target {
-                let replacing = planner_impact(replacing_impact(state.desk.scope(), target));
-                if replacing.needs_approval() {
-                    request.impact = replacing;
-                }
-            }
+        // Ask the question the loop would ask, so it asks once; text the user did not
+        // give only replaces a routine write.
+        if request.impact == Impact::Unrequested
+            && let Some(read) = state.last.clone()
+            && let Some(&target) = request.control.and_then(|control| read.refs.get(&control))
+            && let Some(impact) = typing_into(&read.snapshot, state.desk.scope(), target)
+            && impact != ProductImpact::Routine
+        {
+            request.impact = planner_impact(impact);
         }
         if (state.people.ask)(&Question::from_request(&request)) {
             state.approved = Some((request.act, request.impact));
@@ -1876,6 +1873,30 @@ mod tests {
             rig.actions(),
             ["open Notepad", "type \"Hello World\" into Text editor"]
         );
+    }
+
+    #[test]
+    fn text_the_user_did_not_give_into_a_send_or_pay_field_asks_once_as_send_or_pay() {
+        let replies: &[&[&str]] = &[&[
+            r#"{"step":1,"goal":"The text is written"}"#,
+            r#"{"act":1,"step":1,"do":"type","control":1,"text":"Hello World"}"#,
+            r#"{"done":"Wrote it."}"#,
+        ]];
+        for (name, impact) in [("Reply", Impact::Send), ("Payment amount", Impact::Pay)] {
+            for answer in [false, true] {
+                let mut rig = Rig::new();
+                rig.desk.windows[0] = Window::new("Mail", &[(Role::Edit, name)], &rig.log);
+                rig.run(
+                    &mut task("write it"),
+                    &mut model(replies),
+                    answer,
+                    usize::MAX,
+                );
+                assert_eq!(rig.questions.len(), 1, "{name} {answer}");
+                assert_eq!(rig.questions[0].reason, impact.reason(), "{name}");
+                assert_eq!(rig.actions().len(), usize::from(answer), "{name} {answer}");
+            }
+        }
     }
 
     #[test]
