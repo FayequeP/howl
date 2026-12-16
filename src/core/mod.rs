@@ -10,7 +10,7 @@ use crate::{
         assess_resolved_target,
         contract::{Decision, Impact, Proposal},
         secret_field::check_click_into_focus,
-        typing_impact,
+        typing_impact, with_typing,
     },
     skills::contract::{ReplayResolution, Skill, SkillReplayer, SkillStep},
     uia::contract::{Bounds, Element, ElementRef, Snapshot, UiEvent, UiEvents, UiReader},
@@ -308,15 +308,6 @@ impl InstructionLoop<'_> {
         self.operator.stage(Stage::Verified(verification));
         report.outcome = StepOutcome::Completed(verification);
         report
-    }
-}
-
-/// What typing over a field adds to an action's impact. It never lowers one.
-fn with_typing(impact: Impact, typing: Impact) -> Impact {
-    match (impact, typing) {
-        (Impact::Routine | Impact::Unknown, Impact::Delete) => Impact::Delete,
-        (Impact::Routine, typing) => typing,
-        (impact, _) => impact,
     }
 }
 
