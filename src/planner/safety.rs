@@ -705,6 +705,7 @@ mod tests {
         let screen = |window: &str, question: &str| Snapshot {
             version: 1,
             window: window.into(),
+            window_id: None,
             controls: vec![
                 Control {
                     id: 6,
@@ -740,6 +741,12 @@ mod tests {
                 "Paint",
                 "You have unsaved changes. Save them before closing?",
             ),
+            (
+                "Notepad",
+                "Would you like to save this document before closing?",
+            ),
+            ("Notepad", "Save Untitled before closing?"),
+            ("Paint", "Save the document before closing?"),
         ] {
             let prompt = screen(window, question);
             assert_eq!(classify(&click, &prompt), Impact::Delete, "{question}");
@@ -749,6 +756,7 @@ mod tests {
         for question in [
             "Do you want to continue?",
             "The file was saved. Open it now?",
+            "Before you save, pick a folder. Continue?",
         ] {
             let other = screen("Notepad", question);
             assert_eq!(classify(&click, &other), Impact::Routine, "{question}");

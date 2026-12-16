@@ -611,18 +611,28 @@ pub(crate) fn asks_to_save(text: &str) -> bool {
         &["save", "your", "changes"],
         &["save", "all", "changes"],
         &["want", "to", "save"],
-        &["save", "before"],
         &["unsaved", "changes"],
         &["not", "been", "saved"],
     ];
+    // "Save ... before closing?" may name the document in between, as in "Save the
+    // document before closing?" or "Save Untitled before closing?".
+    const BEFORE_WITHIN: usize = 6;
     let text = normalize_name(text);
     let words: Vec<&str> = text
         .split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
         .collect();
-    ASKING
-        .iter()
-        .any(|phrase| words.windows(phrase.len()).any(|window| window == *phrase))
+    let save_before = words.iter().enumerate().any(|(at, word)| {
+        *word == "save"
+            && words[at + 1..]
+                .iter()
+                .take(BEFORE_WITHIN)
+                .any(|word| *word == "before")
+    });
+    save_before
+        || ASKING
+            .iter()
+            .any(|phrase| words.windows(phrase.len()).any(|window| window == *phrase))
 }
 
 /// Formatting a disk, drive, partition, volume or card erases it, and so does a name

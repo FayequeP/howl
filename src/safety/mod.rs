@@ -628,6 +628,9 @@ mod tests {
             "Do you want to save the changes you made to Document1?",
             "Your changes have not been saved. Would you like to save before closing?",
             "You have unsaved changes. Save them before closing?",
+            "Would you like to save this document before closing?",
+            "Save Untitled before closing?",
+            "Save the document before closing?",
         ] {
             let legacy = dialog(
                 TreeQuality::Usable,
