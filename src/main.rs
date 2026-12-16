@@ -3,5 +3,5 @@
 use std::{env, process::ExitCode};
 
 fn main() -> ExitCode {
-    zipline::app::run_cli(env::args().skip(1))
+    howlpc::app::run_cli(env::args().skip(1))
 }

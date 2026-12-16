@@ -29,7 +29,7 @@ use super::{
 const UPDATE_HINT: u32 = WM_APP + 1;
 const RESULT_EXPIRY_MS: u32 = 3500;
 const COLOR_KEY: COLORREF = COLORREF(0x00ff00ff);
-const CLASS: windows::core::PCWSTR = w!("ZiplineActionHint");
+const CLASS: windows::core::PCWSTR = w!("HowlPCActionHint");
 /// Space between the label's edges and its text.
 const LABEL_PADDING: i32 = 12;
 
@@ -79,7 +79,7 @@ impl WindowsOverlay {
         let worker_pending = Arc::clone(&pending);
         let (ready, result) = mpsc::sync_channel(0);
         let worker = thread::Builder::new()
-            .name("zipline-overlay".into())
+            .name("howlpc-overlay".into())
             .spawn(move || run(&ready, &worker_pending))?;
         let window = result.recv().map_err(io::Error::other)??;
         Ok(Self {
@@ -234,7 +234,7 @@ unsafe fn create_window() -> windows::core::Result<HWND> {
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             CLASS,
-            w!("Zipline action hint"),
+            w!("Howl action hint"),
             WS_POPUP,
             0,
             0,
@@ -586,7 +586,7 @@ mod tests {
                 session::{Journal, save},
             },
         };
-        let dir = std::env::temp_dir().join(format!("zipline-label-fit-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("howlpc-label-fit-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut store = FileSkills::open(dir.join("skills.txt")).unwrap();
         for name in ["test", "remember the milk", "continue later", "uncheck all"] {

@@ -2,8 +2,7 @@
 //! wording before the grammar, checks every control as a click, outlines it, honours
 //! the stop and reports the gesture's own effect check.
 
-use std::{cell::Cell, time::Duration};
-use zipline::{
+use howlpc::{
     actions::{
         contract::{Action, ActionError, Receipt, Route},
         gesture::{Click, FixtureGestures, FixtureStep, GestureExecutor, MenuSource},
@@ -22,6 +21,7 @@ use zipline::{
     },
     verification::{EventVerifier, contract::Verification},
 };
+use std::{cell::Cell, time::Duration};
 
 fn window() -> Snapshot {
     let names = [
@@ -315,7 +315,7 @@ fn a_scope_without_gestures_fails_the_step_instead_of_clicking() {
     let snapshot = window();
     let mut ui = FixtureUi::new(snapshot.clone(), []);
     let mut events = FixtureUi::new(snapshot.clone(), []);
-    let mut actions = zipline::actions::FixtureExecutor::new(snapshot, events.event_sink());
+    let mut actions = howlpc::actions::FixtureExecutor::new(snapshot, events.event_sink());
     let mut scope = SplitScope {
         reader: &mut ui,
         events: &mut events,

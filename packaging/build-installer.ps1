@@ -29,7 +29,7 @@ try {
         choco install innosetup --version $innoVersion -y --no-progress
         if ($LASTEXITCODE -ne 0) { throw "Installing Inno Setup failed with exit code $LASTEXITCODE." }
     }
-    & $iscc /Qp "/DAppVersion=$version" (Join-Path $PSScriptRoot 'zipline.iss')
+    & $iscc /Qp "/DAppVersion=$version" (Join-Path $PSScriptRoot 'howlpc.iss')
     if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE." }
 
     $file = "$($product.Name)-$version-windows-x64-setup.exe"

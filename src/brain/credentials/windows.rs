@@ -26,7 +26,7 @@ fn wide(value: &str) -> Vec<u16> {
 }
 
 fn target(name: &str) -> Vec<u16> {
-    wide(&format!("Zipline/Brain/{name}"))
+    wide(&format!("HowlPC/Brain/{name}"))
 }
 
 struct Credential(*mut CREDENTIALW);

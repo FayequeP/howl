@@ -1,7 +1,6 @@
 #[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use std::{env, time::Duration};
-    use zipline::{
+    use howlpc::{
         actions::contract::{Action, ActionExecutor, Operation, Route},
         uia::{
             NativeUi,
@@ -12,6 +11,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             contract::{Verification, Verifier},
         },
     };
+    use std::{env, time::Duration};
 
     let mut args = env::args().skip(1);
     let pid = args.next().ok_or("missing fixture PID")?.parse()?;

@@ -7,8 +7,8 @@ use super::{
 use crate::safety::contract::Impact;
 use std::{path::PathBuf, time::Duration};
 
-pub const LEGACY_HEADER: &str = "zipline-skills 1";
-pub const TASKS_HEADER: &str = "zipline-skills 2";
+pub const LEGACY_HEADER: &str = "howlpc-skills 1";
+pub const TASKS_HEADER: &str = "howlpc-skills 2";
 
 /// Write tasks in the current format (version 2).
 pub fn encode_tasks<'a>(tasks: impl IntoIterator<Item = &'a Task>) -> String {

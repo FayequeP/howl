@@ -1,9 +1,15 @@
-//! A local, text-only record of what Zipline did: when, the instruction, the control,
+//! A local, text-only record of what Howl did: when, the instruction, the control,
 //! the action, the result and any approval. It holds no screenshots and never the text
-//! Zipline typed: a typed value is hidden from the instruction too, so a password or
-//! other secret typed through Zipline never reaches the file.
+//! Howl typed: a typed value is hidden from the instruction too, so a password or
+//! other secret typed through Howl never reaches the file.
 
 use crate::shell::ConfirmationDetail;
+use howlpc::{
+    actions::contract::Operation,
+    commands::speech::is_dictation,
+    core::contract::{Report, StepOutcome},
+    verification::contract::Verification,
+};
 use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
@@ -11,19 +17,14 @@ use std::{
     sync::{Mutex, PoisonError},
     time::{SystemTime, UNIX_EPOCH},
 };
-use zipline::{
-    actions::contract::Operation,
-    commands::speech::is_dictation,
-    core::contract::{Report, StepOutcome},
-    verification::contract::Verification,
-};
 
-pub const HEADER: &str = "Zipline activity log. Text only: no screenshots, and text Zipline types is never written here.";
+pub const HEADER: &str =
+    "Howl activity log. Text only: no screenshots, and text Howl types is never written here.";
 /// Shown in place of a typed value inside an instruction.
 pub const HIDDEN_TEXT: &str = "[typed text hidden]";
-/// Shown in place of an instruction that may hold typed text Zipline could not pick out.
+/// Shown in place of an instruction that may hold typed text Howl could not pick out.
 pub const HIDDEN_INSTRUCTION: &str = "[instruction hidden: it may contain typed text]";
-/// Shown in place of an instruction Zipline did not understand. Any text in it, a
+/// Shown in place of an instruction Howl did not understand. Any text in it, a
 /// password or a search included, cannot be told apart from the rest, so none is kept.
 pub const NOT_UNDERSTOOD: &str = "[instruction not understood: not logged]";
 /// Words that introduce text to type, or a sign-in that carries a secret. An instruction
@@ -62,7 +63,7 @@ const FIELD_LIMIT: usize = 160;
 /// When the file grows past this, the oldest half is dropped.
 const MAX_BYTES: u64 = 512 * 1024;
 
-/// What the user answered when Zipline asked before an action.
+/// What the user answered when Howl asked before an action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Answer {
     Approved,
@@ -169,7 +170,7 @@ impl Entry {
     }
 }
 
-/// The instruction as it may be written down: any value Zipline was asked to type is
+/// The instruction as it may be written down: any value Howl was asked to type is
 /// replaced, and an instruction whose typed text cannot be picked out is hidden whole.
 pub fn instruction_text(clause: &str, operation: Option<&Operation>) -> String {
     let clause = clause.trim();
@@ -347,10 +348,10 @@ impl ActivityLog {
         }
     }
 
-    /// `%LOCALAPPDATA%\Zipline\activity.log`.
+    /// `%LOCALAPPDATA%\HowlPC\activity.log`.
     pub fn default_path() -> Option<PathBuf> {
         std::env::var_os("LOCALAPPDATA")
-            .map(|root| PathBuf::from(root).join("Zipline").join("activity.log"))
+            .map(|root| PathBuf::from(root).join("HowlPC").join("activity.log"))
     }
 
     pub fn append(&self, entry: &Entry) -> io::Result<()> {
@@ -434,15 +435,15 @@ fn trim(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
-    use zipline::{
+    use howlpc::{
         safety::contract::Impact,
         uia::contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
     };
+    use std::time::Duration;
 
     fn temp_log(name: &str) -> (ActivityLog, PathBuf) {
         let dir = std::env::temp_dir().join(format!(
-            "zipline-activity-{name}-{}-{}",
+            "howlpc-activity-{name}-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -491,7 +492,7 @@ mod tests {
         ))
         .unwrap();
         let shouted = report(
-            StepOutcome::ActionFailed(zipline::actions::contract::ActionError::Unavailable),
+            StepOutcome::ActionFailed(howlpc::actions::contract::ActionError::Unavailable),
             "PIN",
             Operation::Append(secret.to_lowercase()),
             false,

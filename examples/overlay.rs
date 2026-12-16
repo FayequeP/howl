@@ -1,10 +1,10 @@
 #[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use std::{env, thread, time::Duration};
-    use zipline::overlay::{
+    use howlpc::overlay::{
         WindowsOverlay,
         contract::{Hint, HintKind, Overlay, TargetRect, WolfState},
     };
+    use std::{env, thread, time::Duration};
 
     const USAGE: &str = "Usage: cargo run --example overlay -- <left> <top> <right> <bottom> [state]\n\
         States: idle, listening, working, targeting, asking, done, not-confirmed, stopped, error";

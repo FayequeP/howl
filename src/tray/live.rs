@@ -2,6 +2,10 @@ use crate::{
     shell::{self, ConfirmationDetail, PendingClarification, Presenter, StepResult},
     target_filter,
 };
+use howlpc::{
+    app::{cli::DEFAULT_TIMEOUT_MS, driver::window::WindowScope},
+    core::contract::StepOutcome,
+};
 use std::{mem, thread, time::Duration};
 use windows::Win32::{
     Foundation::HWND,
@@ -11,10 +15,6 @@ use windows::Win32::{
         GetTopWindow, GetWindow, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId,
         IsIconic, IsWindow, IsWindowVisible,
     },
-};
-use zipline::{
-    app::{cli::DEFAULT_TIMEOUT_MS, driver::window::WindowScope},
-    core::contract::StepOutcome,
 };
 
 /// How long the tray waits for evidence that an action worked: the product default,
@@ -45,7 +45,7 @@ impl TargetWindow {
 }
 
 /// Find the live desktop app window to target: prefer the current foreground window
-/// when it is not Zipline, DWM-cloaked, or a Windows shell/input host; otherwise pick
+/// when it is not Howl, DWM-cloaked, or a Windows shell/input host; otherwise pick
 /// the topmost visible non-minimized app window in Z-order.
 pub fn find_target_window(ignore_pid: u32) -> Option<TargetWindow> {
     let foreground = unsafe { GetForegroundWindow() };
@@ -212,18 +212,18 @@ fn unreachable_window(target: &TargetWindow) -> StepResult {
 mod tests {
     use super::*;
     use crate::shell::Preview;
+    use howlpc::{
+        safety::contract::Impact, uia::contract::Bounds, verification::contract::Verification,
+    };
     use std::{
         process::{Child, Command, Stdio},
         time::Instant,
     };
     use windows::Win32::{Foundation::RECT, UI::WindowsAndMessaging::GetWindowRect};
-    use zipline::{
-        safety::contract::Impact, uia::contract::Bounds, verification::contract::Verification,
-    };
 
     #[test]
     fn a_change_seen_after_a_second_on_a_slow_pc_still_counts_as_verified() {
-        use zipline::{
+        use howlpc::{
             actions::contract::Receipt,
             uia::contract::{ChangeKind, ElementRef, UiEvent, UiEvents},
             verification::{EventVerifier, contract::Verifier},
@@ -271,7 +271,7 @@ $edit.SetBounds(16, 24, 260, 24)
 $clicks = @{ saved = 0; deleted = 0; admin = 0; cleaned = 0 }
 $report = {
     $r = $form.RectangleToScreen($edit.Bounds)
-    $form.Text = "Zipline tray fixture name=[$($edit.Text)] saved=$($clicks.saved) deleted=$($clicks.deleted) admin=$($clicks.admin) cleaned=$($clicks.cleaned) edit=$($r.Left),$($r.Top),$($r.Right),$($r.Bottom)"
+    $form.Text = "Howl tray fixture name=[$($edit.Text)] saved=$($clicks.saved) deleted=$($clicks.deleted) admin=$($clicks.admin) cleaned=$($clicks.cleaned) edit=$($r.Left),$($r.Top),$($r.Right),$($r.Bottom)"
 }
 $edit.Add_TextChanged($report)
 $form.Controls.Add($edit)
@@ -621,7 +621,7 @@ $form.Add_Shown($report)
             StepOutcome::NeedsConfirmation(Impact::Delete),
             "{} (dialogs of the form now: {:?})",
             asked.message,
-            zipline::app::driver::window::dialogs_of(HWND(form.target.hwnd as *mut _))
+            howlpc::app::driver::window::dialogs_of(HWND(form.target.hwnd as *mut _))
                 .into_iter()
                 .map(|hwnd| window_title(HWND(hwnd as *mut _)))
                 .collect::<Vec<_>>()

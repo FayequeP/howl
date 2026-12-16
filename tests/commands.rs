@@ -1,5 +1,4 @@
-use std::cell::Cell;
-use zipline::{
+use howlpc::{
     actions::{
         contract::{Action, Operation},
         gesture::{Click, Gesture, MenuSource},
@@ -15,6 +14,7 @@ use zipline::{
     safety::contract::{Impact, Proposal},
     uia::contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
 };
+use std::cell::Cell;
 
 fn element(id: u64, role: Role, name: &str) -> Element {
     Element {
@@ -463,8 +463,8 @@ fn invoke_commands_match_buttons_by_normalized_name() {
         "click save",
         "Click Save.",
         "please press the save button",
-        "Zipline, press the save button",
-        "Please, Zipline, press the save button",
+        "Howl, press the save button",
+        "Please, Howl, press the save button",
         "tap \"Save\"",
         "save",
         "SAVE",
@@ -742,7 +742,7 @@ fn non_ascii_input_does_not_panic() {
 
 #[test]
 fn dictation_is_free_text_after_a_typing_or_search_verb() {
-    use zipline::commands::speech::is_dictation;
+    use howlpc::commands::speech::is_dictation;
     for spoken in [
         "type hello in search",
         "um, could you set name to Ada please",
@@ -951,7 +951,7 @@ fn partial_whole_word_matching_resolves_unique_targets_and_asks_when_ambiguous()
         ],
     };
     assert_eq!(
-        zipline::commands::speech::next_clause("click Save and Close", &chained),
+        howlpc::commands::speech::next_clause("click Save and Close", &chained),
         ("click Save", "Close")
     );
 }

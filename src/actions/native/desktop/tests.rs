@@ -40,8 +40,8 @@ impl Drop for OwnWindow {
 }
 
 #[test]
-fn shell_and_zipline_windows_are_refused_as_targets() {
-    let confirm = OwnWindow::new(w!("Zipline \u{b7} Confirm action"));
+fn shell_and_howl_windows_are_refused_as_targets() {
+    let confirm = OwnWindow::new(w!("Howl \u{b7} Confirm action"));
     let reference = window_ref(confirm.0).unwrap();
     assert!(is_live(reference));
     assert!(
@@ -51,14 +51,14 @@ fn shell_and_zipline_windows_are_refused_as_targets() {
     assert_eq!(
         resolve(&WindowSelector::Window(reference)),
         Err(DesktopError::NotAppWindow),
-        "a reference to Zipline's own dialog is refused"
+        "a reference to Howl's own dialog is refused"
     );
     assert_eq!(
         resolve(&WindowSelector::Query(WindowQuery::title(
-            "Zipline \u{b7} Confirm action"
+            "Howl \u{b7} Confirm action"
         ))),
         Err(DesktopError::NoMatch),
-        "a query never finds Zipline's own dialog"
+        "a query never finds Howl's own dialog"
     );
     assert!(
         !windows()

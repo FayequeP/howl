@@ -1,10 +1,10 @@
-use std::time::Duration;
-use zipline::planner::{
+use howlpc::planner::{
     ActState, Approval, Boundaries, Clock, Impact, Inbox, Limits, Outcome, StepState, Stuck, Task,
     fakes::{FakeClock, FakeScreen, ScriptedApprover, ScriptedInbox, ScriptedModel, Trace, trace},
     grammar::GRAMMAR,
     reply::parse_line,
 };
+use std::time::Duration;
 
 const FORM: &str = "Contact us - Example Shop";
 

@@ -84,7 +84,7 @@ impl ModelSettings {
     }
 }
 
-/// Where the choice is saved: %LOCALAPPDATA%\Zipline\models.json by default.
+/// Where the choice is saved: %LOCALAPPDATA%\HowlPC\models.json by default.
 #[derive(Clone, Debug)]
 pub struct SettingsFile {
     path: PathBuf,
@@ -94,7 +94,7 @@ impl SettingsFile {
     pub fn default_location() -> Option<Self> {
         let root = std::env::var_os("LOCALAPPDATA")?;
         Some(Self::at(
-            Path::new(&root).join("Zipline").join("models.json"),
+            Path::new(&root).join("HowlPC").join("models.json"),
         ))
     }
 

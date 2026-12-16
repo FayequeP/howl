@@ -3,7 +3,7 @@
 
     python3 scripts/licenses/third-party-notices.py
 
-Walks the normal (non-build, non-dev) dependencies of the zipline package for
+Walks the normal (non-build, non-dev) dependencies of the howl package for
 x86_64-pc-windows-msvc, skips proc-macro crates, which run only at compile
 time, and copies each crate's licence files from the Cargo registry. Identical
 texts (ignoring whitespace) are printed once with every crate that ships them. Run it again after
@@ -24,8 +24,8 @@ HEADER = """\
 Third-party notices
 ===================
 
-Zipline is licensed under the Apache License 2.0; see LICENSE. The Windows
-programs zipline.exe and zipline-tray.exe statically link the Rust crates
+Howl is licensed under the Apache License 2.0; see LICENSE. The Windows
+programs howl.exe and howl-tray.exe statically link the Rust crates
 listed below. Each crate's licence and copyright notices follow, as the crate
 publishes them. Where a crate offers a choice of licences, all of its licence
 texts are reproduced.

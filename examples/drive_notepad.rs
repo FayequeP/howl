@@ -1,13 +1,6 @@
 #[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use std::{
-        env,
-        path::PathBuf,
-        process::Command,
-        thread,
-        time::{Duration, Instant},
-    };
-    use zipline::{
+    use howlpc::{
         actions::contract::{Action, ActionExecutor, Operation, Route},
         uia::{
             NativeUi,
@@ -15,10 +8,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         verification::{EventVerifier, contract::Verifier},
     };
+    use std::{
+        env,
+        path::PathBuf,
+        process::Command,
+        thread,
+        time::{Duration, Instant},
+    };
 
     let text = env::args()
         .nth(1)
-        .unwrap_or_else(|| "Zipline wrote this in Notepad using Windows UI Automation.".into());
+        .unwrap_or_else(|| "Howl wrote this in Notepad using Windows UI Automation.".into());
     let notepad = PathBuf::from(env::var_os("SystemRoot").ok_or("SystemRoot is not set")?)
         .join("System32")
         .join("notepad.exe");

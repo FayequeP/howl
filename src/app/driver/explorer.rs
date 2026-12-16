@@ -303,7 +303,7 @@ mod tests {
     #[test]
     fn identity_does_not_require_read_access_to_file_contents() {
         let path =
-            std::env::temp_dir().join(format!("zipline-file-identity-{}", std::process::id()));
+            std::env::temp_dir().join(format!("howlpc-file-identity-{}", std::process::id()));
         let writer = fs::OpenOptions::new()
             .create_new(true)
             .write(true)

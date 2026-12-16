@@ -1,21 +1,6 @@
 #![cfg(windows)]
 
-use std::{
-    cell::RefCell,
-    env, fs, io,
-    io::{BufRead, BufReader, Write},
-    net::{Ipv4Addr, TcpListener},
-    path::PathBuf,
-    process::{Child, Command},
-    sync::mpsc,
-    thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
-};
-use windows::Win32::{
-    Foundation::{HWND, LPARAM, WPARAM},
-    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
-};
-use zipline::{
+use howlpc::{
     actions::{
         NativeExecutor,
         contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route},
@@ -42,6 +27,21 @@ use zipline::{
     },
     verification::{EventVerifier, contract::Verification},
 };
+use std::{
+    cell::RefCell,
+    env, fs, io,
+    io::{BufRead, BufReader, Write},
+    net::{Ipv4Addr, TcpListener},
+    path::PathBuf,
+    process::{Child, Command},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use windows::Win32::{
+    Foundation::{HWND, LPARAM, WPARAM},
+    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+};
 
 const STARTUP: Duration = Duration::from_secs(20);
 const COLD_BROWSER_STARTUP: Duration = Duration::from_secs(60);
@@ -66,7 +66,7 @@ impl Workspace {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = env::temp_dir().join(format!("zipline-e2e-{}-{nonce}", std::process::id()));
+        let path = env::temp_dir().join(format!("howlpc-e2e-{}-{nonce}", std::process::id()));
         fs::create_dir(&path).expect("create isolated task workspace");
         Self(path)
     }
@@ -284,7 +284,7 @@ fn notepad_writes_and_saves_a_document() {
     window.1 = owner == notepad.0.id();
     let mut adapters = native(&window);
     wait_for(&mut adapters.0, "Notepad editor", |e| e.role == Role::Edit);
-    let text = "Zipline saved this document";
+    let text = "Howl saved this document";
     native_step(&mut adapters, &format!("type \"{text}\""));
     keys(&window, &[VK_CONTROL], &[VK_S]);
     let saved = until("Notepad saves the test document", || {
@@ -589,7 +589,7 @@ fn open_explorer(workspace: &Workspace) -> Window {
             "-Command",
             r#"
 $ErrorActionPreference = 'Stop'
-$path = (Get-Item -LiteralPath $env:ZIPLINE_EXPLORER_WORKSPACE).FullName
+$path = (Get-Item -LiteralPath $env:HOWLPC_EXPLORER_WORKSPACE).FullName
 $shell = New-Object -ComObject Shell.Application
 $shell.Explore($path)
 $deadline = [DateTime]::UtcNow.AddSeconds(20)
@@ -608,7 +608,7 @@ do {
 throw "Explorer did not open '$path'; shell windows: $locations"
 "#,
         ])
-        .env("ZIPLINE_EXPLORER_WORKSPACE", &workspace.0)
+        .env("HOWLPC_EXPLORER_WORKSPACE", &workspace.0)
         .output()
         .expect("launch Explorer through the Windows shell");
     assert!(
@@ -623,7 +623,7 @@ throw "Explorer did not open '$path'; shell windows: $locations"
     Window(HWND(handle as _), true)
 }
 
-const FORM: &str = r#"<!doctype html><title>Zipline local form</title>
+const FORM: &str = r#"<!doctype html><title>Howl local form</title>
 <form action="/receipt" method="get">
 <label>Display name <input name="name" required></label>
 <label>Email address <input name="email" type="email" required></label>
@@ -783,7 +783,7 @@ fn chrome_fills_and_submits_a_local_form() {
         Err(ActionError::Unavailable)
     );
     for command in [
-        "type \"Zipline QA + Tests\" into Display name",
+        "type \"Howl QA + Tests\" into Display name",
         "append \" Team\" to Display name",
         "type \"qa@example.test\" into Email address",
         "type \"Facilities agenda.\" into Body",
@@ -913,7 +913,7 @@ fn chrome_fills_and_submits_a_local_form() {
     assert_eq!(
         form_urlencoded::parse(query.as_bytes()).collect::<Vec<_>>(),
         [
-            ("name".into(), "Zipline QA + Tests Team".into()),
+            ("name".into(), "Howl QA + Tests Team".into()),
             ("email".into(), "qa@example.test".into())
         ]
         .into_iter()

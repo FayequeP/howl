@@ -1,4 +1,4 @@
-//! Refusals that keep Zipline from typing into a password field or reading what one
+//! Refusals that keep Howl from typing into a password field or reading what one
 //! holds. [`PasswordGuard`] wraps an element executor and refuses setting or appending
 //! a value. [`check_keys_into_focus`] judges a key press or paste aimed at the focused
 //! control; it protects the field only once the key-press executor calls it.

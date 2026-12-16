@@ -5,7 +5,7 @@ use super::contract::{BenchReport, MemorySample, TaskResult, TaskStatus};
 impl BenchReport {
     pub fn to_markdown(&self) -> String {
         let mut output = format!(
-            "# Zipline benchmark\n\nHost: {}\n\n{}\n{}\n",
+            "# Howl benchmark\n\nHost: {}\n\n{}\n{}\n",
             markdown_cell(&self.host_info),
             "| Task | Runner | Status | Iterations | Steps | Total (µs) | p50 step (µs) | p95 step (µs) | Max step (µs) | Working set before (bytes) | Working set (bytes) | Peak working set (bytes) |",
             "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",

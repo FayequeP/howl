@@ -3,7 +3,7 @@
 Read this first:
 
 - This is not a low-spec PC. Every number here comes from an 8-CPU, 32 GiB
-  Windows Server VM. The "4 GiB" figure is a commit cap on Zipline's own
+  Windows Server VM. The "4 GiB" figure is a commit cap on Howl's own
   process tree, which the processes never approach; Windows and the other apps
   are outside it. Nothing has been measured on a 4 GB machine.
 - Most rows in the installer table used a typed CLI mode that has since been
@@ -20,7 +20,7 @@ Read this first:
 Run this on an idle, unlocked Windows desktop with 64-bit Python 3.11+. See
 [the installer recipe](../../packaging/README.md) to build and smoke-test the
 installer. For the voice replay also build
-`cargo build --release --locked --bin zipline-bench`. Source the CPU-only
+`cargo build --release --locked --bin howl-bench`. Source the CPU-only
 [Vosk 0.3.45 DLL and small English 0.15 model](../../src/voice/README.md).
 
 From the repository root in PowerShell, using an existing evidence directory:
@@ -34,7 +34,7 @@ cargo build --release --locked --example low_spec_uia
 python -B "$bench\measure.py" --uia-adapter target/release/examples/low_spec_uia.exe --output "$out\current\desktop.json" --voice-dll $dll --voice-model $model
 ```
 
-Current live CLI actions require interactive approval. Start Zipline in a
+Current live CLI actions require interactive approval. Start Howl in a
 real terminal with `--target desktop --pid <fixture PID>` and a configured
 voice backend. Speak the command or supply `--voice-file`, and approve in
 the terminal to exercise the full CLI flow. Piped input cannot approve a
@@ -72,7 +72,7 @@ $s.Speak('click save')
 $s.Dispose()
 ffmpeg -hide_banner -loglevel error -y -i "$out\click-save.wav" -f s16le "$out\click-save.pcm"
 ffmpeg -hide_banner -i "$out\click-save.wav" -af silencedetect=noise=-38dB:d=0.1 -f null NUL
-$exe = (Resolve-Path target/release/zipline-bench.exe).Path
+$exe = (Resolve-Path target/release/howl-bench.exe).Path
 python -B "$bench\job_probe.py" --timeout 120 --cwd $out -- $exe release-gates --vosk-dll $dll --vosk-model $model --pcm "$out\click-save.pcm" --last-spoken-sample 11512 --output "$out\voice-eof.json"
 python -B "$bench\job_probe.py" --timeout 120 --cwd $out -- $exe release-gates --vosk-dll $dll --vosk-model $model --pcm "$out\click-save.pcm" --last-spoken-sample 11512 --release-sample 13912 --output "$out\voice-release.json"
 ```
@@ -87,10 +87,10 @@ benchmark can exit nonzero on its latency gates; keep its JSON.
 
 Windows Server 2022 x64 build 20348.5622, Xeon Platinum 8559C, 8 logical CPUs,
 virtual display only and no waveform input device. The harness starts
-Zipline suspended and assigns it to a **4 GiB job-wide commit cap** before any
+Howl suspended and assigns it to a **4 GiB job-wide commit cap** before any
 application code runs; descendants including Chrome inherit the cap.
 Windows and the test harness are outside the cap, so this is not a physically
-4 GiB machine. Working set and private bytes are for Zipline; CPU time and
+4 GiB machine. Working set and private bytes are for Howl; CPU time and
 peak commit are for the job. CPU time sums time across cores. The voice
 replay uses the real CPU recognizer but a simulated Save control and release;
 it does not measure physical microphone or keyboard latency.
@@ -135,14 +135,14 @@ and should not be read as a direct before/after comparison with the rows above.
 ### Observations
 
 Search and Apply each performed their expected side effect 10/10 on **both**
-builds. On main, Zipline subscribed before dispatch using the target window,
+builds. On main, Howl subscribed before dispatch using the target window,
 `TreeScope_Subtree`, and event 20009 on its MTA automation instance. The
 independent MTA probe saw no callback on desktop, window, or button for the
 WinForms fixture, despite the fixture logging the click; it received all
-three callbacks on a WPF positive control. This rules out Zipline's
+three callbacks on a WPF positive control. This rules out Howl's
 runtime-ID filtering as the sole explanation for the measured symptom; it
 does not establish why the WinForms provider/proxy did not deliver it.
-After a successful background Invoke, Zipline checks for a transition in the
+After a successful background Invoke, Howl checks for a transition in the
 bound window caption or the invoked control's name or enabled state. It does
 not treat an unreadable property, focus movement, or arbitrary changes on
 other controls as evidence. With no observed transition or matching event the

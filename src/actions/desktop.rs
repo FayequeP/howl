@@ -449,7 +449,7 @@ pub enum WindowSelector {
 }
 
 /// Pick the one window a selector names from windows listed in Z-order.
-/// A named window that is not an app window (the desktop, the taskbar, or Zipline's own
+/// A named window that is not an app window (the desktop, the taskbar, or Howl's own
 /// chrome) is refused as `NotAppWindow`, whether it is named by reference or by query.
 pub fn select_window(
     windows: &[WindowInfo],
@@ -503,14 +503,14 @@ const SHELL_CLASSES: &[&str] = &[
     "EdgeUiInputTopWndClass",
     "MultitaskingViewFrame",
     "tooltips_class32",
-    "ZiplineTrayInstanceWindow",
-    "ZiplineActionHint",
+    "HowlPCTrayInstanceWindow",
+    "HowlPCActionHint",
 ];
 const EX_TOOLWINDOW: u32 = 0x0000_0080;
 const EX_NOACTIVATE: u32 = 0x0800_0000;
 
 /// Whether a visible top-level window is one a person could switch to: titled, not
-/// DWM-cloaked, not a tool or non-activating window, and not shell or Zipline chrome.
+/// DWM-cloaked, not a tool or non-activating window, and not shell or Howl chrome.
 pub fn is_app_window(class: &str, title: &str, ex_style: u32, cloaked: bool) -> bool {
     !cloaked
         && ex_style & (EX_TOOLWINDOW | EX_NOACTIVATE) == 0
@@ -521,7 +521,7 @@ pub fn is_app_window(class: &str, title: &str, ex_style: u32, cloaked: bool) -> 
 }
 
 /// The policy for every window an action may target or list: an app window
-/// ([`is_app_window`]) that does not belong to `own_process`, so Zipline never presses keys
+/// ([`is_app_window`]) that does not belong to `own_process`, so Howl never presses keys
 /// into, switches to or waits on its own windows, such as its confirmation dialog.
 pub fn is_target_window(
     window: &WindowInfo,
@@ -867,7 +867,7 @@ pub enum DesktopError {
     /// The window closed, is hidden, or its handle now belongs to another process or thread.
     StaleWindow,
     /// The window is not an app window: the desktop, the taskbar, a cloaked, tool or
-    /// non-activating window, or one of Zipline's own windows.
+    /// non-activating window, or one of Howl's own windows.
     NotAppWindow,
     InvalidChord(ChordError),
     /// Not a program name or an absolute `.exe` path.

@@ -1,4 +1,4 @@
-# Licence policy for the crates built into zipline.exe and zipline-tray.exe.
+# Licence policy for the crates built into howl.exe and howl-tray.exe.
 # CI runs `cargo deny check licenses`; a crate under any other licence fails it.
 
 [graph]

@@ -48,7 +48,7 @@ impl MicStatus {
     pub fn recovery_hint(&self) -> &'static str {
         match self {
             Self::Ready { .. } => {
-                "Click Test microphone and speak normally to confirm Zipline can hear you."
+                "Click Test microphone and speak normally to confirm Howl can hear you."
             }
             Self::NoMicrophone => {
                 "Plug in a microphone or connect a headset, then click Check again — or click Open Sound settings."

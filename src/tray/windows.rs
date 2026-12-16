@@ -18,6 +18,27 @@ use crate::{
     },
     wolf,
 };
+use howlpc::{
+    actions::{FixtureExecutor, contract::Operation},
+    core::contract::{SplitScope, StepOutcome},
+    overlay::{
+        WindowsOverlay,
+        contract::{Overlay, TargetRect, WolfState},
+    },
+    uia::{
+        FixtureUi,
+        contract::{Bounds, Element, ElementRef, Role, Snapshot, TreeQuality},
+    },
+    verification::contract::Verification,
+    voice::{
+        mic_check::{MicStatus, SPEECH_LEVEL_THRESHOLD},
+        setup::{
+            self, DownloadProgress, SetupError, VoiceInstallStatus, VoicePaths, default_voice_root,
+            detect_configured_voice_install,
+        },
+        windows::{listen_until_released, probe_microphone, test_microphone_levels},
+    },
+};
 use std::{
     cell::RefCell,
     env,
@@ -60,32 +81,11 @@ use windows::{
     },
     core::{Error, PCWSTR, Result, w},
 };
-use zipline::{
-    actions::{FixtureExecutor, contract::Operation},
-    core::contract::{SplitScope, StepOutcome},
-    overlay::{
-        WindowsOverlay,
-        contract::{Overlay, TargetRect, WolfState},
-    },
-    uia::{
-        FixtureUi,
-        contract::{Bounds, Element, ElementRef, Role, Snapshot, TreeQuality},
-    },
-    verification::contract::Verification,
-    voice::{
-        mic_check::{MicStatus, SPEECH_LEVEL_THRESHOLD},
-        setup::{
-            self, DownloadProgress, SetupError, VoiceInstallStatus, VoicePaths, default_voice_root,
-            detect_configured_voice_install,
-        },
-        windows::{listen_until_released, probe_microphone, test_microphone_levels},
-    },
-};
 
-const INSTANCE_NAME: &str = "Local\\Zipline.Tray";
-const CLASS: PCWSTR = w!("ZiplineTrayInstanceWindow");
-const COMMAND_TITLE: PCWSTR = w!("Zipline");
-const WIZARD_TITLE: PCWSTR = w!("Zipline · First-run setup");
+const INSTANCE_NAME: &str = "Local\\HowlPC.Tray";
+const CLASS: PCWSTR = w!("HowlPCTrayInstanceWindow");
+const COMMAND_TITLE: PCWSTR = w!("Howl");
+const WIZARD_TITLE: PCWSTR = w!("Howl · First-run setup");
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
 const STARTUP_POLL: Duration = Duration::from_millis(25);
 const MIC_TEST_DURATION: Duration = Duration::from_secs(5);
@@ -141,13 +141,11 @@ pub fn run() {
     // All handles and the message pump belong to this thread.
     unsafe {
         if let Err(error) = start(launch) {
-            let text = wide(&format!(
-                "Zipline could not run the tray app.\r\n\r\n{error}"
-            ));
+            let text = wide(&format!("Howl could not run the tray app.\r\n\r\n{error}"));
             MessageBoxW(
                 None,
                 PCWSTR(text.as_ptr()),
-                w!("Zipline"),
+                w!("Howl"),
                 MB_OK | MB_ICONERROR,
             );
         }
@@ -334,7 +332,7 @@ impl App {
             )
             .is_ok();
 
-            layout.label(command, w!("Zipline"), [24, 16, 472, 34], fonts.heading)?;
+            layout.label(command, w!("Howl"), [24, 16, 472, 34], fonts.heading)?;
             let target_label = layout.label(
                 command,
                 w!("Target: active desktop window"),
@@ -377,7 +375,7 @@ impl App {
             let shortcut = if hotkey {
                 w!("Ctrl+Alt+Space: tap to type, hold to talk. Esc twice stops a command.")
             } else {
-                w!("Shortcut unavailable. Open Zipline from the tray icon.")
+                w!("Shortcut unavailable. Open Howl from the tray icon.")
             };
             layout.label(command, shortcut, [24, 230, 472, 21], fonts.body)?;
             layout.button(
@@ -516,9 +514,9 @@ impl App {
                 ..Default::default()
             };
             let tooltip = wide(if hotkey {
-                "Zipline · Ctrl+Alt+Space: tap to type, hold to talk"
+                "Howl · Ctrl+Alt+Space: tap to type, hold to talk"
             } else {
-                "Zipline"
+                "Howl"
             });
             tray.szTip[..tooltip.len()].copy_from_slice(&tooltip);
             tray.Anonymous.uVersion = NOTIFYICON_VERSION_4;
@@ -1150,7 +1148,7 @@ impl App {
             unsafe {
                 set_text(
                     self.result,
-                    "Zipline could not start the saved task. Try again.",
+                    "Howl could not start the saved task. Try again.",
                 )
             };
             return;
@@ -1185,7 +1183,7 @@ impl App {
         self.active_request = 0;
         if self.voice_status.update(Event::Finished(None)) {
             self.ended_wolf = WolfState::Error;
-            let detail = "Zipline could not start the command. Try again.";
+            let detail = "Howl could not start the command. Try again.";
             unsafe { set_text(self.result, detail) };
             self.voice_hint_detail = Some(detail.into());
             self.hint_target = None;
@@ -1302,7 +1300,7 @@ impl App {
                 AppendMenuW(menu, MF_STRING, ACTIVITY_LOG, w!("Activity log"))?;
                 AppendMenuW(menu, MF_STRING, CLEAR_LOG, w!("Clear activity log..."))?;
                 AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
-                AppendMenuW(menu, MF_STRING, EXIT, w!("Quit Zipline"))?;
+                AppendMenuW(menu, MF_STRING, EXIT, w!("Quit Howl"))?;
                 let _ = SetForegroundWindow(self.command);
                 // While the Stop bar shows, the menu opens above or beside it, never over
                 // Continue and Stop.
@@ -1383,8 +1381,8 @@ impl App {
             unsafe {
                 MessageBoxW(
                     Some(self.command),
-                    w!("Zipline could not open the activity log."),
-                    w!("Zipline · Activity log"),
+                    w!("Howl could not open the activity log."),
+                    w!("Howl · Activity log"),
                     MB_OK | MB_ICONWARNING,
                 );
             }
@@ -1396,8 +1394,8 @@ impl App {
             if safety::confirm_clear(self.command) && self.controls.log.clear().is_err() {
                 MessageBoxW(
                     Some(self.command),
-                    w!("Zipline could not clear the activity log."),
-                    w!("Zipline · Activity log"),
+                    w!("Howl could not clear the activity log."),
+                    w!("Howl · Activity log"),
                     MB_OK | MB_ICONWARNING,
                 );
             }
@@ -2386,7 +2384,7 @@ mod tests {
             let class = WNDCLASSW {
                 lpfnWndProc: Some(plain_window),
                 hInstance: instance,
-                lpszClassName: w!("ZiplineHandBackTest"),
+                lpszClassName: w!("HowlPCHandBackTest"),
                 ..Default::default()
             };
             assert_ne!(RegisterClassW(&class), 0);
@@ -2458,7 +2456,7 @@ mod tests {
             };
             assert_ne!(RegisterClassW(&class), 0);
             let layout = Layout { instance, dpi: 96 };
-            let command = layout.window(w!("Zipline test command"), 520, 100)?;
+            let command = layout.window(w!("Howl test command"), 520, 100)?;
             let before = SendMessageW(command, DM_GETDEFID, None, None);
             layout.button(
                 command,
@@ -2470,7 +2468,7 @@ mod tests {
             )?;
             let after_command = SendMessageW(command, DM_GETDEFID, None, None);
 
-            let wizard = layout.window(w!("Zipline test wizard"), 560, 100)?;
+            let wizard = layout.window(w!("Howl test wizard"), 560, 100)?;
             layout.button(
                 wizard,
                 w!("&Next"),

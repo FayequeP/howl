@@ -13,7 +13,7 @@ use std::{
     thread,
 };
 
-use zipline::{
+use howlpc::{
     brain::{
         CredentialStore,
         models::{self, ModelFailure, ModelSettings, SettingsFile},
@@ -22,12 +22,10 @@ use zipline::{
 };
 
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "zipline-brain-models-{name}-{}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("howlpc-brain-models-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
-    dir.join("Zipline").join("models.json")
+    dir.join("HowlPC").join("models.json")
 }
 
 /// Answers one request with `response` and counts connections.

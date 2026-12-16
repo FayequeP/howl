@@ -1,3 +1,11 @@
+use howlpc::{
+    actions::contract::{Action, ActionExecutor, Operation, Route},
+    browser::{
+        CdpBrowser, CdpConfig,
+        contract::{Browser, BrowserDriver},
+    },
+    uia::contract::{Role, UiReader},
+};
 use std::{
     env, fs,
     io::{self, BufRead, BufReader, Write},
@@ -6,21 +14,13 @@ use std::{
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use zipline::{
-    actions::contract::{Action, ActionExecutor, Operation, Route},
-    browser::{
-        CdpBrowser, CdpConfig,
-        contract::{Browser, BrowserDriver},
-    },
-    uia::contract::{Role, UiReader},
-};
 
 const SUBMISSION: &str = "/submitted?name=Alex+Morgan&email=alex%40example.com&agreed=true";
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 fn main() -> io::Result<()> {
     let profile = env::temp_dir().join(format!(
-        "zipline-agent-form-{}-{}",
+        "howlpc-agent-form-{}-{}",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -102,7 +102,7 @@ fn run(profile: PathBuf) -> io::Result<()> {
             "submission did not settle: {submitted:?}"
         )));
     }
-    let screenshot = env::temp_dir().join("zipline_browser_form.png");
+    let screenshot = env::temp_dir().join("howl_browser_form.png");
     fs::write(
         &screenshot,
         browser.capture_screenshot_png().map_err(problem)?,
@@ -163,7 +163,7 @@ fn page(submitted: bool) -> String {
     format!(
         r#"<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{title} · Zipline</title>
+<title>{title} · Howl</title>
 <style>
 * {{ box-sizing: border-box; }}
 body {{ margin: 0; background: #edf4fb; color: #172642; font: 16px system-ui, sans-serif; }}
@@ -181,7 +181,7 @@ button {{ background: #195387; color: white; }}
 .done {{ background: #e3f5eb; color: #16593b; margin: 20px 0 0; }}
 </style>
 <main>
-  <span class="tag">Zipline &nbsp;/&nbsp; Browser demo</span>
+  <span class="tag">Howl &nbsp;/&nbsp; Browser demo</span>
   <h1>{title}</h1>
   <p>{description}</p>
   <form action="/submitted">

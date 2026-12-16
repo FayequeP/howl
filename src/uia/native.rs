@@ -839,7 +839,7 @@ pub(crate) struct Observation {
 }
 
 impl Observation {
-    /// Take the foreground from a later reading: Zipline brought the window forward to
+    /// Take the foreground from a later reading: Howl brought the window forward to
     /// act, which is not the action's effect.
     pub(crate) fn take_foreground(&mut self, now: &Self) {
         self.foreground = now.foreground;
@@ -1270,7 +1270,7 @@ mod save_tests {
     #[test]
     fn save_requires_a_written_file_and_a_closed_dialog() {
         let path = std::env::temp_dir().join(format!(
-            "zipline-save-evidence-{}-{}.txt",
+            "howlpc-save-evidence-{}-{}.txt",
             std::process::id(),
             GENERATION.fetch_add(1, Ordering::Relaxed)
         ));

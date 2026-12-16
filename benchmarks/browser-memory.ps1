@@ -1,5 +1,5 @@
 param(
-    [string]$Log = (Join-Path $HOME 'zipline-browser-workflows.log')
+    [string]$Log = (Join-Path $HOME 'howlpc-browser-workflows.log')
 )
 
 $ErrorActionPreference = 'Stop'

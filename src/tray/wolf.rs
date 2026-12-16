@@ -1,10 +1,10 @@
 //! Which wolf the tray shows, and which wolf art it loads.
 
 use crate::push_to_talk::Status;
-use std::path::{Path, PathBuf};
-use zipline::{
+use howlpc::{
     core::contract::StepOutcome, overlay::contract::WolfState, verification::contract::Verification,
 };
+use std::path::{Path, PathBuf};
 
 /// The notification-area wolf for a light or a dark taskbar.
 pub fn tray_icon_name(light_taskbar: bool) -> &'static str {
@@ -105,18 +105,18 @@ pub fn light_taskbar() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zipline::{actions::contract::ActionError, safety::contract::Impact};
+    use howlpc::{actions::contract::ActionError, safety::contract::Impact};
 
     #[test]
     fn picks_the_tray_icon_for_the_taskbar_theme_next_to_the_app() {
-        let exe = Path::new("C:/Program Files/Zipline/zipline-tray.exe");
+        let exe = Path::new("C:/Program Files/HowlPC/howl-tray.exe");
         assert_eq!(
             art_path(exe, tray_icon_name(true)),
-            Some(PathBuf::from("C:/Program Files/Zipline/tray-light.ico"))
+            Some(PathBuf::from("C:/Program Files/HowlPC/tray-light.ico"))
         );
         assert_eq!(
             art_path(exe, tray_icon_name(false)),
-            Some(PathBuf::from("C:/Program Files/Zipline/tray-dark.ico"))
+            Some(PathBuf::from("C:/Program Files/HowlPC/tray-dark.ico"))
         );
         for name in [tray_icon_name(true), tray_icon_name(false), "app-icon.ico"] {
             let art = Path::new(env!("CARGO_MANIFEST_DIR"))

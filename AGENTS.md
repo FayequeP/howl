@@ -1,4 +1,4 @@
-# Working on Zipline
+# Working on Howl
 
 ## Build and verify
 
@@ -35,5 +35,5 @@ Check the rendered result, not just the build:
 This guidance draws on [pstack](https://github.com/cursor/plugins/tree/main/pstack)
 for behavior-first verification and benchmarking, and
 [taste-skill](https://github.com/leonxlnx/taste-skill) for reviewing real rendered
-UI and keeping its visual system consistent. Zipline does not require either
+UI and keeping its visual system consistent. Howl does not require either
 plugin, a browser design toolchain, or website assets.

@@ -1,19 +1,19 @@
-use std::collections::VecDeque;
+use howlpc::commands::speech::is_dictation;
 #[cfg(windows)]
-use std::{env, fs, path::PathBuf};
-use zipline::commands::speech::is_dictation;
-#[cfg(windows)]
-use zipline::voice::windows::Vosk;
-use zipline::voice::{
+use howlpc::voice::windows::Vosk;
+use howlpc::voice::{
     DecodeUpdate::{self, Partial, Segment},
     PcmCapture, PhraseBiased, PushToTalk, SAMPLE_RATE, SpeechDecoder,
     contract::{VoiceInput, VoiceUnavailable},
 };
 #[cfg(windows)]
-use zipline::{
+use howlpc::{
     commands::vocabulary,
     uia::contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
 };
+use std::collections::VecDeque;
+#[cfg(windows)]
+use std::{env, fs, path::PathBuf};
 
 #[derive(Default)]
 struct Capture {
@@ -330,7 +330,7 @@ fn decodes_vosk_sample_offline() {
 }
 
 mod spoken_confirmation {
-    use zipline::voice::{
+    use howlpc::voice::{
         confirm::{SpokenAnswer, answer_from, hear_answer, spoken_answer},
         contract::{VoiceInput, VoiceUnavailable},
     };

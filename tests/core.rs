@@ -1,5 +1,4 @@
-use std::{env, fs, path::PathBuf, process::Command, time::Duration};
-use zipline::{
+use howlpc::{
     actions::{
         FixtureExecutor,
         contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route},
@@ -23,6 +22,7 @@ use zipline::{
     },
     verification::{EventVerifier, contract::Verification},
 };
+use std::{env, fs, path::PathBuf, process::Command, time::Duration};
 
 const SAVE: ElementRef = ElementRef { snapshot: 1, id: 1 };
 const SAVE_INVOKED: UiEvent = UiEvent {
@@ -35,7 +35,7 @@ struct TestDirectory(PathBuf);
 
 impl TestDirectory {
     fn new(name: &str) -> Self {
-        let path = env::temp_dir().join(format!("zipline-{name}-{}", std::process::id()));
+        let path = env::temp_dir().join(format!("howlpc-{name}-{}", std::process::id()));
         fs::create_dir(&path).unwrap();
         Self(path)
     }
@@ -288,8 +288,8 @@ fn audited_gate_stops_sensitive_dispatch_and_appends_metadata_only() {
 #[test]
 fn voice_demo_checks_the_audit_log_before_starting_voice_input() {
     let dir = TestDirectory::new("voice-audit-blocked");
-    fs::create_dir(dir.0.join("zipline-audit.log")).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_zipline"))
+    fs::create_dir(dir.0.join("howlpc-audit.log")).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_howl"))
         .args(["--voice", "libvosk.dll", "model"])
         .current_dir(&dir.0)
         .output()
@@ -321,7 +321,7 @@ fn voice_file_requires_voice_configuration_and_rejects_text_commands() {
             "cannot combine --voice with a text command",
         ),
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_zipline"))
+        let output = Command::new(env!("CARGO_BIN_EXE_howl"))
             .args(args)
             .current_dir(&dir.0)
             .output()
@@ -348,7 +348,7 @@ fn voice_file_rejects_invalid_recordings_without_opening_the_microphone() {
         ),
     ] {
         fs::write(&audio, data).unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_zipline"))
+        let output = Command::new(env!("CARGO_BIN_EXE_howl"))
             .args(["--voice", "libvosk.dll", "model", "--voice-file"])
             .arg(&audio)
             .current_dir(&dir.0)
@@ -358,7 +358,7 @@ fn voice_file_rejects_invalid_recordings_without_opening_the_microphone() {
         assert!(output.stdout.is_empty());
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(stderr.contains(error), "{stderr}");
-        assert_eq!(fs::read(dir.0.join("zipline-audit.log")).unwrap(), b"");
+        assert_eq!(fs::read(dir.0.join("howlpc-audit.log")).unwrap(), b"");
     }
 }
 
@@ -516,8 +516,8 @@ fn dispatch_reassesses_routine_proposals_against_the_live_target() {
 /// A window whose "Clean up" button opens a standard delete-confirmation dialog.
 mod dialog_window {
     use super::*;
+    use howlpc::core::contract::Scope;
     use std::{cell::RefCell, collections::VecDeque, rc::Rc};
-    use zipline::core::contract::Scope;
 
     pub type Calls = Rc<RefCell<Vec<String>>>;
 
@@ -639,7 +639,7 @@ mod dialog_window {
 #[test]
 fn the_instruction_loop_follows_a_dialog_the_action_opened_and_checks_it() {
     use dialog_window::CleanUpWindow;
-    use zipline::core::contract::{
+    use howlpc::core::contract::{
         InstructionLoop, NoOperator, Operator, Planned, Settings, Stage, Step,
     };
 
@@ -715,7 +715,7 @@ fn the_instruction_loop_follows_a_dialog_the_action_opened_and_checks_it() {
 #[test]
 fn a_step_resolved_by_its_caller_runs_the_same_loop() {
     use dialog_window::{CleanUpWindow, element};
-    use zipline::core::contract::{InstructionLoop, NoOperator, Resolved, Settings, Step};
+    use howlpc::core::contract::{InstructionLoop, NoOperator, Resolved, Settings, Step};
 
     // The planner and replay hand the loop their own resolution; safety still applies.
     let mut window = CleanUpWindow::new();
@@ -774,7 +774,7 @@ fn a_step_resolved_by_its_caller_runs_the_same_loop() {
 #[test]
 fn a_click_that_times_out_on_the_modal_dialog_it_opened_still_follows_it() {
     use dialog_window::CleanUpWindow;
-    use zipline::core::contract::{InstructionLoop, NoOperator, Settings, Step};
+    use howlpc::core::contract::{InstructionLoop, NoOperator, Settings, Step};
 
     let resolver = SpeechResolver::default();
     let settings = Settings {

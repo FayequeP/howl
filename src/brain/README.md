@@ -9,7 +9,7 @@ with the plan token from `siwc`), an OpenAI-compatible service with the
 user's key (streamed chat completions), Anthropic with the user's key
 (streamed Messages API), and an OpenAI-compatible server on loopback.
 
-- Settings live in `%LOCALAPPDATA%\Zipline\models.json` (`SettingsFile`);
+- Settings live in `%LOCALAPPDATA%\HowlPC\models.json` (`SettingsFile`);
   `switch_on` validates, saves a key if given, and refuses to switch on
   without a key or a ChatGPT sign-in with plan usage. `switch_off` saves Off.
   None of these make a network request.

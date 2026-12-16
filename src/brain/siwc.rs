@@ -262,7 +262,7 @@ impl ChatGptSignIn {
             ("code_challenge", &challenge),
         ];
         if client.is_none() {
-            params.push(("agent_name_hint", "Zipline"));
+            params.push(("agent_name_hint", "Howl"));
         }
         if let Some(prior) = &prior {
             params.push(("id_token_hint", &prior.id_token));
@@ -564,7 +564,7 @@ fn lock_accounts() -> Result<AccountsLock, BrainError> {
     #[cfg(windows)]
     {
         let dir = std::env::var_os("LOCALAPPDATA").ok_or(BrainError::CredentialStore)?;
-        let dir = std::path::Path::new(&dir).join("Zipline");
+        let dir = std::path::Path::new(&dir).join("HowlPC");
         std::fs::create_dir_all(&dir).map_err(|_| BrainError::CredentialStore)?;
         let _file = std::fs::File::options()
             .read(true)

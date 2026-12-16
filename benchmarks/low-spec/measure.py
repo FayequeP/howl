@@ -1,4 +1,4 @@
-"""Measure the Zipline installer and native UIA adapter against local fixtures."""
+"""Measure the Howl installer and native UIA adapter against local fixtures."""
 from argparse import ArgumentParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -15,14 +15,14 @@ from job_probe import run
 
 CAP = 4 * 1024 ** 3
 HERE = Path(__file__).resolve().parent
-INSTALL = Path(os.environ["LOCALAPPDATA"]) / "Programs" / "Zipline"
-EXE = INSTALL / "zipline.exe"
+INSTALL = Path(os.environ["LOCALAPPDATA"]) / "Programs" / "Howl"
+EXE = INSTALL / "howl.exe"
 
 
 class SearchForm(BaseHTTPRequestHandler):
     def do_GET(self):
         page = (
-            b'<title>Zipline local search</title><form action="/found">'
+            b'<title>Howl local search</title><form action="/found">'
             b'<label>Query <input name="q" value="low spec"></label>'
             b'<button>Search</button></form>'
         )
@@ -165,7 +165,7 @@ def run_desktop(desk, evidence, exe, args, measure):
         ]
 
     measure("CLI help", [exe, "--help"], marker=b"Usage:")
-    measure("tray idle", [str(args.install_dir / "zipline-tray.exe")], steady=5, times=3)
+    measure("tray idle", [str(args.install_dir / "howl-tray.exe")], steady=5, times=3)
     if args.uia_adapter:
         measure("UIA inspect", [str(args.uia_adapter.resolve()), str(desk.pid), "inspect"],
                 marker=b'"Query"', expect=r"quality: Usable")
@@ -182,7 +182,7 @@ def run_desktop(desk, evidence, exe, args, measure):
                 observe=effect(f"search:low spec {args.iterations - 1}"), before=reset)
         measure("UIA click", action_target + click, expect="Verified:",
                 observe=effect("clicked:apply"), before=reset)
-    measure("OCR crop", [exe, "ocr", "55", "65", "500", "220"], expect="Zipline OCR Sample")
+    measure("OCR crop", [exe, "ocr", "55", "65", "500", "220"], expect="Howl OCR Sample")
 
 
 if __name__ == "__main__":

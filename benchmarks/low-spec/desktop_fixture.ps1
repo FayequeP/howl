@@ -3,14 +3,14 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 $form = New-Object Windows.Forms.Form
-$form.Text = 'Zipline low-spec fixture'
+$form.Text = 'Howl low-spec fixture'
 $form.ClientSize = New-Object Drawing.Size(520, 220)
 $form.StartPosition = 'Manual'
 $form.Location = New-Object Drawing.Point(60, 60)
 $form.TopMost = $true
 $form.Font = New-Object Drawing.Font('Segoe UI', 15)
 $label = New-Object Windows.Forms.Label
-$label.Text = 'Zipline OCR Sample'
+$label.Text = 'Howl OCR Sample'
 $label.Location = New-Object Drawing.Point(10, 12)
 $label.AutoSize = $true
 $form.Controls.Add($label)
@@ -27,7 +27,7 @@ $script:searchCount = 0
 $search.Add_Click({
     Add-Content -LiteralPath $Evidence -Value "search:$($edit.Text)"
     $script:searchCount++
-    $form.Text = "Zipline results $script:searchCount"
+    $form.Text = "Howl results $script:searchCount"
 })
 $form.Controls.Add($search)
 $apply = New-Object Windows.Forms.Button
@@ -38,7 +38,7 @@ $script:applyCount = 0
 $apply.Add_Click({
     Add-Content -LiteralPath $Evidence -Value 'clicked:apply'
     $script:applyCount++
-    $form.Text = "Zipline applied $script:applyCount"
+    $form.Text = "Howl applied $script:applyCount"
 })
 $form.Controls.Add($apply)
 $form.Add_Shown({

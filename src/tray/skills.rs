@@ -1,6 +1,6 @@
 //! Saved tasks in the tray: "remember this as <name>", "what have I saved", "<name>" or
 //! "run <name>", "forget <name>", and the tray menu's Saved tasks list. Saved tasks live
-//! per user in %LOCALAPPDATA%\Zipline\skills.txt. Replay runs each step through the
+//! per user in %LOCALAPPDATA%\HowlPC\skills.txt. Replay runs each step through the
 //! shared instruction loop with the one-second outline and the double-Esc stop, and a
 //! risky step asks every time; no approval is ever stored.
 
@@ -9,25 +9,7 @@ use crate::{
     skills_confirm::ask_through,
     voice::{Finished, UpdateKind},
 };
-use std::{env, fs, path::PathBuf, time::Instant};
-use windows::{
-    Win32::{
-        Foundation::HWND,
-        System::Com::{
-            CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-        },
-        UI::Accessibility::{
-            CUIAutomation8, IUIAutomation, TreeScope_Subtree, UIA_ComboBoxControlTypeId,
-            UIA_DocumentControlTypeId, UIA_EditControlTypeId,
-        },
-        UI::WindowsAndMessaging::{
-            AppendMenuW, CreatePopupMenu, HMENU, IDYES, MB_DEFBUTTON2, MB_ICONWARNING,
-            MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MF_GRAYED, MF_POPUP, MF_STRING, MessageBoxW,
-        },
-    },
-    core::{PCWSTR, w},
-};
-use zipline::{
+use howlpc::{
     actions::{
         NativeDesktop,
         desktop::{DesktopAction, DesktopError, DesktopExecutor, DesktopReport, WindowInfo},
@@ -47,13 +29,31 @@ use zipline::{
     },
     verification::contract::Verification,
 };
+use std::{env, fs, path::PathBuf, time::Instant};
+use windows::{
+    Win32::{
+        Foundation::HWND,
+        System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        },
+        UI::Accessibility::{
+            CUIAutomation8, IUIAutomation, TreeScope_Subtree, UIA_ComboBoxControlTypeId,
+            UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+        },
+        UI::WindowsAndMessaging::{
+            AppendMenuW, CreatePopupMenu, HMENU, IDYES, MB_DEFBUTTON2, MB_ICONWARNING,
+            MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MF_GRAYED, MF_POPUP, MF_STRING, MessageBoxW,
+        },
+    },
+    core::{PCWSTR, w},
+};
 
 /// The first menu id of the Saved tasks submenu: each task takes two ids, Run and Delete.
 pub(super) const MENU_FIRST: usize = 0x4000;
 const MENU_LIMIT: usize = 200;
 
 fn store_path() -> Option<PathBuf> {
-    env::var_os("LOCALAPPDATA").map(|root| PathBuf::from(root).join("Zipline").join("skills.txt"))
+    env::var_os("LOCALAPPDATA").map(|root| PathBuf::from(root).join("HowlPC").join("skills.txt"))
 }
 
 fn open_store() -> Result<FileSkills, String> {
@@ -114,7 +114,7 @@ pub(super) fn menu_choice(id: usize, names: &[String]) -> Option<MenuChoice> {
 /// Ask, then delete a saved task. Returns what to tell the person.
 pub(super) fn delete_asking(owner: Option<HWND>, name: &str) -> SkillReply {
     let question = format!("Delete the saved task \"{name}\"? This cannot be undone.");
-    if !ask_yes_no(owner, &question, w!("Zipline · Delete saved task")) {
+    if !ask_yes_no(owner, &question, w!("Howl · Delete saved task")) {
         return SkillReply {
             message: format!("Kept \"{name}\"."),
             wolf: WolfState::NotConfirmed,
@@ -431,8 +431,7 @@ mod tests {
     }
 
     use crate::shell::execute_command_in_window;
-    use std::{cell::Cell, time::Duration};
-    use zipline::{
+    use howlpc::{
         actions::{
             contract::{Action, ActionError, Receipt, Route},
             gesture::{FixtureGestures, FixtureStep, GestureExecutor, MenuSource},
@@ -446,6 +445,7 @@ mod tests {
             },
         },
     };
+    use std::{cell::Cell, time::Duration};
 
     /// A window whose gestures run in memory: File opens a menu with Delete in it.
     struct Desk {

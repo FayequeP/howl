@@ -20,7 +20,7 @@ matches fail as `Ambiguous` with the candidates, so the caller can pick one. A
 `WindowRef` whose window closed, was hidden, or whose handle now belongs to
 another thread fails as `StaleWindow`. References and queries share one window
 policy (`is_target_window`): the desktop, the taskbar and other shell windows,
-cloaked, tool and non-activating windows, and every window of Zipline's own process
+cloaked, tool and non-activating windows, and every window of Howl's own process
 (such as its confirmation dialog) are never listed, and a reference to one fails as
 `NotAppWindow`. Windows are listed with `EnumWindows`; a failed scan is an error or,
 inside a wait or a press report, no evidence, never a short list. Refusals and impossible requests are
@@ -42,7 +42,7 @@ errors. An action that ran is reported with what was observed, and
   Windows or a mouse button. If Windows accepts only part of a chord, the remaining
   key releases are sent so no modifier stays held.
 - Every keyboard and mouse event this layer sends carries `SYNTHETIC_INPUT_TAG` in
-  `dwExtraInfo`, so a low-level hook can tell Zipline's input from the user's with
+  `dwExtraInfo`, so a low-level hook can tell Howl's input from the user's with
   `is_synthetic_input`.
 - A key press does not restore the previous foreground window: queued input cannot
   be recalled, and a dialog the keys opened should stay in front.
@@ -115,7 +115,7 @@ from the chord, the target window's title, class and process, and the app's stat
 | Open a menu | ExpandCollapse (menu bar items, menu buttons, combo boxes), ShowContextMenu for a context menu; nothing for a plain list, tree or grid, whose items are on screen | left or right click | the opener is expanded or a menu of the process with an item is open |
 | Choose an item | SelectionItem for combo and list items, Invoke for menu items | left click on the item (never in a plain list: an item without SelectionItem is refused) | the menu closed and the combo item is selected, or the window changed from how it was before the menu opened; for a plain list, the item is selected |
 
-Each check waits up to 1 s. The window is read for comparison after Zipline brought it
+Each check waits up to 1 s. The window is read for comparison after Howl brought it
 forward and just before it acts, so neither bringing it forward nor a menu closing
 again counts as the effect. A gesture that ran without its effect is reported, not
 retried: `GestureReport::verification` is then `Unknown` (not confirmed).
@@ -151,7 +151,7 @@ retried: `GestureReport::verification` is then `Unknown` (not confirmed).
   pointer goes back to where the drag started before the release. A release the system
   refuses is retried, reported as `GestureError::InputStuck`, and retried again before
   any later input, which is refused until it goes through. That retry comes before the
-  check for keys and buttons the user holds, since a button Zipline left down reads as
+  check for keys and buttons the user holds, since a button Howl left down reads as
   held too. Presses and moves are sent
   only while the target window is in front; releases are always sent. Input is refused
   while the user holds a modifier or mouse button, and lands only where a hit test
