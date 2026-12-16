@@ -1,0 +1,676 @@
+//! Pointer gestures and menus: left, right and double click, drag from one control to
+//! another, and opening a menu (menu bar, context menu, combo box) to choose an item.
+//!
+//! [`run`] is the trusted entry point. It assesses every control a gesture touches
+//! exactly as a click on that control (the same `assess_resolved_target` and safety
+//! gate as `Operation::Invoke`), including the menu item once the menu is open, and
+//! only then lets the executor act. The menu item is assessed in its window, as a
+//! button of that window would be. A menu item is chosen only when its name equals the
+//! name the user gave; otherwise the menu is closed and nothing is chosen. An item that
+//! pastes or types is refused when the control it would put text into is a password
+//! field, and so is a drop onto one.
+
+use super::{
+    contract::{Action, ActionError, Operation},
+    input::PlayError,
+};
+use crate::{
+    commands::normalize_name,
+    safety::{
+        assess_resolved_target,
+        contract::{Decision, Impact, Proposal, SafetyGate},
+        secret_field::PasswordRefused,
+    },
+    uia::contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
+    verification::contract::Verification,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Click {
+    Left,
+    Right,
+    Double,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuSource {
+    /// A menu bar item, menu button or combo box: expanded with ExpandCollapse, or
+    /// clicked.
+    Opener(ElementRef),
+    /// The context menu of a control: shown with UI Automation's ShowContextMenu, or a
+    /// right click.
+    ContextOf(ElementRef),
+}
+
+impl MenuSource {
+    pub fn target(self) -> ElementRef {
+        match self {
+            Self::Opener(target) | Self::ContextOf(target) => target,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Gesture {
+    Click {
+        target: ElementRef,
+        click: Click,
+    },
+    Drag {
+        from: ElementRef,
+        to: ElementRef,
+    },
+    OpenMenu(MenuSource),
+    /// Open a menu and choose the item with exactly this name.
+    Choose {
+        menu: MenuSource,
+        item: String,
+    },
+}
+
+impl Gesture {
+    /// The controls of the window snapshot this gesture acts on. Each is assessed as a
+    /// click; a menu item is assessed separately once the menu is open.
+    pub fn touched(&self) -> Vec<ElementRef> {
+        match self {
+            Self::Click { target, .. } => vec![*target],
+            Self::Drag { from, to } => vec![*from, *to],
+            Self::OpenMenu(menu) | Self::Choose { menu, .. } => vec![menu.target()],
+        }
+    }
+}
+
+/// How the executor carried the gesture out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Method {
+    Invoke,
+    ExpandCollapse,
+    SelectionItem,
+    ShowContextMenu,
+    /// Synthesized mouse or keyboard input under a foreground lease.
+    Input,
+    /// Nothing: the list's items were already on screen.
+    AlreadyShown,
+}
+
+/// The change in the UI that shows the gesture took effect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effect {
+    /// The target's window changed: its title or text, a window of its process opened
+    /// or closed, or the foreground moved.
+    WindowChanged,
+    /// A menu or drop-down list with at least one item is open.
+    MenuOpened,
+    /// The menu closed and the choice took effect: a combo box shows the item, or the
+    /// window changed.
+    ItemChosen,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GestureReport {
+    pub method: Method,
+    pub expected: Effect,
+    /// Whether the expected effect was seen before the check timed out.
+    pub observed: bool,
+}
+
+impl GestureReport {
+    /// `Verified` when the expected effect was seen; `Unknown` means not confirmed.
+    pub fn verification(&self) -> Verification {
+        if self.observed {
+            Verification::Verified
+        } else {
+            Verification::Unknown
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenedMenu {
+    /// The open menu's items, as a snapshot of their own. Its references replace the
+    /// window snapshot's.
+    pub items: Snapshot,
+    pub report: GestureReport,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GestureError {
+    StaleTarget,
+    Unavailable,
+    /// The user asked Zipline to stop. Held input was released.
+    Stopped,
+    /// The input did not finish in time. Held input was released.
+    TimedOut,
+    /// A key or mouse button could not be released. No more input is sent until it is.
+    InputStuck,
+}
+
+impl From<ActionError> for GestureError {
+    fn from(error: ActionError) -> Self {
+        match error {
+            ActionError::StaleTarget => Self::StaleTarget,
+            ActionError::Unavailable => Self::Unavailable,
+        }
+    }
+}
+
+impl From<PlayError> for GestureError {
+    fn from(error: PlayError) -> Self {
+        match error {
+            PlayError::Stopped => Self::Stopped,
+            PlayError::TimedOut => Self::TimedOut,
+            PlayError::Rejected => Self::Unavailable,
+            PlayError::StillHeld => Self::InputStuck,
+        }
+    }
+}
+
+/// Carries out gestures. Implementations release every key and button they hold before
+/// returning, on every path, and check `stop` while input is held.
+pub trait GestureExecutor {
+    /// True only for an executor with no effects outside an in-memory fixture.
+    fn is_simulated(&self) -> bool {
+        false
+    }
+
+    fn click(
+        &mut self,
+        target: ElementRef,
+        click: Click,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<GestureReport, GestureError>;
+
+    fn drag(
+        &mut self,
+        from: ElementRef,
+        to: ElementRef,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<GestureReport, GestureError>;
+
+    fn open_menu(
+        &mut self,
+        menu: MenuSource,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<OpenedMenu, GestureError>;
+
+    /// Choose one item of the menu `open_menu` returned.
+    fn choose(
+        &mut self,
+        item: ElementRef,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<GestureReport, GestureError>;
+
+    /// Close the open menu without choosing anything. Does nothing when none is open.
+    fn close_menu(&mut self);
+
+    /// UI Automation's `IsPassword` for a control of the window snapshot, or for the
+    /// control with keyboard focus. `None` when it cannot be read.
+    fn is_password(&mut self, field: Field) -> Option<bool>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Field {
+    Control(ElementRef),
+    Focused,
+}
+
+/// Why a gesture did not run to the end.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GestureStop {
+    /// The safety policy refuses a control the gesture touches.
+    Blocked,
+    /// A control asked for confirmation and the user said no.
+    Declined(Impact),
+    /// The open menu has no item with the name the user gave. Nothing was chosen.
+    NoSuchItem {
+        offered: Vec<String>,
+    },
+    /// Several items of the open menu have that name. Nothing was chosen.
+    AmbiguousItem,
+    /// The gesture would paste, type or drop into a password field, or into a control
+    /// that cannot be shown not to be one.
+    PasswordField(PasswordRefused),
+    Failed(GestureError),
+}
+
+impl From<GestureError> for GestureStop {
+    fn from(error: GestureError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+/// What trusted code supplies to run a gesture.
+pub struct Guard<'a> {
+    pub gate: &'a dyn SafetyGate,
+    /// Passed to `assess_resolved_target` as for a click.
+    pub require_confirmation: bool,
+    /// Asked for each control the policy wants confirmed, with a short description.
+    pub confirm: &'a mut dyn FnMut(Impact, &str) -> bool,
+    pub stop: &'a dyn Fn() -> bool,
+}
+
+pub fn run(
+    executor: &mut dyn GestureExecutor,
+    snapshot: &Snapshot,
+    gesture: &Gesture,
+    guard: Guard,
+) -> Result<GestureReport, GestureStop> {
+    let mut guard = guard;
+    let stopped = |guard: &Guard| {
+        if (guard.stop)() {
+            Err(GestureStop::Failed(GestureError::Stopped))
+        } else {
+            Ok(())
+        }
+    };
+    match gesture {
+        Gesture::Click { target, click } => {
+            let verb = match click {
+                Click::Left => "click",
+                Click::Right => "right-click",
+                Click::Double => "double-click",
+            };
+            clear(snapshot, *target, verb, &mut guard)?;
+            stopped(&guard)?;
+            Ok(executor.click(*target, *click, guard.stop)?)
+        }
+        Gesture::Drag { from, to } => {
+            clear(snapshot, *from, "drag", &mut guard)?;
+            clear(snapshot, *to, "drop onto", &mut guard)?;
+            refuse_password(executor.is_password(Field::Control(*to)))?;
+            stopped(&guard)?;
+            Ok(executor.drag(*from, *to, guard.stop)?)
+        }
+        Gesture::OpenMenu(menu) => {
+            clear(snapshot, menu.target(), opening(*menu), &mut guard)?;
+            stopped(&guard)?;
+            Ok(executor.open_menu(*menu, guard.stop)?.report)
+        }
+        Gesture::Choose { menu, item } => {
+            clear(snapshot, menu.target(), opening(*menu), &mut guard)?;
+            let typing = puts_text(item) || loose_wordings(item).iter().any(|w| puts_text(w));
+            let receiver = if typing {
+                let receiver = password_receiver(executor, *menu);
+                refuse_password(receiver)?;
+                receiver
+            } else {
+                None
+            };
+            stopped(&guard)?;
+            let opened = executor.open_menu(*menu, guard.stop)?;
+            let chosen = (|| {
+                stopped(&guard)?;
+                let chosen = menu_item(&opened.items, item)?;
+                if puts_text(&chosen.name) {
+                    refuse_password(receiver)?;
+                }
+                let target = chosen.reference;
+                clear(&in_window(snapshot, chosen), target, "choose", &mut guard)?;
+                stopped(&guard)?;
+                Ok(executor.choose(target, guard.stop)?)
+            })();
+            if chosen.is_err() {
+                executor.close_menu();
+            }
+            chosen
+        }
+    }
+}
+
+/// Whether the control a menu's paste or typing item would put text into is a password
+/// field, read before the menu opens and takes focus: the control with focus, and for a
+/// context menu, its control too (a right click focuses it). Read only for an item that
+/// would put text in; any other item is refused as one if it turns out to.
+fn password_receiver(executor: &mut dyn GestureExecutor, menu: MenuSource) -> Option<bool> {
+    let focused = executor.is_password(Field::Focused);
+    match menu {
+        MenuSource::Opener(_) => focused,
+        MenuSource::ContextOf(target) => {
+            match (focused, executor.is_password(Field::Control(target))) {
+                (Some(false), Some(false)) => Some(false),
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                _ => None,
+            }
+        }
+    }
+}
+
+fn refuse_password(is_password: Option<bool>) -> Result<(), GestureStop> {
+    if is_password == Some(false) {
+        Ok(())
+    } else {
+        Err(GestureStop::PasswordField(PasswordRefused))
+    }
+}
+
+/// A menu item that puts text into the focused control: any paste, and inserting,
+/// typing or filling in.
+fn puts_text(name: &str) -> bool {
+    let name = normalize_name(name);
+    let words: Vec<&str> = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    words.iter().any(|word| word.starts_with("paste"))
+        || words.first().is_some_and(|first| {
+            ["insert", "type", "autotype", "autofill", "fill", "emoji"].contains(first)
+        })
+}
+
+/// The window snapshot with the chosen menu item in it and the menu's other items left
+/// out, so the item is assessed as a button of the window would be: an agreeing name
+/// such as OK does whatever the window's text is about, and the menu's other items are
+/// separate actions that say nothing about it.
+fn in_window(window: &Snapshot, item: &Element) -> Snapshot {
+    let version = item.reference.snapshot;
+    let mut elements: Vec<Element> = window
+        .elements
+        .iter()
+        .enumerate()
+        .map(|(index, element)| Element {
+            reference: ElementRef {
+                snapshot: version,
+                id: u64::MAX - index as u64,
+            },
+            ..element.clone()
+        })
+        .filter(|element| element.reference.id != item.reference.id)
+        .collect();
+    elements.push(item.clone());
+    Snapshot {
+        version,
+        quality: if window.quality == TreeQuality::Usable {
+            TreeQuality::Usable
+        } else {
+            TreeQuality::Partial
+        },
+        elements,
+    }
+}
+
+fn opening(menu: MenuSource) -> &'static str {
+    match menu {
+        MenuSource::Opener(_) => "open",
+        MenuSource::ContextOf(_) => "open the context menu of",
+    }
+}
+
+/// Assess `target` exactly as a click on it, and ask when the policy says to.
+fn clear(
+    snapshot: &Snapshot,
+    target: ElementRef,
+    verb: &str,
+    guard: &mut Guard,
+) -> Result<(), GestureStop> {
+    let proposal = Proposal {
+        action: Action {
+            target,
+            operation: Operation::Invoke,
+        },
+        impact: Impact::Routine,
+    };
+    let (proposal, element) =
+        assess_resolved_target(snapshot, proposal, guard.require_confirmation)
+            .map_err(|error| GestureStop::Failed(error.into()))?;
+    match guard.gate.assess(&proposal) {
+        Decision::Allow => Ok(()),
+        Decision::Block => Err(GestureStop::Blocked),
+        Decision::Confirm(impact) => {
+            if (guard.confirm)(impact, &format!("{verb} '{}'", element.name)) {
+                Ok(())
+            } else {
+                Err(GestureStop::Declined(impact))
+            }
+        }
+    }
+}
+
+/// The one item of an open menu whose name is the name the user gave. Case, spacing,
+/// access-key `&` and a trailing ellipsis are ignored; nothing else is: no partial or
+/// fuzzy match, so an item the user did not name is never chosen. Only when no item has
+/// the name as given do a leading "the" and a trailing "item", "option", "entry" or
+/// "command" count as the user's wording rather than the name, and then only one item
+/// may match: "Run command" is the Run command item when there is no "Run command".
+pub fn menu_item<'s>(items: &'s Snapshot, name: &str) -> Result<&'s Element, GestureStop> {
+    let named = |wanted: &str| -> Vec<&'s Element> {
+        let wanted = normalize_name(wanted);
+        items
+            .elements
+            .iter()
+            .filter(|item| !wanted.is_empty() && normalize_name(&item.name) == wanted)
+            .collect()
+    };
+    let mut matches = named(name);
+    if matches.is_empty() {
+        for wording in loose_wordings(name) {
+            for item in named(&wording) {
+                if !matches
+                    .iter()
+                    .any(|known| known.reference == item.reference)
+                {
+                    matches.push(item);
+                }
+            }
+        }
+    }
+    match matches[..] {
+        [item] => Ok(item),
+        [_, _, ..] => Err(GestureStop::AmbiguousItem),
+        [] => Err(GestureStop::NoSuchItem {
+            offered: items
+                .elements
+                .iter()
+                .map(|item| item.name.clone())
+                .filter(|name| !name.trim().is_empty())
+                .collect(),
+        }),
+    }
+}
+
+/// The name without the wording around it: "the Bold item" -> "the Bold", "Bold item",
+/// "Bold".
+fn loose_wordings(name: &str) -> Vec<String> {
+    let name = name.trim();
+    let without_the = name
+        .get(..4)
+        .filter(|head| head.eq_ignore_ascii_case("the "))
+        .map(|_| name[4..].trim_start());
+    let without_suffix = |text: &str| -> Option<String> {
+        [" item", " option", " entry", " command"]
+            .iter()
+            .find_map(|suffix| {
+                let split = text.len().checked_sub(suffix.len())?;
+                let (head, tail) = (text.get(..split)?, text.get(split..)?);
+                (tail.eq_ignore_ascii_case(suffix) && !head.trim().is_empty())
+                    .then(|| head.trim_end().to_owned())
+            })
+    };
+    let mut wordings: Vec<String> = Vec::new();
+    wordings.extend(without_the.map(str::to_owned));
+    wordings.extend(without_suffix(name));
+    wordings.extend(without_the.and_then(without_suffix));
+    wordings.retain(|wording| !wording.trim().is_empty());
+    wordings
+}
+
+/// What a [`FixtureGestures`] did, in order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FixtureStep {
+    Clicked(ElementRef, Click),
+    Dragged(ElementRef, ElementRef),
+    Opened(MenuSource),
+    Chose(String),
+    Closed,
+}
+
+/// Simulates gestures in memory for tests and the demo.
+pub struct FixtureGestures {
+    snapshot: Snapshot,
+    menus: Vec<(MenuSource, Vec<String>)>,
+    open: Option<Snapshot>,
+    next_version: u64,
+    /// Whether gestures show their expected effect.
+    pub effective: bool,
+    /// The fields that read as password fields; every other reads as not one.
+    pub password_fields: Vec<Field>,
+    /// The fields whose kind cannot be read.
+    pub unreadable_fields: Vec<Field>,
+    /// Every field whose kind was read, in order.
+    pub password_reads: Vec<Field>,
+    pub log: Vec<FixtureStep>,
+}
+
+impl FixtureGestures {
+    pub fn new(snapshot: Snapshot, menus: Vec<(MenuSource, Vec<String>)>) -> Self {
+        let next_version = snapshot.version + 1_000_000;
+        Self {
+            snapshot,
+            menus,
+            open: None,
+            next_version,
+            effective: true,
+            password_fields: Vec::new(),
+            unreadable_fields: Vec::new(),
+            password_reads: Vec::new(),
+            log: Vec::new(),
+        }
+    }
+
+    fn live(&self, target: ElementRef) -> Result<(), GestureError> {
+        (target.snapshot == self.snapshot.version
+            && self
+                .snapshot
+                .elements
+                .iter()
+                .any(|element| element.reference == target))
+        .then_some(())
+        .ok_or(GestureError::StaleTarget)
+    }
+
+    fn report(&self, method: Method, expected: Effect) -> GestureReport {
+        GestureReport {
+            method,
+            expected,
+            observed: self.effective,
+        }
+    }
+}
+
+impl GestureExecutor for FixtureGestures {
+    fn is_simulated(&self) -> bool {
+        true
+    }
+
+    fn click(
+        &mut self,
+        target: ElementRef,
+        click: Click,
+        _stop: &dyn Fn() -> bool,
+    ) -> Result<GestureReport, GestureError> {
+        self.live(target)?;
+        self.log.push(FixtureStep::Clicked(target, click));
+        Ok(self.report(
+            if click == Click::Left {
+                Method::Invoke
+            } else {
+                Method::Input
+            },
+            if click == Click::Right {
+                Effect::MenuOpened
+            } else {
+                Effect::WindowChanged
+            },
+        ))
+    }
+
+    fn drag(
+        &mut self,
+        from: ElementRef,
+        to: ElementRef,
+        _stop: &dyn Fn() -> bool,
+    ) -> Result<GestureReport, GestureError> {
+        self.live(from)?;
+        self.live(to)?;
+        if from == to {
+            return Err(GestureError::Unavailable);
+        }
+        self.log.push(FixtureStep::Dragged(from, to));
+        Ok(self.report(Method::Input, Effect::WindowChanged))
+    }
+
+    fn open_menu(
+        &mut self,
+        menu: MenuSource,
+        _stop: &dyn Fn() -> bool,
+    ) -> Result<OpenedMenu, GestureError> {
+        self.live(menu.target())?;
+        let names = self
+            .menus
+            .iter()
+            .find(|(source, _)| *source == menu)
+            .map(|(_, names)| names.clone())
+            .ok_or(GestureError::Unavailable)?;
+        let version = self.next_version;
+        self.next_version += 1;
+        let items = Snapshot {
+            version,
+            quality: TreeQuality::Usable,
+            elements: names
+                .into_iter()
+                .enumerate()
+                .map(|(id, name)| Element {
+                    reference: ElementRef {
+                        snapshot: version,
+                        id: id as u64,
+                    },
+                    role: Role::Other,
+                    name,
+                })
+                .collect(),
+        };
+        self.open = Some(items.clone());
+        self.log.push(FixtureStep::Opened(menu));
+        Ok(OpenedMenu {
+            items,
+            report: self.report(
+                match menu {
+                    MenuSource::Opener(_) => Method::ExpandCollapse,
+                    MenuSource::ContextOf(_) => Method::ShowContextMenu,
+                },
+                Effect::MenuOpened,
+            ),
+        })
+    }
+
+    fn choose(
+        &mut self,
+        item: ElementRef,
+        _stop: &dyn Fn() -> bool,
+    ) -> Result<GestureReport, GestureError> {
+        let open = self.open.take().ok_or(GestureError::StaleTarget)?;
+        let Some(element) = open
+            .elements
+            .iter()
+            .find(|element| element.reference == item)
+        else {
+            self.open = Some(open);
+            return Err(GestureError::StaleTarget);
+        };
+        self.log.push(FixtureStep::Chose(element.name.clone()));
+        Ok(self.report(Method::Invoke, Effect::ItemChosen))
+    }
+
+    fn close_menu(&mut self) {
+        if self.open.take().is_some() {
+            self.log.push(FixtureStep::Closed);
+        }
+    }
+
+    fn is_password(&mut self, field: Field) -> Option<bool> {
+        self.password_reads.push(field);
+        (!self.unreadable_fields.contains(&field)).then(|| self.password_fields.contains(&field))
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -5,6 +5,9 @@ Two executors carry out actions:
 - [`ActionExecutor`](contract.rs) acts on one UI Automation element: invoke, set or
   append text, toggle, select, scroll. It uses the element's pattern first and real
   input only under a 250 ms foreground lease.
+- [`GestureExecutor`](gesture.rs) clicks (left, right, double), drags from one
+  control to another, and opens menus to choose an item. Run gestures through
+  `gesture::run`, never the executor directly: see [Gestures and menus](#gestures-and-menus).
 - [`DesktopExecutor`](desktop.rs) acts on a top-level window: press a key or chord,
   open an app, switch to a window, wait for a window. `NativeDesktop` runs these
   on Windows; `FixtureDesktop` simulates them in memory for tests.
@@ -101,8 +104,78 @@ from the chord, the target window's title, class and process, and the app's stat
 - Has no side effects and is always routine. A wait that timed out did not happen;
   do not continue as if it had.
 
+## Gestures and menus
+
+| Gesture | Pattern first | Input otherwise | `Verified` when |
+|---|---|---|---|
+| Left click | Invoke | left click | the window changed: title or text, a window of its process opened or closed, or the foreground moved |
+| Double click | Invoke on list, tree and data items (their default action) | two left clicks | as left click |
+| Right click | ShowContextMenu | right click | a menu of the process with an item is open |
+| Drag | none | press, glide, release under a 3 s lease | as left click |
+| Open a menu | ExpandCollapse (menu bar items, menu buttons, combo boxes), ShowContextMenu for a context menu; nothing for a plain list, tree or grid, whose items are on screen | left or right click | the opener is expanded or a menu of the process with an item is open |
+| Choose an item | SelectionItem for combo and list items, Invoke for menu items | left click on the item (never in a plain list: an item without SelectionItem is refused) | the menu closed and the combo item is selected, or the window changed from how it was before the menu opened; for a plain list, the item is selected |
+
+Each check waits up to 1 s. The window is read for comparison after Zipline brought it
+forward and just before it acts, so neither bringing it forward nor a menu closing
+again counts as the effect. A gesture that ran without its effect is reported, not
+retried: `GestureReport::verification` is then `Unknown` (not confirmed).
+
+### Rules `gesture::run` enforces
+
+- Every control a gesture touches is assessed exactly as a click on it: an
+  `Operation::Invoke` proposal through `assess_resolved_target` and the safety gate.
+  A drag assesses both ends; a menu choice assesses the opener before opening and the
+  item before choosing, as a button of the window: with the window's text and without
+  the menu's other items. "Delete" in a context menu asks like a Delete button does,
+  "Continue" in a menu of a window that says the card will be charged asks as Pay, and
+  Block refuses before any input.
+- A menu item is chosen only when its name equals the name the user gave (case,
+  spacing, `&` and a trailing ellipsis aside). Only when no item has that name do a
+  leading "the" and a trailing "item", "option", "entry" or "command" count as wording,
+  and then only one item may match. A missing or repeated name, a no, a block, a stop
+  or a failure closes the menu (Collapse, then Escape if it is still open; nothing for
+  a plain list, which was never opened) and chooses nothing. Submenus are refused:
+  opening one is not a choice.
+- A menu item that pastes, inserts, types or fills in is refused as
+  `GestureStop::PasswordField` when the focused control, or for a context menu its
+  control, is a password field or cannot be shown not to be one; so is a drop onto
+  one. Both are read before the menu opens, and only for an item that puts text in.
+  The focused control is UI Automation's focused element, read with the window in
+  front (it is brought forward if another window is) and only when it belongs to the
+  window's process; a window's focus handle is not used, since for WPF, Qt, Chromium
+  and Electron it is the whole window.
+- Synthesized input goes through `input::play`, which releases every key and mouse
+  button still held when the steps end, the user stops, the deadline passes, the
+  system refuses a step, or the code panics. A drag that ends early is cancelled
+  first: Escape while the button is down (only while the window is in front), then the
+  pointer goes back to where the drag started before the release. A release the system
+  refuses is retried, reported as `GestureError::InputStuck`, and retried again before
+  any later input, which is refused until it goes through. That retry comes before the
+  check for keys and buttons the user holds, since a button Zipline left down reads as
+  held too. Presses and moves are sent
+  only while the target window is in front; releases are always sent. Input is refused
+  while the user holds a modifier or mouse button, and lands only where a hit test
+  finds the target element itself (or its menu popup, for a menu item). A part drawn
+  inside it with no action of its own (no Invoke, Toggle, SelectionItem,
+  ExpandCollapse or Value) counts as the element, as a list item's text does; a
+  control inside it with an action does not.
+- The grammar wording is in `commands::gestures`.
+
+## Password fields
+
+- `NativeExecutor` runs every element action through `safety::secret_field::PasswordGuard`
+  with UI Automation `IsPassword` as the probe: setting or appending a value in a password
+  field, or a field whose kind cannot be read, fails as `Unavailable`, and
+  `take_password_refusal` says why. Value evidence is never prepared for a password field.
+- A key press that types or pastes (`check_chord_into_focus`) into a focused password
+  field, or a focused control whose kind cannot be read, fails as
+  `DesktopError::PasswordField` before any key is sent.
+- `UiReader::value` blanks a password field's value without reading it, for any table of
+  controls shown to a planner or model.
+
 ## Not covered yet
 
-Double click, right click, drag and menus need element positions. Opening a Start-menu
+Submenus, drags between windows, and dispatch of gestures from the session and tray
+(they resolve through `commands::gestures::resolve_gesture`) are not covered yet. Opening a Start-menu
 app by display name ("Calculator", "Visual Studio Code") or passing arguments are not
 supported.

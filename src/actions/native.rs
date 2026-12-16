@@ -3,7 +3,13 @@ use super::{
     contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route},
     is_letter_or_digit, receipt_for, spoken_append_needs_separator,
 };
-use crate::uia::{contract::UiEvent, native::Session};
+use crate::{
+    safety::{
+        secret_field::{PasswordGuard, PasswordRefused},
+        windows::is_password_field,
+    },
+    uia::{contract::UiEvent, native::Session},
+};
 use std::{
     path::PathBuf,
     rc::Rc,
@@ -19,6 +25,7 @@ use windows::{
 };
 
 mod desktop;
+mod gesture;
 pub use desktop::NativeDesktop;
 
 const LEASE_DURATION: Duration = Duration::from_millis(250);
@@ -32,20 +39,54 @@ fn can_space_after(character: char) -> bool {
 
 pub struct NativeExecutor {
     session: Rc<Session>,
+    menu: Option<gesture::OpenMenu>,
+    refused: Option<PasswordRefused>,
 }
 
 impl NativeExecutor {
     pub(crate) fn new(session: Rc<Session>) -> Self {
-        Self { session }
+        Self {
+            session,
+            menu: None,
+            refused: None,
+        }
+    }
+
+    /// Why the last action failed when it would have typed into a password field.
+    pub fn take_password_refusal(&mut self) -> Option<PasswordRefused> {
+        self.refused.take()
+    }
+}
+
+/// The element dispatch itself, run only after [`PasswordGuard`] let the action through.
+struct Dispatch<'a>(&'a NativeExecutor);
+
+impl ActionExecutor for Dispatch<'_> {
+    fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError> {
+        self.0.execute_with(action, route, background)
     }
 }
 
 impl ActionExecutor for NativeExecutor {
     fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError> {
+        self.refused = None;
         if matches!(action.operation, Operation::Explorer(_)) {
             return Err(ActionError::Unavailable);
         }
-        self.execute_with(action, route, background)
+        if self.session.element(action.target).is_none() {
+            return Err(ActionError::StaleTarget);
+        }
+        let session = self.session.clone();
+        let probe = move |target| {
+            session
+                .element(target)
+                .and_then(|element| is_password_field(&element))
+        };
+        let mut guarded = PasswordGuard::new(Dispatch(self), probe);
+        let result = guarded.execute(action, route);
+        let refused = guarded.take_refusal();
+        self.refused = refused;
+        result
     }
 }
 
@@ -187,7 +228,8 @@ fn pattern<T: Interface>(
     match unsafe { element.GetCurrentPatternAs(id) } {
         Ok(pattern) => Ok(Some(pattern)),
         Err(error)
-            if error.code() == E_NOINTERFACE
+            if error.code().is_ok()
+                || error.code() == E_NOINTERFACE
                 || error.code() == HRESULT(UIA_E_NOTSUPPORTED as i32)
                 || error.code() == windows::Win32::Foundation::E_POINTER =>
         {
@@ -431,11 +473,16 @@ struct ForegroundLease {
     window: HWND,
     previous: HWND,
     start: Instant,
+    duration: Duration,
     restore: bool,
 }
 
 impl ForegroundLease {
     fn acquire(window: HWND) -> Result<Self, ActionError> {
+        Self::acquire_for(window, LEASE_DURATION)
+    }
+
+    fn acquire_for(window: HWND, duration: Duration) -> Result<Self, ActionError> {
         let start = Instant::now();
         let previous = unsafe { GetForegroundWindow() };
         if unsafe { IsIconic(window) }.as_bool() {
@@ -445,13 +492,14 @@ impl ForegroundLease {
             window,
             previous,
             start,
+            duration,
             restore: true,
         };
         if previous != window {
             unsafe { SetForegroundWindow(window) }
                 .ok()
                 .map_err(action_error)?;
-            while unsafe { GetForegroundWindow() } != window && start.elapsed() < LEASE_DURATION {
+            while unsafe { GetForegroundWindow() } != window && start.elapsed() < duration {
                 thread::sleep(Duration::from_millis(5));
             }
         }
@@ -460,7 +508,7 @@ impl ForegroundLease {
     }
 
     fn check(&self) -> Result<(), ActionError> {
-        if self.start.elapsed() >= LEASE_DURATION || unsafe { GetForegroundWindow() } != self.window
+        if self.start.elapsed() >= self.duration || unsafe { GetForegroundWindow() } != self.window
         {
             return Err(ActionError::Unavailable);
         }
@@ -488,7 +536,7 @@ impl ForegroundLease {
             // Queued input cannot be recalled. Without evidence, don't direct it at another window.
             self.restore = sent as usize == inputs.len()
                 && evidence
-                    .recv_timeout(LEASE_DURATION.saturating_sub(self.start.elapsed()))
+                    .recv_timeout(self.duration.saturating_sub(self.start.elapsed()))
                     .is_ok();
         }
         session.stop_watching_input();

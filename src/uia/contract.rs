@@ -72,6 +72,14 @@ pub trait UiReader {
     fn bounds(&mut self, _element: ElementRef) -> Option<Bounds> {
         None
     }
+
+    /// The current value of an element of the latest snapshot, for a controls table.
+    /// Empty for a password field, whose value is never read, and for a field that
+    /// could not be confirmed not to be one. `None` when the reference is stale or the
+    /// element has no value.
+    fn value(&mut self, _element: ElementRef) -> Option<String> {
+        None
+    }
 }
 
 pub trait UiEvents {
