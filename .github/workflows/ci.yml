@@ -178,6 +178,6 @@ jobs:
           if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.installer.outputs.name }}-windows-x64-installer
+          name: ${{ steps.installer.outputs.id }}-windows-x64-installer
           path: ${{ steps.installer.outputs.installer }}
           if-no-files-found: error

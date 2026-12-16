@@ -9,7 +9,7 @@ use windows::{
             Credentials::{
                 CRED_MAX_ATTRIBUTES, CRED_MAX_CREDENTIAL_BLOB_SIZE, CRED_MAX_VALUE_SIZE,
                 CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIAL_ATTRIBUTEW, CREDENTIALW,
-                CredDeleteW, CredFree, CredReadW, CredWriteW,
+                CredDeleteW, CredEnumerateW, CredFree, CredReadW, CredWriteW,
             },
             Cryptography::{
                 CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
@@ -25,8 +25,10 @@ fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain([0]).collect()
 }
 
+const PREFIX: &str = "HowlPC/Brain/";
+
 fn target(name: &str) -> Vec<u16> {
-    wide(&format!("HowlPC/Brain/{name}"))
+    wide(&format!("{PREFIX}{name}"))
 }
 
 struct Credential(*mut CREDENTIALW);
@@ -38,7 +40,10 @@ impl Drop for Credential {
 }
 
 pub(super) fn get(name: &str) -> Result<Option<Vec<u8>>, BrainError> {
-    let target = target(name);
+    read(&target(name))
+}
+
+fn read(target: &[u16]) -> Result<Option<Vec<u8>>, BrainError> {
     let mut raw = ptr::null_mut();
     match unsafe { CredReadW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, None, &mut raw) } {
         Ok(()) if !raw.is_null() => {}
@@ -121,12 +126,61 @@ pub(super) fn put(name: &str, data: &[u8]) -> Result<(), BrainError> {
 }
 
 pub(super) fn remove(name: &str) -> Result<(), BrainError> {
-    let target = target(name);
+    delete(&target(name))
+}
+
+fn delete(target: &[u16]) -> Result<(), BrainError> {
     match unsafe { CredDeleteW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, None) } {
         Ok(()) => Ok(()),
         Err(error) if error.code() == ERROR_NOT_FOUND.to_hresult() => Ok(()),
         Err(_) => Err(BrainError::CredentialStore),
     }
+}
+
+/// Moves every entry saved under `legacy_prefix` to this app's prefix, keeping an entry
+/// that already exists under the new name, and returns how many legacy entries it removed.
+pub(super) fn adopt(legacy_prefix: &str) -> Result<usize, BrainError> {
+    let names = names_under(legacy_prefix)?;
+    for name in &names {
+        let legacy = wide(&format!("{legacy_prefix}{name}"));
+        if get(name)?.is_none()
+            && let Some(data) = read(&legacy)?
+        {
+            put(name, &data)?;
+        }
+        delete(&legacy)?;
+    }
+    Ok(names.len())
+}
+
+fn names_under(prefix: &str) -> Result<Vec<String>, BrainError> {
+    let filter = wide(&format!("{prefix}*"));
+    let mut count = 0;
+    let mut list = ptr::null_mut();
+    match unsafe { CredEnumerateW(PCWSTR(filter.as_ptr()), None, &mut count, &mut list) } {
+        Ok(()) if !list.is_null() => {}
+        Err(error) if error.code() == ERROR_NOT_FOUND.to_hresult() => return Ok(Vec::new()),
+        _ => return Err(BrainError::CredentialStore),
+    }
+    let entries = Credential(list.cast());
+    let mut names = Vec::new();
+    for &entry in
+        unsafe { slice::from_raw_parts(entries.0.cast::<*mut CREDENTIALW>(), count as usize) }
+    {
+        let entry = unsafe { &*entry };
+        if entry.Type != CRED_TYPE_GENERIC || entry.TargetName.is_null() {
+            continue;
+        }
+        let target =
+            unsafe { entry.TargetName.to_string() }.map_err(|_| BrainError::CredentialStore)?;
+        if let Some(name) = target.get(prefix.len()..).filter(|_| {
+            target.is_char_boundary(prefix.len())
+                && target[..prefix.len()].eq_ignore_ascii_case(prefix)
+        }) {
+            names.push(name.to_owned());
+        }
+    }
+    Ok(names)
 }
 
 fn transform(data: &[u8], protect: bool) -> Result<Vec<u8>, BrainError> {
@@ -188,5 +242,42 @@ mod tests {
         remove(&name).unwrap();
         result.unwrap();
         assert_eq!(get(&name).unwrap(), None);
+    }
+
+    #[test]
+    fn legacy_entries_move_to_the_current_prefix_without_replacing_newer_ones() {
+        let id = super::super::super::siwc::random_id().unwrap();
+        let legacy_prefix = format!("HowlPCTest/{id}/");
+        let (moved, kept) = (format!("test/{id}/moved"), format!("test/{id}/kept"));
+        let legacy = |name: &str| wide(&format!("{legacy_prefix}{name}"));
+        let write_legacy = |name: &str, data: &[u8]| {
+            let mut target = legacy(name);
+            let entry = CREDENTIALW {
+                Type: CRED_TYPE_GENERIC,
+                TargetName: PWSTR(target.as_mut_ptr()),
+                Persist: CRED_PERSIST_LOCAL_MACHINE,
+                CredentialBlobSize: data.len() as u32,
+                CredentialBlob: data.as_ptr().cast_mut(),
+                ..CREDENTIALW::default()
+            };
+            unsafe { CredWriteW(&entry, 0) }.map_err(|_| BrainError::CredentialStore)
+        };
+        let result = (|| {
+            write_legacy(&moved, b"old-key")?;
+            write_legacy(&kept, b"old-session")?;
+            put(&kept, b"new-session")?;
+            assert_eq!(adopt(&legacy_prefix)?, 2);
+            assert_eq!(get(&moved)?.as_deref(), Some(b"old-key".as_slice()));
+            assert_eq!(get(&kept)?.as_deref(), Some(b"new-session".as_slice()));
+            assert_eq!(read(&legacy(&moved))?, None);
+            assert_eq!(read(&legacy(&kept))?, None);
+            assert_eq!(adopt(&legacy_prefix)?, 0);
+            Ok::<(), BrainError>(())
+        })();
+        for name in [&moved, &kept] {
+            remove(name).unwrap();
+            delete(&legacy(name)).unwrap();
+        }
+        result.unwrap();
     }
 }

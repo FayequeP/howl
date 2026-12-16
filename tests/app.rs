@@ -4,6 +4,7 @@ use howlpc::{
         contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route},
     },
     app::{
+        adopt_zipline_files,
         cli::{RunMode, TargetSpec, parse_args},
         driver::{SplitDriver, UiDriver, default_fixture_driver, fixture_driver_from_snapshot},
         session::{
@@ -1417,6 +1418,46 @@ fn unverified_action_tells_the_user_to_check_before_retrying() {
     );
     assert!(hints.borrow().contains(&(HintKind::Result, result.into())));
     assert_eq!(*wolves.borrow(), [(WolfState::Idle, result.into())]);
+}
+
+#[test]
+fn the_cli_renames_zipline_default_files_but_not_chosen_paths() {
+    let dir = TestDir::new("zipline-files");
+    fs::write(dir.0.join("zipline-skills.txt"), "zipline-skills 1\n").unwrap();
+    fs::write(dir.0.join("zipline-audit.log"), "old audit\n").unwrap();
+    let chosen = parse_args([
+        "--skills",
+        "mine.txt",
+        "--audit-log",
+        "mine.log",
+        "--voice",
+        "dll",
+        "model",
+    ])
+    .unwrap();
+    assert!(adopt_zipline_files(&dir.0, &chosen).is_empty());
+    assert!(dir.0.join("zipline-skills.txt").exists() && dir.0.join("zipline-audit.log").exists());
+
+    let defaults = parse_args(["--voice", "dll", "model"]).unwrap();
+    assert!(adopt_zipline_files(&dir.0, &defaults).is_empty());
+    assert_eq!(
+        fs::read_to_string(dir.0.join("howlpc-skills.txt")).unwrap(),
+        "zipline-skills 1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.0.join("howlpc-audit.log")).unwrap(),
+        "old audit\n"
+    );
+    assert!(
+        !dir.0.join("zipline-skills.txt").exists() && !dir.0.join("zipline-audit.log").exists()
+    );
+
+    fs::write(dir.0.join("zipline-skills.txt"), "older").unwrap();
+    assert!(adopt_zipline_files(&dir.0, &defaults).is_empty());
+    assert_eq!(
+        fs::read_to_string(dir.0.join("howlpc-skills.txt")).unwrap(),
+        "zipline-skills 1\n"
+    );
 }
 
 #[test]

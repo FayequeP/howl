@@ -29,6 +29,18 @@ impl CredentialStore {
         self.remove(provider.credential_name())
     }
 
+    /// Moves sign-ins and keys saved under `legacy_prefix`, such as the app's former
+    /// name, to the current names; returns how many legacy entries it found.
+    pub fn adopt_legacy_entries(&self, legacy_prefix: &str) -> Result<usize, BrainError> {
+        #[cfg(windows)]
+        return windows::adopt(legacy_prefix);
+        #[cfg(not(windows))]
+        {
+            let _ = legacy_prefix;
+            Ok(0)
+        }
+    }
+
     pub(super) fn api_key(&self, provider: ByokProvider) -> Result<String, BrainError> {
         String::from_utf8(
             self.get(provider.credential_name())?
