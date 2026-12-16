@@ -3,8 +3,8 @@
 
 use super::{
     catalog::{
-        MIB, ModelSpec, RUNTIME_BYTES, RUNTIME_DIR, RUNTIME_FILES, RUNTIME_SHA256, RUNTIME_URL,
-        SERVER_EXE,
+        MIB, ModelSpec, RUNTIME_BYTES, RUNTIME_CPU_VARIANTS, RUNTIME_DIR, RUNTIME_FILES,
+        RUNTIME_SHA256, RUNTIME_URL, SERVER_EXE,
     },
     error::LocalModelError,
 };
@@ -213,6 +213,7 @@ impl LocalInstall {
         let result = (|| {
             let mut tar = tar_command();
             tar.arg("-xf").arg(zip).arg("-C").arg(&staging);
+            tar.args(RUNTIME_FILES).args(RUNTIME_CPU_VARIANTS);
             hide_console_window(&mut tar);
             let output = tar.output().map_err(|err| LocalModelError::Download {
                 item: RUNTIME_ITEM.to_owned(),
