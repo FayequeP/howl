@@ -1,12 +1,6 @@
 #![cfg(windows)]
 
-use std::{
-    process::{Child, Command, Stdio},
-    sync::{Mutex, MutexGuard, PoisonError},
-    thread,
-    time::{Duration, Instant},
-};
-use zipline::{
+use howlpc::{
     actions::contract::{Action, ActionError, ActionExecutor, Operation, Route},
     uia::{
         NativeUi,
@@ -17,24 +11,30 @@ use zipline::{
         contract::{Verification, Verifier},
     },
 };
+use std::{
+    process::{Child, Command, Stdio},
+    sync::{Mutex, MutexGuard, PoisonError},
+    thread,
+    time::{Duration, Instant},
+};
 
 const FIXTURE: &str = r#"
 Add-Type -AssemblyName System.Windows.Forms
 $form = New-Object Windows.Forms.Form
-$form.Text = 'Zipline UIA integration fixture'
+$form.Text = 'Howl UIA integration fixture'
 $form.Width = 400
 $form.Height = 200
 $edit = New-Object Windows.Forms.TextBox
-$edit.AccessibleName = 'Zipline test editor'
+$edit.AccessibleName = 'Howl test editor'
 $edit.Dock = 'Top'
 $button = New-Object Windows.Forms.Button
 $button.Text = 'Apply'
 $button.Dock = 'Bottom'
-$button.Add_Click({ $form.Text = 'Zipline applied' })
+$button.Add_Click({ $form.Text = 'Howl applied' })
 $remove = New-Object Windows.Forms.Button
 $remove.Text = 'Remove'
 $remove.Dock = 'Bottom'
-$remove.Add_Click({ $remove.Dispose(); $form.Text = 'Zipline removed control' })
+$remove.Add_Click({ $remove.Dispose(); $form.Text = 'Howl removed control' })
 $form.Controls.Add($edit)
 $form.Controls.Add($button)
 $form.Controls.Add($remove)
@@ -137,12 +137,12 @@ fn native_value_pattern_produces_verifiable_evidence_and_invalidates_old_refs() 
     let target = snapshot
         .elements
         .iter()
-        .find(|element| element.role == Role::Edit && element.name == "Zipline test editor")
+        .find(|element| element.role == Role::Edit && element.name == "Howl test editor")
         .expect("the real UIA tree exposes the fixture's text box")
         .reference;
     let action = Action {
         target,
-        operation: Operation::SetValue("Zipline native value".into()),
+        operation: Operation::SetValue("Howl native value".into()),
     };
     events.discard_pending();
     let receipt = executor
@@ -162,14 +162,14 @@ fn native_value_pattern_produces_verifiable_evidence_and_invalidates_old_refs() 
 const SECRET_FIXTURE: &str = r#"
 Add-Type -AssemblyName System.Windows.Forms
 $form = New-Object Windows.Forms.Form
-$form.Text = 'Zipline password fixture'
+$form.Text = 'Howl password fixture'
 $secret = New-Object Windows.Forms.TextBox
-$secret.AccessibleName = 'Zipline secret'
+$secret.AccessibleName = 'Howl secret'
 $secret.UseSystemPasswordChar = $true
 $secret.Text = 'hunter2'
 $secret.Dock = 'Top'
 $notes = New-Object Windows.Forms.TextBox
-$notes.AccessibleName = 'Zipline notes'
+$notes.AccessibleName = 'Howl notes'
 $notes.Text = 'visible notes'
 $notes.Dock = 'Bottom'
 $form.Controls.Add($secret)
@@ -213,31 +213,31 @@ fn password_fields_are_never_read_or_typed_into() {
             .reference
     };
     assert_eq!(
-        reader.value(field("Zipline notes")).as_deref(),
+        reader.value(field("Howl notes")).as_deref(),
         Some("visible notes")
     );
-    assert_eq!(reader.value(field("Zipline secret")).as_deref(), Some(""));
+    assert_eq!(reader.value(field("Howl secret")).as_deref(), Some(""));
 
     let set = |target| Action {
         target,
-        operation: Operation::SetValue("typed by zipline".into()),
+        operation: Operation::SetValue("typed by howl".into()),
     };
     assert_eq!(
-        executor.execute(&set(field("Zipline secret")), Route::BackgroundOnly),
+        executor.execute(&set(field("Howl secret")), Route::BackgroundOnly),
         Err(ActionError::Unavailable)
     );
     assert_eq!(
         executor.take_password_refusal(),
-        Some(zipline::safety::secret_field::PasswordRefused)
+        Some(howlpc::safety::secret_field::PasswordRefused)
     );
     assert!(
         executor
-            .execute(&set(field("Zipline notes")), Route::BackgroundOnly)
+            .execute(&set(field("Howl notes")), Route::BackgroundOnly)
             .is_ok()
     );
     assert_eq!(executor.take_password_refusal(), None);
     assert_eq!(
-        reader.value(field("Zipline notes")).as_deref(),
-        Some("typed by zipline")
+        reader.value(field("Howl notes")).as_deref(),
+        Some("typed by howl")
     );
 }

@@ -1,20 +1,6 @@
 #![cfg(windows)]
 
-use std::{
-    env, fs, io,
-    path::PathBuf,
-    process::{Child, Command},
-    thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
-};
-use windows::Win32::{
-    Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM},
-    System::Threading::{
-        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess,
-    },
-    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
-};
-use zipline::{
+use howlpc::{
     actions::{
         NativeDesktop,
         contract::{Action, ActionExecutor, Operation, Route},
@@ -36,6 +22,20 @@ use zipline::{
     },
     verification::contract::Verification,
 };
+use std::{
+    env, fs, io,
+    path::PathBuf,
+    process::{Child, Command},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use windows::Win32::{
+    Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM},
+    System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess,
+    },
+    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+};
 
 const STARTUP: Duration = Duration::from_secs(20);
 
@@ -55,7 +55,7 @@ fn nonce() -> String {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    format!("zipline-desktop-{}-{time}", std::process::id())
+    format!("howlpc-desktop-{}-{time}", std::process::id())
 }
 
 struct Workspace(PathBuf);
@@ -301,7 +301,7 @@ fn ctrl_s_saves_the_document_to_disk() {
             .into_iter()
             .find(|element| matches!(element.role, Role::Edit | Role::Document))
     });
-    let text = "Zipline saved this with Ctrl+S";
+    let text = "Howl saved this with Ctrl+S";
     executor
         .execute(
             &Action {
@@ -556,7 +556,7 @@ const GESTURE_FIXTURE: &str = r#"
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 $form = New-Object Windows.Forms.Form
-$form.Text = 'Zipline gesture fixture'
+$form.Text = 'Howl gesture fixture'
 $form.Width = 560
 $form.Height = 380
 $form.TopMost = $true
@@ -564,9 +564,9 @@ $form.StartPosition = 'CenterScreen'
 $menu = New-Object Windows.Forms.MainMenu
 $file = $menu.MenuItems.Add('File')
 $saveAs = $file.MenuItems.Add('Save as')
-$saveAs.Add_Click({ $form.Text = 'Zipline saved as' })
+$saveAs.Add_Click({ $form.Text = 'Howl saved as' })
 $delete = $file.MenuItems.Add('Delete')
-$delete.Add_Click({ $form.Text = 'Zipline deleted' })
+$delete.Add_Click({ $form.Text = 'Howl deleted' })
 $form.Menu = $menu
 $size = New-Object Windows.Forms.ComboBox
 $size.DropDownStyle = 'DropDownList'
@@ -574,17 +574,17 @@ $size.AccessibleName = 'Size'
 [void]$size.Items.AddRange(@('Small', 'Large'))
 $size.SelectedIndex = 0
 $size.Location = New-Object Drawing.Point(20, 40)
-$size.Add_SelectedIndexChanged({ $form.Text = 'Zipline size ' + $size.SelectedItem })
+$size.Add_SelectedIndexChanged({ $form.Text = 'Howl size ' + $size.SelectedItem })
 $double = New-Object Windows.Forms.Label
 $double.Text = 'Double target'
 $double.Location = New-Object Drawing.Point(20, 80)
 $double.Size = New-Object Drawing.Size(200, 30)
-$double.Add_DoubleClick({ $form.Text = 'Zipline double clicked' })
+$double.Add_DoubleClick({ $form.Text = 'Howl double clicked' })
 $context = New-Object Windows.Forms.ContextMenu
 $rename = $context.MenuItems.Add('Rename')
-$rename.Add_Click({ $form.Text = 'Zipline renamed' })
+$rename.Add_Click({ $form.Text = 'Howl renamed' })
 $remove = $context.MenuItems.Add('Remove')
-$remove.Add_Click({ $form.Text = 'Zipline removed' })
+$remove.Add_Click({ $form.Text = 'Howl removed' })
 $notes = New-Object Windows.Forms.Label
 $notes.Text = 'Context target'
 $notes.Location = New-Object Drawing.Point(20, 120)
@@ -595,7 +595,7 @@ $source.Text = 'Drag source'
 $source.Location = New-Object Drawing.Point(20, 180)
 $source.Size = New-Object Drawing.Size(160, 60)
 $source.BackColor = [Drawing.Color]::LightBlue
-$source.Add_MouseDown({ [void]$source.DoDragDrop('zipline', 'Copy') })
+$source.Add_MouseDown({ [void]$source.DoDragDrop('howl', 'Copy') })
 $target = New-Object Windows.Forms.Label
 $target.Text = 'Drop target'
 $target.Location = New-Object Drawing.Point(300, 180)
@@ -603,13 +603,13 @@ $target.Size = New-Object Drawing.Size(160, 60)
 $target.BackColor = [Drawing.Color]::LightGreen
 $target.AllowDrop = $true
 $target.Add_DragEnter({ param($sender, $e) $e.Effect = 'Copy' })
-$target.Add_DragDrop({ $form.Text = 'Zipline dropped' })
+$target.Add_DragDrop({ $form.Text = 'Howl dropped' })
 $colors = New-Object Windows.Forms.ListBox
 $colors.AccessibleName = 'Colors'
 [void]$colors.Items.AddRange(@('Red', 'Green', 'Blue'))
 $colors.Location = New-Object Drawing.Point(300, 40)
 $colors.Size = New-Object Drawing.Size(160, 80)
-$colors.Add_SelectedIndexChanged({ $form.Text = 'Zipline color ' + $colors.SelectedItem })
+$colors.Add_SelectedIndexChanged({ $form.Text = 'Howl color ' + $colors.SelectedItem })
 $secret = New-Object Windows.Forms.TextBox
 $secret.UseSystemPasswordChar = $true
 $secret.AccessibleName = 'Secret'
@@ -623,7 +623,7 @@ $form.Add_Shown({ $form.Activate() })
 struct GestureFixture {
     _process: Launched,
     reader: NativeUi,
-    executor: zipline::actions::NativeExecutor,
+    executor: howlpc::actions::NativeExecutor,
 }
 
 impl GestureFixture {
@@ -678,7 +678,7 @@ impl GestureFixture {
             asked: Vec::new(),
             stop,
         };
-        let result = zipline::actions::gesture::run(
+        let result = howlpc::actions::gesture::run(
             &mut self.executor,
             &snapshot,
             &gesture,
@@ -722,10 +722,10 @@ struct Asker<'a> {
 impl GestureOperator for Asker<'_> {
     fn confirm(
         &mut self,
-        _target: &zipline::uia::contract::Element,
+        _target: &howlpc::uia::contract::Element,
         impact: Impact,
         what: &str,
-        _bounds: Option<zipline::uia::contract::Bounds>,
+        _bounds: Option<howlpc::uia::contract::Bounds>,
     ) -> bool {
         self.asked.push(format!("{impact:?}: {what}"));
         self.approve
@@ -736,7 +736,7 @@ impl GestureOperator for Asker<'_> {
     }
 }
 
-fn named(snapshot: &Snapshot, name: &str) -> zipline::uia::contract::ElementRef {
+fn named(snapshot: &Snapshot, name: &str) -> howlpc::uia::contract::ElementRef {
     snapshot
         .elements
         .iter()
@@ -766,7 +766,7 @@ fn menus_choose_only_the_named_item_and_ask_before_delete() {
     );
     assert_eq!(result, Err(GestureStop::Declined(Impact::Delete)));
     assert_eq!(asked, ["Delete: choose 'Delete'"]);
-    assert!(windows_with_title("Zipline deleted").is_empty());
+    assert!(windows_with_title("Howl deleted").is_empty());
 
     let (result, _) = fixture.run(
         |s| Gesture::Choose {
@@ -780,7 +780,7 @@ fn menus_choose_only_the_named_item_and_ask_before_delete() {
         matches!(result, Err(GestureStop::NoSuchItem { ref offered }) if offered.contains(&"Save as".to_string())),
         "{result:?}"
     );
-    assert!(windows_with_title("Zipline saved as").is_empty());
+    assert!(windows_with_title("Howl saved as").is_empty());
 
     let (result, asked) = fixture.run(
         |s| Gesture::Choose {
@@ -793,9 +793,9 @@ fn menus_choose_only_the_named_item_and_ask_before_delete() {
     assert!(asked.is_empty());
     assert_eq!(result.unwrap().verification(), Verification::Verified);
     until("Save as ran", || {
-        (!windows_with_title("Zipline saved as").is_empty()).then_some(())
+        (!windows_with_title("Howl saved as").is_empty()).then_some(())
     });
-    assert!(windows_with_title("Zipline deleted").is_empty());
+    assert!(windows_with_title("Howl deleted").is_empty());
 }
 
 #[test]
@@ -818,7 +818,7 @@ fn combo_boxes_select_the_named_entry() {
     );
     assert_eq!(report.verification(), Verification::Verified);
     until("the combo box changed", || {
-        (!windows_with_title("Zipline size Large").is_empty()).then_some(())
+        (!windows_with_title("Howl size Large").is_empty()).then_some(())
     });
 }
 
@@ -848,7 +848,7 @@ fn right_click_opens_a_context_menu_whose_remove_item_asks() {
     );
     assert_eq!(result, Err(GestureStop::Declined(Impact::Delete)));
     assert_eq!(asked, ["Delete: choose 'Remove'"]);
-    assert!(windows_with_title("Zipline removed").is_empty());
+    assert!(windows_with_title("Howl removed").is_empty());
 
     let (result, _) = fixture.run(
         |s| Gesture::Choose {
@@ -859,7 +859,7 @@ fn right_click_opens_a_context_menu_whose_remove_item_asks() {
         &|| false,
     );
     assert_eq!(result.unwrap().verification(), Verification::Verified);
-    assert!(!windows_with_title("Zipline renamed").is_empty());
+    assert!(!windows_with_title("Howl renamed").is_empty());
     assert!(left_button_up());
 }
 
@@ -876,7 +876,7 @@ fn double_click_and_drag_take_effect_and_hold_nothing() {
         &|| false,
     );
     assert_eq!(result.unwrap().verification(), Verification::Verified);
-    assert!(!windows_with_title("Zipline double clicked").is_empty());
+    assert!(!windows_with_title("Howl double clicked").is_empty());
 
     let (result, _) = fixture.run(
         |s| Gesture::Drag {
@@ -887,7 +887,7 @@ fn double_click_and_drag_take_effect_and_hold_nothing() {
         &|| false,
     );
     assert_eq!(result.unwrap().verification(), Verification::Verified);
-    assert!(!windows_with_title("Zipline dropped").is_empty());
+    assert!(!windows_with_title("Howl dropped").is_empty());
     assert!(left_button_up());
 }
 
@@ -917,7 +917,7 @@ fn a_drag_stopped_midway_releases_the_mouse_button() {
     );
     until("the left button is up", || left_button_up().then_some(()));
     thread::sleep(Duration::from_millis(500));
-    assert!(windows_with_title("Zipline dropped").is_empty());
+    assert!(windows_with_title("Howl dropped").is_empty());
 }
 
 #[test]
@@ -939,7 +939,7 @@ fn a_plain_list_selects_only_the_named_item() {
     );
     thread::sleep(Duration::from_millis(300));
     assert!(
-        windows_with_title("Zipline gesture fixture").len() == 1,
+        windows_with_title("Howl gesture fixture").len() == 1,
         "nothing in the list was clicked"
     );
 
@@ -954,8 +954,8 @@ fn a_plain_list_selects_only_the_named_item() {
     let report = result.unwrap();
     assert_eq!(report.method, Method::SelectionItem);
     assert_eq!(report.verification(), Verification::Verified);
-    assert!(windows_with_title("Zipline color Red").is_empty());
-    assert!(windows_with_title("Zipline color Green").is_empty());
+    assert!(windows_with_title("Howl color Red").is_empty());
+    assert!(windows_with_title("Howl color Green").is_empty());
 }
 
 #[test]
@@ -982,7 +982,7 @@ const WPF_PASSWORD_FIXTURE: &str = r#"
 Add-Type -AssemblyName PresentationFramework
 [xml]$xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-        Title="Zipline WPF password fixture" Width="420" Height="240"
+        Title="Howl WPF password fixture" Width="420" Height="240"
         WindowStartupLocation="CenterScreen">
   <DockPanel>
     <Menu DockPanel.Dock="Top">
@@ -996,7 +996,7 @@ Add-Type -AssemblyName PresentationFramework
 '@
 $window = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $xaml))
 $secret = $window.FindName('Secret')
-$window.FindName('PasteItem').Add_Click({ $window.Title = 'Zipline pasted' })
+$window.FindName('PasteItem').Add_Click({ $window.Title = 'Howl pasted' })
 $window.Add_ContentRendered({ [void]$window.Activate(); [void]$secret.Focus() })
 [void]$window.ShowDialog()
 "#;
@@ -1030,7 +1030,7 @@ fn paste_from_a_menu_is_refused_into_a_wpf_password_box_behind_another_window() 
             .then_some(())
     });
     let wpf = until("the WPF fixture's window handle", || {
-        windows_with_title("Zipline WPF password fixture")
+        windows_with_title("Howl WPF password fixture")
             .first()
             .copied()
     });
@@ -1052,7 +1052,7 @@ fn paste_from_a_menu_is_refused_into_a_wpf_password_box_behind_another_window() 
         asked: Vec::new(),
         stop: &|| false,
     };
-    let result = zipline::actions::gesture::run(
+    let result = howlpc::actions::gesture::run(
         &mut executor,
         &snapshot,
         &gesture,
@@ -1068,7 +1068,7 @@ fn paste_from_a_menu_is_refused_into_a_wpf_password_box_behind_another_window() 
         "{result:?}"
     );
     thread::sleep(Duration::from_millis(300));
-    assert!(windows_with_title("Zipline pasted").is_empty());
+    assert!(windows_with_title("Howl pasted").is_empty());
     drop(process);
 }
 

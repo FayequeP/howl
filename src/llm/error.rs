@@ -86,12 +86,12 @@ impl fmt::Display for LocalModelError {
             ),
             Self::MemoryUnknown => write!(
                 f,
-                "Zipline could not check free memory, so it did not start the local model"
+                "Howl could not check free memory, so it did not start the local model"
             ),
             Self::Download { item, detail } => write!(f, "could not download {item}: {detail}"),
             Self::ChecksumMismatch { item } => write!(
                 f,
-                "the downloaded {item} did not match its expected checksum, so Zipline deleted it"
+                "the downloaded {item} did not match its expected checksum, so Howl deleted it"
             ),
             Self::Disk(detail) => write!(f, "could not write the local model files: {detail}"),
             Self::StartFailed(detail) => write!(f, "the local model could not start: {detail}"),

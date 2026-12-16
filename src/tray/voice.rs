@@ -1,3 +1,11 @@
+use howlpc::{
+    commands,
+    core::contract::StepOutcome,
+    overlay::contract::WolfState,
+    skills::session::Journal,
+    uia::contract::{Bounds, Snapshot, TreeQuality},
+    voice::{contract::VoiceUnavailable, diag, windows::DesktopVoice},
+};
 use std::{
     env,
     path::PathBuf,
@@ -11,14 +19,6 @@ use std::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SPACE,
-};
-use zipline::{
-    commands,
-    core::contract::StepOutcome,
-    overlay::contract::WolfState,
-    skills::session::Journal,
-    uia::contract::{Bounds, Snapshot, TreeQuality},
-    voice::{contract::VoiceUnavailable, diag, windows::DesktopVoice},
 };
 
 use crate::{
@@ -155,7 +155,7 @@ impl Worker {
         let release = release_button.clone();
         let stopped = stopped_through.clone();
         thread::Builder::new()
-            .name("zipline-tray-voice".into())
+            .name("howl-tray-voice".into())
             .spawn(move || work(requests, sender, &stop, &release, &stopped, &controls))?;
         Ok(Self {
             start,
@@ -219,7 +219,7 @@ impl Presenter for LivePresenter<'_> {
         self.guarded().about_to_act(preview)
     }
 
-    fn step_done(&mut self, clause: &str, report: &zipline::core::contract::Report) {
+    fn step_done(&mut self, clause: &str, report: &howlpc::core::contract::Report) {
         self.guarded().step_done(clause, report);
     }
 
@@ -249,7 +249,7 @@ fn voice_paths(
     dll: Option<PathBuf>,
     model: Option<PathBuf>,
 ) -> Option<(PathBuf, PathBuf)> {
-    let home = local_app_data.map(|root| root.join("Zipline").join("voice"));
+    let home = local_app_data.map(|root| root.join("HowlPC").join("voice"));
     let default = |name| home.as_ref().map(|root| root.join(name));
     Some((
         dll.or_else(|| default("libvosk.dll"))?,
@@ -258,7 +258,7 @@ fn voice_paths(
 }
 
 const SETUP_UNAVAILABLE: &str =
-    "Offline voice model not found. Install Vosk into %LOCALAPPDATA%\\Zipline\\voice.";
+    "Offline voice model not found. Install Vosk into %LOCALAPPDATA%\\HowlPC\\voice.";
 const MICROPHONE_UNAVAILABLE: &str =
     "Could not capture speech. Check your microphone and try again.";
 const NO_TARGET: &str = "No active app window found. Click an app window and try again.";
@@ -278,9 +278,9 @@ fn load() -> Result<DesktopVoice, String> {
         quality: TreeQuality::Usable,
         elements: Vec::new(),
     });
-    let root = zipline::voice::setup::default_voice_root();
-    if let zipline::voice::setup::VoiceInstallStatus::Ready(paths) =
-        zipline::voice::setup::detect_configured_voice_install(root.as_deref())
+    let root = howlpc::voice::setup::default_voice_root();
+    if let howlpc::voice::setup::VoiceInstallStatus::Ready(paths) =
+        howlpc::voice::setup::detect_configured_voice_install(root.as_deref())
     {
         match DesktopVoice::load(&paths.dll, &paths.model, &vocabulary) {
             Ok(voice) => return Ok(voice),
@@ -487,7 +487,7 @@ mod tests {
     #[test]
     fn overrides_either_vosk_path_independently_of_the_profile() {
         let profile = PathBuf::from("C:/Users/José/AppData/Local");
-        let home = profile.join("Zipline").join("voice");
+        let home = profile.join("HowlPC").join("voice");
         let default_dll = home.join("libvosk.dll");
         let default_model = home.join("vosk-model-small-en-us-0.15");
         let dll = PathBuf::from("C:/vosk/libvosk.dll");

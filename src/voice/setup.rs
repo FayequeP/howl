@@ -86,20 +86,20 @@ impl SetupError {
     pub fn message(&self) -> String {
         match self {
             Self::NoInternet(_) => {
-                "Zipline could not reach the download server to get the free offline voice files."
+                "Howl could not reach the download server to get the free offline voice files."
                     .into()
             }
             Self::DownloadFailed { item, detail } => {
                 format!("Could not download {item}: {detail}.")
             }
             Self::ChecksumMismatch { item } => format!(
-                "The downloaded {item} did not match its expected security checksum, so Zipline deleted it."
+                "The downloaded {item} did not match its expected security checksum, so Howl deleted it."
             ),
             Self::DiskOrPermission(detail) => {
-                format!("Zipline could not write the voice files to your PC: {detail}.")
+                format!("Howl could not write the voice files to your PC: {detail}.")
             }
             Self::ExtractionFailed { item, detail } => {
-                format!("Zipline downloaded {item}, but could not unpack it: {detail}.")
+                format!("Howl downloaded {item}, but could not unpack it: {detail}.")
             }
             Self::NonAsciiPath(path) => format!(
                 "The offline voice engine cannot open folders with non-ASCII characters ({}).",
@@ -120,7 +120,7 @@ impl SetupError {
                 "Click Download again in a moment, or skip for now and set up voice later from the tray menu."
             }
             Self::ChecksumMismatch { .. } => {
-                "Try downloading again on a trusted network. Zipline never runs unverified voice files."
+                "Try downloading again on a trusted network. Howl never runs unverified voice files."
             }
             Self::DiskOrPermission(_) => {
                 "Make sure you have at least 150 MB of free disk space and permission to write to your AppData folder."
@@ -129,7 +129,7 @@ impl SetupError {
                 "Free up at least 150 MB of disk space and click Download again."
             }
             Self::NonAsciiPath(_) => {
-                "Move the voice folder to a plain ASCII path such as C:\\ZiplineVoice, or skip for now to use typing."
+                "Move the voice folder to a plain ASCII path such as C:\\HowlPCVoice, or skip for now to use typing."
             }
             Self::ModelLoadFailed(_) => {
                 "Click Download again to reinstall the voice files, or skip for now to use typing."
@@ -139,7 +139,7 @@ impl SetupError {
 }
 
 pub fn default_voice_root() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|root| PathBuf::from(root).join("Zipline").join("voice"))
+    std::env::var_os("LOCALAPPDATA").map(|root| PathBuf::from(root).join("HowlPC").join("voice"))
 }
 
 pub fn is_ascii_path(path: &Path) -> bool {
@@ -598,10 +598,10 @@ fn powershell_expand_command(zip_path: &Path, dest_dir: &Path) -> Command {
         "-NoProfile",
         "-NonInteractive",
         "-Command",
-        "Expand-Archive -LiteralPath $env:ZIPLINE_ZIP -DestinationPath $env:ZIPLINE_DEST -Force",
+        "Expand-Archive -LiteralPath $env:HOWLPC_ZIP -DestinationPath $env:HOWLPC_DEST -Force",
     ])
-    .env("ZIPLINE_ZIP", zip_path)
-    .env("ZIPLINE_DEST", dest_dir);
+    .env("HOWLPC_ZIP", zip_path)
+    .env("HOWLPC_DEST", dest_dir);
     cmd
 }
 
@@ -658,7 +658,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!(
-            "zipline-voice-setup-{label}-{}-{nanos}",
+            "howlpc-voice-setup-{label}-{}-{nanos}",
             std::process::id()
         ))
     }
@@ -717,7 +717,7 @@ mod tests {
             })
         );
 
-        let non_ascii = PathBuf::from("C:\\Users\\José\\Zipline\\voice");
+        let non_ascii = PathBuf::from("C:\\Users\\José\\Howl\\voice");
         let custom_dll = root.join("libvosk.dll");
         assert_eq!(
             detect_voice_install_with_overrides(Some(&non_ascii), Some(&custom_dll), Some(&model),),
@@ -745,7 +745,7 @@ mod tests {
 
     #[test]
     fn flags_non_ascii_voice_root_paths() {
-        let path = PathBuf::from("C:\\Users\\José\\Zipline\\voice");
+        let path = PathBuf::from("C:\\Users\\José\\Howl\\voice");
         assert_eq!(
             detect_voice_install(&path),
             VoiceInstallStatus::NonAsciiPath(path)

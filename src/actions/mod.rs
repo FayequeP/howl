@@ -21,7 +21,7 @@ use unicode_general_category::{GeneralCategory, get_general_category};
 /// input. The value spells "ZIPL" and fits a 32-bit `usize`.
 pub const SYNTHETIC_INPUT_TAG: usize = 0x5A49_504C;
 
-/// True for an input event's `dwExtraInfo` that Zipline's action layer sent.
+/// True for an input event's `dwExtraInfo` that Howl's action layer sent.
 pub fn is_synthetic_input(extra_info: usize) -> bool {
     extra_info == SYNTHETIC_INPUT_TAG
 }

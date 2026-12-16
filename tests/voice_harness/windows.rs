@@ -8,18 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde::{Deserialize, Serialize};
-use windows::{
-    Win32::{
-        Media::Audio::{PlaySoundW, SND_FILENAME, SND_NODEFAULT, SND_SYNC},
-        System::{
-            ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
-            Threading::GetCurrentProcess,
-        },
-    },
-    core::PCWSTR,
-};
-use zipline::{
+use howlpc::{
     actions::{
         FixtureExecutor,
         contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route},
@@ -38,6 +27,17 @@ use zipline::{
         diag,
         windows::{Microphone, Vosk},
     },
+};
+use serde::{Deserialize, Serialize};
+use windows::{
+    Win32::{
+        Media::Audio::{PlaySoundW, SND_FILENAME, SND_NODEFAULT, SND_SYNC},
+        System::{
+            ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+            Threading::GetCurrentProcess,
+        },
+    },
+    core::PCWSTR,
 };
 
 use super::{word_errors, words};
@@ -102,7 +102,7 @@ struct Report {
 #[test]
 #[ignore = "requires a configured virtual cable and pinned offline voice fixtures; see docs/voice-harness.md"]
 fn default_microphone_voice_tasks() -> TestResult<()> {
-    let manifest = env_path("ZIPLINE_VOICE_CASES")?;
+    let manifest = env_path("HOWLPC_VOICE_CASES")?;
     let root = manifest
         .parent()
         .ok_or("manifest needs a parent directory")?;
@@ -133,7 +133,7 @@ fn default_microphone_voice_tasks() -> TestResult<()> {
         } else {
             "smoke_failed"
         },
-        engine: "Zipline Engine, Grammar, FixedPolicy, EventVerifier and FixtureExecutor",
+        engine: "Howl Engine, Grammar, FixedPolicy, EventVerifier and FixtureExecutor",
         capture: "production Microphone (WASAPI shared mode, WinMM fallback) + PushToTalk + Vosk",
         playback: "WinMM PlaySoundW (default render endpoint)",
         cases: samples.len(),
@@ -145,10 +145,7 @@ fn default_microphone_voice_tasks() -> TestResult<()> {
         peak_working_set_bytes: peak_working_set()?,
         samples,
     };
-    serde_json::to_writer_pretty(
-        fs::File::create(env_path("ZIPLINE_VOICE_REPORT")?)?,
-        &report,
-    )?;
+    serde_json::to_writer_pretty(fs::File::create(env_path("HOWLPC_VOICE_REPORT")?)?, &report)?;
     println!(
         "{} cases, {}/{} exact, {}/{} tasks verified, WER {:.1}%",
         report.cases,
@@ -172,23 +169,23 @@ struct Probe {
     reason: String,
 }
 
-/// Reports whether sound played on the default playback endpoint reaches Zipline's
+/// Reports whether sound played on the default playback endpoint reaches Howl's
 /// `Microphone`. It recognizes no speech, so a passing probe is not a voice result.
 #[test]
 #[ignore = "plays a tone on the default playback endpoint; run scripts/voice-harness/probe.ps1"]
 fn default_microphone_hears_default_playback() -> TestResult<()> {
-    let report = env_path("ZIPLINE_VOICE_PROBE")?;
+    let report = env_path("HOWLPC_VOICE_PROBE")?;
     let tone = report.with_extension("wav");
     fs::write(&tone, probe_tone())?;
     let (capture, reason) = match hear(&tone.canonicalize()?) {
         Ok(peak) if peak >= PROBE_AUDIBLE_PEAK => (
             "available",
-            format!("Zipline's Microphone heard the probe tone (peak {peak} of 32767)."),
+            format!("Howl's Microphone heard the probe tone (peak {peak} of 32767)."),
         ),
         Ok(peak) => (
             "unavailable",
             format!(
-                "Zipline's Microphone opened the default capture endpoint but the probe tone did not reach it (peak {peak} of 32767)."
+                "Howl's Microphone opened the default capture endpoint but the probe tone did not reach it (peak {peak} of 32767)."
             ),
         ),
         Err(reason) => ("unavailable", reason),
@@ -230,7 +227,7 @@ fn probe_tone() -> Vec<u8> {
 fn hear(tone: &Path) -> Result<u16, String> {
     let failed = |stage: &str| {
         format!(
-            "Zipline's Microphone could not {stage} the default capture endpoint ({}).",
+            "Howl's Microphone could not {stage} the default capture endpoint ({}).",
             diag::last_error().unwrap_or_else(|| "no diagnostic was recorded".into())
         )
     };

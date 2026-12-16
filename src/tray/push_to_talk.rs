@@ -1,4 +1,4 @@
-use zipline::{
+use howlpc::{
     core::contract::StepOutcome,
     overlay::contract::{Hint, HintKind},
     verification::contract::Verification,
@@ -134,7 +134,7 @@ impl DoubleTap {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zipline::safety::contract::Impact;
+    use howlpc::safety::contract::Impact;
 
     fn begin(status: &mut Status) {
         assert!(status.update(Event::Pressed));

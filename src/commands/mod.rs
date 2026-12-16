@@ -54,7 +54,7 @@ const GRAMMAR_WORDS: &[&str] = &[
     "lines",
     "the",
     "please",
-    "zipline",
+    "howl",
     "button",
     "field",
     "box",
@@ -574,7 +574,7 @@ pub(crate) fn named_impact(name: &str) -> Impact {
 
 fn trim_command(command: &str) -> &str {
     let mut command = command.trim();
-    for prefix in ["please ", "zipline "] {
+    for prefix in ["please ", "howl "] {
         if let Some(rest) = strip_prefix_ci(command, prefix) {
             command = rest.trim_start();
         } else if let Some(rest) =

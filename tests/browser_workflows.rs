@@ -1,15 +1,4 @@
-use std::{
-    cell::RefCell,
-    env, fs,
-    io::{self, BufRead, BufReader, Write},
-    net::{Ipv4Addr, TcpListener, TcpStream},
-    path::PathBuf,
-    rc::Rc,
-    sync::mpsc::{self, Receiver, Sender},
-    thread::{self, JoinHandle},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
-};
-use zipline::{
+use howlpc::{
     actions::contract::Route,
     app::{
         driver::{BrowserTarget, UiDriver},
@@ -23,6 +12,17 @@ use zipline::{
     safety::AuditedPolicy,
     skills::FileSkills,
     verification::contract::Verification,
+};
+use std::{
+    cell::RefCell,
+    env, fs,
+    io::{self, BufRead, BufReader, Write},
+    net::{Ipv4Addr, TcpListener, TcpStream},
+    path::PathBuf,
+    rc::Rc,
+    sync::mpsc::{self, Receiver, Sender},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 struct Task {
@@ -47,7 +47,7 @@ const TASKS: &[Task] = &[
         id: "weather",
         outcome: ("search", "weather:1"),
         commands: &[
-            "Zipline, type weather into Search query",
+            "Howl, type weather into Search query",
             "Click the Search button",
         ],
     },
@@ -332,7 +332,7 @@ impl Workspace {
             .unwrap()
             .as_nanos();
         let path = env::temp_dir().join(format!(
-            "zipline-browser-workflows-{}-{nonce}",
+            "howlpc-browser-workflows-{}-{nonce}",
             std::process::id()
         ));
         fs::create_dir(&path)?;
@@ -416,20 +416,20 @@ impl UiDriver for SharedTarget {
     fn label(&self) -> &str {
         self.0
     }
-    fn snapshot(&mut self) -> zipline::uia::contract::Snapshot {
+    fn snapshot(&mut self) -> howlpc::uia::contract::Snapshot {
         self.1.borrow_mut().snapshot()
     }
     fn discard_pending(&mut self) {
         self.1.borrow_mut().discard_pending();
     }
-    fn next_event(&mut self, timeout: Duration) -> Option<zipline::uia::contract::UiEvent> {
+    fn next_event(&mut self, timeout: Duration) -> Option<howlpc::uia::contract::UiEvent> {
         self.1.borrow_mut().next_event(timeout)
     }
     fn execute(
         &mut self,
-        action: &zipline::actions::contract::Action,
+        action: &howlpc::actions::contract::Action,
         route: Route,
-    ) -> Result<zipline::actions::contract::Receipt, zipline::actions::contract::ActionError> {
+    ) -> Result<howlpc::actions::contract::Receipt, howlpc::actions::contract::ActionError> {
         self.1.borrow_mut().execute(action, route)
     }
 }
@@ -518,7 +518,7 @@ fn chrome_and_edge_workflows() {
     }
     if let Some(memory) = measure_process_memory() {
         println!(
-            "zipline_test_peak_working_set_bytes={}",
+            "howl_test_peak_working_set_bytes={}",
             memory.peak_working_set_bytes
         );
     }

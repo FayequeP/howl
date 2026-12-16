@@ -174,7 +174,7 @@ pub(super) fn clean_start(mut clause: &str) -> &str {
             return clause;
         };
         match word.trim_end_matches(',').to_ascii_lowercase().as_str() {
-            "uh" | "um" | "erm" | "hey" | "okay" | "zipline" | "please" => clause = rest,
+            "uh" | "um" | "erm" | "hey" | "okay" | "howl" | "please" => clause = rest,
             "can" | "could" | "would" | "will" => {
                 let Some((you, tail)) = split_verb(rest) else {
                     return clause;

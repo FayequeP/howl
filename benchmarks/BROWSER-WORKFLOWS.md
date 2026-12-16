@@ -12,7 +12,7 @@ Read this first:
 - The pages are local fixtures driven through the voice CLI's session with
   typed text. The tray has no browser path.
 
-In that run Zipline completed 20/20 tasks in Chrome and 20/20 in Edge. These were real
+In that run Howl completed 20/20 tasks in Chrome and 20/20 in Edge. These were real
 headless browser sessions on local fixture sites for search, registration,
 webmail and shopping; no external accounts, emails, payments, model downloads
 or paid services were used. The input was typed voice-style text (one or more
@@ -56,9 +56,9 @@ confirmation prompts for the local form submission and cart removal were approve
 
 | Runtime memory | Bytes | MiB |
 | --- | ---: | ---: |
-| Chrome + Zipline, sampled combined working set peak | 582,750,208 | 555.8 |
-| Edge + Zipline, sampled combined working set peak | 684,544,000 | 652.8 |
-| Zipline test process alone, OS-reported lifetime working set peak | 5,677,056 | 5.4 |
+| Chrome + Howl, sampled combined working set peak | 582,750,208 | 555.8 |
+| Edge + Howl, sampled combined working set peak | 684,544,000 | 652.8 |
+| Howl test process alone, OS-reported lifetime working set peak | 5,677,056 | 5.4 |
 
 The sampler took 89 process snapshots over the entire 12.54 s suite. It sums
 the test process and its Chromium descendant working sets per sample, which
@@ -69,7 +69,7 @@ whole-system validation. It does not include builds or OS memory.
 
 ## Reproduce
 
-Install Chrome and Edge and make the executables discoverable by Zipline
+Install Chrome and Edge and make the executables discoverable by Howl
 (usual installation directories or PATH). From the repository root:
 
 ```powershell
@@ -87,7 +87,7 @@ the matrix check and CDP/grammar regressions without a browser or internet.
 ## Verification and five-step research
 
 1. **Search.** Compared Chromium's built-in CDP, Edge's matching API, and
-   Playwright's Chromium adapter. Zipline already had a native CDP adapter;
+   Playwright's Chromium adapter. Howl already had a native CDP adapter;
    no new automation runtime was needed.
 2. **Consult Context7.** Checked [CDP Accessibility, DOM, Input and Page
    reference](https://context7.com/chromedevtools/devtools-protocol/llms.txt?topic=Accessibility%20DOM%20Input%20Page),
@@ -108,16 +108,16 @@ the matrix check and CDP/grammar regressions without a browser or internet.
    treated “the existing adapter can run these tasks” as a draft claim. Asked
    separately whether both browsers launched, whether each utterance resolved,
    whether the page actually changed, and what memory the whole runtime used.
-   Checked those with isolated launches, Zipline reports, independent loopback
+   Checked those with isolated launches, Howl reports, independent loopback
    receipts and OS process samples, then revised the claim against the results.
 
-The baseline was 17/20 in each browser. `Zipline, type …` did not resolve, and
+The baseline was 17/20 in each browser. `Howl, type …` did not resolve, and
 two search result links were ambiguous because Chromium exposed a same-named
 `StaticText` descendant as well as the link. The command grammar now accepts
 commas after its existing spoken prefixes, and the CDP action snapshot excludes
 non-actionable static/inline text nodes. A Chrome trace also showed an old
 document's request left in flight after navigation while the new document's
-requests finished, driving a 10-second quiet-wait timeout. Zipline now retires
+requests finished, driving a 10-second quiet-wait timeout. Howl now retires
 pending requests for the replaced main-document loader, while still waiting
 for the active loader's requests. The live harness also does an untimed
 loopback readiness check after launch; an early run saw a transient initial

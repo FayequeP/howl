@@ -1,5 +1,4 @@
-use std::{cell::RefCell, rc::Rc, time::Duration};
-use zipline::{
+use howlpc::{
     actions::contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route},
     commands::Grammar,
     core::contract::{Engine, SkillOutcome, SkillStop},
@@ -20,6 +19,7 @@ use zipline::{
     },
     verification::{EventVerifier, contract::Verification},
 };
+use std::{cell::RefCell, rc::Rc, time::Duration};
 
 const TIMEOUT: Duration = Duration::from_millis(100);
 
@@ -435,10 +435,10 @@ fn skills_round_trip_through_text_and_file_storage() {
     let skills = vec![note_skill(), tricky];
     assert_eq!(decode_skills(&encode_skills(&skills)), Ok(skills.clone()));
     assert!(decode_skills("not a skill file").is_err());
-    assert!(decode_skills("zipline-skills 1\ncheck\tbutton\tSave").is_err());
-    assert!(decode_skills("zipline-skills 1\nskill\tx\nact\twindow\tSave\tinvoke").is_err());
+    assert!(decode_skills("howlpc-skills 1\ncheck\tbutton\tSave").is_err());
+    assert!(decode_skills("howlpc-skills 1\nskill\tx\nact\twindow\tSave\tinvoke").is_err());
 
-    let dir = std::env::temp_dir().join(format!("zipline-skills-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("howlpc-skills-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("skills.txt");
     let _ = std::fs::remove_file(&path);

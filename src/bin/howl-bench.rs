@@ -2,18 +2,18 @@
 
 use std::{env, fs, path::PathBuf, process::ExitCode};
 
-use zipline::bench::{
+use howlpc::bench::{
     contract::{BenchReport, TaskStatus},
-    runner::{run_freefall_comparison, run_zipline_suite},
+    runner::{run_freefall_comparison, run_howl_suite},
     tasks::windows_tasks,
 };
 
 #[cfg(windows)]
-#[path = "zipline-bench/release_gates.rs"]
+#[path = "howl-bench/release_gates.rs"]
 mod release_gates;
 
-const USAGE: &str = "Usage: zipline-bench [--iterations N] [--format markdown|json] [--freefall-cmd PATH] [--output PATH]
-       zipline-bench release-gates --help (Windows)";
+const USAGE: &str = "Usage: howl-bench [--iterations N] [--format markdown|json] [--freefall-cmd PATH] [--output PATH]
+       howl-bench release-gates --help (Windows)";
 
 fn run() -> Result<bool, String> {
     let mut iterations = 10;
@@ -59,7 +59,7 @@ fn run() -> Result<bool, String> {
         }
     }
 
-    let mut results = run_zipline_suite(iterations);
+    let mut results = run_howl_suite(iterations);
     results.extend(run_freefall_comparison(
         &windows_tasks(),
         freefall.as_deref(),

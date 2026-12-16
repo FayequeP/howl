@@ -1,8 +1,8 @@
 use std::{fs, path::Path};
 
-use zipline::bench::release_gates::{Config, Limits, run as benchmark};
+use howlpc::bench::release_gates::{Config, Limits, run as benchmark};
 
-const USAGE: &str = "Usage: zipline-bench release-gates --vosk-dll PATH --vosk-model PATH --pcm PATH --last-spoken-sample N
+const USAGE: &str = "Usage: howl-bench release-gates --vosk-dll PATH --vosk-model PATH --pcm PATH --last-spoken-sample N
        [--release-sample N] [--iterations N] [--warmups N] [--dispatch-p95-us N] [--verified-p95-us N]
        [--peak-working-set-bytes N] [--peak-private-bytes N] [--output PATH]";
 

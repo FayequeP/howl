@@ -194,7 +194,7 @@ try {
     Assert-Offered 'uninstall-keep.log'
     Write-Host 'Uninstall stopped the tray and removed program files, Start menu entry, Start with Windows and Apps entry; offered clean-up, user data kept.'
 
-    # Only a saved key, as `zipline byok-key set` leaves it, with no data folder.
+    # Only a saved key, as `howl byok-key set` leaves it, with no data folder.
     Install-App 'reinstall-key-only.log'
     Remove-Item -LiteralPath $dataDir -Recurse -Force
     Uninstall-App 'uninstall-key-only.log'

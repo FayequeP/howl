@@ -3,7 +3,7 @@
 //! outlined a menu, opens that same menu, through the normal instruction loop.
 
 use crate::shell::{PendingClarification, StepResult};
-use zipline::{
+use howlpc::{
     commands::guide::{self, GuideRequest, Located},
     core::contract::{Scope, StepOutcome},
     safety::contract::Proposal,
@@ -226,8 +226,7 @@ mod tests {
         PendingClarification, Presenter, Preview, StepResult, execute_approved_in_window,
         execute_command_in_window,
     };
-    use std::time::Duration;
-    use zipline::{
+    use howlpc::{
         actions::contract::{Action, ActionError, Operation, Receipt, Route},
         core::contract::{Scope, StepOutcome},
         uia::contract::{
@@ -236,6 +235,7 @@ mod tests {
         },
         verification::contract::Verification,
     };
+    use std::time::Duration;
 
     const FILE: u64 = 1;
     const SETTINGS: u64 = 5;

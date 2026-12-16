@@ -191,8 +191,7 @@ mod explorer_change_tests {
 
     #[test]
     fn unicode_case_only_renames_work_for_files_and_folders() {
-        let root =
-            std::env::temp_dir().join(format!("zipline-unicode-case-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("howlpc-unicode-case-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
         fs::write(root.join("Équipe.txt"), "source").unwrap();
         fs::create_dir(root.join("Équipe")).unwrap();
@@ -215,7 +214,7 @@ mod explorer_change_tests {
 
     #[test]
     fn case_only_rename_is_not_an_overwrite_or_a_no_op() {
-        let root = std::env::temp_dir().join(format!("zipline-rename-case-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("howlpc-rename-case-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
         fs::write(root.join("report.txt"), "source").unwrap();
         let command = |name: &str| ExplorerCommand::Rename {
@@ -232,7 +231,7 @@ mod explorer_change_tests {
 
     #[test]
     fn move_keeps_the_actual_filename_when_the_command_uses_different_case() {
-        let root = std::env::temp_dir().join(format!("zipline-move-case-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("howlpc-move-case-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
         fs::create_dir(root.join("Archive")).unwrap();
         fs::write(root.join("Report.TXT"), "source").unwrap();
@@ -250,7 +249,7 @@ mod explorer_change_tests {
 
     #[test]
     fn overwrite_plan_changes_if_the_destination_is_replaced() {
-        let root = std::env::temp_dir().join(format!("zipline-overwrite-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("howlpc-overwrite-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
         fs::write(root.join("source.txt"), "source").unwrap();
         fs::write(root.join("target.txt"), "before").unwrap();

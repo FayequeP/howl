@@ -90,7 +90,7 @@ mod tests {
             Some(ExplorerCommand::CreateFolder("Receipts".into()))
         );
         assert_eq!(
-            parse_spoken("Zipline, please rename Invoice to Invoice 2026"),
+            parse_spoken("Howl, please rename Invoice to Invoice 2026"),
             Some(ExplorerCommand::Rename {
                 item: "Invoice".into(),
                 name: "Invoice 2026".into()

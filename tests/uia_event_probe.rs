@@ -50,7 +50,7 @@ fn direct_invoke_events() -> Result<()> {
         let _apartment = Apartment;
         let uia: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
         let desktop = uia.GetRootElement()?;
-        let hwnd = FindWindowW(None, w!("Zipline low-spec fixture"))?;
+        let hwnd = FindWindowW(None, w!("Howl low-spec fixture"))?;
         let window = uia.ElementFromHandle(hwnd)?;
         let children = window.FindAll(TreeScope_Subtree, &uia.CreateTrueCondition()?)?;
         let mut button = None;

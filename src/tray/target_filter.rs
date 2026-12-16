@@ -1,7 +1,7 @@
 //! Platform-independent filtering for desktop target windows.
 //!
 //! Excludes Windows shell, DWM-cloaked UWP/XAML host windows (such as
-//! `Windows Input Experience`), non-activatable HUDs, and Zipline's own windows
+//! `Windows Input Experience`), non-activatable HUDs, and Howl's own windows
 //! so push-to-talk targets the user's real foreground/topmost app window.
 
 pub const EX_STYLE_TOOLWINDOW: u32 = 0x0000_0080;
@@ -14,8 +14,8 @@ const IGNORED_CLASSES: &[&str] = &[
     "TopLevelWindowForOverflowXamlIsland",
     "Progman",
     "WorkerW",
-    "ZiplineTrayInstanceWindow",
-    "ZiplineActionHint",
+    "HowlPCTrayInstanceWindow",
+    "HowlPCActionHint",
     "Windows.UI.Core.CoreWindow",
     "Shell_InputSwitchTopLevelWindow",
     "Xaml_WindowedPopupClass",
@@ -149,8 +149,8 @@ mod tests {
             Some("Calculator".into())
         );
         assert_eq!(
-            resolve_target_title("Chrome_WidgetWin_1", Some("Zipline - Chrome"), 0, 0, false),
-            Some("Zipline - Chrome".into())
+            resolve_target_title("Chrome_WidgetWin_1", Some("Howl - Chrome"), 0, 0, false),
+            Some("Howl - Chrome".into())
         );
     }
 }

@@ -39,7 +39,7 @@ impl LocalSettings {
     }
 }
 
-/// Where the choice is saved: %LOCALAPPDATA%\Zipline\local-model.json by default.
+/// Where the choice is saved: %LOCALAPPDATA%\HowlPC\local-model.json by default.
 #[derive(Clone, Debug)]
 pub struct LocalSettingsFile {
     path: PathBuf,
@@ -49,7 +49,7 @@ impl LocalSettingsFile {
     pub fn default_location() -> Option<Self> {
         let root = std::env::var_os("LOCALAPPDATA")?;
         Some(Self::at(
-            Path::new(&root).join("Zipline").join("local-model.json"),
+            Path::new(&root).join("HowlPC").join("local-model.json"),
         ))
     }
 
@@ -70,7 +70,7 @@ impl LocalSettingsFile {
         })?;
         if settings.spec().is_none() {
             return Err(LocalModelError::Disk(format!(
-                "the saved local model {} is not one Zipline knows",
+                "the saved local model {} is not one Howl knows",
                 settings.model
             )));
         }
@@ -94,7 +94,7 @@ impl LocalSettingsFile {
     pub fn save(&self, settings: &LocalSettings) -> Result<(), LocalModelError> {
         if settings.spec().is_none() {
             return Err(LocalModelError::Disk(format!(
-                "{} is not one of Zipline's local models",
+                "{} is not one of Howl's local models",
                 settings.model
             )));
         }
@@ -119,7 +119,7 @@ mod tests {
 
     fn temp_file(name: &str) -> LocalSettingsFile {
         let dir = std::env::temp_dir().join(format!(
-            "zipline-local-settings-{}-{name}",
+            "howlpc-local-settings-{}-{name}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);

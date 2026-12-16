@@ -2,7 +2,7 @@
 
 Read this first:
 
-- These numbers time Zipline's command matching and engine loop against
+- These numbers time Howl's command matching and engine loop against
   hand-written, in-memory lists of control names. No app is opened, nothing is
   clicked or typed, and no file or setting changes. The fixture names
   (Notepad, Calculator and so on) are labels, not the apps.
@@ -32,8 +32,8 @@ Read this first:
   `5007b635ec7cfc2a7428c935cc8de8fd07741042`. That ID is not in the history
   of `main`; it is reachable only from old `devin/*` branches. `57e6611` on
   `main` has the identical tree.
-- **Command:** `cargo run --release --locked --bin zipline-bench -- --iterations 10000 --format json --output ../zipline-freefall-results.json`
-  from the Zipline checkout. One process ran the five tasks in table order,
+- **Command:** `cargo run --release --locked --bin howl-bench -- --iterations 10000 --format json --output ../howlpc-freefall-results.json`
+  from the Howl checkout. One process ran the five tasks in table order,
   10,000 iterations per task and four steps per iteration. All 200,000 steps
   reported `Completed(Verified)`.
 - **Time:** The harness uses Rust's monotonic `Instant`. Total is elapsed wall
@@ -47,7 +47,7 @@ Read this first:
   benchmark process's high-water mark since launch, not an isolated per-task
   peak. Earlier batches and retained step samples contribute to it. These
   values exclude the PowerShell sampler and target apps.
-- **Scope:** Zipline uses in-memory snapshots and simulated events. It does
+- **Scope:** Howl uses in-memory snapshots and simulated events. It does
   not launch the apps, write files, change the desktop theme, or send form
   data. These numbers do not measure live desktop automation or validate
   minimum machine requirements.
@@ -91,7 +91,7 @@ another nonzero status on failure. The harness times adapter launch to
 exit and attempts to sample only the adapter's RAM on Windows and Linux;
 it does not measure descendants or sample RAM on macOS. Measure Freefall
 and its relevant child processes separately on a Mac, and distinguish
-live automation from Zipline's fixture-only results.
+live automation from Howl's fixture-only results.
 
 ## macOS: the same fixtures, and Freefall's scripted demo
 
@@ -121,7 +121,7 @@ memory comparison.
 | macOS process workload | Runs | Wall time, median (min–max) | Peak RSS, median (min–max) |
 | --- | ---: | ---: | ---: |
 | Freefall CLI: one scripted dry run with screen capture | 5 | 0.37 s (0.31–0.56) | 89.50 MiB (89.41–89.70) |
-| Zipline CLI: full five-task fixture suite, 50,000 iterations total | 5 | 0.61 s (0.59–0.63) | 16.69 MiB (16.67–16.70) |
+| Howl CLI: full five-task fixture suite, 50,000 iterations total | 5 | 0.61 s (0.59–0.63) | 16.69 MiB (16.67–16.70) |
 
 - **Host:** macOS 26.6.2 (25G83), arm64 VM, virtual Apple M4 Pro,
   12 logical CPUs, 16 GiB RAM. The Windows comparison used a different
@@ -133,8 +133,8 @@ memory comparison.
   `done` after one turn and five commands. That verifies demo execution,
   not completion of a desktop task. The initial `make brain-only` install
   took 9.36 s (one sample, package cache not controlled; no Swift app build).
-  Zipline has no matched install or startup-only measurement here.
-- **Zipline:** recorded as commit `7dbaa9e8579cfd0379031ac38638306dfd8f4652`,
+  Howl has no matched install or startup-only measurement here.
+- **Howl:** recorded as commit `7dbaa9e8579cfd0379031ac38638306dfd8f4652`,
   which is not in the history of `main` either; `49df565` on `main` has the
   identical tree. Rust 1.99.0.
   The harness does not sample task RAM on macOS; the table reports peak RSS
@@ -143,7 +143,7 @@ memory comparison.
 - **Process measurement:** macOS `/usr/bin/time -l` measured launch to exit
   and maximum resident set size (bytes, converted to MiB). The Freefall
   sample includes Python import, capture setup, scripted dispatch and teardown;
-  the Zipline sample includes startup, all five batches and report output.
+  the Howl sample includes startup, all five batches and report output.
   These are different workloads and neither measures live task completion;
   no head-to-head speed or RAM ratio is implied.
 - **Untested:** OpenRouter live workflows require an API key, which was not
@@ -151,14 +151,14 @@ memory comparison.
   could remove the key requirement, but a live comparison would still need
   equivalent workflows and independent verification of each result on both agents.
 
-From the Zipline checkout, with the pinned Freefall checkout next to it:
+From the Howl checkout, with the pinned Freefall checkout next to it:
 
 ```sh
 (cd ../freefall && make brain-only)
 sh benchmarks/freefall-demo.sh ../freefall
 
-cargo build --release --locked --bin zipline-bench
+cargo build --release --locked --bin howl-bench
 for run in 1 2 3 4 5; do
-    /usr/bin/time -l target/release/zipline-bench --iterations 10000
+    /usr/bin/time -l target/release/howl-bench --iterations 10000
 done
 ```

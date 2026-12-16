@@ -64,7 +64,7 @@ impl ModelFailure {
                 "Your ChatGPT sign-in has expired. Sign in again from model settings."
             }
             Self::NoPlanPermission => {
-                "Your ChatGPT sign-in does not allow Zipline to use your plan. Sign in again and allow plan usage."
+                "Your ChatGPT sign-in does not allow Howl to use your plan. Sign in again and allow plan usage."
             }
             Self::MissingKey => "No API key is saved for this model. Add one in model settings.",
             Self::WrongKey => "The API key was not accepted. Check it in model settings.",
@@ -82,7 +82,7 @@ impl ModelFailure {
                 "The model name in model settings was not found. Check the name and your access to it."
             }
             Self::ServiceError => "The model service had a problem. Try again later.",
-            Self::BadReply => "The model sent a reply Zipline could not read.",
+            Self::BadReply => "The model sent a reply Howl could not read.",
             Self::CutOff => "The model's reply was cut off before it finished.",
             Self::InvalidSettings => {
                 "The model settings are not valid. Choose the model again in model settings."
@@ -310,7 +310,7 @@ pub fn open(
 /// What leaves the PC with this choice, in plain words, for the settings
 /// surface to show before the user switches a provider on.
 pub fn privacy_notice(settings: &ModelSettings) -> String {
-    const SENT: &str = "Each time the planner needs a reply (once per instruction and again after steps while a task runs) Zipline sends your instruction and the controls table of the window you are working in: the window title, each control's role, name, current value and whether it is enabled, and the plan so far. It does not send screenshots, files or other windows.";
+    const SENT: &str = "Each time the planner needs a reply (once per instruction and again after steps while a task runs) Howl sends your instruction and the controls table of the window you are working in: the window title, each control's role, name, current value and whether it is enabled, and the plan so far. It does not send screenshots, files or other windows.";
     match settings {
         ModelSettings::Off => "No model is on. Nothing is sent anywhere.".into(),
         ModelSettings::Local { url, .. } => format!(

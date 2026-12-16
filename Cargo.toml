@@ -2,15 +2,19 @@
 resolver = "3"
 
 [package]
-name = "zipline"
+name = "howlpc"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-default-run = "zipline"
+default-run = "howl"
 publish = false
 
 [[bin]]
-name = "zipline-tray"
+name = "howl"
+path = "src/main.rs"
+
+[[bin]]
+name = "howl-tray"
 path = "src/tray/main.rs"
 
 [dependencies]

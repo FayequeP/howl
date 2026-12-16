@@ -1,6 +1,5 @@
 use crate::guide::{self, GuideFollowUp, Guided};
-use std::time::Duration;
-use zipline::{
+use howlpc::{
     actions::{
         contract::{ActionError, Operation, Route},
         gesture::{Gesture, GestureWords, MenuSource},
@@ -21,6 +20,7 @@ use zipline::{
     uia::contract::{Bounds, ElementRef, Role, Snapshot},
     verification::{EventVerifier, contract::Verification},
 };
+use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingClarification {
@@ -90,7 +90,7 @@ impl StepResult {
     }
 }
 
-/// What Zipline is about to do, shown to the user before the action runs.
+/// What Howl is about to do, shown to the user before the action runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Preview {
     pub text: String,
@@ -778,7 +778,7 @@ fn action_result(
     let operation = report.operation.unwrap_or(Operation::Invoke);
     let shown_name = brief(&target.name, NAME_LIMIT);
     let message = match report.outcome {
-        StepOutcome::Blocked => "Blocked: Zipline never runs administrator actions.".to_string(),
+        StepOutcome::Blocked => "Blocked: Howl never runs administrator actions.".to_string(),
         StepOutcome::NeedsConfirmation(_) => match &report.gesture {
             Some(gesture) => format!(
                 "{}: confirm \"{shown_name}\" to run.",
@@ -879,8 +879,7 @@ mod gesture_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::RefCell, rc::Rc};
-    use zipline::{
+    use howlpc::{
         actions::{
             FixtureExecutor,
             contract::{Action, ActionError, ActionExecutor, Receipt},
@@ -891,6 +890,7 @@ mod tests {
             contract::{Element, ElementRef, Role, TreeQuality, UiEvents, UiReader},
         },
     };
+    use std::{cell::RefCell, rc::Rc};
 
     const SAVE_BOUNDS: Bounds = Bounds {
         left: 40,
@@ -965,7 +965,7 @@ mod tests {
     impl UiEvents for Silent {
         fn discard_pending(&mut self) {}
 
-        fn next_event(&mut self, _timeout: Duration) -> Option<zipline::uia::contract::UiEvent> {
+        fn next_event(&mut self, _timeout: Duration) -> Option<howlpc::uia::contract::UiEvent> {
             None
         }
     }
@@ -1114,7 +1114,7 @@ mod tests {
         assert_eq!(blocked.outcome, StepOutcome::Blocked);
         assert_eq!(
             blocked.message,
-            "Blocked: Zipline never runs administrator actions."
+            "Blocked: Howl never runs administrator actions."
         );
         assert_eq!(seen, []);
     }
@@ -1526,7 +1526,7 @@ mod tests {
     struct CleanUpWindow {
         in_dialog: bool,
         opening: bool,
-        pending: Vec<zipline::uia::contract::UiEvent>,
+        pending: Vec<howlpc::uia::contract::UiEvent>,
         calls: Vec<String>,
     }
 
@@ -1571,7 +1571,7 @@ mod tests {
             self.pending.clear();
         }
 
-        fn next_event(&mut self, _timeout: Duration) -> Option<zipline::uia::contract::UiEvent> {
+        fn next_event(&mut self, _timeout: Duration) -> Option<howlpc::uia::contract::UiEvent> {
             self.pending.pop()
         }
     }
@@ -1586,9 +1586,9 @@ mod tests {
                 .ok_or(ActionError::StaleTarget)?;
             self.calls.push(format!("execute {}", element.name));
             self.opening = !self.in_dialog && element.name == "Clean up";
-            let expected = zipline::uia::contract::UiEvent {
+            let expected = howlpc::uia::contract::UiEvent {
                 source: action.target,
-                kind: zipline::uia::contract::ChangeKind::Invoked,
+                kind: howlpc::uia::contract::ChangeKind::Invoked,
             };
             self.pending.push(expected);
             Ok(Receipt { expected })
@@ -1692,7 +1692,7 @@ mod tests {
             scope: &mut through_core,
             safety: &FixedPolicy,
             verifier: &mut EventVerifier,
-            operator: &mut zipline::core::contract::NoOperator,
+            operator: &mut howlpc::core::contract::NoOperator,
             settings: tray_settings(Duration::from_millis(200)),
         }
         .run(Step::command("click Clean up", &resolver));

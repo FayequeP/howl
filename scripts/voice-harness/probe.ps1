@@ -1,4 +1,4 @@
-# Reports whether sound played on this machine reaches Zipline's microphone.
+# Reports whether sound played on this machine reaches Howl's microphone.
 # It recognizes no speech: "available" only means run.ps1 can be expected to capture audio.
 param([string]$ReportPath = "$PSScriptRoot/../../target/voice-probe.json")
 
@@ -10,7 +10,7 @@ $cache = [IO.Directory]::CreateDirectory("$repo/target/voice-assets").FullName
 $report = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ReportPath)
 if (Test-Path -LiteralPath $report) { Remove-Item -LiteralPath $report }
 
-$previousProbe = $env:ZIPLINE_VOICE_PROBE
+$previousProbe = $env:HOWLPC_VOICE_PROBE
 Push-Location -LiteralPath $repo
 try {
     & "$PSScriptRoot/install-cable.ps1" -AllowUnavailable
@@ -35,7 +35,7 @@ try {
         if ((Get-AudioDevice -Recording).ID -ne $cable.Mic.ID -or (Get-AudioDevice -Playback).ID -ne $cable.Speaker.ID) {
             throw 'Windows did not select VB-CABLE as the default capture and playback endpoints.'
         }
-        $env:ZIPLINE_VOICE_PROBE = $report
+        $env:HOWLPC_VOICE_PROBE = $report
         & cargo @test default_microphone_hears_default_playback -- --ignored --nocapture
         if ($LASTEXITCODE -ne 0) { throw "The capture probe exited with code $LASTEXITCODE" }
     } finally {
@@ -46,6 +46,6 @@ try {
         }
     }
 } finally {
-    [Environment]::SetEnvironmentVariable('ZIPLINE_VOICE_PROBE', $previousProbe, 'Process')
+    [Environment]::SetEnvironmentVariable('HOWLPC_VOICE_PROBE', $previousProbe, 'Process')
     Pop-Location
 }

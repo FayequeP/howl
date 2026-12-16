@@ -1,7 +1,7 @@
 # Windows OCR adapter
 
-This is an adapter only. Nothing in Zipline detects a changed region or falls
-back to OCR by itself: the only caller is the manual `zipline ocr <x> <y> <w> <h>`
+This is an adapter only. Nothing in Howl detects a changed region or falls
+back to OCR by itself: the only caller is the manual `howl ocr <x> <y> <w> <h>`
 subcommand. The live test below is `#[ignore]` and runs in no CI job.
 
 On Windows, instantiate `WindowsOcr` and call `OcrReader::read_region` with
@@ -28,7 +28,7 @@ physical-pixel rectangle containing it. With the text visible and unobscured,
 run this in PowerShell:
 
 ```powershell
-$env:ZIPLINE_OCR_REGION = '100,100,500,150' # Replace with the actual x,y,width,height.
-$env:ZIPLINE_OCR_EXPECT = 'Read this screen'
+$env:HOWLPC_OCR_REGION = '100,100,500,150' # Replace with the actual x,y,width,height.
+$env:HOWLPC_OCR_EXPECT = 'Read this screen'
 cargo test --locked captures_live_desktop_text_in_the_requested_region -- --ignored --nocapture
 ```
