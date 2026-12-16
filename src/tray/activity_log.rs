@@ -285,6 +285,7 @@ fn outcome_text(outcome: StepOutcome) -> &'static str {
         StepOutcome::Completed(Verification::Verified) => "done",
         StepOutcome::Completed(Verification::Unknown) => "sent, no change confirmed",
         StepOutcome::Stopped => "stopped before acting",
+        StepOutcome::Shown => "shown, nothing was run",
     }
 }
 

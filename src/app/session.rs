@@ -942,7 +942,10 @@ impl AppSession {
                 self.show_result(WolfState::Error, &format!("Action failed: {error:?}"));
                 return StepReport::ActionFailed(error);
             }
-            StepOutcome::Stopped | StepOutcome::Unmatched | StepOutcome::Ambiguous => {
+            StepOutcome::Stopped
+            | StepOutcome::Unmatched
+            | StepOutcome::Ambiguous
+            | StepOutcome::Shown => {
                 return StepReport::Blocked;
             }
         };

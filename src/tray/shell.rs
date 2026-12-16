@@ -881,6 +881,7 @@ fn action_result(
             None => format!("Confirm \"{shown_name}\" to run."),
         },
         StepOutcome::Stopped => format!("Stopped before acting on \"{shown_name}\"."),
+        StepOutcome::Shown => format!("Here is \"{shown_name}\"."),
         StepOutcome::ActionFailed(_) => format!("Could not act on \"{shown_name}\"."),
         StepOutcome::Completed(Verification::Verified) => match &report.gesture {
             Some(gesture) => gesture.done(&shown_name),

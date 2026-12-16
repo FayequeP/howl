@@ -22,12 +22,13 @@ pub fn art_path(exe: &Path, name: &str) -> Option<PathBuf> {
 
 /// The wolf for how a request ended. An unverified "Sent to ..." result, a request
 /// that needs more input and one that never acted keep the idle wolf, so only an
-/// observed change shows Done.
+/// observed change shows Done. A guide answer keeps pointing at what it outlined.
 pub fn finished(outcome: Option<StepOutcome>) -> WolfState {
     match outcome {
         Some(StepOutcome::Completed(Verification::Verified)) => WolfState::Done,
         Some(StepOutcome::Blocked | StepOutcome::Stopped) => WolfState::Stopped,
         Some(StepOutcome::ActionFailed(_)) => WolfState::Error,
+        Some(StepOutcome::Shown) => WolfState::Targeting,
         Some(
             StepOutcome::Completed(Verification::Unknown)
             | StepOutcome::NeedsConfirmation(_)
@@ -145,6 +146,7 @@ mod tests {
             ),
             (Some(StepOutcome::Unmatched), WolfState::Idle),
             (Some(StepOutcome::Ambiguous), WolfState::Idle),
+            (Some(StepOutcome::Shown), WolfState::Targeting),
             (
                 Some(StepOutcome::NeedsConfirmation(Impact::Delete)),
                 WolfState::Idle,

@@ -23,6 +23,8 @@ pub enum StepOutcome {
     Completed(Verification),
     /// The user stopped the command before this step ran.
     Stopped,
+    /// A guide answer outlined a control and ran nothing.
+    Shown,
 }
 
 pub struct Engine<'a> {

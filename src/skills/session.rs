@@ -627,7 +627,7 @@ impl ReplayHost for LoopHost<'_> {
             StepOutcome::NeedsConfirmation(_) => Err("it was not approved".into()),
             StepOutcome::Blocked => Err("Howl never runs administrator actions".into()),
             StepOutcome::ActionFailed(error) => Err(format!("the action failed ({error:?})")),
-            StepOutcome::Unmatched | StepOutcome::Ambiguous => {
+            StepOutcome::Unmatched | StepOutcome::Ambiguous | StepOutcome::Shown => {
                 Err("the control changed before it could run".into())
             }
         }

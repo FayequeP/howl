@@ -90,7 +90,9 @@ impl Engine<'_> {
                 // The engine outlines nothing, so `Stopped` cannot come back from it.
                 StepOutcome::Blocked | StepOutcome::Stopped => SkillStop::Blocked,
                 StepOutcome::ActionFailed(error) => SkillStop::ActionFailed(error),
-                StepOutcome::Unmatched | StepOutcome::Ambiguous => SkillStop::Unresolved,
+                StepOutcome::Unmatched | StepOutcome::Ambiguous | StepOutcome::Shown => {
+                    SkillStop::Unresolved
+                }
             };
             return stop(reason);
         }
