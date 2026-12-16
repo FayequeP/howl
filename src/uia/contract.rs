@@ -87,6 +87,12 @@ pub trait UiReader {
         false
     }
 
+    /// UI Automation's `IsPassword` for the control with keyboard focus: `None` when
+    /// it cannot be read, which every check treats as a possible password field.
+    fn focus_is_password(&mut self) -> Option<bool> {
+        None
+    }
+
     /// What names this control and no other while it exists, such as UI Automation's
     /// runtime id, for an element of the latest snapshot. `None` when the reader has no
     /// such identity or cannot read it.

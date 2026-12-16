@@ -50,6 +50,8 @@ UninstallDisplayIcon={app}\{#AppIcon}
 UninstallDisplayName={#AppName}
 OutputDir=..\target\installer
 OutputBaseFilename={#ProductId}-{#AppVersion}-windows-x64-setup
+Compression=lzma2/ultra64
+SolidCompression=yes
 
 [Tasks]
 Name: autostart; Description: "Start {#AppName} with Windows"

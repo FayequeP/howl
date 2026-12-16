@@ -25,7 +25,7 @@ use crate::{
     overlay::contract::WolfState,
     safety::{
         contract::{Impact, Proposal, SafetyGate},
-        secret_field::check_secret_field,
+        secret_field::{PASSWORD_REFUSAL, check_secret_field},
     },
     uia::contract::{Snapshot, TreeQuality},
     verification::{EventVerifier, contract::Verification},
@@ -442,7 +442,8 @@ pub trait ReplayUi {
     fn progress(&mut self, text: &str);
     /// Outline a control action for a second before it runs. `false` stops the replay.
     fn outline(&mut self, planned: &Planned<'_>) -> bool;
-    /// Show a key press or app launch for a second before it runs. `false` stops.
+    /// Show a key press, app launch or window switch for a second before it runs, waiting
+    /// while the task is paused. `false` stops.
     fn announce_action(&mut self, text: &str) -> bool;
     /// Ask about one risky step; `true` only on an explicit yes. Never remembered.
     fn ask(&mut self, request: &Confirmation) -> bool;
@@ -626,6 +627,7 @@ impl ReplayHost for LoopHost<'_> {
             StepOutcome::NeedsConfirmation(_) if self.ui.stopped() => Err(STOPPED.into()),
             StepOutcome::NeedsConfirmation(_) => Err("it was not approved".into()),
             StepOutcome::Blocked => Err("Howl never runs administrator actions".into()),
+            StepOutcome::PasswordField => Err(PASSWORD_REFUSAL.into()),
             StepOutcome::ActionFailed(error) => Err(format!("the action failed ({error:?})")),
             StepOutcome::Unmatched | StepOutcome::Ambiguous => {
                 Err("the control changed before it could run".into())
@@ -650,7 +652,14 @@ impl ReplayHost for LoopHost<'_> {
                 }
             }
             DesktopOperation::SwitchTo(view) => {
-                DesktopAction::SwitchTo(WindowSelector::Window(self.find_window(view)?))
+                let target = self.find_window(view)?;
+                if !self
+                    .ui
+                    .announce_action(&format!("Switching to {}", window_name(view)))
+                {
+                    return Err(STOPPED.into());
+                }
+                DesktopAction::SwitchTo(WindowSelector::Window(target))
             }
             DesktopOperation::Press { window, chord } => {
                 let parsed: Chord = chord.parse().map_err(|error| {
@@ -698,6 +707,14 @@ impl ReplayHost for LoopHost<'_> {
     fn announce(&mut self, message: &str) {
         self.ui.progress(message);
     }
+}
+
+/// How the preview names a window: its title, or its program when it has none.
+fn window_name(view: &WindowView) -> &str {
+    [view.title.trim(), view.process.trim()]
+        .into_iter()
+        .find(|name| !name.is_empty())
+        .unwrap_or("the task's window")
 }
 
 fn query(window: &WindowMatch<String>) -> WindowQuery {

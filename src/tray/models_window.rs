@@ -10,6 +10,7 @@ use howlpc::{
     llm::{
         LocalModelError, LocalSettings, ModelSpec,
         catalog::{GIB, MIB, RUNTIME_BYTES},
+        install::OnDisk,
     },
 };
 
@@ -209,9 +210,12 @@ pub fn check(form: &Form, credentials: &CredentialStore) -> Result<Next, String>
     }
     if let Some(provider) = form.provider.key_provider()
         && form.key.trim().is_empty()
-        && !models::has_api_key(credentials, provider, &form.base_url()).unwrap_or(false)
     {
-        return Err("Paste your API key, then press Switch on.".into());
+        match models::has_api_key(credentials, provider, &form.base_url()) {
+            Ok(true) => {}
+            Ok(false) => return Err("Paste your API key, then press Switch on.".into()),
+            Err(failure) => return Err(failure.message().into()),
+        }
     }
     Ok(Next::Notice(models::privacy_notice(&settings)))
 }
@@ -258,11 +262,12 @@ pub fn apply(
     commit(form, &next, accepted, file, credentials)
 }
 
-/// Forget the key saved for the form's provider.
+/// Forget the key saved for the form's provider and the address it shows.
 pub fn forget_key(form: &Form, credentials: &CredentialStore) -> String {
     match form.provider.key_provider() {
-        Some(provider) => match models::forget_api_key(credentials, provider) {
-            Ok(()) => "The saved key is forgotten.".into(),
+        Some(provider) => match models::forget_api_key(credentials, provider, &form.base_url()) {
+            Ok(true) => "The saved key is forgotten.".into(),
+            Ok(false) => "No key is saved for this service, so nothing was forgotten.".into(),
             Err(failure) => failure.message().into(),
         },
         None => String::new(),
@@ -305,13 +310,6 @@ pub fn model_line(spec: &ModelSpec) -> String {
         gigabytes(spec.bytes),
         gigabytes(spec.min_available)
     )
-}
-
-/// What is on disk for the local model.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OnDisk {
-    pub runtime: bool,
-    pub model: bool,
 }
 
 /// Bytes still to download for `spec`.
@@ -512,6 +510,58 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(windows))]
+    fn forget_removes_only_the_key_saved_for_the_address_in_the_form() {
+        let credentials = CredentialStore::default();
+        let saved = key_form();
+        models::save_api_key(
+            &credentials,
+            KeyProvider::OpenAiCompatible,
+            &saved.base_url(),
+            "sk-test",
+        )
+        .unwrap();
+        let has_key = |form: &Form| {
+            models::has_api_key(
+                &credentials,
+                KeyProvider::OpenAiCompatible,
+                &form.base_url(),
+            )
+            .unwrap()
+        };
+
+        let mut other = key_form();
+        other.address = "https://models.example.com/v1".into();
+        assert_eq!(
+            forget_key(&other, &credentials),
+            "No key is saved for this service, so nothing was forgotten."
+        );
+        assert!(has_key(&saved), "the first service keeps its key");
+
+        assert_eq!(
+            forget_key(&saved, &credentials),
+            "The saved key is forgotten."
+        );
+        assert!(!has_key(&saved));
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn a_key_that_cannot_be_read_is_a_storage_error_and_nothing_is_switched_on() {
+        let file = settings_file("unreadable");
+        let credentials = CredentialStore::unreadable();
+        let storage = ModelFailure::CredentialStore.message();
+        let form = key_form();
+        assert_eq!(
+            apply(&form, &file, &credentials, |_| panic!("no notice")),
+            Err(storage.into())
+        );
+        assert_eq!(file.load(), Ok(ModelSettings::Off));
+        assert_eq!(form.key_status(&credentials), storage);
+        assert_eq!(forget_key(&form, &credentials), storage);
+    }
+
+    #[test]
     fn the_window_fits_a_1366x768_screen_at_125_percent_with_its_buttons_on_screen() {
         let at_125 = |value: i32| (value * 120 + 48) / 96;
         // A tool window's caption and fixed frame at 125% stay under 40 px.
@@ -599,11 +649,7 @@ mod ui {
     use super::*;
     use howlpc::{
         brain::ChatGptSignIn,
-        llm::{
-            LocalInstall, LocalSettingsFile,
-            catalog::{CATALOG, RUNTIME_FILES},
-            memory::system_memory,
-        },
+        llm::{LocalInstall, LocalSettingsFile, catalog::CATALOG, memory::system_memory},
     };
     use std::{
         cell::RefCell,
@@ -660,7 +706,8 @@ mod ui {
     /// A question box to show once the window's state is released.
     enum Modal {
         Notice(Next),
-        Download(String, &'static ModelSpec),
+        /// The question, the model, and what was on disk when it was asked.
+        Download(String, &'static ModelSpec, OnDisk),
     }
 
     impl Modal {
@@ -671,7 +718,7 @@ mod ui {
                     w!("Howl · What is sent"),
                 ),
                 Modal::Notice(Next::SwitchOff) => return true,
-                Modal::Download(question, _) => {
+                Modal::Download(question, ..) => {
                     (question.clone(), w!("Howl · Download the local model"))
                 }
             };
@@ -742,13 +789,7 @@ mod ui {
 
     fn on_disk(spec: &ModelSpec) -> OnDisk {
         match install() {
-            Some(install) => OnDisk {
-                runtime: RUNTIME_FILES
-                    .iter()
-                    .all(|name| install.runtime_dir().join(name).is_file()),
-                model: std::fs::metadata(install.model_path(spec))
-                    .is_ok_and(|meta| meta.is_file() && meta.len() == spec.bytes),
-            },
+            Some(install) => install.on_disk(spec),
             None => OnDisk {
                 runtime: false,
                 model: false,
@@ -1328,8 +1369,9 @@ mod ui {
                 );
                 return None;
             }
-            match download_question(spec, on_disk(spec)) {
-                Some(question) => Some(Modal::Download(question, spec)),
+            let seen = on_disk(spec);
+            match download_question(spec, seen) {
+                Some(question) => Some(Modal::Download(question, spec, seen)),
                 None => {
                     self.show_local();
                     None
@@ -1337,7 +1379,7 @@ mod ui {
             }
         }
 
-        fn start_download(&mut self, spec: &'static ModelSpec) {
+        fn start_download(&mut self, spec: &'static ModelSpec, approved: OnDisk) {
             let Some(install) = install() else {
                 return;
             };
@@ -1346,7 +1388,7 @@ mod ui {
             self.set(self.local_status, "Starting the download...");
             thread::spawn(move || {
                 let result = install
-                    .download(spec, |progress| {
+                    .download(spec, approved, |progress| {
                         post(Event::Progress(format!(
                             "{}% · {}",
                             progress.percent, progress.detail
@@ -1362,7 +1404,7 @@ mod ui {
         fn answered(&mut self, modal: Modal, yes: bool) {
             match modal {
                 Modal::Notice(next) => self.finish_apply(&next, yes),
-                Modal::Download(_, spec) if yes => self.start_download(spec),
+                Modal::Download(_, spec, approved) if yes => self.start_download(spec, approved),
                 Modal::Download(..) => {}
             }
         }

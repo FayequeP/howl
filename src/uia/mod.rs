@@ -24,6 +24,22 @@ pub(crate) fn shown_value(
     }
 }
 
+/// Whether the control with keyboard focus is a password field, as far as a click in the
+/// bound window may trust it. UI Automation's focus is the whole desktop's, so it counts
+/// only while that window is in front and the focused control belongs to its process,
+/// as for a menu's paste; otherwise it is unknown.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn focus_in_window(
+    in_front: bool,
+    focus_process: Option<u32>,
+    window_process: Option<u32>,
+    is_password: impl FnOnce() -> Option<bool>,
+) -> Option<bool> {
+    (in_front && focus_process.is_some() && focus_process == window_process)
+        .then(is_password)
+        .flatten()
+}
+
 #[derive(Clone)]
 pub struct FixtureEventSink(Rc<RefCell<VecDeque<UiEvent>>>);
 
@@ -91,7 +107,7 @@ impl UiEvents for FixtureUi {
 
 #[cfg(test)]
 mod tests {
-    use super::shown_value;
+    use super::{focus_in_window, shown_value};
     use std::cell::Cell;
 
     #[test]
@@ -117,6 +133,24 @@ mod tests {
             shown_value(Some(false), || None),
             None,
             "a failed read is not an empty field"
+        );
+    }
+
+    #[test]
+    fn focus_outside_the_bound_window_is_unknown_not_a_plain_field() {
+        let plain = || Some(false);
+        // Another window is in front, such as Howl's own command box.
+        assert_eq!(focus_in_window(false, Some(7), Some(7), plain), None);
+        // The focused control belongs to another process.
+        assert_eq!(focus_in_window(true, Some(9), Some(7), plain), None);
+        // Either process cannot be read.
+        assert_eq!(focus_in_window(true, None, Some(7), plain), None);
+        assert_eq!(focus_in_window(true, None, None, plain), None);
+        // The bound window is in front and owns the focus.
+        assert_eq!(focus_in_window(true, Some(7), Some(7), plain), Some(false));
+        assert_eq!(
+            focus_in_window(true, Some(7), Some(7), || Some(true)),
+            Some(true)
         );
     }
 }

@@ -1069,3 +1069,69 @@ fn a_reference_from_before_the_menu_opened_does_not_read_while_it_is_open() {
     assert_eq!(executor.is_password(Field::Control(notes)), None);
     assert_eq!(executor.is_password(Field::MenuControl), Some(false));
 }
+
+#[test]
+fn a_left_or_double_click_on_paste_is_refused_while_the_focus_is_or_may_be_a_password_field() {
+    let window = snapshot(&[("Paste", Role::Button), ("Copy", Role::Button)]);
+    let paste = find(&window, "Paste");
+    for click in [Click::Left, Click::Double] {
+        for field in [
+            "password",
+            "unreadable",
+            "becomes a password after the outline",
+        ] {
+            let mut executor = FixtureGestures::new(window.clone(), Vec::new());
+            match field {
+                "password" => executor.password_fields = vec![Field::Focused],
+                "unreadable" => executor.unreadable_fields = vec![Field::Focused],
+                _ => executor.password_after_reads = Some((1, Field::Focused)),
+            }
+            let run = run_with(
+                &mut executor,
+                &window,
+                &Gesture::Click {
+                    target: paste,
+                    click,
+                },
+                true,
+            );
+            assert_eq!(
+                run.result,
+                Err(GestureStop::PasswordField(PasswordRefused)),
+                "{click:?}, {field}"
+            );
+            assert!(
+                executor.log.is_empty(),
+                "{click:?}, {field}: nothing clicked"
+            );
+        }
+
+        // A plain focused field takes the paste, and a button that puts no text in is
+        // never checked.
+        let mut executor = FixtureGestures::new(window.clone(), Vec::new());
+        let run = run_with(
+            &mut executor,
+            &window,
+            &Gesture::Click {
+                target: paste,
+                click,
+            },
+            true,
+        );
+        assert!(run.result.is_ok(), "{click:?}");
+        assert_eq!(executor.password_reads, [Field::Focused, Field::Focused]);
+        let mut executor = FixtureGestures::new(window.clone(), Vec::new());
+        executor.password_fields = vec![Field::Focused];
+        let run = run_with(
+            &mut executor,
+            &window,
+            &Gesture::Click {
+                target: find(&window, "Copy"),
+                click,
+            },
+            true,
+        );
+        assert!(run.result.is_ok(), "{click:?}");
+        assert!(executor.password_reads.is_empty());
+    }
+}
