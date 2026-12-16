@@ -1074,8 +1074,8 @@ impl App {
     fn answer_step(&mut self, ask: planner::Ask) {
         self.voice_hint_detail = Some("Waiting for your answer".into());
         self.render_voice_status();
-        let yes = unsafe { planner::ask_box(self.command, &ask.question) };
-        ask.answer(yes);
+        let answer = unsafe { safety::confirm_timed(self.command, &ask.question, CONFIRM_TIMEOUT) };
+        ask.answer(answer == Answer::Approved);
     }
 
     fn schedule_hide(&mut self, seconds: u64) {
