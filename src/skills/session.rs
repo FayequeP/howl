@@ -117,8 +117,10 @@ const INSTRUCTION_WORDS: [&str; 64] = [
     "create", "new", "what", "list", "show", "stop", "apply", "continue", "next", "back",
 ];
 
-/// Why `name` cannot be a saved task's name, when it cannot: a bare name replays the
-/// task, so it must not read as an instruction or a single button word.
+/// What to change about `name` before it can be a saved task's name, and why, when it
+/// cannot be one: a bare name replays the task, so it must not read as an instruction or a
+/// single button word. What to do comes first, so a long name never pushes it out of the
+/// tray's one-line label.
 pub fn name_problem(name: &str) -> Option<String> {
     let words: Vec<String> = name
         .split(|c: char| !c.is_alphanumeric())
@@ -128,12 +130,12 @@ pub fn name_problem(name: &str) -> Option<String> {
     let first = words.first()?;
     if INSTRUCTION_WORDS.contains(&first.as_str()) {
         return Some(format!(
-            "\"{name}\" starts like an instruction (\"{first}\"), so saying it would replay the task instead of acting in the window"
+            "use two or more words, not starting with \"{first}\" (an instruction)"
         ));
     }
     if words.len() < 2 {
         return Some(format!(
-            "\"{name}\" is one word and could be a button's name"
+            "use two or more words, as \"{name}\" could be a button's name"
         ));
     }
     None
@@ -340,9 +342,7 @@ const PLANNER_NOT_SAVED: &str = "planner tasks can't be saved yet";
 pub fn save(store: &mut dyn TaskStore, journal: &mut Journal, name: &str) -> SkillReply {
     let name = unquote(name);
     if let Some(problem) = name_problem(&name) {
-        return SkillReply::error(format!(
-            "Nothing saved: {problem}. Pick a name of two or more words, such as \"weekly report\"."
-        ));
+        return SkillReply::error(format!("Nothing saved: {problem}."));
     }
     let withheld = journal.withheld.clone();
     let recording = match record_task(&name, &journal.entries, &[]) {
