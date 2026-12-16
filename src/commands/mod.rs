@@ -499,6 +499,10 @@ pub(crate) fn named_impact(name: &str) -> Impact {
                 "get rid of",
                 "replace the file",
                 "replace the files",
+                "don t save",
+                "dont save",
+                "do not save",
+                "without saving",
             ],
         ),
         (

@@ -1381,14 +1381,25 @@ impl App {
                 AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
                 AppendMenuW(menu, MF_STRING, EXIT, w!("Quit Zipline"))?;
                 let _ = SetForegroundWindow(self.command);
-                let selection = TrackPopupMenu(
+                // While the Stop bar shows, the menu opens above or beside it, never over
+                // Continue and Stop.
+                let bar = self.safety.bar_rect().map(|rect| TPMPARAMS {
+                    cbSize: size_of::<TPMPARAMS>() as u32,
+                    rcExclude: rect,
+                });
+                let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON;
+                let selection = TrackPopupMenuEx(
                     menu,
-                    TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                    if bar.is_some() {
+                        flags | TPM_VERTICAL
+                    } else {
+                        flags
+                    }
+                    .0,
                     at.x,
                     at.y,
-                    None,
                     self.command,
-                    None,
+                    bar.as_ref().map(|params| params as *const TPMPARAMS),
                 );
                 let _ = PostMessageW(Some(self.command), WM_NULL, WPARAM(0), LPARAM(0));
                 Ok(selection.0 as usize)
