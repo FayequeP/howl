@@ -777,7 +777,6 @@ fn menus_choose_only_the_named_item_and_ask_before_delete() {
 #[test]
 #[ignore = "requires an interactive Windows desktop"]
 fn combo_boxes_select_the_named_entry() {
-    unsafe { std::env::set_var("ZIPLINE_TRACE_HIT", "1") };
     let mut fixture = GestureFixture::launch();
     let (result, _) = fixture.run(
         |s| Gesture::Choose {
@@ -787,7 +786,6 @@ fn combo_boxes_select_the_named_entry() {
         true,
         &|| false,
     );
-    unsafe { std::env::remove_var("ZIPLINE_TRACE_HIT") };
     let report = result.unwrap();
     assert_eq!(
         report.method,
