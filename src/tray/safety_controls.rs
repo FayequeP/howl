@@ -36,6 +36,9 @@ pub const TOUCH_DISTANCE: i32 = 16;
 /// After Zipline's own action is dispatched, untagged injected input that arrives this
 /// soon is still that action's side effect, not the user's.
 pub const DISPATCH_SETTLE: Duration = Duration::from_millis(250);
+/// A dispatch whose step never reports its end stops covering injected input after this
+/// long, so a caller that shows actions without ending steps cannot widen the window.
+pub const DISPATCH_LIMIT: Duration = Duration::from_secs(2);
 /// The Stop bar's text while a command is paused, and the overlay label's.
 pub const PAUSED_TEXT: &str = "Paused: you used the mouse or keyboard.";
 pub const PAUSED_HINT: &str = "Paused. Continue or Stop?";
@@ -135,7 +138,7 @@ impl PauseLatch {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Dispatch {
-    Running,
+    Running(Instant),
     Ended(Instant),
 }
 
@@ -148,14 +151,14 @@ enum Dispatch {
 pub struct DispatchWindow(Mutex<Option<Dispatch>>);
 
 impl DispatchWindow {
-    pub fn begin(&self) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(Dispatch::Running);
+    pub fn begin(&self, at: Instant) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(Dispatch::Running(at));
     }
 
     pub fn end(&self, at: Instant) {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if *state == Some(Dispatch::Running) {
-            *state = Some(Dispatch::Ended(at));
+        if let Some(Dispatch::Running(began)) = *state {
+            *state = Some(Dispatch::Ended(at.min(began + DISPATCH_LIMIT)));
         }
     }
 
@@ -166,7 +169,7 @@ impl DispatchWindow {
 
     pub fn covers(&self, at: Instant) -> bool {
         match *self.0.lock().unwrap_or_else(PoisonError::into_inner) {
-            Some(Dispatch::Running) => true,
+            Some(Dispatch::Running(began)) => at.saturating_duration_since(began) < DISPATCH_LIMIT,
             Some(Dispatch::Ended(ended)) => at.saturating_duration_since(ended) < DISPATCH_SETTLE,
             None => false,
         }
@@ -234,6 +237,7 @@ pub struct GuardedPresenter<'a> {
 
 impl Presenter for GuardedPresenter<'_> {
     fn about_to_act(&mut self, preview: &Preview) -> bool {
+        self.controls.dispatch.end(Instant::now());
         let go = show_then_wait(
             &|| (self.show)(preview.clone()),
             self.stopped,
@@ -242,7 +246,7 @@ impl Presenter for GuardedPresenter<'_> {
             self.poll,
         );
         if go {
-            self.controls.dispatch.begin();
+            self.controls.dispatch.begin(Instant::now());
         }
         go
     }
@@ -542,9 +546,13 @@ mod tests {
         assert!(!ours(false, true, at));
         assert!(!ours(false, false, at), "hardware is the user");
         assert!(ours(true, true, at), "the action layer's tag is Zipline");
-        window.begin();
+        window.begin(at);
         // A UI Automation provider's keys and clicks for Zipline's Invoke.
-        assert!(ours(false, true, at + Duration::from_secs(3)));
+        assert!(ours(false, true, at + DISPATCH_LIMIT / 2));
+        assert!(
+            !ours(false, true, at + DISPATCH_LIMIT),
+            "a step that never ends stops covering"
+        );
         assert!(!ours(false, false, at), "hardware still is the user");
         window.end(at);
         assert!(
@@ -558,9 +566,39 @@ mod tests {
             !ours(false, true, at + Duration::from_secs(9)),
             "a step end without a dispatch opens nothing"
         );
-        window.begin();
+        window.begin(at);
         window.clear();
         assert!(!ours(false, true, at), "the command ended");
+    }
+
+    #[test]
+    fn a_caller_that_never_ends_its_steps_does_not_keep_the_window_open() {
+        let (controls, path) = controls("planner-like");
+        let outline_ended_dispatching = std::cell::Cell::new(true);
+        let stopped = || {
+            outline_ended_dispatching.set(controls.dispatch.covers(Instant::now()));
+            false
+        };
+        let mut presenter = GuardedPresenter {
+            show: &|_| {},
+            stopped: &stopped,
+            controls: &controls,
+            dwell: DISPATCH_SETTLE + DWELL,
+            poll: POLL,
+        };
+        let preview = Preview {
+            text: "Opening Notepad".into(),
+            bounds: None,
+            approved: false,
+        };
+        assert!(presenter.about_to_act(&preview));
+        assert!(controls.dispatch.covers(Instant::now()));
+        assert!(presenter.about_to_act(&preview));
+        assert!(
+            !outline_ended_dispatching.get(),
+            "the next outline closes the last dispatch"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
@@ -574,7 +612,7 @@ mod tests {
         assert!(!from_pen_or_touch(zipline::actions::SYNTHETIC_INPUT_TAG));
         assert!(!from_pen_or_touch(0x7F51_5700));
         let window = DispatchWindow::default();
-        window.begin();
+        window.begin(Instant::now());
         let injected = |extra| !from_pen_or_touch(extra);
         assert!(
             !zipline_input(false, injected(0xFF51_5780), || window
