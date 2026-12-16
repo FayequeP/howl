@@ -2512,6 +2512,8 @@ mod tray_skills {
             "saved tasks",
             "please click +",
             "right-click +",
+            "drag \"+\" to Save",
+            "drag '+' to Save",
         ] {
             let reply = save_as(name);
             assert!(!reply.done, "{name}: {}", reply.message);
