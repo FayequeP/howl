@@ -10,6 +10,7 @@ use howlpc::{
     llm::{
         LocalModelError, LocalSettings, ModelSpec,
         catalog::{GIB, MIB, RUNTIME_BYTES},
+        install::OnDisk,
     },
 };
 
@@ -307,13 +308,6 @@ pub fn model_line(spec: &ModelSpec) -> String {
     )
 }
 
-/// What is on disk for the local model.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OnDisk {
-    pub runtime: bool,
-    pub model: bool,
-}
-
 /// Bytes still to download for `spec`.
 pub fn download_bytes(spec: &ModelSpec, on_disk: OnDisk) -> u64 {
     (if on_disk.runtime { 0 } else { RUNTIME_BYTES }) + if on_disk.model { 0 } else { spec.bytes }
@@ -599,11 +593,7 @@ mod ui {
     use super::*;
     use howlpc::{
         brain::ChatGptSignIn,
-        llm::{
-            LocalInstall, LocalSettingsFile,
-            catalog::{CATALOG, RUNTIME_FILES},
-            memory::system_memory,
-        },
+        llm::{LocalInstall, LocalSettingsFile, catalog::CATALOG, memory::system_memory},
     };
     use std::{
         cell::RefCell,
@@ -660,7 +650,8 @@ mod ui {
     /// A question box to show once the window's state is released.
     enum Modal {
         Notice(Next),
-        Download(String, &'static ModelSpec),
+        /// The question, the model, and what was on disk when it was asked.
+        Download(String, &'static ModelSpec, OnDisk),
     }
 
     impl Modal {
@@ -671,7 +662,7 @@ mod ui {
                     w!("Howl · What is sent"),
                 ),
                 Modal::Notice(Next::SwitchOff) => return true,
-                Modal::Download(question, _) => {
+                Modal::Download(question, ..) => {
                     (question.clone(), w!("Howl · Download the local model"))
                 }
             };
@@ -742,13 +733,7 @@ mod ui {
 
     fn on_disk(spec: &ModelSpec) -> OnDisk {
         match install() {
-            Some(install) => OnDisk {
-                runtime: RUNTIME_FILES
-                    .iter()
-                    .all(|name| install.runtime_dir().join(name).is_file()),
-                model: std::fs::metadata(install.model_path(spec))
-                    .is_ok_and(|meta| meta.is_file() && meta.len() == spec.bytes),
-            },
+            Some(install) => install.on_disk(spec),
             None => OnDisk {
                 runtime: false,
                 model: false,
@@ -1328,8 +1313,9 @@ mod ui {
                 );
                 return None;
             }
-            match download_question(spec, on_disk(spec)) {
-                Some(question) => Some(Modal::Download(question, spec)),
+            let seen = on_disk(spec);
+            match download_question(spec, seen) {
+                Some(question) => Some(Modal::Download(question, spec, seen)),
                 None => {
                     self.show_local();
                     None
@@ -1337,7 +1323,7 @@ mod ui {
             }
         }
 
-        fn start_download(&mut self, spec: &'static ModelSpec) {
+        fn start_download(&mut self, spec: &'static ModelSpec, approved: OnDisk) {
             let Some(install) = install() else {
                 return;
             };
@@ -1346,7 +1332,7 @@ mod ui {
             self.set(self.local_status, "Starting the download...");
             thread::spawn(move || {
                 let result = install
-                    .download(spec, |progress| {
+                    .download(spec, approved, |progress| {
                         post(Event::Progress(format!(
                             "{}% · {}",
                             progress.percent, progress.detail
@@ -1362,7 +1348,7 @@ mod ui {
         fn answered(&mut self, modal: Modal, yes: bool) {
             match modal {
                 Modal::Notice(next) => self.finish_apply(&next, yes),
-                Modal::Download(_, spec) if yes => self.start_download(spec),
+                Modal::Download(_, spec, approved) if yes => self.start_download(spec, approved),
                 Modal::Download(..) => {}
             }
         }
