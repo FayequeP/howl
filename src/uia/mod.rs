@@ -6,21 +6,22 @@ pub(crate) mod native;
 #[cfg(windows)]
 pub use native::{NativeUi, NativeUiEvents};
 
-use contract::{Snapshot, TreeQuality, UiEvent, UiEvents, UiReader};
+use contract::{ElementRef, Snapshot, TreeQuality, UiEvent, UiEvents, UiReader};
 use std::{cell::RefCell, collections::VecDeque, rc::Rc, time::Duration};
 
 /// A field's value as a controls table may show it: \`read\` runs only for a field known
-/// not to be a password field. A password field, or one whose kind is unknown, shows
-/// as empty.
+/// not to be a password field. A password field shows as empty; a field whose kind is
+/// unknown, or whose read fails, is `None`, not empty.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn shown_value(
     is_password: Option<bool>,
     read: impl FnOnce() -> Option<String>,
-) -> String {
-    if is_password != Some(false) {
-        return String::new();
+) -> Option<String> {
+    match is_password {
+        Some(true) => Some(String::new()),
+        Some(false) => read(),
+        None => None,
     }
-    read().unwrap_or_default()
 }
 
 #[derive(Clone)]
@@ -67,6 +68,15 @@ impl UiReader for FixtureUi {
     fn snapshot(&mut self) -> Snapshot {
         self.snapshot.clone()
     }
+
+    /// A fixture's fields hold no text.
+    fn value(&mut self, element: ElementRef) -> Option<String> {
+        self.snapshot
+            .elements
+            .iter()
+            .any(|known| known.reference == element)
+            .then(String::new)
+    }
 }
 
 impl UiEvents for FixtureUi {
@@ -92,10 +102,21 @@ mod tests {
                 read.set(true);
                 Some("hunter2".into())
             });
-            assert_eq!(shown, "", "{is_password:?}");
+            let blank = (is_password == Some(true)).then(String::new);
+            assert_eq!(
+                shown, blank,
+                "{is_password:?}: a field of unknown kind is unreadable, not empty"
+            );
             assert!(!read.get(), "{is_password:?} read the value");
         }
-        assert_eq!(shown_value(Some(false), || Some("Notes".into())), "Notes");
-        assert_eq!(shown_value(Some(false), || None), "");
+        assert_eq!(
+            shown_value(Some(false), || Some("Notes".into())).as_deref(),
+            Some("Notes")
+        );
+        assert_eq!(
+            shown_value(Some(false), || None),
+            None,
+            "a failed read is not an empty field"
+        );
     }
 }

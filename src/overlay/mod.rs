@@ -1,10 +1,15 @@
 #[cfg(any(windows, test))]
 mod companion;
 pub mod contract;
-
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod label;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod layout;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod paint;
 #[cfg(windows)]
 mod windows;
 

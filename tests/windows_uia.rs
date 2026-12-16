@@ -2,6 +2,7 @@
 
 use howlpc::{
     actions::contract::{Action, ActionError, ActionExecutor, Operation, Route},
+    safety::{contract::Impact, typing_impact},
     uia::{
         NativeUi,
         contract::{Role, TreeQuality, UiEvents, UiReader},
@@ -240,4 +241,73 @@ fn password_fields_are_never_read_or_typed_into() {
         reader.value(field("Howl notes")).as_deref(),
         Some("typed by howl")
     );
+}
+
+const DOCUMENT_FIXTURE: &str = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$form = New-Object Windows.Forms.Form
+$form.Text = 'Howl document fixture'
+$empty = New-Object Windows.Forms.RichTextBox
+$empty.AccessibleName = 'Howl empty document'
+$empty.Dock = 'Top'
+$filled = New-Object Windows.Forms.RichTextBox
+$filled.AccessibleName = 'Howl filled document'
+$filled.Text = 'Notes to keep'
+$filled.Dock = 'Bottom'
+$form.Controls.Add($empty)
+$form.Controls.Add($filled)
+[Windows.Forms.Application]::Run($form)
+"#;
+
+#[test]
+fn typing_into_a_document_asks_only_when_it_holds_text() {
+    let _session = one_session();
+    let window = TestWindow(
+        Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-STA",
+                "-Command",
+                DOCUMENT_FIXTURE,
+            ])
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("launch a native Windows Forms document fixture"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let (mut reader, _events, _executor) = loop {
+        match NativeUi::for_process(window.0.id()) {
+            Ok(adapters) => break adapters,
+            Err(error) if Instant::now() >= deadline => {
+                panic!("fixture window is unavailable: {error}")
+            }
+            Err(_) => thread::sleep(Duration::from_millis(100)),
+        }
+    };
+    let snapshot = reader.snapshot();
+    let field = |name: &str| {
+        snapshot
+            .elements
+            .iter()
+            .find(|element| element.name == name)
+            .unwrap_or_else(|| panic!("{name} is in the tree: {snapshot:?}"))
+            .reference
+    };
+    let typed = Operation::SetValue("Hello".into());
+    let empty = field("Howl empty document");
+    let filled = field("Howl filled document");
+    assert_eq!(
+        typing_impact(&typed, &mut reader, empty),
+        Impact::Routine,
+        "{:?}",
+        reader.value(empty)
+    );
+    assert_eq!(
+        typing_impact(&typed, &mut reader, filled),
+        Impact::Delete,
+        "{:?}",
+        reader.value(filled)
+    );
+    assert!(!reader.is_save_file_name(empty));
 }

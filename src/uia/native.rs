@@ -582,6 +582,14 @@ const PROPERTIES: [UIA_PROPERTY_ID; 5] = [
     UIA_ScrollHorizontalScrollPercentPropertyId,
 ];
 
+/// The file-name box of a common file dialog: the edit with control id 1001.
+pub(crate) fn is_filename_edit(element: &IUIAutomationElement) -> bool {
+    unsafe { element.CurrentControlType() }.ok() == Some(UIA_EditControlTypeId)
+        && unsafe { element.CurrentAutomationId() }.is_ok_and(|id| id == "1001")
+        && unsafe { element.CurrentName() }
+            .is_ok_and(|name| crate::commands::same_name(&name.to_string(), "File name"))
+}
+
 impl Session {
     pub(crate) fn save_dialog_button(&self) -> Option<HWND> {
         let dialog = self.window;
@@ -1108,15 +1116,34 @@ impl UiReader for NativeUi {
 
     fn value(&mut self, element: ElementRef) -> Option<String> {
         let handle = self.shared.element(element)?;
-        let pattern =
-            unsafe { handle.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
-                .ok()?;
         let is_password = unsafe { handle.CurrentIsPassword() }
             .ok()
             .map(|password| password.as_bool());
-        Some(super::shown_value(is_password, || {
-            Some(unsafe { pattern.CurrentValue() }.ok()?.to_string())
-        }))
+        let text = super::shown_value(is_password, || unsafe {
+            match handle.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
+                Ok(pattern) => Some(pattern.CurrentValue().ok()?.to_string()),
+                Err(_) => Some(
+                    handle
+                        .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+                        .ok()?
+                        .DocumentRange()
+                        .ok()?
+                        .GetText(-1)
+                        .ok()?
+                        .to_string(),
+                ),
+            }
+        })?;
+        // A rich edit document always ends in a paragraph mark, even when empty.
+        Some(text.strip_suffix('\r').unwrap_or(&text).to_owned())
+    }
+
+    fn is_save_file_name(&mut self, element: ElementRef) -> bool {
+        self.shared.save_dialog_button().is_some()
+            && self
+                .shared
+                .element(element)
+                .is_some_and(|handle| is_filename_edit(&handle))
     }
 }
 

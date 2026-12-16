@@ -2,7 +2,10 @@ use super::{
     action::{ActId, Action, Op, StepId},
     boundary::{Control, Snapshot},
 };
-use crate::{commands::named_impact, safety::contract::Impact as ProductImpact};
+use crate::{
+    commands::{named_impact, names_only_format},
+    safety::contract::Impact as ProductImpact,
+};
 
 /// Impact classes assigned by trusted code from the action and the screen,
 /// never from the model's words.
@@ -170,6 +173,16 @@ fn by_words(text: &str) -> Impact {
     first_sensitive([by_own_words(text), by_product_words(text)])
 }
 
+/// What a window title names, as for a generic button in it. A dialog titled
+/// just "Format" is about formatting a disk, not the Format menu.
+fn by_window(window: &str) -> Impact {
+    if names_only_format(window) {
+        Impact::Delete
+    } else {
+        by_words(window)
+    }
+}
+
 fn by_own_words(text: &str) -> Impact {
     let words = words(text);
     [
@@ -249,6 +262,9 @@ fn press_impact(keys: &str, target: Option<&Control>, window: &str) -> Impact {
 /// generic button such as OK or Yes takes the impact of what its window is
 /// about, such as "Delete File" or "Confirm purchase".
 fn activation(row: &Control, window: &str) -> Impact {
+    if row.role.eq_ignore_ascii_case("button") && names_only_format(&row.name) {
+        return Impact::Delete;
+    }
     let name = by_words(&row.name);
     if name.needs_approval() {
         return name;
@@ -260,7 +276,7 @@ fn activation(row: &Control, window: &str) -> Impact {
         }
     }
     if GENERIC.contains(&words(&row.name).join(" ").as_str()) {
-        return by_words(window);
+        return by_window(window);
     }
     Impact::Routine
 }
@@ -365,7 +381,7 @@ pub fn classify(action: &Action, snapshot: &Snapshot) -> Impact {
             by_words(option),
             switch_impact(option),
             if GENERIC.contains(&words(option).join(" ").as_str()) {
-                by_words(window)
+                by_window(window)
             } else {
                 Impact::Routine
             },
@@ -663,13 +679,53 @@ mod tests {
     }
 
     #[test]
+    fn the_planner_opens_the_format_menu_without_asking_but_asks_before_formatting_a_disk() {
+        let click = act(Op::Click { control: 7 });
+        let menu = |name: &str| Control {
+            role: "other".into(),
+            ..control(name)
+        };
+        assert_eq!(
+            judge_in(&click, Some(&control("OK")), "Format"),
+            Impact::Delete,
+            "OK in a dialog titled Format formats a disk"
+        );
+        assert_eq!(
+            judge_in(&click, Some(&menu("Format")), "Untitled - Notepad"),
+            Impact::Routine
+        );
+        for name in ["Format", "Format Painter", "Format Cells..."] {
+            assert_eq!(judge(&click, Some(&menu(name))), Impact::Routine, "{name}");
+        }
+        assert_eq!(
+            judge(&click, Some(&control("Format Painter"))),
+            Impact::Routine
+        );
+        for name in [
+            "Format",
+            "Format...",
+            "Format disk",
+            "Format USB Drive (E:)",
+            "Format SD card",
+            "Format Code (E:)",
+        ] {
+            assert_eq!(
+                judge(&click, Some(&control(name))),
+                Impact::Delete,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn the_planner_is_never_less_strict_than_the_product_classifier() {
         let click = act(Op::Click { control: 7 });
         for (name, impact) in [
             ("Order", Impact::Pay),
             ("Confirm order", Impact::Pay),
             ("Reset this PC", Impact::Delete),
-            ("Format", Impact::Delete),
+            ("Format USB Drive (E:)", Impact::Delete),
+            ("Format...", Impact::Delete),
             ("Empty", Impact::Delete),
             ("Overwrite", Impact::Delete),
             ("Accept", Impact::Permissions),

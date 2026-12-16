@@ -73,12 +73,18 @@ pub trait UiReader {
         None
     }
 
-    /// The current value of an element of the latest snapshot, for a controls table.
-    /// Empty for a password field, whose value is never read, and for a field that
-    /// could not be confirmed not to be one. `None` when the reference is stale or the
-    /// element has no value.
+    /// The current value of an element of the latest snapshot. Empty for a password
+    /// field, whose value is never read. `None` when the reference is stale, the element
+    /// has no value, it cannot be confirmed not to be a password field, or the read
+    /// fails.
     fn value(&mut self, _element: ElementRef) -> Option<String> {
         None
+    }
+
+    /// True when an element of the latest snapshot is the file-name box of a standard
+    /// Save As dialog.
+    fn is_save_file_name(&mut self, _element: ElementRef) -> bool {
+        false
     }
 
     /// What names this control and no other while it exists, such as UI Automation's

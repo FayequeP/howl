@@ -933,6 +933,8 @@ mod tests {
         /// The first reads show no controls at this quality, as a browser's lazily built
         /// tree does.
         cold: Vec<TreeQuality>,
+        /// Text a control already holds, by identity; every other control is empty.
+        texts: Vec<(i32, String)>,
     }
 
     impl Window {
@@ -953,6 +955,7 @@ mod tests {
                 remove_first_after_action: false,
                 menu: None,
                 cold: Vec::new(),
+                texts: Vec::new(),
             }
         }
 
@@ -999,6 +1002,17 @@ mod tests {
                     })
                     .collect(),
             }
+        }
+
+        fn value(&mut self, element: ElementRef) -> Option<String> {
+            let (id, ..) = self.at(element)?;
+            Some(
+                self.texts
+                    .iter()
+                    .find(|(holder, _)| holder == id)
+                    .map(|(_, text)| text.clone())
+                    .unwrap_or_default(),
+            )
         }
     }
 
@@ -1305,13 +1319,9 @@ mod tests {
             ]
         );
         assert!(model.prompts[1].user.contains("7|other|Word Wrap||yes"));
-        assert_eq!(
-            rig.questions
-                .iter()
-                .map(|question| question.reason)
-                .collect::<Vec<_>>(),
-            ["This may delete something."],
-            "trusted safety still judges each step; \"Format\" reads as a delete word"
+        assert!(
+            rig.questions.is_empty(),
+            "opening the Format menu and turning on Word Wrap ask nothing"
         );
         assert_eq!(
             result.outcome,
@@ -1567,6 +1577,40 @@ mod tests {
         assert_eq!(model.prompts.len(), 1, "no further model reply");
         assert_eq!(ended.result.outcome, StepOutcome::Stopped);
         assert_eq!(ended.result.message, "Stopped. 0 steps done.");
+    }
+
+    #[test]
+    fn typing_over_a_document_that_holds_text_asks_as_delete_first() {
+        let replies: &[&[&str]] = &[
+            &[
+                r#"{"step":1,"goal":"Notepad is open"}"#,
+                r#"{"act":1,"step":1,"do":"open","app":"Notepad"}"#,
+            ],
+            &[
+                r#"{"step":2,"goal":"The list is written"}"#,
+                r#"{"act":2,"step":2,"do":"type","control":5,"text":"Milk, eggs, bread"}"#,
+                r#"{"done":"Wrote a shopping list in Notepad."}"#,
+            ],
+        ];
+        for answer in [false, true] {
+            let mut rig = Rig::new();
+            let notepad = &mut rig.desk.windows[1];
+            notepad.texts = vec![(notepad.controls[0].0, "Dear Sam,".into())];
+            rig.run(
+                &mut task("open Notepad and write a shopping list"),
+                &mut model(replies),
+                answer,
+                usize::MAX,
+            );
+            assert_eq!(rig.questions.len(), 1, "{answer}");
+            assert_eq!(rig.questions[0].reason, Impact::Delete.reason());
+            let typed = "type \"Milk, eggs, bread\" into Text editor";
+            if answer {
+                assert_eq!(rig.actions(), ["open Notepad", typed]);
+            } else {
+                assert_eq!(rig.actions(), ["open Notepad"], "the text is kept");
+            }
+        }
     }
 
     #[test]
