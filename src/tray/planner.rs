@@ -838,31 +838,61 @@ pub fn run(
 
 /// What the activity log keeps of why a task stopped on its own. It is written by Howl
 /// alone: model output and the text of a typing action may hold text Howl typed, so
-/// neither appears. A repeated action keeps its kind, step and control name.
-fn stop_note(task: &Task, stuck: &Stuck, name_of: &dyn Fn(u32) -> Option<String>) -> String {
-    match stuck {
-        Stuck::InvalidReplies(_) => {
+/// neither appears. An action is named by its kind, step and control name.
+fn stop_note(
+    task: &Task,
+    outcome: &Outcome,
+    halt: Option<&Halt>,
+    stopped: bool,
+    name_of: &dyn Fn(u32) -> Option<String>,
+) -> Option<String> {
+    let action = |act: Option<howlpc::planner::ActId>| {
+        let action = &task.queue().act(act?)?.action;
+        let target = action
+            .op
+            .control()
+            .and_then(name_of)
+            .map(|name| format!(" on \"{}\"", shell::brief(&name, 60)))
+            .unwrap_or_default();
+        Some(format!(
+            "{}{target} in step {}",
+            action.op.verb(),
+            action.step
+        ))
+    };
+    // The act being played when the task halted: the latest that ran or was refused.
+    let latest = || {
+        task.queue()
+            .acts()
+            .iter()
+            .rev()
+            .find(|act| !matches!(act.state, ActState::Queued | ActState::Dropped))
+            .map(|act| act.action.id)
+    };
+    let declined = |act| match action(act) {
+        Some(words) => format!("You declined to {words}."),
+        None => "You declined an action.".to_owned(),
+    };
+    Some(match (outcome, halt) {
+        (_, Some(Halt::Blocked(name))) => format!(
+            "Howl never runs administrator actions (\"{}\").",
+            shell::brief(name, 60)
+        ),
+        (_, Some(Halt::Password)) => secret_field::PASSWORD_REFUSAL.to_owned(),
+        (_, Some(Halt::Declined(_))) => declined(latest()),
+        (Outcome::Declined(request), None) => declined(Some(request.act)),
+        _ if stopped => return None,
+        (Outcome::Stuck(Stuck::InvalidReplies(_)), None) => {
             "The model's reply could not be used twice in a row.".to_owned()
         }
-        Stuck::Model(_) => "The model stopped with an error.".to_owned(),
-        Stuck::Repeated { act, .. } => {
-            let Some(action) = task.queue().act(*act).map(|act| &act.action) else {
-                return "The same action keeps changing nothing.".to_owned();
-            };
-            let target = action
-                .op
-                .control()
-                .and_then(name_of)
-                .map(|name| format!(" on \"{}\"", shell::brief(&name, 60)))
-                .unwrap_or_default();
-            format!(
-                "The same action keeps changing nothing: {}{target} in step {}.",
-                action.op.verb(),
-                action.step
-            )
-        }
-        stuck => stuck.to_string(),
-    }
+        (Outcome::Stuck(Stuck::Model(_)), None) => "The model stopped with an error.".to_owned(),
+        (Outcome::Stuck(Stuck::Repeated { act, .. }), None) => match action(Some(*act)) {
+            Some(words) => format!("The same action keeps changing nothing: {words}."),
+            None => "The same action keeps changing nothing.".to_owned(),
+        },
+        (Outcome::Stuck(stuck), None) => stuck.to_string(),
+        _ => return None,
+    })
 }
 
 fn ended(
@@ -886,13 +916,8 @@ fn ended(
         1 => "1 step done.".to_owned(),
         done => format!("{done} steps done."),
     };
-    let note = match (&outcome, &halt) {
-        (Outcome::Stuck(stuck), None) if !stopped => Some(format!(
-            "planner stopped: {} {progress}",
-            stop_note(task, stuck, name_of)
-        )),
-        _ => None,
-    };
+    let note = stop_note(task, &outcome, halt.as_ref(), stopped, name_of)
+        .map(|reason| format!("planner stopped: {reason} {progress}"));
     let stop = |message: String| (StepOutcome::Stopped, message, false);
     let (outcome, message, asked) = match (outcome, halt) {
         (_, Some(Halt::Blocked(name))) => (
@@ -1703,6 +1728,51 @@ mod tests {
                 assert_eq!(rig.actions(), ["open Notepad"], "the text is kept");
             }
         }
+    }
+
+    #[test]
+    fn a_declined_question_leaves_its_reason_in_the_log_without_typed_text() {
+        let replies: &[&[&str]] = &[&[
+            r#"{"step":1,"goal":"The message is sent"}"#,
+            r#"{"act":1,"step":1,"do":"click","control":3}"#,
+        ]];
+        let ended = Rig::new().run(&mut task("send it"), &mut model(replies), false, usize::MAX);
+        assert_eq!(
+            ended.note.as_deref(),
+            Some(
+                "planner stopped: You declined to click on \"Send message\" in step 1. 0 steps done."
+            )
+        );
+
+        let replies: &[&[&str]] = &[
+            &[
+                r#"{"step":1,"goal":"Notepad is open"}"#,
+                r#"{"act":1,"step":1,"do":"open","app":"Notepad"}"#,
+            ],
+            &[
+                r#"{"step":2,"goal":"The list is written"}"#,
+                r#"{"act":2,"step":2,"do":"type","control":5,"text":"secret-value"}"#,
+            ],
+        ];
+        let mut rig = Rig::new();
+        let notepad = &mut rig.desk.windows[1];
+        notepad.texts = vec![(notepad.controls[0].0, "Dear Sam,".into())];
+        let ended = rig.run(
+            &mut task("write it"),
+            &mut model(replies),
+            false,
+            usize::MAX,
+        );
+        assert!(
+            ended.result.message.contains("secret-value"),
+            "the pill shows it"
+        );
+        assert_eq!(
+            ended.note.as_deref(),
+            Some(
+                "planner stopped: You declined to type on \"Text editor\" in step 2. 1 step done."
+            )
+        );
     }
 
     #[test]
