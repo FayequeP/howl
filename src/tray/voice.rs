@@ -26,6 +26,7 @@ use crate::{
     safety_controls::{GuardedPresenter, PREVIEW_DWELL, TaskControls},
     shell::{ConfirmationDetail, PendingClarification, Presenter, Preview, StepResult},
     skills::{self, Recorder},
+    skills_confirm::SavedStepQuestion,
 };
 
 const STOP_POLL: Duration = Duration::from_millis(15);
@@ -66,6 +67,8 @@ pub(super) enum UpdateKind {
     Preview(Preview),
     /// What a saved-task replay is doing, with the wolf to show.
     Wolf(WolfState, String),
+    /// A saved-task replay asks about a risky step; the window thread answers.
+    Confirm(Box<SavedStepQuestion>),
     Finished(Box<Finished>),
 }
 
