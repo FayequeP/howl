@@ -6,6 +6,7 @@
 
 use crate::{
     shell::{NAME_LIMIT, Presenter, Preview, brief, intent},
+    skills_confirm::ask_through,
     voice::{Finished, UpdateKind},
 };
 use std::{env, fs, path::PathBuf, time::Instant};
@@ -301,36 +302,10 @@ impl ReplayUi for TrayReplay<'_> {
     }
 
     fn ask(&mut self, request: &Confirmation) -> bool {
-        (self.post)(UpdateKind::Wolf(
-            WolfState::Asking,
-            format!("Confirm step {} of \"{}\"", request.step + 1, self.task),
-        ));
-        ask_yes_no(
-            None,
-            &question(self.task, request),
-            w!("Zipline · Confirm saved task step"),
-        )
+        ask_through(self.task, request, &|question| {
+            (self.post)(UpdateKind::Confirm(question));
+        })
     }
-}
-
-fn question(task: &str, request: &Confirmation) -> String {
-    let class = match request.impact {
-        zipline::safety::contract::Impact::Send => "sends something",
-        zipline::safety::contract::Impact::Delete => "deletes something",
-        zipline::safety::contract::Impact::Pay => "pays for something",
-        zipline::safety::contract::Impact::Permissions => "changes permissions",
-        zipline::safety::contract::Impact::Install => "installs something",
-        _ => "may have an effect Zipline cannot judge",
-    };
-    let mut text = format!(
-        "Saved task \"{task}\", step {}: {}.\r\n\r\nThis step {class}. Run it now?\r\n\r\nZipline asks every time this step replays.",
-        request.step + 1,
-        request.description
-    );
-    if let Some(value) = &request.value {
-        text.push_str(&format!("\r\n\r\nIt will type: {}", brief(value, 200)));
-    }
-    text
 }
 
 /// Notes each step the tray runs in the journal, with the window it ran in, so

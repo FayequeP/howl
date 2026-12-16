@@ -10,6 +10,7 @@ use crate::{
     },
     shell::{self, ConfirmationDetail, MODES, PendingClarification},
     skills::{self as saved, MenuChoice},
+    skills_confirm::SavedStepQuestion,
     voice::{self, Finished, HoldMode, Job, Request, UpdateKind, Worker},
     wizard::{
         self, LaunchOptions, MicTestOutcome, PracticeState, VoiceDownloadState, WizardState,
@@ -971,6 +972,7 @@ impl App {
                         self.render_voice_status();
                     }
                 }
+                UpdateKind::Confirm(question) => self.confirm_saved_step(*question),
                 UpdateKind::Finished(finished) => {
                     self.finish(*finished);
                     return;
@@ -1134,6 +1136,33 @@ impl App {
             self.voice_hint_detail = Some("Continuing...".into());
             self.render_voice_status();
         }
+    }
+
+    /// Ask about a risky step of a saved-task replay with the live path's timed box, log
+    /// the answer, and hand it back to the replay. While the box is open the command is
+    /// not acting, so the click that answers it does not pause the replay.
+    fn confirm_saved_step(&mut self, question: SavedStepQuestion) {
+        if self.voice_status != Status::Working {
+            return;
+        }
+        self.wolf = Some(WolfState::Asking);
+        self.voice_hint_detail = Some(format!(
+            "Confirm step {} of \"{}\"",
+            question.request.step + 1,
+            question.task
+        ));
+        self.hint_target = None;
+        self.render_voice_status();
+        self.safety.sync(true, false, &self.controls.pause);
+        let answer =
+            unsafe { safety::confirm_timed(self.command, &question.question(), CONFIRM_TIMEOUT) };
+        self.controls
+            .log
+            .record(question.entry(answer, CONFIRM_TIMEOUT.as_secs()));
+        let _ = question.reply.send(answer);
+        self.wolf = None;
+        self.voice_hint_detail = None;
+        self.render_voice_status();
     }
 
     /// Run or delete a saved task picked from the tray menu.

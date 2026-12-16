@@ -1,0 +1,159 @@
+//! A saved-task replay asks about a risky step with the same confirmation the live path
+//! uses: the window thread shows the timed OK/Cancel box, where silence counts as no,
+//! and writes the answer to the activity log. The replay waits on the command thread
+//! for that answer.
+
+use crate::{
+    activity_log::{Answer, Entry, HIDDEN_INSTRUCTION, HIDDEN_TEXT},
+    shell::brief,
+};
+use std::{sync::mpsc, time::SystemTime};
+use zipline::{safety::contract::Impact, skills::replay::Confirmation};
+
+/// One replay step waiting for the person's answer.
+pub struct SavedStepQuestion {
+    pub task: String,
+    pub request: Confirmation,
+    pub reply: mpsc::Sender<Answer>,
+}
+
+impl SavedStepQuestion {
+    /// The text of the confirmation box.
+    pub fn question(&self) -> String {
+        let class = match self.request.impact {
+            Impact::Send => "sends something",
+            Impact::Delete => "deletes something",
+            Impact::Pay => "pays for something",
+            Impact::Permissions => "changes permissions",
+            Impact::Install => "installs something",
+            _ => "may have an effect Zipline cannot judge",
+        };
+        let mut text = format!(
+            "Saved task \"{}\", step {}: {}.\r\n\r\nThis step {class}. Press OK to run it.\r\n\r\nZipline asks every time this step replays.",
+            self.task,
+            self.request.step + 1,
+            self.request.description
+        );
+        if let Some(value) = &self.request.value {
+            text.push_str(&format!("\r\n\r\nIt will type: {}", brief(value, 200)));
+        }
+        text
+    }
+
+    /// The activity log's record of the answer. Text the step would type is never in it.
+    pub fn entry(&self, answer: Answer, limit_seconds: u64) -> Entry {
+        let description = match self.request.value.as_deref() {
+            Some(value) if !value.is_empty() && self.request.description.contains(value) => {
+                self.request.description.replace(value, HIDDEN_TEXT)
+            }
+            Some(_) => HIDDEN_INSTRUCTION.to_owned(),
+            None => self.request.description.clone(),
+        };
+        Entry {
+            at: SystemTime::now(),
+            instruction: format!(
+                "replay \"{}\", step {}: {description}",
+                self.task,
+                self.request.step + 1
+            ),
+            control: "-".into(),
+            action: format!("{:?} step", self.request.impact),
+            result: match answer {
+                Answer::Approved => "will run",
+                Answer::Declined | Answer::TimedOut => "canceled, nothing was run",
+            }
+            .into(),
+            approval: match answer {
+                Answer::Approved => "approved by you".into(),
+                Answer::Declined => "declined by you".into(),
+                Answer::TimedOut => format!("no answer in {limit_seconds} s, counted as no"),
+            },
+        }
+    }
+}
+
+/// Hand the question to the window thread through `post` and wait for the answer. Only
+/// OK clicked in time approves; a question the window thread drops counts as no.
+pub fn ask_through(
+    task: &str,
+    request: &Confirmation,
+    post: &dyn Fn(Box<SavedStepQuestion>),
+) -> bool {
+    let (reply, answer) = mpsc::channel();
+    post(Box::new(SavedStepQuestion {
+        task: task.to_owned(),
+        request: request.clone(),
+        reply,
+    }));
+    answer.recv() == Ok(Answer::Approved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::safety_controls::CONFIRM_TIMEOUT;
+
+    fn request(value: Option<&str>) -> Confirmation {
+        Confirmation {
+            step: 1,
+            description: match value {
+                Some(value) => format!("type \"{value}\" into field \"Message\""),
+                None => "press button \"Delete draft\"".into(),
+            },
+            impact: if value.is_some() {
+                Impact::Send
+            } else {
+                Impact::Delete
+            },
+            value: value.map(str::to_owned),
+        }
+    }
+
+    /// The window thread: answers each question with `answer`, keeping the log line.
+    fn answer_with(answer: Option<Answer>, request: &Confirmation) -> (bool, Option<String>) {
+        let logged = std::sync::Mutex::new(None);
+        let approved = ask_through("weekly note", request, &|question| {
+            let Some(answer) = answer else {
+                return;
+            };
+            *logged.lock().unwrap() =
+                Some(question.entry(answer, CONFIRM_TIMEOUT.as_secs()).line());
+            question.reply.send(answer).unwrap();
+        });
+        (approved, logged.into_inner().unwrap())
+    }
+
+    #[test]
+    fn silence_on_a_replay_question_counts_as_no_and_is_logged_that_way() {
+        let (approved, line) = answer_with(Some(Answer::TimedOut), &request(None));
+        assert!(!approved);
+        let line = line.unwrap();
+        assert!(line.contains("no answer in 30 s, counted as no"), "{line}");
+        assert!(line.contains("canceled, nothing was run"), "{line}");
+        assert!(
+            line.contains("replay \"weekly note\", step 2: press button \"Delete draft\""),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn only_ok_in_time_approves_a_replay_step_and_each_answer_is_logged() {
+        let (approved, line) = answer_with(Some(Answer::Approved), &request(None));
+        assert!(approved);
+        assert!(line.unwrap().contains("approved by you"));
+        let (approved, line) = answer_with(Some(Answer::Declined), &request(None));
+        assert!(!approved);
+        assert!(line.unwrap().contains("declined by you"));
+        let (approved, line) = answer_with(None, &request(None));
+        assert!(!approved, "a question nobody showed is no");
+        assert!(line.is_none());
+    }
+
+    #[test]
+    fn text_a_replay_step_would_type_stays_out_of_the_log() {
+        let (_, line) = answer_with(Some(Answer::Declined), &request(Some("hunter2-secret")));
+        let line = line.unwrap();
+        assert!(!line.contains("hunter2-secret"), "{line}");
+        assert!(line.contains(HIDDEN_TEXT), "{line}");
+    }
+}
