@@ -175,14 +175,6 @@ fn combo_shows(combo: &IUIAutomationElement, item: &str) -> bool {
         .is_some_and(|shown| same_name(&shown, item))
 }
 
-/// A control type and name, for tracing the hit test.
-fn describe(element: &IUIAutomationElement) -> String {
-    let name = unsafe { element.CurrentName() }
-        .map(|name| name.to_string())
-        .unwrap_or_default();
-    format!("{:?} {name:?}", control_type(element).map(|id| id.0))
-}
-
 /// A part with no action of its own (text, an image, a pane drawing the item): a click
 /// on it is a click on what contains it.
 fn is_passive_part(element: &IUIAutomationElement) -> bool {
@@ -280,7 +272,6 @@ impl NativeExecutor {
         let automation = &self.session.automation;
         let walker = unsafe { automation.ControlViewWalker() }.map_err(failed)?;
         let mut node = unsafe { automation.ElementFromPoint(point) }.map_err(failed)?;
-        let mut passed = Vec::new();
         for depth in 0..=MAX_PART_DEPTH {
             if unsafe { automation.CompareElements(element, &node) }
                 .map_err(failed)?
@@ -288,17 +279,10 @@ impl NativeExecutor {
             {
                 return Ok(());
             }
-            passed.push(describe(&node));
             if depth == MAX_PART_DEPTH || !is_passive_part(&node) {
                 break;
             }
             node = unsafe { walker.GetParentElement(&node) }.map_err(failed)?;
-        }
-        if std::env::var_os("ZIPLINE_TRACE_HIT").is_some() {
-            eprintln!(
-                "hit test missed {} at {point:?}: under the point {passed:?}",
-                describe(element)
-            );
         }
         Err(GestureError::Unavailable)
     }
@@ -336,30 +320,32 @@ impl NativeExecutor {
         popup: bool,
         stop: &dyn Fn() -> bool,
     ) -> Result<Observation, GestureError> {
-        let trace = |stage: &str, error: GestureError| {
-            if std::env::var_os("ZIPLINE_TRACE_HIT").is_some() {
-                eprintln!(
-                    "input click on {} refused at {stage}: {error:?}",
-                    describe(element)
-                );
-            }
-            error
-        };
-        let mut lease = ForegroundLease::acquire_for(self.session.window, LEASE_DURATION)
-            .map_err(|error| trace("lease", error.into()))?;
-        lease.restore = false;
-        let point = self.point(element).map_err(|error| trace("point", error))?;
-        self.hit(element, point, popup)
-            .map_err(|error| trace("hit", error))?;
-        let before = self.session.observe_before();
+        let (lease, before) = self.lease_and_observe(LEASE_DURATION)?;
+        let point = self.point(element)?;
+        self.hit(element, point, popup)?;
         self.play(
             &lease,
             &input::click_steps((point.x, point.y), button, clicks),
             &[],
             stop,
-        )
-        .map_err(|error| trace("play", error))?;
+        )?;
         Ok(before)
+    }
+
+    /// Bring the window forward, read it for the effect check, and only then start the
+    /// lease the input runs under, so a slow reading does not use up its time. The
+    /// window must still be in front once read.
+    fn lease_and_observe(
+        &self,
+        duration: Duration,
+    ) -> Result<(ForegroundLease, Observation), GestureError> {
+        let mut forward = ForegroundLease::acquire_for(self.session.window, duration)?;
+        forward.restore = false;
+        drop(forward);
+        let before = self.session.observe_before();
+        let mut lease = ForegroundLease::acquire_for(self.session.window, duration)?;
+        lease.restore = false;
+        Ok((lease, before))
     }
 
     /// The control with keyboard focus in this window, which is where a paste from its
@@ -502,13 +488,11 @@ impl GestureExecutor for NativeExecutor {
             return Err(GestureError::Unavailable);
         }
         let (source, target) = (self.live(from)?, self.live(to)?);
-        let mut lease = ForegroundLease::acquire_for(self.session.window, DRAG_LEASE)?;
-        lease.restore = false;
+        let (lease, before) = self.lease_and_observe(DRAG_LEASE)?;
         let start = self.point(&source)?;
         self.hit(&source, start, false)?;
         let end = self.point(&target)?;
         self.hit(&target, end, false)?;
-        let before = self.session.observe_before();
         self.play(
             &lease,
             &input::drag_steps((start.x, start.y), (end.x, end.y)),
