@@ -212,13 +212,16 @@ The system message holds these rules in short form. The user message holds:
 Instruction 1: Fill this form with name Priya Sharma and email priya@example.com
 Window: Contact us - Example Shop - Google Chrome
 Controls (id|role|name|value|enabled):
-14|edit|First name||yes
-15|edit|Last name||yes
-16|edit|Email||yes
+14|edit|First name
+15|edit|Last name
+16|edit|Email
 20|button|Send message||no
 Plan: empty
 Next ids: step 1, act 1
 ```
+
+A row leaves out an empty value and an enabled "yes", so most rows end at the
+name; a disabled control keeps both columns.
 
 Later turns add the plan with each step's state (`done (<what was seen>)`,
 `queued`, `failed: <reason>`, `unverified`, `declined`, `cancelled`), later
