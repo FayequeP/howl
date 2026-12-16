@@ -24,8 +24,6 @@ pub struct TurnInput<'a> {
     pub blocked: Option<Blocked>,
     /// The held step's last action was a key press that showed no change.
     pub retry_without_keys: bool,
-    /// Every step of the plan is done or cancelled, at least one done.
-    pub finished: bool,
 }
 
 /// The system message: the reply format and the rules, in short form. The
@@ -138,9 +136,6 @@ pub fn build(input: &TurnInput<'_>) -> Prompt {
         Some(Blocked::Empty(step)) => user.push(format!(
             "Step {step} has no action yet. Start your reply with an action for step {step}, or cancel it."
         )),
-        None if input.finished => user.push(
-            "Every step is done. If that carries out the instruction, reply with done. Add a step only for something the instruction still asks.".into(),
-        ),
         None => {}
     }
     user.push(format!(
@@ -221,7 +216,6 @@ mod tests {
             next_act: 1,
             blocked: None,
             retry_without_keys: false,
-            finished: false,
         });
         assert_eq!(
             prompt.user,
