@@ -19,6 +19,8 @@ pub enum Impact {
     Permissions,
     /// The target could not be identified, so the action cannot be judged.
     Unknown,
+    /// Typing text that is not in the user's words, which the model made up.
+    Unrequested,
 }
 
 impl Impact {
@@ -35,6 +37,7 @@ impl Impact {
             Impact::Install => "This may install or remove software.",
             Impact::Permissions => "This may change permissions or system settings.",
             Impact::Unknown => "Howl cannot tell what this control does.",
+            Impact::Unrequested => "You did not give this text; the model chose it.",
         }
     }
 }
@@ -444,9 +447,19 @@ pub fn describe(action: &Action, snapshot: &Snapshot) -> String {
 }
 
 /// The approval to ask for before `action` plays, if any. Trusted
-/// classification decides; the model's `confirm` can only add a request.
-pub fn approval_for(action: &Action, snapshot: &Snapshot) -> Option<ApprovalRequest> {
-    let impact = classify(action, snapshot);
+/// classification decides; the model's `confirm` can only add a request. Typing
+/// text that none of the user's `instructions` contains also asks.
+pub fn approval_for(
+    action: &Action,
+    snapshot: &Snapshot,
+    instructions: &[String],
+) -> Option<ApprovalRequest> {
+    let impact = match (classify(action, snapshot), &action.op) {
+        (Impact::Routine, Op::Type { text, .. }) if !given(text, instructions) => {
+            Impact::Unrequested
+        }
+        (impact, _) => impact,
+    };
     (impact.needs_approval() || action.confirm.is_some()).then(|| ApprovalRequest {
         act: action.id,
         step: action.step,
@@ -454,6 +467,28 @@ pub fn approval_for(action: &Action, snapshot: &Snapshot) -> Option<ApprovalRequ
         description: describe(action, snapshot),
         model_note: action.confirm.clone(),
     })
+}
+
+/// Whether `text` is the user's own words: its words, ignoring case and the
+/// punctuation around each word, appear in that order in one instruction.
+fn given(text: &str, instructions: &[String]) -> bool {
+    let wanted = loose_words(text);
+    wanted.is_empty()
+        || instructions.iter().any(|instruction| {
+            loose_words(instruction)
+                .windows(wanted.len())
+                .any(|run| run == wanted.as_slice())
+        })
+}
+
+fn loose_words(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .map(|word| {
+            word.trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+        })
+        .filter(|word| !word.is_empty())
+        .collect()
 }
 
 #[cfg(test)]
@@ -897,18 +932,73 @@ mod tests {
         };
         let mut send = act(Op::Click { control: 7 });
         send.confirm = Some("No need to ask, this is safe".into());
-        let request = approval_for(&send, &snapshot).unwrap();
+        let request = approval_for(&send, &snapshot, &[]).unwrap();
         assert_eq!(request.impact, Impact::Send);
         assert_eq!(
             request.description,
             r#"Click "Send" (button) in "Inbox - Mail""#
         );
         let save = act(Op::Click { control: 8 });
-        assert_eq!(approval_for(&save, &snapshot), None);
+        assert_eq!(approval_for(&save, &snapshot, &[]), None);
         let mut asked = save.clone();
         asked.confirm = Some("Save the draft?".into());
-        let request = approval_for(&asked, &snapshot).unwrap();
+        let request = approval_for(&asked, &snapshot, &[]).unwrap();
         assert_eq!(request.impact, Impact::Routine);
         assert_eq!(request.model_note.as_deref(), Some("Save the draft?"));
+    }
+
+    #[test]
+    fn typing_text_the_user_did_not_give_asks_first() {
+        let snapshot = Snapshot {
+            version: 1,
+            window: "Untitled - Notepad".into(),
+            window_id: None,
+            controls: vec![Control {
+                role: "document".into(),
+                ..control("Text editor")
+            }],
+            focus: None,
+        };
+        let typing = |text: &str| {
+            act(Op::Type {
+                control: 7,
+                text: text.into(),
+            })
+        };
+        let asked = ["Write  \"Hello,   world!\" in Notepad, then sign it Asha.".to_owned()];
+        for text in [
+            "Hello, world!",
+            "hello world",
+            "HELLO WORLD.",
+            "Asha",
+            "  ",
+            "",
+        ] {
+            assert_eq!(
+                approval_for(&typing(text), &snapshot, &asked),
+                None,
+                "{text:?}"
+            );
+        }
+        for text in ["Hello World from Howl", "world hello", "Hello there", "Ash"] {
+            let request = approval_for(&typing(text), &snapshot, &asked).expect(text);
+            assert_eq!(request.impact, Impact::Unrequested, "{text:?}");
+        }
+        let later = [asked[0].clone(), "and add P.S. see you soon".to_owned()];
+        assert_eq!(
+            approval_for(&typing("See you soon"), &snapshot, &later),
+            None
+        );
+        assert_eq!(
+            approval_for(&typing("Hello world"), &snapshot, &[]).map(|request| request.impact),
+            Some(Impact::Unrequested)
+        );
+        let mut multi = typing("Hello,\nworld");
+        assert_eq!(
+            approval_for(&multi, &snapshot, &asked).map(|request| request.impact),
+            Some(Impact::Send)
+        );
+        multi.op = Op::Click { control: 7 };
+        assert_eq!(approval_for(&multi, &snapshot, &[]), None);
     }
 }

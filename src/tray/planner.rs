@@ -251,6 +251,7 @@ fn product_impact(impact: Impact) -> ProductImpact {
         Impact::Install => ProductImpact::Install,
         Impact::Permissions => ProductImpact::Permissions,
         Impact::Unknown => ProductImpact::Unknown,
+        Impact::Unrequested => ProductImpact::Routine,
     }
 }
 
@@ -1662,7 +1663,12 @@ mod tests {
             r#"{"done":"Sent."}"#,
         ]];
         let mut rig = Rig::new();
-        let ended = rig.run(&mut task("send it"), &mut model(replies), false, usize::MAX);
+        let ended = rig.run(
+            &mut task("type Asha and send it"),
+            &mut model(replies),
+            false,
+            usize::MAX,
+        );
         assert_eq!(rig.actions(), ["type \"Asha\" into Name"]);
         assert_eq!(rig.questions.len(), 1);
         assert_eq!(rig.questions[0].reason, Impact::Send.reason());
@@ -1678,7 +1684,12 @@ mod tests {
         );
 
         let mut rig = Rig::new();
-        let ended = rig.run(&mut task("send it"), &mut model(replies), true, usize::MAX);
+        let ended = rig.run(
+            &mut task("type Asha and send it"),
+            &mut model(replies),
+            true,
+            usize::MAX,
+        );
         assert_eq!(
             rig.actions(),
             ["type \"Asha\" into Name", "click Send message"]
@@ -1748,7 +1759,7 @@ mod tests {
             let notepad = &mut rig.desk.windows[1];
             notepad.texts = vec![(notepad.controls[0].0, "Dear Sam,".into())];
             rig.run(
-                &mut task("open Notepad and write a shopping list"),
+                &mut task("open Notepad and write Milk, eggs, bread"),
                 &mut model(replies),
                 answer,
                 usize::MAX,
@@ -1810,6 +1821,50 @@ mod tests {
     }
 
     #[test]
+    fn text_the_user_did_not_give_asks_before_it_is_typed_into_an_empty_document() {
+        let replies = |text: &str| {
+            [
+                r#"{"step":1,"goal":"Notepad is open"}"#.to_owned(),
+                r#"{"act":1,"step":1,"do":"open","app":"Notepad"}"#.to_owned(),
+                r#"{"step":2,"goal":"The text is written"}"#.to_owned(),
+                format!(r#"{{"act":2,"step":2,"do":"type","control":5,"text":"{text}"}}"#),
+                r#"{"done":"Wrote it."}"#.to_owned(),
+            ]
+        };
+        let run = |instruction: &str, text: &str, answer: bool| {
+            let lines = replies(text);
+            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+            let mut rig = Rig::new();
+            rig.run(
+                &mut task(instruction),
+                &mut model(&[&lines[..2], &lines[2..]]),
+                answer,
+                usize::MAX,
+            );
+            rig
+        };
+
+        let rig = run("open Notepad and write a note", "Hello World", false);
+        assert_eq!(rig.actions(), ["open Notepad"]);
+        assert_eq!(rig.questions.len(), 1);
+        assert_eq!(rig.questions[0].reason, Impact::Unrequested.reason());
+        assert!(rig.questions[0].description.contains("\"Hello World\""));
+
+        let rig = run("open Notepad and write a note", "Hello World", true);
+        assert_eq!(
+            rig.actions(),
+            ["open Notepad", "type \"Hello World\" into Text editor"]
+        );
+
+        let rig = run("open notepad and write hello world", "Hello World", true);
+        assert!(rig.questions.is_empty(), "{:?}", rig.questions.len());
+        assert_eq!(
+            rig.actions(),
+            ["open Notepad", "type \"Hello World\" into Text editor"]
+        );
+    }
+
+    #[test]
     fn open_an_app_then_write_in_it() {
         let mut rig = Rig::new();
         let mut model = model(&[
@@ -1824,7 +1879,7 @@ mod tests {
             ],
         ]);
         let ended = rig.run(
-            &mut task("open Notepad and write a shopping list"),
+            &mut task("open Notepad and write Milk, eggs, bread"),
             &mut model,
             false,
             usize::MAX,
