@@ -192,14 +192,8 @@ impl InstructionLoop<'_> {
                 }
             };
         let target = proposal.action.target;
-        let typing = typing_impact(&proposal.action.operation, &element, || {
-            self.scope.value(target)
-        });
-        proposal.impact = match (proposal.impact, typing) {
-            (Impact::Routine | Impact::Unknown, Impact::Delete) => Impact::Delete,
-            (Impact::Routine, typing) => typing,
-            (impact, _) => impact,
-        };
+        let typing = typing_impact(&proposal.action.operation, &mut *self.scope, target);
+        proposal.impact = with_typing(proposal.impact, typing);
         report.target = Some(element.clone());
         report.impact = Some(proposal.impact);
 
@@ -235,6 +229,27 @@ impl InstructionLoop<'_> {
             report.bounds = bounds;
             report.outcome = StepOutcome::Stopped;
             return report;
+        }
+        // The field may have filled in while the action was outlined.
+        let typing = match report.approved {
+            false => typing_impact(&proposal.action.operation, &mut *self.scope, target),
+            true => Impact::Routine,
+        };
+        if typing != Impact::Routine {
+            proposal.impact = with_typing(proposal.impact, typing);
+            report.impact = Some(proposal.impact);
+            if let Decision::Confirm(impact) = self.safety.assess(&proposal) {
+                let planned = Planned {
+                    impact,
+                    ..planned(&element, &proposal, bounds, false)
+                };
+                if !self.operator.confirm(&planned) {
+                    report.bounds = bounds;
+                    report.outcome = StepOutcome::NeedsConfirmation(impact);
+                    return report;
+                }
+                report.approved = true;
+            }
         }
         self.operator.stage(Stage::Outlined);
 
@@ -277,6 +292,15 @@ impl InstructionLoop<'_> {
         self.operator.stage(Stage::Verified(verification));
         report.outcome = StepOutcome::Completed(verification);
         report
+    }
+}
+
+/// What typing over a field adds to an action's impact. It never lowers one.
+fn with_typing(impact: Impact, typing: Impact) -> Impact {
+    match (impact, typing) {
+        (Impact::Routine | Impact::Unknown, Impact::Delete) => Impact::Delete,
+        (Impact::Routine, typing) => typing,
+        (impact, _) => impact,
     }
 }
 
@@ -499,6 +523,10 @@ impl UiReader for SplitScope<'_> {
 
     fn value(&mut self, element: ElementRef) -> Option<String> {
         self.reader.value(element)
+    }
+
+    fn is_save_file_name(&mut self, element: ElementRef) -> bool {
+        self.reader.is_save_file_name(element)
     }
 }
 

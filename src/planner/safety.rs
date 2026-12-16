@@ -2,7 +2,10 @@ use super::{
     action::{ActId, Action, Op, StepId},
     boundary::{Control, Snapshot},
 };
-use crate::{commands::named_impact, safety::contract::Impact as ProductImpact};
+use crate::{
+    commands::{named_impact, names_only_format},
+    safety::contract::Impact as ProductImpact,
+};
 
 /// Impact classes assigned by trusted code from the action and the screen,
 /// never from the model's words.
@@ -249,6 +252,9 @@ fn press_impact(keys: &str, target: Option<&Control>, window: &str) -> Impact {
 /// generic button such as OK or Yes takes the impact of what its window is
 /// about, such as "Delete File" or "Confirm purchase".
 fn activation(row: &Control, window: &str) -> Impact {
+    if row.role.eq_ignore_ascii_case("button") && names_only_format(&row.name) {
+        return Impact::Delete;
+    }
     let name = by_words(&row.name);
     if name.needs_approval() {
         return name;
@@ -665,18 +671,24 @@ mod tests {
     #[test]
     fn the_planner_opens_the_format_menu_without_asking_but_asks_before_formatting_a_disk() {
         let click = act(Op::Click { control: 7 });
+        let menu = |name: &str| Control {
+            role: "other".into(),
+            ..control(name)
+        };
         for name in ["Format", "Format Painter", "Format Cells..."] {
-            assert_eq!(
-                judge(&click, Some(&control(name))),
-                Impact::Routine,
-                "{name}"
-            );
+            assert_eq!(judge(&click, Some(&menu(name))), Impact::Routine, "{name}");
         }
+        assert_eq!(
+            judge(&click, Some(&control("Format Painter"))),
+            Impact::Routine
+        );
         for name in [
+            "Format",
             "Format...",
             "Format disk",
             "Format USB Drive (E:)",
             "Format SD card",
+            "Format Code (E:)",
         ] {
             assert_eq!(
                 judge(&click, Some(&control(name))),

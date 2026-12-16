@@ -573,10 +573,20 @@ pub(crate) fn named_impact(name: &str) -> Impact {
     Impact::Routine
 }
 
-/// Formatting a disk, drive, partition, volume or card erases it. "Format" on its own
-/// opens the Format menu and formats text with a text word, as in "Format Painter" or
-/// "Format Cells...". Explorer's drive command is "Format..." on its own, and any other
-/// "Format ..." name still asks.
+/// A button named just "Format" is the action that formats a disk, as in the last step
+/// of Windows 11's Disks & volumes; only the Format menu runs without asking.
+pub(crate) fn names_only_format(name: &str) -> bool {
+    normalize_name(name)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .eq(["format"])
+}
+
+/// Formatting a disk, drive, partition, volume or card erases it, and so does a name
+/// with a drive letter such as "E:". "Format" on its own opens the Format menu and
+/// formats text with a text word, as in "Format Painter" or "Format Cells...".
+/// Explorer's drive command is "Format..." on its own, and any other "Format ..." name
+/// still asks.
 fn formats_storage(name: &str, words: &[&str]) -> bool {
     const STORAGE: &[&str] = &[
         "disk",
@@ -613,7 +623,15 @@ fn formats_storage(name: &str, words: &[&str]) -> bool {
     if !words.contains(&"format") {
         return false;
     }
-    if words.iter().any(|word| STORAGE.contains(word)) {
+    let chars: Vec<char> = name.chars().collect();
+    let drive_letter = chars.windows(2).enumerate().any(|(at, pair)| {
+        pair[0].is_ascii_alphabetic()
+            && pair[1] == ':'
+            && at
+                .checked_sub(1)
+                .is_none_or(|before| !chars[before].is_alphanumeric())
+    });
+    if drive_letter || words.iter().any(|word| STORAGE.contains(word)) {
         return true;
     }
     match words {

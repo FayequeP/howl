@@ -241,6 +241,10 @@ impl UiReader for WindowScope {
     fn value(&mut self, element: ElementRef) -> Option<String> {
         self.reader.value(element)
     }
+
+    fn is_save_file_name(&mut self, element: ElementRef) -> bool {
+        self.reader.is_save_file_name(element)
+    }
 }
 
 impl UiEvents for WindowScope {

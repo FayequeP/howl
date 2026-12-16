@@ -6,8 +6,8 @@ pub mod windows;
 
 use crate::{
     actions::contract::{ActionError, Operation},
-    commands::{named_impact, normalize_name},
-    uia::contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
+    commands::{named_impact, names_only_format, normalize_name},
+    uia::contract::{Element, ElementRef, Role, Snapshot, TreeQuality, UiReader},
 };
 use contract::{Decision, Impact, Proposal, SafetyGate};
 use std::{
@@ -34,7 +34,11 @@ pub fn assess_resolved_target(
         return Err(ActionError::StaleTarget);
     };
 
-    let mut named = named_impact(&element.name);
+    let mut named = if element.role == Role::Button && names_only_format(&element.name) {
+        Impact::Delete
+    } else {
+        named_impact(&element.name)
+    };
     if named == Impact::Routine
         && can_click(&proposal.action.operation)
         && only_confirms(&element.name)
@@ -51,20 +55,20 @@ pub fn assess_resolved_target(
 }
 
 /// Typing sets a field's whole value: into a field that holds text it deletes that text,
-/// and into a field whose text cannot be read (`current` gives `None`) nobody can tell.
-/// A save or open dialog's "File name" box holds only the name the dialog suggests, and
-/// clearing a field is what the user asked for. `current` is read only for typing.
-pub fn typing_impact(
+/// and into a field whose text cannot be read nobody can tell. A Save As dialog's
+/// file-name box holds only the name the dialog suggests, and clearing a field is what
+/// the user asked for. The field is read only for typing.
+pub fn typing_impact<R: UiReader + ?Sized>(
     operation: &Operation,
-    target: &Element,
-    current: impl FnOnce() -> Option<String>,
+    reader: &mut R,
+    target: ElementRef,
 ) -> Impact {
     if !matches!(operation, Operation::SetValue(text) if !text.is_empty())
-        || crate::commands::same_name(&target.name, "File name")
+        || reader.is_save_file_name(target)
     {
         return Impact::Routine;
     }
-    match current().as_deref() {
+    match reader.value(target).as_deref() {
         Some("") => Impact::Routine,
         Some(_) => Impact::Delete,
         None => Impact::Unknown,
@@ -833,6 +837,8 @@ mod tests {
             "Format SD card",
             "Format the USB stick",
             "Quick format",
+            "Format Code (E:)",
+            "Format E: (Document)",
         ] {
             assert_eq!(named_impact(name), Impact::Delete, "{name}");
         }
@@ -842,6 +848,15 @@ mod tests {
         );
         assert_eq!(click(&menu, "Format"), Decision::Allow);
         assert_eq!(click(&menu, "Format Painter"), Decision::Allow);
+        let disks_and_volumes = dialog(
+            TreeQuality::Usable,
+            &[(Role::Other, "Format volume"), (Role::Button, "Format")],
+        );
+        assert_eq!(
+            click(&disks_and_volumes, "Format"),
+            Decision::Confirm(Impact::Delete),
+            "a button named just Format formats the volume"
+        );
         let drive = dialog(
             TreeQuality::Usable,
             &[(Role::Other, "Format..."), (Role::Button, "Format disk")],
@@ -858,24 +873,33 @@ mod tests {
 
     #[test]
     fn typing_over_text_deletes_it_and_typing_into_an_unreadable_field_is_unknown() {
-        let field = |name: &str| Element {
-            reference: ElementRef { snapshot: 1, id: 1 },
-            role: Role::Edit,
-            name: name.into(),
+        struct Field {
+            value: Option<&'static str>,
+            save_file_name: bool,
+        }
+        impl UiReader for Field {
+            fn snapshot(&mut self) -> Snapshot {
+                unreachable!()
+            }
+            fn value(&mut self, _element: ElementRef) -> Option<String> {
+                self.value.map(str::to_owned)
+            }
+            fn is_save_file_name(&mut self, _element: ElementRef) -> bool {
+                self.save_file_name
+            }
+        }
+        let impact = |operation: &Operation, value, save_file_name| {
+            let mut field = Field {
+                value,
+                save_file_name,
+            };
+            typing_impact(operation, &mut field, ElementRef { snapshot: 1, id: 1 })
         };
-        let held = |text: &'static str| move || Some(text.to_owned());
         let typed = Operation::SetValue("Hello".into());
-        let notes = field("Notes");
-        assert_eq!(
-            typing_impact(&typed, &notes, held("Keep me")),
-            Impact::Delete
-        );
-        assert_eq!(typing_impact(&typed, &notes, || None), Impact::Unknown);
-        assert_eq!(typing_impact(&typed, &notes, held("")), Impact::Routine);
-        assert_eq!(
-            typing_impact(&typed, &field("File name"), held("*.txt")),
-            Impact::Routine
-        );
+        assert_eq!(impact(&typed, Some("Keep me"), false), Impact::Delete);
+        assert_eq!(impact(&typed, None, false), Impact::Unknown);
+        assert_eq!(impact(&typed, Some(""), false), Impact::Routine);
+        assert_eq!(impact(&typed, Some("*.txt"), true), Impact::Routine);
         for keeps in [
             Operation::SetValue(String::new()),
             Operation::Append("Hello".into()),
@@ -883,7 +907,7 @@ mod tests {
             Operation::Invoke,
         ] {
             assert_eq!(
-                typing_impact(&keeps, &notes, held("Keep me")),
+                impact(&keeps, Some("Keep me"), false),
                 Impact::Routine,
                 "{keeps:?}"
             );

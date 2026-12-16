@@ -1218,6 +1218,10 @@ impl UiReader for DriverScope<'_> {
     fn value(&mut self, element: ElementRef) -> Option<String> {
         self.driver.value(element)
     }
+
+    fn is_save_file_name(&mut self, element: ElementRef) -> bool {
+        self.driver.is_save_file_name(element)
+    }
 }
 
 impl UiEvents for DriverScope<'_> {

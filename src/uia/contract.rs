@@ -81,6 +81,12 @@ pub trait UiReader {
         None
     }
 
+    /// True when an element of the latest snapshot is the file-name box of a standard
+    /// Save As dialog.
+    fn is_save_file_name(&mut self, _element: ElementRef) -> bool {
+        false
+    }
+
     /// What names this control and no other while it exists, such as UI Automation's
     /// runtime id, for an element of the latest snapshot. `None` when the reader has no
     /// such identity or cannot read it.

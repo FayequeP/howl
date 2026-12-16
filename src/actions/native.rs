@@ -8,7 +8,10 @@ use crate::{
         secret_field::{PasswordGuard, PasswordRefused},
         windows::is_password_field,
     },
-    uia::{contract::UiEvent, native::Session},
+    uia::{
+        contract::UiEvent,
+        native::{Session, is_filename_edit},
+    },
 };
 use std::{
     path::PathBuf,
@@ -187,13 +190,6 @@ impl NativeExecutor {
         }
         Ok(receipt)
     }
-}
-
-fn is_filename_edit(element: &IUIAutomationElement) -> bool {
-    unsafe { element.CurrentControlType() }.ok() == Some(UIA_EditControlTypeId)
-        && unsafe { element.CurrentAutomationId() }.is_ok_and(|id| id == "1001")
-        && unsafe { element.CurrentName() }
-            .is_ok_and(|name| crate::commands::same_name(&name.to_string(), "File name"))
 }
 
 fn save_dialog_folder(session: &Session) -> Option<PathBuf> {

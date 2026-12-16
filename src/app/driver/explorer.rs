@@ -62,6 +62,10 @@ impl UiDriver for Desktop {
         self.inner.value(element)
     }
 
+    fn is_save_file_name(&mut self, element: ElementRef) -> bool {
+        self.inner.is_save_file_name(element)
+    }
+
     fn discard_pending(&mut self) {
         self.inner.discard_pending()
     }

@@ -38,6 +38,10 @@ pub trait UiDriver {
     fn value(&mut self, _element: ElementRef) -> Option<String> {
         None
     }
+    /// See [`UiReader::is_save_file_name`].
+    fn is_save_file_name(&mut self, _element: ElementRef) -> bool {
+        false
+    }
     fn discard_pending(&mut self);
     fn next_event(&mut self, timeout: Duration) -> Option<UiEvent>;
     fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError>;
@@ -339,6 +343,10 @@ where
 
     fn value(&mut self, element: ElementRef) -> Option<String> {
         self.reader.value(element)
+    }
+
+    fn is_save_file_name(&mut self, element: ElementRef) -> bool {
+        self.reader.is_save_file_name(element)
     }
 
     fn discard_pending(&mut self) {
