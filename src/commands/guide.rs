@@ -204,7 +204,7 @@ pub fn locate<'s>(
     // A menu command such as "close tab" never points at a control that names only
     // part of it, such as a window's Close button.
     let catalog = menu_of(&phrase).is_some();
-    let names_it = |element: &Element| !catalog || names_every_word(&element.name, &phrase);
+    let names_it = |element: &Element| !catalog || names_all_of(&element.name, &phrase);
     let targets = Targets {
         snapshot,
         mode: MatchMode::Partial,
@@ -328,11 +328,16 @@ fn shown(element: &Element, wanted: &str) -> String {
     }
 }
 
-/// Whether `name` contains every word of `phrase`.
-fn names_every_word(name: &str, phrase: &str) -> bool {
+/// Whether `name` holds the words of `phrase` together and in order, as "Close tab
+/// (Ctrl+W)" holds "close tab" and "Close tabs to the right" does not.
+fn names_all_of(name: &str, phrase: &str) -> bool {
     let name = normalize_name(name);
     let words = target_words(&name);
-    target_words(phrase).iter().all(|word| words.contains(word))
+    let wanted = target_words(phrase);
+    !wanted.is_empty()
+        && words
+            .windows(wanted.len())
+            .any(|run| run == wanted.as_slice())
 }
 
 /// The standard menu that usually holds `item`.

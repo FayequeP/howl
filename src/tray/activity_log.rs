@@ -29,6 +29,8 @@ pub const HIDDEN_INSTRUCTION: &str = "[instruction hidden: it may contain typed 
 /// Shown in place of an instruction Howl did not understand. Any text in it, a
 /// password or a search included, cannot be told apart from the rest, so none is kept.
 pub const NOT_UNDERSTOOD: &str = "[instruction not understood: not logged]";
+/// The instruction of a guide answer, which points at a control and runs nothing.
+pub const GUIDE_QUESTION: &str = "[where-is question]";
 /// Words that introduce text to type, or a sign-in that carries a secret. An instruction
 /// that resolved to a click or other action without typing is still hidden when it uses
 /// one, since the text in it cannot be told apart.
@@ -108,7 +110,10 @@ impl Entry {
         };
         Self {
             at: SystemTime::now(),
-            instruction: instruction_text(clause, operation),
+            instruction: match report.outcome {
+                StepOutcome::Shown => GUIDE_QUESTION.to_string(),
+                _ => instruction_text(clause, operation),
+            },
             control,
             action,
             result: outcome_text(report.outcome).to_string(),

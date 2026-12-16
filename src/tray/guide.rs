@@ -454,6 +454,11 @@ mod tests {
             panic!("one log entry: {:?}", shown.1);
         };
         let line = Entry::step(clause, report).line();
+        assert!(
+            line.contains("instruction: [where-is question] |"),
+            "{line}"
+        );
+        assert!(!line.contains("not understood"), "{line}");
         assert!(line.contains("control: Settings"), "{line}");
         assert!(line.contains("result: shown, nothing was run"), "{line}");
         assert!(!line.contains("done"), "{line}");
@@ -559,6 +564,24 @@ mod tests {
         assert_eq!(result.outcome, StepOutcome::Shown, "{}", result.message);
         assert_eq!(result.bounds, Some(place(2)));
         assert!(result.message.contains("Close tab"), "{}", result.message);
+        assert!(window.executed.is_empty());
+    }
+
+    #[test]
+    fn a_menu_command_never_points_at_a_control_that_holds_its_words_apart() {
+        let mut window = Window::with(
+            &[
+                (1, Role::Button, "Close"),
+                (2, Role::Other, "Close tabs to the right of this tab"),
+                (3, Role::Checkbox, "Save changes as default"),
+            ],
+            &[],
+        );
+        for command in ["where is close tab", "where is save as"] {
+            let result = run(&mut window, command, None);
+            assert_ne!(result.outcome, StepOutcome::Shown, "{command}");
+            assert_eq!(result.bounds, None, "{command}: {}", result.message);
+        }
         assert!(window.executed.is_empty());
     }
 
