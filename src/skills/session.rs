@@ -311,6 +311,19 @@ fn steps(count: usize) -> String {
     }
 }
 
+/// The most characters of a task's name the reply after a planner task shows, so the
+/// whole reply stays in the tray's one-line label.
+const PLANNED_NAME_LIMIT: usize = 20;
+
+/// `text`, cut to `limit` characters with an ellipsis when longer.
+fn shortened(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_owned();
+    }
+    let head: String = text.chars().take(limit - 1).collect();
+    format!("{}…", head.trim_end())
+}
+
 /// Why the steps a multi-step planner task ran are not saved.
 const PLANNER_NOT_SAVED: &str = "planner tasks can't be saved yet";
 
@@ -350,7 +363,8 @@ pub fn save(store: &mut dyn TaskStore, journal: &mut Journal, name: &str) -> Ski
     let saved = if replaced { "Replaced" } else { "Saved" };
     let mut message = if planned {
         format!(
-            "{saved} \"{name}\" ({}). Planner steps were left out.",
+            "Planner steps were left out. {saved} \"{}\" ({}).",
+            shortened(&name, PLANNED_NAME_LIMIT),
             steps(count)
         )
     } else {

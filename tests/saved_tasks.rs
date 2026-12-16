@@ -1905,17 +1905,41 @@ mod tray_skills {
         assert!(reply.done, "{}", reply.message);
         assert_eq!(
             reply.message,
-            "Saved \"weekly note\" (1 step). Planner steps were left out."
+            "Planner steps were left out. Saved \"weekly note\" (1 step)."
         );
         assert!(fits_wolf_label(&reply.message), "{}", reply.message);
         assert_eq!(store.task("weekly note").unwrap().steps.len(), 1);
 
-        run_instructions(&mut desk, &mut journal, &[("Save", Operation::Invoke)]);
-        run_instructions(&mut desk, &mut journal, &[("Text editor", typed("x"))]);
-        journal.note_planned(Instant::now());
-        let replaced = save(&mut store, &mut journal, "weekly team report");
-        assert!(replaced.done, "{}", replaced.message);
-        assert!(fits_wolf_label(&replaced.message), "{}", replaced.message);
+        let long_names = [
+            "monthly expense report for the international sales and marketing team",
+            "weekly accounts receivable reconciliation and overdue invoice follow up report",
+        ];
+        let mut replies = Vec::new();
+        for name in long_names {
+            run_instructions(&mut desk, &mut journal, &[("Save", Operation::Invoke)]);
+            run_instructions(&mut desk, &mut journal, &[("Text editor", typed("x"))]);
+            journal.note_planned(Instant::now());
+            let saved = save(&mut store, &mut journal, name);
+            assert!(saved.done, "{}", saved.message);
+            assert!(store.task(name).is_some(), "the full name is saved");
+            assert!(
+                saved.message.starts_with("Planner steps were left out. "),
+                "the note comes before the name: {}",
+                saved.message
+            );
+            assert!(!saved.message.contains(name), "{}", saved.message);
+            assert!(fits_wolf_label(&saved.message), "{}", saved.message);
+            replies.push(saved.message);
+        }
+        assert_eq!(
+            replies[0],
+            "Planner steps were left out. Saved \"monthly expense rep…\" (2 steps)."
+        );
+        assert_eq!(
+            replies[0].chars().count(),
+            replies[1].chars().count(),
+            "a longer name makes the reply no longer"
+        );
 
         journal.note_planned(Instant::now());
         let only_planned = save(&mut store, &mut journal, "planned report");
