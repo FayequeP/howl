@@ -1,7 +1,12 @@
 use crate::{
+    activity_log::{ActivityLog, Answer, Entry},
     instance::Instance,
     live::{self, TargetWindow},
     push_to_talk::{DoubleTap, Event, Status},
+    safety_controls::{
+        CONFIRM_TIMEOUT, PAUSED_HINT, TaskControls,
+        native::{self as safety, SafetyControls},
+    },
     shell::{self, ConfirmationDetail, MODES, PendingClarification},
     voice::{self, Finished, HoldMode, Job, Request, UpdateKind, Worker},
     wizard::{
@@ -103,6 +108,9 @@ const SETUP: usize = 107;
 const WINDOW_CLOSED: usize = 108;
 const PROVIDER: usize = 109;
 const RUN: usize = 110;
+const STOP: usize = 111;
+const ACTIVITY_LOG: usize = 112;
+const CLEAR_LOG: usize = 113;
 const WIZ_PRIMARY: usize = 201;
 const WIZ_SECONDARY: usize = 202;
 const WIZ_SETTINGS: usize = 203;
@@ -265,6 +273,10 @@ struct App {
     /// The command that is running or just finished was typed.
     typed: bool,
     stop_keys: Option<StopKeys>,
+    /// Pause and log state shared with the command thread.
+    controls: Arc<TaskControls>,
+    /// The Stop bar and the input hooks that pause a command.
+    safety: SafetyControls,
     _fonts: Fonts,
 }
 
@@ -307,6 +319,9 @@ impl App {
                 layout.window(w!("Zipline · Provider settings"), 520, 270)?,
                 layout.window(WIZARD_TITLE, 560, 398)?,
             );
+            let controls = Arc::new(TaskControls::new(ActivityLog::new(
+                ActivityLog::default_path(),
+            )));
             let hotkey = RegisterHotKey(
                 Some(command),
                 HOTKEY,
@@ -599,6 +614,8 @@ impl App {
                 voice_note: None,
                 typed: false,
                 stop_keys: None,
+                safety: SafetyControls::new(command, STOP_EVENT, controls.clone()),
+                controls,
                 _fonts: fonts,
                 preference_path: env::var_os("LOCALAPPDATA")
                     .map(|root| PathBuf::from(root).join("Zipline").join("provider")),
@@ -645,13 +662,6 @@ impl App {
                     WM_HOTKEY if msg.hwnd == self.command && msg.wParam.0 == HOTKEY as usize => {
                         self.start_voice(HoldMode::Hotkey);
                     }
-                    WM_HOTKEY
-                        if msg.hwnd == self.command
-                            && msg.wParam.0 == STOP_WHILE_HELD_HOTKEY as usize =>
-                    {
-                        self.stop_command();
-                    }
-                    STOP_EVENT if msg.hwnd == self.command => self.stop_command(),
                     WM_TIMER if msg.hwnd == self.command && msg.wParam.0 == VOICE_TIMER => {
                         self.poll_voice();
                     }
@@ -679,6 +689,7 @@ impl App {
                         DispatchMessageW(&msg);
                     }
                 }
+                self.show_safety_changes();
             }
         }
     }
@@ -726,10 +737,13 @@ impl App {
     /// Give the worker a new request and make it the one whose updates are shown.
     fn send(&mut self, target: Option<TargetWindow>, job: Job) -> bool {
         if self.voice.is_none() {
-            self.voice = Worker::new().ok();
+            self.voice = Worker::new(self.controls.clone()).ok();
         }
         self.last_request += 1;
         self.active_request = self.last_request;
+        self.controls
+            .active
+            .store(self.active_request, Ordering::SeqCst);
         let pending = target
             .as_ref()
             .and_then(|target| self.pending_for(target.hwnd));
@@ -972,10 +986,21 @@ impl App {
             self.voice_hint_detail = Some(finished.detail);
             self.ended_wolf = WolfState::Asking;
             self.render_voice_status();
-            if unsafe { confirm(self.command, &target.title, &detail) } {
+            let answer = unsafe { confirm(self.command, &target.title, &detail) };
+            self.controls
+                .log
+                .record(Entry::answer(&detail, answer, CONFIRM_TIMEOUT.as_secs()));
+            if answer == Answer::Approved {
                 self.run_approved(target, detail);
             } else {
-                let canceled = format!("Canceled \"{}\".", detail.target);
+                let canceled = match answer {
+                    Answer::TimedOut => format!(
+                        "No answer in {} s. Canceled \"{}\".",
+                        CONFIRM_TIMEOUT.as_secs(),
+                        detail.target
+                    ),
+                    _ => format!("Canceled \"{}\".", detail.target),
+                };
                 unsafe { set_text(self.result, &canceled) };
                 self.voice_hint_detail = Some(canceled);
                 self.hint_target = None;
@@ -1024,6 +1049,10 @@ impl App {
     /// The stop key: cancel what is listening or running. A command that is already
     /// working reports back what it had done, so the result shown stays true.
     fn stop_command(&mut self) {
+        if self.voice_status.is_active() {
+            self.safety.stopping();
+            self.controls.log.record(Entry::note("stopped by you"));
+        }
         match self.voice_status {
             Status::Starting | Status::Listening => {
                 self.abandon_request();
@@ -1044,6 +1073,42 @@ impl App {
                 self.render_voice_status();
             }
             _ => {}
+        }
+    }
+
+    /// Show what the Stop bar, the stop keys and the input hooks already did. They take
+    /// effect in the window procedure, so they work even while a menu or box is open;
+    /// this runs once the tray's own loop has the thread again.
+    fn show_safety_changes(&mut self) {
+        let pending = safety::take_pending();
+        if pending.pause {
+            self.pause_command();
+        }
+        if pending.resume {
+            self.resume_command();
+        }
+        if pending.stop {
+            self.stop_command();
+        }
+    }
+
+    /// The user touched the mouse or keyboard while a command was acting: it waits
+    /// before its next action until they choose Continue or Stop on the Stop bar.
+    fn pause_command(&mut self) {
+        if self.voice_status == Status::Working {
+            self.controls
+                .log
+                .record(Entry::note("paused: you used the mouse or keyboard"));
+            self.voice_hint_detail = Some(PAUSED_HINT.into());
+            self.render_voice_status();
+        }
+    }
+
+    fn resume_command(&mut self) {
+        if self.voice_status == Status::Working {
+            self.controls.log.record(Entry::note("continued by you"));
+            self.voice_hint_detail = Some("Continuing...".into());
+            self.render_voice_status();
         }
     }
 
@@ -1069,6 +1134,11 @@ impl App {
         };
         unsafe { set_text(self.talk_button, button_label) };
         self.set_stop_keys(self.voice_status.is_active());
+        self.safety.sync(
+            self.voice_status.is_active(),
+            self.voice_status == Status::Working,
+            &self.controls.pause,
+        );
         if let Some(overlay) = &mut self.overlay {
             match self.voice_status.hint(self.voice_hint_detail.as_deref()) {
                 Some(hint) => {
@@ -1154,6 +1224,15 @@ impl App {
                 AppendMenuW(menu, MF_STRING, SETUP, w!("Setup guide && voice..."))?;
                 AppendMenuW(menu, MF_STRING, SETTINGS, w!("Provider settings"))?;
                 AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
+                let stop_state = if self.voice_status.is_active() {
+                    MF_STRING
+                } else {
+                    MF_STRING | MF_GRAYED
+                };
+                AppendMenuW(menu, stop_state, STOP, w!("Stop current command"))?;
+                AppendMenuW(menu, MF_STRING, ACTIVITY_LOG, w!("Activity log"))?;
+                AppendMenuW(menu, MF_STRING, CLEAR_LOG, w!("Clear activity log..."))?;
+                AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
                 AppendMenuW(menu, MF_STRING, EXIT, w!("Quit Zipline"))?;
                 let _ = SetForegroundWindow(self.command);
                 let selection = TrackPopupMenu(
@@ -1179,6 +1258,9 @@ impl App {
             match id {
                 TALK => self.start_voice(HoldMode::Button),
                 RUN => self.submit_typed(),
+                STOP => self.stop_command(),
+                ACTIVITY_LOG => self.open_activity_log(),
+                CLEAR_LOG => self.clear_activity_log(),
                 OPEN => self.open_command(),
                 SETTINGS => self.open_settings(),
                 SETUP => self.open_wizard(decode_setup_step(param)),
@@ -1213,6 +1295,33 @@ impl App {
             }
             self.capture_target();
             self.open_typing(None);
+        }
+    }
+
+    unsafe fn open_activity_log(&self) {
+        let opened = self.controls.log.ensure().and_then(safety::open_log);
+        if opened.is_err() {
+            unsafe {
+                MessageBoxW(
+                    Some(self.command),
+                    w!("Zipline could not open the activity log."),
+                    w!("Zipline · Activity log"),
+                    MB_OK | MB_ICONWARNING,
+                );
+            }
+        }
+    }
+
+    unsafe fn clear_activity_log(&self) {
+        unsafe {
+            if safety::confirm_clear(self.command) && self.controls.log.clear().is_err() {
+                MessageBoxW(
+                    Some(self.command),
+                    w!("Zipline could not clear the activity log."),
+                    w!("Zipline · Activity log"),
+                    MB_OK | MB_ICONWARNING,
+                );
+            }
         }
     }
 
@@ -1967,7 +2076,14 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     unsafe {
+        // Stop, pause and Continue take effect here, even inside a menu or box's loop.
+        if safety::handle_message(message) {
+            return LRESULT(0);
+        }
         match message {
+            WM_HOTKEY if wparam.0 == STOP_WHILE_HELD_HOTKEY as usize => {
+                safety::handle_message(STOP_EVENT);
+            }
             WM_CLOSE => {
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 let _ = PostMessageW(Some(hwnd), CONTROL_EVENT, WPARAM(WINDOW_CLOSED), LPARAM(0));
@@ -2012,19 +2128,12 @@ unsafe fn show(window: HWND, focus: HWND) {
     }
 }
 
-unsafe fn confirm(owner: HWND, window_title: &str, prompt: &ConfirmationDetail) -> bool {
-    unsafe {
-        let Some(question) = confirmation_question(window_title, prompt) else {
-            return false;
-        };
-        let message = wide(&question);
-        MessageBoxW(
-            Some(owner),
-            PCWSTR(message.as_ptr()),
-            w!("Zipline · Confirm action"),
-            MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
-        ) == IDOK
-    }
+/// Ask before a sensitive action. No answer within `CONFIRM_TIMEOUT` counts as no.
+unsafe fn confirm(owner: HWND, window_title: &str, prompt: &ConfirmationDetail) -> Answer {
+    let Some(question) = confirmation_question(window_title, prompt) else {
+        return Answer::Declined;
+    };
+    unsafe { safety::confirm_timed(owner, &question, CONFIRM_TIMEOUT) }
 }
 
 fn confirmation_question(window_title: &str, prompt: &ConfirmationDetail) -> Option<String> {
