@@ -30,6 +30,10 @@ pub enum LocalModelError {
     ChecksumMismatch {
         item: String,
     },
+    /// More needs downloading than the user agreed to, so nothing was fetched.
+    NotApproved {
+        item: String,
+    },
     Disk(String),
     /// The server process could not be started at all.
     StartFailed(String),
@@ -51,6 +55,7 @@ impl LocalModelError {
             Self::NotEnoughMemory { .. } | Self::MemoryUnknown => "Not enough memory",
             Self::Download { .. } => "Download did not finish",
             Self::ChecksumMismatch { .. } => "Download failed verification",
+            Self::NotApproved { .. } => "Download needs a new answer",
             Self::Disk(_) => "Could not save the local model",
             Self::StartFailed(_) | Self::StartTimeout(_) => "Local model could not start",
             Self::Crashed(_) => "Local model stopped",
@@ -92,6 +97,10 @@ impl fmt::Display for LocalModelError {
             Self::ChecksumMismatch { item } => write!(
                 f,
                 "the downloaded {item} did not match its expected checksum, so Howl deleted it"
+            ),
+            Self::NotApproved { item } => write!(
+                f,
+                "{item} also needs downloading now, which was not in the download you agreed to, so nothing was downloaded; press Download to see the new size"
             ),
             Self::Disk(detail) => write!(f, "could not write the local model files: {detail}"),
             Self::StartFailed(detail) => write!(f, "the local model could not start: {detail}"),

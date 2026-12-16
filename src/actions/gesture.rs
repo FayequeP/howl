@@ -19,7 +19,7 @@ use crate::{
     safety::{
         assess_resolved_target,
         contract::{Decision, Impact, Proposal, SafetyGate},
-        secret_field::PasswordRefused,
+        secret_field::{PasswordRefused, puts_text},
     },
     uia::contract::{Bounds, Element, ElementRef, Role, Snapshot, TreeQuality},
     verification::contract::Verification,
@@ -446,7 +446,15 @@ pub fn run(
                 Click::Double => "double-click",
             };
             let element = clear(executor, snapshot, *target, what, &mut guard)?;
+            // A Paste button puts text into the focused control, as a menu's Paste does.
+            let pastes = puts_text(&element.name);
+            if pastes {
+                refuse_password(executor.is_password(Field::Focused))?;
+            }
             outline(executor, element, what, &mut guard)?;
+            if pastes {
+                refuse_password(executor.is_password(Field::Focused))?;
+            }
             let stop = || guard.operator.stopped();
             Ok(executor.click(*target, *click, &stop)?)
         }
@@ -548,20 +556,6 @@ fn refuse_password(is_password: Option<bool>) -> Result<(), GestureStop> {
     } else {
         Err(GestureStop::PasswordField(PasswordRefused))
     }
-}
-
-/// A menu item that puts text into the focused control: any paste, and inserting,
-/// typing or filling in.
-fn puts_text(name: &str) -> bool {
-    let name = normalize_name(name);
-    let words: Vec<&str> = name
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .collect();
-    words.iter().any(|word| word.starts_with("paste"))
-        || words.first().is_some_and(|first| {
-            ["insert", "type", "autotype", "autofill", "fill", "emoji"].contains(first)
-        })
 }
 
 /// The window snapshot with the chosen menu item in it and the menu's other items left

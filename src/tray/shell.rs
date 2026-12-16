@@ -16,6 +16,7 @@ use howlpc::{
     safety::{
         FixedPolicy,
         contract::{Impact, Proposal},
+        secret_field,
     },
     uia::contract::{Bounds, Element, ElementRef, Role, Snapshot, TreeQuality},
     verification::{EventVerifier, contract::Verification},
@@ -875,6 +876,7 @@ fn action_result(
     let shown_name = brief(&target.name, NAME_LIMIT);
     let message = match report.outcome {
         StepOutcome::Blocked => "Blocked: Howl never runs administrator actions.".to_string(),
+        StepOutcome::PasswordField => secret_field::PASSWORD_REFUSAL.to_string(),
         StepOutcome::NeedsConfirmation(_) => match &report.gesture {
             Some(gesture) => format!(
                 "{}: confirm \"{shown_name}\" to run.",
@@ -1092,6 +1094,7 @@ mod tests {
             ),
             (11, Role::Edit, "Notes"),
             (12, Role::Edit, "Subject"),
+            (13, Role::Button, "Paste"),
         ])
     }
 
@@ -1470,6 +1473,15 @@ mod tests {
             ),
             "{seen:?}"
         );
+    }
+
+    #[test]
+    fn a_typed_click_on_paste_is_refused_with_the_password_wording_when_the_focus_is_unknown() {
+        let (refused, seen) = run_live("click Paste", usize::MAX, None);
+        assert_eq!(refused.outcome, StepOutcome::PasswordField);
+        assert_eq!(refused.message, secret_field::PASSWORD_REFUSAL);
+        assert!(!refused.executed_any);
+        assert!(seen.is_empty(), "nothing was outlined or run: {seen:?}");
     }
 
     #[test]
