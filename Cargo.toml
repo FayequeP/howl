@@ -66,3 +66,11 @@ windows = { version = "0.62.2", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows-core = "0.62.2"
+
+# Smaller binaries for the installer. Unwinding stays on: a panic must still run
+# the Drop that releases a held mouse button (src/actions/input.rs).
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = true
