@@ -12,19 +12,44 @@ pub const RUNTIME_BYTES: u64 = 27_314_733;
 /// Folder under the local model root that holds the unpacked runtime.
 pub const RUNTIME_DIR: &str = "llama-b13335";
 
-/// Files the server needs from the runtime archive.
+/// Files the server needs from the runtime archive: the server, every archive
+/// DLL it loads (see `runtime-imports.txt`) and the CPU backend that runs on any
+/// x64 CPU.
 #[cfg(windows)]
 pub const RUNTIME_FILES: &[&str] = &[
     "llama-server.exe",
     "llama-server-impl.dll",
     "llama-common.dll",
+    "mtmd.dll",
     "llama.dll",
     "ggml.dll",
     "ggml-base.dll",
+    "libomp.dll",
     "ggml-cpu-x64.dll",
 ];
 #[cfg(not(windows))]
 pub const RUNTIME_FILES: &[&str] = &["llama-server"];
+
+/// Faster CPU backends, unpacked with [`RUNTIME_FILES`]; the server loads the
+/// best one the CPU supports. Nothing else in the archive is unpacked.
+#[cfg(windows)]
+pub const RUNTIME_CPU_VARIANTS: &[&str] = &[
+    "ggml-cpu-sse42.dll",
+    "ggml-cpu-sandybridge.dll",
+    "ggml-cpu-ivybridge.dll",
+    "ggml-cpu-piledriver.dll",
+    "ggml-cpu-haswell.dll",
+    "ggml-cpu-skylakex.dll",
+    "ggml-cpu-cannonlake.dll",
+    "ggml-cpu-cascadelake.dll",
+    "ggml-cpu-icelake.dll",
+    "ggml-cpu-cooperlake.dll",
+    "ggml-cpu-alderlake.dll",
+    "ggml-cpu-zen4.dll",
+    "ggml-cpu-sapphirerapids.dll",
+];
+#[cfg(not(windows))]
+pub const RUNTIME_CPU_VARIANTS: &[&str] = &[];
 
 /// The server executable inside [`RUNTIME_DIR`].
 pub const SERVER_EXE: &str = RUNTIME_FILES[0];
@@ -110,6 +135,8 @@ pub fn default_model(total_memory: u64) -> &'static ModelSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    use std::collections::{BTreeMap, BTreeSet};
 
     #[test]
     fn the_local_planner_is_off_by_default_below_8_gb() {
@@ -139,5 +166,53 @@ mod tests {
             assert_eq!(spec.sha256.len(), 64);
             assert!(spec.min_available > spec.bytes);
         }
+    }
+
+    /// Each file in the pinned archive with the DLLs it imports, lowercased.
+    #[cfg(windows)]
+    fn archive_imports() -> BTreeMap<String, Vec<String>> {
+        include_str!("runtime-imports.txt")
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .map(|line| {
+                let (file, imports) = line.split_once(':').unwrap();
+                let imports = imports.split_whitespace().map(str::to_lowercase);
+                (file.to_lowercase(), imports.collect())
+            })
+            .collect()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn runtime_files_are_exactly_what_the_server_loads() {
+        let archive = archive_imports();
+        let required: BTreeSet<String> = RUNTIME_FILES.iter().map(|f| f.to_lowercase()).collect();
+        let unpacked: BTreeSet<String> = RUNTIME_FILES
+            .iter()
+            .chain(RUNTIME_CPU_VARIANTS)
+            .map(|f| f.to_lowercase())
+            .collect();
+
+        let mut loaded = BTreeSet::new();
+        let mut pending: Vec<String> = archive
+            .keys()
+            .filter(|file| file.starts_with("ggml-cpu-"))
+            .cloned()
+            .chain([SERVER_EXE.to_lowercase()])
+            .collect();
+        while let Some(file) = pending.pop() {
+            if !loaded.insert(file.clone()) {
+                continue;
+            }
+            let imports = &archive[&file];
+            for import in imports.iter().filter(|dll| archive.contains_key(*dll)) {
+                assert!(
+                    required.contains(import),
+                    "{file} imports {import}, which RUNTIME_FILES lacks"
+                );
+                pending.push(import.clone());
+            }
+        }
+        assert_eq!(unpacked, loaded);
     }
 }
