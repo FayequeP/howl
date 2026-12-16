@@ -185,40 +185,77 @@ impl Form {
             return String::new();
         };
         match models::has_api_key(credentials, provider, &self.base_url()) {
-            Ok(true) => "A key is saved for this service. Leave the box empty to keep it.".into(),
+            Ok(true) => "A key is saved. Leave the box empty to keep it.".into(),
             Ok(false) => "No key is saved for this service yet.".into(),
             Err(failure) => failure.message().into(),
         }
     }
 }
 
-/// Save the form: switch every model off, or show the privacy notice and switch the
-/// chosen one on only when `confirm` says yes. Returns the status to show.
+/// What saving the form does next.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Next {
+    /// Switch every model off; nothing is sent, so nothing needs confirming.
+    SwitchOff,
+    /// Show this privacy notice, and switch on only when the user accepts it.
+    Notice(String),
+}
+
+/// Check the form before anything is saved or shown.
+pub fn check(form: &Form, credentials: &CredentialStore) -> Result<Next, String> {
+    let settings = form.settings()?;
+    if settings == ModelSettings::Off {
+        return Ok(Next::SwitchOff);
+    }
+    if let Some(provider) = form.provider.key_provider()
+        && form.key.trim().is_empty()
+        && !models::has_api_key(credentials, provider, &form.base_url()).unwrap_or(false)
+    {
+        return Err("Paste your API key, then press Switch on.".into());
+    }
+    Ok(Next::Notice(models::privacy_notice(&settings)))
+}
+
+/// Save what [`check`] allowed. `accepted` is the user's answer to the notice.
+pub fn commit(
+    form: &Form,
+    next: &Next,
+    accepted: bool,
+    file: &SettingsFile,
+    credentials: &CredentialStore,
+) -> Result<String, String> {
+    let settings = form.settings()?;
+    match next {
+        Next::SwitchOff => {
+            models::switch_off(file).map_err(|failure| failure.message().to_owned())?;
+            Ok("Models are off. Nothing is sent anywhere.".into())
+        }
+        Next::Notice(_) if !accepted => Ok("Nothing was switched on.".into()),
+        Next::Notice(_) => {
+            let key = form.key.trim();
+            let key = (!key.is_empty()).then_some(key);
+            models::switch_on(file, credentials, &settings, key)
+                .map_err(|failure| failure.message().to_owned())?;
+            Ok(format!("Switched on: {}.", settings.label()))
+        }
+    }
+}
+
+/// [`check`] then [`commit`], with `confirm` answering the notice, as the window
+/// does across its question box.
+#[cfg(all(test, not(windows)))]
 pub fn apply(
     form: &Form,
     file: &SettingsFile,
     credentials: &CredentialStore,
     confirm: impl FnOnce(&str) -> bool,
 ) -> Result<String, String> {
-    let settings = form.settings()?;
-    if settings == ModelSettings::Off {
-        models::switch_off(file).map_err(|failure| failure.message().to_owned())?;
-        return Ok("Models are off. Nothing is sent anywhere.".into());
-    }
-    let key = form.key.trim();
-    if let Some(provider) = form.provider.key_provider()
-        && key.is_empty()
-        && !models::has_api_key(credentials, provider, &form.base_url()).unwrap_or(false)
-    {
-        return Err("Paste your API key, then press Switch on.".into());
-    }
-    if !confirm(&models::privacy_notice(&settings)) {
-        return Ok("Nothing was switched on.".into());
-    }
-    let key = (!key.is_empty()).then_some(key);
-    models::switch_on(file, credentials, &settings, key)
-        .map_err(|failure| failure.message().to_owned())?;
-    Ok(format!("Switched on: {}.", settings.label()))
+    let next = check(form, credentials)?;
+    let accepted = match &next {
+        Next::SwitchOff => true,
+        Next::Notice(notice) => confirm(notice),
+    };
+    commit(form, &next, accepted, file, credentials)
 }
 
 /// Forget the key saved for the form's provider.
@@ -243,7 +280,7 @@ fn gigabytes(bytes: u64) -> String {
 /// One local model as the list shows it.
 pub fn model_line(spec: &ModelSpec) -> String {
     format!(
-        "{} ({} download, needs {} free memory)",
+        "{} · {} to download · needs {} free",
         spec.name,
         gigabytes(spec.bytes),
         gigabytes(spec.min_available)
@@ -317,6 +354,9 @@ mod tests {
     use super::*;
     use zipline::llm::catalog::{MINISTRAL_3_3B, QWEN3_5_4B};
 
+    // The tests that save or forget keys use the in-memory credential store, which
+    // exists only off Windows; on Windows the store is the user's Credential Manager.
+    #[cfg(not(windows))]
     fn settings_file(name: &str) -> SettingsFile {
         let dir = std::env::temp_dir().join(format!(
             "zipline-models-window-{}-{name}",
@@ -326,6 +366,7 @@ mod tests {
         SettingsFile::at(dir.join("models.json"))
     }
 
+    #[cfg(not(windows))]
     fn key_form() -> Form {
         let mut form = Form::default();
         form.choose(Provider::OpenAiKey);
@@ -334,6 +375,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(windows))]
     fn nothing_is_switched_on_until_the_privacy_notice_is_accepted() {
         let file = settings_file("notice");
         let credentials = CredentialStore::default();
@@ -358,7 +400,7 @@ mod tests {
         assert_eq!(file.load().unwrap(), form.settings().unwrap());
         assert_eq!(
             form.key_status(&credentials),
-            "A key is saved for this service. Leave the box empty to keep it."
+            "A key is saved. Leave the box empty to keep it."
         );
 
         let mut off = form.clone();
@@ -371,6 +413,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(windows))]
     fn missing_or_wrong_entries_are_explained_in_plain_words() {
         let file = settings_file("errors");
         let credentials = CredentialStore::default();
@@ -424,6 +467,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(windows))]
     fn a_saved_choice_fills_the_form_and_a_key_can_be_forgotten() {
         let file = settings_file("reload");
         let credentials = CredentialStore::default();
@@ -451,7 +495,7 @@ mod tests {
     fn the_local_model_shows_its_size_and_state_before_any_download() {
         assert_eq!(
             model_line(&QWEN3_5_4B),
-            "Qwen3.5-4B (2.1 GB download, needs 3.5 GB free memory)"
+            "Qwen3.5-4B · 2.1 GB to download · needs 3.5 GB free"
         );
         let nothing = OnDisk {
             runtime: false,
@@ -560,13 +604,43 @@ mod ui {
     const DOWNLOAD: usize = 1010;
     const CLOSE: usize = 1011;
     const WIDTH: i32 = 560;
-    const HEIGHT: i32 = 520;
+    const HEIGHT: i32 = 564;
 
     /// Results from the sign-in and download threads.
     enum Event {
         SignedIn(Result<(String, String, Option<String>), String>),
         Progress(String),
         Downloaded(Result<(), String>),
+    }
+
+    /// A question box to show once the window's state is released.
+    enum Modal {
+        Notice(Next),
+        Download(String, &'static ModelSpec),
+    }
+
+    impl Modal {
+        fn ask(&self, window: HWND) -> bool {
+            let (text, title) = match self {
+                Modal::Notice(Next::Notice(notice)) => (
+                    format!("{notice}\r\n\r\nSwitch this model on?"),
+                    w!("Zipline · What is sent"),
+                ),
+                Modal::Notice(Next::SwitchOff) => return true,
+                Modal::Download(question, _) => {
+                    (question.clone(), w!("Zipline · Download the local model"))
+                }
+            };
+            let text = wide(&text);
+            unsafe {
+                MessageBoxW(
+                    Some(window),
+                    PCWSTR(text.as_ptr()),
+                    title,
+                    MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONINFORMATION,
+                ) == IDOK
+            }
+        }
     }
 
     static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
@@ -798,37 +872,37 @@ mod ui {
             label("Model for multi-step tasks", [24, 16, 512, 22], heading)?;
             label(
                 "Single commands always use Zipline's own rules. A model plans tasks with several steps.",
-                [24, 40, 512, 20],
+                [24, 40, 512, 36],
                 body,
             )?;
-            label("&Use:", [24, 72, 120, 20], body)?;
+            label("&Use:", [24, 84, 120, 20], body)?;
             let provider = control(
                 w!("COMBOBOX"),
                 "",
                 combo,
-                [150, 68, 386, 200],
+                [150, 80, 386, 200],
                 PROVIDER,
                 body,
             )?;
-            label("Model &name:", [24, 106, 120, 20], body)?;
-            let model = control(w!("EDIT"), "", edit, [150, 102, 386, 26], MODEL, body)?;
-            label("Server &address:", [24, 140, 120, 20], body)?;
-            let address = control(w!("EDIT"), "", edit, [150, 136, 386, 26], ADDRESS, body)?;
-            label("API &key:", [24, 174, 120, 20], body)?;
+            label("Model &name:", [24, 118, 120, 20], body)?;
+            let model = control(w!("EDIT"), "", edit, [150, 114, 386, 26], MODEL, body)?;
+            label("Server &address:", [24, 152, 120, 20], body)?;
+            let address = control(w!("EDIT"), "", edit, [150, 148, 386, 26], ADDRESS, body)?;
+            label("API &key:", [24, 186, 120, 20], body)?;
             let key = control(
                 w!("EDIT"),
                 "",
                 edit | ES_PASSWORD as u32,
-                [150, 170, 386, 26],
+                [150, 182, 386, 26],
                 KEY,
                 body,
             )?;
-            let account = label("", [150, 200, 386, 20], body)?;
+            let account = label("", [150, 212, 386, 36], body)?;
             let sign_in = control(
                 w!("BUTTON"),
                 "&Sign in with ChatGPT...",
                 push,
-                [150, 224, 190, 30],
+                [150, 250, 190, 30],
                 SIGN_IN,
                 body,
             )?;
@@ -836,7 +910,7 @@ mod ui {
                 w!("BUTTON"),
                 "&Forget saved key",
                 push,
-                [346, 224, 190, 30],
+                [346, 250, 190, 30],
                 FORGET,
                 body,
             )?;
@@ -844,36 +918,36 @@ mod ui {
                 w!("BUTTON"),
                 "S&witch on",
                 tab | BS_DEFPUSHBUTTON as u32,
-                [386, 262, 150, 30],
+                [386, 288, 150, 30],
                 APPLY,
                 body,
             )?;
-            let status = label("", [24, 298, 512, 40], body)?;
+            let status = label("", [24, 324, 512, 54], body)?;
 
-            label("Local model", [24, 348, 512, 22], heading)?;
+            label("Local model", [24, 386, 512, 22], heading)?;
             let local_on = control(
                 w!("BUTTON"),
                 "Use the &local model (it runs on this PC; nothing leaves the PC)",
                 tab | BS_AUTOCHECKBOX as u32,
-                [24, 374, 512, 24],
+                [24, 412, 512, 24],
                 LOCAL_ON,
                 body,
             )?;
-            label("&Model:", [24, 410, 120, 20], body)?;
+            label("&Model:", [24, 446, 60, 20], body)?;
             let local_model = control(
                 w!("COMBOBOX"),
                 "",
                 combo,
-                [150, 406, 386, 200],
+                [90, 442, 446, 200],
                 LOCAL_MODEL,
                 body,
             )?;
-            let local_status = label("", [24, 440, 512, 36], body)?;
+            let local_status = label("", [24, 476, 512, 36], body)?;
             let download = control(
                 w!("BUTTON"),
                 "&Download...",
                 push,
-                [24, 478, 150, 30],
+                [24, 518, 150, 30],
                 DOWNLOAD,
                 body,
             )?;
@@ -881,7 +955,7 @@ mod ui {
                 w!("BUTTON"),
                 "Close",
                 push,
-                [386, 478, 150, 30],
+                [386, 518, 150, 30],
                 CLOSE,
                 body,
             )?;
@@ -1037,7 +1111,9 @@ mod ui {
             self.form.key = self.text(self.key);
         }
 
-        fn command(&mut self, id: usize) {
+        /// Handle a control. A question box is returned rather than shown, so it is
+        /// shown after the window's state is released.
+        fn command(&mut self, id: usize) -> Option<Modal> {
             match id {
                 PROVIDER => {
                     self.read_form();
@@ -1054,7 +1130,7 @@ mod ui {
                     self.form.address = self.text(self.address);
                     self.enable();
                 }
-                APPLY => self.apply(),
+                APPLY => return self.apply(),
                 FORGET => {
                     self.read_form();
                     let status = forget_key(&self.form, &CredentialStore::default());
@@ -1063,35 +1139,48 @@ mod ui {
                 }
                 SIGN_IN => self.sign_in(),
                 LOCAL_ON | LOCAL_MODEL => self.save_local(),
-                DOWNLOAD => self.download(),
+                DOWNLOAD => return self.download(),
                 CLOSE => unsafe {
                     let _ = ShowWindow(self.window, SW_HIDE);
                 },
                 _ => {}
             }
+            None
         }
 
-        fn apply(&mut self) {
+        fn apply(&mut self) -> Option<Modal> {
             self.read_form();
-            let Some(file) = settings_file() else {
+            if settings_file().is_none() {
                 self.set(
                     self.status,
                     "The settings folder is not available, so nothing was saved.",
                 );
-                return;
-            };
-            let window = self.window;
-            let result = apply(&self.form, &file, &CredentialStore::default(), |notice| {
-                let text = wide(&format!("{notice}\r\n\r\nSwitch this model on?"));
-                unsafe {
-                    MessageBoxW(
-                        Some(window),
-                        PCWSTR(text.as_ptr()),
-                        w!("Zipline · What is sent"),
-                        MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONINFORMATION,
-                    ) == IDOK
+                return None;
+            }
+            match check(&self.form, &CredentialStore::default()) {
+                Ok(Next::SwitchOff) => {
+                    self.finish_apply(&Next::SwitchOff, true);
+                    None
                 }
-            });
+                Ok(next @ Next::Notice(_)) => Some(Modal::Notice(next)),
+                Err(problem) => {
+                    self.set(self.status, &problem);
+                    None
+                }
+            }
+        }
+
+        fn finish_apply(&mut self, next: &Next, accepted: bool) {
+            let result = match settings_file() {
+                Some(file) => commit(
+                    &self.form,
+                    next,
+                    accepted,
+                    &file,
+                    &CredentialStore::default(),
+                ),
+                None => Err("The settings folder is not available, so nothing was saved.".into()),
+            };
             self.form.key.clear();
             self.set(self.key, "");
             let status = result.unwrap_or_else(|problem| problem);
@@ -1169,33 +1258,28 @@ mod ui {
             self.show_local();
         }
 
-        fn download(&mut self) {
-            let Some(spec) = self.local.spec() else {
-                return;
-            };
-            let Some(install) = install() else {
+        fn download(&mut self) -> Option<Modal> {
+            let spec = self.local.spec()?;
+            if install().is_none() {
                 self.set(
                     self.local_status,
                     "The settings folder is not available, so nothing can be downloaded.",
                 );
-                return;
-            };
-            let Some(question) = download_question(spec, on_disk(spec)) else {
-                self.show_local();
-                return;
-            };
-            let text = wide(&question);
-            let yes = unsafe {
-                MessageBoxW(
-                    Some(self.window),
-                    PCWSTR(text.as_ptr()),
-                    w!("Zipline · Download the local model"),
-                    MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONINFORMATION,
-                ) == IDOK
-            };
-            if !yes {
-                return;
+                return None;
             }
+            match download_question(spec, on_disk(spec)) {
+                Some(question) => Some(Modal::Download(question, spec)),
+                None => {
+                    self.show_local();
+                    None
+                }
+            }
+        }
+
+        fn start_download(&mut self, spec: &'static ModelSpec) {
+            let Some(install) = install() else {
+                return;
+            };
             self.busy = true;
             self.enable();
             self.set(self.local_status, "Starting the download...");
@@ -1211,6 +1295,15 @@ mod ui {
                     .map_err(|error| local_error(&error));
                 post(Event::Downloaded(result));
             });
+        }
+
+        /// The user answered a question box.
+        fn answered(&mut self, modal: Modal, yes: bool) {
+            match modal {
+                Modal::Notice(next) => self.finish_apply(&next, yes),
+                Modal::Download(_, spec) if yes => self.start_download(spec),
+                Modal::Download(..) => {}
+            }
         }
 
         fn event(&mut self, event: Event) {
@@ -1322,9 +1415,14 @@ mod ui {
                     }
                 }
                 COMMAND => {
-                    let id = wparam.0;
-                    if !with_ui(|ui| ui.command(id)) {
-                        let _ = PostMessageW(Some(hwnd), COMMAND, wparam, lparam);
+                    // A command that arrives while a question box is open finds the
+                    // state in use and is dropped: the box is modal, and the fields
+                    // are read again when the user acts.
+                    let mut modal = None;
+                    with_ui(|ui| modal = ui.command(wparam.0));
+                    if let Some(modal) = modal {
+                        let yes = modal.ask(hwnd);
+                        with_ui(|ui| ui.answered(modal, yes));
                     }
                     drain();
                 }
