@@ -415,10 +415,18 @@ impl NativeUi {
         crate::safety::windows::is_password_field(&self.shared.element(reference)?)
     }
 
-    /// `IsPassword` of the control with keyboard focus; `None` when unreadable.
+    /// `IsPassword` of the control with keyboard focus in this window; `None` when
+    /// unreadable, or when the focus may be in another window.
     pub fn focused_is_password(&self) -> Option<bool> {
-        let focused = unsafe { self.shared.automation.GetFocusedElement() }.ok()?;
-        crate::safety::windows::is_password_field(&focused)
+        let session = &self.shared;
+        let focused = unsafe { session.automation.GetFocusedElement() }.ok()?;
+        let in_front = unsafe { GetForegroundWindow() } == session.window;
+        let process = unsafe { focused.CurrentProcessId() }
+            .ok()
+            .and_then(|process| u32::try_from(process).ok());
+        super::focus_in_window(in_front, process, session.process_id(), || {
+            crate::safety::windows::is_password_field(&focused)
+        })
     }
 
     /// See [`Self::text_state`], for the control with keyboard focus when it is in this
@@ -1179,6 +1187,10 @@ impl UiReader for NativeUi {
         })?;
         // A rich edit document always ends in a paragraph mark, even when empty.
         Some(text.strip_suffix('\r').unwrap_or(&text).to_owned())
+    }
+
+    fn focus_is_password(&mut self) -> Option<bool> {
+        self.focused_is_password()
     }
 
     fn is_save_file_name(&mut self, element: ElementRef) -> bool {
