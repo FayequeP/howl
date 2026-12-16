@@ -92,6 +92,8 @@ pub enum StopReason {
     Failed(String),
 }
 
+pub(crate) const CONTROLS_UNREADABLE: &str = "the window's controls could not be read";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReplayStop {
     /// Zero-based step index.
@@ -418,9 +420,7 @@ impl Replay<'_> {
                     Some(window) if !expected_front => {
                         StopReason::WindowNotFound(window.to_string())
                     }
-                    _ if !readable => {
-                        StopReason::Failed("the window's controls could not be read".into())
-                    }
+                    _ if !readable => StopReason::Failed(CONTROLS_UNREADABLE.into()),
                     _ => StopReason::NotFound,
                 });
             }

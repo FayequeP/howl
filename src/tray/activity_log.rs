@@ -10,7 +10,7 @@ use howlpc::{
     core::contract::{Report, StepOutcome},
     skills::{
         replay::{DesktopOperation, ReplayOutcome, StopReason},
-        session::{ReplayEvent, stopped_by_user},
+        session::{ReplayEvent, fixed_reason, stopped_by_user},
         task::{TaskStep, process_stem},
     },
     verification::contract::Verification,
@@ -352,11 +352,12 @@ fn window_label(process: Option<&str>) -> String {
     }
 }
 
-/// A replayed step that finished without an action: a check, named by its saved control
-/// with any parameter left unfilled, or a switch to a window already in front.
+/// A replayed step that finished without an action: a check, never with its saved control
+/// name (it can be text the person typed while recording), or a switch to a window already
+/// in front.
 fn passed(task_step: &TaskStep, instruction: String) -> Entry {
     let (control, action, result) = match task_step {
-        TaskStep::Check { name, .. } => (name.to_string(), "check it appears".into(), "done"),
+        TaskStep::Check { .. } => ("-".into(), "check a control appears".into(), "done"),
         TaskStep::SwitchTo(window) => (
             "-".into(),
             format!("switch to {}", window_label(window.process.as_deref())),
@@ -372,8 +373,8 @@ fn passed(task_step: &TaskStep, instruction: String) -> Entry {
     }
 }
 
-/// How a replay ended. Neither a window title nor an engine's error text is written:
-/// either can hold a filled-in parameter or text the replay typed.
+/// How a replay ended. Neither a window title nor free engine error text is written: either
+/// can hold a filled-in parameter or text the replay typed. Howl's fixed reasons are.
 fn ended_text(outcome: &ReplayOutcome) -> String {
     let stop = match outcome {
         ReplayOutcome::Completed => return "completed".into(),
@@ -388,7 +389,9 @@ fn ended_text(outcome: &ReplayOutcome) -> String {
         StopReason::WindowNotFound(_) => {
             format!("failed at step {at}: the window it needs is not open")
         }
-        StopReason::Failed(_) => format!("failed at step {at}: it could not be carried out"),
+        StopReason::Failed(reason) if !fixed_reason(reason) => {
+            format!("failed at step {at}: it could not be carried out")
+        }
         reason => format!("failed at step {at}: {reason}"),
     }
 }
@@ -1157,7 +1160,7 @@ mod tests {
                 "{lines:#?}"
             );
             assert!(
-                lines[2].contains("result: failed at step 1: "),
+                lines[2].contains("result: failed at step 1: AppNotFound |"),
                 "{lines:#?}"
             );
             assert_eq!(lines.len(), 3, "{lines:#?}");
@@ -1251,6 +1254,35 @@ mod tests {
                 line.contains("failed at step 3: it could not be carried out"),
                 "{line}"
             );
+
+            let blocked = ReplayOutcome::Stopped(howlpc::skills::replay::ReplayStop {
+                step: 0,
+                description: "press button \"Install\"".into(),
+                reason: StopReason::Failed("Howl never runs administrator actions".into()),
+            });
+            let line = Entry::replay(TASK, &ReplayEvent::Ended(&blocked)).line();
+            assert!(
+                line.contains("failed at step 1: Howl never runs administrator actions"),
+                "{line}"
+            );
+
+            let check = TaskStep::Check {
+                role: Role::Edit,
+                name: Template::literal(SECRET),
+            };
+            let line = Entry::replay(
+                TASK,
+                &ReplayEvent::Passed {
+                    step: 0,
+                    task_step: &check,
+                },
+            )
+            .line();
+            assert!(!line.contains("4417"), "{line}");
+            assert!(
+                line.contains("control: - | action: check a control appears"),
+                "{line}"
+            );
         }
 
         #[test]
@@ -1273,7 +1305,7 @@ mod tests {
             assert_eq!(
                 columns(&lines[3..5]),
                 [
-                    "instruction: replay \"weekly note\", step 3 | control: Save | action: check it appears | result: done | approval: -",
+                    "instruction: replay \"weekly note\", step 3 | control: - | action: check a control appears | result: done | approval: -",
                     "instruction: replay \"weekly note\", step 4 | control: - | action: switch to the notepad window | result: already in front | approval: -",
                 ]
             );

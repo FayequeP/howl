@@ -7,7 +7,10 @@
 use super::{
     StoreError, TaskStore,
     record::{Executed, JournalEntry, Outcome, RecordError, record_task},
-    replay::{Confirmation, DesktopOperation, ReplayHost, ReplayOutcome, StopReason, replay_task},
+    replay::{
+        CONTROLS_UNREADABLE, Confirmation, DesktopOperation, ReplayHost, ReplayOutcome, StopReason,
+        replay_task,
+    },
     task::{AppRef, Task, TaskStep, TitleMatch, WindowMatch, WindowView, parameter_key},
 };
 use crate::{
@@ -480,10 +483,36 @@ pub enum ReplayEvent<'a> {
 }
 
 const STOPPED: &str = "you stopped the replay";
+const NOT_APPROVED: &str = "it was not approved";
+const NO_ADMIN: &str = "Howl never runs administrator actions";
+const CONTROL_CHANGED: &str = "the control changed before it could run";
 
 /// Whether the replay stopped because the person pressed the stop key.
 pub fn stopped_by_user(reason: &StopReason) -> bool {
     matches!(reason, StopReason::Failed(reason) if reason == STOPPED)
+}
+
+/// Whether a failed replay's reason is one of Howl's fixed texts, so it holds no window
+/// title, typed text or launch error and can be shown as is.
+pub fn fixed_reason(reason: &str) -> bool {
+    [NOT_APPROVED, NO_ADMIN, CONTROL_CHANGED, CONTROLS_UNREADABLE].contains(&reason)
+        || [
+            DesktopError::EmptyQuery,
+            DesktopError::NoMatch,
+            DesktopError::StaleWindow,
+            DesktopError::NotAppWindow,
+            DesktopError::InvalidApp,
+            DesktopError::AppNotFound,
+            DesktopError::TimeoutTooLong,
+            DesktopError::Minimized,
+            DesktopError::Disabled,
+            DesktopError::UserInputActive,
+            DesktopError::FocusRefused,
+            DesktopError::FocusLost,
+            DesktopError::InputRejected,
+        ]
+        .iter()
+        .any(|error| error.to_string() == reason)
 }
 
 /// How long replay waits for each step's effect: the same as a live instruction, so a
@@ -676,12 +705,10 @@ impl ReplayHost for LoopHost<'_> {
             StepOutcome::Completed(verification) => Ok(verification),
             StepOutcome::Stopped => Err(STOPPED.into()),
             StepOutcome::NeedsConfirmation(_) if self.ui.stopped() => Err(STOPPED.into()),
-            StepOutcome::NeedsConfirmation(_) => Err("it was not approved".into()),
-            StepOutcome::Blocked => Err("Howl never runs administrator actions".into()),
+            StepOutcome::NeedsConfirmation(_) => Err(NOT_APPROVED.into()),
+            StepOutcome::Blocked => Err(NO_ADMIN.into()),
             StepOutcome::ActionFailed(error) => Err(format!("the action failed ({error:?})")),
-            StepOutcome::Unmatched | StepOutcome::Ambiguous => {
-                Err("the control changed before it could run".into())
-            }
+            StepOutcome::Unmatched | StepOutcome::Ambiguous => Err(CONTROL_CHANGED.into()),
         }
     }
 
