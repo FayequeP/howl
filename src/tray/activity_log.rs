@@ -1,13 +1,15 @@
 //! A local, text-only record of what Howl did: when, the instruction, the control,
 //! the action, the result and any approval. It holds no screenshots and never the text
-//! Howl typed: a typed value is hidden from the instruction too, so a password or
-//! other secret typed through Howl never reaches the file.
+//! Howl typed: a typed value is hidden from the instruction and the control too, so a
+//! password or other secret typed through Howl never reaches the file. A text field's
+//! name is not written either, since some fields report what they hold as their name.
 
 use crate::shell::ConfirmationDetail;
 use howlpc::{
-    actions::contract::Operation,
+    actions::{contract::Operation, gesture::Gesture},
     commands::speech::is_dictation,
     core::contract::{Report, StepOutcome},
+    uia::contract::{Element, Role, Snapshot, TreeQuality},
     verification::contract::Verification,
 };
 use std::{
@@ -95,14 +97,23 @@ impl Entry {
         };
         let (control, action) = match &report.gesture {
             Some(gesture) => {
-                let words = gesture.words(&report.before);
-                (words.controls, words.action.to_string())
+                let touched = gesture.touched();
+                let controls = report
+                    .before
+                    .elements
+                    .iter()
+                    .filter(|element| touched.contains(&element.reference))
+                    .cloned();
+                (
+                    gesture_controls(gesture, controls),
+                    gesture.words(&report.before).action.to_string(),
+                )
             }
             None => (
-                report
-                    .target
-                    .as_ref()
-                    .map_or_else(|| "-".to_string(), |target| target.name.clone()),
+                report.target.as_ref().map_or_else(
+                    || "-".to_string(),
+                    |target| control_text(&target.name, target.role, operation),
+                ),
                 operation.map_or_else(|| "-".to_string(), action_text),
             ),
         };
@@ -123,15 +134,28 @@ impl Entry {
             Answer::Declined => "declined by you".to_string(),
             Answer::TimedOut => format!("no answer in {limit_seconds} s, counted as no"),
         };
+        let target = control_text(&detail.target, detail.role, Some(&detail.operation));
         let (control, action) = match &detail.gesture {
-            Some(approval) => (
-                format!(
-                    "{} (asked about {})",
-                    approval.words.controls, detail.target
-                ),
-                approval.words.action.to_string(),
-            ),
-            None => (detail.target.clone(), action_text(&detail.operation)),
+            Some(approval) => {
+                let controls = approval
+                    .gesture
+                    .touched()
+                    .into_iter()
+                    .zip(&approval.touched)
+                    .map(|(reference, (name, role))| Element {
+                        reference,
+                        role: *role,
+                        name: name.clone(),
+                    });
+                (
+                    format!(
+                        "{} (asked about {target})",
+                        gesture_controls(&approval.gesture, controls)
+                    ),
+                    approval.words.action.to_string(),
+                )
+            }
+            None => (target, action_text(&detail.operation)),
         };
         Self {
             at: SystemTime::now(),
@@ -185,6 +209,41 @@ pub fn instruction_text(clause: &str, operation: Option<&Operation>) -> String {
         None if is_dictation(clause) || mentions_typing(clause) => HIDDEN_INSTRUCTION.to_string(),
         None => clause.to_string(),
     }
+}
+
+/// A control's name as it may be written down. A text field (an edit box, document or
+/// editable combo box) is named by its kind, since its name can be what it holds; any
+/// other name has the value Howl typed in this step replaced.
+pub fn control_text(name: &str, role: Role, operation: Option<&Operation>) -> String {
+    match role {
+        Role::Edit => "edit box".into(),
+        Role::Document => "document".into(),
+        Role::Button | Role::Checkbox | Role::Other => {
+            match operation.and_then(typed_text).map(str::trim) {
+                Some(value) if !value.is_empty() => {
+                    hide(name, value).unwrap_or_else(|| name.to_string())
+                }
+                _ => name.to_string(),
+            }
+        }
+    }
+}
+
+/// The controls a gesture touched, each named as [`control_text`] names it. A gesture
+/// types nothing, so only a text field's name is left out.
+fn gesture_controls(gesture: &Gesture, touched: impl IntoIterator<Item = Element>) -> String {
+    let labels = Snapshot {
+        version: 0,
+        quality: TreeQuality::Usable,
+        elements: touched
+            .into_iter()
+            .map(|element| Element {
+                name: control_text(&element.name, element.role, None),
+                ..element
+            })
+            .collect(),
+    };
+    gesture.words(&labels).controls
 }
 
 fn typed_text(operation: &Operation) -> Option<&str> {
@@ -466,7 +525,13 @@ mod tests {
         (ActivityLog::new(Some(path.clone())), path)
     }
 
-    fn report(outcome: StepOutcome, name: &str, operation: Operation, approved: bool) -> Report {
+    fn report(
+        outcome: StepOutcome,
+        role: Role,
+        name: &str,
+        operation: Operation,
+        approved: bool,
+    ) -> Report {
         Report {
             outcome,
             before: Snapshot {
@@ -476,7 +541,7 @@ mod tests {
             },
             target: Some(Element {
                 reference: ElementRef { snapshot: 1, id: 2 },
-                role: Role::Edit,
+                role,
                 name: name.into(),
             }),
             operation: Some(operation),
@@ -495,6 +560,7 @@ mod tests {
         let secret = "Hunter2-Correct-Horse";
         let typed = report(
             StepOutcome::Completed(Verification::Verified),
+            Role::Edit,
             "Password",
             Operation::SetValue(secret.into()),
             false,
@@ -506,6 +572,7 @@ mod tests {
         .unwrap();
         let shouted = report(
             StepOutcome::ActionFailed(howlpc::actions::contract::ActionError::Unavailable),
+            Role::Edit,
             "PIN",
             Operation::Append(secret.to_lowercase()),
             false,
@@ -518,6 +585,7 @@ mod tests {
         // The resolver changed the text, so it cannot be found in the instruction.
         let normalized = report(
             StepOutcome::Completed(Verification::Verified),
+            Role::Edit,
             "Password",
             Operation::SetValue("hunter 2".into()),
             false,
@@ -525,7 +593,13 @@ mod tests {
         log.append(&Entry::step("type hunter two in password", &normalized))
             .unwrap();
         // Nothing resolved, so the typed text cannot be told apart from the rest.
-        let mut unmatched = report(StepOutcome::Unmatched, "", Operation::Invoke, false);
+        let mut unmatched = report(
+            StepOutcome::Unmatched,
+            Role::Other,
+            "",
+            Operation::Invoke,
+            false,
+        );
         unmatched.target = None;
         unmatched.operation = None;
         log.append(&Entry::step(
@@ -536,6 +610,7 @@ mod tests {
         let detail = ConfirmationDetail {
             impact: Impact::Send,
             target: "Message".into(),
+            role: Role::Edit,
             operation: Operation::SetValue(secret.into()),
             clause: format!("write {secret} in message"),
             remaining: String::new(),
@@ -558,10 +633,119 @@ mod tests {
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
+    /// Some edit and combo boxes report what they hold as their name, so the typed text
+    /// or the field's content would come back through the control column.
+    #[test]
+    fn a_field_that_echoes_its_content_as_its_name_never_puts_it_in_the_log() {
+        use howlpc::actions::gesture::{Click, Gesture};
+        let (log, path) = temp_log("echo");
+        let echoed = "meet me at 5, code 4417";
+        let clause = format!("type {echoed} into {echoed}");
+        let typed = report(
+            StepOutcome::Completed(Verification::Verified),
+            Role::Edit,
+            echoed,
+            Operation::SetValue(echoed.into()),
+            false,
+        );
+        let entry = Entry::step(&clause, &typed);
+        assert_eq!(entry.control, "edit box");
+        log.append(&entry).unwrap();
+        // A right click on the field, logged as a step and as an answer.
+        let mut clicked = report(
+            StepOutcome::Completed(Verification::Verified),
+            Role::Edit,
+            echoed,
+            Operation::Invoke,
+            false,
+        );
+        let target = clicked.target.clone().unwrap();
+        let gesture = Gesture::Click {
+            target: target.reference,
+            click: Click::Right,
+        };
+        clicked.before.elements.push(target);
+        clicked.gesture = Some(gesture.clone());
+        log.append(&Entry::step("right-click the note", &clicked))
+            .unwrap();
+        let detail = ConfirmationDetail {
+            impact: Impact::Send,
+            target: echoed.into(),
+            role: Role::Edit,
+            operation: Operation::SetValue(echoed.into()),
+            clause,
+            remaining: String::new(),
+            clarification: None,
+            gesture: None,
+        };
+        let asked = ConfirmationDetail {
+            impact: Impact::Delete,
+            operation: Operation::Invoke,
+            clause: "right-click the note".into(),
+            gesture: Some(crate::shell::GestureApproval {
+                words: gesture.words(&clicked.before),
+                gesture,
+                touched: vec![(echoed.into(), Role::Edit)],
+                identities: vec![None],
+                approved: Vec::new(),
+            }),
+            ..detail.clone()
+        };
+        for answer in [Answer::Approved, Answer::Declined, Answer::TimedOut] {
+            for detail in [&detail, &asked] {
+                log.append(&Entry::answer(detail, answer, 30)).unwrap();
+            }
+        }
+
+        let text = fs::read_to_string(&path).unwrap();
+        for leak in ["meet", "4417", "code"] {
+            assert!(!text.contains(leak), "{leak} leaked into:\n{text}");
+        }
+        assert!(text.contains(
+            "instruction: type [typed text hidden] into [typed text hidden] | control: edit box"
+        ));
+        assert!(text.contains("control: edit box | action: right-click"));
+        assert!(text.contains("control: edit box (asked about edit box)"));
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn labels_stay_readable_and_lose_only_the_typed_value() {
+        let click = Some(&Operation::Invoke);
+        assert_eq!(control_text("Save", Role::Button, click), "Save");
+        assert_eq!(control_text("Bold", Role::Checkbox, click), "Bold");
+        assert_eq!(
+            control_text("File > Save as", Role::Other, click),
+            "File > Save as"
+        );
+        assert_eq!(control_text("Subject", Role::Edit, click), "edit box");
+        assert_eq!(control_text("Page", Role::Document, click), "document");
+        let typed = Operation::SetValue("4417".into());
+        assert_eq!(
+            control_text("Code 4417", Role::Other, Some(&typed)),
+            "Code [typed text hidden]"
+        );
+        let detail = ConfirmationDetail {
+            impact: Impact::Delete,
+            target: "Delete draft".into(),
+            role: Role::Button,
+            operation: Operation::Invoke,
+            clause: "click delete draft".into(),
+            remaining: String::new(),
+            clarification: None,
+            gesture: None,
+        };
+        assert_eq!(
+            Entry::answer(&detail, Answer::Declined, 30).control,
+            "Delete draft"
+        );
+    }
+
     #[test]
     fn each_entry_is_one_line_with_time_instruction_control_action_result_and_approval() {
         let approved = report(
             StepOutcome::Completed(Verification::Verified),
+            Role::Button,
             "Delete draft",
             Operation::Invoke,
             true,
@@ -575,6 +759,7 @@ mod tests {
         );
         let asked = report(
             StepOutcome::NeedsConfirmation(Impact::Delete),
+            Role::Button,
             "Delete draft",
             Operation::Invoke,
             false,
@@ -586,7 +771,13 @@ mod tests {
         assert_eq!(
             Entry::step(
                 "click save",
-                &report(StepOutcome::Stopped, "Save", Operation::Invoke, false)
+                &report(
+                    StepOutcome::Stopped,
+                    Role::Button,
+                    "Save",
+                    Operation::Invoke,
+                    false
+                )
             )
             .result,
             "stopped before acting"
