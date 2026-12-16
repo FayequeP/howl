@@ -12,7 +12,7 @@ use crate::{
 use howlpc::{
     actions::{
         contract::{Action as UiAction, ActionError, Operation, Route},
-        desktop::Chord,
+        desktop::{Chord, Key, Modifiers},
     },
     brain::models::{ModelFailure, ModelSettings},
     commands::guide,
@@ -299,10 +299,38 @@ fn log_words(description: &str, op: &Op) -> (String, String) {
             activity_log::instruction_text(description, Some(&operation)),
             activity_log::action_text(&operation),
         ),
+        (Op::Press { keys, .. }, None) if types_a_character(keys) => (
+            description
+                .strip_prefix(&format!("Press {keys}"))
+                .map_or_else(
+                    || activity_log::HIDDEN_INSTRUCTION.to_owned(),
+                    |rest| format!("Press {}{rest}", activity_log::HIDDEN_TEXT),
+                ),
+            "press 1 character key (key not logged)".to_owned(),
+        ),
         (Op::Press { keys, .. }, None) => (description.to_owned(), format!("press {keys}")),
         (Op::Open { app }, None) => (description.to_owned(), format!("open {app}")),
         (_, None) => (description.to_owned(), op.verb().to_owned()),
     }
+}
+
+/// Whether pressing `keys` types a character, so a run of presses could spell out text.
+/// Ctrl+Alt counts too, as AltGr types characters on many layouts.
+fn types_a_character(keys: &str) -> bool {
+    keys.parse::<Chord>().is_ok_and(|chord| {
+        let printable = matches!(
+            chord.key,
+            Key::Letter(_)
+                | Key::Digit(_)
+                | Key::Space
+                | Key::Plus
+                | Key::Minus
+                | Key::Comma
+                | Key::Period
+        );
+        let Modifiers { ctrl, alt, .. } = chord.modifiers;
+        printable && ctrl == alt
+    })
 }
 
 /// The latest table the planner was given and the loop's snapshot it was read from.
@@ -557,7 +585,8 @@ impl State<'_, '_> {
             model_note: action.confirm.clone(),
             halt: None,
         };
-        let report = InstructionLoop {
+        let approved_by_you = approved.is_some();
+        let mut report = InstructionLoop {
             scope: desk.scope(),
             safety: &FixedPolicy,
             verifier: &mut EventVerifier,
@@ -575,6 +604,9 @@ impl State<'_, '_> {
         // A step that waited for an approval it did not get never ran: the answer's own
         // entry records it, or the stop's.
         if !matches!(report.outcome, StepOutcome::NeedsConfirmation(_)) {
+            // A yes the user gave through the planner, such as to a question the model
+            // added to a routine step, is the step's approval too.
+            report.approved |= approved_by_you;
             operator
                 .people
                 .presenter
@@ -1964,6 +1996,53 @@ mod tests {
     }
 
     /// A step the planner's safety asks about, answered each way.
+    #[test]
+    fn a_planner_key_press_that_types_a_character_is_logged_without_the_key() {
+        for keys in ["7", "shift+q"] {
+            let mut rig = Rig::new();
+            let press = format!(r#"{{"act":1,"step":1,"do":"press","keys":"{keys}"}}"#);
+            let mut model = model(&[&[
+                r#"{"step":1,"goal":"The code is entered"}"#,
+                &press,
+                r#"{"done":"Entered."}"#,
+            ]]);
+            rig.run(&mut task("enter the code"), &mut model, true, usize::MAX);
+            assert_eq!(rig.actions().len(), 1, "{:?}", rig.actions());
+            let lines = rig.log_lines();
+            assert_eq!(lines.len(), 2, "the yes and the press: {lines:#?}");
+            for line in &lines {
+                let fields = fields(line);
+                assert!(
+                    fields[0].starts_with("instruction: Press [typed text hidden] where"),
+                    "{fields:?}"
+                );
+                assert_eq!(fields[2], "action: press 1 character key (key not logged)");
+                assert!(!fields.join(" ").contains(keys), "{fields:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_yes_to_a_model_question_on_a_routine_step_stays_on_the_step_line() {
+        let mut rig = Rig::new();
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"The form is cleared"}"#,
+            r#"{"act":1,"step":1,"do":"click","control":4,"confirm":"Clear the form?"}"#,
+            r#"{"done":"Cleared."}"#,
+        ]]);
+        rig.run(&mut task("clear the form"), &mut model, true, usize::MAX);
+        let lines = rig.log_lines();
+        assert_eq!(lines.len(), 2, "{lines:#?}");
+        assert!(
+            lines[0].ends_with("approval: approved by you"),
+            "{lines:#?}"
+        );
+        assert!(
+            lines[1].ends_with("result: done | approval: approved by you"),
+            "{lines:#?}"
+        );
+    }
+
     fn send_answered(answer: Answer) -> (Rig, Ended) {
         let mut rig = Rig::new();
         let mut model = model(&[&[
