@@ -24,7 +24,7 @@ use howlpc::{
     safety::{
         FixedPolicy,
         contract::{Impact as ProductImpact, Proposal},
-        secret_field,
+        replacing_impact, secret_field,
     },
     uia::contract::{ElementRef, Role, Snapshot, TreeQuality},
     verification::{EventVerifier, contract::Verification},
@@ -594,7 +594,21 @@ impl Approver for Bridge<'_, '_, '_> {
         if state.stopped() {
             return Approval::Declined;
         }
-        if (state.people.ask)(&Question::from_request(request)) {
+        let mut request = request.clone();
+        if request.impact == Impact::Unrequested {
+            // Text over a field that holds text asks as a delete: one question, the
+            // delete first, which the loop then does not ask again.
+            let target = request
+                .control
+                .and_then(|control| state.last.as_ref()?.refs.get(&control).copied());
+            if let Some(target) = target {
+                let replacing = planner_impact(replacing_impact(state.desk.scope(), target));
+                if replacing.needs_approval() {
+                    request.impact = replacing;
+                }
+            }
+        }
+        if (state.people.ask)(&Question::from_request(&request)) {
             state.approved = Some((request.act, request.impact));
             Approval::Approved
         } else {
@@ -1759,7 +1773,7 @@ mod tests {
             let notepad = &mut rig.desk.windows[1];
             notepad.texts = vec![(notepad.controls[0].0, "Dear Sam,".into())];
             rig.run(
-                &mut task("open Notepad and write Milk, eggs, bread"),
+                &mut task("open Notepad and write a shopping list"),
                 &mut model(replies),
                 answer,
                 usize::MAX,

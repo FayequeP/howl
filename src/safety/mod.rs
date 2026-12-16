@@ -63,9 +63,15 @@ pub fn typing_impact<R: UiReader + ?Sized>(
     reader: &mut R,
     target: ElementRef,
 ) -> Impact {
-    if !matches!(operation, Operation::SetValue(text) if !text.is_empty())
-        || reader.is_save_file_name(target)
-    {
+    if !matches!(operation, Operation::SetValue(text) if !text.is_empty()) {
+        return Impact::Routine;
+    }
+    replacing_impact(reader, target)
+}
+
+/// What typing text into `target` risks, the field's whole value being replaced.
+pub fn replacing_impact<R: UiReader + ?Sized>(reader: &mut R, target: ElementRef) -> Impact {
+    if reader.is_save_file_name(target) {
         return Impact::Routine;
     }
     match reader.value(target).as_deref() {

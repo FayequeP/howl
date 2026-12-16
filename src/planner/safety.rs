@@ -1,5 +1,5 @@
 use super::{
-    action::{ActId, Action, Op, StepId},
+    action::{ActId, Action, ControlId, Op, StepId},
     boundary::{Control, Snapshot},
 };
 use crate::{
@@ -47,6 +47,8 @@ pub struct ApprovalRequest {
     pub act: ActId,
     pub step: StepId,
     pub impact: Impact,
+    /// The control the action acts on, if any.
+    pub control: Option<ControlId>,
     /// Built by Howl from the action and the controls table.
     pub description: String,
     /// The model's own question, shown as a note. Untrusted.
@@ -464,29 +466,32 @@ pub fn approval_for(
         act: action.id,
         step: action.step,
         impact,
+        control: action.op.control(),
         description: describe(action, snapshot),
         model_note: action.confirm.clone(),
     })
 }
 
-/// Whether `text` is the user's own words: its words, ignoring case and the
-/// punctuation around each word, appear in that order in one instruction.
+/// Whether `text` is the user's own words: blank, or its words, ignoring case,
+/// appear in that order in one instruction.
 fn given(text: &str, instructions: &[String]) -> bool {
     let wanted = loose_words(text);
-    wanted.is_empty()
-        || instructions.iter().any(|instruction| {
-            loose_words(instruction)
-                .windows(wanted.len())
-                .any(|run| run == wanted.as_slice())
-        })
+    text.trim().is_empty()
+        || !wanted.is_empty()
+            && instructions.iter().any(|instruction| {
+                loose_words(instruction)
+                    .windows(wanted.len())
+                    .any(|run| run == wanted.as_slice())
+            })
 }
 
+/// Lowercase words split at spaces, quotes, brackets and punctuation that joins or
+/// ends words. Signs, currency and percent marks and inner points stay part of a
+/// word, so "-14", "14%" and "$500" each differ from "14" and "500".
 fn loose_words(text: &str) -> Vec<String> {
-    text.split_whitespace()
-        .map(|word| {
-            word.trim_matches(|c: char| !c.is_alphanumeric())
-                .to_lowercase()
-        })
+    const SEPARATORS: &str = "=:\"'`()[]{}<>,;!?|“”‘’«»…";
+    text.split(|c: char| c.is_whitespace() || SEPARATORS.contains(c))
+        .map(|word| word.trim_end_matches('.').to_lowercase())
         .filter(|word| !word.is_empty())
         .collect()
 }
@@ -1000,5 +1005,39 @@ mod tests {
         );
         multi.op = Op::Click { control: 7 };
         assert_eq!(approval_for(&multi, &snapshot, &[]), None);
+    }
+
+    #[test]
+    fn only_blank_text_counts_as_given_without_words() {
+        let asked = ["write a note".to_owned()];
+        assert!(given("   ", &asked));
+        for text in ["...", "-", "😀", "!?"] {
+            assert!(!given(text, &asked), "{text:?}");
+        }
+        assert!(given("😀", &["add 😀 at the end".to_owned()]));
+    }
+
+    #[test]
+    fn signs_currency_and_percent_marks_change_a_value() {
+        let asked = ["set the size to 14, the budget to 500 and the tip to 12%.".to_owned()];
+        for text in ["14", "500", "12%", "12% ", "14."] {
+            assert!(given(text, &asked), "{text:?}");
+        }
+        for text in ["-14", "14%", "$500", "12", "+14", "1.4"] {
+            assert!(!given(text, &asked), "{text:?}");
+        }
+        assert!(given("-3.5", &["move it by -3.5 cm".to_owned()]));
+    }
+
+    #[test]
+    fn a_value_joined_to_the_word_before_it_still_counts_as_given() {
+        for (instruction, text) in [
+            ("set Name=Asha", "Asha"),
+            ("write:'Hello World'", "Hello World"),
+            ("type this:\"Hello World\"", "Hello World"),
+            ("fill (Asha Rao) in", "Asha Rao"),
+        ] {
+            assert!(given(text, &[instruction.to_owned()]), "{instruction:?}");
+        }
     }
 }
