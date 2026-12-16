@@ -222,7 +222,8 @@ pub fn instruction_text(clause: &str, operation: Option<&Operation>) -> String {
 /// down. A text field (an edit box, document or editable combo box) is named by its
 /// kind, since its name can be what it holds. Any other control can be a read-only combo
 /// box, slider or spinner whose name is its value, so its name is kept only when the
-/// logged instruction already says it; a button's or checkbox's name is a label. The
+/// instruction, as the log line writes it, already says it; a button's or checkbox's
+/// name is a label. The
 /// value Howl typed in this step is replaced in every name that is kept.
 pub fn control_text(
     name: &str,
@@ -238,7 +239,9 @@ pub fn control_text(
         Role::Edit => "edit box".into(),
         Role::Document => "document".into(),
         Role::Button | Role::Checkbox => label,
-        Role::Other if label.trim().is_empty() || hide(instruction, label.trim()).is_some() => {
+        Role::Other
+            if label.trim().is_empty() || hide(&field(instruction), label.trim()).is_some() =>
+        {
             label
         }
         Role::Other => "control".into(),
@@ -805,6 +808,38 @@ mod tests {
             false,
         );
         assert_eq!(Entry::step("select Archive", &named).control, "Archive");
+    }
+
+    /// The log line cuts a long instruction, so a name the cut part held is not in the
+    /// file's instruction column and is left out of the control column too.
+    #[test]
+    fn a_value_control_named_only_past_the_cut_of_a_long_instruction_is_not_logged() {
+        let clause = format!("click{}Account 4417", " ".repeat(FIELD_LIMIT));
+        let clicked = report(
+            StepOutcome::Completed(Verification::Verified),
+            Role::Other,
+            "Account 4417",
+            Operation::Invoke,
+            false,
+        );
+        let detail = ConfirmationDetail {
+            impact: Impact::Pay,
+            target: "Account 4417".into(),
+            role: Role::Other,
+            operation: Operation::Invoke,
+            clause: clause.clone(),
+            remaining: String::new(),
+            clarification: None,
+            gesture: None,
+        };
+        let mut lines = vec![Entry::step(&clause, &clicked).line()];
+        for answer in [Answer::Approved, Answer::Declined, Answer::TimedOut] {
+            lines.push(Entry::answer(&detail, answer, 30).line());
+        }
+        for line in &lines {
+            assert!(!line.contains("4417"), "{line}");
+            assert!(line.contains("| control: control |"), "{line}");
+        }
     }
 
     #[test]
