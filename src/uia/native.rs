@@ -415,10 +415,18 @@ impl NativeUi {
         crate::safety::windows::is_password_field(&self.shared.element(reference)?)
     }
 
-    /// `IsPassword` of the control with keyboard focus; `None` when unreadable.
+    /// `IsPassword` of the control with keyboard focus in this window; `None` when
+    /// unreadable, or when the focus may be in another window.
     pub fn focused_is_password(&self) -> Option<bool> {
-        let focused = unsafe { self.shared.automation.GetFocusedElement() }.ok()?;
-        crate::safety::windows::is_password_field(&focused)
+        let session = &self.shared;
+        let focused = unsafe { session.automation.GetFocusedElement() }.ok()?;
+        let in_front = unsafe { GetForegroundWindow() } == session.window;
+        let process = unsafe { focused.CurrentProcessId() }
+            .ok()
+            .and_then(|process| u32::try_from(process).ok());
+        super::focus_in_window(in_front, process, session.process_id(), || {
+            crate::safety::windows::is_password_field(&focused)
+        })
     }
 
     /// Bind the reader, events and executor to the foreground window at open.
