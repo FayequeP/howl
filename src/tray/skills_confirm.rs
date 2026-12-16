@@ -42,12 +42,16 @@ impl SavedStepQuestion {
 
     /// The activity log's record of the answer. Text the step would type is never in it.
     pub fn entry(&self, answer: Answer, limit_seconds: u64) -> Entry {
+        let description = &self.request.description;
         let description = match self.request.value.as_deref() {
-            Some(value) if !value.is_empty() && self.request.description.contains(value) => {
-                self.request.description.replace(value, HIDDEN_TEXT)
+            Some(value) if !value.is_empty() && description.contains(value) => {
+                description.replace(value, HIDDEN_TEXT)
             }
             Some(_) => HIDDEN_INSTRUCTION.to_owned(),
-            None => self.request.description.clone(),
+            None => match opens_first(description) {
+                Some(app) => format!("open {app} first"),
+                None => description.clone(),
+            },
         };
         Entry {
             at: SystemTime::now(),
@@ -70,6 +74,15 @@ impl SavedStepQuestion {
             },
         }
     }
+}
+
+/// The app in a question about opening it before a step, "open <app> for <step>". The
+/// step's own description can hold the text it types, so only the app is kept.
+fn opens_first(description: &str) -> Option<&str> {
+    description
+        .strip_prefix("open ")?
+        .split_once(" for ")
+        .map(|(app, _)| app)
 }
 
 /// Hand the question to the window thread through `post` and wait for the answer. Only
@@ -155,5 +168,28 @@ mod tests {
         let line = line.unwrap();
         assert!(!line.contains("hunter2-secret"), "{line}");
         assert!(line.contains(HIDDEN_TEXT), "{line}");
+    }
+
+    #[test]
+    fn a_question_to_open_an_app_first_never_logs_the_step_text() {
+        let open_first = Confirmation {
+            step: 0,
+            description:
+                "open powershell for type \"meet me at 5, code 4417\" into field \"Text editor\""
+                    .into(),
+            impact: Impact::Unknown,
+            value: None,
+        };
+        for answer in [
+            Some(Answer::Approved),
+            Some(Answer::Declined),
+            Some(Answer::TimedOut),
+        ] {
+            let (_, line) = answer_with(answer, &open_first);
+            let line = line.unwrap();
+            assert!(!line.contains("4417"), "{line}");
+            assert!(!line.contains("meet me"), "{line}");
+            assert!(line.contains("step 1: open powershell first"), "{line}");
+        }
     }
 }
