@@ -23,9 +23,11 @@ pub mod error;
 pub mod install;
 pub mod memory;
 pub mod server;
+pub mod settings;
 
 pub use catalog::{ModelSpec, default_model, enabled_by_default};
 pub use error::LocalModelError;
 pub use install::{Installed, LocalInstall};
 pub use memory::{Memory, check_memory};
 pub use server::{LocalModel, LocalModelConfig};
+pub use settings::{LocalSettings, LocalSettingsFile};

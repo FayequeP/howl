@@ -114,7 +114,7 @@ impl WizardStep {
             ),
             Self::Models => concat!(
                 "Zipline works without any AI model, using its built-in rules. ",
-                "Models are off in this version; turning one on will come later in the tray menu."
+                "Models are off until you turn one on, anytime from the tray menu: Models..."
             ),
             Self::VoiceModel => concat!(
                 "Zipline listens to your voice offline on this PC — free, no account, and no GPU required.\r\n\r\n",
@@ -639,7 +639,7 @@ mod tests {
         assert_eq!(state.primary_button_label(), None);
         assert!(!state.primary_button_enabled());
         let body = WizardStep::Models.body().to_lowercase();
-        assert!(body.contains("off in this version"), "{body}");
+        assert!(body.contains("tray menu: models..."), "{body}");
         assert!(!body.contains("provider settings"), "{body}");
 
         let anthropic = ModelSettings::Anthropic {
