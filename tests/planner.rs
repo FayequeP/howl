@@ -115,7 +115,7 @@ fn a_multi_step_form_fill_runs_to_done() {
             .iter()
             .all(|step| step.state == StepState::Done)
     );
-    assert!(rig.prompt(1).contains("14|edit|First name||yes"));
+    assert!(rig.prompt(1).contains("14|edit|First name\n"));
     assert!(
         rig.prompt(1)
             .ends_with("Plan: empty\nNext ids: step 1, act 1")
@@ -967,6 +967,166 @@ fn a_stop_before_the_first_reply_asks_no_model() {
     assert_eq!(rig.run(&mut task("Fill this form")), Outcome::Stopped);
     assert!(rig.model.prompts.is_empty());
     assert!(rig.executed().is_empty());
+}
+
+/// The screen read under another window's title until the first `reads` reads are
+/// spent, as when the dialog a prompt showed closes before its key press runs.
+struct Retitled {
+    screen: FakeScreen,
+    title: &'static str,
+    reads: usize,
+}
+
+impl Observer for Retitled {
+    fn snapshot(&mut self) -> Snapshot {
+        let mut snapshot = self.screen.snapshot();
+        if self.reads > 0 {
+            self.reads -= 1;
+            snapshot.window = self.title.into();
+        }
+        snapshot
+    }
+
+    fn evidence(&mut self, action: &Action, before: &Snapshot) -> Evidence {
+        self.screen.evidence(action, before)
+    }
+}
+
+/// A window that is replaced by another with the same title once the trace holds a
+/// line starting with `after`.
+struct Reopened {
+    screen: FakeScreen,
+    trace: Trace,
+    after: &'static str,
+}
+
+impl Observer for Reopened {
+    fn snapshot(&mut self) -> Snapshot {
+        let replaced = self
+            .trace
+            .borrow()
+            .iter()
+            .any(|line| line.starts_with(self.after));
+        Snapshot {
+            window_id: Some(if replaced { 2 } else { 1 }),
+            ..self.screen.snapshot()
+        }
+    }
+
+    fn evidence(&mut self, action: &Action, before: &Snapshot) -> Evidence {
+        self.screen.evidence(action, before)
+    }
+}
+
+#[test]
+fn a_held_key_press_does_not_run_in_another_window_with_the_same_title() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"The name is filled in"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":14,"text":"Asha"}"#,
+                r#"{"step":2,"goal":"The name is selected"}"#,
+                r#"{"act":2,"step":2,"do":"press","keys":"ctrl+a"}"#,
+            ])
+            .lines(&[r#"{"cancel":1}"#])
+            .lines(&[r#"{"cancel":2}"#, r#"{"done":"Nothing left to do."}"#])
+    });
+    rig.screen = rig.screen.clone().ignore(14);
+    let mut task = task("select the name");
+    let mut executor = rig.screen.clone();
+    let mut observer = Reopened {
+        screen: rig.screen.clone(),
+        trace: rig.trace.clone(),
+        after: "exec act 1:",
+    };
+    let clock: &dyn Clock = &rig.clock;
+    let outcome = task.run(&mut Boundaries {
+        model: &mut rig.model,
+        executor: &mut executor,
+        observer: &mut observer,
+        approver: &mut rig.approver,
+        inbox: rig.inbox.as_mut(),
+        clock,
+    });
+
+    assert_eq!(outcome, Outcome::Done("Nothing left to do.".into()));
+    assert_eq!(rig.executed().len(), 1, "{:?}", rig.executed());
+    assert!(matches!(
+        task.queue().act(2).map(|act| &act.state),
+        Some(ActState::Failed(problem)) if problem.contains("not the one this key press was planned for")
+    ));
+}
+
+#[test]
+fn an_approved_key_press_does_not_run_in_another_window_with_the_same_title() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"The message is deleted"}"#,
+                r#"{"act":1,"step":1,"do":"press","keys":"ctrl+d"}"#,
+            ])
+            .lines(&[r#"{"cancel":1}"#, r#"{"done":"Nothing left to do."}"#])
+    });
+    let mut task = task("delete the message");
+    let mut executor = rig.screen.clone();
+    let mut observer = Reopened {
+        screen: rig.screen.clone(),
+        trace: rig.trace.clone(),
+        after: "approval act 1",
+    };
+    let clock: &dyn Clock = &rig.clock;
+    let outcome = task.run(&mut Boundaries {
+        model: &mut rig.model,
+        executor: &mut executor,
+        observer: &mut observer,
+        approver: &mut rig.approver,
+        inbox: rig.inbox.as_mut(),
+        clock,
+    });
+
+    assert_eq!(outcome, Outcome::Done("Nothing left to do.".into()));
+    assert_eq!(rig.approver.requests.len(), 1);
+    assert!(rig.executed().is_empty(), "{:?}", rig.executed());
+    assert!(matches!(
+        task.queue().act(1).map(|act| &act.state),
+        Some(ActState::Failed(problem)) if problem.contains("while waiting for approval")
+    ));
+}
+
+#[test]
+fn a_key_press_planned_for_a_dialog_does_not_run_after_the_dialog_closed() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"The size field is selected"}"#,
+                r#"{"act":1,"step":1,"do":"press","keys":"ctrl+a"}"#,
+            ])
+            .lines(&[r#"{"cancel":1}"#, r#"{"done":"Nothing left to do."}"#])
+    });
+    let mut task = task("select the size");
+    let mut executor = rig.screen.clone();
+    let mut observer = Retitled {
+        screen: rig.screen.clone(),
+        title: "Font",
+        reads: 1,
+    };
+    let clock: &dyn Clock = &rig.clock;
+    let outcome = task.run(&mut Boundaries {
+        model: &mut rig.model,
+        executor: &mut executor,
+        observer: &mut observer,
+        approver: &mut rig.approver,
+        inbox: rig.inbox.as_mut(),
+        clock,
+    });
+
+    assert_eq!(outcome, Outcome::Done("Nothing left to do.".into()));
+    assert!(rig.prompt(1).contains("Window: Font"));
+    assert!(rig.executed().is_empty(), "{:?}", rig.executed());
+    assert!(matches!(
+        task.queue().act(1).map(|act| &act.state),
+        Some(ActState::Failed(problem)) if problem.contains("not the one this key press was planned for")
+    ));
 }
 
 /// Reads the screen through `screen` and marks the read, as a big window does

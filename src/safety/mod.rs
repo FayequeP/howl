@@ -84,27 +84,30 @@ fn can_click(operation: &Operation) -> bool {
     )
 }
 
+/// Button names that only agree, lowercased: such a button does whatever the window
+/// around it is asking about.
+pub const AGREEING: &[&str] = &[
+    "ok",
+    "okay",
+    "yes",
+    "continue",
+    "confirm",
+    "done",
+    "proceed",
+    "apply",
+    "next",
+    "finish",
+    "agree",
+    "i agree",
+    "go",
+    "go ahead",
+    "sure",
+    "yes please",
+];
+
 /// A button whose name only agrees, such as OK, Yes or Continue, does whatever the
 /// window around it is asking about.
 fn only_confirms(name: &str) -> bool {
-    const AGREEING: &[&str] = &[
-        "ok",
-        "okay",
-        "yes",
-        "continue",
-        "confirm",
-        "done",
-        "proceed",
-        "apply",
-        "next",
-        "finish",
-        "agree",
-        "i agree",
-        "go",
-        "go ahead",
-        "sure",
-        "yes please",
-    ];
     let name = normalize_name(name);
     let words: Vec<&str> = name
         .split(|c: char| !c.is_alphanumeric())

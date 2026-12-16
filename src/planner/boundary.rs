@@ -24,6 +24,9 @@ pub struct Snapshot {
     /// Increases whenever the observer reads the screen again.
     pub version: u64,
     pub window: String,
+    /// The window the table was read from, as the desk identifies it (a window
+    /// handle), when known. Two windows with the same title stay apart.
+    pub window_id: Option<u64>,
     pub controls: Vec<Control>,
     /// The control with keyboard focus, when the observer knows it and it is
     /// in `controls`. A key press without a control goes there.

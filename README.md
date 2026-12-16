@@ -178,6 +178,11 @@ local model runs on this PC and is on by default with 8 GB of memory or more
 (off below); it downloads only when you press Download. No task data (your
 instructions or the window's controls) leaves the PC unless you switch on a
 cloud model, and ChatGPT sign-in contacts OpenAI only when you press it.
+The local model and the voice recogniser unload after five minutes without
+use and load again on the next request. To answer sooner after a start, Howl
+saves the model's reading of its own fixed instructions (no task data, about
+90-240 MB) in `%LOCALAPPDATA%\HowlPC\llm\prompt-state`; uninstalling with
+data removal deletes it with the rest.
 
 ## Voice CLI
 
@@ -255,7 +260,7 @@ different features: `core::Engine` (tests and benchmarks only),
 
 | Module | Path | Responsibility and key interface |
 | --- | --- | --- |
-| Core | `src/core/` | Compose snapshot, command, safety, action, and verification via `Engine::run_step`. Used by tests and benchmarks, not by a shipped binary. |
+| Core | `src/core/` | Compose snapshot, command, safety, action, and verification via `Engine::run_step` (tests and benchmarks only). Its `InstructionLoop` runs one instruction in the tray, the tray planner, saved-task replay and the voice CLI. |
 | App | `src/app/` | Host the voice CLI: target drivers (`fixture`, `chrome`, `edge`, `cdp`, and native Windows `desktop` UIA), safety confirmation, skill replay, Explorer file commands, and optional brain wiring. Its script runner with `:record` and other colon commands is reachable only from tests. |
 | UI Automation | `src/uia/` | Bulk UIA snapshots, tree quality, versioned references, and event subscriptions via `UiReader` / `UiEvents`. An element is a reference, one of five roles and a name. |
 | OCR | `src/ocr/` | Read the text in a caller-supplied screen rectangle with Windows OCR via `OcrReader`. Used only by the `howl ocr` subcommand; nothing detects changed regions or calls it as a fallback. |
@@ -263,9 +268,9 @@ different features: `core::Engine` (tests and benchmarks only),
 | Verification | `src/verification/` | Match expected post-action events via `Verifier`; lack of evidence is `Unknown`. |
 | Browser | `src/browser/` | Adapt CDP for a separate Edge or Chrome automation profile via `BrowserDriver`. Voice CLI only. |
 | Commands | `src/commands/` | Resolve common commands (click, type into, append, set, clear, toggle, select, scroll, bare button words) against the accessible UI via `CommandResolver` (`Grammar`) and assign trusted impact; no model, and no guessing between ambiguous matches. |
-| Planner | `src/planner/` | Turn a streamed model reply ([format](docs/planner-reply-format.md)) into a steerable queue of steps via `Task::run`: actions start before the reply ends, a step counts only on observer evidence, failures hold later steps, and trusted code decides what needs approval. Portable logic with scripted fakes; not wired into any binary. |
-| Skills | `src/skills/` | Saved tasks: the app and window a task runs in, control steps as role/name anchors, open/switch/key/wait-for-window steps, `{parameter}` text filled at replay, and the impact class recorded with each step. `record_task` turns an engine's journal of verified steps into a task, dropping failures and corrections; `replay_task` drives a `ReplayHost`, opening or switching to the app first, asking only for steps whose recorded or live class is not routine, and stopping at the first step it cannot find or confirm. The store reads version 1 and 2 files, writes version 1 while every task fits it, and lists, renames and deletes. Not yet wired to the tray or CLI: the CLI still records from tests only and replays through the older skill path. |
-| Brain | `src/brain/` | Suggest one typed action for an unmatched step via `Brain`; providers never dispatch actions. Not wired into the tray; see [Status](#status). |
+| Planner | `src/planner/` | Turn a streamed model reply ([format](docs/planner-reply-format.md)) into a steerable queue of steps via `Task::run`: actions start before the reply ends, a step counts only on observer evidence, failures hold later steps, and trusted code decides what needs approval. The tray runs it for multi-step tasks, with the model chosen in the Models window. |
+| Skills | `src/skills/` | Saved tasks: the app and window a task runs in, control steps as role/name anchors, open/switch/key/wait-for-window steps, `{parameter}` text filled at replay, and the impact class recorded with each step. `record_task` turns an engine's journal of verified steps into a task, dropping failures and corrections; `replay_task` drives a `ReplayHost`, opening or switching to the app first, asking only for steps whose recorded or live class is not routine, and stopping at the first step it cannot find or confirm. The store reads version 1 and 2 files, writes version 1 while every task fits it, and lists, renames and deletes. The tray saves, lists, runs and deletes saved tasks ("remember this as <name>", "what have I saved", "<name>", "forget <name>", and the tray menu) in `%LOCALAPPDATA%\HowlPC\skills.txt`, replaying each control step through the shared instruction loop and asking for risky steps every time. The voice CLI still replays through the older skill path and records from tests only. |
+| Brain | `src/brain/` | Model settings, keys in Windows Credential Manager, ChatGPT sign-in and the cloud model for tray tasks via `brain::models`, which the Models window and the tray planner use. `Brain` gives the voice CLI's `--brain` one suggested action for an unmatched step; providers never dispatch actions. |
 | Voice | `src/voice/` | CPU-only push-to-talk transcription with Vosk via `VoiceInput`. |
 | Overlay | `src/overlay/` | Click-through target outline and cursor, and the wolf companion with its status pill at the top of the screen (draggable by the head), for progress, confirmation, and result hints via `Overlay`. |
 | Tray | `src/tray/` | Native Windows notification icon, global shortcut (hold to talk, tap to type), stop keys and Stop bar, pause when the user touches the mouse or keyboard, outline before acting, voice setup, confirmation dialog that counts no answer in 30 s as no, a local text-only activity log (`%LOCALAPPDATA%\HowlPC\activity.log`, never typed text), and the Models window that chooses the model for multi-step tasks. |

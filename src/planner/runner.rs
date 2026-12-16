@@ -142,6 +142,9 @@ pub struct Task {
     writing: bool,
     /// The control ids of the table the last prompt showed.
     shown: Option<Vec<ControlId>>,
+    /// The window each key press without a control was planned in. A key press goes
+    /// wherever the focus is, so it runs only in that window.
+    planned_in: HashMap<ActId, (Option<u64>, String)>,
 }
 
 impl Task {
@@ -162,6 +165,7 @@ impl Task {
             hold: false,
             writing: false,
             shown: None,
+            planned_in: HashMap::new(),
         }
     }
 
@@ -327,6 +331,12 @@ impl Task {
                             if new_step {
                                 self.new_steps += 1;
                             }
+                            if let Record::Act(action) = &record
+                                && matches!(action.op, Op::Press { control: None, .. })
+                            {
+                                self.planned_in
+                                    .insert(action.id, (table.window_id, table.window.clone()));
+                            }
                         }
                     }
                     if !self.hold {
@@ -444,6 +454,20 @@ impl Task {
             self.queue.record(act, ActState::Failed(problem));
             return Ok(());
         }
+        if self
+            .planned_in
+            .get(&act)
+            .is_some_and(|planned| !same_window(planned, &before))
+        {
+            self.queue.record(
+                act,
+                ActState::Failed(format!(
+                    "the window is now \"{}\", not the one this key press was planned for",
+                    before.window
+                )),
+            );
+            return Ok(());
+        }
 
         let attempt = (action.op.signature(), before.fingerprint());
         if self.attempts.get(&attempt).copied().unwrap_or_default() >= self.limits.max_repeats {
@@ -461,6 +485,10 @@ impl Task {
             let now = hands.observer.snapshot();
             if safety::describe(&action, &now) != request.description
                 || unusable_target(&action.op.control(), &now).is_some()
+                || self
+                    .planned_in
+                    .get(&act)
+                    .is_some_and(|planned| !same_window(planned, &now))
             {
                 self.queue.record(
                     act,
@@ -511,5 +539,14 @@ fn unusable_target(control: &Option<u32>, snapshot: &Snapshot) -> Option<String>
         None => Some(format!("control {id} is no longer on screen")),
         Some(row) if !row.enabled => Some(format!("control {id} is disabled")),
         Some(_) => None,
+    }
+}
+
+/// Whether `now` is the window a key press was planned in: the same window handle
+/// when both are known, else the same title.
+fn same_window((id, title): &(Option<u64>, String), now: &Snapshot) -> bool {
+    match (id, now.window_id) {
+        (Some(id), Some(now_id)) => *id == now_id,
+        _ => *title == now.window,
     }
 }

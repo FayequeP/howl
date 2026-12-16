@@ -97,7 +97,8 @@ impl WizardStep {
                 "Tell the wolf what to do in the app you are using. ",
                 "It finds the button or box, outlines it, and does it for you.\r\n\r\n",
                 "Howl is free and runs on this PC. ",
-                "Nothing leaves your PC unless you switch on a cloud model."
+                "It goes online only when you sign in to or switch on a cloud model, ",
+                "and for downloads you agree to."
             ),
             Self::TryIt => concat!(
                 "1. Open Notepad.\r\n",
@@ -109,7 +110,9 @@ impl WizardStep {
                 "Before each action the wolf outlines the control for one second. ",
                 "Press Esc twice to stop it before it acts.\r\n\r\n",
                 "It asks first for Send, Delete, Pay, Install or permission controls, ",
-                "and for OK or Yes in a window that mentions one. It refuses admin prompts.\r\n\r\n",
+                "and before it clicks, ticks or selects any button that only agrees, ",
+                "such as OK, Yes, Continue, Confirm, Next or Apply, in a window that mentions one. ",
+                "It refuses admin prompts.\r\n\r\n",
                 "It says Done only when it sees the change happen."
             ),
             Self::Models => concat!(
@@ -578,18 +581,98 @@ mod tests {
     fn the_guide_promises_only_what_the_safety_rules_do() {
         let guide = WizardStep::QuickGuide.body().to_lowercase();
         assert!(!guide.contains("always"), "{guide}");
-        assert!(guide.contains("ok or yes in a window"), "{guide}");
+        assert!(
+            guide.contains("clicks, ticks or selects any button that only agrees"),
+            "{guide}"
+        );
         assert!(guide.contains("one second"), "{guide}");
+    }
+
+    /// The safety page and the safety check agree: every button it names only agrees,
+    /// and every agreeing button, clicked, ticked or selected, asks like a delete in a
+    /// window that mentions one and does not ask with nothing risky in its window.
+    #[test]
+    fn the_buttons_the_guide_names_ask_in_a_window_that_mentions_a_risk() {
+        use howlpc::{
+            actions::contract::{Action, Operation},
+            safety::{
+                AGREEING, assess_resolved_target,
+                contract::{Impact, Proposal},
+            },
+            uia::contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
+        };
+        let guide = WizardStep::QuickGuide.body();
+        assert!(guide.contains("clicks, ticks or selects"), "{guide}");
+        let named = guide
+            .split("such as ")
+            .nth(1)
+            .and_then(|rest| rest.split(", in a window").next())
+            .expect(guide);
+        let buttons: Vec<String> = named
+            .split([',', ' '])
+            .filter(|word| !word.is_empty() && *word != "or")
+            .map(str::to_lowercase)
+            .collect();
+        assert_eq!(buttons.len(), 6, "{named}");
+        for button in &buttons {
+            assert!(AGREEING.contains(&button.as_str()), "{button}");
+        }
+
+        let impact = |message: &str, button: &str, operation: Operation| {
+            let snapshot = Snapshot {
+                version: 7,
+                quality: TreeQuality::Usable,
+                elements: [(Role::Other, message), (Role::Button, button)]
+                    .iter()
+                    .enumerate()
+                    .map(|(id, &(role, name))| Element {
+                        reference: ElementRef {
+                            snapshot: 7,
+                            id: id as u64,
+                        },
+                        role,
+                        name: name.to_string(),
+                    })
+                    .collect(),
+            };
+            let proposal = Proposal {
+                action: Action {
+                    target: snapshot.elements[1].reference,
+                    operation,
+                },
+                impact: Impact::Routine,
+            };
+            assess_resolved_target(&snapshot, proposal, false)
+                .unwrap()
+                .0
+                .impact
+        };
+        for &button in AGREEING {
+            for operation in [Operation::Invoke, Operation::Toggle, Operation::Select] {
+                assert_eq!(
+                    impact("This item will be permanently deleted.", button, operation),
+                    Impact::Delete,
+                    "{button}"
+                );
+            }
+            assert_eq!(
+                impact("The report was saved.", button, Operation::Invoke),
+                Impact::Routine,
+                "{button}"
+            );
+        }
     }
 
     #[test]
     fn the_first_steps_introduce_the_wolf_and_a_typed_try_it() {
         let welcome = WizardStep::Welcome.body();
         assert!(welcome.contains("wolf"), "{welcome}");
+        assert!(!welcome.contains("Nothing leaves"), "{welcome}");
         assert!(
-            welcome.contains("Nothing leaves your PC unless you switch on a cloud model"),
+            welcome.contains("online only when you sign in to or switch on a cloud model"),
             "{welcome}"
         );
+        assert!(welcome.contains("downloads you agree to"), "{welcome}");
         let try_it = WizardStep::TryIt.body();
         assert!(
             try_it.contains("Press Ctrl+Alt+Space and type: click File"),

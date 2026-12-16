@@ -45,7 +45,9 @@ const MODEL_OFF: &str =
 const SUMMARY_LIMIT: usize = 120;
 
 /// Which model a task uses: the cloud model the user switched on, else the local model
-/// when it is on and downloaded, else nothing, with the reason in plain words.
+/// when it is on and downloaded, else nothing, with the reason in plain words. Cloud
+/// settings that cannot be read choose nothing, so the user's cloud choice is never
+/// silently replaced by the local model.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Choice {
     Cloud(ModelSettings),
@@ -89,20 +91,18 @@ pub fn choose(
     local: Option<&'static ModelSpec>,
     local_ready: impl Fn(&ModelSpec) -> Result<(), LocalModelError>,
 ) -> Choice {
-    let unreadable = match cloud {
-        Ok(ModelSettings::Off) => None,
+    match cloud {
+        Ok(ModelSettings::Off) => {}
         Ok(settings) => return Choice::Cloud(settings),
-        Err(failure) => Some(failure),
-    };
-    let missing = |text: &str| match unreadable {
-        Some(failure) => Choice::None(format!("{} {text}", failure.message())),
-        None => Choice::None(text.to_owned()),
-    };
+        Err(failure) => return Choice::None(format!("{} Nothing was run.", failure.message())),
+    }
     match local.map(|spec| (spec, local_ready(spec))) {
         Some((spec, Ok(()))) => Choice::Local(spec),
-        Some((_, Err(LocalModelError::NotDownloaded { .. }))) => missing(NOT_DOWNLOADED),
-        Some((_, Err(error))) => missing(&sentence(&error.to_string())),
-        None => missing(NEEDS_MODEL),
+        Some((_, Err(LocalModelError::NotDownloaded { .. }))) => {
+            Choice::None(NOT_DOWNLOADED.into())
+        }
+        Some((_, Err(error))) => Choice::None(sentence(&error.to_string())),
+        None => Choice::None(NEEDS_MODEL.into()),
     }
 }
 
@@ -320,6 +320,7 @@ impl State<'_, '_> {
         let scope = self.desk.scope();
         let snapshot = scope.snapshot();
         let window = scope.title().unwrap_or_default();
+        let window_id = scope.window_id();
         let desk = &mut *self.desk;
         let rows = self
             .ids
@@ -338,6 +339,7 @@ impl State<'_, '_> {
         Table {
             version: self.version,
             window,
+            window_id,
             controls,
             focus: None,
         }
@@ -690,6 +692,9 @@ pub struct Ended {
     pub result: StepResult,
     /// The model asked the user something; the answer continues this task.
     pub asked: bool,
+    /// Why a task stopped on its own, in full for the activity log, as the pill may cut
+    /// it short. It never holds text Howl typed.
+    pub note: Option<String>,
 }
 
 /// A task and the control ids its model has seen. The ids stay with the task, so
@@ -873,10 +878,117 @@ pub fn run(
     let state = state.into_inner();
     let stopped = (state.people.stopped)();
     planned.ids = state.ids;
-    ended(&planned.task, outcome, state.halt, stopped)
+    let last = state.last;
+    let name_of = |id: u32| {
+        let read = last.as_ref()?;
+        let reference = read.refs.get(&id)?;
+        read.snapshot
+            .elements
+            .iter()
+            .find(|element| element.reference == *reference)
+            .map(|element| element.name.clone())
+    };
+    ended(&planned.task, outcome, state.halt, stopped, &name_of)
 }
 
-fn ended(task: &Task, outcome: Outcome, halt: Option<Halt>, stopped: bool) -> Ended {
+/// What the activity log keeps of why a task stopped on its own. It is written by Howl
+/// alone: model output and the text of a typing action may hold text Howl typed, so
+/// neither appears. An action is named by its kind, step and control name.
+fn stop_note(
+    task: &Task,
+    outcome: &Outcome,
+    halt: Option<&Halt>,
+    stopped: bool,
+    name_of: &dyn Fn(u32) -> Option<String>,
+) -> Option<String> {
+    let action = |act: Option<howlpc::planner::ActId>| {
+        let action = &task.queue().act(act?)?.action;
+        let target = action
+            .op
+            .control()
+            .and_then(name_of)
+            .map(|name| format!(" on \"{}\"", shell::brief(&name, 60)))
+            .unwrap_or_default();
+        Some(format!(
+            "{}{target} in step {}",
+            action.op.verb(),
+            action.step
+        ))
+    };
+    // The act being played when the task halted: the latest that ran or was refused.
+    let latest = || {
+        task.queue()
+            .acts()
+            .iter()
+            .rev()
+            .find(|act| !matches!(act.state, ActState::Queued | ActState::Dropped))
+            .map(|act| act.action.id)
+    };
+    let declined = |act| match action(act) {
+        Some(words) => format!("You declined to {words}."),
+        None => "You declined an action.".to_owned(),
+    };
+    Some(match (outcome, halt) {
+        (_, Some(Halt::Blocked(name))) => format!(
+            "Howl never runs administrator actions (\"{}\").",
+            shell::brief(name, 60)
+        ),
+        (_, Some(Halt::Password)) => secret_field::PASSWORD_REFUSAL.to_owned(),
+        (_, Some(Halt::Declined(_))) => declined(latest()),
+        (Outcome::Declined(request), None) => declined(Some(request.act)),
+        _ if stopped => return None,
+        (Outcome::Stuck(Stuck::InvalidReplies(problem)), None) => format!(
+            "The model's reply could not be used twice in a row: {}.",
+            reply_problem(problem)
+        ),
+        (Outcome::Stuck(Stuck::Model(_)), None) => "The model stopped with an error.".to_owned(),
+        (Outcome::Stuck(Stuck::Repeated { act, .. }), None) => match action(Some(*act)) {
+            Some(words) => format!("The same action keeps changing nothing: {words}."),
+            None => "The same action keeps changing nothing.".to_owned(),
+        },
+        (Outcome::Stuck(stuck), None) => stuck.to_string(),
+        _ => return None,
+    })
+}
+
+/// The planner's reason for rejecting a reply when it is one of its own fixed
+/// sentences that differ only in numbers, such as a control id; otherwise only its
+/// category, since other reasons can quote the model's text.
+fn reply_problem(problem: &str) -> &str {
+    const FIXED: &[&str] = &[
+        "control N is not in the controls table",
+        "step N is not in the plan",
+        "step N is not in the plan; write its step line first",
+        "step N is done and cannot change",
+        "step N is cancelled; write its step line again to reuse it",
+        "step N did not finish; write its step line again to retry it",
+        "act N is used already; the next act id is N",
+        "it is longer than N bytes",
+        "the reply is empty; write at least one line",
+        "it is not one JSON object",
+    ];
+    let mut shape = String::new();
+    for c in problem.chars() {
+        if !c.is_ascii_digit() {
+            shape.push(c);
+        } else if !shape.ends_with('N') {
+            shape.push('N');
+        }
+    }
+    if FIXED.contains(&shape.as_str()) {
+        problem
+    } else {
+        "a line did not fit the reply format"
+    }
+}
+
+fn ended(
+    task: &Task,
+    outcome: Outcome,
+    halt: Option<Halt>,
+    stopped: bool,
+    name_of: &dyn Fn(u32) -> Option<String>,
+) -> Ended {
     let queue = task.queue();
     let done = queue
         .steps()
@@ -891,6 +1003,8 @@ fn ended(task: &Task, outcome: Outcome, halt: Option<Halt>, stopped: bool) -> En
         1 => "1 step done.".to_owned(),
         done => format!("{done} steps done."),
     };
+    let note = stop_note(task, &outcome, halt.as_ref(), stopped, name_of)
+        .map(|reason| format!("planner stopped: {reason} {progress}"));
     let stop = |message: String| (StepOutcome::Stopped, message, false);
     let (outcome, message, asked) = match (outcome, halt) {
         (_, Some(Halt::Blocked(name))) => (
@@ -948,6 +1062,7 @@ fn ended(task: &Task, outcome: Outcome, halt: Option<Halt>, stopped: bool) -> En
             dialog: None,
         },
         asked,
+        note,
     }
 }
 
@@ -1392,7 +1507,7 @@ mod tests {
                 "click Word Wrap",
             ]
         );
-        assert!(model.prompts[1].user.contains("7|other|Word Wrap||yes"));
+        assert!(model.prompts[1].user.contains("7|other|Word Wrap\n"));
         assert!(
             rig.questions.is_empty(),
             "opening the Format menu and turning on Word Wrap ask nothing"
@@ -1597,7 +1712,7 @@ mod tests {
             StepOutcome::Completed(Verification::Verified)
         );
         assert_eq!(ended.result.message, "Done: Filled in your name and email.");
-        assert!(model.prompts[0].user.contains("1|edit|Name||yes"));
+        assert!(model.prompts[0].user.contains("1|edit|Name\n"));
     }
 
     #[test]
@@ -1890,6 +2005,51 @@ mod tests {
     }
 
     #[test]
+    fn a_declined_question_leaves_its_reason_in_the_log_without_typed_text() {
+        let replies: &[&[&str]] = &[&[
+            r#"{"step":1,"goal":"The message is sent"}"#,
+            r#"{"act":1,"step":1,"do":"click","control":3}"#,
+        ]];
+        let ended = Rig::new().run(&mut task("send it"), &mut model(replies), false, usize::MAX);
+        assert_eq!(
+            ended.note.as_deref(),
+            Some(
+                "planner stopped: You declined to click on \"Send message\" in step 1. 0 steps done."
+            )
+        );
+
+        let replies: &[&[&str]] = &[
+            &[
+                r#"{"step":1,"goal":"Notepad is open"}"#,
+                r#"{"act":1,"step":1,"do":"open","app":"Notepad"}"#,
+            ],
+            &[
+                r#"{"step":2,"goal":"The list is written"}"#,
+                r#"{"act":2,"step":2,"do":"type","control":5,"text":"secret-value"}"#,
+            ],
+        ];
+        let mut rig = Rig::new();
+        let notepad = &mut rig.desk.windows[1];
+        notepad.texts = vec![(notepad.controls[0].0, "Dear Sam,".into())];
+        let ended = rig.run(
+            &mut task("write it"),
+            &mut model(replies),
+            false,
+            usize::MAX,
+        );
+        assert!(
+            ended.result.message.contains("secret-value"),
+            "the pill shows it"
+        );
+        assert_eq!(
+            ended.note.as_deref(),
+            Some(
+                "planner stopped: You declined to type on \"Text editor\" in step 2. 1 step done."
+            )
+        );
+    }
+
+    #[test]
     fn open_an_app_then_write_in_it() {
         let mut rig = Rig::new();
         let mut model = model(&[
@@ -1917,11 +2077,7 @@ mod tests {
             ]
         );
         assert!(model.prompts[1].user.contains("Window: Untitled - Notepad"));
-        assert!(
-            model.prompts[1]
-                .user
-                .contains("5|document|Text editor||yes")
-        );
+        assert!(model.prompts[1].user.contains("5|document|Text editor\n"));
         assert_eq!(rig.previews[0], "Step 1: Opening \"Notepad\"");
         assert_eq!(
             ended.result.outcome,
@@ -2043,6 +2199,82 @@ mod tests {
             ended.result.outcome,
             StepOutcome::Completed(Verification::Verified)
         );
+    }
+
+    #[test]
+    fn a_task_that_stops_on_its_own_keeps_the_full_reason_for_the_log_without_typed_text() {
+        let mut rig = Rig::new();
+        let mut invalid = model(&[
+            &[
+                r#"{"step":1,"goal":"Saved"}"#,
+                r#"{"act":1,"step":1,"do":"click","control":77}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"Saved"}"#,
+                r#"{"act":1,"step":1,"do":"click","control":78}"#,
+            ],
+        ]);
+        let ended = rig.run(&mut task("save it"), &mut invalid, true, usize::MAX);
+        assert_eq!(
+            ended.note.as_deref(),
+            Some(
+                "planner stopped: The model's reply could not be used twice in a row: control 78 is not in the controls table. 0 steps done."
+            )
+        );
+        let mut quoting = model(&[
+            &[
+                r#"{"step":1,"goal":"Saved"}"#,
+                r#"{"act":1,"step":1,"do":"press","keys":"secret-value"}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"Saved"}"#,
+                r#"{"act":1,"step":1,"do":"press","keys":"secret-value"}"#,
+            ],
+        ]);
+        let ended = Rig::new().run(&mut task("save it"), &mut quoting, true, usize::MAX);
+        assert_eq!(
+            ended.note.as_deref(),
+            Some(
+                "planner stopped: The model's reply could not be used twice in a row: a line did not fit the reply format. 0 steps done."
+            )
+        );
+        assert!(
+            ended
+                .result
+                .message
+                .starts_with("Stopped: The model's reply")
+        );
+
+        let mut rig = Rig::new();
+        rig.desk.windows[0].silent = true;
+        let typing = [
+            r#"{"step":1,"goal":"Name is secret-value"}"#,
+            r#"{"act":1,"step":1,"do":"type","control":1,"text":"secret-value"}"#,
+        ];
+        let retry = [
+            r#"{"step":1,"goal":"Name is secret-value"}"#,
+            r#"{"act":2,"step":1,"do":"type","control":1,"text":"secret-value"}"#,
+        ];
+        let again = [
+            r#"{"step":1,"goal":"Name is secret-value"}"#,
+            r#"{"act":3,"step":1,"do":"type","control":1,"text":"secret-value"}"#,
+        ];
+        let mut repeating = model(&[&typing, &retry, &again]);
+        let ended = rig.run(
+            &mut task("fill in my name"),
+            &mut repeating,
+            true,
+            usize::MAX,
+        );
+        let note = ended.note.expect("a repeated action stops the task");
+        assert_eq!(
+            note,
+            "planner stopped: The same action keeps changing nothing: type on \"Name\" in step 1. 0 steps done."
+        );
+
+        let mut finishing = model(&[&[r#"{"done":"Nothing to do."}"#]]);
+        let ended = Rig::new().run(&mut task("save it"), &mut finishing, true, usize::MAX);
+        assert_eq!(ended.note, None);
     }
 
     #[test]
@@ -2258,12 +2490,18 @@ mod tests {
             choose(Ok(ModelSettings::Off), saved_local(None, None), ready),
             Choice::None(NEEDS_MODEL.into())
         );
+        let unreadable = Choice::None(format!(
+            "{} Nothing was run.",
+            ModelFailure::InvalidSettings.message()
+        ));
         assert_eq!(
             choose(Err(ModelFailure::InvalidSettings), small, ready),
-            Choice::None(format!(
-                "{} {NEEDS_MODEL}",
-                ModelFailure::InvalidSettings.message()
-            ))
+            unreadable
+        );
+        assert_eq!(
+            choose(Err(ModelFailure::InvalidSettings), big, ready),
+            unreadable,
+            "unreadable cloud settings never fall back to a ready local model"
         );
     }
 
@@ -2373,6 +2611,8 @@ mod tray {
         },
     };
 
+    /// Shown while the local model starts or reloads after an idle unload.
+    const LOADING_MODEL: &str = "Loading the local model...";
     const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
     const VERIFY_TIMEOUT: Duration = Duration::from_millis(750);
     const ANSWER_POLL: Duration = Duration::from_millis(15);
@@ -2500,11 +2740,15 @@ mod tray {
             }
             // Look again now that the window is in front, right before sending.
             press_check(chord, focus_in(window), self.scope.focused_is_password())?;
+            // A key such as Ctrl+A or Delete in an editor changes only the focused
+            // control's selection or text, not the window.
+            let text = self.scope.focused_text_state();
             match self.desktop.execute(&DesktopAction::Press {
                 target: WindowSelector::Window(target),
                 chord: *chord,
             }) {
-                Ok(DesktopReport::Pressed(report)) => Ok(!report.changes.is_empty()),
+                Ok(DesktopReport::Pressed(report)) => Ok(!report.changes.is_empty()
+                    || text.is_some_and(|before| self.scope.focused_text_state() != Some(before))),
                 Ok(_) => Ok(false),
                 Err(error) => Err(PressRefused::Other(format!(
                     "could not press {chord}: {error}"
@@ -2533,6 +2777,8 @@ mod tray {
         local: Option<LocalModel>,
         /// The last request went to the planner and ran at least one step.
         planned: bool,
+        /// See [`Ended::note`].
+        note: Option<String>,
     }
 
     impl Tasks {
@@ -2542,6 +2788,7 @@ mod tray {
         /// anything acts. When the grammar finds nothing to do and nothing ran, the
         /// planner takes over: `answer` continues the task whose
         /// question the user is answering in this window; otherwise a new task starts.
+        /// `status` shows what Howl waits on, such as the local model loading.
         /// Returns the window the request ended in, its result, and whether the model
         /// asked a question.
         #[allow(clippy::too_many_arguments)]
@@ -2555,13 +2802,23 @@ mod tray {
             presenter: &mut dyn Presenter,
             ask: &mut dyn FnMut(&Question) -> bool,
             stopped: &dyn Fn() -> bool,
+            status: &dyn Fn(&str),
         ) -> (TargetWindow, StepResult, bool) {
             self.planned = false;
+            self.note = None;
             let waiting = self.asked.take(target.hwnd, answer, Instant::now());
             if waiting.is_none() {
                 match live::route(target, text, pending) {
                     Handler::Planner => {
-                        return self.plan(target, task(text), None, presenter, ask, stopped);
+                        return self.plan(
+                            target,
+                            task(text),
+                            None,
+                            presenter,
+                            ask,
+                            stopped,
+                            status,
+                        );
                     }
                     Handler::Unread => return (target.clone(), unread_window(), false),
                     Handler::Grammar => {}
@@ -2578,7 +2835,7 @@ mod tray {
                 }
                 None => (task(text), Some(result)),
             };
-            let planned = self.plan(&window, task, grammar, presenter, ask, stopped);
+            let planned = self.plan(&window, task, grammar, presenter, ask, stopped, status);
             self.planned = planned.1.executed_any;
             planned
         }
@@ -2588,6 +2845,12 @@ mod tray {
             self.planned
         }
 
+        /// Why the last task stopped on its own, for the activity log (see [`Ended::note`]).
+        pub fn take_note(&mut self) -> Option<String> {
+            self.note.take()
+        }
+
+        #[allow(clippy::too_many_arguments)]
         fn plan(
             &mut self,
             target: &TargetWindow,
@@ -2596,6 +2859,7 @@ mod tray {
             presenter: &mut dyn Presenter,
             ask: &mut dyn FnMut(&Question) -> bool,
             stopped: &dyn Fn() -> bool,
+            status: &dyn Fn(&str),
         ) -> (TargetWindow, StepResult, bool) {
             let not_run = |message: String| {
                 let mut result = grammar.clone().unwrap_or_else(|| StepResult {
@@ -2655,7 +2919,11 @@ mod tray {
                     {
                         self.local = Some(LocalModel::new(config));
                     }
-                    self.local.as_mut().expect("just set")
+                    let local = self.local.as_mut().expect("just set");
+                    if !local.is_loaded() {
+                        status(LOADING_MODEL);
+                    }
+                    local
                 }
             };
             let Ok(scope) = WindowScope::attach(HWND(target.hwnd as *mut _), target.title.clone())
@@ -2680,6 +2948,7 @@ mod tray {
                 VERIFY_TIMEOUT,
             );
             let window = desk.window();
+            self.note = ended.note;
             if ended.asked {
                 self.asked.keep(window.hwnd, task, Instant::now());
             }

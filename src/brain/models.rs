@@ -174,12 +174,19 @@ pub fn save_api_key(
         .map_err(|_| ModelFailure::CredentialStore)
 }
 
+/// Forgets the key saved for this provider and this exact server. Returns
+/// false, and forgets nothing, when no key is saved for that server.
 pub fn forget_api_key(
     credentials: &CredentialStore,
     provider: KeyProvider,
-) -> Result<(), ModelFailure> {
+    base_url: &str,
+) -> Result<bool, ModelFailure> {
+    if !has_api_key(credentials, provider, base_url)? {
+        return Ok(false);
+    }
     credentials
         .remove(provider.credential_name())
+        .map(|()| true)
         .map_err(|_| ModelFailure::CredentialStore)
 }
 

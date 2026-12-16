@@ -370,7 +370,15 @@ fn a_missing_or_moved_key_fails_before_anything_is_sent() {
         ),
         Ok(true)
     );
-    forget_api_key(&credentials, KeyProvider::OpenAiCompatible).unwrap();
+    assert_eq!(
+        forget_api_key(&credentials, KeyProvider::OpenAiCompatible, &server.url),
+        Ok(false),
+        "another server's address forgets nothing"
+    );
+    assert_eq!(
+        forget_api_key(&credentials, KeyProvider::OpenAiCompatible, OPENAI_BASE_URL),
+        Ok(true)
+    );
     assert_eq!(
         has_api_key(&credentials, KeyProvider::OpenAiCompatible, OPENAI_BASE_URL),
         Ok(false)
