@@ -614,25 +614,38 @@ pub(crate) fn asks_to_save(text: &str) -> bool {
         &["unsaved", "changes"],
         &["not", "been", "saved"],
     ];
-    // "Save ... before closing?" may name the document in between, as in "Save the
-    // document before closing?" or "Save Untitled before closing?".
-    const BEFORE_WITHIN: usize = 6;
     let text = normalize_name(text);
     let words: Vec<&str> = text
         .split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
         .collect();
-    let save_before = words.iter().enumerate().any(|(at, word)| {
-        *word == "save"
-            && words[at + 1..]
-                .iter()
-                .take(BEFORE_WITHIN)
-                .any(|word| *word == "before")
-    });
-    save_before
+    save_before(&text)
         || ASKING
             .iter()
             .any(|phrase| words.windows(phrase.len()).any(|window| window == *phrase))
+}
+
+/// "Save ... before" in one sentence, however long the name in between, as in "Save
+/// \"Q3 budget review final v2.xlsx\" before closing?". A full stop ends a sentence only
+/// before a space, so "notes.docx" does not, and "Save failed. Show details before
+/// retrying?" does not ask to save.
+fn save_before(text: &str) -> bool {
+    let mut saving = false;
+    for token in text.split_whitespace() {
+        for word in token
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+        {
+            if saving && word == "before" {
+                return true;
+            }
+            saving |= word == "save";
+        }
+        if token.ends_with(['.', '?', '!']) {
+            saving = false;
+        }
+    }
+    false
 }
 
 /// Formatting a disk, drive, partition, volume or card erases it, and so does a name

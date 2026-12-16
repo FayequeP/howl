@@ -822,6 +822,11 @@ mod tests {
             ),
             ("Notepad", "Save Untitled before closing?"),
             ("Paint", "Save the document before closing?"),
+            ("Word", "Save 2026-12-16 meeting notes.docx before closing?"),
+            (
+                "Microsoft Excel",
+                "Save \"Q3 budget review final v2.xlsx\" before closing?",
+            ),
         ] {
             let prompt = screen(window, question);
             assert_eq!(classify(&click, &prompt), Impact::Delete, "{question}");
@@ -832,6 +837,7 @@ mod tests {
             "Do you want to continue?",
             "The file was saved. Open it now?",
             "Before you save, pick a folder. Continue?",
+            "Save failed. Show details before retrying?",
         ] {
             let other = screen("Notepad", question);
             assert_eq!(classify(&click, &other), Impact::Routine, "{question}");

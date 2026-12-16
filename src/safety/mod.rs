@@ -667,6 +667,8 @@ mod tests {
             "Would you like to save this document before closing?",
             "Save Untitled before closing?",
             "Save the document before closing?",
+            "Save 2026-12-16 meeting notes.docx before closing?",
+            "Save \"Q3 budget review final v2.xlsx\" before closing?",
         ] {
             let legacy = dialog(
                 TreeQuality::Usable,
@@ -703,6 +705,7 @@ mod tests {
         for text in [
             "Do you want to continue?",
             "The file was saved. Open it now?",
+            "Save failed. Show details before retrying?",
             "Save failed. Try again later?",
         ] {
             let other = dialog(
