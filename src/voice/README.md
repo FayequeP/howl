@@ -1,6 +1,6 @@
 # Offline voice input
 
-Zipline recognizes speech offline on the CPU with Vosk. It needs no account,
+Howl recognizes speech offline on the CPU with Vosk. It needs no account,
 API key, or GPU. CI checks it only through
 [the voice harness](../../docs/voice-harness.md), with a virtual audio cable and
 a simulated target; the tray's voice path and a physical microphone are
@@ -8,27 +8,27 @@ untested.
 
 ## Guided setup (recommended)
 
-Launch **Zipline Tray** (`cargo run --locked --bin zipline-tray -- --setup`, or
+Launch **Howl Tray** (`cargo run --locked --bin howl-tray -- --setup`, or
 automatically on first run after installing). Step 5, Offline voice setup,
 downloads the official
 CPU-only Vosk 0.3.45 Windows runtime and small English model into
-`%LOCALAPPDATA%\Zipline\voice`, verifies both SHA-256 checksums before
+`%LOCALAPPDATA%\HowlPC\voice`, verifies both SHA-256 checksums before
 unpacking, and lets you test your microphone and try your first spoken command.
 
 ## Tray app
 
 For manual tray setup, place `libvosk.dll` and its companion DLLs directly under
-`%LOCALAPPDATA%\Zipline\voice`, next to the extracted model directory
+`%LOCALAPPDATA%\HowlPC\voice`, next to the extracted model directory
 `vosk-model-small-en-us-0.15`. If your profile path contains non-ASCII
 characters, move the model to an ASCII path and set `VOSK_MODEL` to its
 full directory path. Set `VOSK_DLL` to the full path of a trusted
 `libvosk.dll` if you keep the runtime somewhere else. Each setting overrides
-only its own path. Set the variables before starting Zipline Tray; if it's
+only its own path. Set the variables before starting Howl Tray; if it's
 already running, quit it from the tray menu and restart it.
 
-Once voice is installed, start Zipline Tray and hold **Ctrl+Alt+Space**. The
+Once voice is installed, start Howl Tray and hold **Ctrl+Alt+Space**. The
 model loads on first use; wait for **Listening** before speaking, then release
-the shortcut. Subsequent holds reuse the loaded model until you quit Zipline.
+the shortcut. Subsequent holds reuse the loaded model until you quit Howl.
 If voice or your microphone isn't working, choose **Setup guide & voice...**
 from the tray menu to repair it. Without a microphone, use
 `--voice-file <path>` with `--voice` in the console.
@@ -46,7 +46,7 @@ cargo run --locked --release -- --voice "C:\vosk\libvosk.dll" "C:\vosk\vosk-mode
 ```
 
 Keep the runtime DLLs together and use only trusted runtime and model files.
-Zipline loads the DLL as native code. If the runtime cannot open a model under
+Howl loads the DLL as native code. If the runtime cannot open a model under
 a path with non-ASCII characters, try an ASCII path.
 
 ### Push-to-talk
@@ -71,7 +71,7 @@ The speech resolver understands common variants like “launch,” “tap,” an
 “look up.” When an explicit target shows up in the accessible UI, it can
 also recover one small spelling error in a longer label if there is no tie.
 For example, “click the blue Send button” can match an accessible label
-“Blue Send”; Zipline does not infer colors that aren't in the accessible name.
+“Blue Send”; Howl does not infer colors that aren't in the accessible name.
 Join steps with “and” or “then”; after text or a search query, use “then” or
 “and then” so a plain “and” stays part of what you said. Later steps stop if an
 earlier step can't be verified or you decline its confirmation; after you
@@ -84,11 +84,11 @@ rules miss. Nothing implements it outside the tests. The voice CLI's separate,
 opt-in `--brain` provider can suggest one action for an unmatched clause; a
 remote provider receives redacted text and element names, never audio. The
 tray app has no provider.
-On Windows, store a BYOK key with `zipline byok-key set <provider> <ENV_VAR>`.
+On Windows, store a BYOK key with `howl byok-key set <provider> <ENV_VAR>`.
 Set the named environment variable securely before running this command; do
 not pass the key itself as an argument. Then select the provider on a voice
 run with `--brain byok:<provider>:<model>`. To delete the stored key, run
-`zipline byok-key remove <provider>`.
+`howl byok-key remove <provider>`.
 
 ### Audio file (no microphone)
 
@@ -98,19 +98,19 @@ headerless PCM. Convert only if the recording is not already in this format:
 
 ```powershell
 ffmpeg -i .\recording.wav -ar 16000 -ac 1 -c:a pcm_s16le .\click-save.wav
-& "$env:LOCALAPPDATA\Programs\Zipline\zipline.exe" --voice "C:\vosk\libvosk.dll" "C:\vosk\vosk-model-small-en-us-0.15" --voice-file .\click-save.wav
+& "$env:LOCALAPPDATA\Programs\HowlPC\howl.exe" --voice "C:\vosk\libvosk.dll" "C:\vosk\vosk-model-small-en-us-0.15" --voice-file .\click-save.wav
 ```
 
 The file is decoded locally without opening the microphone. The transcript
 uses the same speech resolver and safety checks as console push-to-talk.
-When stdin and stdout are interactive terminals, Zipline prompts for approval
+When stdin and stdout are interactive terminals, Howl prompts for approval
 before running a sensitive action. Redirected input cannot approve an action.
 
 To replay a saved skill, say “run skill quick save” for a skill named
 `quick_save`. Select the skill file with `--skills <PATH>` if needed. Say
 “run skill fill form with user as Alex” to supply a parameter; repeat
 “with <parameter> as <value>” for each value. Say the replay request on its
-own. If it matches more than one skill or set of values, Zipline asks you
+own. If it matches more than one skill or set of values, Howl asks you
 to rephrase without running anything.
 
 ## CPU measurement
@@ -146,7 +146,7 @@ To check phrase biasing, record “click delete” in the same PCM format, set
 
 ## Spoken confirmation
 
-When Zipline asks before an action, `voice::confirm::hear_answer` turns the final
+When Howl asks before an action, `voice::confirm::hear_answer` turns the final
 transcript into yes or no by fixed rules, not a model. Only a transcript made
 entirely of clear yes phrases ("yes", "yeah", "yep", "go ahead", "do it",
 "confirm", optionally with "please") approves. Silence, unavailable voice, a

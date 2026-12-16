@@ -61,7 +61,7 @@ jobs:
           cargo test --locked --lib actions::native::desktop:: -- --ignored --test-threads=1 --nocapture 2>&1 |
             Tee-Object -FilePath windows-tasks.log -Append
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked --bin zipline-tray -- --ignored --test-threads=1 --nocapture 2>&1 |
+          cargo test --locked --bin howl-tray -- --ignored --test-threads=1 --nocapture 2>&1 |
             Tee-Object -FilePath windows-tasks.log -Append
           exit $LASTEXITCODE
       - uses: actions/upload-artifact@v4
@@ -71,7 +71,7 @@ jobs:
           path: windows-tasks.log
           if-no-files-found: error
 
-  # Reports whether this runner can loop audio into Zipline's microphone.
+  # Reports whether this runner can loop audio into Howl's microphone.
   # A green probe is not a voice result: read its summary.
   voice-capture-probe:
     name: voice-capture-probe (not a voice test)
@@ -88,7 +88,7 @@ jobs:
       - run: rustup default stable
       - name: Allow microphone access on the throwaway runner
         run: ./scripts/voice-harness/ci-allow-microphone.ps1
-      - name: Probe audio loopback into Zipline's microphone
+      - name: Probe audio loopback into Howl's microphone
         run: ./scripts/voice-harness/probe.ps1
       - name: Report whether the voice job will run
         id: report
@@ -135,7 +135,7 @@ jobs:
           }
       - name: Allow microphone access on the throwaway runner
         run: ./scripts/voice-harness/ci-allow-microphone.ps1
-      - name: Score playback through Zipline's default microphone
+      - name: Score playback through Howl's default microphone
         run: ./scripts/voice-harness/run.ps1
       - name: Print the uploaded report summary
         if: always()
@@ -178,6 +178,6 @@ jobs:
           if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.installer.outputs.name }}-windows-x64-installer
+          name: ${{ steps.installer.outputs.id }}-windows-x64-installer
           path: ${{ steps.installer.outputs.installer }}
           if-no-files-found: error

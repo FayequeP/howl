@@ -44,8 +44,8 @@ impl Desktop {
                 }
                 .expect("create a native test window")
             };
-            let target = create(w!("Zipline input target"), 440);
-            let previous = create(w!("Zipline lease return window"), 100);
+            let target = create(w!("Howl input target"), 440);
+            let previous = create(w!("Howl lease return window"), 100);
             unsafe {
                 CreateWindowExW(
                     WINDOW_EX_STYLE(0),
@@ -182,7 +182,7 @@ fn send_input_requires_a_live_lease_and_produces_native_evidence() {
 }
 
 #[test]
-fn every_synthesized_event_carries_the_zipline_tag() {
+fn every_synthesized_event_carries_the_howl_tag() {
     let keyboard = key(VK_S, 0, KEYEVENTF_KEYUP);
     let pointer = mouse(0, 0, 0, MOUSEEVENTF_LEFTDOWN);
     unsafe {

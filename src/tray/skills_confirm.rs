@@ -7,8 +7,8 @@ use crate::{
     activity_log::{Answer, Entry, HIDDEN_INSTRUCTION, HIDDEN_TEXT},
     shell::brief,
 };
+use howlpc::{safety::contract::Impact, skills::replay::Confirmation};
 use std::{sync::mpsc, time::SystemTime};
-use zipline::{safety::contract::Impact, skills::replay::Confirmation};
 
 /// One replay step waiting for the person's answer.
 pub struct SavedStepQuestion {
@@ -26,10 +26,10 @@ impl SavedStepQuestion {
             Impact::Pay => "pays for something",
             Impact::Permissions => "changes permissions",
             Impact::Install => "installs something",
-            _ => "may have an effect Zipline cannot judge",
+            _ => "may have an effect Howl cannot judge",
         };
         let mut text = format!(
-            "Saved task \"{}\", step {}: {}.\r\n\r\nThis step {class}. Press OK to run it.\r\n\r\nZipline asks every time this step replays.",
+            "Saved task \"{}\", step {}: {}.\r\n\r\nThis step {class}. Press OK to run it.\r\n\r\nHowl asks every time this step replays.",
             self.task,
             self.request.step + 1,
             self.request.description

@@ -5,12 +5,7 @@
 //! a model can add a question but never remove one.
 
 use crate::shell::{self, Presenter, Preview, StepResult};
-use std::{
-    cell::RefCell,
-    collections::HashMap,
-    time::{Duration, Instant},
-};
-use zipline::{
+use howlpc::{
     actions::{
         contract::{Action as UiAction, Operation, Route},
         desktop::Chord,
@@ -33,6 +28,11 @@ use zipline::{
     },
     uia::contract::{ElementRef, Role, Snapshot, TreeQuality},
     verification::{EventVerifier, contract::Verification},
+};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    time::{Duration, Instant},
 };
 
 /// Shown when no model is on, after what the grammar said.
@@ -143,7 +143,7 @@ pub fn press_check(
         .map_err(|_| PressRefused::Password)
 }
 
-/// A question for the user before a step runs. Zipline builds it from the action and
+/// A question for the user before a step runs. Howl builds it from the action and
 /// the screen; the model's own question is only a note.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Question {
@@ -358,14 +358,14 @@ impl State<'_, '_> {
             Op::Press {
                 control: Some(_), ..
             } => Execution::Failed(
-                "Zipline cannot aim a key press at one control yet; click or type into it, or press keys without a control".into(),
+                "Howl cannot aim a key press at one control yet; click or type into it, or press keys without a control".into(),
             ),
             Op::Press {
                 control: None,
                 keys,
             } => {
                 let Ok(chord) = keys.parse::<Chord>() else {
-                    return Execution::Failed(format!("Zipline cannot press {keys}"));
+                    return Execution::Failed(format!("Howl cannot press {keys}"));
                 };
                 let focused = self.desk.focused_is_password();
                 if secret_field::check_chord_into_focus(&chord, focused).is_err() {
@@ -494,7 +494,7 @@ impl State<'_, '_> {
             }
             StepOutcome::Blocked => {
                 self.halt = Some(Halt::Blocked(name));
-                Execution::Failed("Zipline never runs administrator actions".into())
+                Execution::Failed("Howl never runs administrator actions".into())
             }
             StepOutcome::Stopped => Execution::Failed(STOPPED_BY_USER.into()),
             StepOutcome::ActionFailed(error) => {
@@ -651,7 +651,7 @@ pub struct PlanTask {
 
 impl PlanTask {
     #[cfg(test)]
-    pub fn queue(&self) -> &zipline::planner::StepQueue {
+    pub fn queue(&self) -> &howlpc::planner::StepQueue {
         self.task.queue()
     }
 
@@ -742,7 +742,7 @@ fn ended(task: &Task, outcome: Outcome, halt: Option<Halt>, stopped: bool) -> En
         (_, Some(Halt::Blocked(name))) => (
             StepOutcome::Blocked,
             format!(
-                "Stopped: Zipline never runs administrator actions (\"{}\"). {progress}",
+                "Stopped: Howl never runs administrator actions (\"{}\"). {progress}",
                 shell::brief(&name, 32)
             ),
             false,
@@ -807,17 +807,17 @@ fn lowercase_first(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        cell::{Cell, RefCell},
-        rc::Rc,
-    };
-    use zipline::{
+    use howlpc::{
         actions::contract::{ActionError, Receipt},
         planner::{
             ModelError, Prompt, SystemClock,
             fakes::{ScriptedModel, trace},
         },
         uia::contract::{ChangeKind, Element, UiEvent, UiEvents, UiReader},
+    };
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
     };
 
     type Log = Rc<RefCell<Vec<String>>>;
@@ -1607,7 +1607,7 @@ mod tests {
     fn the_local_model_follows_the_models_window_setting_not_memory_size() {
         let saved = |name: &str, enabled: bool, model: &str| {
             let dir = std::env::temp_dir().join(format!(
-                "zipline-planner-local-{}-{name}",
+                "howlpc-planner-local-{}-{name}",
                 std::process::id()
             ));
             let _ = std::fs::remove_dir_all(&dir);
@@ -1687,15 +1687,7 @@ mod tray {
         live::{self, TargetWindow},
         shell::PendingClarification,
     };
-    use std::sync::mpsc::{self, RecvTimeoutError};
-    use windows::Win32::{
-        Foundation::HWND,
-        UI::WindowsAndMessaging::{
-            GA_ROOT, GUITHREADINFO, GetAncestor, GetForegroundWindow, GetGUIThreadInfo,
-            GetWindowThreadProcessId,
-        },
-    };
-    use zipline::{
+    use howlpc::{
         actions::{
             NativeDesktop,
             desktop::{AppSpec, DesktopAction, DesktopExecutor, DesktopReport, WindowSelector},
@@ -1707,6 +1699,14 @@ mod tray {
         },
         llm::{LocalInstall, LocalModel, LocalModelConfig, memory::system_memory},
         planner::SystemClock,
+    };
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use windows::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{
+            GA_ROOT, GUITHREADINFO, GetAncestor, GetForegroundWindow, GetGUIThreadInfo,
+            GetWindowThreadProcessId,
+        },
     };
 
     const OPEN_TIMEOUT: Duration = Duration::from_secs(15);

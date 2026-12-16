@@ -5,6 +5,7 @@ pub mod session;
 use crate::{
     actions::contract::Route,
     brain::{ByokProvider, CredentialStore},
+    migrate,
     ocr::contract::{OcrReader, Region},
     overlay::{NoOverlay, contract::Overlay},
     safety::AuditedPolicy,
@@ -13,7 +14,7 @@ use crate::{
 use cli::{CliConfig, RunMode, TargetSpec, help_text, parse_args};
 use driver::connect_target;
 use session::{AppSession, StdIo, UserIo, build_provider_brain};
-use std::process::ExitCode;
+use std::{path::Path, process::ExitCode};
 
 pub fn run_cli<I, S>(args: I) -> ExitCode
 where
@@ -125,7 +126,35 @@ fn run_ocr_cli(region: Region) -> ExitCode {
     }
 }
 
+/// Renames the default task file and audit log Zipline's CLI kept in `dir` to the
+/// current default names, unless the user chose other paths or the new file exists.
+pub fn adopt_zipline_files(dir: &Path, config: &CliConfig) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (legacy, current, default) in [
+        (
+            migrate::ZIPLINE_AUDIT_LOG,
+            &config.audit_log,
+            cli::DEFAULT_AUDIT_LOG,
+        ),
+        (
+            migrate::ZIPLINE_SKILLS_FILE,
+            &config.skills_file,
+            cli::DEFAULT_SKILLS_FILE,
+        ),
+    ] {
+        if current.as_path() == Path::new(default)
+            && let Err(error) = migrate::move_file(&dir.join(legacy), &dir.join(default))
+        {
+            problems.push(format!("Could not rename {legacy} to {default}: {error}"));
+        }
+    }
+    problems
+}
+
 fn run_with_config(config: CliConfig, io: &mut dyn UserIo) -> ExitCode {
+    for problem in adopt_zipline_files(Path::new(""), &config) {
+        io.eprintln(&problem);
+    }
     let safety = match AuditedPolicy::open(&config.audit_log) {
         Ok(safety) => Box::new(safety),
         Err(error) => {

@@ -1,6 +1,6 @@
 # Spoken release gates (Windows)
 
-`zipline-bench release-gates` replays a recorded clip to the real Vosk
+`howl-bench release-gates` replays a recorded clip to the real Vosk
 recognizer at real-time pace and times how long after the last spoken sample a
 simulated Save button is dispatched and verified.
 
@@ -26,7 +26,7 @@ size in bytes divided by two. Keep the same recording, endpoint and Vosk model
 when comparing builds.
 
 ```powershell
-cargo run --release --locked --bin zipline-bench -- release-gates `
+cargo run --release --locked --bin howl-bench -- release-gates `
   --vosk-dll 'C:\vosk\libvosk.dll' --vosk-model 'C:\vosk\vosk-model-small-en-us-0.15' `
   --pcm .\click-save.pcm --last-spoken-sample 13359 --output .\release-gates.json
 ```

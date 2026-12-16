@@ -1,19 +1,20 @@
 //! The safety controls on a Windows desktop: a small Stop bar that takes clicks without
 //! taking focus, low-level input hooks that pause a command when the user touches the
-//! mouse or keyboard, release of any key or button Zipline left held, and a
+//! mouse or keyboard, release of any key or button Howl left held, and a
 //! confirmation box that cancels itself when nobody answers.
 //!
 //! The overlay's outline and label let clicks through to the app underneath, so they
 //! cannot hold a button. The Stop bar is its own topmost, non-activating tool window in
 //! the corner of the work area above the tray: always in the same place, reachable with
-//! one click, and clicking it never moves focus away from the app Zipline is driving.
+//! one click, and clicking it never moves focus away from the app Howl is driving.
 
 use super::{
     Held, HeldInputs, Input, InputWatch, MouseButton, PAUSED_TEXT, PauseLatch, TaskControls,
-    WORKING_TEXT, bar_origin, confirm_caption, confirm_note, from_pen_or_touch, seconds_left,
-    timed_answer, zipline_input,
+    WORKING_TEXT, bar_origin, confirm_caption, confirm_note, from_pen_or_touch, howl_input,
+    seconds_left, timed_answer,
 };
 use crate::activity_log::Answer;
+use howlpc::actions::{SYNTHETIC_INPUT_TAG, is_synthetic_input};
 use std::{
     mem::size_of,
     path::Path,
@@ -45,14 +46,13 @@ use windows::{
     },
     core::{BOOL, PCWSTR, w},
 };
-use zipline::actions::{SYNTHETIC_INPUT_TAG, is_synthetic_input};
 
 /// Posted to the owner window when the user touched the mouse or keyboard.
 pub const PAUSE_EVENT: u32 = WM_APP + 9;
 /// Posted to the owner window when the user chose Continue on the Stop bar.
 pub const RESUME_EVENT: u32 = WM_APP + 10;
 
-const BAR_CLASS: PCWSTR = w!("ZiplineSafetyBar");
+const BAR_CLASS: PCWSTR = w!("HowlPCSafetyBar");
 const CONTINUE_ID: usize = 1;
 const STOP_ID: usize = 2;
 /// The bar's size and margin at 96 DPI.
@@ -238,7 +238,7 @@ impl SafetyControls {
             .map(|()| rect)
     }
 
-    /// The command is being stopped: let go of anything Zipline still holds.
+    /// The command is being stopped: let go of anything Howl still holds.
     pub fn stopping(&mut self) {
         release_held();
     }
@@ -285,16 +285,16 @@ impl Drop for Hooks {
             }
         }
         *WATCH.lock().unwrap_or_else(PoisonError::into_inner) = None;
-        // The command ended: nothing Zipline pressed may stay down.
+        // The command ended: nothing Howl pressed may stay down.
         release_held();
     }
 }
 
-/// `tagged`: the event carries the action layer's tag, so Zipline sent it. `injected`:
+/// `tagged`: the event carries the action layer's tag, so Howl sent it. `injected`:
 /// software sent it rather than a mouse or keyboard.
 fn observe(input: Option<Input>, held: Option<(Held, bool)>, tagged: bool, injected: bool) {
     if let Some((key, down)) = held {
-        // Only keys and buttons Zipline itself pressed are ever released by Zipline.
+        // Only keys and buttons Howl itself pressed are ever released by Howl.
         HELD.lock()
             .unwrap_or_else(PoisonError::into_inner)
             .observe(key, down, tagged);
@@ -302,7 +302,7 @@ fn observe(input: Option<Input>, held: Option<(Held, bool)>, tagged: bool, injec
     let Some(input) = input else {
         return;
     };
-    let ours = zipline_input(tagged, injected, || {
+    let ours = howl_input(tagged, injected, || {
         controls().is_some_and(|controls| controls.dispatch.covers(Instant::now()))
     });
     let touched = WATCH
@@ -330,9 +330,9 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
     unsafe {
         if code >= 0 {
             let event = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-            // The action layer's tag marks Zipline's own input. Other injected input, such
+            // The action layer's tag marks Howl's own input. Other injected input, such
             // as the On-Screen Keyboard or a remote-desktop tool, is the user's unless it
-            // arrives while Zipline dispatches its own action. Touch and pen taps arrive
+            // arrives while Howl dispatches its own action. Touch and pen taps arrive
             // injected too, but they are the user's hand like a mouse.
             let tagged = is_synthetic_input(event.dwExtraInfo);
             let injected =
@@ -386,12 +386,12 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     }
 }
 
-/// Let go of every key and button Zipline's own input pressed and that is still down.
-/// Release what Zipline's input still holds. While a gesture is playing its input, it
+/// Let go of every key and button Howl's own input pressed and that is still down.
+/// Release what Howl's input still holds. While a gesture is playing its input, it
 /// owns what it holds: it sees the stop or pause itself, cancels (a drag sends Escape
 /// and returns to its start) and releases, so releasing here would drop at the pointer.
 fn release_held() {
-    if zipline::actions::input::playing() {
+    if howlpc::actions::input::playing() {
         return;
     }
     let held = HELD.lock().unwrap_or_else(PoisonError::into_inner).take();
@@ -483,7 +483,7 @@ impl Bar {
             let window = CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 BAR_CLASS,
-                w!("Zipline · Stop"),
+                w!("Howl · Stop"),
                 WS_POPUP | WS_BORDER,
                 0,
                 0,
@@ -658,7 +658,7 @@ unsafe extern "system" fn bar_proc(
 ) -> LRESULT {
     unsafe {
         match message {
-            // A click on the bar must not take focus from the app Zipline is driving.
+            // A click on the bar must not take focus from the app Howl is driving.
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_COMMAND => {
                 let posted = match wparam.0 & 0xffff {
@@ -794,7 +794,7 @@ pub unsafe fn confirm_clear(owner: HWND) -> bool {
             w!(
                 "Clear the activity log? Every entry is removed from this PC and cannot be brought back."
             ),
-            w!("Zipline · Clear activity log"),
+            w!("Howl · Clear activity log"),
             MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION | MB_SETFOREGROUND,
         ) == IDYES
     }
@@ -879,14 +879,14 @@ mod tests {
                 lpfnWndProc: Some(test_proc),
                 hInstance: instance,
                 hbrBackground: HBRUSH::default(),
-                lpszClassName: w!("ZiplineSafetyControlsTest"),
+                lpszClassName: w!("HowlPCSafetyControlsTest"),
                 ..Default::default()
             };
             RegisterClassW(&class);
             let window = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
-                w!("ZiplineSafetyControlsTest"),
-                w!("Zipline safety controls test"),
+                w!("HowlPCSafetyControlsTest"),
+                w!("Howl safety controls test"),
                 WS_OVERLAPPED,
                 0,
                 0,
@@ -910,7 +910,7 @@ mod tests {
             MessageBoxW(
                 Some(window),
                 w!("Closes itself."),
-                w!("Zipline safety controls test"),
+                w!("Howl safety controls test"),
                 MB_OKCANCEL,
             );
             let _ = KillTimer(None, timer);

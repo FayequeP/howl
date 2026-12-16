@@ -2,7 +2,7 @@
 //! with a model choice and its download. Nothing is switched on before the user has
 //! seen what leaves the PC, and every failure is shown in plain words.
 
-use zipline::{
+use howlpc::{
     brain::{
         CredentialStore,
         models::{self, KeyProvider, ModelFailure, ModelSettings, OPENAI_BASE_URL, SettingsFile},
@@ -372,14 +372,14 @@ pub fn local_error(error: &LocalModelError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zipline::llm::catalog::{MINISTRAL_3_3B, QWEN3_5_4B};
+    use howlpc::llm::catalog::{MINISTRAL_3_3B, QWEN3_5_4B};
 
     // The tests that save or forget keys use the in-memory credential store, which
     // exists only off Windows; on Windows the store is the user's Credential Manager.
     #[cfg(not(windows))]
     fn settings_file(name: &str) -> SettingsFile {
         let dir = std::env::temp_dir().join(format!(
-            "zipline-models-window-{}-{name}",
+            "howlpc-models-window-{}-{name}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -597,6 +597,14 @@ pub(super) use ui::{dialog_message, open};
 #[allow(unsafe_code)]
 mod ui {
     use super::*;
+    use howlpc::{
+        brain::ChatGptSignIn,
+        llm::{
+            LocalInstall, LocalSettingsFile,
+            catalog::{CATALOG, RUNTIME_FILES},
+            memory::system_memory,
+        },
+    };
     use std::{
         cell::RefCell,
         sync::{
@@ -624,16 +632,8 @@ mod ui {
         },
         core::{PCWSTR, w},
     };
-    use zipline::{
-        brain::ChatGptSignIn,
-        llm::{
-            LocalInstall, LocalSettingsFile,
-            catalog::{CATALOG, RUNTIME_FILES},
-            memory::system_memory,
-        },
-    };
 
-    const CLASS: PCWSTR = w!("ZiplineModelsWindow");
+    const CLASS: PCWSTR = w!("HowlPCModelsWindow");
     const EVENT: u32 = WM_APP + 41;
     const COMMAND: u32 = WM_APP + 42;
     const PROVIDER: usize = 1001;
@@ -668,11 +668,11 @@ mod ui {
             let (text, title) = match self {
                 Modal::Notice(Next::Notice(notice)) => (
                     format!("{notice}\r\n\r\nSwitch this model on?"),
-                    w!("Zipline · What is sent"),
+                    w!("Howl · What is sent"),
                 ),
                 Modal::Notice(Next::SwitchOff) => return true,
                 Modal::Download(question, _) => {
-                    (question.clone(), w!("Zipline · Download the local model"))
+                    (question.clone(), w!("Howl · Download the local model"))
                 }
             };
             let text = wide(&text);
@@ -782,8 +782,8 @@ mod ui {
             unsafe {
                 let _ = MessageBoxW(
                     None,
-                    w!("Zipline could not open the Models window."),
-                    w!("Zipline · Models"),
+                    w!("Howl could not open the Models window."),
+                    w!("Howl · Models"),
                     MB_OK | MB_ICONWARNING,
                 );
             }
@@ -860,7 +860,7 @@ mod ui {
             let window = CreateWindowExW(
                 WS_EX_TOOLWINDOW,
                 CLASS,
-                w!("Zipline · Models"),
+                w!("Howl · Models"),
                 style,
                 x,
                 y,
@@ -933,7 +933,7 @@ mod ui {
 
             label("Model for multi-step tasks", [24, 16, 572, 22], heading)?;
             label(
-                "Single commands always use Zipline's own rules. A model plans tasks with several steps.",
+                "Single commands always use Howl's own rules. A model plans tasks with several steps.",
                 [24, 40, 572, 2 * LINE],
                 body,
             )?;
@@ -1255,7 +1255,7 @@ mod ui {
             self.enable();
             self.set(
                 self.status,
-                "Finish signing in in your browser. Zipline waits up to three minutes.",
+                "Finish signing in in your browser. Howl waits up to three minutes.",
             );
             thread::spawn(|| {
                 let sign_in = ChatGptSignIn::new(CredentialStore::default());

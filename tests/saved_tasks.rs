@@ -1,5 +1,4 @@
-use std::{path::PathBuf, time::Duration};
-use zipline::{
+use howlpc::{
     actions::contract::{Action, ExplorerCommand, Operation},
     safety::contract::Impact,
     skills::{
@@ -19,6 +18,7 @@ use zipline::{
     uia::contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
     verification::contract::Verification,
 };
+use std::{path::PathBuf, time::Duration};
 
 const TIMEOUT: Duration = Duration::from_millis(20);
 
@@ -327,7 +327,7 @@ fn press(window: WindowView, chord: &str) -> JournalEntry {
 }
 
 fn temp_file(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("zipline-tasks-{}-{name}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("howlpc-tasks-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("skills.txt");
     let _ = std::fs::remove_file(&path);
@@ -416,7 +416,7 @@ fn a_recorded_three_step_task_replays_with_a_different_parameter() {
     let path = temp_file("record");
     FileSkills::open(&path).unwrap().save_task(task).unwrap();
     let saved = std::fs::read_to_string(&path).unwrap();
-    assert!(saved.starts_with("zipline-skills 2\n"));
+    assert!(saved.starts_with("howlpc-skills 2\n"));
     assert!(!saved.contains(date));
 
     let store = FileSkills::open(&path).unwrap();
@@ -522,7 +522,7 @@ fn replay_on_the_wrong_app_switches_or_opens_first() {
 
 #[test]
 fn routine_steps_do_not_ask_and_sensitive_steps_ask_every_time_whatever_the_file_says() {
-    let text = "zipline-skills 2\n\
+    let text = "howlpc-skills 2\n\
         task\tsend report\n\
         home\tname\tnotepad\tnotepad\tnone\t\n\
         control\troutine\tbutton\tSave\tinvoke\n\
@@ -831,12 +831,39 @@ fn every_step_kind_round_trips_through_the_versioned_format() {
         task.steps.last().unwrap().to_string(),
         "check that item \"{file} {{saved}}\" appears"
     );
-    assert!(decode_tasks("zipline-skills 3\n").is_err());
-    assert!(decode_tasks("zipline-skills 2\ncheck\tbutton\tSave").is_err());
-    assert!(decode_tasks("zipline-skills 2\ntask\tx\npress\tmaybe\tCtrl+S").is_err());
+    assert!(decode_tasks("howlpc-skills 3\n").is_err());
+    assert!(decode_tasks("howlpc-skills 2\ncheck\tbutton\tSave").is_err());
+    assert!(decode_tasks("howlpc-skills 2\ntask\tx\npress\tmaybe\tCtrl+S").is_err());
     assert!(
-        decode_tasks("zipline-skills 2\ntask\tx\ncontrol\troutine\tedit\tA\tset\t{open").is_err()
+        decode_tasks("howlpc-skills 2\ntask\tx\ncontrol\troutine\tedit\tA\tset\t{open").is_err()
     );
+}
+
+#[test]
+fn a_tasks_file_saved_by_zipline_loads_and_is_saved_with_the_howl_header() {
+    let v2 = encode_tasks([&notepad_task(vec![TaskStep::Press {
+        chord: "Ctrl+S".into(),
+        impact: Impact::Routine,
+    }])]);
+    let zipline_v2 = v2.replacen("howlpc-skills 2", "zipline-skills 2", 1);
+    assert_eq!(
+        decode_tasks(&zipline_v2).unwrap(),
+        decode_tasks(&v2).unwrap()
+    );
+    let zipline_v1 = "zipline-skills 1\nskill\tsave\nact\tbutton\tSave\tinvoke\n";
+    let howl_v1 = zipline_v1.replacen("zipline-skills 1", "howlpc-skills 1", 1);
+    assert_eq!(
+        decode_tasks(zipline_v1).unwrap(),
+        decode_tasks(&howl_v1).unwrap()
+    );
+
+    let path = temp_file("zipline");
+    std::fs::write(&path, &zipline_v2).unwrap();
+    let mut store = FileSkills::open(&path).unwrap();
+    store.rename("file a report", "File the report").unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.starts_with("howlpc-skills 2\n"), "{saved}");
+    let _ = std::fs::remove_file(path);
 }
 
 #[test]
@@ -844,7 +871,7 @@ fn an_old_format_skills_file_loads_replays_and_can_be_listed_renamed_and_deleted
     let path = temp_file("legacy");
     std::fs::write(
         &path,
-        "zipline-skills 1\nskill\tfill_form\nparam\tedit\tFile name\tname\nact\tbutton\tSave\tinvoke\ncheck\tbutton\tOK\n",
+        "howlpc-skills 1\nskill\tfill_form\nparam\tedit\tFile name\tname\nact\tbutton\tSave\tinvoke\ncheck\tbutton\tOK\n",
     )
     .unwrap();
     let mut store = FileSkills::open(&path).unwrap();
@@ -871,7 +898,7 @@ fn an_old_format_skills_file_loads_replays_and_can_be_listed_renamed_and_deleted
     assert!(
         std::fs::read_to_string(&path)
             .unwrap()
-            .starts_with("zipline-skills 1\n")
+            .starts_with("howlpc-skills 1\n")
     );
     store
         .save_task(notepad_task(vec![TaskStep::Press {
@@ -882,7 +909,7 @@ fn an_old_format_skills_file_loads_replays_and_can_be_listed_renamed_and_deleted
     assert!(
         std::fs::read_to_string(&path)
             .unwrap()
-            .starts_with("zipline-skills 2\n")
+            .starts_with("howlpc-skills 2\n")
     );
     let names: Vec<_> = store.list().iter().map(|task| task.name.as_str()).collect();
     assert_eq!(names, ["Fill the form", "file a report"]);
@@ -924,8 +951,8 @@ fn a_task_without_a_saved_window_still_checks_the_live_dialog() {
         process: "explorer.exe".into(),
     };
     for text in [
-        "zipline-skills 1\nskill\tclear\nact\tbutton\tYes\tinvoke\n",
-        "zipline-skills 2\ntask\tclear\ncontrol\troutine\tbutton\tYes\tinvoke\n",
+        "howlpc-skills 1\nskill\tclear\nact\tbutton\tYes\tinvoke\n",
+        "howlpc-skills 2\ntask\tclear\ncontrol\troutine\tbutton\tYes\tinvoke\n",
     ] {
         let task = &decode_tasks(text).unwrap()[0];
         assert_eq!(task.home, None);
@@ -1230,7 +1257,7 @@ fn enter_or_space_asks_unless_the_window_is_a_known_editor() {
         Impact::Unknown
     );
     for (title, process) in [
-        ("main.rs - zipline - Visual Studio Code", "Code.exe"),
+        ("main.rs - howl - Visual Studio Code", "Code.exe"),
         ("Report.docx - Word", "WINWORD.EXE"),
         ("Budget.xlsx - Excel", "EXCEL.EXE"),
     ] {
@@ -1456,15 +1483,15 @@ fn a_save_that_would_not_read_back_is_refused_and_the_file_is_kept() {
     let switch_to_anything = notepad_task(vec![TaskStep::SwitchTo(WindowMatch::default())]);
     for (legacy, name) in [
         (
-            "zipline-skills 1\nskill\tfill\nparam\tedit\tName\tfile{part}\n",
+            "howlpc-skills 1\nskill\tfill\nparam\tedit\tName\tfile{part}\n",
             "fill",
         ),
         (
-            "zipline-skills 1\nskill\tblank\nparam\tedit\tName\t\n",
+            "howlpc-skills 1\nskill\tblank\nparam\tedit\tName\t\n",
             "blank",
         ),
         (
-            "zipline-skills 1\nskill\tsave\nact\tbutton\tSave\tinvoke\n",
+            "howlpc-skills 1\nskill\tsave\nact\tbutton\tSave\tinvoke\n",
             "file a report",
         ),
     ] {
@@ -1492,13 +1519,7 @@ fn a_save_that_would_not_read_back_is_refused_and_the_file_is_kept() {
 /// Save, list, replay and delete as the tray does them, against fake windows.
 mod tray_skills {
     use super::temp_file;
-    use std::{
-        cell::{Cell, RefCell},
-        collections::{HashMap, VecDeque},
-        rc::Rc,
-        time::{Duration, Instant},
-    };
-    use zipline::{
+    use howlpc::{
         actions::{
             contract::{Action, ActionError, Operation, Receipt, Route},
             desktop::{
@@ -1526,6 +1547,12 @@ mod tray_skills {
             UiReader,
         },
         verification::EventVerifier,
+    };
+    use std::{
+        cell::{Cell, RefCell},
+        collections::{HashMap, VecDeque},
+        rc::Rc,
+        time::{Duration, Instant},
     };
 
     const NOTEPAD: usize = 0x10;

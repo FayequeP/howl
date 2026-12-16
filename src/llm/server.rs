@@ -104,7 +104,7 @@ pub fn llama_command(
 
 struct Server {
     child: Child,
-    /// Kills the server when Zipline exits in any way, even without unwinding.
+    /// Kills the server when Howl exits in any way, even without unwinding.
     _job: job::KillOnClose,
     base: String,
     api_key: String,
@@ -239,7 +239,7 @@ impl LocalModel {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(LocalModelError::StartFailed(format!(
-                    "could not tie the server to Zipline: {err}"
+                    "could not tie the server to Howl: {err}"
                 )));
             }
         };
@@ -526,7 +526,7 @@ mod job {
     };
 
     /// A job object that kills its processes when its last handle closes,
-    /// which Windows does when Zipline exits, crashes or is killed.
+    /// which Windows does when Howl exits, crashes or is killed.
     pub struct KillOnClose(HANDLE);
 
     impl KillOnClose {

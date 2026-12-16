@@ -38,7 +38,7 @@ mod tests {
 
     #[test]
     fn only_one_instance_can_claim_the_name_until_it_exits() -> Result<()> {
-        let name = format!("Local\\Zipline.Tray.Test.{}", std::process::id());
+        let name = format!("Local\\HowlPC.Tray.Test.{}", std::process::id());
         let first = Instance::claim(&name)?.expect("first launch claims the name");
         assert!(Instance::claim(&name)?.is_none());
         drop(first);

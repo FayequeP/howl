@@ -39,7 +39,7 @@ impl Listener {
                     let result = read_headers(&mut stream, deadline)
                         .and_then(|request| parse(&request, state, client));
                     let (status, message) = if result.is_some() {
-                        ("200 OK", "Return to Zipline to finish signing in.")
+                        ("200 OK", "Return to Howl to finish signing in.")
                     } else {
                         ("400 Bad Request", "This callback is not valid.")
                     };

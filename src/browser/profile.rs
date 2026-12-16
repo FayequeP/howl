@@ -13,7 +13,7 @@ use std::{
 /// Settings for a browser launched in a separate, automation-only profile.
 #[derive(Clone, Debug)]
 pub struct CdpConfig {
-    /// Defaults to a dedicated Zipline directory per browser.
+    /// Defaults to a dedicated Howl directory per browser.
     pub profile_dir: Option<PathBuf>,
     pub headless: bool,
     /// Overrides discovery for the requested browser.
@@ -101,7 +101,7 @@ fn profile_dir(browser: Browser) -> Option<PathBuf> {
             .map(PathBuf::from)
             .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
     }?;
-    Some(base.join("zipline").join(match browser {
+    Some(base.join("howlpc").join(match browser {
         Browser::Edge => "edge-agent",
         Browser::Chrome => "chrome-agent",
     }))

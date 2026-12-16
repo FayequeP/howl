@@ -283,7 +283,7 @@ fn read_tasks(path: &Path) -> io::Result<BTreeMap<String, Task>> {
         .collect())
 }
 
-use format::LEGACY_HEADER as FORMAT_HEADER;
+use format::{LEGACY_HEADER as FORMAT_HEADER, ZIPLINE_LEGACY_HEADER};
 
 pub fn encode_skills<'a>(skills: impl IntoIterator<Item = &'a Skill>) -> String {
     let mut text = format!("{FORMAT_HEADER}\n");
@@ -342,7 +342,7 @@ pub fn decode_skills(text: &str) -> Result<Vec<Skill>, DecodeError> {
         .enumerate()
         .map(|(index, line)| (index + 1, line));
     match lines.next() {
-        Some((_, FORMAT_HEADER)) => {}
+        Some((_, FORMAT_HEADER | ZIPLINE_LEGACY_HEADER)) => {}
         _ => {
             return Err(DecodeError {
                 line: 1,

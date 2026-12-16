@@ -1,8 +1,8 @@
-# Zipline
+# Howl
 
-Zipline is an experimental voice remote for single controls in Windows apps.
+Howl is an experimental voice remote for single controls in Windows apps.
 You hold a shortcut and say one command, or tap it and type one, such as
-"click Save" or "type hello into Body". Zipline matches the words against the
+"click Save" or "type hello into Body". Howl matches the words against the
 names of the controls in the active window through UI Automation, acts on the
 match and waits for evidence that something changed. It does not plan. One
 utterance can still chain several commands with "and" or "then"; they run in
@@ -13,7 +13,7 @@ voice CLI can also replay a saved multi-step skill.
 
 **What a user gets today**
 
-- A tray app (`zipline-tray.exe`) with a first-run wizard, a global
+- A tray app (`howl-tray.exe`) with a first-run wizard, a global
   shortcut (**Ctrl+Alt+Space**: hold to talk, tap to type), offline speech
   recognition with Vosk, a fixed English command grammar and UI Automation
   actions on the active window.
@@ -40,17 +40,17 @@ voice CLI can also replay a saved multi-step skill.
   window exist only in the action layer (`DesktopExecutor` in
   `src/actions/`). No command, tray or engine path uses them yet.
 - No way to record a task from any shipped binary. Skill replay and the
-  Explorer file commands exist only in the `zipline.exe` voice CLI, not in the
+  Explorer file commands exist only in the `howl.exe` voice CLI, not in the
   tray.
 - The model providers in `src/brain/` (local Ollama or LM Studio, bring your
   own key, and Sign in with ChatGPT) are **not wired into the product yet**.
-  The tray uses none of them. `zipline.exe --brain` can ask a local or
+  The tray uses none of them. `howl.exe --brain` can ask a local or
   bring-your-own-key provider for one suggestion after a grammar miss; no
   binary calls the ChatGPT sign-in. The code is kept for opt-in use later.
 
 **What is unmeasured or unverified**
 
-- Nothing has been measured on a 4 GB PC. Zipline needs no GPU, account or
+- Nothing has been measured on a 4 GB PC. Howl needs no GPU, account or
   paid service, and its only download is the 54 MB voice model, but how it
   runs on low-end hardware is unknown.
 - No automated test presses the shortcut, draws the overlay, opens the
@@ -64,18 +64,18 @@ voice CLI can also replay a saved multi-step skill.
 
 ## Install on Windows
 
-On 64-bit Windows 10 or 11, download `Zipline-<version>-windows-x64-setup.exe`
+On 64-bit Windows 10 or 11, download `HowlPC-<version>-windows-x64-setup.exe`
 from this repository's
 [latest release](https://github.com/fayequep/zipline/releases/latest) and run
-it. Setup installs Zipline for the current user without administrator rights,
-adds **Zipline** to the Start menu and offers **Start with Windows**.
+it. Setup installs Howl for the current user without administrator rights,
+adds **Howl** to the Start menu and offers **Start with Windows**.
 
 The installer is unsigned, so SmartScreen warns before it runs: choose **More
 info → Run anyway**, if offered. See
 [Installer and releases](docs/installer-and-releases.md) for each step, what
 uninstalling removes, and how to cut a release.
 
-**Zipline** opens a 4-step first-run wizard: it downloads the CPU-only
+**Howl** opens a 4-step first-run wizard: it downloads the CPU-only
 Vosk runtime and small English model (~54 MB, verified by SHA-256), checks
 your default microphone and its privacy permission, explains the shortcut,
 and lets you say **click save** against a built-in simulation that changes
@@ -83,7 +83,7 @@ nothing on your desktop.
 
 Afterwards, hold **Ctrl+Alt+Space** from any app to speak, or tap it to type.
 Reopen the wizard with **Setup guide & voice...** in the notification area menu or
-`zipline-tray.exe --setup`. To remove Zipline, uninstall it in **Settings →
+`howl-tray.exe --setup`. To remove Howl, uninstall it in **Settings →
 Apps**; it closes the tray and asks whether to delete the voice model and
 settings too.
 
@@ -94,7 +94,7 @@ Windows SDK for the default Rust toolchain).
 
 ```sh
 rustup component add rustfmt clippy
-cargo run --locked --bin zipline-tray
+cargo run --locked --bin howl-tray
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
@@ -103,7 +103,7 @@ cargo test --workspace --locked
 The three checks pass on Windows and on Linux. On Linux they cover only the
 portable code: the UI Automation reader, native actions, tray window, overlay,
 microphone, speech engine and OCR are Windows-only and are not compiled
-there, and `zipline-tray` only prints that it requires Windows.
+there, and `howl-tray` only prints that it requires Windows.
 
 ## What CI checks
 
@@ -112,8 +112,8 @@ there, and `zipline-tray` only prints that it requires Windows.
 | `check` | Windows | Formatting, Clippy and the workspace tests pass. Tests marked `#[ignore]` do not run: real keyboard input, live OCR, the real speech engine and the 20 browser workflows. |
 | `check-linux` | Linux | The same three commands pass for the portable code. |
 | `windows-tasks` | Windows | The live suite below passed. |
-| `voice-capture-probe` | Windows | Only that the probe ran. It reports whether a tone played on the runner reaches Zipline's microphone. It is not a voice test. |
-| `windows-voice` | Windows | Ten clips played through a virtual audio cable were captured by Zipline's microphone code and transcribed by Vosk, and the clean "Click Save" clip produced the right action on a simulated button. Runs only when the probe finds working capture; otherwise GitHub shows it as **skipped**, which is not a pass. |
+| `voice-capture-probe` | Windows | Only that the probe ran. It reports whether a tone played on the runner reaches Howl's microphone. It is not a voice test. |
+| `windows-voice` | Windows | Ten clips played through a virtual audio cable were captured by Howl's microphone code and transcribed by Vosk, and the clean "Click Save" clip produced the right action on a simulated button. Runs only when the probe finds working capture; otherwise GitHub shows it as **skipped**, which is not a pass. |
 | `windows-installer` | Windows | The installer builds and installs silently; the installed tray starts from the Start with Windows entry and is still running with its notification icon after 5 s; uninstalling stops it and removes the program files, Start menu entry, Start with Windows entry and Apps entry, and with `/PURGEDATA` the voice model, settings and saved sign-ins. Nothing checks the installer's windows or the icon by eye. |
 
 The voice job has no skip mode: when it runs it captures audio or fails. It
@@ -133,12 +133,12 @@ It is not the product path. It drives the engine directly with a safety gate
 that turns confirmations for unknown impact into approvals (other
 confirmations and blocks still apply), counts a step as done even when no confirming
 event arrived, and sends its own keystrokes for what the grammar cannot express. In
-Notepad, Zipline types the text and the test sends the save shortcuts. In
-Chrome, Zipline fills and submits a local form. In Calculator on the hosted
-runner, the test types the sum and Zipline only reads the display. In
-Explorer, Zipline clicks one folder and the test creates the new folder.
+Notepad, Howl types the text and the test sends the save shortcuts. In
+Chrome, Howl fills and submits a local form. In Calculator on the hosted
+runner, the test types the sum and Howl only reads the display. In
+Explorer, Howl clicks one folder and the test creates the new folder.
 `windows_desktop` calls the window-level actions directly, with no grammar or
-safety gate: Zipline opens Notepad and returns its window, saves with Ctrl+S
+safety gate: Howl opens Notepad and returns its window, saves with Ctrl+S
 (the test reads the file), opens and escapes Save As, closes a window with
 Alt+F4, restores a minimized window, sends Ctrl+S to a Notepad behind another
 one and checks which got the dialog, refuses the desktop and taskbar as
@@ -166,8 +166,8 @@ change was observed, or that the command was sent but no change was confirmed.
 Say "append next steps to Body" to add text without replacing what is there.
 Omit the field name only when there is one editable element.
 
-Use **Open Zipline** from the notification area icon (check the hidden icons
-menu if needed) to open the voice controls, or **Quit Zipline** to exit.
+Use **Open Howl** from the notification area icon (check the hidden icons
+menu if needed) to open the voice controls, or **Quit Howl** to exit.
 **Models...** in the tray menu or the command box chooses the model for
 multi-step tasks. Cloud models are off until you switch one on there. The
 local model runs on this PC and is on by default with 8 GB of memory or more
@@ -177,12 +177,12 @@ cloud model, and ChatGPT sign-in contacts OpenAI only when you press it.
 
 ## Voice CLI
 
-`zipline.exe` listens for one utterance, acts and exits. With no arguments
+`howl.exe` listens for one utterance, acts and exits. With no arguments
 it prints its help. It has no interactive prompt and takes no typed commands.
 
 ```powershell
-zipline --voice <libvosk.dll> <model-directory> [--voice-file <AUDIO>] [--target desktop|chrome|edge] [--pid <PID>]
-zipline ocr <x> <y> <width> <height>
+howl --voice <libvosk.dll> <model-directory> [--voice-file <AUDIO>] [--target desktop|chrome|edge] [--pid <PID>]
+howl ocr <x> <y> <width> <height>
 ```
 
 Without `--target`, `--pid` or `--cdp` it acts on an in-memory simulation,
@@ -254,7 +254,7 @@ different features: `core::Engine` (tests and benchmarks only),
 | Core | `src/core/` | Compose snapshot, command, safety, action, and verification via `Engine::run_step`. Used by tests and benchmarks, not by a shipped binary. |
 | App | `src/app/` | Host the voice CLI: target drivers (`fixture`, `chrome`, `edge`, `cdp`, and native Windows `desktop` UIA), safety confirmation, skill replay, Explorer file commands, and optional brain wiring. Its script runner with `:record` and other colon commands is reachable only from tests. |
 | UI Automation | `src/uia/` | Bulk UIA snapshots, tree quality, versioned references, and event subscriptions via `UiReader` / `UiEvents`. An element is a reference, one of five roles and a name. |
-| OCR | `src/ocr/` | Read the text in a caller-supplied screen rectangle with Windows OCR via `OcrReader`. Used only by the `zipline ocr` subcommand; nothing detects changed regions or calls it as a fallback. |
+| OCR | `src/ocr/` | Read the text in a caller-supplied screen rectangle with Windows OCR via `OcrReader`. Used only by the `howl ocr` subcommand; nothing detects changed regions or calls it as a fallback. |
 | Actions | `src/actions/` | Route semantic actions through native patterns, then messages or a bounded foreground lease via `ActionExecutor`. Press keys and chords in a named window, open or switch apps, and wait for windows via `DesktopExecutor`; see its [README](src/actions/README.md). |
 | Verification | `src/verification/` | Match expected post-action events via `Verifier`; lack of evidence is `Unknown`. |
 | Browser | `src/browser/` | Adapt CDP for a separate Edge or Chrome automation profile via `BrowserDriver`. Voice CLI only. |
@@ -264,7 +264,7 @@ different features: `core::Engine` (tests and benchmarks only),
 | Brain | `src/brain/` | Suggest one typed action for an unmatched step via `Brain`; providers never dispatch actions. Not wired into the tray; see [Status](#status). |
 | Voice | `src/voice/` | CPU-only push-to-talk transcription with Vosk via `VoiceInput`. |
 | Overlay | `src/overlay/` | Click-through target outline with progress, confirmation, and result hints via `Overlay`. |
-| Tray | `src/tray/` | Native Windows notification icon, global shortcut (hold to talk, tap to type), stop keys and Stop bar, pause when the user touches the mouse or keyboard, outline before acting, voice setup, confirmation dialog that counts no answer in 30 s as no, a local text-only activity log (`%LOCALAPPDATA%\Zipline\activity.log`, never typed text), and the Models window that chooses the model for multi-step tasks. |
+| Tray | `src/tray/` | Native Windows notification icon, global shortcut (hold to talk, tap to type), stop keys and Stop bar, pause when the user touches the mouse or keyboard, outline before acting, voice setup, confirmation dialog that counts no answer in 30 s as no, a local text-only activity log (`%LOCALAPPDATA%\HowlPC\activity.log`, never typed text), and the Models window that chooses the model for multi-step tasks. |
 | Safety | `src/safety/` | Classify send, delete, pay, permissions and installer actions from English words in the control's name (or, for a click, toggle or select on a plain OK, Yes or Continue, in its window's text), require confirmation, veto admin/UAC, and audit decisions via `SafetyGate`. |
 | Benchmarks | `src/bench/`, `benchmarks/` | Time in-memory task fixtures and run the Windows spoken latency and memory gates. |
 | Distribution | `packaging/` | Build and test the unsigned Windows installer; no runtime interface. |
@@ -286,7 +286,7 @@ about to act on; the voice CLI does not draw it.
 
 ## Licence
 
-Zipline is licensed under the [Apache License 2.0](LICENSE). The Windows
+Howl is licensed under the [Apache License 2.0](LICENSE). The Windows
 binaries include Rust crates under permissive licences; their notices are in
 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt), which the installer
 places beside the program. `deny.toml` lists the crate licences CI accepts;
@@ -319,7 +319,7 @@ chosen provider so the settings surface can show it before switching on.
 Manager (encrypted with DPAPI), never in the settings file or a log. A key is
 tied to the server address it was saved for, so changing the address never
 sends it elsewhere. The choice itself is saved in
-`%LOCALAPPDATA%\Zipline\models.json`; `models::switch_on` and
+`%LOCALAPPDATA%\HowlPC\models.json`; `models::switch_on` and
 `models::switch_off` save it, and `models::open` builds the planner model.
 
 **Failures** stop the task with plain words, for example "Your ChatGPT sign-in
@@ -363,17 +363,17 @@ alone, so in the tray "Save" or "Apply changes" under "Permanently delete 3
 drafts?" runs without asking. The outline and the double-Esc stop are the only
 guard in that case.
 
-The voice CLI appends safety decisions to `zipline-audit.log` in the working
+The voice CLI appends safety decisions to `howlpc-audit.log` in the working
 directory (`--audit-log` changes the path). Each record stores the time,
 numeric target reference, operation kind, impact, and decision, not the
 command, UI label, or field value. The gate blocks if it cannot record a
 decision. The log records assessments, not action results. The tray writes no
 audit log.
 
-Zipline sends no requests to a remote model or service at runtime unless you
+Howl sends no requests to a remote model or service at runtime unless you
 pass `--brain` to the voice CLI; the wizard downloads the voice model once.
 Browser targets do connect to the browser over loopback HTTP and WebSocket, and
 `--url` sends that browser to any address you give it. The screen is captured
-only by the manual `zipline ocr` subcommand. A remote provider receives the
+only by the manual `howl ocr` subcommand. A remote provider receives the
 command text and element names after a token-based redaction that does not
 catch every personal detail.

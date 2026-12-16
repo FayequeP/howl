@@ -54,5 +54,5 @@ fn main() {
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("Zipline's tray app requires Windows.");
+    eprintln!("Howl's tray app requires Windows.");
 }

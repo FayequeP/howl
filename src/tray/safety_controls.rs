@@ -6,6 +6,7 @@ use crate::{
     activity_log::{ActivityLog, Answer, Entry},
     shell::{Presenter, Preview},
 };
+use howlpc::core::contract::Report;
 use std::{
     sync::{
         Arc, Mutex, PoisonError,
@@ -14,7 +15,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use zipline::core::contract::Report;
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -33,7 +33,7 @@ pub const TOUCH_GRACE_MS: u32 = 400;
 pub const RESUME_GRACE_MS: u32 = 300;
 /// The pointer must move this far, in pixels, before it counts as the user's hand.
 pub const TOUCH_DISTANCE: i32 = 16;
-/// After Zipline's own action is dispatched, untagged injected input that arrives this
+/// After Howl's own action is dispatched, untagged injected input that arrives this
 /// soon is still that action's side effect, not the user's.
 pub const DISPATCH_SETTLE: Duration = Duration::from_millis(250);
 /// A dispatch whose step never reports its end stops covering injected input after this
@@ -53,7 +53,7 @@ pub struct TaskControls {
     pub stopped_through: Arc<AtomicU64>,
     /// The id of the request the window thread last started.
     pub active: AtomicU64,
-    /// While Zipline's own action is being dispatched.
+    /// While Howl's own action is being dispatched.
     pub dispatch: DispatchWindow,
 }
 
@@ -144,9 +144,9 @@ enum Dispatch {
 }
 
 /// The time from an approved action's dispatch to the end of its step, plus
-/// [`DISPATCH_SETTLE`], and never past [`DISPATCH_LIMIT`] after dispatch. UI Automation providers may carry out Zipline's action with
+/// [`DISPATCH_SETTLE`], and never past [`DISPATCH_LIMIT`] after dispatch. UI Automation providers may carry out Howl's action with
 /// input of their own: the classic Win32 menu proxy invokes a menu item by sending
-/// keys and clicks without Zipline's tag. Inside this window such injected input is the
+/// keys and clicks without Howl's tag. Inside this window such injected input is the
 /// action's, not the user's. Hardware input always counts as the user's.
 #[derive(Debug, Default)]
 pub struct DispatchWindow(Mutex<Option<Dispatch>>);
@@ -187,11 +187,11 @@ pub fn from_pen_or_touch(extra_info: usize) -> bool {
     extra_info & 0xFFFF_FF00 == PEN_OR_TOUCH_SIGNATURE
 }
 
-/// Whether an input event belongs to Zipline rather than the user: it carries the action
-/// layer's tag, or it was injected without one while Zipline's own action was being
+/// Whether an input event belongs to Howl rather than the user: it carries the action
+/// layer's tag, or it was injected without one while Howl's own action was being
 /// dispatched. Untagged injected input outside that window, such as the On-Screen
 /// Keyboard or a remote-desktop tool, and all hardware input are the user's.
-pub fn zipline_input(tagged: bool, injected: bool, dispatching: impl FnOnce() -> bool) -> bool {
+pub fn howl_input(tagged: bool, injected: bool, dispatching: impl FnOnce() -> bool) -> bool {
     tagged || (injected && dispatching())
 }
 
@@ -278,7 +278,7 @@ pub enum Input {
 
 pub const VK_ESCAPE: u32 = 0x1B;
 
-/// Tells input from the user's hand apart from Zipline's own input and from noise.
+/// Tells input from the user's hand apart from Howl's own input and from noise.
 #[derive(Clone, Copy, Debug)]
 pub struct InputWatch {
     armed_at: u32,
@@ -305,7 +305,7 @@ impl InputWatch {
     }
 
     /// True when `input` at `at` milliseconds is the user touching the mouse or keyboard.
-    /// Zipline's own input (`ours`, see [`zipline_input`]) and Esc, which belongs to the
+    /// Howl's own input (`ours`, see [`howl_input`]) and Esc, which belongs to the
     /// double-Esc stop, never pause. Input other programs inject on the user's behalf,
     /// such as the On-Screen Keyboard or a remote-desktop tool, does.
     pub fn touched(&mut self, input: Input, at: u32, ours: bool) -> bool {
@@ -346,13 +346,13 @@ pub enum MouseButton {
     Middle,
 }
 
-/// The keys and buttons Zipline's own input pressed and has not let go yet. When a
+/// The keys and buttons Howl's own input pressed and has not let go yet. When a
 /// command is stopped, paused or ends, these are released, so nothing stays held.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HeldInputs(Vec<Held>);
 
 impl HeldInputs {
-    /// A key or button went down or up. Only downs Zipline's action layer sent (`ours`)
+    /// A key or button went down or up. Only downs Howl's action layer sent (`ours`)
     /// are tracked; any up, from anyone, means it is no longer held.
     pub fn observe(&mut self, held: Held, down: bool, ours: bool) {
         self.0.retain(|&known| known != held);
@@ -388,12 +388,12 @@ pub fn seconds_left(waited: Duration, limit: Duration) -> u64 {
 }
 
 pub fn confirm_caption(left: u64) -> String {
-    format!("Zipline · Confirm action · {left} s left, then Cancel")
+    format!("Howl · Confirm action · {left} s left, then Cancel")
 }
 
 pub fn confirm_note(limit: Duration) -> String {
     format!(
-        "If you do not answer within {} seconds, Zipline cancels this. It never runs it on its own.",
+        "If you do not answer within {} seconds, Howl cancels this. It never runs it on its own.",
         limit.as_secs()
     )
 }
@@ -413,12 +413,7 @@ mod tests {
     use crate::shell::{
         ConfirmationDetail, StepResult, execute_approved_in_window, execute_command_in_window,
     };
-    use std::{
-        cell::RefCell,
-        rc::Rc,
-        sync::{Arc, atomic::AtomicBool},
-    };
-    use zipline::{
+    use howlpc::{
         actions::{
             FixtureExecutor,
             contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route},
@@ -430,6 +425,11 @@ mod tests {
             contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
         },
         verification::contract::Verification,
+    };
+    use std::{
+        cell::RefCell,
+        rc::Rc,
+        sync::{Arc, atomic::AtomicBool},
     };
 
     const POLL: Duration = Duration::from_millis(2);
@@ -533,7 +533,7 @@ mod tests {
         // Letting go of the talk button and settling the hand.
         assert!(!watch.touched(Input::MouseButton, 1_100, false));
         assert!(!watch.touched(Input::MouseMove { x: 140, y: 100 }, 1_200, false));
-        // Zipline's own clicks and keys.
+        // Howl's own clicks and keys.
         assert!(!watch.touched(Input::MouseButton, 2_000, true));
         assert!(!watch.touched(Input::KeyDown(0x41), 2_000, true));
         assert!(!watch.touched(Input::MouseMove { x: 900, y: 900 }, 2_000, true));
@@ -548,16 +548,16 @@ mod tests {
     }
 
     #[test]
-    fn injected_input_is_zipline_s_only_while_its_own_action_is_dispatched() {
+    fn injected_input_is_howl_s_only_while_its_own_action_is_dispatched() {
         let window = DispatchWindow::default();
         let at = Instant::now();
-        let ours = |tagged, injected, at| zipline_input(tagged, injected, || window.covers(at));
+        let ours = |tagged, injected, at| howl_input(tagged, injected, || window.covers(at));
         // Outside a dispatch: the On-Screen Keyboard or a remote tool is the user.
         assert!(!ours(false, true, at));
         assert!(!ours(false, false, at), "hardware is the user");
-        assert!(ours(true, true, at), "the action layer's tag is Zipline");
+        assert!(ours(true, true, at), "the action layer's tag is Howl");
         window.begin(at);
-        // A UI Automation provider's keys and clicks for Zipline's Invoke.
+        // A UI Automation provider's keys and clicks for Howl's Invoke.
         assert!(ours(false, true, at + DISPATCH_LIMIT / 2));
         assert!(
             !ours(false, true, at + DISPATCH_LIMIT),
@@ -627,24 +627,24 @@ mod tests {
     }
 
     #[test]
-    fn a_touch_or_pen_tap_is_the_user_s_hand_even_while_zipline_dispatches() {
+    fn a_touch_or_pen_tap_is_the_user_s_hand_even_while_howl_dispatches() {
         assert!(from_pen_or_touch(0xFF51_5700));
         assert!(
             from_pen_or_touch(0xFF51_5780),
             "touch, with the low byte set"
         );
         assert!(!from_pen_or_touch(0));
-        assert!(!from_pen_or_touch(zipline::actions::SYNTHETIC_INPUT_TAG));
+        assert!(!from_pen_or_touch(howlpc::actions::SYNTHETIC_INPUT_TAG));
         assert!(!from_pen_or_touch(0x7F51_5700));
         let window = DispatchWindow::default();
         window.begin(Instant::now());
         let injected = |extra| !from_pen_or_touch(extra);
         assert!(
-            !zipline_input(false, injected(0xFF51_5780), || window
+            !howl_input(false, injected(0xFF51_5780), || window
                 .covers(Instant::now())),
             "a tap during an action pauses it"
         );
-        assert!(zipline_input(false, injected(0), || window.covers(Instant::now())));
+        assert!(howl_input(false, injected(0), || window.covers(Instant::now())));
     }
 
     #[test]
@@ -664,7 +664,7 @@ mod tests {
                     .borrow_mut()
                     .push(self.outline_ended_dispatching.get());
                 // The provider carries out the action with untagged injected keys.
-                let ours = zipline_input(false, true, || {
+                let ours = howl_input(false, true, || {
                     self.controls.dispatch.covers(Instant::now())
                 });
                 if self
@@ -729,7 +729,7 @@ mod tests {
             *acted.borrow(),
             vec![Operation::Invoke, Operation::SetValue("report.txt".into())]
         );
-        assert!(!controls.pause.is_paused(), "Zipline paused itself");
+        assert!(!controls.pause.is_paused(), "Howl paused itself");
         // By the end of each outline, other programs' injected input pauses again.
         assert_eq!(*outlines.borrow(), vec![false, false]);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
@@ -774,7 +774,7 @@ mod tests {
     }
 
     #[test]
-    fn keys_and_buttons_zipline_pressed_are_released_newest_first() {
+    fn keys_and_buttons_howl_pressed_are_released_newest_first() {
         let mut held = HeldInputs::default();
         held.observe(Held::Key(0x11), true, true);
         held.observe(Held::Button(MouseButton::Left), true, true);
@@ -813,7 +813,7 @@ mod tests {
         assert_eq!(seconds_left(limit, limit), 0);
         assert_eq!(
             confirm_caption(7),
-            "Zipline · Confirm action · 7 s left, then Cancel"
+            "Howl · Confirm action · 7 s left, then Cancel"
         );
         assert!(confirm_note(limit).contains("30 seconds"));
     }
@@ -862,7 +862,7 @@ mod tests {
     fn controls(name: &str) -> (TaskControls, std::path::PathBuf) {
         let path = std::env::temp_dir()
             .join(format!(
-                "zipline-safety-{name}-{}-{}",
+                "howlpc-safety-{name}-{}-{}",
                 std::process::id(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)

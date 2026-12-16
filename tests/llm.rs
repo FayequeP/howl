@@ -1,16 +1,7 @@
 //! The local model against a fake llama-server: this test binary started
 //! again as a child process that runs only `fake_llama_server`.
 
-use std::{
-    fs,
-    io::{BufRead, BufReader, Read, Write},
-    net::{TcpListener, TcpStream},
-    path::{Path, PathBuf},
-    process::Command,
-    thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
-};
-use zipline::{
+use howlpc::{
     llm::{
         LocalInstall, LocalModel, LocalModelConfig, LocalModelError, Memory, ModelSpec,
         catalog::{GIB, RUNTIME_FILES},
@@ -20,6 +11,15 @@ use zipline::{
         Boundaries, Clock, Limits, Model, Outcome, Prompt, Stuck, Task,
         fakes::{FakeClock, FakeScreen, ScriptedApprover, trace},
     },
+};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::Command,
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const TINY: ModelSpec = ModelSpec {
@@ -49,7 +49,7 @@ impl Rig {
             .unwrap()
             .as_nanos();
         let root = std::env::temp_dir().join(format!(
-            "zipline-llm-test-{label}-{}-{nanos}",
+            "howlpc-llm-test-{label}-{}-{nanos}",
             std::process::id()
         ));
         Self { root }
@@ -236,11 +236,11 @@ fn dropping_the_model_stops_the_server() {
     assert!(wait_until(|| !listening(port)));
 }
 
-/// Zipline killed or exiting without unwinding must not leave the server
+/// Howl killed or exiting without unwinding must not leave the server
 /// holding gigabytes of memory. The job object closes with the process.
 #[cfg(windows)]
 #[test]
-fn the_server_dies_with_a_zipline_that_exits_without_unwinding() {
+fn the_server_dies_with_a_howl_that_exits_without_unwinding() {
     let rig = Rig::new("orphan").installed();
     let output = Command::new(std::env::current_exe().unwrap())
         .args([
@@ -249,7 +249,7 @@ fn the_server_dies_with_a_zipline_that_exits_without_unwinding() {
             "--test-threads=1",
             "--nocapture",
         ])
-        .env("ZIPLINE_EXITING_PARENT_ROOT", &rig.root)
+        .env("HOWLPC_EXITING_PARENT_ROOT", &rig.root)
         .output()
         .unwrap();
     assert!(
@@ -269,7 +269,7 @@ fn the_server_dies_with_a_zipline_that_exits_without_unwinding() {
 /// process without running any destructor.
 #[test]
 fn exiting_parent() {
-    let Some(root) = std::env::var_os("ZIPLINE_EXITING_PARENT_ROOT") else {
+    let Some(root) = std::env::var_os("HOWLPC_EXITING_PARENT_ROOT") else {
         return;
     };
     let rig = Rig {
@@ -428,7 +428,7 @@ fn local_model_failures_stop_the_task_without_acting() {
 
 fn run_task(
     model: &mut LocalModel,
-    trace: &zipline::planner::fakes::Trace,
+    trace: &howlpc::planner::fakes::Trace,
     screen: &FakeScreen,
 ) -> Outcome {
     let mut task = Task::new("Type Priya into First name", Limits::default());

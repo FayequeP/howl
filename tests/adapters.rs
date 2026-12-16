@@ -1,5 +1,4 @@
-use std::time::Duration;
-use zipline::{
+use howlpc::{
     actions::contract::{Action, ActionError, ActionExecutor, Operation, Route},
     brain::{
         DisabledBrain,
@@ -30,6 +29,7 @@ use zipline::{
         contract::{VoiceInput, VoiceUnavailable},
     },
 };
+use std::time::Duration;
 
 #[test]
 fn optional_adapters_are_disabled_without_configuration() {

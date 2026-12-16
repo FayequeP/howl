@@ -1,9 +1,15 @@
-//! A local, text-only record of what Zipline did: when, the instruction, the control,
+//! A local, text-only record of what Howl did: when, the instruction, the control,
 //! the action, the result and any approval. It holds no screenshots and never the text
-//! Zipline typed: a typed value is hidden from the instruction too, so a password or
-//! other secret typed through Zipline never reaches the file.
+//! Howl typed: a typed value is hidden from the instruction too, so a password or
+//! other secret typed through Howl never reaches the file.
 
 use crate::shell::ConfirmationDetail;
+use howlpc::{
+    actions::contract::Operation,
+    commands::speech::is_dictation,
+    core::contract::{Report, StepOutcome},
+    verification::contract::Verification,
+};
 use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
@@ -11,19 +17,16 @@ use std::{
     sync::{Mutex, PoisonError},
     time::{SystemTime, UNIX_EPOCH},
 };
-use zipline::{
-    actions::contract::Operation,
-    commands::speech::is_dictation,
-    core::contract::{Report, StepOutcome},
-    verification::contract::Verification,
-};
 
-pub const HEADER: &str = "Zipline activity log. Text only: no screenshots, and text Zipline types is never written here.";
+pub const HEADER: &str =
+    "Howl activity log. Text only: no screenshots, and text Howl types is never written here.";
+/// The header of a log written before the app was renamed from Zipline to Howl.
+const ZIPLINE_HEADER: &str = "Zipline activity log. Text only: no screenshots, and text Zipline types is never written here.";
 /// Shown in place of a typed value inside an instruction.
 pub const HIDDEN_TEXT: &str = "[typed text hidden]";
-/// Shown in place of an instruction that may hold typed text Zipline could not pick out.
+/// Shown in place of an instruction that may hold typed text Howl could not pick out.
 pub const HIDDEN_INSTRUCTION: &str = "[instruction hidden: it may contain typed text]";
-/// Shown in place of an instruction Zipline did not understand. Any text in it, a
+/// Shown in place of an instruction Howl did not understand. Any text in it, a
 /// password or a search included, cannot be told apart from the rest, so none is kept.
 pub const NOT_UNDERSTOOD: &str = "[instruction not understood: not logged]";
 /// Words that introduce text to type, or a sign-in that carries a secret. An instruction
@@ -62,7 +65,7 @@ const FIELD_LIMIT: usize = 160;
 /// When the file grows past this, the oldest half is dropped.
 const MAX_BYTES: u64 = 512 * 1024;
 
-/// What the user answered when Zipline asked before an action.
+/// What the user answered when Howl asked before an action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Answer {
     Approved,
@@ -169,7 +172,7 @@ impl Entry {
     }
 }
 
-/// The instruction as it may be written down: any value Zipline was asked to type is
+/// The instruction as it may be written down: any value Howl was asked to type is
 /// replaced, and an instruction whose typed text cannot be picked out is hidden whole.
 pub fn instruction_text(clause: &str, operation: Option<&Operation>) -> String {
     let clause = clause.trim();
@@ -347,10 +350,10 @@ impl ActivityLog {
         }
     }
 
-    /// `%LOCALAPPDATA%\Zipline\activity.log`.
+    /// `%LOCALAPPDATA%\HowlPC\activity.log`.
     pub fn default_path() -> Option<PathBuf> {
         std::env::var_os("LOCALAPPDATA")
-            .map(|root| PathBuf::from(root).join("Zipline").join("activity.log"))
+            .map(|root| PathBuf::from(root).join("HowlPC").join("activity.log"))
     }
 
     pub fn append(&self, entry: &Entry) -> io::Result<()> {
@@ -387,6 +390,12 @@ impl ActivityLog {
                 fs::create_dir_all(parent)?;
             }
             fs::write(path, format!("{HEADER}\n"))?;
+        } else if let Some(entries) = fs::read_to_string(path)
+            .ok()
+            .and_then(|text| text.strip_prefix(ZIPLINE_HEADER).map(str::to_owned))
+        {
+            // The log keeps its old header if it cannot be replaced whole.
+            let _ = replace(path, &format!("{HEADER}{entries}"));
         }
         Ok(path)
     }
@@ -422,9 +431,14 @@ fn trim(path: &Path) -> io::Result<()> {
         .iter()
         .position(|&byte| byte == b'\n')
         .map_or(body.len(), |offset| keep_from + offset + 1);
+    replace(path, &format!("{HEADER}\n{}", &body[start..]))
+}
+
+/// Write `text` to a temporary file beside `path`, then rename it over `path`, so a
+/// failed write leaves the log as it was.
+fn replace(path: &Path, text: &str) -> io::Result<()> {
     let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
-    let result = fs::write(&temporary, format!("{HEADER}\n{}", &body[start..]))
-        .and_then(|()| fs::rename(&temporary, path));
+    let result = fs::write(&temporary, text).and_then(|()| fs::rename(&temporary, path));
     if result.is_err() {
         let _ = fs::remove_file(temporary);
     }
@@ -434,15 +448,15 @@ fn trim(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
-    use zipline::{
+    use howlpc::{
         safety::contract::Impact,
         uia::contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
     };
+    use std::time::Duration;
 
     fn temp_log(name: &str) -> (ActivityLog, PathBuf) {
         let dir = std::env::temp_dir().join(format!(
-            "zipline-activity-{name}-{}-{}",
+            "howlpc-activity-{name}-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -491,7 +505,7 @@ mod tests {
         ))
         .unwrap();
         let shouted = report(
-            StepOutcome::ActionFailed(zipline::actions::contract::ActionError::Unavailable),
+            StepOutcome::ActionFailed(howlpc::actions::contract::ActionError::Unavailable),
             "PIN",
             Operation::Append(secret.to_lowercase()),
             false,
@@ -680,6 +694,50 @@ mod tests {
         assert!(text.contains("3999 "));
         assert!(!text.contains("| result: 0 x"));
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_log_moved_from_zipline_opens_with_the_howl_header_and_its_entries() {
+        let (log, path) = temp_log("zipline");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let entries = "\n2026-12-01 10:00 | instruction: save | result: done\n";
+        fs::write(&path, format!("{ZIPLINE_HEADER}{entries}")).unwrap();
+        assert_eq!(log.ensure().unwrap(), path);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{HEADER}{entries}")
+        );
+        log.ensure().unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{HEADER}{entries}")
+        );
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_header_that_cannot_be_replaced_leaves_the_zipline_log_whole() {
+        use std::os::unix::fs::PermissionsExt;
+        let (log, path) = temp_log("zipline-locked");
+        let dir = path.parent().unwrap().to_path_buf();
+        fs::create_dir_all(&dir).unwrap();
+        let entries: String = (0..100)
+            .map(|index| format!("\n2026-12-01 10:00 | instruction: step {index} | result: done"))
+            .collect();
+        let original = format!("{ZIPLINE_HEADER}{entries}\n");
+        fs::write(&path, &original).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let blocked = fs::write(dir.join("probe"), "").is_err();
+
+        let opened = log.ensure().map(Path::to_path_buf);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(opened.unwrap(), path);
+        if blocked {
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        }
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -3,5 +3,8 @@
 use std::{env, process::ExitCode};
 
 fn main() -> ExitCode {
-    zipline::app::run_cli(env::args().skip(1))
+    if let Err(problem) = howlpc::migrate::from_zipline() {
+        eprintln!("{problem}\nHowl tries again the next time it starts.");
+    }
+    howlpc::app::run_cli(env::args().skip(1))
 }

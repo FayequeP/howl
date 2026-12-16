@@ -1,8 +1,8 @@
 Third-party notices
 ===================
 
-Zipline is licensed under the Apache License 2.0; see LICENSE. The Windows
-programs zipline.exe and zipline-tray.exe statically link the Rust crates
+Howl is licensed under the Apache License 2.0; see LICENSE. The Windows
+programs howl.exe and howl-tray.exe statically link the Rust crates
 listed below. Each crate's licence and copyright notices follow, as the crate
 publishes them. Where a crate offers a choice of licences, all of its licence
 texts are reproduced.

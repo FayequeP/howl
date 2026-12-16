@@ -47,9 +47,9 @@ impl LocalInstall {
         Self { root: root.into() }
     }
 
-    /// `%LOCALAPPDATA%\Zipline\llm`.
+    /// `%LOCALAPPDATA%\HowlPC\llm`.
     pub fn default_root() -> Option<PathBuf> {
-        std::env::var_os("LOCALAPPDATA").map(|root| PathBuf::from(root).join("Zipline").join("llm"))
+        std::env::var_os("LOCALAPPDATA").map(|root| PathBuf::from(root).join("HowlPC").join("llm"))
     }
 
     pub fn runtime_dir(&self) -> PathBuf {
@@ -325,10 +325,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!(
-            "zipline-llm-{label}-{}-{nanos}",
-            std::process::id()
-        ))
+        std::env::temp_dir().join(format!("howlpc-llm-{label}-{}-{nanos}", std::process::id()))
     }
 
     #[test]
@@ -383,7 +380,7 @@ mod tests {
         let error = from_setup("Qwen3.5-4B", SetupError::ChecksumMismatch { item: "x" });
         assert_eq!(
             error.to_string(),
-            "the downloaded Qwen3.5-4B did not match its expected checksum, so Zipline deleted it"
+            "the downloaded Qwen3.5-4B did not match its expected checksum, so Howl deleted it"
         );
     }
 }

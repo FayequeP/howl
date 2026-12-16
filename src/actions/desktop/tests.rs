@@ -207,7 +207,7 @@ fn app_window_filter_skips_cloaked_tool_untitled_and_shell_windows() {
     assert!(!is_app_window("Floating", "Palette", 0x80, false));
     assert!(!is_app_window("Hint", "Hint", 0x0800_0000, false));
     assert!(!is_app_window("Shell_TrayWnd", "Taskbar", 0, false));
-    assert!(!is_app_window("ziplineactionhint", "Zipline", 0, false));
+    assert!(!is_app_window("howlpcactionhint", "Howl", 0, false));
 }
 
 #[test]
@@ -646,14 +646,14 @@ fn fixture_desktop_opens_switches_presses_and_waits_without_sleeping() {
 }
 
 #[test]
-fn targets_exclude_shell_cloaked_and_zipline_windows_by_reference_or_query() {
+fn targets_exclude_shell_cloaked_and_howl_windows_by_reference_or_query() {
     let own = 4242;
     let notepad = window(1, 10, "Untitled - Notepad", "notepad.exe");
     let mut desktop = window(2, 20, "Program Manager", "explorer.exe");
     desktop.class = "Progman".into();
     let mut taskbar = window(3, 20, "Taskbar", "explorer.exe");
     taskbar.class = "Shell_TrayWnd".into();
-    let mut confirm = window(4, own, "Zipline \u{b7} Confirm action", "zipline-tray.exe");
+    let mut confirm = window(4, own, "Howl \u{b7} Confirm action", "howl-tray.exe");
     confirm.class = "#32770".into();
     assert!(is_target_window(&notepad, 0, false, own));
     assert!(!is_target_window(&desktop, 0, false, own));
@@ -662,7 +662,7 @@ fn targets_exclude_shell_cloaked_and_zipline_windows_by_reference_or_query() {
     assert!(!is_target_window(&notepad, 0x80, false, own), "tool window");
     assert!(
         !is_target_window(&confirm, 0, false, own),
-        "Zipline's own confirmation dialog is never a target"
+        "Howl's own confirmation dialog is never a target"
     );
     assert!(
         is_target_window(&confirm, 0, false, 1),

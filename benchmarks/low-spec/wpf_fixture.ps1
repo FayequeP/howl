@@ -2,7 +2,7 @@ param([Parameter(Mandatory)][string] $Evidence)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName PresentationFramework
 $window = New-Object Windows.Window
-$window.Title = 'Zipline low-spec fixture'
+$window.Title = 'Howl low-spec fixture'
 [Windows.Automation.AutomationProperties]::SetName($window, $window.Title)
 $window.Width = 520
 $window.Height = 220

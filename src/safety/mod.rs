@@ -698,7 +698,7 @@ mod tests {
             let window = dialog(
                 TreeQuality::Usable,
                 &[
-                    (Role::Other, "Zipline test"),
+                    (Role::Other, "Howl test"),
                     (Role::Other, message),
                     (Role::Button, button),
                     (Role::Button, "Cancel"),

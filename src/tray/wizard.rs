@@ -3,7 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use zipline::{
+use howlpc::{
     brain::models::{ModelSettings, SettingsFile, privacy_notice},
     voice::{
         mic_check::{MicStatus, SPEECH_LEVEL_THRESHOLD},
@@ -81,7 +81,7 @@ impl WizardStep {
 
     pub fn heading(self) -> &'static str {
         match self {
-            Self::Welcome => "Meet the Zipline wolf",
+            Self::Welcome => "Meet the Howl wolf",
             Self::TryIt => "Try it now",
             Self::QuickGuide => "You stay in control",
             Self::Models => "AI models (optional)",
@@ -96,7 +96,7 @@ impl WizardStep {
             Self::Welcome => concat!(
                 "Tell the wolf what to do in the app you are using. ",
                 "It finds the button or box, outlines it, and does it for you.\r\n\r\n",
-                "Zipline is free and runs on this PC. ",
+                "Howl is free and runs on this PC. ",
                 "Nothing leaves your PC unless you switch on a cloud model."
             ),
             Self::TryIt => concat!(
@@ -113,21 +113,21 @@ impl WizardStep {
                 "It says Done only when it sees the change happen."
             ),
             Self::Models => concat!(
-                "Zipline works without any AI model, using its built-in rules. ",
+                "Howl works without any AI model, using its built-in rules. ",
                 "Models are off until you turn one on, anytime from the tray menu: Models..."
             ),
             Self::VoiceModel => concat!(
-                "Zipline listens to your voice offline on this PC — free, no account, and no GPU required.\r\n\r\n",
+                "Howl listens to your voice offline on this PC — free, no account, and no GPU required.\r\n\r\n",
                 "One-time download: ~54 MB. ",
                 "Audio stays on your PC and is never uploaded."
             ),
             Self::MicCheck => concat!(
-                "Zipline uses your default Windows microphone when you talk. ",
+                "Howl uses your default Windows microphone when you talk. ",
                 "Audio stays in memory and is never saved to disk.\r\n\r\n",
                 "We check that Windows sees your microphone and that it picks up your voice clearly."
             ),
             Self::TryVoice => concat!(
-                "Practice safely — this uses Zipline's built-in simulation and will not change anything on your desktop.\r\n\r\n",
+                "Practice safely — this uses Howl's built-in simulation and will not change anything on your desktop.\r\n\r\n",
                 "Click Start listening, say \"click save\", then click Stop && run."
             ),
         }
@@ -346,7 +346,7 @@ impl WizardState {
                     }
                 }
                 MicTestOutcome::Passed { .. } => {
-                    "Microphone works! Zipline heard you clearly. Click Next to continue.".into()
+                    "Microphone works! Howl heard you clearly. Click Next to continue.".into()
                 }
                 MicTestOutcome::NoSound => {
                     "No sound was detected. Make sure your microphone isn't muted or turned down, then click Test microphone again.".into()
@@ -363,14 +363,14 @@ impl WizardState {
                 }
             },
             WizardStep::Welcome => {
-                "Click Next to try it. You can reopen this guide anytime from the Zipline tray menu."
+                "Click Next to try it. You can reopen this guide anytime from the Howl tray menu."
                     .into()
             }
             WizardStep::TryIt => {
                 "In any app, the name of a button or menu you can see works the same way.".into()
             }
             WizardStep::QuickGuide => {
-                "Tip: you can reopen this guide or set up voice anytime from the Zipline tray menu."
+                "Tip: you can reopen this guide or set up voice anytime from the Howl tray menu."
                     .into()
             }
             WizardStep::Models => match &self.models {
@@ -411,7 +411,7 @@ impl WizardState {
                     }
                 }
                 PracticeState::Succeeded { transcript } => {
-                    format!("Heard \"{transcript}\" -> Verified! You're ready to use Zipline. Click Finish, then hold Ctrl+Alt+Space anytime to talk.")
+                    format!("Heard \"{transcript}\" -> Verified! You're ready to use Howl. Click Finish, then hold Ctrl+Alt+Space anytime to talk.")
                 }
                 PracticeState::Unmatched { transcript } => {
                     format!("Heard \"{transcript}\", which did not match a demo button. Try saying \"click save\" clearly.")
@@ -443,7 +443,7 @@ impl WizardState {
 pub fn first_run_marker_path() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|root| {
         PathBuf::from(root)
-            .join("Zipline")
+            .join("HowlPC")
             .join("first-run-complete")
     })
 }
@@ -503,8 +503,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use howlpc::voice::setup::VoicePaths;
     use std::time::{SystemTime, UNIX_EPOCH};
-    use zipline::voice::setup::VoicePaths;
 
     #[test]
     fn walks_all_seven_wizard_steps_forward_and_back() {
@@ -617,7 +617,7 @@ mod tests {
                 .contains(&format!("Go Back to {voice} "))
         );
 
-        state.voice_status = VoiceInstallStatus::Ready(zipline::voice::setup::VoicePaths {
+        state.voice_status = VoiceInstallStatus::Ready(howlpc::voice::setup::VoicePaths {
             dll: PathBuf::from("C:\\voice\\libvosk.dll"),
             model: PathBuf::from("C:\\voice\\model"),
         });
@@ -737,7 +737,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "zipline-first-run-test-{}-{nanos}",
+            "howlpc-first-run-test-{}-{nanos}",
             std::process::id()
         ));
         let marker = dir.join("first-run-complete");

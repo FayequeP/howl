@@ -106,7 +106,7 @@ pub fn parse_command(text: &str, saved: impl Fn(&str) -> bool) -> Option<SkillCo
         .then_some(SkillCommand::Replay(name))
 }
 
-/// Words an instruction can start with, and answers to Zipline's questions. A saved
+/// Words an instruction can start with, and answers to Howl's questions. A saved
 /// name starting with one would take over that instruction when said on its own.
 const INSTRUCTION_WORDS: [&str; 64] = [
     "click", "press", "tap", "push", "hit", "select", "choose", "pick", "check", "uncheck", "tick",
@@ -206,7 +206,7 @@ impl Journal {
         }
         if check_secret_field(is_password, operation).is_err() {
             self.withheld.push(format!(
-                "typing into \"{}\": it may be a password field, and Zipline never saves what is typed there",
+                "typing into \"{}\": it may be a password field, and Howl never saves what is typed there",
                 target.name
             ));
             self.last = Some(now);
@@ -427,7 +427,7 @@ pub fn delete(store: &mut dyn TaskStore, name: &str) -> SkillReply {
 /// The desktop a replay runs on: its windows, window-level actions, and a scope for any
 /// one window's controls.
 pub trait ReplayDesktop {
-    /// Visible application windows, front first, never Zipline's own.
+    /// Visible application windows, front first, never Howl's own.
     fn windows(&mut self) -> Vec<WindowInfo>;
     fn execute(&mut self, action: &DesktopAction) -> Result<DesktopReport, DesktopError>;
     /// Read and act on `window`'s controls.
@@ -625,7 +625,7 @@ impl ReplayHost for LoopHost<'_> {
             StepOutcome::Stopped => Err(STOPPED.into()),
             StepOutcome::NeedsConfirmation(_) if self.ui.stopped() => Err(STOPPED.into()),
             StepOutcome::NeedsConfirmation(_) => Err("it was not approved".into()),
-            StepOutcome::Blocked => Err("Zipline never runs administrator actions".into()),
+            StepOutcome::Blocked => Err("Howl never runs administrator actions".into()),
             StepOutcome::ActionFailed(error) => Err(format!("the action failed ({error:?})")),
             StepOutcome::Unmatched | StepOutcome::Ambiguous => {
                 Err("the control changed before it could run".into())
@@ -654,7 +654,7 @@ impl ReplayHost for LoopHost<'_> {
             }
             DesktopOperation::Press { window, chord } => {
                 let parsed: Chord = chord.parse().map_err(|error| {
-                    format!("\"{chord}\" is not a key Zipline can press ({error})")
+                    format!("\"{chord}\" is not a key Howl can press ({error})")
                 })?;
                 let target = self.find_window(window)?;
                 if !self.ui.announce_action(&format!("Pressing {chord}")) {

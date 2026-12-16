@@ -512,7 +512,7 @@ mod tests {
     #[ignore = "requires a visible interactive desktop with an OCR language installed"]
     fn captures_live_desktop_text_in_the_requested_region() {
         let region =
-            std::env::var("ZIPLINE_OCR_REGION").expect("set ZIPLINE_OCR_REGION=x,y,width,height");
+            std::env::var("HOWLPC_OCR_REGION").expect("set HOWLPC_OCR_REGION=x,y,width,height");
         let mut fields = region.split(',');
         let mut field = || {
             fields
@@ -527,8 +527,8 @@ mod tests {
             width: field().try_into().unwrap(),
             height: field().try_into().unwrap(),
         };
-        let expected = std::env::var("ZIPLINE_OCR_EXPECT")
-            .expect("set ZIPLINE_OCR_EXPECT to the rendered text");
+        let expected =
+            std::env::var("HOWLPC_OCR_EXPECT").expect("set HOWLPC_OCR_EXPECT to the rendered text");
         let lines = WindowsOcr
             .read_region(crop)
             .expect("screen OCR unavailable");

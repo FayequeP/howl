@@ -381,7 +381,7 @@ fn a_missing_or_moved_key_fails_before_anything_is_sent() {
 fn unreachable_servers_are_named_by_where_they_are() {
     let (mut local, _) = keyed(&closed_port_url());
     assert_eq!(collect(&mut local).1, Some(ModelFailure::Unreachable));
-    let (mut cloud, _) = keyed("https://zipline-test.invalid/v1");
+    let (mut cloud, _) = keyed("https://howlpc-test.invalid/v1");
     assert!(cloud.is_remote());
     assert_eq!(collect(&mut cloud).1, Some(ModelFailure::Network));
 }

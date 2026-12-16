@@ -47,7 +47,7 @@ pub trait InputSink {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlayError {
-    /// The user asked Zipline to stop. Held input was cancelled and released.
+    /// The user asked Howl to stop. Held input was cancelled and released.
     Stopped,
     /// The steps did not finish before the deadline. Held input was cancelled and
     /// released.
@@ -115,7 +115,7 @@ pub fn play(
 ///
 /// Releases kept from earlier input go first. Only once they went through is `ready`
 /// asked whether the steps may start (no key or button held by the user, the window
-/// still in front): a button Zipline itself left down reads as held too, so asking
+/// still in front): a button Howl itself left down reads as held too, so asking
 /// first would leave it down for good. `ready` saying no refuses the steps as
 /// [`PlayError::Rejected`] with nothing sent.
 pub fn play_cancellable(
@@ -637,7 +637,7 @@ mod tests {
         assert_eq!(
             play_cancellable(&mut sink, &click, &[], &held_by_user, &|| false, later()),
             Err(PlayError::StillHeld),
-            "the button Zipline left down is reported, not taken for the user's"
+            "the button Howl left down is reported, not taken for the user's"
         );
         assert!(
             !asked.get(),

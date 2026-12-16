@@ -1,4 +1,4 @@
-# There is no skip mode: this either captures audio through Zipline's microphone or fails.
+# There is no skip mode: this either captures audio through Howl's microphone or fails.
 # probe.ps1 reports whether a machine can do that.
 param([string]$ReportPath = "$PSScriptRoot/../../target/voice-harness.json")
 
@@ -67,8 +67,8 @@ function New-NoisyWave([string]$Clean, [string]$Output) {
 }
 
 $previousEnvironment = @{
-    ZIPLINE_VOICE_CASES = $env:ZIPLINE_VOICE_CASES
-    ZIPLINE_VOICE_REPORT = $env:ZIPLINE_VOICE_REPORT
+    HOWLPC_VOICE_CASES = $env:HOWLPC_VOICE_CASES
+    HOWLPC_VOICE_REPORT = $env:HOWLPC_VOICE_REPORT
     VOSK_DLL = $env:VOSK_DLL
     VOSK_MODEL = $env:VOSK_MODEL
 }
@@ -129,9 +129,9 @@ try {
         New-NoisyWave (Join-Path $cache $case.wav) (Join-Path $cache $variant.wav)
         $variant
     }
-    $env:ZIPLINE_VOICE_CASES = "$cache/cases.json"
-    @($cases + $noisyCases) | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $env:ZIPLINE_VOICE_CASES -Encoding Ascii
-    $env:ZIPLINE_VOICE_REPORT = $report
+    $env:HOWLPC_VOICE_CASES = "$cache/cases.json"
+    @($cases + $noisyCases) | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $env:HOWLPC_VOICE_CASES -Encoding Ascii
+    $env:HOWLPC_VOICE_REPORT = $report
     $env:VOSK_DLL = "$cache/vosk/vosk-win64-0.3.45/libvosk.dll"
     $env:VOSK_MODEL = "$cache/model/vosk-model-small-en-us-0.15"
     $test = @('test', '--locked', '-j', '2', '--release', '--test', 'voice_harness')

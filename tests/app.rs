@@ -1,19 +1,10 @@
-use std::{
-    cell::RefCell,
-    collections::VecDeque,
-    env, fs, io,
-    path::PathBuf,
-    process::{Command, Stdio},
-    rc::Rc,
-    sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
-};
-use zipline::{
+use howlpc::{
     actions::{
         FixtureExecutor,
         contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route},
     },
     app::{
+        adopt_zipline_files,
         cli::{RunMode, TargetSpec, parse_args},
         driver::{SplitDriver, UiDriver, default_fixture_driver, fixture_driver_from_snapshot},
         session::{
@@ -36,13 +27,23 @@ use zipline::{
     },
     verification::contract::Verification,
 };
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    env, fs, io,
+    path::PathBuf,
+    process::{Command, Stdio},
+    rc::Rc,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
 static DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(windows)]
 #[test]
 fn explorer_commands_are_audited_and_overwrites_require_confirmation() {
-    use zipline::app::driver::ExplorerChange;
+    use howlpc::app::driver::ExplorerChange;
 
     struct Explorer(PathBuf, Rc<RefCell<Vec<String>>>);
 
@@ -90,8 +91,8 @@ fn explorer_commands_are_audited_and_overwrites_require_confirmation() {
         Box::new(Explorer(dir.0.clone(), dispatched.clone())),
         Box::new(AuditedPolicy::open(&audit_path).unwrap()),
         Box::new(RecordingOverlay::default()),
-        Box::new(zipline::ocr::NoOcr),
-        Box::new(zipline::brain::DisabledBrain),
+        Box::new(howlpc::ocr::NoOcr),
+        Box::new(howlpc::brain::DisabledBrain),
         CredentialStore::default(),
         FileSkills::open(dir.0.join("skills")).unwrap(),
         Route::BackgroundOnly,
@@ -216,8 +217,8 @@ fn missing_invoke_event_requires_the_expected_explorer_folder_change() {
             }),
             Box::new(FixedPolicy),
             Box::new(RecordingOverlay::default()),
-            Box::new(zipline::ocr::NoOcr),
-            Box::new(zipline::brain::DisabledBrain),
+            Box::new(howlpc::ocr::NoOcr),
+            Box::new(howlpc::brain::DisabledBrain),
             CredentialStore::default(),
             FileSkills::open(dir.0.join("skills")).unwrap(),
             Route::BackgroundOnly,
@@ -241,7 +242,7 @@ struct TestDir(PathBuf);
 impl TestDir {
     fn new(name: &str) -> Self {
         let id = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = env::temp_dir().join(format!("zipline-app-{name}-{}-{id}", std::process::id()));
+        let path = env::temp_dir().join(format!("howlpc-app-{name}-{}-{id}", std::process::id()));
         fs::create_dir_all(&path).unwrap();
         Self(path)
     }
@@ -441,7 +442,7 @@ fn live_actions_require_confirmation_regardless_of_spoken_wording_or_operation()
     };
     let dir = TestDir::new("live-actions");
     let skills_path = dir.0.join("skills.txt");
-    fs::write(&skills_path, "zipline-skills 1\nskill\tsequence\nact\tbutton\tContinue\tinvoke\nact\tbutton\tSet it up\tinvoke\n").unwrap();
+    fs::write(&skills_path, "howlpc-skills 1\nskill\tsequence\nact\tbutton\tContinue\tinvoke\nact\tbutton\tSet it up\tinvoke\n").unwrap();
     let executed = Rc::new(RefCell::new(Vec::new()));
     let events = FixtureUi::default();
     let executor = ObservedExecutor(
@@ -457,8 +458,8 @@ fn live_actions_require_confirmation_regardless_of_spoken_wording_or_operation()
         )),
         Box::new(FixedPolicy),
         Box::new(RecordingOverlay::default()),
-        Box::new(zipline::ocr::NoOcr),
-        Box::new(zipline::brain::DisabledBrain),
+        Box::new(howlpc::ocr::NoOcr),
+        Box::new(howlpc::brain::DisabledBrain),
         CredentialStore::default(),
         FileSkills::open(&skills_path).unwrap(),
         Route::BackgroundOnly,
@@ -530,8 +531,8 @@ fn provider_operations_use_the_resolved_label_and_reject_stale_targets() {
         fixture_driver_from_snapshot(snapshot),
         Box::new(FixedPolicy),
         Box::new(RecordingOverlay::default()),
-        Box::new(zipline::ocr::NoOcr),
-        Box::new(zipline::brain::DisabledBrain),
+        Box::new(howlpc::ocr::NoOcr),
+        Box::new(howlpc::brain::DisabledBrain),
         CredentialStore::default(),
         FileSkills::open(dir.0.join("skills.txt")).unwrap(),
         Route::BackgroundOnly,
@@ -587,7 +588,7 @@ fn provider_operations_use_the_resolved_label_and_reject_stale_targets() {
 fn piped_yes_is_not_approval() {
     use std::io::{BufRead, Write};
 
-    const CHILD: &str = "ZIPLINE_TEST_PIPED_APPROVAL";
+    const CHILD: &str = "HOWLPC_TEST_PIPED_APPROVAL";
     if std::env::var_os(CHILD).is_some() {
         assert_eq!(io::stdin().lock().fill_buf().unwrap(), b"yes\n");
         assert!(!StdIo.confirm("Safety confirmation required").unwrap());
@@ -617,13 +618,13 @@ fn piped_yes_is_not_approval() {
 #[test]
 fn spoken_demo_verifies_the_fixture_end_to_end() {
     let dir = TestDir::new("spoken-demo");
-    let audit = dir.0.join("zipline-audit.log");
+    let audit = dir.0.join("howlpc-audit.log");
     let mut session = AppSession::new(
         default_fixture_driver(),
         Box::new(AuditedPolicy::open(&audit).unwrap()),
         Box::new(RecordingOverlay::default()),
-        Box::new(zipline::ocr::NoOcr),
-        Box::new(zipline::brain::DisabledBrain),
+        Box::new(howlpc::ocr::NoOcr),
+        Box::new(howlpc::brain::DisabledBrain),
         CredentialStore::default(),
         FileSkills::open(dir.0.join("skills.txt")).unwrap(),
         Route::BackgroundOnly,
@@ -745,8 +746,8 @@ fn inspect_bounds_a_noisy_snapshot_and_navigation_clears_the_hint() {
         fixture_driver_from_snapshot(snapshot),
         Box::new(AuditedPolicy::open(dir.0.join("audit.log")).unwrap()),
         Box::new(overlay),
-        Box::new(zipline::ocr::NoOcr),
-        Box::new(zipline::brain::DisabledBrain),
+        Box::new(howlpc::ocr::NoOcr),
+        Box::new(howlpc::brain::DisabledBrain),
         CredentialStore::default(),
         FileSkills::open(dir.0.join("skills.txt")).unwrap(),
         Route::BackgroundOnly,
@@ -822,12 +823,12 @@ fn voice_file_requires_runtime_and_excludes_typed_commands() {
 #[test]
 fn byok_key_cli_accepts_only_a_provider_and_an_environment_variable_for_setup() {
     assert_eq!(
-        parse_args(["byok-key", "set", "openai", "ZIPLINE_TEST_KEY"])
+        parse_args(["byok-key", "set", "openai", "HOWLPC_TEST_KEY"])
             .unwrap()
             .mode,
         RunMode::ByokKey {
             provider: ByokProvider::OpenAi,
-            from_env: Some("ZIPLINE_TEST_KEY".into()),
+            from_env: Some("HOWLPC_TEST_KEY".into()),
         }
     );
     assert_eq!(
@@ -846,24 +847,24 @@ fn byok_key_cli_accepts_only_a_provider_and_an_environment_variable_for_setup() 
 fn byok_key_cli_requires_a_valid_environment_value_without_echoing_it() {
     let dir = TestDir::new("byok-setup");
     let cli = || {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_zipline"));
-        cmd.args(["byok-key", "set", "openai", "ZIPLINE_TEST_KEY"])
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_howl"));
+        cmd.args(["byok-key", "set", "openai", "HOWLPC_TEST_KEY"])
             .current_dir(&dir.0);
         cmd
     };
-    let missing = cli().env_remove("ZIPLINE_TEST_KEY").output().unwrap();
+    let missing = cli().env_remove("HOWLPC_TEST_KEY").output().unwrap();
     assert!(!missing.status.success());
     assert!(missing.stdout.is_empty());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("Could not read the BYOK key"));
 
     let invalid_key = "dummy value with internal spaces";
-    let invalid = cli().env("ZIPLINE_TEST_KEY", invalid_key).output().unwrap();
+    let invalid = cli().env("HOWLPC_TEST_KEY", invalid_key).output().unwrap();
     assert!(!invalid.status.success());
     assert!(invalid.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&invalid.stderr);
     assert!(stderr.contains("InvalidConfig"));
     assert!(!stderr.contains(invalid_key));
-    assert!(!dir.0.join("zipline-audit.log").exists());
+    assert!(!dir.0.join("howlpc-audit.log").exists());
 }
 
 #[test]
@@ -894,7 +895,7 @@ fn repl_records_replays_skills_enforces_safety_and_drives_overlay_and_ocr() {
         Box::new(AuditedPolicy::open(&audit_path).unwrap()),
         Box::new(overlay),
         Box::new(ocr),
-        Box::new(zipline::brain::DisabledBrain),
+        Box::new(howlpc::brain::DisabledBrain),
         CredentialStore::default(),
         FileSkills::open(&skills_path).unwrap(),
         Route::BackgroundOnly,
@@ -1007,8 +1008,8 @@ fn spoken_request_uses_app_safety_and_stops_before_later_clauses() {
         fixture_driver_from_snapshot(form_snapshot()),
         Box::new(AuditedPolicy::open(&audit_path).unwrap()),
         Box::new(RecordingOverlay::default()),
-        Box::new(zipline::ocr::NoOcr),
-        Box::new(zipline::brain::DisabledBrain),
+        Box::new(howlpc::ocr::NoOcr),
+        Box::new(howlpc::brain::DisabledBrain),
         CredentialStore::default(),
         FileSkills::open(dir.0.join("skills.txt")).unwrap(),
         Route::BackgroundOnly,
@@ -1062,7 +1063,7 @@ fn remote_brain_fallback_redacts_inputs_and_still_applies_safety_and_verificatio
         fixture_driver_from_snapshot(snapshot),
         Box::new(AuditedPolicy::open(&audit_path).unwrap()),
         Box::new(RecordingOverlay::default()),
-        Box::new(zipline::ocr::NoOcr),
+        Box::new(howlpc::ocr::NoOcr),
         Box::new(brain),
         CredentialStore::default(),
         FileSkills::open(&skills_path).unwrap(),
@@ -1114,7 +1115,7 @@ fn run_skill_replays_saved_skill_directly() {
     let skills_path = dir.0.join("skills.txt");
     fs::write(
         &skills_path,
-        "zipline-skills 1\nskill\tquick_save\nact\tbutton\tSave\tinvoke\n",
+        "howlpc-skills 1\nskill\tquick_save\nact\tbutton\tSave\tinvoke\n",
     )
     .unwrap();
 
@@ -1122,8 +1123,8 @@ fn run_skill_replays_saved_skill_directly() {
         fixture_driver_from_snapshot(form_snapshot()),
         Box::new(AuditedPolicy::open(&audit_path).unwrap()),
         Box::new(RecordingOverlay::default()),
-        Box::new(zipline::ocr::NoOcr),
-        Box::new(zipline::brain::DisabledBrain),
+        Box::new(howlpc::ocr::NoOcr),
+        Box::new(howlpc::brain::DisabledBrain),
         CredentialStore::default(),
         FileSkills::open(&skills_path).unwrap(),
         Route::BackgroundOnly,
@@ -1148,7 +1149,7 @@ fn spoken_skill_replay_passes_parameters_and_does_not_guess() {
     let skills = dir.0.join("skills.txt");
     fs::write(
         &skills,
-        "zipline-skills 1\nskill\tfill_form\nappend-param\tedit\tName\tfirst_name\n\
+        "howlpc-skills 1\nskill\tfill_form\nappend-param\tedit\tName\tfirst_name\n\
          skill\tquick_save\nact\tbutton\tSave\tinvoke\n\
          skill\tquick-save\nact\tbutton\tSave\tinvoke\n\
          skill\tsave\nact\tbutton\tSend\tinvoke\n\
@@ -1172,8 +1173,8 @@ fn spoken_skill_replay_passes_parameters_and_does_not_guess() {
         Box::new(driver),
         Box::new(AuditedPolicy::open(&audit).unwrap()),
         Box::new(RecordingOverlay::default()),
-        Box::new(zipline::ocr::NoOcr),
-        Box::new(zipline::brain::DisabledBrain),
+        Box::new(howlpc::ocr::NoOcr),
+        Box::new(howlpc::brain::DisabledBrain),
         CredentialStore::default(),
         FileSkills::open(&skills).unwrap(),
         Route::BackgroundOnly,
@@ -1325,7 +1326,7 @@ fn review_regressions_cover_negative_ocr_quotes_sanitization_overwrite_and_param
     let skills_path = dir.0.join("skills.txt");
     fs::write(
         &skills_path,
-        "zipline-skills 1\nskill\ttwo_step\nact\tbutton\tSave\tinvoke\nparam\tedit\tName\tuser\n",
+        "howlpc-skills 1\nskill\ttwo_step\nact\tbutton\tSave\tinvoke\nparam\tedit\tName\tuser\n",
     )
     .unwrap();
 
@@ -1333,8 +1334,8 @@ fn review_regressions_cover_negative_ocr_quotes_sanitization_overwrite_and_param
         fixture_driver_from_snapshot(form_snapshot()),
         Box::new(AuditedPolicy::open(&audit_path).unwrap()),
         Box::new(RecordingOverlay::default()),
-        Box::new(zipline::ocr::NoOcr),
-        Box::new(zipline::brain::DisabledBrain),
+        Box::new(howlpc::ocr::NoOcr),
+        Box::new(howlpc::brain::DisabledBrain),
         CredentialStore::default(),
         FileSkills::open(&skills_path).unwrap(),
         Route::BackgroundOnly,
@@ -1396,8 +1397,8 @@ fn unverified_action_tells_the_user_to_check_before_retrying() {
         fixture_driver_from_snapshot(form_snapshot()),
         Box::new(AuditedPolicy::open(dir.0.join("audit.log")).unwrap()),
         Box::new(overlay),
-        Box::new(zipline::ocr::NoOcr),
-        Box::new(zipline::brain::DisabledBrain),
+        Box::new(howlpc::ocr::NoOcr),
+        Box::new(howlpc::brain::DisabledBrain),
         CredentialStore::default(),
         FileSkills::open(dir.0.join("skills.txt")).unwrap(),
         Route::BackgroundOnly,
@@ -1420,20 +1421,60 @@ fn unverified_action_tells_the_user_to_check_before_retrying() {
 }
 
 #[test]
+fn the_cli_renames_zipline_default_files_but_not_chosen_paths() {
+    let dir = TestDir::new("zipline-files");
+    fs::write(dir.0.join("zipline-skills.txt"), "zipline-skills 1\n").unwrap();
+    fs::write(dir.0.join("zipline-audit.log"), "old audit\n").unwrap();
+    let chosen = parse_args([
+        "--skills",
+        "mine.txt",
+        "--audit-log",
+        "mine.log",
+        "--voice",
+        "dll",
+        "model",
+    ])
+    .unwrap();
+    assert!(adopt_zipline_files(&dir.0, &chosen).is_empty());
+    assert!(dir.0.join("zipline-skills.txt").exists() && dir.0.join("zipline-audit.log").exists());
+
+    let defaults = parse_args(["--voice", "dll", "model"]).unwrap();
+    assert!(adopt_zipline_files(&dir.0, &defaults).is_empty());
+    assert_eq!(
+        fs::read_to_string(dir.0.join("howlpc-skills.txt")).unwrap(),
+        "zipline-skills 1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.0.join("howlpc-audit.log")).unwrap(),
+        "old audit\n"
+    );
+    assert!(
+        !dir.0.join("zipline-skills.txt").exists() && !dir.0.join("zipline-audit.log").exists()
+    );
+
+    fs::write(dir.0.join("zipline-skills.txt"), "older").unwrap();
+    assert!(adopt_zipline_files(&dir.0, &defaults).is_empty());
+    assert_eq!(
+        fs::read_to_string(dir.0.join("howlpc-skills.txt")).unwrap(),
+        "zipline-skills 1\n"
+    );
+}
+
+#[test]
 fn binary_cli_shows_voice_help_and_rejects_text_commands() {
     let dir = TestDir::new("cli-bin");
 
-    let help = Command::new(env!("CARGO_BIN_EXE_zipline"))
+    let help = Command::new(env!("CARGO_BIN_EXE_howl"))
         .arg("--help")
         .output()
         .unwrap();
     assert!(help.status.success());
     let help_out = String::from_utf8(help.stdout).unwrap();
-    assert!(help_out.contains("Zipline"));
+    assert!(help_out.contains("Howl"));
     assert!(help_out.contains("--target"));
     assert!(help_out.contains("--brain"));
 
-    let default = Command::new(env!("CARGO_BIN_EXE_zipline"))
+    let default = Command::new(env!("CARGO_BIN_EXE_howl"))
         .current_dir(&dir.0)
         .output()
         .unwrap();
@@ -1442,14 +1483,14 @@ fn binary_cli_shows_voice_help_and_rejects_text_commands() {
     assert!(help_out.contains("--voice-file"));
     assert!(!help_out.contains("interactive command prompt"));
 
-    let typed = Command::new(env!("CARGO_BIN_EXE_zipline"))
+    let typed = Command::new(env!("CARGO_BIN_EXE_howl"))
         .args(["click", "save"])
         .current_dir(&dir.0)
         .output()
         .unwrap();
     assert!(!typed.status.success());
     assert!(String::from_utf8_lossy(&typed.stderr).contains("--voice-file"));
-    assert!(!dir.0.join("zipline-audit.log").exists());
+    assert!(!dir.0.join("howlpc-audit.log").exists());
 }
 
 #[cfg(windows)]
@@ -1457,7 +1498,7 @@ fn binary_cli_shows_voice_help_and_rejects_text_commands() {
 fn binary_cli_voice_reports_invalid_desktop_target() {
     let dir = TestDir::new("cli-desktop");
     // Desktop target attaches via NativeUi on Windows and reports a clear error for an invalid PID.
-    let desktop = Command::new(env!("CARGO_BIN_EXE_zipline"))
+    let desktop = Command::new(env!("CARGO_BIN_EXE_howl"))
         .args([
             "--target", "desktop", "--pid", "0", "--voice", "vosk.dll", "model",
         ])
@@ -1574,8 +1615,8 @@ fn the_cli_follows_a_dialog_its_click_opened_and_asks_for_its_risky_ok() {
         }),
         Box::new(FixedPolicy),
         Box::new(RecordingOverlay::default()),
-        Box::new(zipline::ocr::NoOcr),
-        Box::new(zipline::brain::DisabledBrain),
+        Box::new(howlpc::ocr::NoOcr),
+        Box::new(howlpc::brain::DisabledBrain),
         CredentialStore::default(),
         FileSkills::open(dir.0.join("skills.txt")).unwrap(),
         Route::BackgroundOnly,
@@ -1611,15 +1652,15 @@ fn the_cli_follows_a_dialog_its_click_opened_and_asks_for_its_risky_ok() {
 /// A desktop window whose gestures run in memory, so the CLI's gesture reports can
 /// be read without a desktop.
 struct GestureDesk {
-    gestures: zipline::actions::gesture::FixtureGestures,
+    gestures: howlpc::actions::gesture::FixtureGestures,
     snapshot: Snapshot,
-    log: Rc<RefCell<Vec<zipline::actions::gesture::FixtureStep>>>,
+    log: Rc<RefCell<Vec<howlpc::actions::gesture::FixtureStep>>>,
     foreground: Rc<RefCell<Option<bool>>>,
 }
 
 impl GestureDesk {
     fn new() -> Self {
-        use zipline::actions::gesture::{FixtureGestures, MenuSource};
+        use howlpc::actions::gesture::{FixtureGestures, MenuSource};
         let snapshot = Snapshot {
             version: 1,
             quality: TreeQuality::Usable,
@@ -1674,7 +1715,7 @@ impl UiDriver for GestureDesk {
         Err(ActionError::Unavailable)
     }
 
-    fn gestures(&mut self) -> Option<&mut dyn zipline::actions::gesture::GestureExecutor> {
+    fn gestures(&mut self) -> Option<&mut dyn howlpc::actions::gesture::GestureExecutor> {
         *self.log.borrow_mut() = self.gestures.log.clone();
         *self.foreground.borrow_mut() = self.gestures.foreground_allowed;
         Some(&mut self.gestures)
@@ -1690,8 +1731,8 @@ fn the_cli_describes_gestures_and_a_menu_without_the_item_in_their_own_words() {
         Box::new(desk),
         Box::new(FixedPolicy),
         Box::new(RecordingOverlay::default()),
-        Box::new(zipline::ocr::NoOcr),
-        Box::new(zipline::brain::DisabledBrain),
+        Box::new(howlpc::ocr::NoOcr),
+        Box::new(howlpc::brain::DisabledBrain),
         CredentialStore::default(),
         FileSkills::open(dir.0.join("skills")).unwrap(),
         Route::BackgroundOnly,
@@ -1719,7 +1760,7 @@ fn the_cli_describes_gestures_and_a_menu_without_the_item_in_their_own_words() {
     );
     assert!(
         log.borrow()
-            .contains(&zipline::actions::gesture::FixtureStep::Dragged(
+            .contains(&howlpc::actions::gesture::FixtureStep::Dragged(
                 ElementRef { snapshot: 1, id: 1 },
                 ElementRef { snapshot: 1, id: 2 },
             ))

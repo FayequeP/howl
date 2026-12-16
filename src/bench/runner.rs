@@ -14,15 +14,15 @@ use super::{
     tasks::windows_tasks,
 };
 
-pub fn run_zipline_suite(iterations: usize) -> Vec<TaskResult> {
+pub fn run_howl_suite(iterations: usize) -> Vec<TaskResult> {
     windows_tasks()
         .iter()
-        .map(|task| run_zipline_task(task, iterations))
+        .map(|task| run_howl_task(task, iterations))
         .collect()
 }
 
-pub fn run_zipline_task(task: &BenchTask, iterations: usize) -> TaskResult {
-    let mut result = task_result(task, "zipline", TaskStatus::Completed);
+pub fn run_howl_task(task: &BenchTask, iterations: usize) -> TaskResult {
+    let mut result = task_result(task, "howl", TaskStatus::Completed);
     if task.steps.is_empty() || iterations == 0 {
         result.status = TaskStatus::Failed("At least one step and iteration are required".into());
         return result;

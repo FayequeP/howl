@@ -1,8 +1,8 @@
 use crate::brain::{ByokProvider, LocalProvider, ProviderConfig};
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
-pub const DEFAULT_AUDIT_LOG: &str = "zipline-audit.log";
-pub const DEFAULT_SKILLS_FILE: &str = "zipline-skills.txt";
+pub const DEFAULT_AUDIT_LOG: &str = "howlpc-audit.log";
+pub const DEFAULT_SKILLS_FILE: &str = "howlpc-skills.txt";
 pub const DEFAULT_TIMEOUT_MS: u64 = 2_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,13 +78,13 @@ impl Default for CliConfig {
 
 pub fn help_text() -> &'static str {
     "\
-Zipline voice CLI: hears one utterance and runs the commands in it
+Howl voice CLI: hears one utterance and runs the commands in it
 
 Usage:
-  zipline [OPTIONS] --voice <dll> <dir> Listen once with offline Vosk voice input (Windows)
-  zipline ocr <x> <y> <w> <h>           Read desktop text in a physical-pixel rectangle
-  zipline byok-key set <provider> <ENV_VAR>  Store a key from the named environment variable (Windows)
-  zipline byok-key remove <provider>         Remove a stored key (Windows)
+  howl [OPTIONS] --voice <dll> <dir> Listen once with offline Vosk voice input (Windows)
+  howl ocr <x> <y> <w> <h>           Read desktop text in a physical-pixel rectangle
+  howl byok-key set <provider> <ENV_VAR>  Store a key from the named environment variable (Windows)
+  howl byok-key remove <provider>         Remove a stored key (Windows)
 
 Target options:
   --target <fixture|chrome|edge|desktop>  Target backend (default: fixture)
@@ -96,8 +96,8 @@ Target options:
 
 Runtime options:
   --voice-file <AUDIO>                   Decode 16 kHz mono 16-bit PCM (WAV or raw) instead of the microphone
-  --audit-log <PATH>                      Safety audit log path (default: zipline-audit.log)
-  --skills <PATH>                         Skills store file path (default: zipline-skills.txt)
+  --audit-log <PATH>                      Safety audit log path (default: howlpc-audit.log)
+  --skills <PATH>                         Skills store file path (default: howlpc-skills.txt)
   --timeout-ms <MS>                       Verification timeout in ms (default: 2000)
   --no-overlay                            Disable the Windows click-through overlay
   --allow-foreground                      Allow bounded foreground fallback if needed
@@ -218,7 +218,7 @@ where
             }
             "--voice" => {
                 if i + 2 >= items.len() {
-                    return Err("usage: zipline --voice <libvosk.dll> <model-directory>".into());
+                    return Err("usage: howl --voice <libvosk.dll> <model-directory>".into());
                 }
                 let dll = PathBuf::from(&items[i + 1]);
                 let model = PathBuf::from(&items[i + 2]);
@@ -301,7 +301,12 @@ where
     } else if positional.is_empty() {
         RunMode::Help
     } else if positional[0] == "byok-key" {
-        match positional.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        match positional
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice()
+        {
             ["byok-key", "set", provider, env_var] => RunMode::ByokKey {
                 provider: parse_byok_provider(provider)?,
                 from_env: Some((*env_var).into()),
@@ -310,7 +315,10 @@ where
                 provider: parse_byok_provider(provider)?,
                 from_env: None,
             },
-            _ => return Err("Usage: zipline byok-key set <provider> <ENV_VAR> or zipline byok-key remove <provider>".into()),
+            _ => return Err(
+                "Usage: howl byok-key set <provider> <ENV_VAR> or howl byok-key remove <provider>"
+                    .into(),
+            ),
         }
     } else if positional[0].eq_ignore_ascii_case("ocr") && positional.len() == 5 {
         let x = positional[1]

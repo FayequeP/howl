@@ -275,7 +275,7 @@ pub struct OpenedMenu {
 pub enum GestureError {
     StaleTarget,
     Unavailable,
-    /// The user asked Zipline to stop. Held input was released.
+    /// The user asked Howl to stop. Held input was released.
     Stopped,
     /// The input did not finish in time. Held input was released.
     TimedOut,

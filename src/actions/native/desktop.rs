@@ -54,7 +54,7 @@ impl NativeDesktop {
         Self
     }
 
-    /// Visible application windows that actions may target, front first. Zipline's own
+    /// Visible application windows that actions may target, front first. Howl's own
     /// windows are never listed.
     pub fn windows(&self) -> Result<Vec<WindowInfo>, DesktopError> {
         windows()
@@ -217,7 +217,7 @@ fn foreground() -> Option<WindowInfo> {
 }
 
 /// Name exactly one target window. A reference gets the same policy as a query: the desktop,
-/// the taskbar, cloaked, tool and non-activating windows and Zipline's own windows are refused.
+/// the taskbar, cloaked, tool and non-activating windows and Howl's own windows are refused.
 fn resolve(selector: &WindowSelector) -> Result<WindowInfo, DesktopError> {
     match selector {
         WindowSelector::Window(window) if is_live(*window) => {

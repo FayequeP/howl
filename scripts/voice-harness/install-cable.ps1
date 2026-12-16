@@ -1,4 +1,4 @@
-# Run separately from Zipline installation, in an elevated Windows PowerShell.
+# Run separately from Howl installation, in an elevated Windows PowerShell.
 param([switch]$AllowUnavailable)
 
 $ErrorActionPreference = 'Stop'

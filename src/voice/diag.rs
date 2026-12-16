@@ -14,9 +14,9 @@ const KEEP_LOG_BYTES: usize = 32 * 1024;
 
 static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
-/// Default diagnostic log path: `%LOCALAPPDATA%\Zipline\voice.log` on Windows.
+/// Default diagnostic log path: `%LOCALAPPDATA%\HowlPC\voice.log` on Windows.
 pub fn default_log_path() -> Option<PathBuf> {
-    env::var_os("LOCALAPPDATA").map(|root| PathBuf::from(root).join("Zipline").join("voice.log"))
+    env::var_os("LOCALAPPDATA").map(|root| PathBuf::from(root).join("HowlPC").join("voice.log"))
 }
 
 /// Clear the stored last microphone/capture diagnostic before a new attempt.
@@ -52,8 +52,8 @@ pub fn record_info(stage: &str, detail: &str) {
 /// Format a user-facing capture failure message with a concise diagnostic hint when available.
 pub fn format_capture_failure(base: &str, detail: Option<&str>) -> String {
     match detail.map(str::trim).filter(|text| !text.is_empty()) {
-        Some(detail) => format!("{base} ({detail}; log: %LOCALAPPDATA%\\Zipline\\voice.log)"),
-        None => format!("{base} (Log: %LOCALAPPDATA%\\Zipline\\voice.log)"),
+        Some(detail) => format!("{base} ({detail}; log: %LOCALAPPDATA%\\HowlPC\\voice.log)"),
+        None => format!("{base} (Log: %LOCALAPPDATA%\\HowlPC\\voice.log)"),
     }
 }
 
@@ -96,17 +96,17 @@ mod tests {
         let base = "Could not capture speech. Check your microphone and try again.";
         assert_eq!(
             format_capture_failure(base, Some("WASAPI open failed: 0x88890008")),
-            "Could not capture speech. Check your microphone and try again. (WASAPI open failed: 0x88890008; log: %LOCALAPPDATA%\\Zipline\\voice.log)"
+            "Could not capture speech. Check your microphone and try again. (WASAPI open failed: 0x88890008; log: %LOCALAPPDATA%\\HowlPC\\voice.log)"
         );
         assert_eq!(
             format_capture_failure(base, None),
-            "Could not capture speech. Check your microphone and try again. (Log: %LOCALAPPDATA%\\Zipline\\voice.log)"
+            "Could not capture speech. Check your microphone and try again. (Log: %LOCALAPPDATA%\\HowlPC\\voice.log)"
         );
     }
 
     #[test]
     fn appends_and_bounds_diagnostic_log_file() {
-        let dir = env::temp_dir().join(format!("zipline-voice-diag-test-{}", std::process::id()));
+        let dir = env::temp_dir().join(format!("howlpc-voice-diag-test-{}", std::process::id()));
         let path = dir.join("voice.log");
         let _ = fs::remove_dir_all(&dir);
 

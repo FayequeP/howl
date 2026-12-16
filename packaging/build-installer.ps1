@@ -1,6 +1,6 @@
 # Builds the release binaries and the unsigned per-user installer.
 # Prints the installer path; in GitHub Actions also sets the step outputs
-# installer, file, version and name.
+# installer, file, version, name (shown to people) and id (in file names).
 param(
     [switch] $SkipCargoBuild
 )
@@ -29,14 +29,14 @@ try {
         choco install innosetup --version $innoVersion -y --no-progress
         if ($LASTEXITCODE -ne 0) { throw "Installing Inno Setup failed with exit code $LASTEXITCODE." }
     }
-    & $iscc /Qp "/DAppVersion=$version" (Join-Path $PSScriptRoot 'zipline.iss')
+    & $iscc /Qp "/DAppVersion=$version" (Join-Path $PSScriptRoot 'howlpc.iss')
     if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE." }
 
-    $file = "$($product.Name)-$version-windows-x64-setup.exe"
+    $file = "$($product.Id)-$version-windows-x64-setup.exe"
     $installer = Join-Path $root "target\installer\$file"
     if (!(Test-Path -LiteralPath $installer)) { throw "Inno Setup did not produce $installer." }
     if ($env:GITHUB_OUTPUT) {
-        "installer=$installer", "file=$file", "version=$version", "name=$($product.Name)" |
+        "installer=$installer", "file=$file", "version=$version", "name=$($product.Name)", "id=$($product.Id)" |
             Add-Content -LiteralPath $env:GITHUB_OUTPUT
     }
     $installer
