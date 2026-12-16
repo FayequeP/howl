@@ -122,8 +122,9 @@ pub trait Approver {
 pub trait Inbox {
     fn poll(&mut self) -> Option<String>;
 
-    /// The user asked to stop the whole task. Checked before each model reply,
-    /// between streamed chunks and before each action.
+    /// The user asked to stop the whole task. Checked at the start of each turn,
+    /// again immediately before each model request, between streamed chunks and
+    /// before each action.
     fn stopped(&mut self) -> bool {
         false
     }

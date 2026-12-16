@@ -1,10 +1,11 @@
 use howlpc::planner::{
-    ActState, Approval, Boundaries, Clock, Impact, Inbox, Limits, Outcome, StepState, Stuck, Task,
+    ActState, Action, Approval, Boundaries, Clock, Evidence, Impact, Inbox, Limits, Observer,
+    Outcome, Snapshot, StepState, Stuck, Task,
     fakes::{FakeClock, FakeScreen, ScriptedApprover, ScriptedInbox, ScriptedModel, Trace, trace},
     grammar::GRAMMAR,
     reply::parse_line,
 };
-use std::time::Duration;
+use std::{cell::Cell, rc::Rc, time::Duration};
 
 const FORM: &str = "Contact us - Example Shop";
 
@@ -965,5 +966,60 @@ fn a_stop_before_the_first_reply_asks_no_model() {
     rig.inbox = Box::new(StopAfter { polls: 0, after: 0 });
     assert_eq!(rig.run(&mut task("Fill this form")), Outcome::Stopped);
     assert!(rig.model.prompts.is_empty());
+    assert!(rig.executed().is_empty());
+}
+
+/// Reads the screen through `screen` and marks the read, as a big window does
+/// while the user presses Stop.
+struct MarksRead {
+    screen: FakeScreen,
+    read: Rc<Cell<bool>>,
+}
+
+impl Observer for MarksRead {
+    fn snapshot(&mut self) -> Snapshot {
+        let snapshot = self.screen.snapshot();
+        self.read.set(true);
+        snapshot
+    }
+
+    fn evidence(&mut self, action: &Action, before: &Snapshot) -> Evidence {
+        self.screen.evidence(action, before)
+    }
+}
+
+/// Reports Stop once the screen has been read.
+struct StopOnceRead(Rc<Cell<bool>>);
+
+impl Inbox for StopOnceRead {
+    fn poll(&mut self) -> Option<String> {
+        None
+    }
+
+    fn stopped(&mut self) -> bool {
+        self.0.get()
+    }
+}
+
+#[test]
+fn a_stop_during_the_screen_read_sends_no_request() {
+    let mut rig = Rig::new(|model| model.lines(&FILL));
+    let read = Rc::new(Cell::new(false));
+    let mut executor = rig.screen.clone();
+    let mut observer = MarksRead {
+        screen: rig.screen.clone(),
+        read: read.clone(),
+    };
+    let outcome = task("Fill this form").run(&mut Boundaries {
+        model: &mut rig.model,
+        executor: &mut executor,
+        observer: &mut observer,
+        approver: &mut rig.approver,
+        inbox: &mut StopOnceRead(read.clone()),
+        clock: &rig.clock,
+    });
+    assert!(read.get(), "the screen was read");
+    assert_eq!(outcome, Outcome::Stopped);
+    assert!(rig.model.prompts.is_empty(), "the model got no request");
     assert!(rig.executed().is_empty());
 }

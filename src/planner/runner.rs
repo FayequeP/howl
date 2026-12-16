@@ -280,6 +280,10 @@ impl Task {
                 blocked,
                 retry_without_keys,
             });
+            // Reading the screen can take a while: a stop during the read sends nothing.
+            if hands.inbox.stopped() {
+                return Outcome::Stopped;
+            }
             self.feedback = None;
             self.turns += 1;
 
