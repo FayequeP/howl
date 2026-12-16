@@ -69,6 +69,8 @@ pub trait ReplayHost {
     fn confirm(&mut self, request: &Confirmation) -> bool;
     /// Tell the person what replay is doing on its own, such as opening an app first.
     fn announce(&mut self, _message: &str) {}
+    /// The zero-based step that the host calls that follow belong to.
+    fn begin_step(&mut self, _step: usize) {}
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,15 +98,9 @@ pub struct ReplayStop {
     pub reason: StopReason,
 }
 
-impl fmt::Display for ReplayStop {
+impl fmt::Display for StopReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "Stopped at step {} ({}): ",
-            self.step + 1,
-            self.description
-        )?;
-        match &self.reason {
+        match self {
             StopReason::WindowNotFound(window) => write!(f, "no {window} window is open"),
             StopReason::NotFound => f.write_str("that control is not on screen"),
             StopReason::Ambiguous => f.write_str("more than one control matches"),
@@ -116,6 +112,18 @@ impl fmt::Display for ReplayStop {
             }
             StopReason::Failed(error) => write!(f, "{error}"),
         }
+    }
+}
+
+impl fmt::Display for ReplayStop {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Stopped at step {} ({}): {}",
+            self.step + 1,
+            self.description,
+            self.reason
+        )
     }
 }
 
@@ -178,6 +186,7 @@ pub fn replay_task(
         context: task.home.clone(),
     };
     for (index, step) in task.steps.iter().enumerate() {
+        replay.host.begin_step(index);
         if let Err(reason) = replay.step(index, step) {
             return ReplayOutcome::Stopped(ReplayStop {
                 step: index,
