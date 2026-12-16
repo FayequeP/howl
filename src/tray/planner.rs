@@ -1,0 +1,1988 @@
+//! Multi-step tasks in the tray. An instruction the fixed grammar cannot run as one
+//! command goes to the planner: the chosen model writes the steps, and each step runs
+//! through the shared instruction loop with the same outline, stop key, safety and
+//! verification as a typed command. The planner's trusted safety decides what asks;
+//! a model can add a question but never remove one.
+
+use crate::shell::{self, Presenter, Preview, StepResult};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    time::{Duration, Instant},
+};
+use zipline::{
+    actions::{
+        contract::{Action as UiAction, Operation, Route},
+        desktop::Chord,
+    },
+    brain::models::{ModelFailure, ModelSettings},
+    commands::guide,
+    core::contract::{
+        InstructionLoop, Operator, Planned, Report, Resolved, Scope, Settings, Step, StepOutcome,
+    },
+    llm::{LocalModelError, LocalSettings, LocalSettingsFile, ModelSpec},
+    planner::{
+        ActState, Action, Approval, ApprovalRequest, Approver, Boundaries, Clock, Control,
+        Evidence, Execution, Executor, Impact, Inbox, Limits, Model, Observer, Op, Outcome,
+        Snapshot as Table, StepState, Stuck, Task, safety,
+    },
+    safety::{
+        FixedPolicy,
+        contract::{Impact as ProductImpact, Proposal},
+        secret_field,
+    },
+    uia::contract::{ElementRef, Role, Snapshot, TreeQuality},
+    verification::{EventVerifier, contract::Verification},
+};
+
+/// Shown when no model is on, after what the grammar said.
+pub const NEEDS_MODEL: &str = "A multi-step task needs a model. Switch on a cloud model in model settings, or turn on the local model, then try again.";
+const NOT_DOWNLOADED: &str = "A multi-step task needs a model. The local model is on but not downloaded yet: download it in model settings, or switch on a cloud model.";
+const STOPPED_BY_USER: &str = "the user stopped the task";
+const SUMMARY_LIMIT: usize = 120;
+
+/// Which model a task uses: the cloud model the user switched on, else the local model
+/// when it is on and downloaded, else nothing, with the reason in plain words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Choice {
+    Cloud(ModelSettings),
+    Local(&'static ModelSpec),
+    None(String),
+}
+
+/// The local model a task may use: the one chosen in the Models window when the local
+/// model is turned on there, nothing when it is turned off. Without a saved choice the
+/// default for this PC applies (off below 8 GB of memory); an unreadable one is off.
+pub fn saved_local(
+    file: Option<&LocalSettingsFile>,
+    total_memory: Option<u64>,
+) -> Option<&'static ModelSpec> {
+    file.map_or_else(
+        || LocalSettings::default_for(total_memory),
+        |file| file.load_or_default(total_memory),
+    )
+    .active()
+}
+
+/// `cloud` is the saved cloud choice; `local` is the local model the user has on (see
+/// [`saved_local`]); `local_ready` checks that it is on disk.
+pub fn choose(
+    cloud: Result<ModelSettings, ModelFailure>,
+    local: Option<&'static ModelSpec>,
+    local_ready: impl Fn(&ModelSpec) -> Result<(), LocalModelError>,
+) -> Choice {
+    let unreadable = match cloud {
+        Ok(ModelSettings::Off) => None,
+        Ok(settings) => return Choice::Cloud(settings),
+        Err(failure) => Some(failure),
+    };
+    let missing = |text: &str| match unreadable {
+        Some(failure) => Choice::None(format!("{} {text}", failure.message())),
+        None => Choice::None(text.to_owned()),
+    };
+    match local.map(|spec| (spec, local_ready(spec))) {
+        Some((spec, Ok(()))) => Choice::Local(spec),
+        Some((_, Err(LocalModelError::NotDownloaded { .. }))) => missing(NOT_DOWNLOADED),
+        Some((_, Err(error))) => missing(&sentence(&error.to_string())),
+        None => missing(NEEDS_MODEL),
+    }
+}
+
+/// A model's or runtime's error text as a sentence of its own.
+fn sentence(text: &str) -> String {
+    let text = text.trim().trim_end_matches('.');
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}.", first.to_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
+/// Where a task acts: the window the loop drives, and the window-level actions the
+/// loop does not cover.
+pub trait Desk {
+    fn scope(&mut self) -> &mut dyn Scope;
+    /// Open or switch to an app by name. On success the scope is its window; `true`
+    /// when its window was seen.
+    fn open(&mut self, app: &str) -> Result<bool, String>;
+    /// Press `chord` in the scope's window, wherever its focus is; `true` when a change
+    /// was seen. Immediately before sending, after bringing the window to the front,
+    /// the desk must look again: it refuses when the keyboard focus is outside the
+    /// scope's window, or when the chord types or pastes and the focused control is,
+    /// or may be, a password field.
+    fn press(&mut self, chord: &Chord) -> Result<bool, PressRefused>;
+    /// What identifies an element of the latest snapshot across snapshots (UI
+    /// Automation's runtime id), when it can be read.
+    fn identity(&mut self, element: ElementRef) -> Option<Vec<i32>>;
+    /// Whether an element of the latest snapshot is a password field.
+    fn is_password(&mut self, element: ElementRef) -> Option<bool>;
+    /// Whether the control with keyboard focus is a password field.
+    fn focused_is_password(&mut self) -> Option<bool>;
+}
+
+/// Why a key press was not sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PressRefused {
+    /// The chord would type or paste into a password field.
+    Password,
+    Other(String),
+}
+
+/// The check a desk makes right before sending `chord`.
+pub fn press_check(
+    chord: &Chord,
+    focus_in_window: bool,
+    focused_is_password: Option<bool>,
+) -> Result<(), PressRefused> {
+    if !focus_in_window {
+        return Err(PressRefused::Other(
+            "the keyboard focus is not in the window".into(),
+        ));
+    }
+    secret_field::check_chord_into_focus(chord, focused_is_password)
+        .map_err(|_| PressRefused::Password)
+}
+
+/// A question for the user before a step runs. Zipline builds it from the action and
+/// the screen; the model's own question is only a note.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Question {
+    pub description: String,
+    pub reason: &'static str,
+    pub model_note: Option<String>,
+}
+
+impl Question {
+    fn from_request(request: &ApprovalRequest) -> Self {
+        Self {
+            description: request.description.clone(),
+            reason: request.impact.reason(),
+            model_note: request.model_note.clone(),
+        }
+    }
+
+    pub fn text(&self) -> String {
+        let mut text = format!("{}?\r\n\r\n{}", self.description, self.reason);
+        if let Some(note) = &self.model_note {
+            text.push_str("\r\nThe model's note: ");
+            text.push_str(&shell::brief(note, SUMMARY_LIMIT));
+        }
+        text
+    }
+}
+
+/// The user's side of a task.
+pub struct People<'a> {
+    pub presenter: &'a mut dyn Presenter,
+    /// Ask a yes/no question; `true` only when the user said yes.
+    pub ask: &'a mut dyn FnMut(&Question) -> bool,
+    pub stopped: &'a dyn Fn() -> bool,
+}
+
+/// Why a task stopped although the planner did not ask it to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Halt {
+    Declined(String),
+    Blocked(String),
+    Password,
+}
+
+/// Control ids for the whole task. An id is bound to the control's identity (UI
+/// Automation's runtime id), so it never moves to another control: when its control
+/// is gone the id is gone, and an action on it is refused. A control whose identity
+/// cannot be read gets a new id at every read, so no earlier id can reach it.
+#[derive(Default)]
+struct Ids {
+    known: HashMap<Vec<i32>, u32>,
+    last: u32,
+}
+
+impl Ids {
+    fn assign(
+        &mut self,
+        snapshot: &Snapshot,
+        identity: &mut dyn FnMut(ElementRef) -> Option<Vec<i32>>,
+    ) -> Vec<(ElementRef, Control)> {
+        if snapshot.quality == TreeQuality::Unavailable {
+            return Vec::new();
+        }
+        let mut rows = Vec::new();
+        for element in &snapshot.elements {
+            let last = &mut self.last;
+            let mut fresh = || {
+                *last += 1;
+                *last
+            };
+            let id = match identity(element.reference) {
+                Some(key) => *self.known.entry(key).or_insert_with(fresh),
+                None => fresh(),
+            };
+            rows.push((
+                element.reference,
+                Control {
+                    id,
+                    role: role_name(element.role).into(),
+                    name: element.name.clone(),
+                    value: String::new(),
+                    enabled: true,
+                },
+            ));
+        }
+        rows
+    }
+}
+
+fn role_name(role: Role) -> &'static str {
+    match role {
+        Role::Button => "button",
+        Role::Edit => "edit",
+        Role::Checkbox => "checkbox",
+        Role::Document => "document",
+        Role::Other => "other",
+    }
+}
+
+fn product_impact(impact: Impact) -> ProductImpact {
+    match impact {
+        Impact::Routine => ProductImpact::Routine,
+        Impact::Send => ProductImpact::Send,
+        Impact::Delete => ProductImpact::Delete,
+        Impact::Pay => ProductImpact::Pay,
+        Impact::Install => ProductImpact::Install,
+        Impact::Permissions => ProductImpact::Permissions,
+        Impact::Unknown => ProductImpact::Unknown,
+    }
+}
+
+fn planner_impact(impact: ProductImpact) -> Impact {
+    match impact {
+        ProductImpact::Routine => Impact::Routine,
+        ProductImpact::Send => Impact::Send,
+        ProductImpact::Delete => Impact::Delete,
+        ProductImpact::Pay => Impact::Pay,
+        ProductImpact::Install => Impact::Install,
+        ProductImpact::Permissions | ProductImpact::AdminOrUac => Impact::Permissions,
+        ProductImpact::Unknown => Impact::Unknown,
+    }
+}
+
+/// The latest table the planner was given and the loop's snapshot it was read from.
+#[derive(Clone)]
+struct Read {
+    version: u64,
+    snapshot: Snapshot,
+    refs: HashMap<u32, ElementRef>,
+}
+
+struct State<'d, 'p> {
+    desk: &'d mut dyn Desk,
+    people: People<'p>,
+    ids: Ids,
+    version: u64,
+    last: Option<Read>,
+    /// The act the user approved through the planner, with its impact.
+    approved: Option<(u32, Impact)>,
+    progress: String,
+    /// What was seen to change after the last action.
+    seen: Option<String>,
+    halt: Option<Halt>,
+    timeout: Duration,
+}
+
+impl State<'_, '_> {
+    fn stopped(&self) -> bool {
+        (self.people.stopped)()
+    }
+
+    fn snapshot(&mut self) -> Table {
+        let scope = self.desk.scope();
+        let snapshot = scope.snapshot();
+        let window = scope.title().unwrap_or_default();
+        let desk = &mut *self.desk;
+        let rows = self
+            .ids
+            .assign(&snapshot, &mut |element| desk.identity(element));
+        self.version += 1;
+        let refs = rows
+            .iter()
+            .map(|(reference, control)| (control.id, *reference))
+            .collect();
+        let controls = rows.into_iter().map(|(_, control)| control).collect();
+        self.last = Some(Read {
+            version: self.version,
+            snapshot,
+            refs,
+        });
+        Table {
+            version: self.version,
+            window,
+            controls,
+            focus: None,
+        }
+    }
+
+    /// Show a window-level action for the outline's second; `false` when stopped.
+    fn show(&mut self, text: String) -> bool {
+        let text = format!("{}: {text}", self.progress);
+        !self.stopped()
+            && self.people.presenter.about_to_act(&Preview {
+                text,
+                bounds: None,
+                approved: false,
+            })
+    }
+
+    fn execute(&mut self, action: &Action, table: &Table) -> Execution {
+        let approved = self
+            .approved
+            .take()
+            .filter(|(act, _)| *act == action.id)
+            .map(|(_, impact)| impact);
+        self.seen = None;
+        if self.stopped() {
+            return Execution::Failed(STOPPED_BY_USER.into());
+        }
+        match &action.op {
+            Op::Open { app } => {
+                if !self.show(format!("Opening \"{}\"", shell::brief(app, 28))) {
+                    return Execution::Failed(STOPPED_BY_USER.into());
+                }
+                match self.desk.open(app) {
+                    Ok(seen) => {
+                        self.seen = seen.then(|| format!("{app} is open"));
+                        Execution::Performed
+                    }
+                    Err(problem) => Execution::Failed(problem),
+                }
+            }
+            Op::Press {
+                control: Some(_), ..
+            } => Execution::Failed(
+                "Zipline cannot aim a key press at one control yet; click or type into it, or press keys without a control".into(),
+            ),
+            Op::Press {
+                control: None,
+                keys,
+            } => {
+                let Ok(chord) = keys.parse::<Chord>() else {
+                    return Execution::Failed(format!("Zipline cannot press {keys}"));
+                };
+                let focused = self.desk.focused_is_password();
+                if secret_field::check_chord_into_focus(&chord, focused).is_err() {
+                    self.halt = Some(Halt::Password);
+                    return Execution::Failed(secret_field::PASSWORD_REFUSAL.into());
+                }
+                if !self.show(format!("Pressing {keys}")) {
+                    return Execution::Failed(STOPPED_BY_USER.into());
+                }
+                match self.desk.press(&chord) {
+                    Ok(seen) => {
+                        self.seen = seen.then(|| format!("{keys} changed the window"));
+                        Execution::Performed
+                    }
+                    Err(PressRefused::Password) => {
+                        self.halt = Some(Halt::Password);
+                        Execution::Failed(secret_field::PASSWORD_REFUSAL.into())
+                    }
+                    Err(PressRefused::Other(problem)) => Execution::Failed(problem),
+                }
+            }
+            _ => self.run_in_loop(action, table, approved),
+        }
+    }
+
+    /// Run a control action through the shared instruction loop, on the very snapshot
+    /// the planner's safety judged.
+    fn run_in_loop(
+        &mut self,
+        action: &Action,
+        table: &Table,
+        approved: Option<Impact>,
+    ) -> Execution {
+        let Some(read) = self
+            .last
+            .clone()
+            .filter(|read| read.version == table.version)
+        else {
+            return Execution::Failed("the screen changed before the action".into());
+        };
+        let Some(control) = action.op.control() else {
+            return Execution::Failed("the action names no control".into());
+        };
+        let Some(&target) = read.refs.get(&control) else {
+            return Execution::Failed(format!("control {control} is no longer on screen"));
+        };
+        let (target, operation) = match &action.op {
+            Op::Click { .. } => (target, Operation::Invoke),
+            Op::Type { text, .. } => (target, Operation::SetValue(text.clone())),
+            Op::Toggle { .. } => (target, Operation::Toggle),
+            Op::Scroll { lines, .. } => (target, Operation::Scroll { lines: *lines }),
+            Op::Select { option, .. } => {
+                let named = table.control(control).map(|row| row.name.trim());
+                if !named.is_some_and(|name| name.eq_ignore_ascii_case(option.trim())) {
+                    return Execution::Failed(format!(
+                        "select acts only on the list item itself: open the list, then select the control named \"{option}\""
+                    ));
+                }
+                (target, Operation::Select)
+            }
+            Op::Open { .. } | Op::Press { .. } => {
+                return Execution::Failed("not a control action".into());
+            }
+        };
+        if secret_field::check_secret_field(self.desk.is_password(target), &operation).is_err() {
+            self.halt = Some(Halt::Password);
+            return Execution::Failed(secret_field::PASSWORD_REFUSAL.into());
+        }
+        let proposal = Proposal {
+            action: UiAction { target, operation },
+            impact: product_impact(safety::classify(action, table)),
+        };
+        let State {
+            desk,
+            people,
+            progress,
+            timeout,
+            ..
+        } = self;
+        let mut operator = TaskOperator {
+            people,
+            progress,
+            approved,
+            description: safety::describe(action, table),
+            model_note: action.confirm.clone(),
+            declined: false,
+        };
+        let report = InstructionLoop {
+            scope: desk.scope(),
+            safety: &FixedPolicy,
+            verifier: &mut EventVerifier,
+            operator: &mut operator,
+            settings: Settings {
+                route: Route::ForegroundAllowed,
+                confirm_live: false,
+                timeout: *timeout,
+            },
+        }
+        .run_on(
+            read.snapshot,
+            Step::new(move |_: &Snapshot| Resolved::Proposal(proposal.clone())),
+        );
+        if operator.declined {
+            self.halt = Some(Halt::Declined(operator.description));
+        }
+        self.outcome(report)
+    }
+
+    fn outcome(&mut self, report: Report) -> Execution {
+        let name = report
+            .target
+            .as_ref()
+            .map(|element| element.name.clone())
+            .unwrap_or_default();
+        match report.outcome {
+            StepOutcome::Completed(verification) => {
+                self.seen = match (&report.dialog, verification) {
+                    (Some(title), _) => Some(format!("the dialog \"{title}\" opened")),
+                    (None, Verification::Verified) => Some(format!("\"{name}\" responded")),
+                    (None, Verification::Unknown) => None,
+                };
+                Execution::Performed
+            }
+            StepOutcome::NeedsConfirmation(_) => {
+                Execution::Failed("the user declined this action".into())
+            }
+            StepOutcome::Blocked => {
+                self.halt = Some(Halt::Blocked(name));
+                Execution::Failed("Zipline never runs administrator actions".into())
+            }
+            StepOutcome::Stopped => Execution::Failed(STOPPED_BY_USER.into()),
+            StepOutcome::ActionFailed(error) => {
+                Execution::Failed(format!("the action on \"{name}\" failed ({error:?})"))
+            }
+            StepOutcome::Unmatched | StepOutcome::Ambiguous => {
+                Execution::Failed("the control is no longer on screen".into())
+            }
+        }
+    }
+}
+
+/// The task's side of the instruction loop. An action the loop wants confirmed runs
+/// only when the user approved it with the same impact through the planner, or says
+/// yes now; every action is outlined first with the task's progress.
+struct TaskOperator<'a, 'p> {
+    people: &'a mut People<'p>,
+    progress: &'a str,
+    approved: Option<Impact>,
+    description: String,
+    model_note: Option<String>,
+    declined: bool,
+}
+
+impl Operator for TaskOperator<'_, '_> {
+    fn confirm(&mut self, planned: &Planned<'_>) -> bool {
+        let impact = planner_impact(planned.impact);
+        if self.approved == Some(impact) {
+            return true;
+        }
+        if (self.people.stopped)() {
+            return false;
+        }
+        let yes = (self.people.ask)(&Question {
+            description: self.description.clone(),
+            reason: impact.reason(),
+            model_note: self.model_note.clone(),
+        });
+        self.declined = !yes;
+        yes
+    }
+
+    fn about_to_act(&mut self, planned: &Planned<'_>) -> bool {
+        if (self.people.stopped)() {
+            return false;
+        }
+        self.people.presenter.about_to_act(&Preview {
+            text: format!(
+                "{}: {}",
+                self.progress,
+                shell::preview_text(&planned.target.name, planned.operation)
+            ),
+            bounds: planned.bounds,
+            approved: planned.approved,
+        })
+    }
+}
+
+/// One shared state seen through each of the planner's boundaries.
+struct Bridge<'s, 'd, 'p>(&'s RefCell<State<'d, 'p>>);
+
+impl Executor for Bridge<'_, '_, '_> {
+    fn execute(&mut self, action: &Action, table: &Table) -> Execution {
+        self.0.borrow_mut().execute(action, table)
+    }
+
+    fn progress(&mut self, number: usize, steps: Option<usize>, _goal: &str) {
+        self.0.borrow_mut().progress = match steps {
+            Some(steps) => format!("Step {number} of {steps}"),
+            None => format!("Step {number}"),
+        };
+    }
+}
+
+impl Observer for Bridge<'_, '_, '_> {
+    fn snapshot(&mut self) -> Table {
+        self.0.borrow_mut().snapshot()
+    }
+
+    fn evidence(&mut self, _action: &Action, _before: &Table) -> Evidence {
+        // Only the change the action should cause counts: an event from the acted
+        // control, a dialog it opened, or a window it opened. Anything else on the
+        // screen, such as a clock, is no proof.
+        match self.0.borrow_mut().seen.take() {
+            Some(seen) => Evidence::Changed(seen),
+            None => Evidence::NoChange,
+        }
+    }
+}
+
+impl Approver for Bridge<'_, '_, '_> {
+    fn approve(&mut self, request: &ApprovalRequest) -> Approval {
+        let mut state = self.0.borrow_mut();
+        if state.stopped() {
+            return Approval::Declined;
+        }
+        if (state.people.ask)(&Question::from_request(request)) {
+            state.approved = Some((request.act, request.impact));
+            Approval::Approved
+        } else {
+            Approval::Declined
+        }
+    }
+}
+
+impl Inbox for Bridge<'_, '_, '_> {
+    fn poll(&mut self) -> Option<String> {
+        None
+    }
+
+    fn stopped(&mut self) -> bool {
+        let state = self.0.borrow();
+        state.stopped() || state.halt.is_some()
+    }
+}
+
+/// How long a model's question waits for its answer.
+pub const ANSWER_WINDOW: Duration = Duration::from_secs(300);
+
+/// A task waiting for the answer to the model's question. Only the next request to
+/// the same window, sent as the answer while the question is still open, continues
+/// it; any other request drops it.
+#[derive(Default)]
+pub struct Asked {
+    waiting: Option<(isize, Instant, PlanTask)>,
+}
+
+impl Asked {
+    pub fn keep(&mut self, window: isize, task: PlanTask, now: Instant) {
+        self.waiting = Some((window, now, task));
+    }
+
+    pub fn take(&mut self, window: isize, answer: bool, now: Instant) -> Option<PlanTask> {
+        let (asked_in, at, task) = self.waiting.take()?;
+        (answer && asked_in == window && now.saturating_duration_since(at) < ANSWER_WINDOW)
+            .then_some(task)
+    }
+}
+
+/// How a task ended, for the tray to show.
+#[derive(Debug)]
+pub struct Ended {
+    pub result: StepResult,
+    /// The model asked the user something; the answer continues this task.
+    pub asked: bool,
+}
+
+/// A task and the control ids its model has seen. The ids stay with the task, so
+/// steps queued before a question still reach the same controls after the answer.
+pub struct PlanTask {
+    task: Task,
+    ids: Ids,
+}
+
+impl PlanTask {
+    #[cfg(test)]
+    pub fn queue(&self) -> &zipline::planner::StepQueue {
+        self.task.queue()
+    }
+
+    /// The user's answer or a new instruction for the same task.
+    pub fn instruct(&mut self, text: &str) {
+        self.task.instruct(text);
+    }
+}
+
+/// A fresh task for `instruction` with the planner's default limits.
+pub fn task(instruction: &str) -> PlanTask {
+    PlanTask {
+        task: Task::new(instruction, Limits::default()),
+        ids: Ids::default(),
+    }
+}
+
+/// Whether the planner takes over after the fixed grammar ran `text`: only when the
+/// grammar found nothing to do, nothing ran, no reply was pending and the user did not
+/// stop. A guide question ("where is X") never goes to the planner, even when the
+/// guide found nothing: guide mode reads the window and never acts on it.
+pub fn takes_over(
+    text: &str,
+    grammar: &StepResult,
+    pending: Option<&shell::PendingClarification>,
+    stopped: bool,
+) -> bool {
+    grammar.outcome == StepOutcome::Unmatched
+        && !grammar.executed_any
+        && pending.is_none()
+        && !stopped
+        && guide::parse(text).is_none()
+}
+
+/// Run `planned` until it is done or needs the user.
+pub fn run(
+    planned: &mut PlanTask,
+    model: &mut dyn Model,
+    desk: &mut dyn Desk,
+    people: People<'_>,
+    clock: &dyn Clock,
+    timeout: Duration,
+) -> Ended {
+    let state = RefCell::new(State {
+        desk,
+        people,
+        ids: std::mem::take(&mut planned.ids),
+        version: 0,
+        last: None,
+        approved: None,
+        progress: "Step 1".into(),
+        seen: None,
+        halt: None,
+        timeout,
+    });
+    let task = &mut planned.task;
+    let outcome = task.run(&mut Boundaries {
+        model,
+        executor: &mut Bridge(&state),
+        observer: &mut Bridge(&state),
+        approver: &mut Bridge(&state),
+        inbox: &mut Bridge(&state),
+        clock,
+    });
+    let state = state.into_inner();
+    let stopped = (state.people.stopped)();
+    planned.ids = state.ids;
+    ended(&planned.task, outcome, state.halt, stopped)
+}
+
+fn ended(task: &Task, outcome: Outcome, halt: Option<Halt>, stopped: bool) -> Ended {
+    let queue = task.queue();
+    let done = queue
+        .steps()
+        .iter()
+        .filter(|step| step.state == StepState::Done)
+        .count();
+    let executed_any = queue
+        .acts()
+        .iter()
+        .any(|act| matches!(act.state, ActState::Verified(_) | ActState::Unverified));
+    let progress = match done {
+        1 => "1 step done.".to_owned(),
+        done => format!("{done} steps done."),
+    };
+    let stop = |message: String| (StepOutcome::Stopped, message, false);
+    let (outcome, message, asked) = match (outcome, halt) {
+        (_, Some(Halt::Blocked(name))) => (
+            StepOutcome::Blocked,
+            format!(
+                "Stopped: Zipline never runs administrator actions (\"{}\"). {progress}",
+                shell::brief(&name, 32)
+            ),
+            false,
+        ),
+        (_, Some(Halt::Password)) => (
+            StepOutcome::Blocked,
+            format!("{} {progress}", secret_field::PASSWORD_REFUSAL),
+            false,
+        ),
+        (_, Some(Halt::Declined(description)))
+        | (Outcome::Declined(ApprovalRequest { description, .. }), None) => stop(format!(
+            "Stopped: you declined to {}. {progress}",
+            shell::brief(&lowercase_first(&description), SUMMARY_LIMIT)
+        )),
+        (Outcome::Stopped, None) => stop(format!("Stopped. {progress}")),
+        _ if stopped => stop(format!("Stopped. {progress}")),
+        (Outcome::Done(summary), None) => (
+            StepOutcome::Completed(Verification::Verified),
+            format!("Done: {}", shell::brief(summary.trim(), SUMMARY_LIMIT)),
+            false,
+        ),
+        (Outcome::Asked(question), None) => (
+            StepOutcome::Ambiguous,
+            format!(
+                "{} Type your answer to continue.",
+                shell::brief(question.trim(), SUMMARY_LIMIT)
+            ),
+            true,
+        ),
+        (Outcome::Stuck(Stuck::Model(error)), None) if !executed_any => (
+            StepOutcome::Unmatched,
+            format!("{} Nothing was run.", sentence(&error)),
+            false,
+        ),
+        (Outcome::Stuck(Stuck::Model(error)), None) => {
+            stop(format!("{} {progress}", sentence(&error)))
+        }
+        (Outcome::Stuck(stuck), None) => stop(format!("Stopped: {stuck} {progress}")),
+    };
+    Ended {
+        result: StepResult {
+            outcome,
+            message,
+            clarification: None,
+            confirmation: None,
+            executed_any,
+            bounds: None,
+            dialog: None,
+        },
+        asked,
+    }
+}
+
+fn lowercase_first(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_lowercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
+    use zipline::{
+        actions::contract::{ActionError, Receipt},
+        planner::{
+            ModelError, Prompt, SystemClock,
+            fakes::{ScriptedModel, trace},
+        },
+        uia::contract::{ChangeKind, Element, UiEvent, UiEvents, UiReader},
+    };
+
+    type Log = Rc<RefCell<Vec<String>>>;
+
+    /// A window that changes what it is told to and reports each change as an event.
+    /// Its element references are positions in the latest read, as UI Automation's are;
+    /// each control also has an identity that stays with it.
+    struct Window {
+        title: String,
+        /// Identity, role and name of each control, in tree order.
+        controls: Vec<(i32, Role, String)>,
+        version: u64,
+        pending: Vec<UiEvent>,
+        log: Log,
+        /// Report no event for any action.
+        silent: bool,
+        /// A label that changes at every read, like a clock.
+        clock: Option<u32>,
+        /// Remove the first control after the first action.
+        remove_first_after_action: bool,
+    }
+
+    impl Window {
+        fn new(title: &str, controls: &[(Role, &'static str)], log: &Log) -> Self {
+            let base = title.len() as i32 * 100;
+            Self {
+                title: title.into(),
+                controls: controls
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (role, name))| (base + index as i32, *role, (*name).into()))
+                    .collect(),
+                version: 0,
+                pending: Vec::new(),
+                log: log.clone(),
+                silent: false,
+                clock: None,
+                remove_first_after_action: false,
+            }
+        }
+
+        fn at(&self, reference: ElementRef) -> Option<&(i32, Role, String)> {
+            if reference.snapshot != self.version {
+                return None;
+            }
+            self.controls.get(reference.id as usize - 1)
+        }
+    }
+
+    impl UiReader for Window {
+        fn snapshot(&mut self) -> Snapshot {
+            self.version += 1;
+            if let Some(tick) = &mut self.clock {
+                *tick += 1;
+                let label = format!("12:{tick:02}");
+                match self.controls.iter_mut().find(|(id, ..)| *id == -1) {
+                    Some(control) => control.2 = label,
+                    None => self.controls.push((-1, Role::Other, label)),
+                }
+            }
+            Snapshot {
+                version: self.version,
+                quality: TreeQuality::Usable,
+                elements: self
+                    .controls
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (_, role, name))| Element {
+                        reference: ElementRef {
+                            snapshot: self.version,
+                            id: index as u64 + 1,
+                        },
+                        role: *role,
+                        name: name.clone(),
+                    })
+                    .collect(),
+            }
+        }
+    }
+
+    impl UiEvents for Window {
+        fn discard_pending(&mut self) {
+            self.pending.clear();
+        }
+
+        fn next_event(&mut self, _timeout: Duration) -> Option<UiEvent> {
+            self.pending.pop()
+        }
+    }
+
+    impl Scope for Window {
+        fn execute(&mut self, action: &UiAction, _route: Route) -> Result<Receipt, ActionError> {
+            let (_, _, name) = self
+                .at(action.target)
+                .ok_or(ActionError::StaleTarget)?
+                .clone();
+            let (verb, kind) = match &action.operation {
+                Operation::Invoke => ("click".to_owned(), ChangeKind::Invoked),
+                Operation::SetValue(text) => {
+                    (format!("type {text:?} into"), ChangeKind::ValueChanged)
+                }
+                other => (format!("{other:?}"), ChangeKind::StateChanged),
+            };
+            self.log.borrow_mut().push(format!("{verb} {name}"));
+            if std::mem::take(&mut self.remove_first_after_action) {
+                self.controls.remove(0);
+            }
+            let expected = UiEvent {
+                source: action.target,
+                kind,
+            };
+            if !self.silent {
+                self.pending.push(expected);
+            }
+            Ok(Receipt { expected })
+        }
+
+        fn title(&mut self) -> Option<String> {
+            Some(self.title.clone())
+        }
+    }
+
+    struct FakeDesk {
+        windows: Vec<Window>,
+        current: usize,
+        log: Log,
+        /// Shared, so a test can move the focus while an action is outlined.
+        focused_password: Rc<Cell<bool>>,
+    }
+
+    impl FakeDesk {
+        fn window(&self) -> &Window {
+            &self.windows[self.current]
+        }
+    }
+
+    impl Desk for FakeDesk {
+        fn scope(&mut self) -> &mut dyn Scope {
+            &mut self.windows[self.current]
+        }
+
+        fn open(&mut self, app: &str) -> Result<bool, String> {
+            self.log.borrow_mut().push(format!("open {app}"));
+            let index = self
+                .windows
+                .iter()
+                .position(|window| window.title.contains(app))
+                .ok_or_else(|| format!("{app} is not installed"))?;
+            self.current = index;
+            Ok(true)
+        }
+
+        fn press(&mut self, chord: &Chord) -> Result<bool, PressRefused> {
+            press_check(chord, true, Some(self.focused_password.get()))?;
+            self.log.borrow_mut().push(format!("press {chord}"));
+            Ok(false)
+        }
+
+        fn identity(&mut self, element: ElementRef) -> Option<Vec<i32>> {
+            self.window().at(element).map(|(id, ..)| vec![*id])
+        }
+
+        fn is_password(&mut self, element: ElementRef) -> Option<bool> {
+            self.window()
+                .at(element)
+                .map(|(_, _, name)| name.contains("Password"))
+        }
+
+        fn focused_is_password(&mut self) -> Option<bool> {
+            Some(self.focused_password.get())
+        }
+    }
+
+    const FORM: &[(Role, &str)] = &[
+        (Role::Edit, "Name"),
+        (Role::Edit, "Email"),
+        (Role::Button, "Send message"),
+        (Role::Button, "Clear"),
+    ];
+
+    struct Rig {
+        log: Log,
+        desk: FakeDesk,
+        previews: Vec<String>,
+        questions: Vec<Question>,
+        /// The focus moves to a password field while an action is outlined.
+        focus_moves_to_password: bool,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let log = Log::default();
+            let desk = FakeDesk {
+                windows: vec![
+                    Window::new("Contact us - Example Shop", FORM, &log),
+                    Window::new(
+                        "Untitled - Notepad",
+                        &[(Role::Document, "Text editor")],
+                        &log,
+                    ),
+                ],
+                current: 0,
+                log: log.clone(),
+                focused_password: Rc::default(),
+            };
+            Self {
+                log,
+                desk,
+                previews: Vec::new(),
+                questions: Vec::new(),
+                focus_moves_to_password: false,
+            }
+        }
+
+        /// Run `task`, answering every question with `answer` and stopping once
+        /// `stop_after` actions have been shown.
+        fn run(
+            &mut self,
+            task: &mut PlanTask,
+            model: &mut dyn Model,
+            answer: bool,
+            stop_after: usize,
+        ) -> Ended {
+            let shown = Cell::new(0);
+            let stopped = || shown.get() >= stop_after;
+            let mut presenter = Recorder {
+                previews: &mut self.previews,
+                shown: &shown,
+                stop_after,
+                focus: self
+                    .focus_moves_to_password
+                    .then(|| self.desk.focused_password.clone()),
+            };
+            let questions = &mut self.questions;
+            let mut ask = |question: &Question| {
+                questions.push(question.clone());
+                answer
+            };
+            run(
+                task,
+                model,
+                &mut self.desk,
+                People {
+                    presenter: &mut presenter,
+                    ask: &mut ask,
+                    stopped: &stopped,
+                },
+                &SystemClock::default(),
+                Duration::from_millis(50),
+            )
+        }
+
+        fn actions(&self) -> Vec<String> {
+            self.log.borrow().clone()
+        }
+    }
+
+    /// Records each outline; the user presses the stop key during outline number
+    /// `stop_after`, as the live presenter would report it.
+    struct Recorder<'a> {
+        previews: &'a mut Vec<String>,
+        shown: &'a Cell<usize>,
+        stop_after: usize,
+        focus: Option<Rc<Cell<bool>>>,
+    }
+
+    impl Presenter for Recorder<'_> {
+        fn about_to_act(&mut self, preview: &Preview) -> bool {
+            if let Some(focus) = &self.focus {
+                focus.set(true);
+            }
+            self.previews.push(preview.text.clone());
+            self.shown.set(self.shown.get() + 1);
+            self.shown.get() < self.stop_after
+        }
+    }
+
+    fn model(replies: &[&[&str]]) -> ScriptedModel {
+        replies
+            .iter()
+            .fold(ScriptedModel::new(&trace()), |model, lines| {
+                model.lines(lines)
+            })
+    }
+
+    #[test]
+    fn a_form_fill_from_one_sentence_runs_step_by_step_with_progress() {
+        let mut rig = Rig::new();
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"Name is Asha Rao"}"#,
+            r#"{"act":1,"step":1,"do":"type","control":1,"text":"Asha Rao"}"#,
+            r#"{"step":2,"goal":"Email is asha@example.com"}"#,
+            r#"{"act":2,"step":2,"do":"type","control":2,"text":"asha@example.com"}"#,
+            r#"{"done":"Filled in your name and email."}"#,
+        ]]);
+        let mut task = task("fill this form with my name Asha Rao and email asha@example.com");
+        let ended = rig.run(&mut task, &mut model, false, usize::MAX);
+
+        assert_eq!(
+            rig.actions(),
+            [
+                "type \"Asha Rao\" into Name",
+                "type \"asha@example.com\" into Email"
+            ]
+        );
+        assert_eq!(
+            rig.previews,
+            [
+                "Step 1: Typing \"Asha Rao\" into \"Name\"",
+                "Step 2: Typing \"asha@example.com\" into \"Email\""
+            ]
+        );
+        assert!(rig.questions.is_empty(), "routine steps run without asking");
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+        assert_eq!(ended.result.message, "Done: Filled in your name and email.");
+        assert!(model.prompts[0].user.contains("1|edit|Name||yes"));
+    }
+
+    #[test]
+    fn a_risky_step_asks_although_the_model_did_not_and_a_no_runs_nothing_more() {
+        let replies: &[&[&str]] = &[&[
+            r#"{"step":1,"goal":"Name is Asha"}"#,
+            r#"{"act":1,"step":1,"do":"type","control":1,"text":"Asha"}"#,
+            r#"{"step":2,"goal":"The message is sent"}"#,
+            r#"{"act":2,"step":2,"do":"click","control":3}"#,
+            r#"{"done":"Sent."}"#,
+        ]];
+        let mut rig = Rig::new();
+        let ended = rig.run(&mut task("send it"), &mut model(replies), false, usize::MAX);
+        assert_eq!(rig.actions(), ["type \"Asha\" into Name"]);
+        assert_eq!(rig.questions.len(), 1);
+        assert_eq!(rig.questions[0].reason, Impact::Send.reason());
+        assert!(rig.questions[0].description.contains("Send message"));
+        assert_eq!(ended.result.outcome, StepOutcome::Stopped);
+        assert!(
+            ended
+                .result
+                .message
+                .starts_with("Stopped: you declined to click \"Send message\""),
+            "{}",
+            ended.result.message
+        );
+
+        let mut rig = Rig::new();
+        let ended = rig.run(&mut task("send it"), &mut model(replies), true, usize::MAX);
+        assert_eq!(
+            rig.actions(),
+            ["type \"Asha\" into Name", "click Send message"]
+        );
+        assert_eq!(
+            rig.questions.len(),
+            1,
+            "one yes covers the exact action once"
+        );
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+    }
+
+    #[test]
+    fn a_model_can_add_a_question_to_a_routine_step_but_not_remove_one() {
+        let mut rig = Rig::new();
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"The form is cleared"}"#,
+            r#"{"act":1,"step":1,"do":"click","control":4,"confirm":"Clear the form?"}"#,
+            r#"{"done":"Cleared."}"#,
+        ]]);
+        let ended = rig.run(&mut task("clear the form"), &mut model, false, usize::MAX);
+        assert_eq!(rig.questions.len(), 1);
+        assert_eq!(
+            rig.questions[0].model_note.as_deref(),
+            Some("Clear the form?")
+        );
+        assert!(rig.actions().is_empty());
+        assert_eq!(ended.result.outcome, StepOutcome::Stopped);
+    }
+
+    #[test]
+    fn a_stop_during_a_step_cancels_the_whole_task() {
+        let mut rig = Rig::new();
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"Name is Asha"}"#,
+            r#"{"act":1,"step":1,"do":"type","control":1,"text":"Asha"}"#,
+            r#"{"step":2,"goal":"Email is set"}"#,
+            r#"{"act":2,"step":2,"do":"type","control":2,"text":"a@example.com"}"#,
+            r#"{"done":"Done."}"#,
+        ]]);
+        let ended = rig.run(&mut task("fill the form"), &mut model, true, 1);
+        assert!(rig.actions().is_empty(), "the outlined action never ran");
+        assert_eq!(rig.previews.len(), 1);
+        assert_eq!(model.prompts.len(), 1, "no further model reply");
+        assert_eq!(ended.result.outcome, StepOutcome::Stopped);
+        assert_eq!(ended.result.message, "Stopped. 0 steps done.");
+    }
+
+    #[test]
+    fn open_an_app_then_write_in_it() {
+        let mut rig = Rig::new();
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Notepad is open"}"#,
+                r#"{"act":1,"step":1,"do":"open","app":"Notepad"}"#,
+            ],
+            &[
+                r#"{"step":2,"goal":"The list is written"}"#,
+                r#"{"act":2,"step":2,"do":"type","control":5,"text":"Milk, eggs, bread"}"#,
+                r#"{"done":"Wrote a shopping list in Notepad."}"#,
+            ],
+        ]);
+        let ended = rig.run(
+            &mut task("open Notepad and write a shopping list"),
+            &mut model,
+            false,
+            usize::MAX,
+        );
+        assert_eq!(
+            rig.actions(),
+            [
+                "open Notepad",
+                "type \"Milk, eggs, bread\" into Text editor"
+            ]
+        );
+        assert!(model.prompts[1].user.contains("Window: Untitled - Notepad"));
+        assert!(
+            model.prompts[1]
+                .user
+                .contains("5|document|Text editor||yes")
+        );
+        assert_eq!(rig.previews[0], "Step 1: Opening \"Notepad\"");
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+    }
+
+    #[test]
+    fn the_shared_loop_still_asks_for_a_risk_only_it_can_see() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Clean up",
+            &[
+                (Role::Other, "These 3 files will be permanently deleted."),
+                (Role::Button, "OK"),
+            ],
+            &rig.log,
+        );
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"The dialog is confirmed"}"#,
+            r#"{"act":1,"step":1,"do":"click","control":2}"#,
+            r#"{"done":"Confirmed."}"#,
+        ]]);
+        let ended = rig.run(&mut task("press OK"), &mut model, false, usize::MAX);
+        assert_eq!(rig.questions.len(), 1);
+        assert_eq!(rig.questions[0].reason, Impact::Delete.reason());
+        assert!(rig.actions().is_empty());
+        assert_eq!(ended.result.outcome, StepOutcome::Stopped);
+    }
+
+    #[test]
+    fn select_acts_only_on_the_judged_control_and_toggle_gets_the_click_rules() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Replace files",
+            &[
+                (Role::Other, "Colour"),
+                (Role::Button, "Yes to All"),
+                (Role::Checkbox, "Location"),
+            ],
+            &rig.log,
+        );
+        let mut first = model(&[&[
+            r#"{"step":1,"goal":"Colour is chosen"}"#,
+            r#"{"act":1,"step":1,"do":"select","control":1,"option":"Yes to All"}"#,
+        ]]);
+        let ended = rig.run(&mut task("pick a colour"), &mut first, true, usize::MAX);
+        assert!(rig.actions().is_empty(), "{:?}", rig.actions());
+        assert!(!ended.result.executed_any);
+
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new("Settings", &[(Role::Checkbox, "Location")], &rig.log);
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"Location is on"}"#,
+            r#"{"act":1,"step":1,"do":"toggle","control":1}"#,
+            r#"{"done":"Done."}"#,
+        ]]);
+        rig.run(&mut task("turn on location"), &mut model, false, usize::MAX);
+        assert_eq!(rig.questions.len(), 1);
+        assert_eq!(rig.questions[0].reason, Impact::Permissions.reason());
+        assert!(rig.actions().is_empty());
+    }
+
+    #[test]
+    fn a_model_cannot_type_or_paste_into_a_password_field() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Sign in",
+            &[(Role::Edit, "User name"), (Role::Edit, "Password")],
+            &rig.log,
+        );
+        let mut first = model(&[&[
+            r#"{"step":1,"goal":"The password is filled in"}"#,
+            r#"{"act":1,"step":1,"do":"type","control":2,"text":"hunter2"}"#,
+            r#"{"done":"Done."}"#,
+        ]]);
+        let ended = rig.run(&mut task("sign me in"), &mut first, true, usize::MAX);
+        assert!(rig.actions().is_empty());
+        assert!(rig.previews.is_empty(), "nothing is even outlined");
+        assert!(
+            ended
+                .result
+                .message
+                .starts_with(secret_field::PASSWORD_REFUSAL)
+        );
+
+        let mut rig = Rig::new();
+        rig.desk.focused_password.set(true);
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"The password is pasted"}"#,
+            r#"{"act":1,"step":1,"do":"press","keys":"ctrl+v"}"#,
+            r#"{"done":"Done."}"#,
+        ]]);
+        let ended = rig.run(&mut task("paste my password"), &mut model, true, usize::MAX);
+        assert!(rig.actions().is_empty(), "{:?}", rig.actions());
+        assert!(
+            ended
+                .result
+                .message
+                .starts_with(secret_field::PASSWORD_REFUSAL)
+        );
+    }
+
+    #[test]
+    fn a_clock_ticking_is_no_proof_that_an_action_worked() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0].silent = true;
+        rig.desk.windows[0].clock = Some(0);
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"Name is Asha"}"#,
+            r#"{"act":1,"step":1,"do":"type","control":1,"text":"Asha"}"#,
+            r#"{"done":"Filled in the name."}"#,
+        ]]);
+        let mut task = task("fill in my name");
+        let ended = rig.run(&mut task, &mut model, true, usize::MAX);
+        assert_eq!(rig.actions(), ["type \"Asha\" into Name"]);
+        assert_eq!(task.queue().steps()[0].state, StepState::Unverified);
+        assert_ne!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+    }
+
+    #[test]
+    fn an_id_never_moves_to_another_control() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Two names",
+            &[
+                (Role::Edit, "Name"),
+                (Role::Edit, "Name"),
+                (Role::Button, "Remove first"),
+            ],
+            &rig.log,
+        );
+        rig.desk.windows[0].remove_first_after_action = true;
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"The first row is removed"}"#,
+            r#"{"act":1,"step":1,"do":"click","control":3}"#,
+            r#"{"step":2,"goal":"The first name is Asha"}"#,
+            r#"{"act":2,"step":2,"do":"type","control":1,"text":"Asha"}"#,
+            r#"{"done":"Done."}"#,
+        ]]);
+        let mut task = task("remove the first row then name it Asha");
+        rig.run(&mut task, &mut model, true, usize::MAX);
+        assert_eq!(rig.actions(), ["click Remove first"], "control 1 is gone");
+        assert!(matches!(
+            task.queue().act(2).map(|act| &act.state),
+            Some(ActState::Failed(problem)) if problem.contains("no longer on screen")
+        ));
+    }
+
+    #[test]
+    fn opening_a_system_program_asks_first() {
+        for app in ["logoff", "shutdown", "tsdiscon"] {
+            let mut rig = Rig::new();
+            let line = format!(r#"{{"act":1,"step":1,"do":"open","app":"{app}"}}"#);
+            let mut model = model(&[&[r#"{"step":1,"goal":"Done"}"#, &line]]);
+            rig.run(&mut task(app), &mut model, false, usize::MAX);
+            assert_eq!(rig.questions.len(), 1, "{app}");
+            assert!(rig.actions().is_empty(), "{app}");
+        }
+    }
+
+    #[test]
+    fn only_the_answer_in_the_same_window_continues_a_question() {
+        let now = Instant::now();
+        let mut asked = Asked::default();
+        asked.keep(7, task("fill in my email"), now);
+        assert!(asked.take(7, true, now).is_some());
+        assert!(asked.take(7, true, now).is_none(), "used once");
+
+        asked.keep(7, task("fill in my email"), now);
+        assert!(
+            asked.take(7, false, now).is_none(),
+            "a new instruction drops it"
+        );
+        assert!(asked.take(7, true, now).is_none());
+
+        asked.keep(7, task("fill in my email"), now);
+        assert!(
+            asked.take(8, true, now).is_none(),
+            "another window drops it"
+        );
+
+        asked.keep(7, task("fill in my email"), now);
+        assert!(
+            asked.take(7, true, now + ANSWER_WINDOW).is_none(),
+            "it expires"
+        );
+    }
+
+    #[test]
+    fn focus_moving_to_a_password_field_during_the_outline_stops_the_key_press() {
+        let mut rig = Rig::new();
+        rig.focus_moves_to_password = true;
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"The text is pasted"}"#,
+            r#"{"act":1,"step":1,"do":"press","keys":"ctrl+v"}"#,
+            r#"{"done":"Done."}"#,
+        ]]);
+        let ended = rig.run(&mut task("paste it"), &mut model, true, usize::MAX);
+        assert_eq!(rig.previews.len(), 1, "the press was outlined");
+        assert!(rig.actions().is_empty(), "{:?}", rig.actions());
+        assert!(
+            ended
+                .result
+                .message
+                .starts_with(secret_field::PASSWORD_REFUSAL)
+        );
+        assert_eq!(
+            press_check(&"ctrl+v".parse().unwrap(), false, Some(false)),
+            Err(PressRefused::Other(
+                "the keyboard focus is not in the window".into()
+            ))
+        );
+        assert_eq!(press_check(&"tab".parse().unwrap(), true, None), Ok(()));
+    }
+
+    #[test]
+    fn steps_queued_before_a_question_reach_the_same_controls_after_each_answer() {
+        let mut rig = Rig::new();
+        let mut model = model(&[
+            &[r#"{"ask":"Which email should I use?"}"#],
+            &[
+                r#"{"step":1,"goal":"Email is set"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":2,"text":"asha@example.com"}"#,
+                r#"{"ask":"Should I also fill in your name?"}"#,
+            ],
+            &[r#"{"done":"Filled in the email."}"#],
+        ]);
+        let mut task = task("fill in my email");
+        assert!(rig.run(&mut task, &mut model, true, usize::MAX).asked);
+        task.instruct("asha@example.com");
+        assert!(rig.run(&mut task, &mut model, true, usize::MAX).asked);
+        assert!(
+            rig.actions().is_empty(),
+            "the write queued after an answer waits for the reply to end"
+        );
+
+        rig.desk.windows[0]
+            .controls
+            .insert(0, (900, Role::Edit, "Search".to_owned()));
+        task.instruct("no");
+        let ended = rig.run(&mut task, &mut model, true, usize::MAX);
+
+        assert_eq!(rig.actions(), ["type \"asha@example.com\" into Email"]);
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+    }
+
+    struct Failing(ModelFailure);
+
+    impl Model for Failing {
+        fn reply<'a>(
+            &'a mut self,
+            _prompt: &Prompt,
+        ) -> Box<dyn Iterator<Item = Result<String, ModelError>> + 'a> {
+            Box::new(std::iter::once(Err(self.0.into())))
+        }
+    }
+
+    #[test]
+    fn a_model_failure_shows_in_plain_words_and_runs_nothing() {
+        let mut rig = Rig::new();
+        let ended = rig.run(
+            &mut task("fill the form"),
+            &mut Failing(ModelFailure::MissingKey),
+            true,
+            usize::MAX,
+        );
+        assert!(rig.actions().is_empty());
+        assert!(!ended.result.executed_any);
+        assert_eq!(ended.result.outcome, StepOutcome::Unmatched);
+        assert_eq!(
+            ended.result.message,
+            "No API key is saved for this model. Add one in model settings. Nothing was run."
+        );
+    }
+
+    #[test]
+    fn a_question_from_the_model_keeps_the_task_for_the_answer() {
+        let mut rig = Rig::new();
+        let mut model = model(&[
+            &[r#"{"ask":"Which email should I use?"}"#],
+            &[
+                r#"{"step":1,"goal":"Email is set"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":2,"text":"asha@example.com"}"#,
+                r#"{"done":"Filled in the email."}"#,
+            ],
+        ]);
+        let mut task = task("fill in my email");
+        let ended = rig.run(&mut task, &mut model, false, usize::MAX);
+        assert!(ended.asked);
+        assert_eq!(
+            ended.result.message,
+            "Which email should I use? Type your answer to continue."
+        );
+        task.instruct("asha@example.com");
+        let ended = rig.run(&mut task, &mut model, false, usize::MAX);
+        assert!(!ended.asked);
+        assert_eq!(rig.actions(), ["type \"asha@example.com\" into Email"]);
+    }
+
+    #[test]
+    fn the_cloud_model_comes_first_then_the_local_model_then_a_plain_message() {
+        let big = saved_local(None, Some(16 << 30));
+        let small = saved_local(None, Some(4 << 30));
+        let ready = |_: &ModelSpec| Ok(());
+        let missing = |spec: &ModelSpec| {
+            Err(LocalModelError::NotDownloaded {
+                item: spec.name.to_owned(),
+            })
+        };
+        let cloud = ModelSettings::Anthropic {
+            model: "claude-x".into(),
+        };
+        assert_eq!(choose(Ok(cloud.clone()), big, ready), Choice::Cloud(cloud));
+        assert!(matches!(
+            choose(Ok(ModelSettings::Off), big, ready),
+            Choice::Local(_)
+        ));
+        assert_eq!(
+            choose(Ok(ModelSettings::Off), big, missing),
+            Choice::None(NOT_DOWNLOADED.into())
+        );
+        assert_eq!(
+            choose(Ok(ModelSettings::Off), small, ready),
+            Choice::None(NEEDS_MODEL.into())
+        );
+        assert_eq!(
+            choose(Ok(ModelSettings::Off), saved_local(None, None), ready),
+            Choice::None(NEEDS_MODEL.into())
+        );
+        assert_eq!(
+            choose(Err(ModelFailure::InvalidSettings), small, ready),
+            Choice::None(format!(
+                "{} {NEEDS_MODEL}",
+                ModelFailure::InvalidSettings.message()
+            ))
+        );
+    }
+
+    #[test]
+    fn the_local_model_follows_the_models_window_setting_not_memory_size() {
+        let saved = |name: &str, enabled: bool, model: &str| {
+            let dir = std::env::temp_dir().join(format!(
+                "zipline-planner-local-{}-{name}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let file = LocalSettingsFile::at(dir.join("local-model.json"));
+            file.save(&LocalSettings {
+                enabled,
+                model: model.into(),
+            })
+            .expect("saved");
+            file
+        };
+        let checked = RefCell::new(Vec::new());
+        let ready = |spec: &ModelSpec| {
+            checked.borrow_mut().push(spec.name);
+            Ok(())
+        };
+        let big = Some(16 << 30);
+        let small = Some(4 << 30);
+
+        let off = saved("off", false, "Qwen3.5-4B");
+        assert_eq!(
+            choose(Ok(ModelSettings::Off), saved_local(Some(&off), big), ready),
+            Choice::None(NEEDS_MODEL.into()),
+            "turned off on an 8 GB+ PC loads nothing"
+        );
+        assert!(checked.borrow().is_empty());
+
+        let on = saved("on", true, "Ministral-3-3B-Instruct-2512");
+        assert_eq!(
+            choose(Ok(ModelSettings::Off), saved_local(Some(&on), small), ready),
+            Choice::Local(ModelSpec::by_name("Ministral-3-3B-Instruct-2512").unwrap()),
+            "turned on under 8 GB runs the local model"
+        );
+
+        let chosen = saved("chosen", true, "Qwen3.5-2B");
+        let missing = |spec: &ModelSpec| {
+            checked.borrow_mut().push(spec.name);
+            Err(LocalModelError::NotDownloaded {
+                item: spec.name.to_owned(),
+            })
+        };
+        assert_eq!(
+            choose(
+                Ok(ModelSettings::Off),
+                saved_local(Some(&chosen), big),
+                ready
+            ),
+            Choice::Local(ModelSpec::by_name("Qwen3.5-2B").unwrap()),
+            "the chosen model, not the memory default"
+        );
+        assert_eq!(
+            choose(
+                Ok(ModelSettings::Off),
+                saved_local(Some(&chosen), big),
+                missing
+            ),
+            Choice::None(NOT_DOWNLOADED.into())
+        );
+        assert_eq!(
+            *checked.borrow(),
+            ["Ministral-3-3B-Instruct-2512", "Qwen3.5-2B", "Qwen3.5-2B"],
+            "only the chosen model is checked on disk"
+        );
+    }
+}
+
+#[cfg(windows)]
+pub(super) use tray::{Ask, Tasks, ask_on_ui};
+
+/// The tray's live side: the window and desktop, the chosen model, the question box,
+/// and the task kept while the model waits for the user's answer.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod tray {
+    use super::*;
+    use crate::{
+        live::{self, TargetWindow},
+        shell::PendingClarification,
+    };
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use windows::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{
+            GA_ROOT, GUITHREADINFO, GetAncestor, GetForegroundWindow, GetGUIThreadInfo,
+            GetWindowThreadProcessId,
+        },
+    };
+    use zipline::{
+        actions::{
+            NativeDesktop,
+            desktop::{AppSpec, DesktopAction, DesktopExecutor, DesktopReport, WindowSelector},
+        },
+        app::driver::window::WindowScope,
+        brain::{
+            CredentialStore,
+            models::{self, SettingsFile},
+        },
+        llm::{LocalInstall, LocalModel, LocalModelConfig, memory::system_memory},
+        planner::SystemClock,
+    };
+
+    const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+    const VERIFY_TIMEOUT: Duration = Duration::from_millis(750);
+    const ANSWER_POLL: Duration = Duration::from_millis(15);
+
+    /// A question the worker waits on while the tray window shows it.
+    pub struct Ask {
+        pub question: String,
+        answer: mpsc::SyncSender<bool>,
+    }
+
+    impl Ask {
+        pub fn answer(self, yes: bool) {
+            let _ = self.answer.send(yes);
+        }
+    }
+
+    /// Hand `question` to the tray window and wait for the answer. A stop, or a tray
+    /// that cannot show the box, counts as no.
+    pub fn ask_on_ui(
+        post: &dyn Fn(Ask) -> bool,
+        stopped: &dyn Fn() -> bool,
+        question: &Question,
+    ) -> bool {
+        let (answer, answered) = mpsc::sync_channel(1);
+        if !post(Ask {
+            question: question.text(),
+            answer,
+        }) {
+            return false;
+        }
+        loop {
+            if stopped() {
+                return false;
+            }
+            match answered.recv_timeout(ANSWER_POLL) {
+                Ok(yes) => return yes,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return false,
+            }
+        }
+    }
+
+    /// Whether the keyboard focus is in `window` itself, not in another window or one
+    /// of its dialogs.
+    fn focus_in(window: HWND) -> bool {
+        unsafe {
+            let foreground = GetForegroundWindow();
+            let thread = GetWindowThreadProcessId(foreground, None);
+            let mut info = GUITHREADINFO {
+                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            let focus =
+                if GetGUIThreadInfo(thread, &mut info).is_ok() && !info.hwndFocus.is_invalid() {
+                    info.hwndFocus
+                } else {
+                    foreground
+                };
+            !focus.is_invalid() && GetAncestor(focus, GA_ROOT) == window
+        }
+    }
+
+    struct LiveDesk {
+        scope: WindowScope,
+        desktop: NativeDesktop,
+    }
+
+    impl LiveDesk {
+        fn window(&self) -> TargetWindow {
+            TargetWindow {
+                hwnd: self.scope.window().0 as isize,
+                title: self.scope.window_title().to_owned(),
+            }
+        }
+    }
+
+    impl Desk for LiveDesk {
+        fn scope(&mut self) -> &mut dyn Scope {
+            &mut self.scope
+        }
+
+        fn open(&mut self, app: &str) -> Result<bool, String> {
+            let report = self
+                .desktop
+                .execute(&DesktopAction::Open {
+                    app: AppSpec::Name(app.to_owned()),
+                    timeout: OPEN_TIMEOUT,
+                })
+                .map_err(|error| format!("could not open {app}: {error}"))?;
+            let DesktopReport::Opened(report) = report else {
+                return Err(format!("could not open {app}"));
+            };
+            let Some((window, _)) = report.window else {
+                return Err(format!("{app} started, but its window was not found"));
+            };
+            self.scope = WindowScope::attach(HWND(window.window.handle as *mut _), window.title)
+                .map_err(|_| format!("could not read the {app} window"))?;
+            Ok(true)
+        }
+
+        fn press(&mut self, chord: &Chord) -> Result<bool, PressRefused> {
+            let window = self.scope.window();
+            let handle = window.0 as usize;
+            let target = self
+                .desktop
+                .windows()
+                .ok()
+                .and_then(|windows| {
+                    windows
+                        .into_iter()
+                        .find(|info| info.window.handle == handle)
+                })
+                .ok_or_else(|| PressRefused::Other("the window is no longer open".into()))?
+                .window;
+            match self
+                .desktop
+                .execute(&DesktopAction::SwitchTo(WindowSelector::Window(target)))
+            {
+                Ok(DesktopReport::Switched(report)) if report.activated() => {}
+                _ => {
+                    return Err(PressRefused::Other(
+                        "the window could not be brought to the front".into(),
+                    ));
+                }
+            }
+            // Look again now that the window is in front, right before sending.
+            press_check(chord, focus_in(window), self.scope.focused_is_password())?;
+            match self.desktop.execute(&DesktopAction::Press {
+                target: WindowSelector::Window(target),
+                chord: *chord,
+            }) {
+                Ok(DesktopReport::Pressed(report)) => Ok(!report.changes.is_empty()),
+                Ok(_) => Ok(false),
+                Err(error) => Err(PressRefused::Other(format!(
+                    "could not press {chord}: {error}"
+                ))),
+            }
+        }
+
+        fn identity(&mut self, element: ElementRef) -> Option<Vec<i32>> {
+            self.scope.runtime_id(element)
+        }
+
+        fn is_password(&mut self, element: ElementRef) -> Option<bool> {
+            self.scope.is_password(element)
+        }
+
+        fn focused_is_password(&mut self) -> Option<bool> {
+            self.scope.focused_is_password()
+        }
+    }
+
+    /// The tray's multi-step tasks. Kept on the worker thread between requests.
+    #[derive(Default)]
+    pub struct Tasks {
+        asked: Asked,
+        /// The local model stays loaded between tasks.
+        local: Option<LocalModel>,
+    }
+
+    impl Tasks {
+        /// Run a typed or spoken instruction. The fixed grammar runs it first, so a
+        /// single command always runs as itself. When the grammar finds nothing to do
+        /// and nothing ran, the planner takes over: `answer` continues the task whose
+        /// question the user is answering in this window; otherwise a new task starts.
+        /// Returns the window the request ended in, its result, and whether the model
+        /// asked a question.
+        #[allow(clippy::too_many_arguments)]
+        pub fn run(
+            &mut self,
+            target: &TargetWindow,
+            text: &str,
+            spoken: bool,
+            pending: Option<&PendingClarification>,
+            answer: bool,
+            presenter: &mut dyn Presenter,
+            ask: &mut dyn FnMut(&Question) -> bool,
+            stopped: &dyn Fn() -> bool,
+        ) -> (TargetWindow, StepResult, bool) {
+            let waiting = self.asked.take(target.hwnd, answer, Instant::now());
+            let (window, result) = live::run_on_window(target, text, spoken, pending, presenter);
+            if !takes_over(text, &result, pending, stopped()) {
+                return (window, result, false);
+            }
+            let (task, grammar) = match waiting {
+                Some(mut task) => {
+                    task.instruct(text);
+                    (task, None)
+                }
+                None => (task(text), Some(result)),
+            };
+            self.plan(&window, task, grammar, presenter, ask, stopped)
+        }
+
+        fn plan(
+            &mut self,
+            target: &TargetWindow,
+            mut task: PlanTask,
+            grammar: Option<StepResult>,
+            presenter: &mut dyn Presenter,
+            ask: &mut dyn FnMut(&Question) -> bool,
+            stopped: &dyn Fn() -> bool,
+        ) -> (TargetWindow, StepResult, bool) {
+            let not_run = |message: String| {
+                let mut result = grammar.clone().unwrap_or_else(|| StepResult {
+                    outcome: StepOutcome::Unmatched,
+                    message: String::new(),
+                    clarification: None,
+                    confirmation: None,
+                    executed_any: false,
+                    bounds: None,
+                    dialog: None,
+                });
+                result.message = format!("{} {message}", result.message).trim().to_owned();
+                (target.clone(), result, false)
+            };
+            let cloud =
+                SettingsFile::default_location().map_or(Ok(ModelSettings::Off), |file| file.load());
+            let install = LocalInstall::default_root().map(LocalInstall::new);
+            let total = system_memory().map(|memory| memory.total);
+            let local = saved_local(LocalSettingsFile::default_location().as_ref(), total);
+            let choice = choose(cloud, local, |spec| match &install {
+                Some(install) => install.check(spec).map(drop),
+                None => Err(LocalModelError::NotDownloaded {
+                    item: spec.name.to_owned(),
+                }),
+            });
+            let mut cloud_model;
+            let model: &mut dyn Model = match choice {
+                Choice::None(message) => return not_run(message),
+                Choice::Cloud(settings) => {
+                    match models::open(&settings, CredentialStore::default()) {
+                        Ok(Some(model)) => {
+                            cloud_model = model;
+                            &mut cloud_model
+                        }
+                        Ok(None) => return not_run(NEEDS_MODEL.into()),
+                        Err(failure) => {
+                            return not_run(format!("{} Nothing was run.", failure.message()));
+                        }
+                    }
+                }
+                Choice::Local(spec) => {
+                    let Some(install) = install else {
+                        return not_run(NOT_DOWNLOADED.into());
+                    };
+                    let config = LocalModelConfig::new(install, spec.clone());
+                    if self
+                        .local
+                        .as_ref()
+                        .is_none_or(|model| *model.config() != config)
+                    {
+                        self.local = Some(LocalModel::new(config));
+                    }
+                    self.local.as_mut().expect("just set")
+                }
+            };
+            let Ok(scope) = WindowScope::attach(HWND(target.hwnd as *mut _), target.title.clone())
+            else {
+                return not_run(format!("Could not connect to \"{}\".", target.title));
+            };
+            let mut desk = LiveDesk {
+                scope,
+                desktop: NativeDesktop::new(),
+            };
+            let ended = run(
+                &mut task,
+                model,
+                &mut desk,
+                People {
+                    presenter,
+                    ask,
+                    stopped,
+                },
+                &SystemClock::default(),
+                VERIFY_TIMEOUT,
+            );
+            let window = desk.window();
+            if ended.asked {
+                self.asked.keep(window.hwnd, task, Instant::now());
+            }
+            (window, ended.result, ended.asked)
+        }
+    }
+}

@@ -272,6 +272,36 @@ fn switch_impact(name: &str) -> Impact {
     }
 }
 
+/// Ordinary apps a model may open without asking, by their compact name.
+/// Anything else, such as `logoff`, `shutdown` or `tsdiscon` from System32,
+/// asks first.
+const ORDINARY_APPS: &[&str] = &[
+    "notepad",
+    "calc",
+    "calculator",
+    "mspaint",
+    "paint",
+    "wordpad",
+    "write",
+    "explorer",
+    "fileexplorer",
+    "chrome",
+    "googlechrome",
+    "msedge",
+    "edge",
+    "microsoftedge",
+    "firefox",
+    "brave",
+    "winword",
+    "word",
+    "excel",
+    "powerpnt",
+    "powerpoint",
+    "onenote",
+    "outlook",
+    "snippingtool",
+];
+
 fn app_impact(app: &str) -> Impact {
     let compact: String = app
         .to_lowercase()
@@ -284,7 +314,16 @@ fn app_impact(app: &str) -> Impact {
     if mentions(&words(app), SHELLS) {
         return Impact::Permissions;
     }
-    by_words(app)
+    let named = by_words(app);
+    if named.needs_approval() {
+        return named;
+    }
+    let stem = compact.strip_suffix("exe").unwrap_or(&compact);
+    if ORDINARY_APPS.contains(&stem) {
+        Impact::Routine
+    } else {
+        Impact::Unknown
+    }
 }
 
 fn first_sensitive(impacts: impl IntoIterator<Item = Impact>) -> Impact {
@@ -312,14 +351,25 @@ pub fn classify(action: &Action, snapshot: &Snapshot) -> Impact {
         return Impact::Unknown;
     }
     let window = snapshot.window.as_str();
-    let name = target.map_or(Impact::Routine, |row| by_words(&row.name));
     match &action.op {
         Op::Click { .. } => target.map_or(Impact::Routine, |row| activation(row, window)),
+        // A toggle or a choice can end in a real click on the control, so each
+        // gets every rule a click gets, and any control it flips counts as a switch.
         Op::Toggle { .. } => first_sensitive([
-            name,
+            target.map_or(Impact::Routine, |row| activation(row, window)),
             target.map_or(Impact::Routine, |row| switch_impact(&row.name)),
         ]),
-        Op::Select { option, .. } => first_sensitive([name, by_words(option)]),
+        Op::Select { option, .. } => first_sensitive([
+            target.map_or(Impact::Routine, |row| activation(row, window)),
+            target.map_or(Impact::Routine, |row| switch_impact(&row.name)),
+            by_words(option),
+            switch_impact(option),
+            if GENERIC.contains(&words(option).join(" ").as_str()) {
+                by_words(window)
+            } else {
+                Impact::Routine
+            },
+        ]),
         Op::Type { text, .. } if text.contains(['\n', '\r']) => Impact::Send,
         Op::Type { .. } | Op::Scroll { .. } => Impact::Routine,
         Op::Press { keys, .. } => press_impact(keys, target, window),
@@ -472,6 +522,82 @@ mod tests {
         assert_eq!(judge(&open("PowerShell"), None), Impact::Permissions);
         assert_eq!(judge(&open("zoom_setup.exe"), None), Impact::Install);
         assert_eq!(judge(&act(Op::Click { control: 7 }), None), Impact::Unknown);
+    }
+
+    #[test]
+    fn only_ordinary_apps_open_without_asking() {
+        let open = |app: &str| act(Op::Open { app: app.into() });
+        for app in [
+            "Notepad",
+            "notepad.exe",
+            "Calculator",
+            "Microsoft Edge",
+            "chrome",
+            "Excel",
+        ] {
+            assert_eq!(judge(&open(app), None), Impact::Routine, "{app}");
+        }
+        for app in [
+            "logoff", "shutdown", "tsdiscon", "rundll32", "control", "mstsc", "anything",
+        ] {
+            assert!(judge(&open(app), None).needs_approval(), "{app}");
+        }
+    }
+
+    #[test]
+    fn toggle_and_select_get_every_rule_a_click_gets() {
+        let checkbox = |name: &str| Control {
+            role: "checkbox".into(),
+            ..control(name)
+        };
+        let toggle = act(Op::Toggle { control: 7 });
+        assert_eq!(
+            judge(&toggle, Some(&checkbox("Location"))),
+            Impact::Permissions
+        );
+        assert_eq!(
+            judge(&toggle, Some(&checkbox("Camera"))),
+            Impact::Permissions
+        );
+        assert_eq!(
+            judge_in(
+                &toggle,
+                Some(&control("Yes to All")),
+                "Delete multiple files"
+            ),
+            Impact::Delete
+        );
+        let select = |option: &str| {
+            act(Op::Select {
+                control: 7,
+                option: option.into(),
+            })
+        };
+        let item = |name: &str| Control {
+            role: "listitem".into(),
+            ..control(name)
+        };
+        assert_eq!(
+            judge_in(
+                &select("Yes to All"),
+                Some(&item("Yes to All")),
+                "Delete multiple files"
+            ),
+            Impact::Delete
+        );
+        assert_eq!(
+            judge_in(
+                &select("Continue anyway"),
+                Some(&item("Continue anyway")),
+                "Confirm purchase"
+            ),
+            Impact::Pay
+        );
+        assert_eq!(
+            judge(&select("Location"), Some(&item("Location"))),
+            Impact::Permissions
+        );
+        assert_eq!(judge(&select("Blue"), Some(&item("Blue"))), Impact::Routine);
     }
 
     #[test]

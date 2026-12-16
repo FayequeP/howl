@@ -528,7 +528,7 @@ impl Operator for TrayOperator<'_> {
 
     fn about_to_act(&mut self, planned: &Planned<'_>) -> bool {
         self.presenter.about_to_act(&Preview {
-            text: intent(&brief(&planned.target.name, NAME_LIMIT), planned.operation),
+            text: preview_text(&planned.target.name, planned.operation),
             bounds: planned.bounds,
             approved: planned.approved,
         })
@@ -628,6 +628,11 @@ const PREVIEW_TEXT_LIMIT: usize = 28;
 /// A control's name is cut to this many characters in a hint, so the words after it,
 /// which say what happened, always fit in the label.
 pub(crate) const NAME_LIMIT: usize = 32;
+
+/// What the overlay says while `operation` on `target` is about to run.
+pub(crate) fn preview_text(target: &str, operation: &Operation) -> String {
+    intent(&brief(target, NAME_LIMIT), operation)
+}
 
 pub(crate) fn brief(text: &str, limit: usize) -> String {
     if text.chars().count() > limit {

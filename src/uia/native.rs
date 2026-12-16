@@ -404,6 +404,23 @@ impl NativeUi {
         self.shared.window
     }
 
+    /// UI Automation's runtime id of an element of the latest snapshot. It names the
+    /// same control in every snapshot while the control exists.
+    pub fn runtime_id(&self, reference: ElementRef) -> Option<Vec<i32>> {
+        cached_runtime_id(&self.shared.element(reference)?).ok()
+    }
+
+    /// `IsPassword` of an element of the latest snapshot; `None` when unreadable.
+    pub fn is_password(&self, reference: ElementRef) -> Option<bool> {
+        crate::safety::windows::is_password_field(&self.shared.element(reference)?)
+    }
+
+    /// `IsPassword` of the control with keyboard focus; `None` when unreadable.
+    pub fn focused_is_password(&self) -> Option<bool> {
+        let focused = unsafe { self.shared.automation.GetFocusedElement() }.ok()?;
+        crate::safety::windows::is_password_field(&focused)
+    }
+
     /// Bind the reader, events and executor to the foreground window at open.
     pub fn foreground() -> Result<(Self, NativeUiEvents, NativeExecutor)> {
         Self::for_window(unsafe { GetForegroundWindow() })
