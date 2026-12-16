@@ -1,5 +1,6 @@
-# DLL imports of each program and library in llama-b13335-bin-win-cpu-x64.zip,
-# the pinned runtime. Regenerate from the unpacked archive with:
+# DLL imports of each program and library in the pinned runtime archive:
+# archive: llama-b13335-bin-win-cpu-x64.zip sha256: aca0b3e0b4869932c8ff912c44b581c607361711c81a82dac134d93301b63c49
+# Regenerate from the unpacked archive with:
 # for f in *.dll *.exe; do printf "%s:" "$f"; objdump -p "$f" | awk "/DLL Name/ {printf \" %s\", \$3}"; echo; done | LC_ALL=C sort
 ggml-base.dll: libomp.dll KERNEL32.dll MSVCP140.dll VCRUNTIME140.dll api-ms-win-crt-stdio-l1-1-0.dll api-ms-win-crt-heap-l1-1-0.dll api-ms-win-crt-runtime-l1-1-0.dll api-ms-win-crt-math-l1-1-0.dll api-ms-win-crt-convert-l1-1-0.dll api-ms-win-crt-time-l1-1-0.dll api-ms-win-crt-environment-l1-1-0.dll api-ms-win-crt-string-l1-1-0.dll api-ms-win-crt-utility-l1-1-0.dll
 ggml-cpu-alderlake.dll: ggml-base.dll libomp.dll KERNEL32.dll ADVAPI32.dll MSVCP140.dll VCRUNTIME140.dll api-ms-win-crt-stdio-l1-1-0.dll api-ms-win-crt-math-l1-1-0.dll api-ms-win-crt-environment-l1-1-0.dll api-ms-win-crt-runtime-l1-1-0.dll api-ms-win-crt-convert-l1-1-0.dll api-ms-win-crt-heap-l1-1-0.dll api-ms-win-crt-string-l1-1-0.dll

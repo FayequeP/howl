@@ -168,10 +168,33 @@ mod tests {
         }
     }
 
+    const RUNTIME_IMPORTS: &str = include_str!("runtime-imports.txt");
+
+    /// Whether `manifest` says it was read from the archive at `url` with `sha256`.
+    fn manifest_is_for(manifest: &str, url: &str, sha256: &str) -> bool {
+        let file = url.rsplit('/').next().unwrap();
+        manifest
+            .lines()
+            .any(|line| line == format!("# archive: {file} sha256: {sha256}"))
+    }
+
+    #[test]
+    fn the_runtime_imports_manifest_matches_the_pinned_archive() {
+        assert!(manifest_is_for(
+            RUNTIME_IMPORTS,
+            RUNTIME_URL,
+            RUNTIME_SHA256
+        ));
+        let bumped = RUNTIME_URL.replace(RUNTIME_TAG, "b99999");
+        assert!(!manifest_is_for(RUNTIME_IMPORTS, &bumped, RUNTIME_SHA256));
+        let other_sha = "0".repeat(64);
+        assert!(!manifest_is_for(RUNTIME_IMPORTS, RUNTIME_URL, &other_sha));
+    }
+
     /// Each file in the pinned archive with the DLLs it imports, lowercased.
     #[cfg(windows)]
     fn archive_imports() -> BTreeMap<String, Vec<String>> {
-        include_str!("runtime-imports.txt")
+        RUNTIME_IMPORTS
             .lines()
             .filter(|line| !line.starts_with('#'))
             .map(|line| {
