@@ -25,6 +25,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use crate::{
     live::{self, TargetWindow},
     planner::{self, Question},
+    push_to_talk::IdleVoice,
     safety_controls::{GuardedPresenter, PREVIEW_DWELL, TaskControls},
     shell::{ConfirmationDetail, PendingClarification, Presenter, Preview, StepResult},
     skills::{self, Recorder},
@@ -324,24 +325,27 @@ fn work(
     stopped_through: &AtomicU64,
     controls: &TaskControls,
 ) {
-    let mut voice = None;
+    let mut voice = IdleVoice::new(IDLE_UNLOAD);
     let mut journal = Journal::default();
     let mut tasks = planner::Tasks::default();
     loop {
-        let message = match requests.recv_timeout(IDLE_UNLOAD) {
-            Ok(message) => message,
-            Err(RecvTimeoutError::Timeout) => {
-                voice = None;
-                continue;
-            }
-            Err(RecvTimeoutError::Disconnected) => break,
+        let message = match voice.wait(Instant::now()) {
+            Some(left) => match requests.recv_timeout(left) {
+                Ok(message) => message,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            },
+            None => match requests.recv() {
+                Ok(message) => message,
+                Err(_) => break,
+            },
         };
         if stopping.load(Ordering::Relaxed) {
             break;
         }
         let request = match message {
             WorkerMessage::Unload(done) => {
-                voice = None;
+                voice.unload();
                 let _ = done.send(());
                 continue;
             }
@@ -409,22 +413,20 @@ fn work(
                 skills::replay_by_name(&name, &mut journal, &mut presenter, &post_skill, &stopped)
             }
             Job::Listen(hold_mode) => {
-                let voice = match &mut voice {
-                    Some(voice) => voice,
-                    slot @ None => {
-                        status(LOADING_VOICE);
-                        match load() {
-                            Ok(voice) => slot.insert(voice),
-                            Err(detail) => {
-                                if !post(UpdateKind::Finished(Box::new(Finished {
-                                    voice_unavailable: true,
-                                    ..Finished::without_action(target, detail)
-                                }))) {
-                                    break;
-                                }
-                                continue;
-                            }
+                let loaded = voice.get_or_load(Instant::now(), || {
+                    status(LOADING_VOICE);
+                    load()
+                });
+                let listener = match loaded {
+                    Ok(listener) => listener,
+                    Err(detail) => {
+                        if !post(UpdateKind::Finished(Box::new(Finished {
+                            voice_unavailable: true,
+                            ..Finished::without_action(target, detail)
+                        }))) {
+                            break;
                         }
+                        continue;
                     }
                 };
                 let held = || {
@@ -434,7 +436,7 @@ fn work(
                             HoldMode::Button => !release_button.load(Ordering::Relaxed),
                         }
                 };
-                let heard = voice.listen_while_held(
+                let heard = listener.listen_while_held(
                     held,
                     || {
                         let _ = post(UpdateKind::CaptureStarted);
@@ -443,6 +445,7 @@ fn work(
                         let _ = post(UpdateKind::Released);
                     },
                 );
+                voice.listened(Instant::now());
                 match heard {
                     _ if stopped() => Finished {
                         outcome: Some(StepOutcome::Stopped),

@@ -3,6 +3,7 @@ use howlpc::{
     overlay::contract::{Hint, HintKind},
     verification::contract::Verification,
 };
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Status {
@@ -98,6 +99,61 @@ impl Status {
     }
 }
 
+/// The push-to-talk recogniser, dropped once push-to-talk has gone unused for `idle`.
+/// Only loading it and listening count as use, so typed commands, replays and
+/// approvals never keep it loaded.
+pub struct IdleVoice<T> {
+    voice: Option<T>,
+    used: Instant,
+    idle: Duration,
+}
+
+impl<T> IdleVoice<T> {
+    pub fn new(idle: Duration) -> Self {
+        Self {
+            voice: None,
+            used: Instant::now(),
+            idle,
+        }
+    }
+
+    /// How long the next wait for a request may last before the voice is due to unload,
+    /// or `None` when nothing is loaded. A voice whose idle time has passed is dropped.
+    pub fn wait(&mut self, now: Instant) -> Option<Duration> {
+        self.voice.as_ref()?;
+        let left = self
+            .idle
+            .saturating_sub(now.saturating_duration_since(self.used));
+        if left.is_zero() {
+            self.voice = None;
+            return None;
+        }
+        Some(left)
+    }
+
+    /// The voice, loaded first when it is not, counted as used at `now`.
+    pub fn get_or_load<E>(
+        &mut self,
+        now: Instant,
+        load: impl FnOnce() -> Result<T, E>,
+    ) -> Result<&mut T, E> {
+        self.used = now;
+        match &mut self.voice {
+            Some(voice) => Ok(voice),
+            slot @ None => Ok(slot.insert(load()?)),
+        }
+    }
+
+    /// Listening ended at `now`.
+    pub fn listened(&mut self, now: Instant) {
+        self.used = now;
+    }
+
+    pub fn unload(&mut self) {
+        self.voice = None;
+    }
+}
+
 /// The stop key is Esc pressed twice within a second. Each press still reaches the app
 /// in front, and the repeats of a held key are not a second press.
 #[derive(Debug, Default)]
@@ -148,6 +204,57 @@ mod tests {
         assert!(status.update(Event::Released));
         assert_eq!(status.hint(None).unwrap().text, "Working");
         assert!(!status.update(Event::Pressed));
+    }
+
+    const IDLE: Duration = Duration::from_secs(300);
+
+    fn minutes(n: u64) -> Duration {
+        Duration::from_secs(n * 60)
+    }
+
+    #[test]
+    fn typed_commands_do_not_keep_the_voice_loaded() {
+        let start = Instant::now();
+        let mut voice = IdleVoice::new(IDLE);
+        let mut loads = 0;
+        let mut load = || {
+            loads += 1;
+            Ok::<_, ()>(())
+        };
+        voice.get_or_load(start, &mut load).unwrap();
+        voice.listened(start);
+        // A typed command every four minutes only waits between jobs.
+        assert_eq!(voice.wait(start + minutes(4)), Some(minutes(1)));
+        assert_eq!(voice.wait(start + minutes(5)), None, "unloaded");
+        assert_eq!(voice.wait(start + minutes(8)), None);
+        voice.get_or_load(start + minutes(8), &mut load).unwrap();
+        assert_eq!(loads, 2, "push-to-talk loads it again");
+        voice.unload();
+        assert_eq!(
+            voice.wait(start + minutes(8)),
+            None,
+            "a voice re-download drops it"
+        );
+    }
+
+    #[test]
+    fn push_to_talk_keeps_the_voice_loaded_from_its_last_use() {
+        let start = Instant::now();
+        let mut voice = IdleVoice::new(IDLE);
+        let mut loads = 0;
+        let mut load = || {
+            loads += 1;
+            Ok::<_, ()>(())
+        };
+        voice.get_or_load(start, &mut load).unwrap();
+        voice.get_or_load(start + minutes(4), &mut load).unwrap();
+        voice.listened(start + minutes(4) + Duration::from_secs(30));
+        assert_eq!(
+            voice.wait(start + minutes(9)),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(voice.wait(start + minutes(10)), None);
+        assert_eq!(loads, 1);
     }
 
     #[test]
