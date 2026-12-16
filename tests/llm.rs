@@ -8,7 +8,7 @@ use howlpc::{
         server::{API_KEY_ENV, Endpoint},
     },
     planner::{
-        Boundaries, Clock, Limits, Model, Outcome, Prompt, Stuck, Task,
+        Boundaries, Clock, Limits, Model, ModelError, Outcome, Prompt, Stuck, Task,
         fakes::{FakeClock, FakeScreen, ScriptedApprover, trace},
     },
 };
@@ -193,6 +193,29 @@ fn starts_the_server_streams_a_constrained_reply_and_stops() {
         wait_until(|| !listening(port)),
         "the server process is gone"
     );
+}
+
+#[test]
+fn a_no_after_a_cold_start_sends_nothing() {
+    let rig = Rig::new("cold-no").installed();
+    let mut model = rig.model("loading");
+    let mut started_when_asked = Vec::new();
+
+    let reply: Vec<_> = model
+        .reply_if(&prompt(), &mut || {
+            started_when_asked.push(rig.ports().len());
+            false
+        })
+        .collect();
+
+    assert_eq!(reply, [Err(ModelError::not_sent())]);
+    assert_eq!(
+        started_when_asked,
+        [1],
+        "asked once, after the server started"
+    );
+    assert!(model.is_running());
+    assert!(rig.requests().is_empty(), "the server got no request");
 }
 
 #[test]

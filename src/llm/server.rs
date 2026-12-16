@@ -330,6 +330,22 @@ impl Model for LocalModel {
             Err(error) => Box::new(std::iter::once(Err(error.into()))),
         }
     }
+
+    /// A cold start can take seconds, so `may_send` is asked once the server
+    /// is healthy, immediately before the request.
+    fn reply_if<'a>(
+        &'a mut self,
+        prompt: &Prompt,
+        may_send: &mut dyn FnMut() -> bool,
+    ) -> Box<dyn Iterator<Item = Result<String, ModelError>> + 'a> {
+        if let Err(error) = self.start() {
+            return Box::new(std::iter::once(Err(error.into())));
+        }
+        if !may_send() {
+            return Box::new(std::iter::once(Err(ModelError::not_sent())));
+        }
+        self.reply(prompt)
+    }
 }
 
 /// The streamed text of one reply. Dropping it closes the connection, which
