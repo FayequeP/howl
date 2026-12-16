@@ -919,6 +919,13 @@ mod tests {
         fn bounds(&mut self, element: ElementRef) -> Option<Bounds> {
             (element.id == 1).then_some(SAVE_BOUNDS)
         }
+
+        fn value(&mut self, element: ElementRef) -> Option<String> {
+            match element.id {
+                11 => Some("Draft I want to keep".into()),
+                _ => self.0.value(element),
+            }
+        }
     }
 
     /// An executor that is not flagged as a simulation, so the policy treats it as a
@@ -986,6 +993,8 @@ mod tests {
                 Role::Button,
                 "Export the quarterly report to the shared finance folder",
             ),
+            (11, Role::Edit, "Notes"),
+            (12, Role::Edit, "Subject"),
         ])
     }
 
@@ -1077,6 +1086,143 @@ mod tests {
                 Seen::Acted(Operation::SetValue("quarterly report".into())),
             ]
         );
+    }
+
+    #[test]
+    fn typing_over_a_field_that_holds_text_asks_as_delete_and_an_empty_field_does_not() {
+        let (asked, seen) = run_live("type Hello into Notes", usize::MAX, None);
+        assert_eq!(
+            asked.outcome,
+            StepOutcome::NeedsConfirmation(Impact::Delete)
+        );
+        assert_eq!(seen, [], "the text is not replaced before a yes");
+        let detail = asked.confirmation.expect("the exact action to approve");
+        let (approved, seen) = run_live("", usize::MAX, Some(&detail));
+        assert_eq!(
+            approved.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+        assert!(
+            matches!(&seen[..], [Seen::Preview(preview), Seen::Acted(Operation::SetValue(text))] if preview.approved && text == "Hello"),
+            "{seen:?}"
+        );
+
+        let (typed, seen) = run_live("type Hello into Subject", usize::MAX, None);
+        assert_eq!(
+            typed.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+        assert_eq!(typed.confirmation, None);
+        assert_eq!(
+            seen.last(),
+            Some(&Seen::Acted(Operation::SetValue("Hello".into())))
+        );
+
+        let (cleared, _) = run_live("clear Notes", usize::MAX, None);
+        assert_eq!(
+            cleared.outcome,
+            StepOutcome::Completed(Verification::Verified),
+            "clearing is what the user asked for"
+        );
+    }
+
+    #[test]
+    fn text_that_arrives_while_typing_is_outlined_is_asked_about_before_it_is_replaced() {
+        type Shared = Rc<RefCell<String>>;
+        struct Field(FixtureUi, Shared);
+        impl UiReader for Field {
+            fn snapshot(&mut self) -> Snapshot {
+                self.0.snapshot()
+            }
+            fn value(&mut self, _element: ElementRef) -> Option<String> {
+                Some(self.1.borrow().clone())
+            }
+        }
+        struct LoadsDraft(Shared);
+        impl Presenter for LoadsDraft {
+            fn about_to_act(&mut self, _preview: &Preview) -> bool {
+                *self.0.borrow_mut() = "Draft the app restored".into();
+                true
+            }
+            fn stopped(&self) -> bool {
+                false
+            }
+            fn paused(&self) -> bool {
+                false
+            }
+        }
+        let snapshot = fixture_snapshot(&[(1, Role::Edit, "Notes")]);
+        let text = Shared::default();
+        let log = Log::default();
+        let mut reader = Field(FixtureUi::new(snapshot.clone(), []), text.clone());
+        let mut events = FixtureUi::new(snapshot.clone(), []);
+        let mut actions = LiveLike {
+            inner: FixtureExecutor::new(snapshot, events.event_sink()),
+            log: log.clone(),
+        };
+        let result = execute_command_in_window(
+            &mut SplitScope {
+                reader: &mut reader,
+                events: &mut events,
+                actions: &mut actions,
+            },
+            &mut LoadsDraft(text),
+            "type Hello into Notes",
+            false,
+            None,
+            None,
+            None,
+            Duration::from_millis(200),
+        );
+        assert_eq!(
+            result.outcome,
+            StepOutcome::NeedsConfirmation(Impact::Delete)
+        );
+        assert_eq!(*log.borrow(), [], "the restored draft is not replaced");
+    }
+
+    #[test]
+    fn only_a_save_dialogs_file_name_box_is_typed_over_without_asking() {
+        struct Held {
+            ui: FixtureUi,
+            save_dialog: bool,
+        }
+        impl UiReader for Held {
+            fn snapshot(&mut self) -> Snapshot {
+                self.ui.snapshot()
+            }
+            fn value(&mut self, _element: ElementRef) -> Option<String> {
+                Some("Quarterly report.txt".into())
+            }
+            fn is_save_file_name(&mut self, _element: ElementRef) -> bool {
+                self.save_dialog
+            }
+        }
+        for (save_dialog, outcome) in [
+            (true, StepOutcome::Completed(Verification::Verified)),
+            (false, StepOutcome::NeedsConfirmation(Impact::Delete)),
+        ] {
+            let snapshot = fixture_snapshot(&[(1, Role::Edit, "File name")]);
+            let mut reader = Held {
+                ui: FixtureUi::new(snapshot.clone(), []),
+                save_dialog,
+            };
+            let mut events = FixtureUi::new(snapshot.clone(), []);
+            let mut actions = FixtureExecutor::new(snapshot, events.event_sink());
+            let result = execute_command(
+                &mut SplitScope {
+                    reader: &mut reader,
+                    events: &mut events,
+                    actions: &mut actions,
+                },
+                "type notes.txt into File name",
+                true,
+                None,
+                None,
+                Duration::from_millis(200),
+            );
+            assert_eq!(result.outcome, outcome, "save dialog: {save_dialog}");
+        }
     }
 
     #[test]
@@ -1312,6 +1458,56 @@ mod tests {
             approved,
             Duration::from_millis(200),
         )
+    }
+
+    #[test]
+    fn a_typed_click_on_the_format_menu_runs_but_formatting_a_disk_asks() {
+        let notepad = fixture_snapshot(&[
+            (1, Role::Other, "Format"),
+            (2, Role::Other, "Format Painter"),
+        ]);
+        for command in ["click Format", "click Format Painter"] {
+            let result = run_fixture(notepad.clone(), command, None, None);
+            assert_eq!(
+                result.outcome,
+                StepOutcome::Completed(Verification::Verified),
+                "{command}"
+            );
+            assert_eq!(result.confirmation, None, "{command}");
+        }
+        let explorer = fixture_snapshot(&[
+            (1, Role::Other, "Format..."),
+            (2, Role::Button, "Format USB Drive (E:)"),
+            (3, Role::Button, "Format Code (E:)"),
+        ]);
+        let format_prompt = fixture_snapshot(&[
+            (1, Role::Button, "Yes"),
+            (2, Role::Other, "Format?"),
+            (3, Role::Other, "USB Drive (E:)"),
+        ]);
+        let result = run_fixture(format_prompt, "click Yes", None, None);
+        assert_eq!(
+            result.outcome,
+            StepOutcome::NeedsConfirmation(Impact::Delete)
+        );
+        let disks_and_volumes = fixture_snapshot(&[(1, Role::Button, "Format")]);
+        let result = run_fixture(disks_and_volumes, "click Format", None, None);
+        assert_eq!(
+            result.outcome,
+            StepOutcome::NeedsConfirmation(Impact::Delete)
+        );
+        for command in [
+            "click Format...",
+            "click Format USB Drive",
+            "click Format Code",
+        ] {
+            let result = run_fixture(explorer.clone(), command, None, None);
+            assert_eq!(
+                result.outcome,
+                StepOutcome::NeedsConfirmation(Impact::Delete),
+                "{command}"
+            );
+        }
     }
 
     #[test]

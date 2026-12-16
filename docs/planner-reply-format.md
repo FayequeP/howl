@@ -41,7 +41,7 @@ after a step line (rule 1).
 | `act` | act | Action id, 1 to 9999. Must be larger than every act id used before in the task; Howl gives the next free id each turn |
 | `do` | act | One of `click`, `type`, `toggle`, `select`, `press`, `scroll`, `open` |
 | `control` | act | Id of a control in the controls table of the current turn |
-| `text` | act (type) | The text the field should hold afterwards (replaces what is there) |
+| `text` | act (type) | The text the field should hold afterwards (replaces what is there, so Howl asks first when the field already holds text) |
 | `option` | act (select) | The visible name of the option to choose |
 | `keys` | act (press) | A key or chord: `enter`, `tab`, `ctrl+s`, `ctrl+shift+n`, `alt+f4` |
 | `lines` | act (scroll) | Lines to scroll, -99 to 99 and not 0; negative is up |

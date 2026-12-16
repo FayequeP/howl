@@ -1167,6 +1167,30 @@ fn a_replayed_click_that_leaves_unsaved_work_behind_asks_like_a_delete() {
 }
 
 #[test]
+fn a_replayed_format_menu_runs_but_formatting_a_disk_asks_like_a_delete() {
+    for name in ["Format", "Format Painter", "Format Cells..."] {
+        assert_eq!(
+            classify_control(name, &Operation::Invoke, Some(&notepad())),
+            Impact::Routine,
+            "{name}"
+        );
+    }
+    assert_eq!(
+        classify_control("OK", &Operation::Invoke, Some(&dialog("Format"))),
+        Impact::Delete,
+        "OK in a dialog titled Format formats a disk"
+    );
+    let explorer = window("This PC", "explorer.exe");
+    for name in ["Format...", "Format USB Drive (E:)", "Format SD card"] {
+        assert_eq!(
+            classify_control(name, &Operation::Invoke, Some(&explorer)),
+            Impact::Delete,
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn keys_are_classed_the_same_whatever_their_spelling() {
     for (same, window) in [
         (["Shift+Delete", "Delete+Shift", "del+SHIFT"], notepad()),
@@ -1567,6 +1591,8 @@ mod tray_skills {
         silent: Vec<String>,
         /// How long after an action its effect shows.
         delay: Duration,
+        /// Text a control already holds, by name; every other control is empty.
+        held: Vec<(String, String)>,
     }
 
     type Windows = Rc<RefCell<HashMap<usize, Win>>>;
@@ -1612,6 +1638,22 @@ mod tray_skills {
                     quality: TreeQuality::Unavailable,
                     elements: Vec::new(),
                 })
+        }
+
+        fn value(&mut self, element: ElementRef) -> Option<String> {
+            let windows = self.windows.borrow();
+            let win = windows.get(&self.handle)?;
+            let (_, name) = win
+                .elements
+                .get(usize::try_from(element.id).ok()?.checked_sub(1)?)
+                .filter(|_| element.snapshot == win.version)?;
+            Some(
+                win.held
+                    .iter()
+                    .find(|(holder, _)| holder == name)
+                    .map(|(_, text)| text.clone())
+                    .unwrap_or_default(),
+            )
         }
     }
 
@@ -1723,6 +1765,7 @@ mod tray_skills {
             .collect(),
             silent: silent.iter().map(|name| (*name).to_owned()).collect(),
             delay: Duration::ZERO,
+            held: Vec::new(),
         };
         Desk {
             desktop,
@@ -1878,6 +1921,48 @@ mod tray_skills {
         for instruction in ["run", "click Run", "run tests", "delete draft", "save"] {
             assert_eq!(parse_command(instruction, saved), None, "{instruction}");
         }
+    }
+
+    #[test]
+    fn a_replay_that_would_type_over_text_asks_as_delete_and_a_no_keeps_the_text() {
+        let mut desk = desk(&[]);
+        let store = saved_store(
+            "tray-type-over",
+            &mut desk,
+            &[("Text editor", typed("Monday notes"))],
+        );
+        let task = store.task("weekly note").unwrap().clone();
+        desk.windows
+            .borrow_mut()
+            .get_mut(&NOTEPAD)
+            .unwrap()
+            .held
+            .push(("Text editor".into(), "Notes I want to keep".into()));
+        desk.log.borrow_mut().clear();
+
+        let mut person = Person::default();
+        let result = replay(&task, &mut desk, &mut person, &FixedPolicy, TIMEOUT);
+        assert_ne!(result.outcome, ReplayOutcome::Completed);
+        assert_eq!(person.asked.len(), 1);
+        assert_eq!(person.asked[0].impact, Impact::Delete);
+        assert!(desk.log.borrow().is_empty(), "the text is kept");
+
+        let mut person = Person {
+            answers: VecDeque::from([true]),
+            ..Person::default()
+        };
+        let result = replay(&task, &mut desk, &mut person, &FixedPolicy, TIMEOUT);
+        assert_eq!(
+            result.outcome,
+            ReplayOutcome::Completed,
+            "{}",
+            result.reply.message
+        );
+        assert_eq!(person.asked.len(), 1, "one yes covers the step");
+        assert_eq!(
+            *desk.log.borrow(),
+            ["SetValue(\"Monday notes\") Text editor"]
+        );
     }
 
     #[test]

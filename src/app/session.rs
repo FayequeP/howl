@@ -28,7 +28,9 @@ use crate::{
         AnchorReplayer, FileSkills, MemoryRecorder, capture_verified,
         contract::{ReplayResolution, SkillRecorder, SkillReplayer, SkillStep, SkillStore},
     },
-    uia::contract::{Element, Role, Snapshot, TreeQuality, UiEvent, UiEvents, UiReader},
+    uia::contract::{
+        Element, ElementRef, Role, Snapshot, TreeQuality, UiEvent, UiEvents, UiReader,
+    },
     verification::{EventVerifier, contract::Verification},
 };
 use std::{
@@ -1211,6 +1213,14 @@ struct DriverScope<'a> {
 impl UiReader for DriverScope<'_> {
     fn snapshot(&mut self) -> Snapshot {
         self.driver.snapshot()
+    }
+
+    fn value(&mut self, element: ElementRef) -> Option<String> {
+        self.driver.value(element)
+    }
+
+    fn is_save_file_name(&mut self, element: ElementRef) -> bool {
+        self.driver.is_save_file_name(element)
     }
 }
 

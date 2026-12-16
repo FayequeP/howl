@@ -164,6 +164,10 @@ confirmation dialog first, then get the same outlined second. The result appears
 change was observed, or that the command was sent but no change was confirmed.
 
 Say "append next steps to Body" to add text without replacing what is there.
+Typing into a field or document that already holds text replaces that text, so
+it asks first as a delete; a field whose text cannot be read asks too. Typing
+into an empty field, a save dialog's File name box, or clearing a field runs
+without asking.
 Omit the field name only when there is one editable element.
 
 Use **Open Howl** from the notification area icon (check the hidden icons

@@ -654,7 +654,7 @@ mod tests {
     }
 
     #[test]
-    fn an_approved_risky_menu_opens_the_outlined_menu_not_a_button_of_that_name() {
+    fn the_format_menu_opens_without_asking_on_the_outlined_menu() {
         let format_window = || {
             Window::with(
                 &[(1, Role::Button, "Format"), (2, Role::Other, "Format")],
@@ -665,8 +665,37 @@ mod tests {
         let pending = run(&mut window, "where is Font", None)
             .clarification
             .expect("open-it follow-up");
+        let opened = run(&mut window, "open it", Some(&pending));
+        assert!(opened.confirmation.is_none(), "the Format menu never asks");
+        assert_eq!(
+            clicked(&window),
+            [2],
+            "the click lands on the outlined menu"
+        );
+
+        let mut window = format_window();
+        let opened = run(&mut window, "where is Font and open it", None);
+        assert!(opened.confirmation.is_none());
+        assert_eq!(clicked(&window), [2]);
+    }
+
+    #[test]
+    fn an_approved_risky_menu_opens_the_outlined_menu_not_a_button_of_that_name() {
+        let format_window = || {
+            Window::with(
+                &[
+                    (1, Role::Button, "Format..."),
+                    (2, Role::Other, "Format..."),
+                ],
+                &[2],
+            )
+        };
+        let mut window = format_window();
+        let pending = run(&mut window, "where is Font", None)
+            .clarification
+            .expect("open-it follow-up");
         let asked = run(&mut window, "open it", Some(&pending));
-        let confirmed = asked.confirmation.expect("Format asks first");
+        let confirmed = asked.confirmation.expect("Format... asks first");
         assert!(window.executed.is_empty());
         approve(&mut window, &confirmed);
         assert_eq!(
@@ -677,7 +706,7 @@ mod tests {
 
         let mut window = format_window();
         let asked = run(&mut window, "where is Font and open it", None);
-        let confirmed = asked.confirmation.expect("Format asks first");
+        let confirmed = asked.confirmation.expect("Format... asks first");
         approve(&mut window, &confirmed);
         assert_eq!(clicked(&window), [2]);
 
@@ -686,7 +715,7 @@ mod tests {
         let result = approve(&mut window, &confirmed);
         assert_eq!(
             result.message,
-            "The Format menu is no longer where I pointed, so nothing was opened."
+            "The Format... menu is no longer where I pointed, so nothing was opened."
         );
         assert!(window.executed.is_empty());
     }

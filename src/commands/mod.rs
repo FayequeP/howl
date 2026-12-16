@@ -492,7 +492,6 @@ pub(crate) fn named_impact(name: &str) -> Impact {
                 "erase",
                 "discard",
                 "empty",
-                "format",
                 "wipe",
                 "reset",
                 "overwrite",
@@ -548,6 +547,7 @@ pub(crate) fn named_impact(name: &str) -> Impact {
     const WHOLE_NAMES: &[(Impact, &[&str])] = &[(Impact::Install, &["get"])];
     // Modifier-letter apostrophes, as in "Donʼt", count as letters to Rust.
     const APOSTROPHES: &[char] = &['\u{2B9}', '\u{2BB}', '\u{2BC}', '\u{2BD}'];
+    let shown = name;
     let name = normalize_name(name);
     let words: Vec<&str> = name
         .split(|c: char| !c.is_alphanumeric() || APOSTROPHES.contains(&c))
@@ -565,11 +565,89 @@ pub(crate) fn named_impact(name: &str) -> Impact {
         if keywords
             .iter()
             .any(|keyword| phrase.contains(&format!(" {keyword} ")))
+            || (*impact == Impact::Delete && formats_storage(shown, &words))
         {
             return *impact;
         }
     }
     Impact::Routine
+}
+
+/// A button named just "Format" is the action that formats a disk, as in the last step
+/// of Windows 11's Disks & volumes; only the Format menu runs without asking.
+pub(crate) fn names_only_format(name: &str) -> bool {
+    normalize_name(name)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .eq(["format"])
+}
+
+/// What a window's title or message names. A dialog that says just "Format" or
+/// "Format?" is about formatting a disk, not the Format menu.
+pub(crate) fn text_impact(text: &str) -> Impact {
+    if names_only_format(text) {
+        Impact::Delete
+    } else {
+        named_impact(text)
+    }
+}
+
+/// Formatting a disk, drive, partition, volume or card erases it, and so does a name
+/// with a drive letter such as "E:". "Format" on its own opens the Format menu and
+/// formats text with a text word, as in "Format Painter" or "Format Cells...".
+/// Explorer's drive command is "Format..." on its own, and any other "Format ..." name
+/// still asks.
+fn formats_storage(name: &str, words: &[&str]) -> bool {
+    const STORAGE: &[&str] = &[
+        "disk",
+        "disks",
+        "drive",
+        "drives",
+        "partition",
+        "partitions",
+        "volume",
+        "volumes",
+        "usb",
+        "sd",
+        "card",
+        "cards",
+    ];
+    const TEXT: &[&str] = &[
+        "painter",
+        "cell",
+        "cells",
+        "text",
+        "font",
+        "paragraph",
+        "selection",
+        "document",
+        "code",
+        "shape",
+        "picture",
+        "table",
+        "chart",
+        "number",
+        "numbers",
+        "page",
+    ];
+    if !words.contains(&"format") {
+        return false;
+    }
+    let chars: Vec<char> = name.chars().collect();
+    let drive_letter = chars.windows(2).enumerate().any(|(at, pair)| {
+        pair[0].is_ascii_alphabetic()
+            && pair[1] == ':'
+            && at
+                .checked_sub(1)
+                .is_none_or(|before| !chars[before].is_alphanumeric())
+    });
+    if drive_letter || words.iter().any(|word| STORAGE.contains(word)) {
+        return true;
+    }
+    match words {
+        ["format"] => name.trim_end().ends_with(['.', '\u{2026}']),
+        _ => !words.iter().any(|word| TEXT.contains(word)),
+    }
 }
 
 fn trim_command(command: &str) -> &str {
