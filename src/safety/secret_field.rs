@@ -8,6 +8,7 @@ use crate::{
         contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route},
         desktop::{Chord, Key},
     },
+    commands::normalize_name,
     uia::contract::ElementRef,
 };
 use std::{error::Error, fmt};
@@ -100,6 +101,39 @@ pub fn check_chord_into_focus(
     focused_is_password: Option<bool>,
 ) -> Result<(), PasswordRefused> {
     if types_or_pastes(chord) && focused_is_password != Some(false) {
+        return Err(PasswordRefused);
+    }
+    Ok(())
+}
+
+/// A control or menu item that puts text into the focused control: any paste, and
+/// inserting, typing or filling in.
+pub fn puts_text(name: &str) -> bool {
+    let name = normalize_name(name);
+    let words: Vec<&str> = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    words.iter().any(|word| word.starts_with("paste"))
+        || words.first().is_some_and(|first| {
+            ["insert", "type", "autotype", "autofill", "fill", "emoji"].contains(first)
+        })
+}
+
+/// For a click, toggle or select on a control named `name`: refuses one that puts
+/// text into the focused control, such as a Paste button or an open menu's Paste item,
+/// when the focused control is a password field or cannot be shown not to be one.
+/// `focused_is_password` is read only when the control puts text.
+pub fn check_click_into_focus(
+    name: &str,
+    operation: &Operation,
+    focused_is_password: impl FnOnce() -> Option<bool>,
+) -> Result<(), PasswordRefused> {
+    let clicks = matches!(
+        operation,
+        Operation::Invoke | Operation::Toggle | Operation::Select
+    );
+    if clicks && puts_text(name) && focused_is_password() != Some(false) {
         return Err(PasswordRefused);
     }
     Ok(())
@@ -324,5 +358,34 @@ mod tests {
         assert!(guard.execute(&action, Route::BackgroundOnly).is_ok());
         drop(guard);
         assert_eq!(asked, 0);
+    }
+
+    #[test]
+    fn a_click_that_puts_text_is_refused_unless_the_focus_is_known_not_to_be_a_password() {
+        for operation in [Operation::Invoke, Operation::Toggle, Operation::Select] {
+            for name in ["Paste", "Paste as plain text", "Insert emoji", "Autofill"] {
+                for focus in [Some(true), None] {
+                    assert_eq!(
+                        check_click_into_focus(name, &operation, || focus),
+                        Err(PasswordRefused),
+                        "{name} {operation:?} {focus:?}"
+                    );
+                }
+                assert_eq!(
+                    check_click_into_focus(name, &operation, || Some(false)),
+                    Ok(())
+                );
+            }
+        }
+        let never_read = || -> Option<bool> { panic!("the focus is read only for a paste") };
+        assert_eq!(
+            check_click_into_focus("Save", &Operation::Invoke, never_read),
+            Ok(())
+        );
+        assert_eq!(
+            check_click_into_focus("Paste", &Operation::SetValue("x".into()), || None),
+            Ok(()),
+            "typing into a field is the typing guard's job"
+        );
     }
 }

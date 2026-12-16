@@ -281,6 +281,7 @@ fn outcome_text(outcome: StepOutcome) -> &'static str {
         StepOutcome::Ambiguous => "more than one control matched, asked which",
         StepOutcome::NeedsConfirmation(_) => "waiting for your approval",
         StepOutcome::Blocked => "blocked",
+        StepOutcome::PasswordField => "refused, a password field has focus",
         StepOutcome::ActionFailed(_) => "could not act",
         StepOutcome::Completed(Verification::Verified) => "done",
         StepOutcome::Completed(Verification::Unknown) => "sent, no change confirmed",

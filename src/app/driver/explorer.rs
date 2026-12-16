@@ -66,6 +66,10 @@ impl UiDriver for Desktop {
         self.inner.is_save_file_name(element)
     }
 
+    fn focus_is_password(&mut self) -> Option<bool> {
+        self.inner.focus_is_password()
+    }
+
     fn discard_pending(&mut self) {
         self.inner.discard_pending()
     }
