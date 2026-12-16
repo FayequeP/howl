@@ -2,6 +2,7 @@ pub mod contract;
 pub mod format;
 pub mod record;
 pub mod replay;
+pub mod session;
 pub mod task;
 
 use crate::{
