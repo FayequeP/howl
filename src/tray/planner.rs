@@ -1329,7 +1329,7 @@ mod tests {
                 "click Word Wrap",
             ]
         );
-        assert!(model.prompts[1].user.contains("7|other|Word Wrap||yes"));
+        assert!(model.prompts[1].user.contains("7|other|Word Wrap\n"));
         assert!(
             rig.questions.is_empty(),
             "opening the Format menu and turning on Word Wrap ask nothing"
@@ -1534,7 +1534,7 @@ mod tests {
             StepOutcome::Completed(Verification::Verified)
         );
         assert_eq!(ended.result.message, "Done: Filled in your name and email.");
-        assert!(model.prompts[0].user.contains("1|edit|Name||yes"));
+        assert!(model.prompts[0].user.contains("1|edit|Name\n"));
     }
 
     #[test]
@@ -1677,11 +1677,7 @@ mod tests {
             ]
         );
         assert!(model.prompts[1].user.contains("Window: Untitled - Notepad"));
-        assert!(
-            model.prompts[1]
-                .user
-                .contains("5|document|Text editor||yes")
-        );
+        assert!(model.prompts[1].user.contains("5|document|Text editor\n"));
         assert_eq!(rig.previews[0], "Step 1: Opening \"Notepad\"");
         assert_eq!(
             ended.result.outcome,
@@ -2133,6 +2129,8 @@ mod tray {
         },
     };
 
+    /// Shown while the local model starts or reloads after an idle unload.
+    const LOADING_MODEL: &str = "Loading the local model...";
     const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
     const VERIFY_TIMEOUT: Duration = Duration::from_millis(750);
     const ANSWER_POLL: Duration = Duration::from_millis(15);
@@ -2302,6 +2300,7 @@ mod tray {
         /// anything acts. When the grammar finds nothing to do and nothing ran, the
         /// planner takes over: `answer` continues the task whose
         /// question the user is answering in this window; otherwise a new task starts.
+        /// `status` shows what Howl waits on, such as the local model loading.
         /// Returns the window the request ended in, its result, and whether the model
         /// asked a question.
         #[allow(clippy::too_many_arguments)]
@@ -2315,13 +2314,22 @@ mod tray {
             presenter: &mut dyn Presenter,
             ask: &mut dyn FnMut(&Question) -> bool,
             stopped: &dyn Fn() -> bool,
+            status: &dyn Fn(&str),
         ) -> (TargetWindow, StepResult, bool) {
             self.planned = false;
             let waiting = self.asked.take(target.hwnd, answer, Instant::now());
             if waiting.is_none() {
                 match live::route(target, text, pending) {
                     Handler::Planner => {
-                        return self.plan(target, task(text), None, presenter, ask, stopped);
+                        return self.plan(
+                            target,
+                            task(text),
+                            None,
+                            presenter,
+                            ask,
+                            stopped,
+                            status,
+                        );
                     }
                     Handler::Unread => return (target.clone(), unread_window(), false),
                     Handler::Grammar => {}
@@ -2338,7 +2346,7 @@ mod tray {
                 }
                 None => (task(text), Some(result)),
             };
-            let planned = self.plan(&window, task, grammar, presenter, ask, stopped);
+            let planned = self.plan(&window, task, grammar, presenter, ask, stopped, status);
             self.planned = planned.1.executed_any;
             planned
         }
@@ -2348,6 +2356,7 @@ mod tray {
             self.planned
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn plan(
             &mut self,
             target: &TargetWindow,
@@ -2356,6 +2365,7 @@ mod tray {
             presenter: &mut dyn Presenter,
             ask: &mut dyn FnMut(&Question) -> bool,
             stopped: &dyn Fn() -> bool,
+            status: &dyn Fn(&str),
         ) -> (TargetWindow, StepResult, bool) {
             let not_run = |message: String| {
                 let mut result = grammar.clone().unwrap_or_else(|| StepResult {
@@ -2408,7 +2418,11 @@ mod tray {
                     {
                         self.local = Some(LocalModel::new(config));
                     }
-                    self.local.as_mut().expect("just set")
+                    let local = self.local.as_mut().expect("just set");
+                    if !local.is_loaded() {
+                        status(LOADING_MODEL);
+                    }
+                    local
                 }
             };
             let Ok(scope) = WindowScope::attach(HWND(target.hwnd as *mut _), target.title.clone())

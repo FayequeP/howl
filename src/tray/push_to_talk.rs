@@ -73,7 +73,11 @@ impl Status {
     pub fn hint<'a>(self, detail: Option<&'a str>) -> Option<Hint<'a>> {
         let detail = detail.filter(|text| !text.is_empty());
         match self {
-            Self::Hidden | Self::Starting | Self::Typing => None,
+            Self::Hidden | Self::Typing => None,
+            Self::Starting => detail.map(|text| Hint {
+                kind: HintKind::Progress,
+                text,
+            }),
             Self::Listening => Some(Hint {
                 kind: HintKind::Progress,
                 text: "Listening",
@@ -144,6 +148,21 @@ mod tests {
         assert!(status.update(Event::Released));
         assert_eq!(status.hint(None).unwrap().text, "Working");
         assert!(!status.update(Event::Pressed));
+    }
+
+    #[test]
+    fn starting_shows_a_hint_only_while_something_loads() {
+        let mut status = Status::default();
+        assert!(status.update(Event::Pressed));
+        assert!(status.hint(None).is_none());
+        let loading = status.hint(Some("Loading voice...")).unwrap();
+        assert_eq!(loading.kind, HintKind::Progress);
+        assert_eq!(loading.text, "Loading voice...");
+        assert!(status.update(Event::CaptureStarted));
+        assert_eq!(
+            status.hint(Some("Loading voice...")).unwrap().text,
+            "Listening"
+        );
     }
 
     #[test]

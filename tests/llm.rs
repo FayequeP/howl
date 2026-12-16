@@ -5,7 +5,7 @@ use howlpc::{
     llm::{
         LocalInstall, LocalModel, LocalModelConfig, LocalModelError, Memory, ModelSpec,
         catalog::{GIB, RUNTIME_FILES},
-        server::{API_KEY_ENV, Endpoint},
+        server::{API_KEY_ENV, Endpoint, llama_command},
     },
     planner::{
         Boundaries, Clock, Limits, Model, Outcome, Prompt, Stuck, Task,
@@ -18,6 +18,7 @@ use std::{
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::Command,
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -78,9 +79,17 @@ impl Rig {
         let mode = mode.to_owned();
         let requests = self.record("requests.jsonl");
         let starts = self.record("starts.txt");
+        let slots = self.record("slots.txt");
         LocalModel::with_hooks(
             config,
-            Box::new(move |_, _, endpoint: Endpoint| {
+            Box::new(move |installed, config, endpoint: Endpoint| {
+                let real = llama_command(installed, config, endpoint);
+                let args: Vec<_> = real.get_args().collect();
+                let state_dir = args
+                    .iter()
+                    .position(|arg| *arg == "--slot-save-path")
+                    .map(|index| args[index + 1].to_owned())
+                    .unwrap();
                 let mut command = Command::new(std::env::current_exe().unwrap());
                 command
                     .args([
@@ -92,7 +101,9 @@ impl Rig {
                     .env("FAKE_LLAMA_PORT", endpoint.port.to_string())
                     .env("FAKE_LLAMA_MODE", &mode)
                     .env("FAKE_LLAMA_REQUESTS", &requests)
-                    .env("FAKE_LLAMA_STARTS", &starts);
+                    .env("FAKE_LLAMA_STARTS", &starts)
+                    .env("FAKE_LLAMA_SLOTS", &slots)
+                    .env("FAKE_LLAMA_STATE_DIR", state_dir);
                 command
             }),
             Box::new(move || {
@@ -114,6 +125,28 @@ impl Rig {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
+    }
+
+    fn lines(&self, name: &str) -> Vec<String> {
+        fs::read_to_string(self.record(name))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The saved prompt states on disk.
+    fn states(&self) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(self.root.join("prompt-state"))
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
     }
 
     fn ports(&self) -> Vec<u16> {
@@ -193,6 +226,134 @@ fn starts_the_server_streams_a_constrained_reply_and_stops() {
         wait_until(|| !listening(port)),
         "the server process is gone"
     );
+}
+
+fn prompt_with(system: &str) -> Prompt {
+    Prompt {
+        system: system.into(),
+        ..prompt()
+    }
+}
+
+fn reply_to(model: &mut LocalModel, prompt: &Prompt) -> String {
+    model
+        .reply(prompt)
+        .collect::<Result<String, _>>()
+        .map_err(|error| error.0)
+        .unwrap()
+}
+
+#[test]
+fn the_system_prompt_state_is_saved_once_and_restored_after_a_restart() {
+    let rig = Rig::new("state").installed();
+    let mut model = rig.model("ok");
+    reply(&mut model).unwrap();
+    reply(&mut model).unwrap();
+    let states = rig.states();
+    assert_eq!(states.len(), 1, "{states:?}");
+    let state = &states[0];
+    assert_eq!(
+        rig.lines("slots.txt"),
+        ["prime".to_owned(), format!("save {state}")],
+        "the system prompt is read alone once, and only on the first reply"
+    );
+
+    model.stop();
+    reply(&mut model).unwrap();
+    assert_eq!(rig.ports().len(), 2);
+    assert_eq!(
+        rig.lines("slots.txt")[2..],
+        [format!("restore {state}")],
+        "a new server restores the saved state instead of reading the prompt"
+    );
+    assert_eq!(rig.requests().len(), 3);
+}
+
+#[test]
+fn a_changed_system_prompt_or_model_file_replaces_the_saved_state() {
+    let rig = Rig::new("state-key").installed();
+    let mut model = rig.model("ok");
+    reply_to(&mut model, &prompt_with("Rules, first version."));
+    let first = rig.states();
+    assert_eq!(first.len(), 1);
+
+    model.stop();
+    reply_to(&mut model, &prompt_with("Rules, second version."));
+    let second = rig.states();
+    assert_eq!(second.len(), 1, "the old state is deleted");
+    assert_ne!(first, second);
+
+    model.stop();
+    let file = fs::File::options()
+        .write(true)
+        .open(LocalInstall::new(&rig.root).model_path(&TINY))
+        .unwrap();
+    file.set_modified(SystemTime::now() + Duration::from_secs(60))
+        .unwrap();
+    drop(file);
+    reply_to(&mut model, &prompt_with("Rules, second version."));
+    let third = rig.states();
+    assert_eq!(third.len(), 1);
+    assert_ne!(
+        second, third,
+        "a replaced model file is not given the old state"
+    );
+    assert!(
+        !rig.lines("slots.txt")
+            .iter()
+            .any(|line| line.starts_with("restore")),
+        "{:?}",
+        rig.lines("slots.txt")
+    );
+}
+
+#[test]
+fn a_damaged_saved_state_is_read_again_from_the_prompt() {
+    let rig = Rig::new("state-damaged").installed();
+    let mut model = rig.model("ok");
+    reply(&mut model).unwrap();
+    let state = rig.states().remove(0);
+    fs::write(rig.root.join("prompt-state").join(&state), b"damaged").unwrap();
+
+    model.stop();
+    assert_eq!(reply(&mut model).unwrap(), REPLY.join("\n"));
+    assert_eq!(
+        rig.lines("slots.txt")[2..],
+        [
+            format!("restore {state}"),
+            "prime".to_owned(),
+            format!("save {state}")
+        ]
+    );
+}
+
+#[test]
+fn after_an_idle_unload_the_model_reports_loading_and_gets_its_state_back() {
+    let rig = Rig::new("idle").installed();
+    let mut model = rig.model("idle");
+    assert!(!model.is_loaded(), "not started yet");
+    model.start().unwrap();
+    assert!(model.is_loaded());
+
+    assert_eq!(reply(&mut model).unwrap(), REPLY.join("\n"));
+    assert!(model.is_running());
+    assert!(
+        !model.is_loaded(),
+        "the server unloaded the model while idle"
+    );
+
+    assert_eq!(reply(&mut model).unwrap(), REPLY.join("\n"));
+    let state = rig.states().remove(0);
+    assert_eq!(
+        rig.lines("slots.txt"),
+        [
+            "prime".to_owned(),
+            format!("save {state}"),
+            format!("restore {state}")
+        ],
+        "the reply after the unload restores the system prompt's state"
+    );
+    assert_eq!(rig.ports().len(), 1, "the same server woke up");
 }
 
 #[test]
@@ -458,6 +619,12 @@ fn fake_llama_server() {
     let key = std::env::var(API_KEY_ENV).expect("the API key is passed in the environment");
     let requests = PathBuf::from(std::env::var("FAKE_LLAMA_REQUESTS").unwrap());
     let starts = PathBuf::from(std::env::var("FAKE_LLAMA_STARTS").unwrap());
+    let slots = PathBuf::from(std::env::var("FAKE_LLAMA_SLOTS").unwrap());
+    let state_dir = PathBuf::from(std::env::var("FAKE_LLAMA_STATE_DIR").unwrap());
+    assert!(
+        state_dir.is_dir(),
+        "llama-server refuses a missing --slot-save-path"
+    );
     append(&starts, &port);
     if mode == "crash_on_start" {
         eprintln!("llama_model_load: error loading model\nmain: error: failed to load model");
@@ -474,7 +641,21 @@ fn fake_llama_server() {
         let mode = mode.clone();
         let key = key.clone();
         let requests = requests.clone();
-        thread::spawn(move || serve(stream, &mode, &key, &requests, started));
+        let slots = slots.clone();
+        let state_dir = state_dir.clone();
+        thread::spawn(move || {
+            serve(
+                stream,
+                &mode,
+                &key,
+                Records {
+                    requests: &requests,
+                    slots: &slots,
+                    state_dir: &state_dir,
+                },
+                started,
+            )
+        });
     }
 }
 
@@ -487,7 +668,18 @@ fn append(path: &Path, line: &str) {
     writeln!(file, "{line}").unwrap();
 }
 
-fn serve(mut stream: TcpStream, mode: &str, key: &str, requests: &Path, started: Instant) {
+/// Whether the fake has unloaded its model as llama-server does after an idle
+/// time. In mode "idle" it does so after every reply.
+static SLEEPING: AtomicBool = AtomicBool::new(false);
+
+struct Records<'a> {
+    requests: &'a Path,
+    slots: &'a Path,
+    state_dir: &'a Path,
+}
+
+fn serve(mut stream: TcpStream, mode: &str, key: &str, records: Records<'_>, started: Instant) {
+    let requests = records.requests;
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut request_line = String::new();
     reader.read_line(&mut request_line).unwrap();
@@ -531,10 +723,6 @@ fn serve(mut stream: TcpStream, mode: &str, key: &str, requests: &Path, started:
         }
         return;
     }
-    assert!(
-        request_line.starts_with("POST /v1/chat/completions "),
-        "{request_line}"
-    );
     if authorization != format!("Bearer {key}") {
         respond(
             &mut stream,
@@ -543,7 +731,59 @@ fn serve(mut stream: TcpStream, mode: &str, key: &str, requests: &Path, started:
         );
         return;
     }
-    append(requests, &String::from_utf8(body).unwrap());
+    if request_line.starts_with("GET /props ") {
+        let props = serde_json::json!({"is_sleeping": SLEEPING.load(Ordering::SeqCst)});
+        respond(&mut stream, "200 OK", &props.to_string());
+        return;
+    }
+    SLEEPING.store(false, Ordering::SeqCst);
+    let body = String::from_utf8(body).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    if let Some(action) = request_line
+        .strip_prefix("POST /slots/0?action=")
+        .and_then(|rest| rest.split_whitespace().next())
+    {
+        let file = json["filename"].as_str().unwrap();
+        append(records.slots, &format!("{action} {file}"));
+        let path = records.state_dir.join(file);
+        let done = match action {
+            "save" => fs::write(&path, b"state").is_ok(),
+            "restore" => fs::read(&path).is_ok_and(|state| state == b"state"),
+            _ => false,
+        };
+        if done {
+            respond(&mut stream, "200 OK", r#"{"n_saved":1,"n_restored":1}"#);
+        } else {
+            respond(
+                &mut stream,
+                "400 Bad Request",
+                r#"{"error":{"message":"Unable to restore slot"}}"#,
+            );
+        }
+        return;
+    }
+    assert!(
+        request_line.starts_with("POST /v1/chat/completions "),
+        "{request_line}"
+    );
+    if json["stream"] == false {
+        append(records.slots, "prime");
+        if mode == "error" {
+            respond(
+                &mut stream,
+                "400 Bad Request",
+                r#"{"error":{"message":"bad"}}"#,
+            );
+        } else {
+            respond(
+                &mut stream,
+                "200 OK",
+                r#"{"choices":[{"message":{"content":"{"}}]}"#,
+            );
+        }
+        return;
+    }
+    append(requests, &body);
     match mode {
         "error" => {
             respond(
@@ -580,4 +820,7 @@ fn serve(mut stream: TcpStream, mode: &str, key: &str, requests: &Path, started:
         let _ = write!(stream, "{}", event(std::str::from_utf8(piece).unwrap()));
     }
     let _ = write!(stream, "data: [DONE]\n\n");
+    if mode == "idle" {
+        SLEEPING.store(true, Ordering::SeqCst);
+    }
 }

@@ -890,6 +890,7 @@ impl App {
             match update.kind {
                 UpdateKind::CaptureStarted => {
                     if self.voice_status.update(Event::CaptureStarted) {
+                        self.clear_hint();
                         self.render_voice_status();
                     }
                 }
@@ -909,8 +910,10 @@ impl App {
                     }
                 }
                 UpdateKind::Wolf(wolf, text) => {
-                    if self.voice_status == Status::Working {
-                        unsafe { set_text(self.result, &text) };
+                    if matches!(self.voice_status, Status::Starting | Status::Working) {
+                        if self.voice_status == Status::Working {
+                            unsafe { set_text(self.result, &text) };
+                        }
                         self.voice_hint_detail = Some(text);
                         self.hint_target = None;
                         self.wolf = Some(wolf);

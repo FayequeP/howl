@@ -1,6 +1,7 @@
 use howlpc::{
     commands,
     core::contract::StepOutcome,
+    llm::server::IDLE_UNLOAD,
     overlay::contract::WolfState,
     skills::session::Journal,
     uia::contract::{Bounds, Snapshot, TreeQuality},
@@ -12,7 +13,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, Receiver, Sender, TryRecvError},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
     },
     thread,
     time::{Duration, Instant},
@@ -31,6 +32,7 @@ use crate::{
 };
 
 const STOP_POLL: Duration = Duration::from_millis(15);
+const LOADING_VOICE: &str = "Loading voice...";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum HoldMode {
@@ -325,7 +327,15 @@ fn work(
     let mut voice = None;
     let mut journal = Journal::default();
     let mut tasks = planner::Tasks::default();
-    while let Ok(message) = requests.recv() {
+    loop {
+        let message = match requests.recv_timeout(IDLE_UNLOAD) {
+            Ok(message) => message,
+            Err(RecvTimeoutError::Timeout) => {
+                voice = None;
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
         if stopping.load(Ordering::Relaxed) {
             break;
         }
@@ -356,6 +366,7 @@ fn work(
         let post_skill = |kind| {
             let _ = post(kind);
         };
+        let status = |text: &str| post_skill(UpdateKind::Wolf(WolfState::Working, text.to_owned()));
         let finished = match request.job {
             Job::Typed(text) => {
                 match skills::handle(&text, &mut journal, &mut presenter, &post_skill, &stopped) {
@@ -372,6 +383,7 @@ fn work(
                                 &mut Recorder::new(&mut presenter, &mut journal),
                                 &mut ask,
                                 &stopped,
+                                &status,
                             );
                             if tasks.planned() {
                                 journal.note_planned(Instant::now());
@@ -399,18 +411,21 @@ fn work(
             Job::Listen(hold_mode) => {
                 let voice = match &mut voice {
                     Some(voice) => voice,
-                    slot @ None => match load() {
-                        Ok(voice) => slot.insert(voice),
-                        Err(detail) => {
-                            if !post(UpdateKind::Finished(Box::new(Finished {
-                                voice_unavailable: true,
-                                ..Finished::without_action(target, detail)
-                            }))) {
-                                break;
+                    slot @ None => {
+                        status(LOADING_VOICE);
+                        match load() {
+                            Ok(voice) => slot.insert(voice),
+                            Err(detail) => {
+                                if !post(UpdateKind::Finished(Box::new(Finished {
+                                    voice_unavailable: true,
+                                    ..Finished::without_action(target, detail)
+                                }))) {
+                                    break;
+                                }
+                                continue;
                             }
-                            continue;
                         }
-                    },
+                    }
                 };
                 let held = || {
                     !stopped()
@@ -453,6 +468,7 @@ fn work(
                                     &mut Recorder::new(&mut presenter, &mut journal),
                                     &mut ask,
                                     &stopped,
+                                    &status,
                                 );
                                 if tasks.planned() {
                                     journal.note_planned(Instant::now());
