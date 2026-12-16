@@ -25,8 +25,9 @@ pub(crate) enum GuideFollowUp {
 }
 
 pub(crate) enum Guided {
-    /// The answer to show, with the control to outline. Nothing was acted on.
-    Shown(Box<StepResult>),
+    /// The answer to show, with the control to outline and the control it points at, if
+    /// any. Nothing was acted on.
+    Shown(Box<StepResult>, Option<Element>),
     /// Open the menu the answer outlined: `proposal` clicks its opener in `snapshot`.
     /// `menu` and `bounds` identify that opener again if the click needs approval first.
     OpenMenu {
@@ -94,7 +95,7 @@ fn answer(scope: &mut dyn Scope, command: &str, spoken: bool, request: GuideRequ
     };
     let message = guide::message(&request.target, &located);
     if !matches!(located, Located::InMenu { .. }) {
-        return shown(SHOWN, message, Some(bounds), None);
+        return pointed(shown(SHOWN, message, Some(bounds), None), found);
     }
     if request.open_menu {
         return Guided::OpenMenu {
@@ -110,12 +111,13 @@ fn answer(scope: &mut dyn Scope, command: &str, spoken: bool, request: GuideRequ
         item: request.target,
         bounds,
     };
-    shown(
+    let answer = shown(
         SHOWN,
         message,
         Some(bounds),
         follow_up(command, spoken, Some(guide)),
-    )
+    );
+    pointed(answer, found)
 }
 
 /// "open it": open exactly the opener the answer outlined, or nothing.
@@ -171,11 +173,14 @@ fn choose(scope: &mut dyn Scope, reply: &str, spoken: bool, target: &str) -> Gui
         return answer(scope, &format!("where is {reply}"), spoken, request);
     };
     match scope.bounds(picked.reference) {
-        Some(bounds) => shown(
-            SHOWN,
-            guide::message(&reply, &Located::Here(&picked)),
-            Some(bounds),
-            None,
+        Some(bounds) => pointed(
+            shown(
+                SHOWN,
+                guide::message(&reply, &Located::Here(&picked)),
+                Some(bounds),
+                None,
+            ),
+            picked,
         ),
         None => shown(
             StepOutcome::Unmatched,
@@ -208,20 +213,32 @@ fn shown(
     bounds: Option<Bounds>,
     clarification: Option<PendingClarification>,
 ) -> Guided {
-    Guided::Shown(Box::new(StepResult {
-        outcome,
-        message,
-        clarification,
-        confirmation: None,
-        executed_any: false,
-        bounds,
-        dialog: None,
-    }))
+    Guided::Shown(
+        Box::new(StepResult {
+            outcome,
+            message,
+            clarification,
+            confirmation: None,
+            executed_any: false,
+            bounds,
+            dialog: None,
+        }),
+        None,
+    )
+}
+
+/// The same answer, naming the control it points at.
+fn pointed(answer: Guided, control: Element) -> Guided {
+    match answer {
+        Guided::Shown(result, _) => Guided::Shown(result, Some(control)),
+        other => other,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use crate::{
+        activity_log::Entry,
         push_to_talk::{Event, Status},
         shell::{
             PendingClarification, Presenter, Preview, StepResult, execute_approved_in_window,
@@ -230,7 +247,7 @@ mod tests {
     };
     use howlpc::{
         actions::contract::{Action, ActionError, Operation, Receipt, Route},
-        core::contract::{Scope, StepOutcome},
+        core::contract::{Report, Scope, StepOutcome},
         overlay::contract::WolfState,
         uia::contract::{
             Bounds, ChangeKind, Element, ElementRef, Role, Snapshot, TreeQuality, UiEvent,
@@ -353,7 +370,7 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct Shown(Vec<Preview>);
+    struct Shown(Vec<Preview>, Vec<(String, Report)>);
 
     impl Presenter for Shown {
         fn stopped(&self) -> bool {
@@ -367,6 +384,10 @@ mod tests {
         fn about_to_act(&mut self, preview: &Preview) -> bool {
             self.0.push(preview.clone());
             true
+        }
+
+        fn step_done(&mut self, clause: &str, report: &Report) {
+            self.1.push((clause.to_string(), report.clone()));
         }
     }
 
@@ -429,6 +450,13 @@ mod tests {
             shown.0.is_empty(),
             "no action preview: nothing is about to run"
         );
+        let [(clause, report)] = shown.1.as_slice() else {
+            panic!("one log entry: {:?}", shown.1);
+        };
+        let line = Entry::step(clause, report).line();
+        assert!(line.contains("control: Settings"), "{line}");
+        assert!(line.contains("result: shown, nothing was run"), "{line}");
+        assert!(!line.contains("done"), "{line}");
     }
 
     #[test]
@@ -515,6 +543,23 @@ mod tests {
             "\"close tab\" is usually in the File menu. Say \"open it\" to open File."
         );
         assert_eq!(result.bounds, Some(place(FILE)));
+    }
+
+    #[test]
+    fn a_menu_command_finds_a_control_that_names_all_of_it_beside_a_close_button() {
+        let mut window = Window::with(
+            &[
+                (1, Role::Button, "Close"),
+                (2, Role::Button, "Close tab (Ctrl+W)"),
+                (3, Role::Edit, "Text editor"),
+            ],
+            &[],
+        );
+        let result = run(&mut window, "where is close tab", None);
+        assert_eq!(result.outcome, StepOutcome::Shown, "{}", result.message);
+        assert_eq!(result.bounds, Some(place(2)));
+        assert!(result.message.contains("Close tab"), "{}", result.message);
+        assert!(window.executed.is_empty());
     }
 
     #[test]

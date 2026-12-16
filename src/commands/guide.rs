@@ -214,10 +214,15 @@ pub fn locate<'s>(
         Ok(element) => vec![element],
         Err(matches) => matches,
     };
-    let matches: Vec<_> = matches
+    let mut matches: Vec<_> = matches
         .into_iter()
         .filter(|element| names_it(element))
         .collect();
+    if matches.is_empty() && catalog {
+        // The best partial match named only part of it; a control that names all of it,
+        // such as "Close tab (Ctrl+W)", is still the one.
+        matches = snapshot.elements.iter().filter(|e| names_it(e)).collect();
+    }
     match matches.as_slice() {
         [] => {}
         [element] => return Located::Here(element),
