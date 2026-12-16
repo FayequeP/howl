@@ -686,6 +686,107 @@ pub fn takes_over(
         && guide::parse(text).is_none()
 }
 
+/// Who runs a new instruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Handler {
+    /// The fixed grammar runs it.
+    Grammar,
+    /// The planner gets the whole sentence before anything acts.
+    Planner,
+    /// A chain on a window whose tree could not be read: nothing can tell whether the
+    /// grammar finishes it, so nothing runs.
+    Unread,
+}
+
+/// Who runs a new instruction, decided before anything acts. The planner gets it when
+/// it chains clauses the grammar cannot all carry out on this window (see
+/// [`shell::grammar_falls_short`]): running the clauses it can and stopping at the first
+/// it cannot would leave the task half done. An answer to a question, a pending
+/// clarification, a guide question and a single clause stay with the grammar. A tree
+/// that cannot be read yet, or reads partly and falls short, is read again after `wait`,
+/// up to [`ROUTE_READS`] reads, so the decision rests on a readable tree such as a
+/// browser's lazily built one. A chain whose tree never became readable is
+/// [`Handler::Unread`], never the grammar's.
+pub fn route(
+    scope: &mut dyn Scope,
+    text: &str,
+    pending: Option<&shell::PendingClarification>,
+    wait: &mut dyn FnMut(),
+) -> Handler {
+    if pending.is_some() || guide::parse(text).is_some() {
+        return Handler::Grammar;
+    }
+    for read in 1..=ROUTE_READS {
+        let last = read == ROUTE_READS;
+        match shell::grammar_falls_short(scope, text) {
+            (_, false) => return Handler::Grammar,
+            (TreeQuality::Usable, true) => return Handler::Planner,
+            (TreeQuality::Partial, true) if last => return Handler::Planner,
+            (TreeQuality::Unavailable, true) if last => return Handler::Unread,
+            _ => wait(),
+        }
+    }
+    Handler::Unread
+}
+
+/// Who runs a new instruction in a window that could not be reached, so nothing could be
+/// read: as on a tree that never became readable, a chain is [`Handler::Unread`] and a
+/// single clause the grammar's.
+pub fn route_unreached(text: &str, pending: Option<&shell::PendingClarification>) -> Handler {
+    if pending.is_none() && guide::parse(text).is_none() && shell::is_chain(text) {
+        Handler::Unread
+    } else {
+        Handler::Grammar
+    }
+}
+
+/// Reads of a window that [`route`] makes, at most, before it decides.
+pub const ROUTE_READS: usize = 3;
+
+/// What the tray reports for [`Handler::Unread`]: nothing ran.
+pub fn unread_window() -> StepResult {
+    StepResult {
+        outcome: StepOutcome::Blocked,
+        message: "Howl could not read this window yet, so it did nothing. Try again.".into(),
+        clarification: None,
+        confirmation: None,
+        executed_any: false,
+        bounds: None,
+        dialog: None,
+    }
+}
+
+/// Run a new instruction in the grammar. When it finds nothing to do and nothing ran,
+/// the window's tree may not have been ready, as a browser builds its tree lazily on
+/// the first query: after `wait`, the instruction is routed again on the tree as it is
+/// now and runs once more only if it is still the grammar's. Otherwise it returns the
+/// first miss for the planner to take over, or [`unread_window`].
+pub fn run_in_grammar(
+    scope: &mut dyn Scope,
+    presenter: &mut dyn Presenter,
+    command: &str,
+    spoken: bool,
+    pending: Option<&shell::PendingClarification>,
+    timeout: Duration,
+    wait: &mut dyn FnMut(),
+) -> StepResult {
+    let mut run = |scope: &mut dyn Scope| {
+        shell::execute_command_in_window(
+            scope, presenter, command, spoken, pending, None, None, timeout,
+        )
+    };
+    let result = run(scope);
+    if result.outcome != StepOutcome::Unmatched || result.executed_any {
+        return result;
+    }
+    wait();
+    match route(scope, command, pending, wait) {
+        Handler::Grammar => run(scope),
+        Handler::Planner => result,
+        Handler::Unread => unread_window(),
+    }
+}
+
 /// Run `planned` until it is done or needs the user.
 pub fn run(
     planned: &mut PlanTask,
@@ -838,6 +939,11 @@ mod tests {
         clock: Option<u32>,
         /// Remove the first control after the first action.
         remove_first_after_action: bool,
+        /// Clicking the named control shows these, as opening a menu does.
+        menu: Option<(&'static str, &'static [(Role, &'static str)])>,
+        /// The first reads show no controls at this quality, as a browser's lazily built
+        /// tree does.
+        cold: Vec<TreeQuality>,
         /// Text a control already holds, by identity; every other control is empty.
         texts: Vec<(i32, String)>,
     }
@@ -858,6 +964,8 @@ mod tests {
                 silent: false,
                 clock: None,
                 remove_first_after_action: false,
+                menu: None,
+                cold: Vec::new(),
                 texts: Vec::new(),
             }
         }
@@ -873,6 +981,13 @@ mod tests {
     impl UiReader for Window {
         fn snapshot(&mut self) -> Snapshot {
             self.version += 1;
+            if !self.cold.is_empty() {
+                return Snapshot {
+                    version: self.version,
+                    quality: self.cold.remove(0),
+                    elements: Vec::new(),
+                };
+            }
             if let Some(tick) = &mut self.clock {
                 *tick += 1;
                 let label = format!("12:{tick:02}");
@@ -938,6 +1053,19 @@ mod tests {
             self.log.borrow_mut().push(format!("{verb} {name}"));
             if std::mem::take(&mut self.remove_first_after_action) {
                 self.controls.remove(0);
+            }
+            if action.operation == Operation::Invoke
+                && let Some((opener, items)) = self.menu.filter(|(opener, _)| *opener == name)
+            {
+                let base = 9000 + self.controls.len() as i32;
+                self.controls.extend(
+                    items
+                        .iter()
+                        .enumerate()
+                        .map(|(index, (role, item))| (base + index as i32, *role, (*item).into())),
+                );
+                self.menu = None;
+                let _ = opener;
             }
             let expected = UiEvent {
                 source: action.target,
@@ -1123,6 +1251,254 @@ mod tests {
             .fold(ScriptedModel::new(&trace()), |model, lines| {
                 model.lines(lines)
             })
+    }
+
+    const NOTEPAD: &[(Role, &str)] = &[
+        (Role::Edit, "Text Editor"),
+        (Role::Other, "File"),
+        (Role::Other, "Edit"),
+        (Role::Other, "Format"),
+        (Role::Other, "View"),
+        (Role::Other, "Help"),
+    ];
+
+    /// The tray's path for a new instruction: the planner gets the whole sentence when
+    /// the grammar cannot carry every clause, and the grammar runs it otherwise.
+    fn tray_instruction(rig: &mut Rig, text: &str, model: &mut dyn Model) -> StepResult {
+        match route(rig.desk.scope(), text, None, &mut || {}) {
+            Handler::Planner => return rig.run(&mut task(text), model, true, usize::MAX).result,
+            Handler::Unread => return unread_window(),
+            Handler::Grammar => {}
+        }
+        let shown = Cell::new(0);
+        let mut presenter = Recorder {
+            previews: &mut rig.previews,
+            shown: &shown,
+            stop_after: usize::MAX,
+            focus: None,
+        };
+        run_in_grammar(
+            rig.desk.scope(),
+            &mut presenter,
+            text,
+            false,
+            None,
+            Duration::from_millis(50),
+            &mut || {},
+        )
+    }
+
+    fn notepad_rig() -> Rig {
+        let mut rig = Rig::new();
+        let mut window = Window::new("Untitled - Notepad", NOTEPAD, &rig.log);
+        window.menu = Some((
+            "Format",
+            &[(Role::Other, "Word Wrap"), (Role::Other, "Font...")],
+        ));
+        rig.desk.windows[1] = window;
+        rig.desk.current = 1;
+        rig
+    }
+
+    #[test]
+    fn a_chain_the_grammar_cannot_finish_goes_to_the_planner_before_anything_types() {
+        let mut rig = notepad_rig();
+        let text = "type Hello from Howl, then click Word Wrap";
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"The note says Hello from Howl"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":1,"text":"Hello from Howl"}"#,
+                r#"{"step":2,"goal":"The Format menu is open"}"#,
+                r#"{"act":2,"step":2,"do":"click","control":4}"#,
+            ],
+            &[
+                r#"{"step":3,"goal":"Word Wrap is on"}"#,
+                r#"{"act":3,"step":3,"do":"click","control":7}"#,
+                r#"{"done":"Typed the text and turned on Word Wrap."}"#,
+            ],
+        ]);
+        let result = tray_instruction(&mut rig, text, &mut model);
+
+        assert_eq!(model.prompts.len(), 2, "the planner wrote the plan");
+        assert!(model.prompts[0].user.contains(text));
+        assert_eq!(
+            rig.actions(),
+            [
+                "type \"Hello from Howl\" into Text Editor",
+                "click Format",
+                "click Word Wrap",
+            ]
+        );
+        assert!(model.prompts[1].user.contains("7|other|Word Wrap||yes"));
+        assert!(
+            rig.questions.is_empty(),
+            "opening the Format menu and turning on Word Wrap ask nothing"
+        );
+        assert_eq!(
+            result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+        assert_eq!(
+            result.message,
+            "Done: Typed the text and turned on Word Wrap."
+        );
+    }
+
+    #[test]
+    fn the_route_waits_for_a_readable_tree_before_anything_acts() {
+        let text = "type Hello from Howl, then click Word Wrap";
+        for cold in [
+            vec![TreeQuality::Unavailable],
+            vec![TreeQuality::Unavailable, TreeQuality::Unavailable],
+            vec![TreeQuality::Partial],
+        ] {
+            let mut rig = notepad_rig();
+            rig.desk.windows[1].cold = cold.clone();
+            let mut waits = 0;
+            let routed = route(rig.desk.scope(), text, None, &mut || waits += 1);
+            assert_eq!(routed, Handler::Planner, "{cold:?}");
+            assert_eq!(waits, cold.len(), "{cold:?}");
+            assert!(rig.actions().is_empty(), "{cold:?}");
+        }
+        for cold in [vec![TreeQuality::Unavailable], vec![TreeQuality::Partial]] {
+            let mut rig = notepad_rig();
+            rig.desk.windows[1].cold = cold.clone();
+            let routed = route(
+                rig.desk.scope(),
+                "type Hello from Howl into Text Editor, then click View",
+                None,
+                &mut || {},
+            );
+            assert_eq!(routed, Handler::Grammar, "{cold:?}");
+        }
+    }
+
+    #[test]
+    fn a_chain_on_a_tree_unread_through_every_route_read_runs_nothing() {
+        for text in [
+            "type Hello from Howl, then click Word Wrap",
+            "type Hello from Howl into Text Editor, then click View",
+        ] {
+            let mut rig = notepad_rig();
+            rig.desk.windows[1].cold = vec![TreeQuality::Unavailable; ROUTE_READS];
+            let mut model = model(&[]);
+            let result = tray_instruction(&mut rig, text, &mut model);
+            assert_eq!(result.outcome, StepOutcome::Blocked, "{text}");
+            assert!(!result.executed_any, "{text}");
+            assert!(rig.actions().is_empty(), "{text}");
+            assert!(model.prompts.is_empty(), "{text}");
+            assert!(
+                rig.desk.windows[1].cold.is_empty(),
+                "the next read is readable"
+            );
+        }
+        let mut rig = notepad_rig();
+        rig.desk.windows[1].cold = vec![TreeQuality::Unavailable; ROUTE_READS];
+        let result = tray_instruction(&mut rig, "click View", &mut model(&[]));
+        assert_eq!(
+            rig.actions(),
+            ["click View"],
+            "a single clause is the grammar's"
+        );
+        assert_eq!(
+            result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+    }
+
+    #[test]
+    fn a_chain_in_a_window_that_could_not_be_reached_runs_nothing() {
+        let text = "type Hello from Howl, then click Word Wrap";
+        assert_eq!(route_unreached(text, None), Handler::Unread);
+        let mut rig = notepad_rig();
+        let mut model = model(&[]);
+        let result = match route_unreached(text, None) {
+            Handler::Unread => unread_window(),
+            _ => tray_instruction(&mut rig, text, &mut model),
+        };
+        assert_eq!(result.outcome, StepOutcome::Blocked);
+        assert!(
+            rig.actions().is_empty(),
+            "the next attach would have run clause 1"
+        );
+        assert!(model.prompts.is_empty());
+        assert_eq!(route_unreached("click View", None), Handler::Grammar);
+        let result = tray_instruction(&mut rig, "click View", &mut model);
+        assert_eq!(rig.actions(), ["click View"]);
+        assert_eq!(
+            result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+    }
+
+    #[test]
+    fn the_lazy_retry_routes_again_before_it_runs_anything() {
+        let retry = |text: &str, unread: usize| {
+            let mut rig = notepad_rig();
+            rig.desk.windows[1].cold = vec![TreeQuality::Unavailable; unread];
+            let shown = Cell::new(0);
+            let mut presenter = Recorder {
+                previews: &mut rig.previews,
+                shown: &shown,
+                stop_after: usize::MAX,
+                focus: None,
+            };
+            let result = run_in_grammar(
+                rig.desk.scope(),
+                &mut presenter,
+                text,
+                false,
+                None,
+                Duration::from_millis(50),
+                &mut || {},
+            );
+            (result, rig.actions())
+        };
+        let short = "type Hello from Howl, then click Word Wrap";
+        let (result, actions) = retry(short, 1);
+        assert!(actions.is_empty());
+        assert!(takes_over(short, &result, None, false), "{result:?}");
+        let (result, actions) = retry(short, 1 + ROUTE_READS);
+        assert!(actions.is_empty());
+        assert_eq!(result.outcome, StepOutcome::Blocked);
+        let (result, actions) = retry("type Hello from Howl into Text Editor, then click View", 1);
+        assert_eq!(
+            actions,
+            ["type \"Hello from Howl\" into Text Editor", "click View"]
+        );
+        assert_eq!(
+            result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+    }
+
+    #[test]
+    fn a_chain_the_grammar_can_finish_runs_without_a_model() {
+        let mut rig = notepad_rig();
+        assert_eq!(
+            route(
+                rig.desk.scope(),
+                "type Hello from Howl, then open the Format menu and choose Font",
+                None,
+                &mut || {}
+            ),
+            Handler::Grammar
+        );
+        let mut model = model(&[]);
+        let result = tray_instruction(
+            &mut rig,
+            "type Hello from Howl into Text Editor, then click View",
+            &mut model,
+        );
+        assert!(model.prompts.is_empty());
+        assert_eq!(
+            rig.actions(),
+            ["type \"Hello from Howl\" into Text Editor", "click View"]
+        );
+        assert_eq!(
+            result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
     }
 
     #[test]
@@ -1921,8 +2297,10 @@ mod tray {
 
     impl Tasks {
         /// Run a typed or spoken instruction. The fixed grammar runs it first, so a
-        /// single command always runs as itself. When the grammar finds nothing to do
-        /// and nothing ran, the planner takes over: `answer` continues the task whose
+        /// single command always runs as itself, unless it chains clauses the grammar
+        /// cannot all carry out: then the planner gets the whole sentence before
+        /// anything acts. When the grammar finds nothing to do and nothing ran, the
+        /// planner takes over: `answer` continues the task whose
         /// question the user is answering in this window; otherwise a new task starts.
         /// Returns the window the request ended in, its result, and whether the model
         /// asked a question.
@@ -1940,6 +2318,15 @@ mod tray {
         ) -> (TargetWindow, StepResult, bool) {
             self.planned = false;
             let waiting = self.asked.take(target.hwnd, answer, Instant::now());
+            if waiting.is_none() {
+                match live::route(target, text, pending) {
+                    Handler::Planner => {
+                        return self.plan(target, task(text), None, presenter, ask, stopped);
+                    }
+                    Handler::Unread => return (target.clone(), unread_window(), false),
+                    Handler::Grammar => {}
+                }
+            }
             let (window, result) = live::run_on_window(target, text, spoken, pending, presenter);
             if !takes_over(text, &result, pending, stopped()) {
                 return (window, result, false);

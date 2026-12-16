@@ -85,7 +85,7 @@ pub struct Action {
 
 pub(crate) const MODIFIERS: [&str; 4] = ["ctrl", "alt", "shift", "win"];
 
-const NAMED_KEYS: [&str; 15] = [
+pub(crate) const NAMED_KEYS: [&str; 15] = [
     "enter",
     "tab",
     "esc",
