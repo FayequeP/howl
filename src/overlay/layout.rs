@@ -157,7 +157,7 @@ pub(super) fn companion(
         return Some(placed);
     }
     let head = |left: i32, top: i32| (left + (bounds.width() - metrics.wolf) / 2, top);
-    [metrics.gap, metrics.outline_reach()]
+    [metrics.gap, metrics.outline_reach(), 0]
         .into_iter()
         .flat_map(|spacing| {
             let keep_off = target.grown(spacing);
@@ -175,11 +175,13 @@ pub(super) fn companion(
         .or(Some(placed))
 }
 
-/// The outline around `target`, clipped to the desktop and kept on screen at
-/// its edges, and with `pointer` the target cursor pointing at its centre.
+/// The outline around `target`, clipped to the desktop and kept on its
+/// monitor's `screen` at its edges, and with `pointer` the target cursor
+/// pointing at its centre.
 pub(super) fn marker(
     target: TargetRect,
     desktop: TargetRect,
+    screen: TargetRect,
     pointer: bool,
     metrics: &Metrics,
 ) -> Option<Marker> {
@@ -196,10 +198,10 @@ pub(super) fn marker(
     });
     let reach = metrics.outline_reach();
     let inside = TargetRect {
-        left: target.left.max(desktop.left + reach),
-        top: target.top.max(desktop.top + reach),
-        right: target.right.min(desktop.right - reach),
-        bottom: target.bottom.min(desktop.bottom - reach),
+        left: target.left.max(screen.left + reach),
+        top: target.top.max(screen.top + reach),
+        right: target.right.min(screen.right - reach),
+        bottom: target.bottom.min(screen.bottom - reach),
     };
     let outline = if inside.width() > 0 && inside.height() > 0 {
         inside
@@ -331,6 +333,19 @@ mod tests {
     }
 
     #[test]
+    fn a_target_too_big_for_any_margin_still_gets_a_spot_off_it_when_one_fits() {
+        for (dpi, work, pill, target) in [
+            (96, rect(0, 0, 800, 600), PILL, rect(0, 0, 800, 512)),
+            (144, rect(0, 0, 1200, 900), (150, 43), rect(0, 0, 1200, 766)),
+        ] {
+            let metrics = Metrics::at_dpi(dpi);
+            let placed = companion(work, Some(target), None, pill, &metrics).unwrap();
+            assert_eq!(placed.bounds().intersection(target), None, "{dpi} DPI");
+            assert_placed(&placed, work, &metrics);
+        }
+    }
+
+    #[test]
     fn a_target_elsewhere_leaves_the_companion_at_the_top() {
         assert_eq!(
             place(Some(rect(400, 600, 520, 640)), None),
@@ -396,15 +411,15 @@ mod tests {
         let metrics = Metrics::at_dpi(96);
         let desktop = rect(0, 0, 800, 600);
         let target = rect(400, 380, 520, 420);
-        let marked = marker(target, desktop, true, &metrics).unwrap();
+        let marked = marker(target, desktop, desktop, true, &metrics).unwrap();
         assert_eq!(marked.cursor, Some(rect(458, 398, 490, 430)));
         assert_eq!(marked.window, rect(397, 377, 523, 430));
-        let plain = marker(target, desktop, false, &metrics).unwrap();
+        let plain = marker(target, desktop, desktop, false, &metrics).unwrap();
         assert_eq!(
             (plain.cursor, plain.window),
             (None, rect(397, 377, 523, 423))
         );
-        let clipped = marker(rect(-10, -10, 30, 20), desktop, false, &metrics).unwrap();
+        let clipped = marker(rect(-10, -10, 30, 20), desktop, desktop, false, &metrics).unwrap();
         assert_eq!(clipped.target, rect(0, 0, 30, 20));
         assert_eq!(
             clipped.outline,
@@ -414,8 +429,19 @@ mod tests {
         assert_eq!(clipped.window, rect(0, 0, 33, 23));
         assert_eq!(plain.outline, target);
         assert_eq!(
-            marker(rect(900, 10, 930, 20), desktop, false, &metrics),
+            marker(rect(900, 10, 930, 20), desktop, desktop, false, &metrics),
             None
         );
+    }
+
+    #[test]
+    fn a_target_at_its_monitors_edge_keeps_its_outline_on_that_monitor() {
+        let metrics = Metrics::at_dpi(96);
+        let desktop = rect(0, 0, 3520, 1080);
+        let screen = rect(1920, 180, 3520, 1080);
+        let close = rect(3474, 180, 3520, 210);
+        let marked = marker(close, desktop, screen, false, &metrics).unwrap();
+        assert!(marked.window.top >= screen.top, "{:?}", marked.window);
+        assert!(marked.window.right <= screen.right, "{:?}", marked.window);
     }
 }

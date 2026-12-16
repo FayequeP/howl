@@ -352,7 +352,7 @@ mod tests {
     fn draws_a_thin_haloed_rounded_outline_outside_the_target_and_the_cursor() {
         for dpi in [96, 144] {
             let metrics = Metrics::at_dpi(dpi);
-            let marked = marker(TARGET, DESKTOP, true, &metrics).unwrap();
+            let marked = marker(TARGET, DESKTOP, DESKTOP, true, &metrics).unwrap();
             let side = metrics.cursor as usize;
             let cursor = vec![opaque(0x654321); side * side];
             let canvas = paint_marker(&marked, &metrics, ACCENT, 1.0, Some(&cursor));
@@ -392,7 +392,7 @@ mod tests {
                     bottom: 30,
                 },
             ] {
-                let marked = marker(target, DESKTOP, false, &metrics).unwrap();
+                let marked = marker(target, DESKTOP, DESKTOP, false, &metrics).unwrap();
                 let canvas = paint_marker(&marked, &metrics, ACCENT, 1.0, None);
                 let on_screen = |x: i32, y: i32| {
                     let (sx, sy) = (x + marked.window.left, y + marked.window.top);
@@ -445,7 +445,7 @@ mod tests {
         assert_eq!(at(5_000), 0.0);
         assert_eq!(outline_opacity(false, Duration::from_secs(60)), 1.0);
         let metrics = Metrics::at_dpi(96);
-        let marked = marker(TARGET, DESKTOP, false, &metrics).unwrap();
+        let marked = marker(TARGET, DESKTOP, DESKTOP, false, &metrics).unwrap();
         let faded = paint_marker(&marked, &metrics, ACCENT, 0.0, None);
         assert!(faded.pixels.iter().all(|&pixel| pixel == 0));
     }

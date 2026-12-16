@@ -26,7 +26,9 @@ use windows::{
                 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
                 SetThreadDpiAwarenessContext,
             },
-            Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture},
+            Input::KeyboardAndMouse::{
+                GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, VK_LBUTTON, VK_RBUTTON,
+            },
             WindowsAndMessaging::*,
         },
     },
@@ -93,6 +95,7 @@ struct Windows {
 struct Scene {
     hint: DisplayHint,
     desktop: TargetRect,
+    screen: TargetRect,
     work: TargetRect,
     monitor: String,
     metrics: Metrics,
@@ -247,7 +250,11 @@ unsafe fn message_loop(hwnd: HWND, pending: &Mutex<Option<Update>>) {
                     }
                     let _ = KillTimer(Some(hwnd), FADE_TIMER);
                     let expiry = update.expiry_ms();
-                    let fades = with_state(|state| state.update(update));
+                    let held = primary_button_held();
+                    let fades = with_state(|state| state.update(update, held));
+                    if !held {
+                        let _ = ReleaseCapture();
+                    }
                     if fades && SetTimer(Some(hwnd), FADE_TIMER, FADE_TICK_MS, None) != 0 {
                         with_state(|state| {
                             if let Some(scene) = &mut state.scene {
@@ -279,7 +286,7 @@ unsafe fn message_loop(hwnd: HWND, pending: &Mutex<Option<Update>>) {
                         let _ = KillTimer(Some(hwnd), id);
                         let _ = KillTimer(Some(hwnd), FADE_TIMER);
                         active_timer = None;
-                        with_state(|state| state.update(Update::Hide));
+                        with_state(|state| state.update(Update::Hide, primary_button_held()));
                         let _ = ReleaseCapture();
                     } else {
                         SetTimer(Some(hwnd), id, delay, None);
@@ -304,8 +311,13 @@ fn with_state<T: Default>(f: impl FnOnce(&mut State) -> T) -> T {
 }
 
 impl State {
-    /// Shows or hides the hint. Returns whether its outline should fade.
-    fn update(&mut self, update: Update) -> bool {
+    /// Shows or hides the hint. Returns whether its outline should fade. An
+    /// update while the primary button is up, not `held`, first ends a drag
+    /// whose release the head never saw.
+    fn update(&mut self, update: Update, held: bool) -> bool {
+        if !held {
+            self.end_drag();
+        }
         let Some(windows) = &self.windows else {
             return false;
         };
@@ -542,6 +554,18 @@ unsafe fn hide(windows: &Windows) {
     }
 }
 
+/// Whether the primary mouse button is down right now.
+fn primary_button_held() -> bool {
+    unsafe {
+        let button = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+            VK_RBUTTON
+        } else {
+            VK_LBUTTON
+        };
+        GetAsyncKeyState(i32::from(button.0)) < 0
+    }
+}
+
 /// Lays the hint out on the monitor of its target, or the primary monitor:
 /// the companion at the user's spot for that monitor (`spot`), else the top
 /// centre of the work area, nudged off the target unless the user is dragging it.
@@ -577,6 +601,13 @@ unsafe fn prepare(
         if !GetMonitorInfoW(monitor, (&raw mut info).cast()).as_bool() {
             return None;
         }
+        let rect = info.monitorInfo.rcMonitor;
+        let screen = TargetRect {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+        };
         let rect = info.monitorInfo.rcWork;
         let work = TargetRect {
             left: rect.left,
@@ -612,6 +643,7 @@ unsafe fn prepare(
         Some(Scene {
             hint,
             desktop,
+            screen,
             work,
             monitor: monitor_name,
             metrics,
@@ -686,7 +718,7 @@ unsafe fn present_marker(windows: &Windows, scene: &Scene, opacity: f32) -> Opti
         let marked = hint
             .target
             .filter(|_| opacity > 0.0)
-            .and_then(|target| marker(target, scene.desktop, pointing, metrics));
+            .and_then(|target| marker(target, scene.desktop, scene.screen, pointing, metrics));
         let Some(marked) = marked else {
             let _ = ShowWindow(windows.marker, SW_HIDE);
             return Some(());
@@ -1072,6 +1104,7 @@ mod tests {
                 target: Some(target),
             },
             desktop: work,
+            screen: work,
             work,
             monitor: "DISPLAY1".into(),
             metrics,
@@ -1138,6 +1171,31 @@ mod tests {
             !state.drag_to(POINT { x: 10, y: 10 }, true),
             "no drag to follow"
         );
+    }
+
+    #[test]
+    fn a_hint_after_a_missed_release_ends_the_drag_and_nudges_off_the_target() {
+        let (mut state, target) = dragging_state();
+        let start = state
+            .scene
+            .as_ref()
+            .unwrap()
+            .companion
+            .anchor(&Metrics::at_dpi(96));
+        state.start_drag(POINT {
+            x: start.0,
+            y: start.1,
+        });
+        state.drag_to(POINT { x: 374, y: 300 }, true);
+        let hint = DisplayHint {
+            kind: HintKind::ConfirmationRequired,
+            wolf: WolfState::Asking,
+            text: "Confirm in the dialog".into(),
+            target: Some(target),
+        };
+        state.update(Update::Show(hint), false);
+        assert!(state.drag.is_none());
+        assert!(!covers(&state, target));
     }
 
     #[test]
