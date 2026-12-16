@@ -1260,6 +1260,50 @@ fn speech_vocabulary_includes_gesture_words() {
 }
 
 #[test]
+fn open_a_menu_and_choose_is_one_menu_choice() {
+    let file = MenuSource::Opener(reference(0));
+    for command in [
+        "open the File menu and choose Save as",
+        "open the File menu and select Save as",
+        "open the File menu then choose Save as",
+    ] {
+        assert_eq!(
+            gesture(command),
+            (
+                Gesture::Choose {
+                    menu: file,
+                    item: "Save as".into(),
+                },
+                Impact::Routine
+            ),
+            "{command}"
+        );
+    }
+    assert_eq!(
+        gesture("open the File menu and choose Delete"),
+        (
+            Gesture::Choose {
+                menu: file,
+                item: "Delete".into(),
+            },
+            Impact::Delete
+        )
+    );
+    let editor = editor();
+    assert_eq!(
+        clauses(
+            "type notes into Notes, then open the File menu and choose Save as",
+            &editor
+        )
+        .collect::<Vec<_>>(),
+        [
+            "type notes into Notes",
+            "open the File menu and choose Save as"
+        ]
+    );
+}
+
+#[test]
 fn right_click_and_choose_stays_one_clause() {
     let editor = editor();
     assert_eq!(
