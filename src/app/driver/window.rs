@@ -233,6 +233,10 @@ impl UiReader for WindowScope {
     fn bounds(&mut self, element: ElementRef) -> Option<Bounds> {
         self.reader.bounds(element)
     }
+
+    fn identity(&mut self, element: ElementRef) -> Option<Vec<i32>> {
+        self.reader.runtime_id(element)
+    }
 }
 
 impl UiEvents for WindowScope {
@@ -270,6 +274,10 @@ impl Scope for WindowScope {
         let followed = Self::attach(dialog, title.clone()).ok()?;
         *self = followed;
         Some(title)
+    }
+
+    fn gestures(&mut self) -> Option<&mut dyn crate::actions::gesture::GestureExecutor> {
+        Some(&mut self.actions)
     }
 }
 

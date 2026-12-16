@@ -80,6 +80,13 @@ pub trait UiReader {
     fn value(&mut self, _element: ElementRef) -> Option<String> {
         None
     }
+
+    /// What names this control and no other while it exists, such as UI Automation's
+    /// runtime id, for an element of the latest snapshot. `None` when the reader has no
+    /// such identity or cannot read it.
+    fn identity(&mut self, _element: ElementRef) -> Option<Vec<i32>> {
+        None
+    }
 }
 
 pub trait UiEvents {

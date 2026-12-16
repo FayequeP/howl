@@ -2,6 +2,7 @@
 
 use std::{
     cell::RefCell,
+    sync::atomic::{AtomicUsize, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -62,6 +63,33 @@ const PAUSE_SLICE: Duration = Duration::from_millis(10);
 const RELEASE_ATTEMPTS: usize = 5;
 const RELEASE_RETRY: Duration = Duration::from_millis(10);
 
+/// How many input sequences are being played right now, on any thread.
+static PLAYING: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether input steps are being played. While they are, the player owns every key and
+/// button it pressed and releases them itself, cancelling first when it ends early (a
+/// drag sends Escape and returns to its start). Other code that releases held input on
+/// a stop or pause must leave them alone, or the button comes up wherever the pointer
+/// is and drops there.
+pub fn playing() -> bool {
+    PLAYING.load(Ordering::SeqCst) > 0
+}
+
+struct Playing;
+
+impl Playing {
+    fn start() -> Self {
+        PLAYING.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for Playing {
+    fn drop(&mut self) {
+        PLAYING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 thread_local! {
     /// Releases the system refused, retried before the next input on this thread. An
     /// executor sends all its input from the one thread its UI Automation objects live on.
@@ -98,6 +126,7 @@ pub fn play_cancellable(
     stop: &dyn Fn() -> bool,
     deadline: Instant,
 ) -> Result<(), PlayError> {
+    let _playing = Playing::start();
     if !release_unreleased(sink) {
         return Err(PlayError::StillHeld);
     }
@@ -626,6 +655,40 @@ mod tests {
             sink.sent,
             [InputStep::Release(Held::Mouse(Button::Left))],
             "the kept release went out and nothing else"
+        );
+    }
+
+    /// Records whether input was marked as being played when each step went out.
+    struct Owned(Vec<bool>);
+
+    impl InputSink for Owned {
+        fn send(&mut self, _step: InputStep) -> bool {
+            self.0.push(playing());
+            true
+        }
+    }
+
+    #[test]
+    fn input_is_marked_as_owned_while_it_is_played_and_released() {
+        let mut sink = Owned(Vec::new());
+        let stop = Cell::new(false);
+        let result = play_cancellable(
+            &mut sink,
+            &drag_steps((0, 0), (90, 0)),
+            &drag_cancel((0, 0)),
+            &|| true,
+            &|| {
+                let stopping = stop.get();
+                stop.set(true);
+                stopping
+            },
+            later(),
+        );
+        assert_eq!(result, Err(PlayError::Stopped));
+        assert!(!sink.0.is_empty());
+        assert!(
+            sink.0.iter().all(|&owned| owned),
+            "the cancel and the release went out while the player still owned them"
         );
     }
 

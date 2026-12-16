@@ -44,7 +44,7 @@ pub(super) enum Job {
     /// Run a typed instruction.
     Typed(String),
     /// Run the one action the user has just approved.
-    Approved(ConfirmationDetail),
+    Approved(Box<ConfirmationDetail>),
     /// Replay the saved task with this name.
     Replay(String),
 }
@@ -221,6 +221,14 @@ impl Presenter for LivePresenter<'_> {
 
     fn step_done(&mut self, clause: &str, report: &zipline::core::contract::Report) {
         self.guarded().step_done(clause, report);
+    }
+
+    fn stopped(&self) -> bool {
+        (self.stopped)()
+    }
+
+    fn paused(&self) -> bool {
+        self.controls.pause.is_paused()
     }
 }
 
