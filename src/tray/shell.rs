@@ -1,8 +1,7 @@
 use crate::guide::{self, GuideFollowUp, Guided};
-use std::{fs, io, path::Path, time::Duration};
+use std::time::Duration;
 use zipline::{
     actions::contract::{Operation, Route},
-    brain::contract::BrainMode,
     commands::{
         clarifying_question,
         contract::{CommandResolver, Resolution},
@@ -19,66 +18,6 @@ use zipline::{
     uia::contract::{Bounds, Snapshot},
     verification::{EventVerifier, contract::Verification},
 };
-
-pub const MODES: [BrainMode; 3] = [
-    BrainMode::Disabled,
-    BrainMode::LocalCpu,
-    BrainMode::RemoteOptIn,
-];
-
-fn mode_key(mode: BrainMode) -> &'static str {
-    match mode {
-        BrainMode::Disabled => "disabled",
-        BrainMode::LocalCpu => "local-cpu",
-        BrainMode::RemoteOptIn => "remote-opt-in",
-    }
-}
-
-pub fn mode_label(mode: BrainMode) -> &'static str {
-    match mode {
-        BrainMode::Disabled => "Off (rules only)",
-        BrainMode::LocalCpu => "Local CPU (not installed)",
-        BrainMode::RemoteOptIn => "Remote (not connected)",
-    }
-}
-
-pub fn preference_on_open(
-    already_open: bool,
-    path: Option<&Path>,
-) -> Option<(BrainMode, &'static str)> {
-    if already_open {
-        return None;
-    }
-    Some(match path.map(load_preference) {
-        Some(Ok(mode)) => (mode, ""),
-        Some(Err(_)) => (BrainMode::Disabled, "Could not read preference. Using Off."),
-        None => (BrainMode::Disabled, "Local settings folder unavailable."),
-    })
-}
-
-fn load_preference(path: &Path) -> io::Result<BrainMode> {
-    let value = match fs::read_to_string(path) {
-        Ok(value) => value,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BrainMode::Disabled),
-        Err(error) => return Err(error),
-    };
-    MODES
-        .into_iter()
-        .find(|&mode| value.trim() == mode_key(mode))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unknown provider preference"))
-}
-
-pub fn save_preference(path: &Path, mode: BrainMode) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
-    let result = fs::write(&temporary, mode_key(mode)).and_then(|()| fs::rename(&temporary, path));
-    if result.is_err() {
-        let _ = fs::remove_file(temporary);
-    }
-    result
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingClarification {
@@ -677,7 +616,6 @@ fn verified_summary(target: &str, operation: &Operation) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
     use std::{cell::RefCell, rc::Rc};
     use zipline::{
         actions::{
@@ -1302,30 +1240,6 @@ mod tests {
             "{}",
             resumed.message
         );
-    }
-
-    #[test]
-    fn saves_and_replaces_preferences_and_rejects_bad_data() {
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let directory =
-            std::env::temp_dir().join(format!("zipline-{}-{unique}", std::process::id()));
-        let path = directory.join("provider");
-        assert_eq!(load_preference(&path).unwrap(), BrainMode::Disabled);
-        for mode in MODES {
-            save_preference(&path, mode).unwrap();
-            assert_eq!(load_preference(&path).unwrap(), mode);
-            assert_eq!(preference_on_open(true, Some(&path)), None);
-            assert_eq!(preference_on_open(false, Some(&path)), Some((mode, "")));
-        }
-        fs::write(&path, "unrecognized").unwrap();
-        assert_eq!(
-            load_preference(&path).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
-        fs::remove_dir_all(directory).unwrap();
     }
 
     /// A window whose "Clean up" button opens a standard delete-confirmation dialog. It

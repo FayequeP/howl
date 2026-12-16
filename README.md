@@ -168,9 +168,9 @@ Omit the field name only when there is one editable element.
 
 Use **Open Zipline** from the notification area icon (check the hidden icons
 menu if needed) to open the voice controls, or **Quit Zipline** to exit.
-**Provider settings** saves a word in `%LOCALAPPDATA%\Zipline\provider` that
-nothing reads: no provider is connected to the tray and the setting sends no
-data anywhere.
+**Models...** in the tray menu or the command box chooses the model for
+multi-step tasks. Models are off until you turn one on there, and nothing
+leaves the PC unless you switch on a cloud model.
 
 ## Voice CLI
 
