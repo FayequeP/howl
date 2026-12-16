@@ -26,7 +26,7 @@ use windows::{
                 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
                 SetThreadDpiAwarenessContext,
             },
-            Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
+            Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture},
             WindowsAndMessaging::*,
         },
     },
@@ -36,7 +36,7 @@ use windows::{
 use super::{
     companion::{cursor, premultiplied},
     contract::{Hint, HintKind, Overlay, TargetRect, WolfState},
-    label::{INK, Metrics, dot_color, fit_lines},
+    label::{INK, Metrics, dot_color, ended, fit_lines},
     layout::{Companion, companion, companion_at, marker},
     paint::{
         Canvas, GLASS_SURFACE, PLAIN_SURFACE, outline_opacity, paint_marker, paint_pill, text_boxes,
@@ -51,6 +51,8 @@ const RESULT_EXPIRY_MS: u32 = 3500;
 const FADE_TICK_MS: u32 = 30;
 /// The fade timer's id; result expiry timers count up from 1.
 const FADE_TIMER: usize = usize::MAX;
+/// The `WM_MOUSEMOVE` key-state flag for a held left button.
+const MK_LBUTTON: usize = 0x0001;
 const CLASS: PCWSTR = w!("HowlPCActionHint");
 const PASSIVE_CLASS: PCWSTR = w!("HowlPCHintPart");
 const HEAD_CLASS: PCWSTR = w!("HowlPCCompanionHead");
@@ -290,7 +292,7 @@ unsafe fn message_loop(hwnd: HWND, pending: &Mutex<Option<Update>>) {
     }
 }
 
-/// Runs \`f\` on the overlay thread's state. Window messages sent back while it
+/// Runs `f` on the overlay thread's state. Window messages sent back while it
 /// runs never need the state, so it is never borrowed twice.
 fn with_state<T: Default>(f: impl FnOnce(&mut State) -> T) -> T {
     STATE.with(|state| {
@@ -324,7 +326,7 @@ impl State {
                 }
                 self.scene = scene.filter(|_| shown);
                 self.scene.as_ref().is_some_and(|scene| {
-                    scene.hint.kind == HintKind::Result && scene.hint.target.is_some()
+                    ended(scene.hint.kind, scene.hint.wolf) && scene.hint.target.is_some()
                 })
             }
             Update::Hide => {
@@ -342,7 +344,7 @@ impl State {
             return false;
         };
         let opacity = scene.fade.map_or(0.0, |start| {
-            outline_opacity(scene.hint.kind, start.elapsed())
+            outline_opacity(ended(scene.hint.kind, scene.hint.wolf), start.elapsed())
         });
         unsafe { present_marker(windows, scene, opacity) };
         opacity > 0.0
@@ -352,34 +354,68 @@ impl State {
         let Some(scene) = &self.scene else {
             return false;
         };
-        let bounds = scene.companion.bounds();
         self.drag = Some(Drag {
             grab,
-            origin: (bounds.left, bounds.top),
+            origin: scene.companion.anchor(&scene.metrics),
         });
         true
     }
 
-    /// Moves the companion with the pointer and remembers the spot for this monitor.
-    fn drag_to(&mut self, at: POINT) {
-        let (Some(windows), Some(scene), Some(drag)) = (&self.windows, &mut self.scene, &self.drag)
-        else {
-            return;
+    /// Moves the companion with the pointer while the left button is `held`,
+    /// and remembers where the head is for this monitor. A move without the
+    /// button, after a release the head never saw, ends the drag. Returns
+    /// whether a drag is still going on.
+    fn drag_to(&mut self, at: POINT, held: bool) -> bool {
+        if !held {
+            self.end_drag();
+            return false;
+        }
+        let (Some(scene), Some(drag)) = (&mut self.scene, &self.drag) else {
+            return false;
         };
         let origin = (
             drag.origin.0 + at.x - drag.grab.x,
             drag.origin.1 + at.y - drag.grab.y,
         );
-        let Some(moved) = companion_at(scene.work, Some(origin), scene.pill, &scene.metrics) else {
+        if let Some(moved) = companion_at(scene.work, Some(origin), scene.pill, &scene.metrics) {
+            scene.companion = moved;
+            let (x, y) = moved.anchor(&scene.metrics);
+            self.spots.insert(
+                scene.monitor.clone(),
+                (x - scene.work.left, y - scene.work.top),
+            );
+            if let Some(windows) = &self.windows {
+                unsafe { present_companion(windows, scene) };
+            }
+        }
+        true
+    }
+
+    /// Ends a drag, moving the companion off the target if it was dropped on it.
+    /// The remembered spot stays where the user dropped it.
+    fn end_drag(&mut self) {
+        if self.drag.take().is_none() {
+            return;
+        }
+        let Some(scene) = &mut self.scene else {
             return;
         };
-        scene.companion = moved;
-        let bounds = moved.bounds();
-        self.spots.insert(
-            scene.monitor.clone(),
-            (bounds.left - scene.work.left, bounds.top - scene.work.top),
-        );
-        unsafe { present_companion(windows, scene) };
+        let spot = self
+            .spots
+            .get(&scene.monitor)
+            .map(|&(x, y)| (scene.work.left + x, scene.work.top + y));
+        if let Some(placed) = companion(
+            scene.work,
+            scene.hint.target,
+            spot,
+            scene.pill,
+            &scene.metrics,
+        ) {
+            scene.companion = placed;
+            if let Some(windows) = &self.windows {
+                unsafe { present_companion(windows, scene) };
+            }
+        }
     }
 }
 
@@ -507,7 +543,7 @@ unsafe fn hide(windows: &Windows) {
 }
 
 /// Lays the hint out on the monitor of its target, or the primary monitor:
-/// the companion at the user's spot for that monitor (\`spot\`), else the top
+/// the companion at the user's spot for that monitor (`spot`), else the top
 /// centre of the work area, nudged off the target unless the user is dragging it.
 unsafe fn prepare(
     hint: DisplayHint,
@@ -640,7 +676,7 @@ unsafe fn present_companion(windows: &Windows, scene: &Scene) -> Option<()> {
     }
 }
 
-/// Draws the target outline at \`opacity\` and, while targeting, the cursor;
+/// Draws the target outline at `opacity` and, while targeting, the cursor;
 /// hides them when there is no target or the outline has faded.
 unsafe fn present_marker(windows: &Windows, scene: &Scene, opacity: f32) -> Option<()> {
     unsafe {
@@ -702,7 +738,7 @@ impl LabelDc {
         }
     }
 
-    /// How many pixels \`text\` needs on one line.
+    /// How many pixels `text` needs on one line.
     fn width(&self, text: &str) -> i32 {
         let text: Vec<u16> = text.encode_utf16().collect();
         let mut size = SIZE::default();
@@ -784,7 +820,7 @@ impl LabelDc {
         }
     }
 
-    /// Shows \`canvas\` in layered window \`hwnd\` at \`at\`, topmost and without
+    /// Shows `canvas` in layered window `hwnd` at `at`, topmost and without
     /// activating it.
     unsafe fn push(&self, hwnd: HWND, canvas: &Canvas, at: TargetRect) -> Option<()> {
         unsafe {
@@ -927,11 +963,14 @@ unsafe extern "system" fn head_proc(
             }
             WM_MOUSEMOVE => {
                 let at = pointer();
-                with_state(|state| state.drag_to(at));
+                let held = wparam.0 & MK_LBUTTON != 0;
+                if !with_state(|state| state.drag_to(at, held)) && GetCapture() == hwnd {
+                    let _ = ReleaseCapture();
+                }
                 LRESULT(0)
             }
             WM_LBUTTONUP | WM_CAPTURECHANGED => {
-                with_state(|state| state.drag = None);
+                with_state(State::end_drag);
                 if message == WM_LBUTTONUP {
                     let _ = ReleaseCapture();
                 }
@@ -1005,6 +1044,99 @@ mod tests {
         assert!(
             coverage[..100].iter().all(|&c| c == 0),
             "nothing above the line"
+        );
+    }
+
+    /// A Listening hint with the companion where it starts, and a target under
+    /// the work area's middle.
+    fn dragging_state() -> (State, TargetRect) {
+        let metrics = Metrics::at_dpi(96);
+        let work = TargetRect {
+            left: 0,
+            top: 0,
+            right: 800,
+            bottom: 600,
+        };
+        let target = TargetRect {
+            left: 330,
+            top: 290,
+            right: 460,
+            bottom: 390,
+        };
+        let pill = (100, 28);
+        let scene = Scene {
+            hint: DisplayHint {
+                kind: HintKind::ConfirmationRequired,
+                wolf: WolfState::Asking,
+                text: "Confirm in the dialog".into(),
+                target: Some(target),
+            },
+            desktop: work,
+            work,
+            monitor: "DISPLAY1".into(),
+            metrics,
+            lines: vec![],
+            pill,
+            companion: companion(work, Some(target), None, pill, &metrics).unwrap(),
+            fade: None,
+        };
+        let state = State {
+            scene: Some(scene),
+            ..State::default()
+        };
+        (state, target)
+    }
+
+    fn covers(state: &State, target: TargetRect) -> bool {
+        let scene = state.scene.as_ref().unwrap();
+        let keep_off = target.grown(scene.metrics.gap);
+        scene.companion.bounds().intersection(keep_off).is_some()
+    }
+
+    #[test]
+    fn dropping_the_companion_on_the_target_nudges_it_off_at_once() {
+        let (mut state, target) = dragging_state();
+        let start = state
+            .scene
+            .as_ref()
+            .unwrap()
+            .companion
+            .anchor(&Metrics::at_dpi(96));
+        assert!(state.start_drag(POINT {
+            x: start.0,
+            y: start.1
+        }));
+        assert!(state.drag_to(POINT { x: 374, y: 300 }, true));
+        assert!(
+            covers(&state, target),
+            "the drag follows the pointer onto the target"
+        );
+        state.end_drag();
+        assert!(state.drag.is_none());
+        assert!(!covers(&state, target));
+        assert_eq!(state.spots["DISPLAY1"], (374, 300), "the drop spot is kept");
+    }
+
+    #[test]
+    fn a_move_without_the_button_ends_a_drag_that_missed_its_release() {
+        let (mut state, target) = dragging_state();
+        let start = state
+            .scene
+            .as_ref()
+            .unwrap()
+            .companion
+            .anchor(&Metrics::at_dpi(96));
+        state.start_drag(POINT {
+            x: start.0,
+            y: start.1,
+        });
+        state.drag_to(POINT { x: 374, y: 300 }, true);
+        assert!(!state.drag_to(POINT { x: 700, y: 500 }, false));
+        assert!(state.drag.is_none());
+        assert!(!covers(&state, target));
+        assert!(
+            !state.drag_to(POINT { x: 10, y: 10 }, true),
+            "no drag to follow"
         );
     }
 

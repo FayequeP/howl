@@ -17,12 +17,25 @@ impl Companion {
         self.wolf
             .map_or(self.shadow, |wolf| self.shadow.union(wolf))
     }
+
+    /// Where the head's top-left corner is, or would be when it is left out:
+    /// the spot a drag moves and that [`companion_at`] places from.
+    pub fn anchor(&self, metrics: &Metrics) -> (i32, i32) {
+        let bounds = self.bounds();
+        (
+            bounds.left + (bounds.width() - metrics.wolf) / 2,
+            bounds.top,
+        )
+    }
 }
 
 /// The target outline and cursor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Marker {
     pub target: TargetRect,
+    /// The rectangle the outline is drawn just outside of: the target, pulled
+    /// in from any desktop edge it touches so the outline stays on screen.
+    pub outline: TargetRect,
     /// The target cursor, its tip at the target's centre.
     pub cursor: Option<TargetRect>,
     /// The target with room for the outline outside it, and the cursor.
@@ -67,9 +80,10 @@ impl TargetRect {
     }
 }
 
-/// The companion with a pill `pill` pixels in size, its top-left corner at
-/// `origin` or, without one, at the top centre of `work`. It is clamped into
-/// the work area, and the head is left out when the work area is too short.
+/// The companion with a pill `pill` pixels in size, the head's top-left corner
+/// at `origin` (see [`Companion::anchor`]) so the head stays put when the text
+/// changes, or without one at the top centre of `work`. It is clamped into the
+/// work area, and the head is left out when the work area is too short.
 pub(super) fn companion_at(
     work: TargetRect,
     origin: Option<(i32, i32)>,
@@ -90,10 +104,13 @@ pub(super) fn companion_at(
         pill_width + 2 * shadow
     };
     let height = if head { tall } else { pill_height + 2 * shadow };
-    let (left, top) = origin.unwrap_or((
-        work.left + (work.width() - width) / 2,
-        work.top + metrics.gap,
-    ));
+    let (left, top) = origin.map_or(
+        (
+            work.left + (work.width() - width) / 2,
+            work.top + metrics.gap,
+        ),
+        |(x, y)| (x - (width - metrics.wolf) / 2, y),
+    );
     let left = left.clamp(work.left, (work.right - width).max(work.left));
     let top = top.clamp(work.top, (work.bottom - height).max(work.top));
     let pill_left = left + (width - pill_width) / 2;
@@ -122,7 +139,8 @@ pub(super) fn companion_at(
 
 /// The companion where [`companion_at`] puts it, unless that covers the
 /// target: then nudged just left of the target, else right of it, below it or
-/// above it, whichever first stays in the work area and off the target.
+/// above it, whichever first stays in the work area and a gap away from the
+/// target, or failing that just clear of its outline.
 pub(super) fn companion(
     work: TargetRect,
     target: Option<TargetRect>,
@@ -131,27 +149,34 @@ pub(super) fn companion(
     metrics: &Metrics,
 ) -> Option<Companion> {
     let placed = companion_at(work, origin, pill, metrics)?;
-    let Some(keep_off) = target.map(|target| target.grown(metrics.gap)) else {
+    let Some(target) = target else {
         return Some(placed);
     };
     let bounds = placed.bounds();
-    if bounds.intersection(keep_off).is_none() {
+    if bounds.intersection(target.grown(metrics.gap)).is_none() {
         return Some(placed);
     }
-    [
-        (keep_off.left - bounds.width(), bounds.top),
-        (keep_off.right, bounds.top),
-        (bounds.left, keep_off.bottom),
-        (bounds.left, keep_off.top - bounds.height()),
-    ]
-    .into_iter()
-    .filter_map(|origin| companion_at(work, Some(origin), pill, metrics))
-    .find(|nudged| nudged.bounds().intersection(keep_off).is_none())
-    .or(Some(placed))
+    let head = |left: i32, top: i32| (left + (bounds.width() - metrics.wolf) / 2, top);
+    [metrics.gap, metrics.outline_reach()]
+        .into_iter()
+        .flat_map(|spacing| {
+            let keep_off = target.grown(spacing);
+            [
+                head(keep_off.left - bounds.width(), bounds.top),
+                head(keep_off.right, bounds.top),
+                head(bounds.left, keep_off.bottom),
+                head(bounds.left, keep_off.top - bounds.height()),
+            ]
+            .into_iter()
+            .filter_map(move |origin| companion_at(work, Some(origin), pill, metrics))
+            .filter(move |nudged| nudged.bounds().intersection(keep_off).is_none())
+        })
+        .next()
+        .or(Some(placed))
 }
 
-/// The outline around `target`, clipped to the desktop, and with `pointer` the
-/// target cursor pointing at its centre.
+/// The outline around `target`, clipped to the desktop and kept on screen at
+/// its edges, and with `pointer` the target cursor pointing at its centre.
 pub(super) fn marker(
     target: TargetRect,
     desktop: TargetRect,
@@ -169,11 +194,24 @@ pub(super) fn marker(
             bottom: top + metrics.cursor,
         }
     });
-    let outline = target.grown(metrics.outline_reach());
+    let reach = metrics.outline_reach();
+    let inside = TargetRect {
+        left: target.left.max(desktop.left + reach),
+        top: target.top.max(desktop.top + reach),
+        right: target.right.min(desktop.right - reach),
+        bottom: target.bottom.min(desktop.bottom - reach),
+    };
+    let outline = if inside.width() > 0 && inside.height() > 0 {
+        inside
+    } else {
+        target
+    };
+    let room = outline.grown(reach);
     Some(Marker {
         target,
+        outline,
         cursor,
-        window: cursor.map_or(outline, |cursor| outline.union(cursor)),
+        window: cursor.map_or(room, |cursor| room.union(cursor)),
     })
 }
 
@@ -232,7 +270,7 @@ mod tests {
     #[test]
     fn a_remembered_spot_is_clamped_back_into_the_work_area() {
         assert_eq!(
-            place(None, Some((300, 500))).bounds(),
+            place(None, Some((334, 500))).bounds(),
             rect(300, 500, 416, 586)
         );
         assert_eq!(
@@ -251,6 +289,45 @@ mod tests {
         assert_eq!(at_edge.bounds(), rect(128, 0, 244, 86));
         let wide = place(Some(rect(0, 0, 1920, 40)), None);
         assert_eq!(wide.bounds(), rect(902, 48, 1018, 134));
+    }
+
+    #[test]
+    fn the_head_stays_put_when_the_text_width_changes() {
+        let metrics = Metrics::at_dpi(96);
+        for dpi in [96, 144] {
+            let metrics = Metrics::at_dpi(dpi);
+            let heads: Vec<_> = [(98, 28), (200, 28), (340, 46)]
+                .into_iter()
+                .map(|pill| {
+                    companion_at(WORK, Some((300, 500)), pill, &metrics)
+                        .unwrap()
+                        .wolf
+                })
+                .collect();
+            let expected = rect(300, 500, 300 + metrics.wolf, 500 + metrics.wolf);
+            assert!(
+                heads.iter().all(|&head| head == Some(expected)),
+                "{heads:?}"
+            );
+        }
+        let placed = place(None, Some((300, 500)));
+        assert_eq!(placed.anchor(&metrics), (300, 500));
+    }
+
+    #[test]
+    fn a_target_too_big_for_the_gap_still_gets_a_clear_spot_when_one_fits() {
+        let metrics = Metrics::at_dpi(96);
+        let work = rect(0, 0, 800, 600);
+        let target = rect(0, 0, 800, 510);
+        let placed = companion(work, Some(target), None, PILL, &metrics).unwrap();
+        assert_eq!(placed.bounds(), rect(342, 513, 458, 599));
+        assert_eq!(
+            placed
+                .bounds()
+                .intersection(target.grown(metrics.outline_reach())),
+            None
+        );
+        assert_placed(&placed, work, &metrics);
     }
 
     #[test]
@@ -329,6 +406,13 @@ mod tests {
         );
         let clipped = marker(rect(-10, -10, 30, 20), desktop, false, &metrics).unwrap();
         assert_eq!(clipped.target, rect(0, 0, 30, 20));
+        assert_eq!(
+            clipped.outline,
+            rect(3, 3, 30, 20),
+            "pulled in from the edges"
+        );
+        assert_eq!(clipped.window, rect(0, 0, 33, 23));
+        assert_eq!(plain.outline, target);
         assert_eq!(
             marker(rect(900, 10, 930, 20), desktop, false, &metrics),
             None

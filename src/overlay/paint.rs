@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use super::{
-    contract::{HintKind, TargetRect},
+    contract::TargetRect,
     label::{INK, Metrics, SURFACE},
     layout::{Companion, Marker},
 };
@@ -132,17 +132,18 @@ const HALO: u32 = 0xffffff;
 pub(super) const GLASS_SURFACE: f32 = 0.72;
 pub(super) const PLAIN_SURFACE: f32 = 0.94;
 
-/// How strongly the target outline shows \`elapsed\` after the hint appeared:
-/// fully while working or asking, and for a result a brief flash that fades out.
-pub(super) fn outline_opacity(kind: HintKind, elapsed: Duration) -> f32 {
-    if kind != HintKind::Result {
+/// How strongly the target outline shows `elapsed` after the hint appeared:
+/// fully while working or asking, and once the request has `ended` a brief
+/// flash that fades out.
+pub(super) fn outline_opacity(ended: bool, elapsed: Duration) -> f32 {
+    if !ended {
         return 1.0;
     }
     let fading = elapsed.saturating_sub(RESULT_FLASH);
     (1.0 - fading.as_secs_f32() / RESULT_FADE.as_secs_f32()).clamp(0.0, 1.0)
 }
 
-/// Coverage of the band between distances \`inner\` and \`outer\` from a shape's edge.
+/// Coverage of the band between distances `inner` and `outer` from a shape's edge.
 fn band(distance: f32, inner: f32, outer: f32) -> f32 {
     (distance - inner + 0.5)
         .min(outer - distance + 0.5)
@@ -154,8 +155,8 @@ fn edges(rect: TargetRect) -> [f32; 4] {
 }
 
 /// The pill window: the shadow outside the pill, a faint ink keyline, the light
-/// surface at \`surface\` opacity and the status dot in \`dot\`. Text goes in
-/// [\`text_boxes\`] afterwards.
+/// surface at `surface` opacity and the status dot in `dot`. Text goes in
+/// [`text_boxes`] afterwards.
 pub(super) fn paint_pill(
     companion: &Companion,
     metrics: &Metrics,
@@ -205,8 +206,8 @@ pub(super) fn paint_pill(
 }
 
 /// The marker window: a thin rounded outline just outside the target in
-/// \`color\` at \`opacity\`, with a light halo so it shows on dark controls, and
-/// the target cursor from premultiplied \`cursor\` pixels.
+/// `color` at `opacity`, with a light halo so it shows on dark controls, and
+/// the target cursor from premultiplied `cursor` pixels.
 pub(super) fn paint_marker(
     marker: &Marker,
     metrics: &Metrics,
@@ -217,7 +218,7 @@ pub(super) fn paint_marker(
     let window = marker.window;
     let mut canvas = Canvas::new(window.width(), window.height());
     if opacity > 0.0 {
-        let target = local(marker.target, window);
+        let target = local(marker.outline, window);
         let bounds = edges(target);
         let radius = metrics.outline_radius as f32;
         let line = metrics.border as f32;
@@ -236,7 +237,7 @@ pub(super) fn paint_marker(
     canvas
 }
 
-/// Where each of \`lines\` lines of text goes in the pill window: one line
+/// Where each of `lines` lines of text goes in the pill window: one line
 /// height apart, starting after the dot and ending at the pill's padding.
 pub(super) fn text_boxes(
     companion: &Companion,
@@ -379,16 +380,70 @@ mod tests {
     }
 
     #[test]
+    fn a_target_at_the_screen_edge_keeps_its_outline_on_every_side() {
+        for dpi in [96, 144] {
+            let metrics = Metrics::at_dpi(dpi);
+            for target in [
+                DESKTOP,
+                TargetRect {
+                    left: 1554,
+                    top: 0,
+                    right: 1600,
+                    bottom: 30,
+                },
+            ] {
+                let marked = marker(target, DESKTOP, false, &metrics).unwrap();
+                let canvas = paint_marker(&marked, &metrics, ACCENT, 1.0, None);
+                let on_screen = |x: i32, y: i32| {
+                    let (sx, sy) = (x + marked.window.left, y + marked.window.top);
+                    (DESKTOP.left..DESKTOP.right).contains(&sx)
+                        && (DESKTOP.top..DESKTOP.bottom).contains(&sy)
+                };
+                let t = local(marked.target, marked.window);
+                let (mid_x, mid_y) = ((t.left + t.right) / 2, (t.top + t.bottom) / 2);
+                let colored = |points: Vec<(i32, i32)>| {
+                    points
+                        .into_iter()
+                        .any(|(x, y)| on_screen(x, y) && canvas.pixel(x, y) == opaque(ACCENT))
+                };
+                let span = metrics.outline_reach() + 1;
+                assert!(
+                    colored((t.left - span..t.left + span).map(|x| (x, mid_y)).collect()),
+                    "left"
+                );
+                assert!(
+                    colored(
+                        (t.right - span..t.right + span)
+                            .map(|x| (x, mid_y))
+                            .collect()
+                    ),
+                    "right"
+                );
+                assert!(
+                    colored((t.top - span..t.top + span).map(|y| (mid_x, y)).collect()),
+                    "top"
+                );
+                assert!(
+                    colored(
+                        (t.bottom - span..t.bottom + span)
+                            .map(|y| (mid_x, y))
+                            .collect()
+                    ),
+                    "bottom"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_result_outline_flashes_then_fades_out() {
-        let at = |ms| outline_opacity(HintKind::Result, Duration::from_millis(ms));
+        let at = |ms| outline_opacity(true, Duration::from_millis(ms));
         assert_eq!(at(0), 1.0);
         assert_eq!(at(250), 1.0);
         assert!((0.4..0.6).contains(&at(575)));
         assert_eq!(at(900), 0.0);
         assert_eq!(at(5_000), 0.0);
-        for kind in [HintKind::Progress, HintKind::ConfirmationRequired] {
-            assert_eq!(outline_opacity(kind, Duration::from_secs(60)), 1.0);
-        }
+        assert_eq!(outline_opacity(false, Duration::from_secs(60)), 1.0);
         let metrics = Metrics::at_dpi(96);
         let marked = marker(TARGET, DESKTOP, false, &metrics).unwrap();
         let faded = paint_marker(&marked, &metrics, ACCENT, 0.0, None);

@@ -110,11 +110,20 @@ pub(super) fn dot_color(kind: HintKind, wolf: WolfState) -> u32 {
         WolfState::Done => GREEN,
         WolfState::Asking => AMBER,
         WolfState::Listening | WolfState::Working | WolfState::Targeting => SIGNAL_ORANGE,
-        WolfState::Idle => match kind {
-            HintKind::Progress => SIGNAL_ORANGE,
-            HintKind::ConfirmationRequired => AMBER,
-            HintKind::Result => SLATE,
-        },
+        WolfState::Idle if kind == HintKind::Progress => SIGNAL_ORANGE,
+        WolfState::Idle => SLATE,
+    }
+}
+
+/// Whether a hint reports how a request ended rather than what is happening or
+/// what the user must answer. The tray shows every finish except a verified one
+/// as a confirmation hint with the wolf it ended with, so among confirmation
+/// hints only the asking wolf is still waiting on the user.
+pub(super) fn ended(kind: HintKind, wolf: WolfState) -> bool {
+    match kind {
+        HintKind::Result => true,
+        HintKind::ConfirmationRequired => wolf != WolfState::Asking,
+        HintKind::Progress => false,
     }
 }
 
@@ -325,8 +334,26 @@ mod tests {
         .map(|wolf| dot_color(HintKind::Result, wolf));
         assert!(ended[0] != ended[1] && ended[1] != ended[2] && ended[0] != ended[2]);
         assert_eq!(
-            dot_color(HintKind::ConfirmationRequired, WolfState::Idle),
-            dot_color(HintKind::ConfirmationRequired, WolfState::Asking)
+            dot_color(HintKind::ConfirmationRequired, WolfState::Asking),
+            AMBER
         );
+        assert_eq!(
+            dot_color(HintKind::ConfirmationRequired, WolfState::Idle),
+            SLATE
+        );
+        assert_eq!(dot_color(HintKind::Result, WolfState::Idle), SLATE);
+    }
+
+    #[test]
+    fn the_trays_unverified_failed_and_stopped_finishes_count_as_ended() {
+        for wolf in [WolfState::Idle, WolfState::Error, WolfState::Stopped] {
+            assert!(ended(HintKind::ConfirmationRequired, wolf), "{wolf:?}");
+            assert!(ended(HintKind::Result, wolf), "{wolf:?}");
+        }
+        assert!(ended(HintKind::Result, WolfState::Done));
+        assert!(!ended(HintKind::ConfirmationRequired, WolfState::Asking));
+        for wolf in WolfState::ALL {
+            assert!(!ended(HintKind::Progress, wolf), "{wolf:?}");
+        }
     }
 }
