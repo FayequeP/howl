@@ -40,7 +40,7 @@ version with a hyphen (`0.2.0-beta.1`) is published as a pre-release.
   `THIRD-PARTY-NOTICES.txt`.
 - Adds a **Howl** Start menu entry that starts the tray app, with the wolf
   icon.
-- Offers **Start with Windows**, ticked by default. It adds a `Howl` value
+- Offers **Start with Windows**, ticked by default. It adds a `HowlPC` value
   under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`; unticking it
   on a later install removes the value.
 - Registers **Howl** with its version, publisher and icon in **Settings →
@@ -51,16 +51,45 @@ version with a hyphen (`0.2.0-beta.1`) is published as a pre-release.
 Uninstalling (from **Settings → Apps**) closes the tray, removes the program
 files, the Start menu entry and the Start with Windows entry, then asks:
 **Also remove Howl's downloaded voice models, settings, logs, saved
-sign-ins and API keys?** It asks whenever that folder or a saved key exists.
-**Yes** deletes `%LOCALAPPDATA%\HowlPC` (voice runtime and model,
-provider preference, first-run marker, `voice.log`, browser profiles) and the
-`HowlPC/Brain/...` entries in Windows Credential Manager. **No**, the default,
+sign-ins and API keys?** It asks whenever any of the locations below holds
+something, and lists those locations. **Yes** deletes
+`%LOCALAPPDATA%\HowlPC` (voice runtime and model, provider preference,
+first-run marker, `voice.log`, browser profiles) and the `HowlPC/Brain/...`
+entries in Windows Credential Manager, and also a `%LOCALAPPDATA%\Zipline`
+folder and `Zipline/Brain/...` entries left from Zipline. **No**, the default,
 keeps them for a later reinstall. A voice model you placed elsewhere with
 `VOSK_DLL` or `VOSK_MODEL` is never touched.
 
 For scripted use, `/VERYSILENT /SUPPRESSMSGBOXES` installs or uninstalls
 without questions; a silent uninstall keeps user data unless you add
 `/PURGEDATA`.
+
+## Upgrading from Zipline
+
+Howl was called Zipline before. Its installer keeps Zipline's AppGuid, so
+Windows treats it as an upgrade of an installed Zipline, not a second app:
+
+- Setup closes a running `zipline-tray.exe` or `zipline.exe`, removes the old
+  `%LOCALAPPDATA%\Programs\Zipline` folder, its **Zipline** Start menu entry
+  and its `Zipline` Start with Windows value, and installs into
+  `%LOCALAPPDATA%\Programs\HowlPC`. A program folder the user chose instead
+  is reused, without `zipline.exe` and `zipline-tray.exe`. Whether Start with
+  Windows was ticked carries over, and so does turning Zipline off in Windows
+  **Startup apps**.
+- Each time `howl-tray.exe` or `howl.exe` starts while `%LOCALAPPDATA%\Zipline`
+  exists, it moves that folder's contents into `%LOCALAPPDATA%\HowlPC`: the
+  voice model, settings, saved tasks, logs and first-run marker. A file that
+  already exists in `%LOCALAPPDATA%\HowlPC` is kept and the Zipline copy stays
+  where it was. It also moves saved sign-ins and API keys from
+  `Zipline/Brain/...` to `HowlPC/Brain/...` in Windows Credential Manager. If
+  something cannot be moved, the tray says so and tries again on its next
+  start. Saved task files written by Zipline still load.
+- `howl.exe` renames `zipline-skills.txt` and `zipline-audit.log` in its working
+  folder to `howlpc-skills.txt` and `howlpc-audit.log` when it uses those
+  default names and the new files do not exist yet.
+- Uninstalling with data removal also deletes a `%LOCALAPPDATA%\Zipline`
+  folder and `Zipline/Brain/...` entries the app has not moved yet, and its
+  question lists every folder and set of saved entries it deletes.
 
 ## The beta is unsigned
 
@@ -89,6 +118,7 @@ $installer = ./packaging/build-installer.ps1
 ./packaging/test-installer.ps1 -Installer $installer
 ```
 
-The test needs a Windows account where Howl is not installed, not running
-and has no `%LOCALAPPDATA%\HowlPC` folder: it installs, starts the tray,
-uninstalls twice and deletes that folder.
+The test needs a Windows account where neither Howl nor Zipline is
+installed, running or holding a data folder: it fakes a Zipline install,
+upgrades it, starts the tray, uninstalls three times, then upgrades a fake
+Zipline install in a temporary folder and uninstalls it.

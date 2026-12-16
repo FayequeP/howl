@@ -9,6 +9,9 @@ use std::{path::PathBuf, time::Duration};
 
 pub const LEGACY_HEADER: &str = "howlpc-skills 1";
 pub const TASKS_HEADER: &str = "howlpc-skills 2";
+/// Headers of files saved before the app was renamed from Zipline to Howl.
+pub const ZIPLINE_LEGACY_HEADER: &str = "zipline-skills 1";
+pub const ZIPLINE_TASKS_HEADER: &str = "zipline-skills 2";
 
 /// Write tasks in the current format (version 2).
 pub fn encode_tasks<'a>(tasks: impl IntoIterator<Item = &'a Task>) -> String {
@@ -39,8 +42,10 @@ pub fn encode_tasks<'a>(tasks: impl IntoIterator<Item = &'a Task>) -> String {
 /// app identity and routine recorded impact.
 pub fn decode_tasks(text: &str) -> Result<Vec<Task>, DecodeError> {
     match text.lines().next() {
-        Some(LEGACY_HEADER) => Ok(decode_skills(text)?.iter().map(Task::from_skill).collect()),
-        Some(TASKS_HEADER) => decode_v2(text),
+        Some(LEGACY_HEADER | ZIPLINE_LEGACY_HEADER) => {
+            Ok(decode_skills(text)?.iter().map(Task::from_skill).collect())
+        }
+        Some(TASKS_HEADER | ZIPLINE_TASKS_HEADER) => decode_v2(text),
         _ => Err(DecodeError {
             line: 1,
             message: "missing or unsupported header",

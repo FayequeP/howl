@@ -840,6 +840,33 @@ fn every_step_kind_round_trips_through_the_versioned_format() {
 }
 
 #[test]
+fn a_tasks_file_saved_by_zipline_loads_and_is_saved_with_the_howl_header() {
+    let v2 = encode_tasks([&notepad_task(vec![TaskStep::Press {
+        chord: "Ctrl+S".into(),
+        impact: Impact::Routine,
+    }])]);
+    let zipline_v2 = v2.replacen("howlpc-skills 2", "zipline-skills 2", 1);
+    assert_eq!(
+        decode_tasks(&zipline_v2).unwrap(),
+        decode_tasks(&v2).unwrap()
+    );
+    let zipline_v1 = "zipline-skills 1\nskill\tsave\nact\tbutton\tSave\tinvoke\n";
+    let howl_v1 = zipline_v1.replacen("zipline-skills 1", "howlpc-skills 1", 1);
+    assert_eq!(
+        decode_tasks(zipline_v1).unwrap(),
+        decode_tasks(&howl_v1).unwrap()
+    );
+
+    let path = temp_file("zipline");
+    std::fs::write(&path, &zipline_v2).unwrap();
+    let mut store = FileSkills::open(&path).unwrap();
+    store.rename("file a report", "File the report").unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.starts_with("howlpc-skills 2\n"), "{saved}");
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
 fn an_old_format_skills_file_loads_replays_and_can_be_listed_renamed_and_deleted() {
     let path = temp_file("legacy");
     std::fs::write(

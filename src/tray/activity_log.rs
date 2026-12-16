@@ -20,6 +20,8 @@ use std::{
 
 pub const HEADER: &str =
     "Howl activity log. Text only: no screenshots, and text Howl types is never written here.";
+/// The header of a log written before the app was renamed from Zipline to Howl.
+const ZIPLINE_HEADER: &str = "Zipline activity log. Text only: no screenshots, and text Zipline types is never written here.";
 /// Shown in place of a typed value inside an instruction.
 pub const HIDDEN_TEXT: &str = "[typed text hidden]";
 /// Shown in place of an instruction that may hold typed text Howl could not pick out.
@@ -388,6 +390,12 @@ impl ActivityLog {
                 fs::create_dir_all(parent)?;
             }
             fs::write(path, format!("{HEADER}\n"))?;
+        } else if let Some(entries) = fs::read_to_string(path)
+            .ok()
+            .and_then(|text| text.strip_prefix(ZIPLINE_HEADER).map(str::to_owned))
+        {
+            // The log keeps its old header if it cannot be replaced whole.
+            let _ = replace(path, &format!("{HEADER}{entries}"));
         }
         Ok(path)
     }
@@ -423,9 +431,14 @@ fn trim(path: &Path) -> io::Result<()> {
         .iter()
         .position(|&byte| byte == b'\n')
         .map_or(body.len(), |offset| keep_from + offset + 1);
+    replace(path, &format!("{HEADER}\n{}", &body[start..]))
+}
+
+/// Write `text` to a temporary file beside `path`, then rename it over `path`, so a
+/// failed write leaves the log as it was.
+fn replace(path: &Path, text: &str) -> io::Result<()> {
     let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
-    let result = fs::write(&temporary, format!("{HEADER}\n{}", &body[start..]))
-        .and_then(|()| fs::rename(&temporary, path));
+    let result = fs::write(&temporary, text).and_then(|()| fs::rename(&temporary, path));
     if result.is_err() {
         let _ = fs::remove_file(temporary);
     }
@@ -681,6 +694,50 @@ mod tests {
         assert!(text.contains("3999 "));
         assert!(!text.contains("| result: 0 x"));
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_log_moved_from_zipline_opens_with_the_howl_header_and_its_entries() {
+        let (log, path) = temp_log("zipline");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let entries = "\n2026-12-01 10:00 | instruction: save | result: done\n";
+        fs::write(&path, format!("{ZIPLINE_HEADER}{entries}")).unwrap();
+        assert_eq!(log.ensure().unwrap(), path);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{HEADER}{entries}")
+        );
+        log.ensure().unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{HEADER}{entries}")
+        );
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_header_that_cannot_be_replaced_leaves_the_zipline_log_whole() {
+        use std::os::unix::fs::PermissionsExt;
+        let (log, path) = temp_log("zipline-locked");
+        let dir = path.parent().unwrap().to_path_buf();
+        fs::create_dir_all(&dir).unwrap();
+        let entries: String = (0..100)
+            .map(|index| format!("\n2026-12-01 10:00 | instruction: step {index} | result: done"))
+            .collect();
+        let original = format!("{ZIPLINE_HEADER}{entries}\n");
+        fs::write(&path, &original).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let blocked = fs::write(dir.join("probe"), "").is_err();
+
+        let opened = log.ensure().map(Path::to_path_buf);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(opened.unwrap(), path);
+        if blocked {
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        }
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

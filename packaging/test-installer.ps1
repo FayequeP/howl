@@ -1,7 +1,9 @@
 # Installs the app silently for the current user, starts the tray the way
 # Windows does at sign-in, checks it is running with its notification icon,
 # then uninstalls twice: once keeping user data (the silent default) and once
-# with /PURGEDATA, checking that nothing is left behind.
+# with /PURGEDATA, checking that nothing is left behind. The first install
+# upgrades a Zipline install, the product's former name, and checks Setup and the
+# tray move it to Howl's names.
 param(
     [Parameter(Mandatory)]
     [string] $Installer,
@@ -14,7 +16,7 @@ $ErrorActionPreference = 'Stop'
 $product = & (Join-Path $PSScriptRoot 'product.ps1')
 $name = $product.Name
 $installer = (Resolve-Path -LiteralPath $Installer).Path
-$installDir = Join-Path $env:LOCALAPPDATA "Programs\$name"
+$installDir = Join-Path $env:LOCALAPPDATA "Programs\$($product.Id)"
 $cli = Join-Path $installDir $product.CliExe
 $tray = Join-Path $installDir $product.TrayExe
 $icon = Join-Path $installDir 'app-icon.ico'
@@ -24,6 +26,14 @@ $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{$($product.AppGuid)}_is1"
 $dataDir = Join-Path $env:LOCALAPPDATA $product.DataDir
 $credential = "$($product.CredentialPrefix)installer-test"
+$startupApprovedKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
+$ziplineName = $product.ZiplineName
+$ziplineDir = Join-Path $env:LOCALAPPDATA "Programs\$ziplineName"
+$ziplineShortcut = Join-Path ([Environment]::GetFolderPath('Programs')) "$ziplineName.lnk"
+$ziplineDataDir = Join-Path $env:LOCALAPPDATA $product.ZiplineDataDir
+$ziplineCredential = "$($product.ZiplineCredentialPrefix)installer-test"
+$customRoot = Join-Path ([IO.Path]::GetTempPath()) "howlpc-installer-test-$PID"
+$customDir = Join-Path $customRoot 'Assistant'
 $trayName = [IO.Path]::GetFileNameWithoutExtension($product.TrayExe)
 $silent = '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
 $LogDir = (New-Item -ItemType Directory -Force -Path $LogDir).FullName
@@ -95,8 +105,39 @@ function Assert([bool] $condition, [string] $message) {
     if (!$condition) { throw $message }
 }
 
-function Get-RunValue {
-    (Get-ItemProperty -LiteralPath $runKey -ErrorAction SilentlyContinue).$name
+function Get-RunValue([string] $valueName = $product.Id) {
+    (Get-ItemProperty -LiteralPath $runKey -ErrorAction SilentlyContinue).$valueName
+}
+
+# Leaves what a per-user Zipline install in $Dir and its first run left behind, with
+# Startup apps turned off for it in Windows.
+function Install-Zipline([string] $Dir = $ziplineDir) {
+    New-Item -ItemType Directory -Force -Path $Dir | Out-Null
+    $files = $product.ZiplineCliExe, $product.ZiplineTrayExe, 'app-icon.ico', 'tray-light.ico', 'tray-dark.ico',
+        'remove-user-data.ps1', 'LICENSE.txt', 'THIRD-PARTY-NOTICES.txt'
+    # A fake uninstall log would break Setup's append to it in a reused folder.
+    if ($Dir -eq $ziplineDir) { $files += 'unins000.exe', 'unins000.dat' }
+    foreach ($file in $files) {
+        Set-Content -LiteralPath (Join-Path $Dir $file) -Value 'zipline'
+    }
+    $ziplineTray = Join-Path $Dir $product.ZiplineTrayExe
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut($ziplineShortcut)
+    $link.TargetPath = $ziplineTray
+    $link.Save()
+    foreach ($key in $uninstallKey, $runKey, $startupApprovedKey) {
+        if (!(Test-Path -LiteralPath $key)) { New-Item -Path $key -Force | Out-Null }
+    }
+    Set-ItemProperty -LiteralPath $uninstallKey -Name 'Inno Setup: App Path' -Value $Dir
+    Set-ItemProperty -LiteralPath $uninstallKey -Name 'Inno Setup: Selected Tasks' -Value 'autostart'
+    Set-ItemProperty -LiteralPath $uninstallKey -Name 'DisplayName' -Value $ziplineName
+    Set-ItemProperty -LiteralPath $uninstallKey -Name 'UninstallString' -Value "`"$(Join-Path $Dir 'unins000.exe')`""
+    Set-ItemProperty -LiteralPath $runKey -Name $ziplineName -Value "`"$ziplineTray`""
+    Set-ItemProperty -LiteralPath $startupApprovedKey -Name $ziplineName -Type Binary -Value ([byte[]](3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+    New-Item -ItemType Directory -Force -Path (Join-Path $ziplineDataDir 'voice') | Out-Null
+    Set-Content -LiteralPath (Join-Path $ziplineDataDir 'provider') -Value 'off'
+    Set-Content -LiteralPath (Join-Path $ziplineDataDir 'voice\README') -Value 'zipline voice model'
+    cmdkey "/generic:$ziplineCredential" /user:installer-test /pass:installer-test | Out-Null
+    Assert ([InstallerProbe]::HasCredential($ziplineCredential)) 'Could not seed a Zipline credential.'
 }
 
 function Get-TrayProcess {
@@ -134,12 +175,25 @@ function Assert-Removed {
 
 Assert (!(Test-Path -LiteralPath $installDir) -and !(Test-Path -LiteralPath $shortcut) -and
     !(Test-Path -LiteralPath $uninstallKey) -and ($null -eq (Get-RunValue)) -and
-    !(Test-Path -LiteralPath $dataDir) -and !(Get-Process -Name $trayName -ErrorAction SilentlyContinue)) `
-    "The installer test needs a user profile without $name installed, running or holding data."
+    !(Test-Path -LiteralPath $dataDir) -and !(Get-Process -Name $trayName -ErrorAction SilentlyContinue) -and
+    !(Test-Path -LiteralPath $ziplineDir) -and !(Test-Path -LiteralPath $ziplineDataDir) -and
+    ($null -eq (Get-RunValue $ziplineName))) `
+    "The installer test needs a user profile without $name or $ziplineName installed, running or holding data."
 
-Install-App 'install.log'
 $trayProcess = $null
 try {
+    Install-Zipline
+    Install-App 'install.log'
+    Assert (!(Test-Path -LiteralPath $ziplineDir)) "Upgrading $ziplineName left its program folder $ziplineDir."
+    Assert (!(Test-Path -LiteralPath $ziplineShortcut)) "Upgrading $ziplineName left its Start menu entry $ziplineShortcut."
+    Assert ($null -eq (Get-RunValue $ziplineName)) "Upgrading $ziplineName left its Start with Windows entry."
+    $approved = Get-ItemProperty -LiteralPath $startupApprovedKey -ErrorAction SilentlyContinue
+    Assert ($null -eq $approved.$ziplineName) "Upgrading $ziplineName left its Startup apps setting."
+    Assert ($approved.($product.Id) -and $approved.($product.Id)[0] -eq 3) `
+        "Upgrading $ziplineName dropped its Startup apps opt-out: $($approved.($product.Id))"
+    Assert (Test-Path -LiteralPath (Join-Path $ziplineDataDir 'provider')) 'Setup moved user data; the app does that on first run.'
+    Write-Host "Upgraded a $ziplineName install: old program folder, Start menu entry and Start with Windows entry removed, Startup apps opt-out kept."
+
     foreach ($file in @($cli, $tray, $icon) + $notices) {
         Assert (Test-Path -LiteralPath $file) "Setup did not install $file."
     }
@@ -179,6 +233,13 @@ try {
         'The tray app did not open its first-run wizard, so its notification icon was not confirmed.'
     Write-Host "Tray app running after $SettleSeconds s (process $($trayProcess.Id)) with its notification icon and first-run wizard."
 
+    Assert (!(Test-Path -LiteralPath $ziplineDataDir)) "The tray did not move $ziplineDataDir on its first run."
+    Assert ((Get-Content -LiteralPath (Join-Path $dataDir 'provider')) -eq 'off' -and
+        (Test-Path -LiteralPath (Join-Path $dataDir 'voice\README'))) "The tray did not move $ziplineName's settings and voice model to $dataDir."
+    Assert ([InstallerProbe]::HasCredential($credential) -and ![InstallerProbe]::HasCredential($ziplineCredential)) `
+        "The tray did not move $ziplineName's saved sign-in to $credential."
+    Write-Host "The tray moved $ziplineName's data folder and saved sign-in to $dataDir and $($product.CredentialPrefix)."
+
     # Seed user data the way the app stores it, then uninstall while the tray runs.
     New-Item -ItemType Directory -Force -Path (Join-Path $dataDir 'voice\model') | Out-Null
     Set-Content -LiteralPath (Join-Path $dataDir 'voice\model\README') -Value 'installer test model'
@@ -200,6 +261,8 @@ try {
     Uninstall-App 'uninstall-key-only.log'
     Assert-Removed
     Assert-Offered 'uninstall-key-only.log'
+    Assert ((Get-Content -Raw -LiteralPath (Join-Path $LogDir 'uninstall-key-only.log')) -like "*$($product.CredentialPrefix)*") `
+        'The clean-up question did not name the saved keys it deletes.'
     Assert ([InstallerProbe]::HasCredential($credential)) 'A silent uninstall removed a saved key without /PURGEDATA.'
     Write-Host 'With only a saved key and no data folder, uninstall still offered clean-up.'
 
@@ -211,8 +274,27 @@ try {
     Assert (!(Test-Path -LiteralPath $dataDir)) "Uninstall with /PURGEDATA left $dataDir."
     Assert (![InstallerProbe]::HasCredential($credential)) 'Uninstall with /PURGEDATA left a saved sign-in.'
     Write-Host 'Uninstall with /PURGEDATA removed the voice model, settings and saved sign-ins.'
+
+    # A Zipline install in a folder the user chose: Howl reuses it, without Zipline's programs.
+    Install-Zipline $customDir
+    Install-App 'upgrade-custom.log'
+    foreach ($file in $product.CliExe, $product.TrayExe) {
+        Assert (Test-Path -LiteralPath (Join-Path $customDir $file)) "Setup did not reuse $customDir for $file."
+    }
+    foreach ($file in $product.ZiplineCliExe, $product.ZiplineTrayExe) {
+        Assert (!(Test-Path -LiteralPath (Join-Path $customDir $file))) "Upgrading left $file beside $name in $customDir."
+    }
+    Uninstall-App 'uninstall-custom.log'
+    Assert-Offered 'uninstall-custom.log'
+    $question = Get-Content -Raw -LiteralPath (Join-Path $LogDir 'uninstall-custom.log')
+    Assert ($question -like "*$ziplineDataDir*" -and $question -like "*$($product.ZiplineCredentialPrefix)*") `
+        "The clean-up question did not name $ziplineDataDir and the $ziplineName sign-ins it deletes."
+    Assert (Test-Path -LiteralPath $ziplineDataDir) 'A silent uninstall removed Zipline data without /PURGEDATA.'
+    Write-Host "Upgraded a $ziplineName install in $customDir without its programs; the clean-up question named its data."
 }
 finally {
     if ($trayProcess -and !$trayProcess.HasExited) { Stop-Process -Id $trayProcess.Id -Force }
     if ([InstallerProbe]::HasCredential($credential)) { cmdkey "/delete:$credential" | Out-Null }
+    if ([InstallerProbe]::HasCredential($ziplineCredential)) { cmdkey "/delete:$ziplineCredential" | Out-Null }
+    Remove-Item -LiteralPath $ziplineDataDir, $customRoot -Recurse -Force -ErrorAction SilentlyContinue
 }

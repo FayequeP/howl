@@ -156,6 +156,19 @@ fn start(launch: LaunchOptions) -> Result<()> {
     let deadline = Instant::now() + STARTUP_TIMEOUT;
     loop {
         if let Some(_instance) = Instance::claim(INSTANCE_NAME)? {
+            if let Err(problem) = howlpc::migrate::from_zipline() {
+                let text = wide(&format!(
+                    "Howl could not move all of your settings and data from Zipline, its former name.\r\n\r\n{problem}\r\n\r\nClose any program using those files. Howl tries again the next time it starts."
+                ));
+                unsafe {
+                    MessageBoxW(
+                        None,
+                        PCWSTR(text.as_ptr()),
+                        w!("Howl"),
+                        MB_OK | MB_ICONWARNING,
+                    );
+                }
+            }
             unsafe {
                 let _ = SetProcessDPIAware();
                 let icc = INITCOMMONCONTROLSEX {
