@@ -1,0 +1,332 @@
+use super::contract::{HintKind, WolfState};
+
+/// The pill never shows more lines than this; longer text ends with an ellipsis.
+pub(super) const MAX_LINES: usize = 2;
+const ELLIPSIS: char = '\u{2026}';
+
+/// Ink, the label's text colour, as 0xRRGGBB.
+pub(super) const INK: u32 = 0x1f1e22;
+/// The pill's light surface.
+pub(super) const SURFACE: u32 = 0xfcfbf9;
+const SIGNAL_ORANGE: u32 = 0xcc5120;
+const SLATE: u32 = 0x77737f;
+const AMBER: u32 = 0xf2b33d;
+const GREEN: u32 = 0x2f8a57;
+const RED: u32 = 0xc8374a;
+
+/// Overlay sizes in physical pixels for one monitor's DPI. Every value is a
+/// size at 100% scaling (96 DPI) multiplied by the monitor's scale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Metrics {
+    /// Space between the companion and the target.
+    pub gap: i32,
+    /// Width of the coloured target outline, drawn just outside the target.
+    pub border: i32,
+    /// Width of the light halo outside the outline, so it shows on dark controls.
+    pub halo: i32,
+    /// Corner radius of the target outline, about that of a Windows 11 control.
+    pub outline_radius: i32,
+    /// Side of the target cursor.
+    pub cursor: i32,
+    /// Side of the square wolf head.
+    pub wolf: i32,
+    /// Space between the wolf head and the pill.
+    pub wolf_gap: i32,
+    /// Room around the pill for its shadow.
+    pub shadow: i32,
+    /// Vertical offset of the shadow below the pill.
+    pub shadow_offset: i32,
+    pub padding: i32,
+    pub dot: i32,
+    pub dot_gap: i32,
+    /// Font height (em size) of the label text.
+    pub font: i32,
+    pub line_height: i32,
+    /// Space above the first line and below the last.
+    pub vertical_padding: i32,
+    pub max_pill_width: i32,
+    pub max_corner_radius: i32,
+}
+
+impl Metrics {
+    pub fn at_dpi(dpi: u32) -> Self {
+        let dpi = i32::try_from(dpi.clamp(48, 960)).unwrap_or(96);
+        let px = |logical: i32| (logical * dpi + 48) / 96;
+        Self {
+            gap: px(8),
+            border: px(2),
+            halo: px(1),
+            outline_radius: px(4),
+            cursor: px(32),
+            wolf: px(48),
+            wolf_gap: px(2),
+            shadow: px(8),
+            shadow_offset: px(2),
+            padding: px(12),
+            dot: px(8),
+            dot_gap: px(6),
+            font: px(13),
+            line_height: px(18),
+            vertical_padding: px(5),
+            max_pill_width: px(340),
+            max_corner_radius: px(14),
+        }
+    }
+
+    /// How far the outline and its halo reach outside the target.
+    pub fn outline_reach(&self) -> i32 {
+        self.border + self.halo
+    }
+
+    /// The widest a line of text can be inside the widest pill.
+    pub fn max_text_width(&self) -> i32 {
+        self.max_pill_width - self.text_inset() - self.padding
+    }
+
+    /// Distance from the pill's left edge to its text.
+    pub fn text_inset(&self) -> i32 {
+        self.padding + self.dot + self.dot_gap
+    }
+
+    /// Pill size for `lines` lines of text, the widest `text_width` pixels wide.
+    pub fn pill_size(&self, text_width: i32, lines: usize) -> (i32, i32) {
+        let lines = lines.clamp(1, MAX_LINES) as i32;
+        let height = lines * self.line_height + 2 * self.vertical_padding;
+        let width = (self.text_inset() + text_width.max(0) + self.padding)
+            .clamp(height, self.max_pill_width);
+        (width, height)
+    }
+}
+
+/// The status dot's colour as 0xRRGGBB: orange while active, amber while it
+/// needs the user, green only for a confirmed success, red for an error and
+/// slate or ink once it ended without a confirmed change. The text says the
+/// same thing, so the colour is never the only signal.
+pub(super) fn dot_color(kind: HintKind, wolf: WolfState) -> u32 {
+    match wolf {
+        WolfState::Error => RED,
+        WolfState::Stopped => INK,
+        WolfState::NotConfirmed => SLATE,
+        WolfState::Done => GREEN,
+        WolfState::Asking => AMBER,
+        WolfState::Listening | WolfState::Working | WolfState::Targeting => SIGNAL_ORANGE,
+        WolfState::Idle => match kind {
+            HintKind::Progress => SIGNAL_ORANGE,
+            HintKind::ConfirmationRequired => AMBER,
+            HintKind::Result => SLATE,
+        },
+    }
+}
+
+/// Breaks `text` into at most [`MAX_LINES`] lines no wider than `max_width`
+/// as `measure`d, breaking between words. Text that does not fit is cut at a
+/// word and ends with an ellipsis, so the first words always show; a single
+/// word wider than a line is broken between characters.
+pub(super) fn fit_lines(text: &str, max_width: i32, measure: impl Fn(&str) -> i32) -> Vec<String> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let mut rest: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
+    let mut lines = Vec::new();
+    while !rest.is_empty() {
+        let last = lines.len() + 1 == MAX_LINES;
+        let mut line = String::new();
+        let mut taken = 0;
+        for word in &rest {
+            let candidate = if line.is_empty() {
+                word.clone()
+            } else {
+                format!("{line} {word}")
+            };
+            if measure(&candidate) > max_width {
+                break;
+            }
+            line = candidate;
+            taken += 1;
+        }
+        if taken == rest.len() {
+            lines.push(line);
+            break;
+        }
+        if last {
+            lines.push(ellipsize(&rest, max_width, &measure));
+            break;
+        }
+        if taken == 0 {
+            let (head, tail) = split_word(&rest[0], max_width, &measure);
+            lines.push(head);
+            rest[0] = tail;
+            continue;
+        }
+        lines.push(line);
+        rest.drain(..taken);
+    }
+    lines
+}
+
+/// The most leading words of `words` that fit with an ellipsis after them.
+fn ellipsize(words: &[String], max_width: i32, measure: &impl Fn(&str) -> i32) -> String {
+    let mut best = None;
+    let mut joined = String::new();
+    for word in words {
+        if !joined.is_empty() {
+            joined.push(' ');
+        }
+        joined.push_str(word);
+        let candidate = with_ellipsis(&joined);
+        if measure(&candidate) > max_width {
+            break;
+        }
+        best = Some(candidate);
+    }
+    best.unwrap_or_else(|| {
+        let first = &words[0];
+        let mut cut = first.len();
+        for (index, _) in first.char_indices().rev() {
+            cut = index;
+            if index > 0 && measure(&with_ellipsis(&first[..index])) <= max_width {
+                break;
+            }
+        }
+        with_ellipsis(&first[..cut])
+    })
+}
+
+fn with_ellipsis(text: &str) -> String {
+    let trimmed = text.trim_end_matches([',', ';', ':', '.', '-', ' ']);
+    format!("{trimmed}{ELLIPSIS}")
+}
+
+/// Splits a word too wide for a line after its longest leading part that fits,
+/// keeping at least one character on the line.
+fn split_word(word: &str, max_width: i32, measure: &impl Fn(&str) -> i32) -> (String, String) {
+    let mut cut = word.chars().next().map_or(0, char::len_utf8);
+    for (index, _) in word.char_indices().skip(2) {
+        if measure(&word[..index]) > max_width {
+            break;
+        }
+        cut = index;
+    }
+    (word[..cut].to_owned(), word[cut..].to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every character is 7 pixels wide.
+    fn measure(text: &str) -> i32 {
+        7 * text.chars().count() as i32
+    }
+
+    fn fit(text: &str, columns: i32) -> Vec<String> {
+        let lines = fit_lines(text, columns * 7, measure);
+        assert!(lines.len() <= MAX_LINES, "{lines:?}");
+        for line in &lines {
+            assert!(measure(line) <= columns * 7, "{line:?} is too wide");
+        }
+        lines
+    }
+
+    #[test]
+    fn short_text_stays_on_one_line() {
+        assert_eq!(fit("Listening", 40), ["Listening"]);
+        assert_eq!(
+            fit("  Step 2/5:\n Click   'Save' ", 40),
+            ["Step 2/5: Click 'Save'"]
+        );
+        assert!(fit("   ", 40).is_empty());
+    }
+
+    #[test]
+    fn longer_text_wraps_between_words_onto_a_second_line() {
+        assert_eq!(
+            fit("Sent to \"OK\", but no change was confirmed.", 30),
+            ["Sent to \"OK\", but no change", "was confirmed."]
+        );
+    }
+
+    #[test]
+    fn text_past_two_lines_ends_with_an_ellipsis_after_a_whole_word() {
+        let lines = fit(
+            "Could not find 'Save' in Notepad because the dialog closed before the click",
+            30,
+        );
+        assert_eq!(
+            lines,
+            [
+                "Could not find 'Save' in",
+                "Notepad because the dialog\u{2026}"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_ellipsis_replaces_trailing_punctuation() {
+        assert_eq!(
+            fit("Paused. Continue, or Stop the run now please", 10),
+            ["Paused.", "Continue\u{2026}"]
+        );
+    }
+
+    #[test]
+    fn a_word_wider_than_a_line_breaks_between_characters() {
+        assert_eq!(
+            fit("C:\\Users\\me\\Documents\\report.txt saved", 12),
+            ["C:\\Users\\me\\", "Documents\\r\u{2026}"]
+        );
+        assert_eq!(fit("abcdefghij", 4), ["abcd", "efg\u{2026}"]);
+    }
+
+    #[test]
+    fn pill_grows_with_its_text_up_to_the_max_width() {
+        let metrics = Metrics::at_dpi(96);
+        assert_eq!(metrics.pill_size(0, 0), (38, 28));
+        assert_eq!(metrics.pill_size(60, 1), (98, 28));
+        assert_eq!(metrics.pill_size(10_000, 2), (340, 46));
+        assert_eq!(
+            metrics.text_inset() + metrics.max_text_width() + metrics.padding,
+            metrics.max_pill_width
+        );
+    }
+
+    #[test]
+    fn metrics_scale_with_dpi() {
+        let normal = Metrics::at_dpi(96);
+        let large = Metrics::at_dpi(144);
+        assert_eq!(
+            (normal.wolf, normal.font, normal.max_pill_width),
+            (48, 13, 340)
+        );
+        assert_eq!(
+            (large.wolf, large.font, large.max_pill_width),
+            (72, 20, 510)
+        );
+        assert_eq!(large.pill_size(0, 1).1, 43);
+        assert_eq!(large.pill_size(0, 2).1, 70);
+    }
+
+    #[test]
+    fn only_a_confirmed_success_gets_a_green_dot() {
+        let green = dot_color(HintKind::Result, WolfState::Done);
+        for kind in [
+            HintKind::Progress,
+            HintKind::ConfirmationRequired,
+            HintKind::Result,
+        ] {
+            for wolf in WolfState::ALL {
+                let color = dot_color(kind, wolf);
+                assert_eq!(color == green, wolf == WolfState::Done, "{kind:?} {wolf:?}");
+            }
+        }
+        let ended = [
+            WolfState::Error,
+            WolfState::Stopped,
+            WolfState::NotConfirmed,
+        ]
+        .map(|wolf| dot_color(HintKind::Result, wolf));
+        assert!(ended[0] != ended[1] && ended[1] != ended[2] && ended[0] != ended[2]);
+        assert_eq!(
+            dot_color(HintKind::ConfirmationRequired, WolfState::Idle),
+            dot_color(HintKind::ConfirmationRequired, WolfState::Asking)
+        );
+    }
+}

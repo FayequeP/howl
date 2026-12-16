@@ -2,6 +2,8 @@
 
 use std::{
     cell::RefCell,
+    collections::HashMap,
+    ffi::c_void,
     io,
     sync::{Arc, Mutex, OnceLock, mpsc},
     thread::{self, JoinHandle},
@@ -10,33 +12,53 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
-        Graphics::Gdi::*,
+        Graphics::{
+            Dwm::{
+                DWM_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
+                DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+            },
+            Gdi::*,
+        },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
+            Controls::MARGINS,
+            HiDpi::{
+                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
+                SetThreadDpiAwarenessContext,
+            },
+            Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
             WindowsAndMessaging::*,
         },
     },
-    core::{Error, w},
+    core::{Error, PCWSTR, w},
 };
 
 use super::{
-    companion::keyed_pixels,
+    companion::{cursor, premultiplied},
     contract::{Hint, HintKind, Overlay, TargetRect, WolfState},
-    layout::{BORDER, Layout, WOLF_SIZE, layout},
+    label::{INK, Metrics, dot_color, fit_lines},
+    layout::{Companion, companion, companion_at, marker},
+    paint::{
+        Canvas, GLASS_SURFACE, PLAIN_SURFACE, outline_opacity, paint_marker, paint_pill, text_boxes,
+    },
 };
+
+type WindowProc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
 
 const UPDATE_HINT: u32 = WM_APP + 1;
 const RESULT_EXPIRY_MS: u32 = 3500;
-const COLOR_KEY: COLORREF = COLORREF(0x00ff00ff);
-const CLASS: windows::core::PCWSTR = w!("HowlPCActionHint");
-/// Space between the label's edges and its text.
-const LABEL_PADDING: i32 = 12;
+/// Redraws a result's fading outline this often, in milliseconds.
+const FADE_TICK_MS: u32 = 30;
+/// The fade timer's id; result expiry timers count up from 1.
+const FADE_TIMER: usize = usize::MAX;
+const CLASS: PCWSTR = w!("HowlPCActionHint");
+const PASSIVE_CLASS: PCWSTR = w!("HowlPCHintPart");
+const HEAD_CLASS: PCWSTR = w!("HowlPCCompanionHead");
 
 struct DisplayHint {
     kind: HintKind,
     wolf: WolfState,
-    text: Vec<u16>,
+    text: String,
     target: Option<TargetRect>,
 }
 
@@ -54,14 +76,47 @@ impl Update {
     }
 }
 
-struct Frame {
+/// The overlay's windows. Only the head takes the mouse, so it can be dragged;
+/// the others are click-through. None of them ever activates.
+struct Windows {
+    pill: HWND,
+    head: HWND,
+    marker: HWND,
+    /// The frosted system backdrop behind the pill, where Windows has one.
+    backdrop: Option<HWND>,
+}
+
+/// The hint on screen and where it is drawn, kept to redraw it while the
+/// outline fades or the user drags the wolf.
+struct Scene {
     hint: DisplayHint,
-    layout: Layout,
-    wolf: Vec<u32>,
+    desktop: TargetRect,
+    work: TargetRect,
+    monitor: String,
+    metrics: Metrics,
+    lines: Vec<String>,
+    pill: (i32, i32),
+    companion: Companion,
+    fade: Option<Instant>,
+}
+
+struct Drag {
+    grab: POINT,
+    origin: (i32, i32),
+}
+
+#[derive(Default)]
+struct State {
+    windows: Option<Windows>,
+    scene: Option<Scene>,
+    /// Where the user dragged the companion on each monitor, from the top-left
+    /// of its work area.
+    spots: HashMap<String, (i32, i32)>,
+    drag: Option<Drag>,
 }
 
 thread_local! {
-    static FRAME: RefCell<Option<Frame>> = const { RefCell::new(None) };
+    static STATE: RefCell<State> = RefCell::new(State::default());
 }
 
 /// A click-through desktop overlay. Updates are coalesced on a dedicated Win32
@@ -93,13 +148,7 @@ impl WindowsOverlay {
         self.update(Update::Show(DisplayHint {
             kind: hint.kind,
             wolf,
-            text: hint
-                .text
-                .chars()
-                .take(512)
-                .collect::<String>()
-                .encode_utf16()
-                .collect(),
+            text: hint.text.chars().take(512).collect(),
             target,
         }));
     }
@@ -158,17 +207,32 @@ fn run(ready: &mpsc::SyncSender<io::Result<isize>>, pending: &Mutex<Option<Updat
             let _ = ready.send(Err(io::Error::last_os_error()));
             return;
         }
-        let hwnd = match create_window() {
-            Ok(hwnd) => hwnd,
+        let windows = match create_windows() {
+            Ok(windows) => windows,
             Err(error) => {
                 let _ = ready.send(Err(io::Error::other(error)));
                 return;
             }
         };
+        let hwnd = windows.pill;
+        let others = [Some(windows.head), Some(windows.marker), windows.backdrop];
+        STATE.with(|state| state.borrow_mut().windows = Some(windows));
         if ready.send(Ok(hwnd.0 as isize)).is_err() {
             let _ = DestroyWindow(hwnd);
-            return;
+        } else {
+            message_loop(hwnd, pending);
         }
+        if IsWindow(Some(hwnd)).as_bool() {
+            let _ = DestroyWindow(hwnd);
+        }
+        for other in others.into_iter().flatten() {
+            let _ = DestroyWindow(other);
+        }
+    }
+}
+
+unsafe fn message_loop(hwnd: HWND, pending: &Mutex<Option<Update>>) {
+    unsafe {
         let mut message = MSG::default();
         let mut timer_id = 0_usize;
         let mut active_timer = None;
@@ -179,8 +243,16 @@ fn run(ready: &mpsc::SyncSender<io::Result<isize>>, pending: &Mutex<Option<Updat
                     if let Some((id, _)) = active_timer.take() {
                         let _ = KillTimer(Some(hwnd), id);
                     }
+                    let _ = KillTimer(Some(hwnd), FADE_TIMER);
                     let expiry = update.expiry_ms();
-                    display(hwnd, update);
+                    let fades = with_state(|state| state.update(update));
+                    if fades && SetTimer(Some(hwnd), FADE_TIMER, FADE_TICK_MS, None) != 0 {
+                        with_state(|state| {
+                            if let Some(scene) = &mut state.scene {
+                                scene.fade = Some(Instant::now());
+                            }
+                        });
+                    }
                     if let Some(expiry) = expiry {
                         let deadline = Instant::now() + Duration::from_millis(u64::from(expiry));
                         timer_id = timer_id.wrapping_add(1).max(1);
@@ -189,6 +261,13 @@ fn run(ready: &mpsc::SyncSender<io::Result<isize>>, pending: &Mutex<Option<Updat
                         }
                     }
                 }
+            } else if message.message == WM_TIMER
+                && message.hwnd == hwnd
+                && message.wParam.0 == FADE_TIMER
+            {
+                if !with_state(State::fade) {
+                    let _ = KillTimer(Some(hwnd), FADE_TIMER);
+                }
             } else if message.message == WM_TIMER && message.hwnd == hwnd {
                 if let Some((id, deadline)) = active_timer
                     && id == message.wParam.0
@@ -196,8 +275,10 @@ fn run(ready: &mpsc::SyncSender<io::Result<isize>>, pending: &Mutex<Option<Updat
                     let delay = result_timer_delay(deadline, Instant::now());
                     if delay == 0 {
                         let _ = KillTimer(Some(hwnd), id);
+                        let _ = KillTimer(Some(hwnd), FADE_TIMER);
                         active_timer = None;
-                        display(hwnd, Update::Hide);
+                        with_state(|state| state.update(Update::Hide));
+                        let _ = ReleaseCapture();
                     } else {
                         SetTimer(Some(hwnd), id, delay, None);
                     }
@@ -206,81 +287,233 @@ fn run(ready: &mpsc::SyncSender<io::Result<isize>>, pending: &Mutex<Option<Updat
                 DispatchMessageW(&message);
             }
         }
-        if IsWindow(Some(hwnd)).as_bool() {
-            let _ = DestroyWindow(hwnd);
-        }
     }
 }
 
-unsafe fn create_window() -> windows::core::Result<HWND> {
+/// Runs \`f\` on the overlay thread's state. Window messages sent back while it
+/// runs never need the state, so it is never borrowed twice.
+fn with_state<T: Default>(f: impl FnOnce(&mut State) -> T) -> T {
+    STATE.with(|state| {
+        state
+            .try_borrow_mut()
+            .map(|mut state| f(&mut state))
+            .unwrap_or_default()
+    })
+}
+
+impl State {
+    /// Shows or hides the hint. Returns whether its outline should fade.
+    fn update(&mut self, update: Update) -> bool {
+        let Some(windows) = &self.windows else {
+            return false;
+        };
+        match update {
+            Update::Show(hint) => {
+                let spot = |work: TargetRect, monitor: &str| {
+                    self.spots
+                        .get(monitor)
+                        .map(|&(x, y)| (work.left + x, work.top + y))
+                };
+                let scene = unsafe { prepare(hint, self.drag.is_some(), spot) };
+                let shown = scene.as_ref().is_some_and(|scene| unsafe {
+                    present_companion(windows, scene).is_some()
+                        && present_marker(windows, scene, 1.0).is_some()
+                });
+                if !shown {
+                    unsafe { hide(windows) };
+                }
+                self.scene = scene.filter(|_| shown);
+                self.scene.as_ref().is_some_and(|scene| {
+                    scene.hint.kind == HintKind::Result && scene.hint.target.is_some()
+                })
+            }
+            Update::Hide => {
+                unsafe { hide(windows) };
+                self.scene = None;
+                self.drag = None;
+                false
+            }
+        }
+    }
+
+    /// Redraws the fading outline. Returns whether it is still fading.
+    fn fade(&mut self) -> bool {
+        let (Some(windows), Some(scene)) = (&self.windows, &self.scene) else {
+            return false;
+        };
+        let opacity = scene.fade.map_or(0.0, |start| {
+            outline_opacity(scene.hint.kind, start.elapsed())
+        });
+        unsafe { present_marker(windows, scene, opacity) };
+        opacity > 0.0
+    }
+
+    fn start_drag(&mut self, grab: POINT) -> bool {
+        let Some(scene) = &self.scene else {
+            return false;
+        };
+        let bounds = scene.companion.bounds();
+        self.drag = Some(Drag {
+            grab,
+            origin: (bounds.left, bounds.top),
+        });
+        true
+    }
+
+    /// Moves the companion with the pointer and remembers the spot for this monitor.
+    fn drag_to(&mut self, at: POINT) {
+        let (Some(windows), Some(scene), Some(drag)) = (&self.windows, &mut self.scene, &self.drag)
+        else {
+            return;
+        };
+        let origin = (
+            drag.origin.0 + at.x - drag.grab.x,
+            drag.origin.1 + at.y - drag.grab.y,
+        );
+        let Some(moved) = companion_at(scene.work, Some(origin), scene.pill, &scene.metrics) else {
+            return;
+        };
+        scene.companion = moved;
+        let bounds = moved.bounds();
+        self.spots.insert(
+            scene.monitor.clone(),
+            (bounds.left - scene.work.left, bounds.top - scene.work.top),
+        );
+        unsafe { present_companion(windows, scene) };
+    }
+}
+
+unsafe fn create_windows() -> windows::core::Result<Windows> {
     static REGISTERED: OnceLock<windows::core::Result<()>> = OnceLock::new();
     unsafe {
         let instance = HINSTANCE(GetModuleHandleW(None)?.0);
         REGISTERED
             .get_or_init(|| {
-                let class = WNDCLASSW {
-                    lpfnWndProc: Some(window_proc),
-                    hInstance: instance,
-                    lpszClassName: CLASS,
-                    ..Default::default()
-                };
-                if RegisterClassW(&class) == 0 {
-                    Err(Error::from_thread())
-                } else {
-                    Ok(())
+                for (class, proc, background) in [
+                    (CLASS, Some(window_proc as WindowProc), HBRUSH::default()),
+                    (
+                        PASSIVE_CLASS,
+                        Some(passive_proc as WindowProc),
+                        HBRUSH(GetStockObject(BLACK_BRUSH).0),
+                    ),
+                    (HEAD_CLASS, Some(head_proc as WindowProc), HBRUSH::default()),
+                ] {
+                    let class = WNDCLASSW {
+                        lpfnWndProc: proc,
+                        hInstance: instance,
+                        lpszClassName: class,
+                        hbrBackground: background,
+                        ..Default::default()
+                    };
+                    if RegisterClassW(&class) == 0 {
+                        return Err(Error::from_thread());
+                    }
                 }
+                Ok(())
             })
             .clone()?;
-        let hwnd = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            CLASS,
-            w!("Howl action hint"),
-            WS_POPUP,
-            0,
-            0,
-            0,
-            0,
-            None,
-            None,
-            Some(instance),
-            None,
-        )?;
-        if let Err(error) = SetLayeredWindowAttributes(hwnd, COLOR_KEY, 0, LWA_COLORKEY) {
-            let _ = DestroyWindow(hwnd);
-            return Err(error);
-        }
-        Ok(hwnd)
-    }
-}
-
-unsafe fn display(hwnd: HWND, update: Update) {
-    unsafe {
-        let frame = match update {
-            Update::Show(hint) => frame(hint),
-            Update::Hide => None,
+        let passive =
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let create = |class, ex_style| {
+            CreateWindowExW(
+                ex_style,
+                class,
+                w!("Howl action hint"),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(instance),
+                None,
+            )
         };
-        let bounds = frame.as_ref().map(|frame| frame.layout.window);
-        FRAME.with(|current| current.replace(frame));
-        if let Some(bounds) = bounds {
-            let changed = SetWindowPos(
-                hwnd,
-                Some(HWND_TOPMOST),
-                bounds.left,
-                bounds.top,
-                bounds.width(),
-                bounds.height(),
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-            if changed.is_ok() {
-                let _ = InvalidateRect(Some(hwnd), None, false);
-                return;
+        let pill = create(CLASS, passive)?;
+        let parts = (|| {
+            let marker = create(PASSIVE_CLASS, passive)?;
+            match create(
+                HEAD_CLASS,
+                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            ) {
+                Ok(head) => Ok((marker, head)),
+                Err(error) => {
+                    let _ = DestroyWindow(marker);
+                    Err(error)
+                }
             }
-        }
-        let _ = ShowWindow(hwnd, SW_HIDE);
+        })();
+        let (marker, head) = match parts {
+            Ok(parts) => parts,
+            Err(error) => {
+                let _ = DestroyWindow(pill);
+                return Err(error);
+            }
+        };
+        let backdrop = match create(PASSIVE_CLASS, passive) {
+            Ok(backdrop) if frosted(backdrop) => Some(backdrop),
+            Ok(backdrop) => {
+                let _ = DestroyWindow(backdrop);
+                None
+            }
+            Err(_) => None,
+        };
+        Ok(Windows {
+            pill,
+            head,
+            marker,
+            backdrop,
+        })
     }
 }
 
-unsafe fn frame(hint: DisplayHint) -> Option<Frame> {
+/// Asks the desktop window manager for the frosted acrylic backdrop of a
+/// transient window, as flyouts and menus use, behind the whole window.
+/// Windows 10 and early Windows 11 refuse it.
+unsafe fn frosted(hwnd: HWND) -> bool {
+    let margins = MARGINS {
+        cxLeftWidth: -1,
+        cxRightWidth: -1,
+        cyTopHeight: -1,
+        cyBottomHeight: -1,
+    };
+    let backdrop = DWMSBT_TRANSIENTWINDOW;
+    unsafe {
+        SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA).is_ok()
+            && DwmExtendFrameIntoClientArea(hwnd, &margins).is_ok()
+            && DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                (&raw const backdrop).cast::<c_void>(),
+                size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+            )
+            .is_ok()
+    }
+}
+
+unsafe fn hide(windows: &Windows) {
+    for hwnd in [
+        Some(windows.pill),
+        Some(windows.head),
+        Some(windows.marker),
+        windows.backdrop,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+    }
+}
+
+/// Lays the hint out on the monitor of its target, or the primary monitor:
+/// the companion at the user's spot for that monitor (\`spot\`), else the top
+/// centre of the work area, nudged off the target unless the user is dragging it.
+unsafe fn prepare(
+    hint: DisplayHint,
+    dragging: bool,
+    spot: impl Fn(TargetRect, &str) -> Option<(i32, i32)>,
+) -> Option<Scene> {
     unsafe {
         let left = GetSystemMetrics(SM_XVIRTUALSCREEN);
         let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -303,94 +536,334 @@ unsafe fn frame(hint: DisplayHint) -> Option<Frame> {
         } else {
             MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY)
         };
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if !GetMonitorInfoW(monitor, (&raw mut info).cast()).as_bool() {
             return None;
         }
-        let work = info.rcWork;
-        let layout = layout(
-            hint.target,
-            desktop,
-            TargetRect {
-                left: work.left,
-                top: work.top,
-                right: work.right,
-                bottom: work.bottom,
-            },
-            text_width(&hint.text).saturating_add(2 * LABEL_PADDING + 1),
-        )?;
-        let wolf = keyed_pixels(hint.wolf, COLOR_KEY.0);
-        Some(Frame { hint, layout, wolf })
-    }
-}
-
-unsafe fn label_font() -> HFONT {
-    unsafe {
-        CreateFontW(
-            -18,
-            0,
-            0,
-            0,
-            FW_NORMAL.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            ANTIALIASED_QUALITY,
-            DEFAULT_PITCH.0 as u32,
-            w!("Segoe UI"),
-        )
-    }
-}
-
-/// Select the label font, falling back to the stock GUI font. Returns what to restore.
-unsafe fn select_label_font(dc: HDC, font: HFONT) -> HGDIOBJ {
-    unsafe {
-        if font.is_invalid() {
-            SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT))
+        let rect = info.monitorInfo.rcWork;
+        let work = TargetRect {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+        };
+        let name = &info.szDevice;
+        let monitor_name = String::from_utf16_lossy(
+            &name[..name.iter().position(|&c| c == 0).unwrap_or(name.len())],
+        );
+        let (mut dpi, mut dpi_y) = (96, 96);
+        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y).is_err() {
+            dpi = 96;
+        }
+        let metrics = Metrics::at_dpi(dpi);
+        let label = LabelDc::new(&metrics)?;
+        let lines = fit_lines(&hint.text, metrics.max_text_width(), |text| {
+            label.width(text)
+        });
+        let widest = lines
+            .iter()
+            .map(|line| label.width(line))
+            .max()
+            .unwrap_or(0);
+        let pill = metrics.pill_size(widest, lines.len());
+        let spot = spot(work, &monitor_name);
+        let placed = if dragging {
+            companion_at(work, spot, pill, &metrics)
         } else {
-            SelectObject(dc, HGDIOBJ(font.0))
+            companion(work, hint.target, spot, pill, &metrics)
+        }?;
+        Some(Scene {
+            hint,
+            desktop,
+            work,
+            monitor: monitor_name,
+            metrics,
+            lines,
+            pill,
+            companion: placed,
+            fade: None,
+        })
+    }
+}
+
+/// Draws the pill, its frosted backdrop and the wolf head.
+unsafe fn present_companion(windows: &Windows, scene: &Scene) -> Option<()> {
+    unsafe {
+        let Scene {
+            hint,
+            metrics,
+            companion,
+            ..
+        } = scene;
+        let label = LabelDc::new(metrics)?;
+        let surface = if windows.backdrop.is_some() {
+            GLASS_SURFACE
+        } else {
+            PLAIN_SURFACE
+        };
+        let mut canvas = paint_pill(companion, metrics, dot_color(hint.kind, hint.wolf), surface);
+        let boxes = text_boxes(companion, metrics, scene.lines.len());
+        let coverage = label.coverage(canvas.width, canvas.height, &scene.lines, &boxes)?;
+        canvas.tint(&coverage, INK);
+        if let Some(backdrop) = windows.backdrop {
+            let inset = companion.pill.grown(-1);
+            let radius = 2 * (inset.height() / 2).min(metrics.max_corner_radius);
+            let region =
+                CreateRoundRectRgn(0, 0, inset.width() + 1, inset.height() + 1, radius, radius);
+            SetWindowRgn(backdrop, Some(region), false);
+            let _ = SetWindowPos(
+                backdrop,
+                Some(HWND_TOPMOST),
+                inset.left,
+                inset.top,
+                inset.width(),
+                inset.height(),
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+        label.push(windows.pill, &canvas, companion.shadow)?;
+        match companion.wolf {
+            Some(at) => {
+                let wolf = Canvas {
+                    width: metrics.wolf,
+                    height: metrics.wolf,
+                    pixels: premultiplied(hint.wolf, metrics.wolf),
+                };
+                label.push(windows.head, &wolf, at)?;
+            }
+            None => {
+                let _ = ShowWindow(windows.head, SW_HIDE);
+            }
+        }
+        Some(())
+    }
+}
+
+/// Draws the target outline at \`opacity\` and, while targeting, the cursor;
+/// hides them when there is no target or the outline has faded.
+unsafe fn present_marker(windows: &Windows, scene: &Scene, opacity: f32) -> Option<()> {
+    unsafe {
+        let hint = &scene.hint;
+        let metrics = &scene.metrics;
+        let pointing = hint.wolf == WolfState::Targeting;
+        let marked = hint
+            .target
+            .filter(|_| opacity > 0.0)
+            .and_then(|target| marker(target, scene.desktop, pointing, metrics));
+        let Some(marked) = marked else {
+            let _ = ShowWindow(windows.marker, SW_HIDE);
+            return Some(());
+        };
+        let pointer = marked.cursor.map(|_| cursor(metrics.cursor));
+        let color = dot_color(hint.kind, hint.wolf);
+        let canvas = paint_marker(&marked, metrics, color, opacity, pointer.as_deref());
+        LabelDc::new(metrics)?.push(windows.marker, &canvas, marked.window)
+    }
+}
+
+/// A memory DC with the label font selected, for measuring and drawing text
+/// and for handing bitmaps to layered windows.
+struct LabelDc {
+    dc: HDC,
+    font: HFONT,
+    previous: HGDIOBJ,
+}
+
+impl LabelDc {
+    unsafe fn new(metrics: &Metrics) -> Option<Self> {
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            if dc.is_invalid() {
+                return None;
+            }
+            let font = CreateFontW(
+                -metrics.font,
+                0,
+                0,
+                0,
+                FW_SEMIBOLD.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                ANTIALIASED_QUALITY,
+                DEFAULT_PITCH.0 as u32,
+                w!("Segoe UI"),
+            );
+            let previous = if font.is_invalid() {
+                SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT))
+            } else {
+                SelectObject(dc, HGDIOBJ(font.0))
+            };
+            Some(Self { dc, font, previous })
+        }
+    }
+
+    /// How many pixels \`text\` needs on one line.
+    fn width(&self, text: &str) -> i32 {
+        let text: Vec<u16> = text.encode_utf16().collect();
+        let mut size = SIZE::default();
+        if unsafe { GetTextExtentPoint32W(self.dc, &text, &mut size) }.as_bool() {
+            size.cx
+        } else {
+            0
+        }
+    }
+
+    /// A 32-bit top-down DIB section.
+    unsafe fn bitmap(&self, width: i32, height: i32) -> Option<Dib> {
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        unsafe {
+            let bitmap =
+                CreateDIBSection(Some(self.dc), &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+            let dib = Dib {
+                bitmap,
+                bits: bits.cast(),
+                len: width.max(0) as usize * height.max(0) as usize,
+            };
+            (!bits.is_null()).then_some(dib)
+        }
+    }
+
+    /// How much of each pixel the text covers, from 0 to 255: each line drawn
+    /// in its box in black on white, so it works on a translucent pill.
+    unsafe fn coverage(
+        &self,
+        width: i32,
+        height: i32,
+        lines: &[String],
+        boxes: &[TargetRect],
+    ) -> Option<Vec<u8>> {
+        unsafe {
+            let mut dib = self.bitmap(width, height)?;
+            dib.pixels().fill(0x00ff_ffff);
+            let previous = SelectObject(self.dc, HGDIOBJ(dib.bitmap.0));
+            SetTextColor(self.dc, COLORREF(0));
+            SetBkMode(self.dc, TRANSPARENT);
+            for (line, at) in lines.iter().zip(boxes) {
+                let mut text: Vec<u16> = line.encode_utf16().collect();
+                let mut rect = RECT {
+                    left: at.left,
+                    top: at.top,
+                    right: at.right,
+                    bottom: at.bottom,
+                };
+                DrawTextW(
+                    self.dc,
+                    &mut text,
+                    &mut rect,
+                    DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+                );
+            }
+            let _ = GdiFlush();
+            let coverage = dib
+                .pixels()
+                .iter()
+                .map(|&pixel| {
+                    let sum = (pixel & 0xff) + ((pixel >> 8) & 0xff) + ((pixel >> 16) & 0xff);
+                    (255 - sum / 3) as u8
+                })
+                .collect();
+            let _ = SelectObject(self.dc, previous);
+            Some(coverage)
+        }
+    }
+
+    /// Shows \`canvas\` in layered window \`hwnd\` at \`at\`, topmost and without
+    /// activating it.
+    unsafe fn push(&self, hwnd: HWND, canvas: &Canvas, at: TargetRect) -> Option<()> {
+        unsafe {
+            let mut dib = self.bitmap(canvas.width, canvas.height)?;
+            dib.pixels().copy_from_slice(&canvas.pixels);
+            let previous = SelectObject(self.dc, HGDIOBJ(dib.bitmap.0));
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let updated = UpdateLayeredWindow(
+                hwnd,
+                None,
+                Some(&POINT {
+                    x: at.left,
+                    y: at.top,
+                }),
+                Some(&SIZE {
+                    cx: canvas.width,
+                    cy: canvas.height,
+                }),
+                Some(self.dc),
+                Some(&POINT::default()),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+            let _ = SelectObject(self.dc, previous);
+            updated.ok()?;
+            SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            )
+            .ok()
         }
     }
 }
 
-/// How many pixels the hint needs on one line in the label font.
-unsafe fn text_width(text: &[u16]) -> i32 {
-    unsafe {
-        let dc = CreateCompatibleDC(None);
-        if dc.is_invalid() {
-            return 0;
+impl Drop for LabelDc {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SelectObject(self.dc, self.previous);
+            if !self.font.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(self.font.0));
+            }
+            let _ = DeleteDC(self.dc);
         }
-        let font = label_font();
-        let previous = select_label_font(dc, font);
-        let mut size = SIZE::default();
-        let measured = GetTextExtentPoint32W(dc, text, &mut size).as_bool();
-        let _ = SelectObject(dc, previous);
-        if !font.is_invalid() {
-            let _ = DeleteObject(HGDIOBJ(font.0));
-        }
-        let _ = DeleteDC(dc);
-        if measured { size.cx } else { 0 }
+    }
+}
+
+/// A DIB section and its pixels, deleted when dropped.
+struct Dib {
+    bitmap: HBITMAP,
+    bits: *mut u32,
+    len: usize,
+}
+
+impl Dib {
+    fn pixels(&mut self) -> &mut [u32] {
+        unsafe { std::slice::from_raw_parts_mut(self.bits, self.len) }
+    }
+}
+
+impl Drop for Dib {
+    fn drop(&mut self) {
+        let _ = unsafe { DeleteObject(HGDIOBJ(self.bitmap.0)) };
     }
 }
 
 fn result_timer_delay(deadline: Instant, now: Instant) -> u32 {
     let nanos = deadline.saturating_duration_since(now).as_nanos();
     nanos.div_ceil(1_000_000).min(u128::from(RESULT_EXPIRY_MS)) as u32
-}
-
-fn native_rect(rect: TargetRect, origin: TargetRect) -> RECT {
-    RECT {
-        left: rect.left - origin.left,
-        top: rect.top - origin.top,
-        right: rect.right - origin.left,
-        bottom: rect.bottom - origin.top,
-    }
 }
 
 unsafe extern "system" fn window_proc(
@@ -406,137 +879,66 @@ unsafe extern "system" fn window_proc(
                 PostQuitMessage(0);
                 LRESULT(0)
             }
-            WM_PAINT => {
-                let mut paint = PAINTSTRUCT::default();
-                let dc = BeginPaint(hwnd, &mut paint);
-                FRAME.with(|frame| {
-                    if let Some(frame) = frame.borrow().as_ref() {
-                        draw(dc, frame, &paint.rcPaint);
-                    }
-                });
-                let _ = EndPaint(hwnd, &paint);
-                LRESULT(0)
-            }
             _ => DefWindowProcW(hwnd, message, wparam, lparam),
         }
     }
 }
 
-unsafe fn draw(dc: HDC, frame: &Frame, invalid: &RECT) {
-    let Layout {
-        target,
-        label,
-        wolf,
-        window,
-    } = frame.layout;
-    let accent = accent(frame.hint.kind, frame.hint.wolf);
+unsafe extern "system" fn passive_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     unsafe {
-        let brush = HBRUSH(GetStockObject(DC_BRUSH).0);
-        fill(dc, brush, invalid, COLOR_KEY);
-        if let Some(target) = target {
-            let outer = native_rect(target, window);
-            let x = BORDER.min(target.width());
-            let y = BORDER.min(target.height());
-            for edge in [
-                RECT {
-                    right: outer.left + x,
-                    ..outer
-                },
-                RECT {
-                    left: outer.right - x,
-                    ..outer
-                },
-                RECT {
-                    bottom: outer.top + y,
-                    ..outer
-                },
-                RECT {
-                    top: outer.bottom - y,
-                    ..outer
-                },
-            ] {
-                fill(dc, brush, &edge, accent);
-            }
+        match message {
+            WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+            _ => DefWindowProcW(hwnd, message, wparam, lparam),
         }
-        if let Some(wolf) = wolf {
-            draw_wolf(dc, &frame.wolf, native_rect(wolf, window));
-        }
-        let mut label = native_rect(label, window);
-        fill(dc, brush, &label, COLORREF(0x00261d17));
-        let stripe = RECT {
-            right: (label.left + BORDER).min(label.right),
-            ..label
+    }
+}
+
+/// The wolf head: the one part of the overlay that takes the mouse, so the
+/// user can drag the companion. It never activates, so the app keeps focus.
+unsafe extern "system" fn head_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        let pointer = || {
+            let mut at = POINT::default();
+            let _ = GetCursorPos(&mut at);
+            at
         };
-        fill(dc, brush, &stripe, accent);
-        if label.right - label.left > 2 * LABEL_PADDING {
-            label.left += LABEL_PADDING;
-            label.right -= LABEL_PADDING;
-            let font = label_font();
-            let previous = select_label_font(dc, font);
-            SetTextColor(dc, COLORREF(0x00ffffff));
-            SetBkMode(dc, TRANSPARENT);
-            let mut text = frame.hint.text.clone();
-            DrawTextW(
-                dc,
-                &mut text,
-                &mut label,
-                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
-            );
-            let _ = SelectObject(dc, previous);
-            if !font.is_invalid() {
-                let _ = DeleteObject(HGDIOBJ(font.0));
+        match message {
+            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            WM_SETCURSOR => {
+                SetCursor(LoadCursorW(None, IDC_SIZEALL).ok());
+                LRESULT(1)
             }
+            WM_LBUTTONDOWN => {
+                let grab = pointer();
+                if with_state(|state| state.start_drag(grab)) {
+                    SetCapture(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                let at = pointer();
+                with_state(|state| state.drag_to(at));
+                LRESULT(0)
+            }
+            WM_LBUTTONUP | WM_CAPTURECHANGED => {
+                with_state(|state| state.drag = None);
+                if message == WM_LBUTTONUP {
+                    let _ = ReleaseCapture();
+                }
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, message, wparam, lparam),
         }
-    }
-}
-
-/// Outline and label stripe colour. Failed or unconfirmed results never use the
-/// success green.
-fn accent(kind: HintKind, wolf: WolfState) -> COLORREF {
-    match (kind, wolf) {
-        (_, WolfState::Error) => COLORREF(0x005f4fe0),
-        (_, WolfState::NotConfirmed | WolfState::Stopped) => COLORREF(0x00b0a4a8),
-        (HintKind::Progress, _) => COLORREF(0x00ffd033),
-        (HintKind::ConfirmationRequired, _) => COLORREF(0x0033bcff),
-        (HintKind::Result, _) => COLORREF(0x009ee254),
-    }
-}
-
-unsafe fn draw_wolf(dc: HDC, pixels: &[u32], at: RECT) {
-    let info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: WOLF_SIZE,
-            biHeight: -WOLF_SIZE,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    unsafe {
-        SetDIBitsToDevice(
-            dc,
-            at.left,
-            at.top,
-            WOLF_SIZE as u32,
-            WOLF_SIZE as u32,
-            0,
-            0,
-            0,
-            WOLF_SIZE as u32,
-            pixels.as_ptr().cast(),
-            &info,
-            DIB_RGB_COLORS,
-        );
-    }
-}
-
-unsafe fn fill(dc: HDC, brush: HBRUSH, rect: &RECT, color: COLORREF) {
-    unsafe {
-        SetDCBrushColor(dc, color);
-        FillRect(dc, rect, brush);
     }
 }
 
@@ -550,7 +952,7 @@ mod tests {
             Update::Show(DisplayHint {
                 kind,
                 wolf: WolfState::Idle,
-                text: vec![],
+                text: String::new(),
                 target: None,
             })
         };
@@ -561,44 +963,49 @@ mod tests {
     }
 
     #[test]
-    fn only_successful_results_are_green() {
-        let green = accent(HintKind::Result, WolfState::Done);
-        assert_eq!(accent(HintKind::Result, WolfState::Idle), green);
-        for wolf in [
-            WolfState::Error,
-            WolfState::NotConfirmed,
-            WolfState::Stopped,
-        ] {
-            assert_ne!(accent(HintKind::Result, wolf), green, "{wolf:?}");
-        }
-        assert_ne!(
-            accent(HintKind::Result, WolfState::Error),
-            accent(HintKind::Result, WolfState::Stopped)
-        );
-    }
-
-    #[test]
     fn a_refused_save_name_fits_in_the_label() {
-        use crate::{
-            overlay::layout::MAX_LABEL_WIDTH,
-            skills::{
-                FileSkills,
-                session::{Journal, save},
-            },
+        use crate::skills::{
+            FileSkills,
+            session::{Journal, save},
         };
+        let metrics = Metrics::at_dpi(96);
+        let label = unsafe { LabelDc::new(&metrics) }.unwrap();
+        let measure = |text: &str| label.width(text);
         let dir = std::env::temp_dir().join(format!("howlpc-label-fit-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut store = FileSkills::open(dir.join("skills.txt")).unwrap();
         for name in ["test", "remember the milk", "continue later", "uncheck all"] {
             let reply = save(&mut store, &mut Journal::default(), name);
             assert!(!reply.done, "{name}: {}", reply.message);
-            let text: Vec<u16> = reply.message.encode_utf16().collect();
-            let width = unsafe { text_width(&text) };
-            assert!(width > 0, "the label font measures text");
-            let needed = width.saturating_add(2 * LABEL_PADDING + 1);
-            assert!(needed <= MAX_LABEL_WIDTH, "{needed} px: {}", reply.message);
+            assert!(measure(&reply.message) > 0, "the label font measures text");
+            let lines = fit_lines(&reply.message, metrics.max_text_width(), measure);
+            let whole = reply
+                .message
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert_eq!(lines.join(" "), whole, "shortened: {}", reply.message);
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn text_coverage_is_dark_where_the_text_is_drawn() {
+        let metrics = Metrics::at_dpi(96);
+        let label = unsafe { LabelDc::new(&metrics) }.unwrap();
+        let line = TargetRect {
+            left: 4,
+            top: 2,
+            right: 96,
+            bottom: 2 + metrics.line_height,
+        };
+        let coverage = unsafe { label.coverage(100, 24, &["Listening".into()], &[line]) }.unwrap();
+        assert_eq!(coverage.len(), 100 * 24);
+        assert!(coverage.iter().any(|&c| c > 200), "the text is drawn");
+        assert!(
+            coverage[..100].iter().all(|&c| c == 0),
+            "nothing above the line"
+        );
     }
 
     #[test]

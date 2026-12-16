@@ -1,0 +1,421 @@
+use std::time::Duration;
+
+use super::{
+    contract::{HintKind, TargetRect},
+    label::{INK, Metrics, SURFACE},
+    layout::{Companion, Marker},
+};
+
+/// The overlay window's pixels as top-down premultiplied 0xAARRGGBB, the format
+/// a 32-bit layered window takes.
+pub(super) struct Canvas {
+    pub width: i32,
+    pub height: i32,
+    pub pixels: Vec<u32>,
+}
+
+impl Canvas {
+    pub fn new(width: i32, height: i32) -> Self {
+        let len = usize::try_from(width.max(0)).unwrap_or(0)
+            * usize::try_from(height.max(0)).unwrap_or(0);
+        Self {
+            width,
+            height,
+            pixels: vec![0; len],
+        }
+    }
+
+    #[cfg(test)]
+    pub fn pixel(&self, x: i32, y: i32) -> u32 {
+        self.index(x, y).map_or(0, |index| self.pixels[index])
+    }
+
+    fn index(&self, x: i32, y: i32) -> Option<usize> {
+        ((0..self.width).contains(&x) && (0..self.height).contains(&y))
+            .then(|| (y * self.width + x) as usize)
+    }
+
+    /// Draws `color` (0xRRGGBB) over pixel (x, y) at `coverage` from 0 to 1.
+    fn blend(&mut self, x: i32, y: i32, color: u32, coverage: f32) {
+        let alpha = (coverage.clamp(0.0, 1.0) * 255.0).round() as u32;
+        if alpha == 0 {
+            return;
+        }
+        let source = (alpha << 24)
+            | [16, 8, 0]
+                .iter()
+                .map(|shift| (((color >> shift) & 0xff) * alpha / 255) << shift)
+                .sum::<u32>();
+        self.over(x, y, source);
+    }
+
+    /// Composites a premultiplied pixel over pixel (x, y).
+    fn over(&mut self, x: i32, y: i32, source: u32) {
+        let Some(index) = self.index(x, y) else {
+            return;
+        };
+        let keep = 255 - (source >> 24);
+        let below = self.pixels[index];
+        self.pixels[index] = [24, 16, 8, 0]
+            .iter()
+            .map(|shift| {
+                let channel = ((source >> shift) & 0xff) + ((below >> shift) & 0xff) * keep / 255;
+                channel.min(255) << shift
+            })
+            .sum();
+    }
+
+    /// Draws `color` over each pixel at its `coverage` from 0 to 255, such as
+    /// a text mask the size of the canvas.
+    pub fn tint(&mut self, coverage: &[u8], color: u32) {
+        for (index, &amount) in coverage.iter().enumerate().take(self.pixels.len()) {
+            if amount > 0 {
+                let (x, y) = (index as i32 % self.width, index as i32 / self.width);
+                self.blend(x, y, color, f32::from(amount) / 255.0);
+            }
+        }
+    }
+
+    /// Composites premultiplied square art over `at`.
+    fn image(&mut self, at: TargetRect, pixels: &[u32]) {
+        for (row, line) in pixels.chunks(at.width().max(1) as usize).enumerate() {
+            for (column, &pixel) in line.iter().enumerate() {
+                if pixel >> 24 != 0 {
+                    self.over(at.left + column as i32, at.top + row as i32, pixel);
+                }
+            }
+        }
+    }
+
+    /// Paints `color` over `bounds` at the coverage `shape` gives each pixel centre.
+    fn shape(&mut self, bounds: TargetRect, color: u32, shape: impl Fn(f32, f32) -> f32) {
+        for y in bounds.top.max(0)..bounds.bottom.min(self.height) {
+            for x in bounds.left.max(0)..bounds.right.min(self.width) {
+                self.blend(x, y, color, shape(x as f32 + 0.5, y as f32 + 0.5));
+            }
+        }
+    }
+}
+
+/// Signed distance from (x, y) to a rectangle with rounded corners; negative inside.
+fn rounded(rect: [f32; 4], radius: f32, x: f32, y: f32) -> f32 {
+    let [left, top, right, bottom] = rect;
+    let half_width = (right - left) / 2.0;
+    let half_height = (bottom - top) / 2.0;
+    let radius = radius.min(half_width).min(half_height);
+    let qx = (x - (left + right) / 2.0).abs() - (half_width - radius);
+    let qy = (y - (top + bottom) / 2.0).abs() - (half_height - radius);
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - radius
+}
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn local(rect: TargetRect, origin: TargetRect) -> TargetRect {
+    TargetRect {
+        left: rect.left - origin.left,
+        top: rect.top - origin.top,
+        right: rect.right - origin.left,
+        bottom: rect.bottom - origin.top,
+    }
+}
+
+/// How long a result's outline stays at full strength, then fades out.
+const RESULT_FLASH: Duration = Duration::from_millis(250);
+const RESULT_FADE: Duration = Duration::from_millis(650);
+/// The light halo around the outline.
+const HALO: u32 = 0xffffff;
+/// Opacity of the pill's light surface over a frosted system backdrop, and on
+/// its own. Either way ink text keeps at least 8:1 contrast, even over black.
+pub(super) const GLASS_SURFACE: f32 = 0.72;
+pub(super) const PLAIN_SURFACE: f32 = 0.94;
+
+/// How strongly the target outline shows \`elapsed\` after the hint appeared:
+/// fully while working or asking, and for a result a brief flash that fades out.
+pub(super) fn outline_opacity(kind: HintKind, elapsed: Duration) -> f32 {
+    if kind != HintKind::Result {
+        return 1.0;
+    }
+    let fading = elapsed.saturating_sub(RESULT_FLASH);
+    (1.0 - fading.as_secs_f32() / RESULT_FADE.as_secs_f32()).clamp(0.0, 1.0)
+}
+
+/// Coverage of the band between distances \`inner\` and \`outer\` from a shape's edge.
+fn band(distance: f32, inner: f32, outer: f32) -> f32 {
+    (distance - inner + 0.5)
+        .min(outer - distance + 0.5)
+        .clamp(0.0, 1.0)
+}
+
+fn edges(rect: TargetRect) -> [f32; 4] {
+    [rect.left, rect.top, rect.right, rect.bottom].map(|edge| edge as f32)
+}
+
+/// The pill window: the shadow outside the pill, a faint ink keyline, the light
+/// surface at \`surface\` opacity and the status dot in \`dot\`. Text goes in
+/// [\`text_boxes\`] afterwards.
+pub(super) fn paint_pill(
+    companion: &Companion,
+    metrics: &Metrics,
+    dot: u32,
+    surface: f32,
+) -> Canvas {
+    let window = companion.shadow;
+    let mut canvas = Canvas::new(window.width(), window.height());
+    let area = local(window, window);
+    let pill = local(companion.pill, window);
+    let bounds = edges(pill);
+    let radius = (pill.height() as f32 / 2.0).min(metrics.max_corner_radius as f32);
+    let keyline = (metrics.border as f32 / 2.0).max(1.0).round();
+    let shadow = |offset: f32, blur: f32, opacity: f32| {
+        move |x: f32, y: f32| {
+            let outside = (0.5 + rounded(bounds, radius, x, y)).clamp(0.0, 1.0);
+            let distance = rounded(bounds, radius, x, y - offset);
+            opacity * (1.0 - smoothstep(-blur, blur, distance)) * outside
+        }
+    };
+    let offset = metrics.shadow_offset as f32;
+    canvas.shape(
+        area,
+        0x000000,
+        shadow(offset, metrics.shadow as f32 - offset, 0.16),
+    );
+    canvas.shape(area, 0x000000, shadow(offset / 2.0, offset, 0.10));
+    canvas.shape(pill, INK, |x, y| {
+        band(rounded(bounds, radius, x, y), -keyline, 0.0) * 0.16
+    });
+    let inner = [
+        bounds[0] + keyline,
+        bounds[1] + keyline,
+        bounds[2] - keyline,
+        bounds[3] - keyline,
+    ];
+    canvas.shape(pill, SURFACE, |x, y| {
+        (0.5 - rounded(inner, radius - keyline, x, y)).clamp(0.0, 1.0) * surface
+    });
+    let center_x = (pill.left + metrics.padding) as f32 + metrics.dot as f32 / 2.0;
+    let center_y = (pill.top + metrics.vertical_padding) as f32 + metrics.line_height as f32 / 2.0;
+    let dot_radius = metrics.dot as f32 / 2.0;
+    canvas.shape(pill, dot, |x, y| {
+        (dot_radius + 0.5 - (x - center_x).hypot(y - center_y)).clamp(0.0, 1.0)
+    });
+    canvas
+}
+
+/// The marker window: a thin rounded outline just outside the target in
+/// \`color\` at \`opacity\`, with a light halo so it shows on dark controls, and
+/// the target cursor from premultiplied \`cursor\` pixels.
+pub(super) fn paint_marker(
+    marker: &Marker,
+    metrics: &Metrics,
+    color: u32,
+    opacity: f32,
+    cursor: Option<&[u32]>,
+) -> Canvas {
+    let window = marker.window;
+    let mut canvas = Canvas::new(window.width(), window.height());
+    if opacity > 0.0 {
+        let target = local(marker.target, window);
+        let bounds = edges(target);
+        let radius = metrics.outline_radius as f32;
+        let line = metrics.border as f32;
+        let halo = line + metrics.halo as f32;
+        let reach = target.grown(metrics.outline_reach() + 1);
+        canvas.shape(reach, HALO, |x, y| {
+            band(rounded(bounds, radius, x, y), line, halo) * 0.9 * opacity
+        });
+        canvas.shape(reach, color, |x, y| {
+            band(rounded(bounds, radius, x, y), 0.0, line) * opacity
+        });
+    }
+    if let (Some(at), Some(pixels)) = (marker.cursor, cursor) {
+        canvas.image(local(at, window), pixels);
+    }
+    canvas
+}
+
+/// Where each of \`lines\` lines of text goes in the pill window: one line
+/// height apart, starting after the dot and ending at the pill's padding.
+pub(super) fn text_boxes(
+    companion: &Companion,
+    metrics: &Metrics,
+    lines: usize,
+) -> Vec<TargetRect> {
+    let pill = local(companion.pill, companion.shadow);
+    (0..lines as i32)
+        .map(|line| {
+            let top = pill.top + metrics.vertical_padding + line * metrics.line_height;
+            TargetRect {
+                left: pill.left + metrics.text_inset(),
+                top,
+                right: pill.right - metrics.padding,
+                bottom: top + metrics.line_height,
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        super::layout::{companion, marker},
+        *,
+    };
+
+    const ACCENT: u32 = 0xcc5120;
+    const DOT: u32 = 0x2f8a57;
+    const DESKTOP: TargetRect = TargetRect {
+        left: 0,
+        top: 0,
+        right: 1600,
+        bottom: 900,
+    };
+    const TARGET: TargetRect = TargetRect {
+        left: 600,
+        top: 500,
+        right: 760,
+        bottom: 540,
+    };
+
+    fn opaque(color: u32) -> u32 {
+        0xff00_0000 | color
+    }
+
+    fn pill(dpi: u32, lines: usize, surface: f32) -> (Companion, Metrics, Canvas) {
+        let metrics = Metrics::at_dpi(dpi);
+        let size = metrics.pill_size(metrics.max_text_width() / 2, lines);
+        let placed = companion(DESKTOP, None, None, size, &metrics).unwrap();
+        let canvas = paint_pill(&placed, &metrics, DOT, surface);
+        (placed, metrics, canvas)
+    }
+
+    #[test]
+    fn paints_a_light_pill_with_a_status_dot_and_a_soft_shadow() {
+        for dpi in [96, 144] {
+            let (placed, metrics, canvas) = pill(dpi, 1, 1.0);
+            assert_eq!(
+                (canvas.width, canvas.height),
+                (placed.shadow.width(), placed.shadow.height())
+            );
+            let pill = local(placed.pill, placed.shadow);
+            let middle = (pill.top + pill.bottom) / 2;
+            assert_eq!(
+                canvas.pixel((pill.left + pill.right) / 2, middle),
+                opaque(SURFACE)
+            );
+            let dot_x = pill.left + metrics.padding + metrics.dot / 2;
+            assert_eq!(canvas.pixel(dot_x, middle), opaque(DOT));
+            let corner = canvas.pixel(pill.left, pill.top) >> 24;
+            assert!(corner < 128, "the corner is rounded, alpha {corner}");
+            let below = canvas.pixel(
+                (pill.left + pill.right) / 2,
+                pill.bottom + metrics.shadow_offset,
+            );
+            assert!(
+                (8..128).contains(&(below >> 24)),
+                "shadow alpha {}",
+                below >> 24
+            );
+            assert_eq!(below & 0x00ff_ffff, 0, "the shadow is a dark tint");
+        }
+    }
+
+    #[test]
+    fn a_frosted_pill_lets_the_backdrop_through_without_shadow_inside() {
+        for surface in [GLASS_SURFACE, PLAIN_SURFACE] {
+            let (placed, _, canvas) = pill(96, 1, surface);
+            let pill = local(placed.pill, placed.shadow);
+            let centre = canvas.pixel((pill.left + pill.right) / 2, (pill.top + pill.bottom) / 2);
+            let alpha = centre >> 24;
+            assert_eq!(alpha, (surface * 255.0).round() as u32);
+            let expected = (SURFACE & 0xff) * alpha / 255;
+            assert_eq!(centre & 0xff, expected, "no shadow darkens the inside");
+        }
+    }
+
+    #[test]
+    fn text_coverage_tints_the_pill_in_ink() {
+        let (placed, metrics, mut canvas) = pill(96, 1, GLASS_SURFACE);
+        let at = text_boxes(&placed, &metrics, 1)[0];
+        let index = (at.top * canvas.width + at.left) as usize;
+        let mut coverage = vec![0; canvas.pixels.len()];
+        coverage[index] = 255;
+        canvas.tint(&coverage, INK);
+        assert_eq!(canvas.pixel(at.left, at.top), opaque(INK));
+        assert_ne!(canvas.pixel(at.left + 1, at.top), opaque(INK));
+    }
+
+    #[test]
+    fn draws_a_thin_haloed_rounded_outline_outside_the_target_and_the_cursor() {
+        for dpi in [96, 144] {
+            let metrics = Metrics::at_dpi(dpi);
+            let marked = marker(TARGET, DESKTOP, true, &metrics).unwrap();
+            let side = metrics.cursor as usize;
+            let cursor = vec![opaque(0x654321); side * side];
+            let canvas = paint_marker(&marked, &metrics, ACCENT, 1.0, Some(&cursor));
+            let target = local(marked.target, marked.window);
+            let y = target.top + target.height() / 4;
+            for x in [target.left - 1, target.left - metrics.border] {
+                assert_eq!(
+                    canvas.pixel(x, y),
+                    opaque(ACCENT),
+                    "line at {x} ({dpi} dpi)"
+                );
+            }
+            let halo = canvas.pixel(target.left - metrics.outline_reach(), y);
+            assert_eq!(halo >> 24, 230, "light halo at {dpi} dpi");
+            assert_eq!(
+                canvas.pixel(target.left, y),
+                0,
+                "the control stays uncovered"
+            );
+            let corner = canvas.pixel(target.left - 1, target.top - 1);
+            assert!(corner >> 24 < 255, "the outline's corners are rounded");
+            let at = local(marked.cursor.unwrap(), marked.window);
+            assert_eq!(canvas.pixel(at.left + 4, at.top + 4), opaque(0x654321));
+        }
+    }
+
+    #[test]
+    fn a_result_outline_flashes_then_fades_out() {
+        let at = |ms| outline_opacity(HintKind::Result, Duration::from_millis(ms));
+        assert_eq!(at(0), 1.0);
+        assert_eq!(at(250), 1.0);
+        assert!((0.4..0.6).contains(&at(575)));
+        assert_eq!(at(900), 0.0);
+        assert_eq!(at(5_000), 0.0);
+        for kind in [HintKind::Progress, HintKind::ConfirmationRequired] {
+            assert_eq!(outline_opacity(kind, Duration::from_secs(60)), 1.0);
+        }
+        let metrics = Metrics::at_dpi(96);
+        let marked = marker(TARGET, DESKTOP, false, &metrics).unwrap();
+        let faded = paint_marker(&marked, &metrics, ACCENT, 0.0, None);
+        assert!(faded.pixels.iter().all(|&pixel| pixel == 0));
+    }
+
+    #[test]
+    fn text_boxes_sit_inside_the_pill_after_the_dot() {
+        for dpi in [96, 144] {
+            for lines in [1, 2] {
+                let (placed, metrics, canvas) = pill(dpi, lines, 1.0);
+                let boxes = text_boxes(&placed, &metrics, lines);
+                assert_eq!(boxes.len(), lines);
+                let pill = local(placed.pill, placed.shadow);
+                for line in &boxes {
+                    assert_eq!(line.height(), metrics.line_height);
+                    assert!(line.left > pill.left + metrics.padding + metrics.dot);
+                    assert_eq!(line.right, pill.right - metrics.padding);
+                    for (x, y) in [(line.left, line.top), (line.right - 1, line.bottom - 1)] {
+                        assert_eq!(canvas.pixel(x, y) >> 24, 255, "({x}, {y}) at {dpi} dpi");
+                    }
+                }
+                assert_eq!(
+                    boxes[lines - 1].bottom + metrics.vertical_padding,
+                    pill.bottom
+                );
+            }
+        }
+    }
+}
