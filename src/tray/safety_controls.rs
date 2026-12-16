@@ -10,7 +10,7 @@ use howlpc::core::contract::Report;
 use std::{
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -86,42 +86,63 @@ const ARMED: u8 = 1;
 const PAUSED: u8 = 2;
 
 /// Off while nothing runs; armed while a command acts; paused once the user touched the
-/// mouse or keyboard, until they choose Continue or Stop.
+/// mouse or keyboard, until they choose Continue or Stop. While a step question is open,
+/// input goes to the question and pauses nothing, and a pause already in effect stays.
 #[derive(Debug, Default)]
-pub struct PauseLatch(AtomicU8);
+pub struct PauseLatch {
+    state: AtomicU8,
+    asking: AtomicBool,
+}
 
 impl PauseLatch {
     pub fn arm(&self) {
         let _ = self
-            .0
+            .state
             .compare_exchange(OFF, ARMED, Ordering::SeqCst, Ordering::SeqCst);
     }
 
     pub fn disarm(&self) {
-        self.0.store(OFF, Ordering::SeqCst);
+        self.state.store(OFF, Ordering::SeqCst);
     }
 
     /// The user touched the mouse or keyboard. True when this paused the command.
     pub fn touched(&self) -> bool {
-        self.0
-            .compare_exchange(ARMED, PAUSED, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
+        !self.is_asking()
+            && self
+                .state
+                .compare_exchange(ARMED, PAUSED, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
     }
 
     /// The user chose Continue. True when the command was paused.
     pub fn resume(&self) -> bool {
-        self.0
+        self.state
             .compare_exchange(PAUSED, ARMED, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
     }
 
     #[cfg(test)]
     pub fn is_armed(&self) -> bool {
-        self.0.load(Ordering::SeqCst) == ARMED
+        self.state.load(Ordering::SeqCst) == ARMED
     }
 
     pub fn is_paused(&self) -> bool {
-        self.0.load(Ordering::SeqCst) == PAUSED
+        self.state.load(Ordering::SeqCst) == PAUSED
+    }
+
+    /// A step question is open in the running command.
+    pub fn is_asking(&self) -> bool {
+        self.asking.load(Ordering::SeqCst)
+    }
+
+    /// Show a step question with `ask`. Input aimed at the question does not pause the
+    /// command, and a pause in effect before the question is still in effect after it,
+    /// so the step waits for Continue or Stop. The answer is never changed here.
+    pub fn while_asking<T>(&self, ask: impl FnOnce() -> T) -> T {
+        self.asking.store(true, Ordering::SeqCst);
+        let answer = ask();
+        self.asking.store(false, Ordering::SeqCst);
+        answer
     }
 
     /// Wait while paused. False when the command was stopped meanwhile.
@@ -448,6 +469,46 @@ mod tests {
         assert!(latch.is_armed());
         latch.disarm();
         assert!(!latch.resume());
+    }
+
+    #[test]
+    fn input_aimed_at_a_step_question_does_not_pause_the_command() {
+        let latch = PauseLatch::default();
+        latch.arm();
+        let approved = latch.while_asking(|| {
+            assert!(latch.is_asking());
+            assert!(
+                !latch.touched(),
+                "clicking OK or pressing Enter is not a pause"
+            );
+            true
+        });
+        assert!(approved, "the answer comes back unchanged");
+        assert!(!latch.is_asking());
+        assert!(latch.is_armed(), "no Continue is needed after the question");
+        assert!(latch.touched(), "a touch after the question still pauses");
+    }
+
+    #[test]
+    fn a_pause_from_before_a_step_question_holds_the_step_after_an_ok() {
+        let latch = PauseLatch::default();
+        latch.arm();
+        assert!(latch.touched());
+        let approved = latch.while_asking(|| {
+            assert!(!latch.touched());
+            true
+        });
+        assert!(approved);
+        assert!(latch.is_paused(), "the question did not clear the pause");
+        let shows = RefCell::new(0);
+        let started = Instant::now();
+        let stopped = || started.elapsed() >= Duration::from_millis(30);
+        assert!(
+            !show_then_wait(&|| *shows.borrow_mut() += 1, &stopped, &latch, DWELL, POLL),
+            "Stop while still paused means the approved step never runs"
+        );
+        assert_eq!(*shows.borrow(), 0, "the step waits for Continue");
+        assert!(latch.resume(), "Continue releases it");
     }
 
     #[test]

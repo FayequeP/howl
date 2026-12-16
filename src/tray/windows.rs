@@ -1013,7 +1013,14 @@ impl App {
     fn answer_step(&mut self, ask: planner::Ask) {
         self.voice_hint_detail = Some("Waiting for your answer".into());
         self.render_voice_status();
-        let answer = unsafe { safety::confirm_timed(self.command, &ask.question, CONFIRM_TIMEOUT) };
+        let answer = unsafe {
+            safety::confirm_in_task(
+                self.command,
+                &ask.question,
+                CONFIRM_TIMEOUT,
+                &self.controls.pause,
+            )
+        };
         ask.answer(answer == Answer::Approved);
     }
 
@@ -1103,8 +1110,8 @@ impl App {
     }
 
     /// Ask about a risky step of a saved-task replay with the live path's timed box, log
-    /// the answer, and hand it back to the replay. While the box is open the command is
-    /// not acting, so the click that answers it does not pause the replay.
+    /// the answer, and hand it back to the replay. The click that answers it does not
+    /// pause the replay, and a pause from before the question still holds the step.
     fn confirm_saved_step(&mut self, question: SavedStepQuestion) {
         if self.voice_status != Status::Working {
             return;
@@ -1117,9 +1124,14 @@ impl App {
         ));
         self.hint_target = None;
         self.render_voice_status();
-        self.safety.sync(true, false, &self.controls.pause);
-        let answer =
-            unsafe { safety::confirm_timed(self.command, &question.question(), CONFIRM_TIMEOUT) };
+        let answer = unsafe {
+            safety::confirm_in_task(
+                self.command,
+                &question.question(),
+                CONFIRM_TIMEOUT,
+                &self.controls.pause,
+            )
+        };
         self.controls
             .log
             .record(question.entry(answer, CONFIRM_TIMEOUT.as_secs()));

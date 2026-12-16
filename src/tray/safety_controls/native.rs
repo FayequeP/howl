@@ -305,6 +305,10 @@ fn observe(input: Option<Input>, held: Option<(Held, bool)>, tagged: bool, injec
     let ours = howl_input(tagged, injected, || {
         controls().is_some_and(|controls| controls.dispatch.covers(Instant::now()))
     });
+    // Input aimed at an open step question is not a touch; the watch starts again after it.
+    if controls().is_some_and(|controls| controls.pause.is_asking()) {
+        return;
+    }
     let touched = WATCH
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -722,6 +726,27 @@ pub unsafe fn confirm_timed(owner: HWND, question: &str, limit: Duration) -> Ans
         }
         timed_answer(result == IDOK, waited, limit)
     }
+}
+
+/// Ask a step question while a command runs, with [`confirm_timed`]. The click or key
+/// that answers it does not pause the command, and a pause already in effect stays, so
+/// the step then waits for Continue or Stop. Afterwards the pointer's new place is the
+/// watch's anchor, so moving back from the box is not a touch either.
+pub unsafe fn confirm_in_task(
+    owner: HWND,
+    question: &str,
+    limit: Duration,
+    pause: &PauseLatch,
+) -> Answer {
+    let answer = pause.while_asking(|| unsafe { confirm_timed(owner, question, limit) });
+    if let Some(watch) = WATCH
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_mut()
+    {
+        *watch = InputWatch::after_continue(now_ms(), cursor());
+    }
+    answer
 }
 
 unsafe extern "system" fn confirm_tick(_: HWND, _: u32, _: usize, _: u32) {
