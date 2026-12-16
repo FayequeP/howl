@@ -1,5 +1,6 @@
 pub mod contract;
 pub mod explorer;
+pub mod guide;
 pub mod speech;
 
 use crate::{
@@ -21,6 +22,9 @@ use contract::{CommandResolver, Resolution};
 /// - `toggle <checkbox>`
 /// - `select <name>`
 /// - `scroll up|down [<n> [lines]] [in <name>]` (unnamed scroll needs a document)
+///
+/// Guide phrasing ("where is X", "show me where X is") only points at a control and is
+/// parsed by [`guide::parse`], never by this resolver.
 pub struct Grammar;
 
 const INVOKE_VERBS: &[&str] = &["click", "press", "invoke", "tap", "open", "choose", "hit"];
@@ -354,16 +358,22 @@ pub fn vocabulary(snapshot: &Snapshot) -> Vec<String> {
         .iter()
         .map(|element| normalize_name(&element.name))
         .collect();
-    let mut words: Vec<String> = [INVOKE_VERBS, TYPE_VERBS, BARE_BUTTONS, GRAMMAR_WORDS]
-        .concat()
-        .into_iter()
-        .map(str::to_owned)
-        .chain(names.iter().flat_map(|name| {
-            name.split(|c: char| !(c.is_alphanumeric() || "'".contains(c)))
-                .filter(|word| !word.is_empty())
-                .map(str::to_owned)
-        }))
-        .collect();
+    let mut words: Vec<String> = [
+        INVOKE_VERBS,
+        TYPE_VERBS,
+        BARE_BUTTONS,
+        GRAMMAR_WORDS,
+        guide::GUIDE_WORDS,
+    ]
+    .concat()
+    .into_iter()
+    .map(str::to_owned)
+    .chain(names.iter().flat_map(|name| {
+        name.split(|c: char| !(c.is_alphanumeric() || "'".contains(c)))
+            .filter(|word| !word.is_empty())
+            .map(str::to_owned)
+    }))
+    .collect();
     words.sort();
     words.dedup();
     words
