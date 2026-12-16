@@ -970,14 +970,14 @@ mod tests {
                 lpfnWndProc: Some(plain_proc),
                 hInstance: instance,
                 hbrBackground: HBRUSH::default(),
-                lpszClassName: w!("ZiplineStepQuestionTest"),
+                lpszClassName: w!("HowlStepQuestionTest"),
                 ..Default::default()
             };
             RegisterClassW(&class);
             let window = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
-                w!("ZiplineStepQuestionTest"),
-                w!("Zipline step question test"),
+                w!("HowlStepQuestionTest"),
+                w!("Howl step question test"),
                 WS_OVERLAPPED,
                 0,
                 0,
