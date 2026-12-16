@@ -35,6 +35,13 @@ pub struct Progress {
     pub detail: String,
 }
 
+/// What is on disk for the local model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OnDisk {
+    pub runtime: bool,
+    pub model: bool,
+}
+
 /// The local model folder: the runtime in `llama-b13335` and the models in
 /// `models`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,6 +92,17 @@ impl LocalInstall {
         })
     }
 
+    /// Which of the runtime and `model` are complete on disk now.
+    pub fn on_disk(&self, model: &ModelSpec) -> OnDisk {
+        OnDisk {
+            runtime: self.check_runtime().is_ok(),
+            model: matches!(
+                fs::metadata(self.model_path(model)),
+                Ok(meta) if meta.is_file() && meta.len() == model.bytes
+            ),
+        }
+    }
+
     fn check_runtime(&self) -> Result<(), LocalModelError> {
         let dir = self.runtime_dir();
         let missing: Vec<&str> = RUNTIME_FILES
@@ -107,18 +125,30 @@ impl LocalInstall {
     /// Download whatever of the runtime and `model` is missing or damaged,
     /// verify each against its pinned checksum and only then move it into
     /// place. A file that fails verification is deleted.
+    ///
+    /// `approved` is what was on disk when the user agreed to the download.
+    /// If anything that was there then is missing now, the user did not
+    /// approve fetching it, so nothing is downloaded.
     pub fn download(
         &self,
         model: &ModelSpec,
+        approved: OnDisk,
         mut on_progress: impl FnMut(Progress),
     ) -> Result<Installed, LocalModelError> {
+        let now = self.on_disk(model);
+        let need_runtime = !now.runtime;
+        let need_model = !now.model;
+        let unapproved = [
+            (need_runtime && approved.runtime, RUNTIME_ITEM),
+            (need_model && approved.model, model.name),
+        ];
+        if let Some((_, item)) = unapproved.into_iter().find(|(more, _)| *more) {
+            return Err(LocalModelError::NotApproved {
+                item: item.to_owned(),
+            });
+        }
         fs::create_dir_all(self.root.join("models"))
             .map_err(|err| LocalModelError::Disk(err.to_string()))?;
-        let need_runtime = self.check_runtime().is_err();
-        let need_model = !matches!(
-            fs::metadata(self.model_path(model)),
-            Ok(meta) if meta.is_file() && meta.len() == model.bytes
-        );
         let total = (if need_runtime { RUNTIME_BYTES } else { 0 })
             + if need_model { model.bytes } else { 0 };
         let mut done_before = 0u64;
@@ -373,6 +403,56 @@ mod tests {
                 model: install.model_path(&TINY),
             })
         );
+        fs::remove_dir_all(&install.root).unwrap();
+    }
+
+    #[test]
+    fn a_download_fetches_nothing_beyond_what_was_approved() {
+        let install = LocalInstall::new(temp_root("approved"));
+        let runtime = install.runtime_dir();
+        fs::create_dir_all(install.root.join("models")).unwrap();
+        fs::write(install.model_path(&TINY), b"abcd").unwrap();
+        let runtime_only = install.on_disk(&TINY);
+        assert_eq!(
+            runtime_only,
+            OnDisk {
+                runtime: false,
+                model: true
+            }
+        );
+
+        // The model file goes while the question about the runtime is open.
+        fs::remove_file(install.model_path(&TINY)).unwrap();
+        let mut progress = Vec::new();
+        let error = install
+            .download(&TINY, runtime_only, |step| progress.push(step))
+            .unwrap_err();
+        assert_eq!(
+            error,
+            LocalModelError::NotApproved {
+                item: "Tiny".into()
+            }
+        );
+        assert!(
+            error.to_string().contains("nothing was downloaded"),
+            "{error}"
+        );
+        assert!(progress.is_empty(), "nothing started: {progress:?}");
+        assert!(
+            !install
+                .model_path(&TINY)
+                .with_extension("gguf.download")
+                .exists()
+        );
+
+        // With everything on disk, nothing is fetched and the install is ready.
+        fs::write(install.model_path(&TINY), b"abcd").unwrap();
+        fs::create_dir_all(&runtime).unwrap();
+        for name in RUNTIME_FILES {
+            fs::write(runtime.join(name), b"x").unwrap();
+        }
+        let ready = install.on_disk(&TINY);
+        assert!(install.download(&TINY, ready, |_| {}).is_ok());
         fs::remove_dir_all(&install.root).unwrap();
     }
 
