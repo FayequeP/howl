@@ -383,6 +383,61 @@ pub fn vocabulary(snapshot: &Snapshot) -> Vec<String> {
     words
 }
 
+/// Whether the typed box or speech reads `text` as an instruction in some window: guide
+/// phrasing, gesture or menu wording, or a grammar command, typed or spoken. The
+/// resolvers are asked about a window with a control of every role named after every
+/// run of words in `text`, so whatever control the instruction names is there.
+pub fn reads_as_instruction(text: &str) -> bool {
+    if guide::parse(text).is_some() {
+        return true;
+    }
+    let window = every_control_named_in(text);
+    gestures::resolve_gesture(text, &window) != gestures::GestureResolution::Unmatched
+        || Grammar.resolve(text, &window) != Resolution::Unmatched
+        || speech::SpeechResolver::default().resolve(text, &window) != Resolution::Unmatched
+}
+
+/// A window with one control of each role for every run of consecutive words in `text`,
+/// and for the search field that spoken searches type into.
+fn every_control_named_in(text: &str) -> Snapshot {
+    const ROLES: [Role; 5] = [
+        Role::Button,
+        Role::Edit,
+        Role::Checkbox,
+        Role::Document,
+        Role::Other,
+    ];
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let mut names: Vec<String> = (0..words.len())
+        .flat_map(|start| (start + 1..=words.len()).map(move |end| (start, end)))
+        .map(|(start, end)| {
+            words[start..end]
+                .join(" ")
+                .trim_matches(|c: char| !c.is_alphanumeric())
+                .to_owned()
+        })
+        .filter(|name| !name.is_empty())
+        .chain([speech::SEARCH_FIELD.to_owned()])
+        .collect();
+    names.sort();
+    names.dedup();
+    let elements = names
+        .iter()
+        .flat_map(|name| ROLES.map(|role| (role, name)))
+        .zip(1..)
+        .map(|((role, name), id)| Element {
+            reference: crate::uia::contract::ElementRef { snapshot: 1, id },
+            role,
+            name: name.clone(),
+        })
+        .collect();
+    Snapshot {
+        version: 1,
+        quality: TreeQuality::Usable,
+        elements,
+    }
+}
+
 fn try_modes<'s>(
     targets: Targets<'s>,
     mut f: impl FnMut(Targets<'s>) -> DetailedResolution<'s>,
