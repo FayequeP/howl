@@ -209,9 +209,12 @@ pub fn check(form: &Form, credentials: &CredentialStore) -> Result<Next, String>
     }
     if let Some(provider) = form.provider.key_provider()
         && form.key.trim().is_empty()
-        && !models::has_api_key(credentials, provider, &form.base_url()).unwrap_or(false)
     {
-        return Err("Paste your API key, then press Switch on.".into());
+        match models::has_api_key(credentials, provider, &form.base_url()) {
+            Ok(true) => {}
+            Ok(false) => return Err("Paste your API key, then press Switch on.".into()),
+            Err(failure) => return Err(failure.message().into()),
+        }
     }
     Ok(Next::Notice(models::privacy_notice(&settings)))
 }
@@ -258,11 +261,12 @@ pub fn apply(
     commit(form, &next, accepted, file, credentials)
 }
 
-/// Forget the key saved for the form's provider.
+/// Forget the key saved for the form's provider and the address it shows.
 pub fn forget_key(form: &Form, credentials: &CredentialStore) -> String {
     match form.provider.key_provider() {
-        Some(provider) => match models::forget_api_key(credentials, provider) {
-            Ok(()) => "The saved key is forgotten.".into(),
+        Some(provider) => match models::forget_api_key(credentials, provider, &form.base_url()) {
+            Ok(true) => "The saved key is forgotten.".into(),
+            Ok(false) => "No key is saved for this service, so nothing was forgotten.".into(),
             Err(failure) => failure.message().into(),
         },
         None => String::new(),
@@ -509,6 +513,58 @@ mod tests {
             reloaded.key_status(&credentials),
             "No key is saved for this service yet."
         );
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn forget_removes_only_the_key_saved_for_the_address_in_the_form() {
+        let credentials = CredentialStore::default();
+        let saved = key_form();
+        models::save_api_key(
+            &credentials,
+            KeyProvider::OpenAiCompatible,
+            &saved.base_url(),
+            "sk-test",
+        )
+        .unwrap();
+        let has_key = |form: &Form| {
+            models::has_api_key(
+                &credentials,
+                KeyProvider::OpenAiCompatible,
+                &form.base_url(),
+            )
+            .unwrap()
+        };
+
+        let mut other = key_form();
+        other.address = "https://models.example.com/v1".into();
+        assert_eq!(
+            forget_key(&other, &credentials),
+            "No key is saved for this service, so nothing was forgotten."
+        );
+        assert!(has_key(&saved), "the first service keeps its key");
+
+        assert_eq!(
+            forget_key(&saved, &credentials),
+            "The saved key is forgotten."
+        );
+        assert!(!has_key(&saved));
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn a_key_that_cannot_be_read_is_a_storage_error_and_nothing_is_switched_on() {
+        let file = settings_file("unreadable");
+        let credentials = CredentialStore::unreadable();
+        let storage = ModelFailure::CredentialStore.message();
+        let form = key_form();
+        assert_eq!(
+            apply(&form, &file, &credentials, |_| panic!("no notice")),
+            Err(storage.into())
+        );
+        assert_eq!(file.load(), Ok(ModelSettings::Off));
+        assert_eq!(form.key_status(&credentials), storage);
+        assert_eq!(forget_key(&form, &credentials), storage);
     }
 
     #[test]
