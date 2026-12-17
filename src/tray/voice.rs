@@ -375,7 +375,14 @@ fn work(
         let status = |text: &str| post_skill(UpdateKind::Wolf(WolfState::Working, text.to_owned()));
         let finished = match request.job {
             Job::Typed(text) => {
-                match skills::handle(&text, &mut journal, &mut presenter, &post_skill, &stopped) {
+                match skills::handle(
+                    &text,
+                    &mut journal,
+                    &mut presenter,
+                    &controls.log,
+                    &post_skill,
+                    &stopped,
+                ) {
                     Some(finished) => finished,
                     None => match target {
                         Some(target) => {
@@ -415,9 +422,14 @@ fn work(
                 }
                 None => Finished::without_action(None, NO_TARGET),
             },
-            Job::Replay(name) => {
-                skills::replay_by_name(&name, &mut journal, &mut presenter, &post_skill, &stopped)
-            }
+            Job::Replay(name) => skills::replay_by_name(
+                &name,
+                &mut journal,
+                &mut presenter,
+                &controls.log,
+                &post_skill,
+                &stopped,
+            ),
             Job::Listen(hold_mode) => {
                 let loaded = voice.get_or_load(Instant::now(), || {
                     status(LOADING_VOICE);
@@ -461,6 +473,7 @@ fn work(
                         &text,
                         &mut journal,
                         &mut presenter,
+                        &controls.log,
                         &post_skill,
                         &stopped,
                     ) {
