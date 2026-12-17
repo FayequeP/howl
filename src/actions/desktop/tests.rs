@@ -310,6 +310,36 @@ fn app_resolution_prefers_registration_then_absolute_directories_only() {
 }
 
 #[test]
+fn a_whole_file_name_in_a_title_beats_a_stem_or_a_name_cut_at_a_dash() {
+    let no_ids = |_: &WindowInfo| None;
+    let east = window(1, 10, "Budget - East.txt - Notepad", "notepad.exe");
+    let stem = window(2, 20, "Budget - Notepad", "notepad.exe");
+    let wanted = window(3, 30, "Budget.xlsx - Excel", "excel.exe");
+    let budget = ShellWindow::Named("Budget.xlsx".into());
+    assert_eq!(
+        attribute_opened(
+            &[],
+            &[east.clone(), stem.clone(), wanted.clone()],
+            0,
+            &budget,
+            &no_ids
+        ),
+        Some((wanted, Attribution::Title))
+    );
+    assert_eq!(
+        attribute_opened(&[], std::slice::from_ref(&east), 0, &budget, &no_ids),
+        None,
+        "a title cut at its first dash is not the file"
+    );
+    let dashed = ShellWindow::Named("Budget - East.txt".into());
+    assert_eq!(
+        attribute_opened(&[], &[stem, east.clone()], 0, &dashed, &no_ids),
+        Some((east, Attribution::Title)),
+        "a name with a dash in it is matched whole"
+    );
+}
+
+#[test]
 fn a_document_opened_through_the_shell_is_found_by_its_whole_file_name() {
     let no_ids = |_: &WindowInfo| None;
     let other = window(1, 10, "Budget.txt - Notepad", "notepad.exe");

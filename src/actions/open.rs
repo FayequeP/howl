@@ -209,38 +209,30 @@ pub fn listed(title: &str) -> String {
     }
 }
 
-/// Window titles, front first, as a list for the planner shows them, each a selector
-/// [`running`] switches to that window by: [`listed`], or the whole title where two
-/// would list alike, and then ` #1`, ` #2` and on, front first, where titles are the same.
-pub fn listed_all(titles: &[String]) -> Vec<String> {
-    let short = titles.iter().map(|title| listed(title)).collect::<Vec<_>>();
-    let whole = titles
+/// Open windows, front first, as a list for the planner names them: each by a selector
+/// [`running`] brings back that same window. That is [`listed`] where it does; otherwise
+/// the whole title with the window's id, as `Untitled - Notepad #1234`.
+pub fn selectors(windows: &[WindowInfo]) -> Vec<String> {
+    windows
         .iter()
-        .zip(&short)
-        .map(
-            |(title, shown)| match short.iter().filter(|other| *other == shown).count() {
-                1 => shown.clone(),
-                _ => flat(title),
-            },
-        )
-        .collect::<Vec<_>>();
-    let alike =
-        |shown: &String, among: &[String]| among.iter().filter(|other| *other == shown).count();
-    whole
-        .iter()
-        .enumerate()
-        .map(|(index, shown)| match alike(shown, &whole) {
-            1 => shown.clone(),
-            _ => format!("{shown} #{}", alike(shown, &whole[..index]) + 1),
+        .map(|window| {
+            let shown = listed(&window.title);
+            match running(&shown, windows) {
+                Ok(found) if found.window == window.window => shown,
+                _ => format!("{} #{}", flat(&window.title), window.window.handle),
+            }
         })
         .collect()
 }
 
-/// A selector's base and its place among windows with that title (` #1` is 0).
-fn numbered(name: &str) -> Option<(&str, usize)> {
-    let (base, number) = name.trim().rsplit_once(" #")?;
-    let number = number.parse::<usize>().ok().filter(|&number| number >= 1)?;
-    Some((base, number - 1))
+/// The window a [`selectors`] id names: its title, then ` #` and its id.
+fn by_id(name: &str, windows: &[WindowInfo]) -> Option<WindowInfo> {
+    let (title, id) = name.trim().rsplit_once(" #")?;
+    let id = id.parse::<usize>().ok()?;
+    windows
+        .iter()
+        .find(|window| window.window.handle == id && flat(&window.title) == title)
+        .cloned()
 }
 
 /// The app name a title ends with (`Budget.xlsx - Excel`), without a decoration such
@@ -292,8 +284,12 @@ fn one(found: Vec<WindowInfo>) -> Result<WindowInfo, DesktopError> {
 
 /// The one open main window `name` names. Several are refused as ambiguous, front
 /// first; dialogs are left out, since switching to their window brings them along.
-/// A leading "the" is dropped only when the whole name matches nothing.
+/// A leading "the" is dropped only when the whole name matches nothing. A selector
+/// with a window's id (see [`selectors`]) names that window alone.
 pub fn running(name: &str, windows: &[WindowInfo]) -> Result<WindowInfo, DesktopError> {
+    if let Some(window) = by_id(name, windows) {
+        return Ok(window);
+    }
     let found = |name: &str| {
         one(windows
             .iter()
@@ -301,15 +297,9 @@ pub fn running(name: &str, windows: &[WindowInfo]) -> Result<WindowInfo, Desktop
             .cloned()
             .collect())
     };
-    match (found(name), without_the(name), numbered(name)) {
-        (Err(DesktopError::NoMatch), _, Some((base, place))) => match found(base) {
-            Err(DesktopError::Ambiguous(several)) if place < several.len() => {
-                Ok(several[place].clone())
-            }
-            _ => Err(DesktopError::NoMatch),
-        },
-        (Err(DesktopError::NoMatch), Some(rest), _) => found(rest),
-        (result, _, _) => result,
+    match (found(name), without_the(name)) {
+        (Err(DesktopError::NoMatch), Some(rest)) => found(rest),
+        (result, _) => result,
     }
 }
 
@@ -354,6 +344,9 @@ pub fn resolve(text: &str, places: &impl Places) -> Result<Opening, DesktopError
 
 fn app(name: &str, places: &impl Places) -> Result<Opening, DesktopError> {
     let windows = places.windows()?;
+    if let Some(window) = by_id(name, &windows) {
+        return Ok(Opening::Switch(window));
+    }
     let found = |name: &str| {
         windows
             .iter()

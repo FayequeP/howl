@@ -68,6 +68,15 @@ pub fn parse_with<'a>(text: &'a str, names_window: &dyn Fn(&str) -> bool) -> Opt
     {
         return Some(Quick::Open(literal));
     }
+    // A whole open window's title, punctuation and all, before anything is stripped.
+    if let Some(rest) = SWITCH
+        .iter()
+        .find_map(|verb| strip_prefix_ignoring_case(raw, verb))
+        .map(str::trim)
+        .filter(|rest| !rest.is_empty() && names_window(rest))
+    {
+        return Some(Quick::Switch(rest));
+    }
     let mut text = raw.trim_end_matches(['.', '!', '?']).trim();
     if let Some(start) = text.len().checked_sub(" please".len())
         && text
@@ -205,6 +214,28 @@ mod tests {
         }
         assert_eq!(parse_with("switch to Excel and type hi", &open), None);
         assert_eq!(parse("switch to Research and Development - Excel"), None);
+    }
+
+    #[test]
+    fn a_window_title_is_checked_whole_with_its_punctuation_first() {
+        let titles = ["Review!", "Review", "Done."];
+        let open = |name: &str| titles.contains(&name);
+        assert_eq!(
+            parse_with("switch to Review!", &open),
+            Some(Quick::Switch("Review!"))
+        );
+        assert_eq!(
+            parse_with("switch to Review", &open),
+            Some(Quick::Switch("Review"))
+        );
+        assert_eq!(
+            parse_with("go to Done.", &open),
+            Some(Quick::Switch("Done."))
+        );
+        assert_eq!(
+            parse_with("go to Review.", &open),
+            Some(Quick::Switch("Review"))
+        );
     }
 
     #[test]

@@ -568,23 +568,31 @@ impl ShellWindow {
         window: &WindowInfo,
         app_id: &dyn Fn(&WindowInfo) -> Option<String>,
     ) -> bool {
-        let split = |name: &str| {
-            let name = name.trim().to_lowercase();
-            match name.rsplit_once('.') {
-                Some((stem, extension))
-                    if !stem.is_empty() && (1..=5).contains(&extension.len()) =>
-                {
-                    (stem.to_owned(), Some(extension.to_owned()))
-                }
-                _ => (name, None),
-            }
+        self.closeness(window, app_id).is_some()
+    }
+
+    /// How surely `window` is one: 0 by its program, its app id, or a title that starts
+    /// with the whole file or folder name; 1 by a title that leaves the extension out
+    /// (`Budget - Excel` for `Budget.xlsx`); `None` when it is not one.
+    pub fn closeness(
+        &self,
+        window: &WindowInfo,
+        app_id: &dyn Fn(&WindowInfo) -> Option<String>,
+    ) -> Option<u8> {
+        const SEPARATORS: [&str; 3] = [" - ", " — ", " – "];
+        // The title is `name`, or `name` then a separator and only the app's name.
+        let names = |title: &str, name: &str, whole: bool| {
+            title == name
+                || SEPARATORS.iter().any(|separator| {
+                    title
+                        .strip_prefix(name)
+                        .and_then(|rest| rest.strip_prefix(separator))
+                        .is_some_and(|app| {
+                            whole || !SEPARATORS.iter().any(|other| app.contains(other))
+                        })
+                })
         };
-        // The whole file name, or the stem when the title leaves the extension out.
-        let same_file = |shown: &str, name: &str| match (split(shown), split(name)) {
-            ((shown, Some(a)), (name, Some(b))) => shown == name && a == b,
-            ((shown, _), (name, _)) => shown == name,
-        };
-        match self {
+        let found = match self {
             ShellWindow::Program(program) => {
                 !program.is_empty() && process_stem(&window.process) == *program
             }
@@ -592,16 +600,25 @@ impl ShellWindow {
                 app_id(window).is_some_and(|found| found.eq_ignore_ascii_case(id))
             }
             ShellWindow::Named(name) => {
-                let first = [" - ", " — ", " – "]
-                    .iter()
-                    .filter_map(|separator| window.title.split_once(separator))
-                    .map(|(first, _)| first)
-                    .min_by_key(|first| first.len())
-                    .unwrap_or(&window.title);
-                !name.trim().is_empty() && same_file(first, name)
+                let name = name.trim().to_lowercase();
+                let title = window.title.trim().to_lowercase();
+                if name.is_empty() {
+                    return None;
+                }
+                if names(&title, &name, true) {
+                    return Some(0);
+                }
+                let stem = name
+                    .rsplit_once('.')
+                    .filter(|(stem, extension)| {
+                        !stem.is_empty() && (1..=5).contains(&extension.len())
+                    })
+                    .map(|(stem, _)| stem);
+                return stem.filter(|stem| names(&title, stem, false)).map(|_| 1);
             }
             ShellWindow::Unknown => false,
-        }
+        };
+        found.then_some(0)
     }
 }
 
@@ -749,9 +766,14 @@ pub fn attribute_opened(
     }
     let new = after
         .iter()
-        .filter(|found| {
-            !before.iter().any(|old| old.window == found.window) && window.shows(found, app_id)
-        })
+        .filter(|found| !before.iter().any(|old| old.window == found.window))
+        .filter_map(|found| Some((window.closeness(found, app_id)?, found)))
+        .collect::<Vec<_>>();
+    let closest = new.iter().map(|(closeness, _)| *closeness).min();
+    let new = new
+        .into_iter()
+        .filter(|(closeness, _)| Some(*closeness) == closest)
+        .map(|(_, found)| found)
         .collect::<Vec<_>>();
     let attribution = match window {
         ShellWindow::Program(_) => Attribution::ProcessName,

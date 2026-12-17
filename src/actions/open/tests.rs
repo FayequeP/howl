@@ -229,32 +229,50 @@ fn every_title_the_planner_is_shown_switches_to_its_window() {
 }
 
 #[test]
-fn titles_that_list_alike_get_selectors_that_each_switch_to_their_own_window() {
+fn every_selector_the_planner_is_shown_is_unique_and_switches_to_its_own_window() {
     let prefix = "Quarterly revenue forecast for the northern region FY2027 dra";
     let windows = [
-        window(1, &format!("{prefix}ft v3.xlsx - Excel"), "EXCEL.EXE"),
-        window(2, &format!("{prefix}ft v4.xlsx - Excel"), "EXCEL.EXE"),
-        window(3, "Untitled - Notepad", "notepad.exe"),
-        window(4, "Untitled - Notepad", "notepad.exe"),
-        window(5, "Inbox - Outlook", "OUTLOOK.EXE"),
+        window(1, "Project", "notepad.exe"),
+        window(2, "Project", "notepad.exe"),
+        window(3, "Project #1", "notepad.exe"),
+        window(4, "Excel", "EXCEL.EXE"),
+        window(5, "Budget - Excel", "EXCEL.EXE"),
+        window(6, &format!("{prefix}ft v3.xlsx - Excel"), "EXCEL.EXE"),
+        window(7, &format!("{prefix}ft v4.xlsx - Excel"), "EXCEL.EXE"),
+        window(8, "Inbox - Outlook", "OUTLOOK.EXE"),
     ];
-    let titles = windows
-        .iter()
-        .map(|window| window.title.clone())
-        .collect::<Vec<_>>();
-    let selectors = listed_all(&titles);
-    let mut unique = selectors.clone();
+    let shown = selectors(&windows);
+    let mut unique = shown.clone();
     unique.sort();
     unique.dedup();
-    assert_eq!(unique.len(), windows.len(), "{selectors:?}");
-    for (selector, shown) in selectors.iter().zip(&windows) {
+    assert_eq!(unique.len(), windows.len(), "{shown:?}");
+    for (selector, window) in shown.iter().zip(&windows) {
         assert_eq!(
             running(selector, &windows).as_ref(),
-            Ok(shown),
+            Ok(window),
+            "{selector}"
+        );
+        let pc = Pc {
+            windows: windows.to_vec(),
+            ..Pc::default()
+        };
+        assert_eq!(
+            resolve(selector, &pc),
+            Ok(Opening::Switch(window.clone())),
             "{selector}"
         );
     }
-    assert_eq!(selectors[4], "Inbox - Outlook");
+    assert_eq!(
+        shown[7], "Inbox - Outlook",
+        "a title that is unique is listed as it is"
+    );
+    let mut reordered = windows.to_vec();
+    reordered.swap(0, 1);
+    assert_eq!(
+        running(&shown[1], &reordered).as_ref(),
+        Ok(&windows[1]),
+        "a selector still names its window after the windows change order"
+    );
 }
 
 #[test]

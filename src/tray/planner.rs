@@ -154,7 +154,7 @@ pub trait Desk {
     /// the front, launching nothing. On success the scope is that window. Returns `true`
     /// once it is in front, and its program's image name for the activity log.
     fn switch(&mut self, window: &str) -> Result<(bool, String), String>;
-    /// Titles of the open app windows, front first.
+    /// The open app windows, front first, named as [`open::selectors`] names them.
     fn windows(&mut self) -> Vec<String>;
     /// Whether an app window is in front for the desk to act in.
     fn window_in_front(&self) -> bool;
@@ -445,9 +445,11 @@ struct State<'d, 'p> {
     /// The program of the window the last switch went to, which the activity log names
     /// it by.
     switched: Option<String>,
-    /// An open whose name came to an open window, and that window's program, which the
-    /// activity log names it by.
-    opens_window: Option<(String, String)>,
+    /// An open whose name is an open window's title, or came to an open window, and that
+    /// window's program when it was found, which the activity log names it by.
+    opens_window: Option<(String, Option<String>)>,
+    /// The window titles the model was last shown, which an open may name.
+    shown_windows: Vec<String>,
 }
 
 impl State<'_, '_> {
@@ -485,7 +487,7 @@ impl State<'_, '_> {
                 .opens_window
                 .as_ref()
                 .filter(|(opened, _)| opened == app)
-                .map(|(_, program)| ("Open", Some(program.as_str()))),
+                .map(|(_, program)| ("Open", program.as_deref())),
             _ => None,
         };
         if let Some((verb, program)) = to_window {
@@ -587,11 +589,25 @@ impl State<'_, '_> {
     }
 
     /// Note what an open comes to, so the activity log names an open window by its
-    /// program rather than the title the model chose.
-    fn note_opening(&mut self, app: &str, opening: &Opening) {
-        self.opens_window = match opening {
-            Opening::Switch(window) => Some((app.to_owned(), window.process.clone())),
-            Opening::Launch { .. } => None,
+    /// program, or as "a window" when it was not found, never by the title the model
+    /// chose. What was noted before a question stands if the window has closed since.
+    fn note_opening(&mut self, app: &str, opening: Option<&Opening>) {
+        let caption = self
+            .shown_windows
+            .iter()
+            .any(|title| title == app || open::listed(title) == app);
+        let noted = match opening {
+            Some(Opening::Switch(window)) => Some((app.to_owned(), Some(window.process.clone()))),
+            _ if caption => Some((app.to_owned(), None)),
+            _ => None,
+        };
+        let earlier = self
+            .opens_window
+            .take()
+            .filter(|(opened, program)| opened == app && program.is_some());
+        self.opens_window = match (noted, earlier) {
+            (Some((_, None)) | None, Some(earlier)) => Some(earlier),
+            (noted, _) => noted,
         };
     }
 
@@ -738,11 +754,12 @@ impl State<'_, '_> {
         };
         match op {
             Op::Open { app } => {
-                let opening = match self.desk.opening(app) {
+                let opening = self.desk.opening(app);
+                self.note_opening(app, opening.as_ref().ok());
+                let opening = match opening {
                     Ok(opening) => opening,
                     Err(problem) => return failed(problem),
                 };
-                self.note_opening(app, &opening);
                 let impact = safety::launch_impact(app, &opening);
                 if impact.needs_approval() && *approved != Some(impact) {
                     if !self.confirm_launch(op, app, impact) {
@@ -1100,7 +1117,9 @@ impl Observer for Bridge<'_, '_, '_> {
     }
 
     fn windows(&mut self) -> Vec<String> {
-        self.0.borrow_mut().desk.windows()
+        let mut state = self.0.borrow_mut();
+        state.shown_windows = state.desk.windows();
+        state.shown_windows.clone()
     }
 
     fn evidence(&mut self, _action: &Action, _before: &Table) -> Evidence {
@@ -1131,12 +1150,11 @@ impl Approver for Bridge<'_, '_, '_> {
         {
             request.impact = planner_impact(impact);
         }
-        let answer = (state.people.ask)(&Question::from_request(&request));
-        if let Op::Open { app } = &request.op
-            && let Ok(opening) = state.desk.opening(app)
-        {
-            state.note_opening(app, &opening);
+        if let Op::Open { app } = &request.op {
+            let opening = state.desk.opening(app).ok();
+            state.note_opening(app, opening.as_ref());
         }
+        let answer = (state.people.ask)(&Question::from_request(&request));
         // Stop logs its own line where it closed the question.
         if let Some(answer) = answer.filter(|answer| *answer != Answer::Stopped) {
             state.log_answer(&request.op, answer);
@@ -1731,6 +1749,7 @@ pub fn run(
         typed: std::mem::take(&mut planned.typed),
         switched: None,
         opens_window: None,
+        shown_windows: Vec::new(),
     });
     let task = &mut planned.task;
     let outcome = task.run(&mut Boundaries {
@@ -2639,6 +2658,10 @@ mod tests {
         /// What opening an app by this name really starts, as a Start menu entry's
         /// shortcut says; an app not listed starts its own program.
         starts: Vec<(&'static str, &'static str)>,
+        /// Titles of windows closed so far, such as while a question was open.
+        closed: Rc<RefCell<Vec<String>>>,
+        /// Looking up what an open comes to fails.
+        lookup_fails: bool,
     }
 
     impl FakeDesk {
@@ -2656,6 +2679,9 @@ mod tests {
         }
 
         fn opening(&mut self, app: &str) -> Result<Opening, String> {
+            if self.lookup_fails || self.closed.borrow().iter().any(|closed| closed == app) {
+                return Err(format!("No open window is \"{app}\"."));
+            }
             if let Some(open) = self.windows.iter().position(|window| window.title == app) {
                 let program = app.rsplit(" - ").next().unwrap_or(app);
                 return Ok(Opening::Switch(WindowInfo {
@@ -2675,7 +2701,7 @@ mod tests {
                 .iter()
                 .find(|(name, _)| *name == app)
                 .map_or_else(
-                    || format!(r"C:\Programs\{app}.exe"),
+                    || format!(r"C:\Program Files\{app}\{app}.exe"),
                     |(_, runs)| runs.to_string(),
                 );
             Ok(Opening::Launch {
@@ -2723,6 +2749,7 @@ mod tests {
                 return Vec::new();
             }
             let front = self.window().title.clone();
+            let closed = self.closed.borrow();
             std::iter::once(front.clone())
                 .chain(
                     self.windows
@@ -2730,6 +2757,7 @@ mod tests {
                         .map(|window| window.title.clone())
                         .filter(|title| *title != front),
                 )
+                .filter(|title| !closed.contains(title))
                 .collect()
         }
 
@@ -2808,6 +2836,8 @@ mod tests {
         stop: Rc<Cell<bool>>,
         /// The user presses Stop while a step question is open.
         stop_while_asked: bool,
+        /// This window closes while a step question is open.
+        close_while_asked: Option<&'static str>,
     }
 
     impl Rig {
@@ -2830,6 +2860,8 @@ mod tests {
                 nothing_in_front: false,
                 nowhere: NoWindow,
                 starts: Vec::new(),
+                closed: Rc::default(),
+                lookup_fails: false,
             };
             Self {
                 log,
@@ -2841,6 +2873,7 @@ mod tests {
                 model_on: Box::new(|| true),
                 stop: Rc::default(),
                 stop_while_asked: false,
+                close_while_asked: None,
             }
         }
 
@@ -2883,8 +2916,11 @@ mod tests {
             };
             let questions = &mut self.questions;
             let stop_while_asked = self.stop_while_asked;
+            let closes = self.close_while_asked;
+            let closed = self.desk.closed.clone();
             let mut ask = |question: &Question| {
                 questions.push(question.clone());
+                closed.borrow_mut().extend(closes.map(str::to_owned));
                 stopped_while_asked.set(stop_while_asked);
                 Some(answer)
             };
@@ -4602,6 +4638,57 @@ mod tests {
                 .any(|line| line.contains("SyntheticTitle")),
             "{lines:?} {approved_lines:?}"
         );
+    }
+
+    #[test]
+    fn an_open_of_a_window_that_closed_during_its_question_never_logs_the_title() {
+        let title = "Personnel SyntheticTitle - Notepad";
+        let mut rig = Rig::new();
+        rig.desk.windows[1].title = title.into();
+        rig.close_while_asked = Some(title);
+        let mut declined = model(&[&[
+            r#"{"step":1,"goal":"Notepad is in front"}"#,
+            r#"{"act":1,"step":1,"do":"open","app":"Personnel SyntheticTitle - Notepad"}"#,
+        ]]);
+        rig.run(&mut task("open Notepad"), &mut declined, false, usize::MAX);
+        let lines = rig.log_lines();
+        assert_eq!(rig.questions.len(), 1);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("action: open the notepad window")),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("SyntheticTitle")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn an_open_of_a_listed_window_the_lookup_cannot_find_is_logged_as_a_window() {
+        let title = "Personnel SyntheticTitle - Notepad";
+        for answer in [false, true] {
+            let mut rig = Rig::new();
+            rig.desk.windows[1].title = title.into();
+            rig.desk.lookup_fails = true;
+            let mut model = model(&[&[
+                r#"{"step":1,"goal":"Notepad is in front"}"#,
+                r#"{"act":1,"step":1,"do":"open","app":"Personnel SyntheticTitle - Notepad"}"#,
+            ]]);
+            rig.run(&mut task("open Notepad"), &mut model, answer, usize::MAX);
+            let lines = rig.log_lines();
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("action: open a window")),
+                "{lines:?}"
+            );
+            assert!(
+                !lines.iter().any(|line| line.contains("SyntheticTitle")),
+                "{lines:?}"
+            );
+        }
     }
 
     /// The fields of an activity-log line after its time stamp.
@@ -6788,7 +6875,7 @@ mod tray {
         fn windows(&mut self) -> Vec<String> {
             self.desktop
                 .windows()
-                .map(|windows| windows.into_iter().map(|window| window.title).collect())
+                .map(|windows| open::selectors(&windows))
                 .unwrap_or_default()
         }
 

@@ -462,7 +462,7 @@ pub fn launch_impact(name: &str, opening: &Opening) -> Impact {
         Target::Web(_) | Target::Mail(_) | Target::Folder(_) => open_impact(runs),
         Target::App(id) if id.contains('!') => packaged_impact(id),
         _ => match file_impact(runs) {
-            Impact::Unknown if runs.to_lowercase().ends_with(".exe") => {
+            Impact::Unknown if runs.to_lowercase().ends_with(".exe") && in_system_folder(runs) => {
                 app_impact(runs.rsplit(['\\', '/']).next().unwrap_or_default())
             }
             impact => impact,
@@ -474,19 +474,63 @@ pub fn launch_impact(name: &str, opening: &Opening) -> Impact {
     }
 }
 
+/// Packaged apps that open without a question, by their whole app user model id:
+/// Microsoft's own, published under its `8wekyb3d8bbwe` publisher id.
+const KNOWN_PACKAGED_APPS: &[&str] = &[
+    "microsoft.windowscalculator_8wekyb3d8bbwe!app",
+    "microsoft.paint_8wekyb3d8bbwe!app",
+    "microsoft.windowsnotepad_8wekyb3d8bbwe!app",
+    "microsoft.screensketch_8wekyb3d8bbwe!app",
+    "microsoft.windows.photos_8wekyb3d8bbwe!app",
+];
+
 /// A packaged app by its app user model id (`Microsoft.WindowsCalculator_8wekyb3d8bbwe!App`):
-/// judged by the package's own name, without its publisher or a leading "Windows".
+/// a package or entry named as an installer or shell asks as one; otherwise only a
+/// known Microsoft app is routine, and any other asks as unknown.
 fn packaged_impact(id: &str) -> Impact {
-    let package = id.split(['_', '!']).next().unwrap_or_default();
-    let name = package.rsplit('.').next().unwrap_or_default();
-    let name = match name.get(..7) {
-        Some(start) if start.eq_ignore_ascii_case("windows") && name.len() > 7 => &name[7..],
-        _ => name,
-    };
-    match app_impact(package) {
-        Impact::Install | Impact::Permissions => app_impact(package),
-        _ => app_impact(name),
+    let (package, entry) = id.split_once('!').unwrap_or((id, ""));
+    let package = package.split('_').next().unwrap_or_default();
+    let named = first_sensitive([app_impact(package), app_impact(entry)]);
+    if matches!(named, Impact::Install | Impact::Permissions) {
+        return named;
     }
+    match KNOWN_PACKAGED_APPS.contains(&id.to_lowercase().as_str()) {
+        true => Impact::Routine,
+        false => Impact::Unknown,
+    }
+}
+
+/// Known folders that only an administrator can change, as a shell path starts with
+/// them: System, SystemX86, Windows, Program Files, Program Files (x86) and its x64 view.
+const SYSTEM_FOLDER_IDS: &[&str] = &[
+    "{1ac14e77-02e7-4e5d-b744-2eb1ae5198b7}",
+    "{d65231b0-b2f1-4857-a4ce-a8e7c6ea7d27}",
+    "{f38bf404-1d43-42f2-9305-67de0b28fc23}",
+    "{905e63b6-c1bf-494e-b29c-65b732d3d21a}",
+    "{7c5a40ef-a0fb-4bfc-874a-c0f2e0b9fa8e}",
+    "{6d809377-6af0-444b-8957-a3773f02200e}",
+];
+/// The same folders by path, after the drive.
+const SYSTEM_FOLDERS: &[&str] = &[r"\windows\", r"\program files\", r"\program files (x86)\"];
+
+/// Whether `path` is a file in a folder only an administrator can change, so a program
+/// there is the one its name says rather than one a download or another user planted.
+fn in_system_folder(path: &str) -> bool {
+    let lower = path.to_lowercase().replace('/', "\\");
+    if lower.split('\\').any(|part| part == "..") {
+        return false;
+    }
+    let bytes = lower.as_bytes();
+    let on_drive = bytes.len() > 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    (on_drive
+        && SYSTEM_FOLDERS
+            .iter()
+            .any(|folder| lower[2..].starts_with(folder)))
+        || SYSTEM_FOLDER_IDS.iter().any(|id| {
+            lower
+                .strip_prefix(id)
+                .is_some_and(|rest| rest.starts_with('\\'))
+        })
 }
 
 fn first_sensitive(impacts: impl IntoIterator<Item = Impact>) -> Impact {
@@ -1010,6 +1054,60 @@ mod tests {
             assert_eq!(
                 launch_impact(name, &launch(runs)),
                 impact,
+                "{name} runs {runs}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_program_in_a_system_folder_or_a_known_microsoft_app_opens_without_asking() {
+        use crate::actions::desktop::AppSpec;
+        let launch = |runs: &str| Opening::Launch {
+            app: AppSpec::Shell {
+                target: r"shell:AppsFolder\entry".into(),
+                window: crate::actions::desktop::ShellWindow::Unknown,
+            },
+            runs: runs.into(),
+        };
+        for (name, runs) in [
+            ("Notepad", r"C:\Users\me\Downloads\notepad.exe"),
+            ("Chrome", r"C:\Users\me\AppData\Local\Temp\chrome.exe"),
+            ("Notepad", r"C:\Program Files\..\Users\me\notepad.exe"),
+            ("Paint", "Example.Paint_abc123!App"),
+            ("Paint", "Example.Paint_abc123!PowerShell"),
+            ("Paint", "Example.Paint_abc123!cmd"),
+            ("Paint", "Example.Paint_abc123!Terminal"),
+            ("Paint", "Microsoft.Paint_8wekyb3d8bbwe!PowerShell"),
+            ("Paint", "Microsoft.Paint_abc123!App"),
+        ] {
+            assert!(
+                launch_impact(name, &launch(runs)).needs_approval(),
+                "{name} runs {runs}"
+            );
+        }
+        for (name, runs) in [
+            ("Notepad", r"C:\Windows\System32\notepad.exe"),
+            (
+                "Notepad",
+                r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\notepad.exe",
+            ),
+            (
+                "Chrome",
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            ),
+            (
+                "Word",
+                r"C:\Program Files (x86)\Microsoft Office\root\Office16\WINWORD.EXE",
+            ),
+            ("Paint", "Microsoft.Paint_8wekyb3d8bbwe!App"),
+            (
+                "Calculator",
+                "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+            ),
+        ] {
+            assert_eq!(
+                launch_impact(name, &launch(runs)),
+                Impact::Routine,
                 "{name} runs {runs}"
             );
         }

@@ -3,7 +3,6 @@ use super::{
     boundary::{Prompt, Snapshot},
     grammar::{self, Blocked},
 };
-use crate::actions::open;
 
 /// Everything one turn's prompt is built from.
 pub struct TurnInput<'a> {
@@ -25,7 +24,8 @@ pub struct TurnInput<'a> {
     pub blocked: Option<Blocked>,
     /// The held step's last action was a key press that showed no change.
     pub retry_without_keys: bool,
-    /// Titles of the open app windows, front first, when the observer can list them.
+    /// The open app windows, front first, named as [`crate::actions::open::selectors`] names them,
+    /// when the observer can list them.
     pub windows: &'a [String],
 }
 
@@ -109,10 +109,11 @@ pub fn build(input: &TurnInput<'_>) -> Prompt {
     }
     user.push(format!("Window: {}", cell(&input.snapshot.window, 100)));
     if !input.windows.is_empty() {
-        let shown = &input.windows[..input.windows.len().min(WINDOWS_LISTED)];
-        let titles: Vec<String> = open::listed_all(shown)
-            .into_iter()
-            .map(|title| format!("\"{title}\""))
+        let titles: Vec<String> = input
+            .windows
+            .iter()
+            .take(WINDOWS_LISTED)
+            .map(|window| format!("\"{}\"", window.replace('"', "'")))
             .collect();
         user.push(format!("Open windows: {}", titles.join(", ")));
     }
