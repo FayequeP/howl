@@ -540,6 +540,11 @@ pub enum AppSpec {
     Name(String),
     /// An absolute path to an existing `.exe`.
     Path(PathBuf),
+    /// Something the Windows shell opens: a Start menu app (`shell:AppsFolder\<id>`), an
+    /// existing folder or document, an `https:` link or a `mailto:` draft, which the mail
+    /// app opens unsent. Resolve it with [`crate::actions::open::resolve`]. `title` is the
+    /// name its window's title is expected to show, or empty when nothing can be told.
+    Shell { target: String, title: String },
 }
 
 impl AppSpec {
@@ -582,6 +587,7 @@ impl AppSpec {
             AppSpec::Path(path) if usable(path) => Ok(path.clone()),
             AppSpec::Path(path) if !path.is_absolute() => Err(DesktopError::InvalidApp),
             AppSpec::Path(_) => Err(DesktopError::AppNotFound),
+            AppSpec::Shell { .. } => Err(DesktopError::InvalidApp),
             AppSpec::Name(name) => {
                 let file = Self::executable_name(name)?;
                 registered(&file)
@@ -609,6 +615,9 @@ pub enum Attribution {
     /// No new window; an existing window of the program came to the foreground
     /// (a single-instance app such as Windows 11 Notepad opening a tab).
     Reused,
+    /// A new window whose title shows the name of what the shell opened, such as a Store
+    /// app's frame or a document in an app that was already running.
+    Title,
 }
 
 /// Attribute a window to a launch from the windows before and after it, both in Z-order.
@@ -662,6 +671,33 @@ pub fn attribute_launch(
             .map(|window| (window.clone(), Attribution::Reused));
     }
     None
+}
+
+/// Attribute a window to a shell open of something whose window is expected to show
+/// `title`, from the windows before and after it: by the launched process when the shell
+/// started one (`launched` is 0 when it did not), else by a new window whose title shows
+/// `title`. With an empty `title`, only the launched process is evidence.
+pub fn attribute_opened(
+    before: &[WindowInfo],
+    after: &[WindowInfo],
+    launched: u32,
+    title: &str,
+) -> Option<(WindowInfo, Attribution)> {
+    if launched != 0
+        && let Some(found) = attribute_launch(before, after, launched, "", None, false)
+    {
+        return Some(found);
+    }
+    let wanted = title.trim().to_lowercase();
+    let mut shown = after.iter().filter(|window| {
+        !wanted.is_empty()
+            && !before.iter().any(|old| old.window == window.window)
+            && window.title.to_lowercase().contains(&wanted)
+    });
+    let first = shown.clone().find(|window| window.owner.is_none());
+    first
+        .or_else(|| shown.next())
+        .map(|window| (window.clone(), Attribution::Title))
 }
 
 /// Window-level changes after a key press. `title_now` is the target's current title, or
@@ -864,6 +900,8 @@ pub enum DesktopError {
     NoMatch,
     /// A query matched several windows, listed in Z-order; name one with `WindowSelector::Window`.
     Ambiguous(Vec<WindowInfo>),
+    /// Several Start menu apps have the name that was asked for, listed by name.
+    AmbiguousApp(Vec<String>),
     /// The window closed, is hidden, or its handle now belongs to another process or thread.
     StaleWindow,
     /// The window is not an app window: the desktop, the taskbar, a cloaked, tool or
@@ -924,6 +962,7 @@ impl fmt::Display for DesktopError {
             DesktopError::Ambiguous(windows) => {
                 write!(f, "{} windows match", windows.len())
             }
+            DesktopError::AmbiguousApp(names) => write!(f, "{} apps match", names.len()),
             DesktopError::InvalidChord(error) => write!(f, "{error}"),
             DesktopError::LaunchFailed(reason) => write!(f, "launch failed: {reason}"),
             DesktopError::PasswordField(refused) => write!(f, "{refused}"),
@@ -1000,17 +1039,27 @@ impl DesktopExecutor for FixtureDesktop {
                 if *timeout > MAX_WAIT {
                     return Err(DesktopError::TimeoutTooLong);
                 }
-                let name = match app {
-                    AppSpec::Name(name) => AppSpec::executable_name(name)?,
-                    AppSpec::Path(path) => path
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .ok_or(DesktopError::InvalidApp)?,
+                let opens = |program: &str, title: &str| match app {
+                    AppSpec::Name(name) => AppSpec::executable_name(name)
+                        .is_ok_and(|name| process_stem(program) == process_stem(&name)),
+                    AppSpec::Path(path) => path.file_name().is_some_and(|name| {
+                        process_stem(program) == process_stem(&name.to_string_lossy())
+                    }),
+                    AppSpec::Shell { title: shown, .. } => {
+                        !shown.is_empty() && shown.eq_ignore_ascii_case(title)
+                    }
                 };
+                match app {
+                    AppSpec::Name(name) => drop(AppSpec::executable_name(name)?),
+                    AppSpec::Path(path) if path.file_name().is_none() => {
+                        return Err(DesktopError::InvalidApp);
+                    }
+                    _ => {}
+                }
                 let (program, title) = self
                     .programs
                     .iter()
-                    .find(|(program, _)| process_stem(program) == process_stem(&name))
+                    .find(|(program, title)| opens(program, title))
                     .cloned()
                     .ok_or(DesktopError::AppNotFound)?;
                 self.next_handle += 4;

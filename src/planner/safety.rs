@@ -3,6 +3,7 @@ use super::{
     boundary::{Control, Snapshot},
 };
 use crate::{
+    actions::open::{self, Target},
     commands::{asks_to_save, drop_impact, named_impact, names_only_format, names_only_no},
     safety::contract::Impact as ProductImpact,
 };
@@ -378,6 +379,70 @@ fn app_impact(app: &str) -> Impact {
     }
 }
 
+/// File types that open as a document, a picture or a recording.
+const DOCUMENTS: &[&str] = &[
+    "txt", "md", "csv", "rtf", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods",
+    "odp", "png", "jpg", "jpeg", "gif", "bmp", "webp", "mp3", "wav", "mp4", "mov",
+];
+/// File types that install or remove software.
+const PACKAGES: &[&str] = &[
+    "msi",
+    "msix",
+    "msixbundle",
+    "appx",
+    "appxbundle",
+    "appinstaller",
+];
+/// File types that run commands, change settings or point anywhere.
+const SCRIPTS: &[&str] = &[
+    "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "scr", "com",
+    "pif", "reg", "cpl", "msc", "lnk", "url", "jar",
+];
+
+/// Opening a file, or a link to one, by what its type does. A program or a type not
+/// listed asks, as an unknown app does.
+fn file_impact(file: &str) -> Impact {
+    let name = file.rsplit(['\\', '/']).next().unwrap_or_default();
+    let named = app_impact(name);
+    if matches!(named, Impact::Install | Impact::Permissions) {
+        return named;
+    }
+    let extension = name
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_lowercase())
+        .unwrap_or_default();
+    let is = |types: &[&str]| types.contains(&extension.as_str());
+    if is(PACKAGES) {
+        Impact::Install
+    } else if is(SCRIPTS) {
+        Impact::Permissions
+    } else if is(DOCUMENTS) {
+        Impact::Routine
+    } else {
+        Impact::Unknown
+    }
+}
+
+/// Opening `text` as [`open::resolve`] reads it: a known folder or a mail draft is
+/// routine, a path asks by the type of file it opens, a link to a program, package or
+/// script asks as that file would, and an app asks by its name.
+pub fn open_impact(text: &str) -> Impact {
+    match open::target(text) {
+        Target::Folder(_) | Target::Mail(_) => Impact::Routine,
+        Target::Web(link) => match link.split(['?', '#']).next().unwrap_or_default() {
+            path if path.trim_end_matches('/').matches('/').count() <= 2 => Impact::Routine,
+            path if path.to_lowercase().ends_with(".exe") => Impact::Install,
+            path => match file_impact(path) {
+                Impact::Unknown => Impact::Routine,
+                impact => impact,
+            },
+        },
+        Target::Path(path) => file_impact(&path),
+        Target::App(name) => app_impact(name),
+        Target::Invalid => Impact::Unknown,
+    }
+}
+
 fn first_sensitive(impacts: impl IntoIterator<Item = Impact>) -> Impact {
     impacts
         .into_iter()
@@ -425,7 +490,8 @@ pub fn classify(action: &Action, snapshot: &Snapshot) -> Impact {
         Op::Type { text, .. } if text.contains(['\n', '\r']) => Impact::Send,
         Op::Type { .. } | Op::Scroll { .. } => Impact::Routine,
         Op::Press { keys, .. } => press_impact(keys, target, snapshot),
-        Op::Open { app } => app_impact(app),
+        Op::Open { app } => open_impact(app),
+        Op::Switch { .. } => Impact::Routine,
         Op::Drag { onto, .. } => drag_impact(target, snapshot.control(*onto), snapshot),
     }
 }
@@ -523,6 +589,7 @@ pub fn describe_with(op: &Op, snapshot: &Snapshot, show: &dyn Fn(Slot<'_>) -> St
         },
         Op::Scroll { control: id, lines } => format!("Scroll {} by {lines} lines", control(*id)),
         Op::Open { app } => return format!("Open {}", show(Slot::App(app))),
+        Op::Switch { window } => return format!("Switch to {}", show(Slot::Window(window))),
         Op::Drag { control: id, onto } => {
             format!("Drag {} onto {}", control(*id), control(*onto))
         }
@@ -766,6 +833,53 @@ mod tests {
         ] {
             assert!(judge(&open(app), None).needs_approval(), "{app}");
         }
+    }
+
+    #[test]
+    fn opening_a_folder_path_link_or_draft_asks_by_what_it_opens() {
+        let open = |app: &str| act(Op::Open { app: app.into() });
+        for (app, impact) in [
+            ("Downloads", Impact::Routine),
+            ("my documents folder", Impact::Routine),
+            (r"C:\Users\me\report.docx", Impact::Routine),
+            (r"C:\Users\me\notes.TXT", Impact::Routine),
+            ("https://example.com/news", Impact::Routine),
+            ("mailto:ana@example.com?subject=Hi", Impact::Routine),
+            (r"C:\Users\me\Downloads\ChromeSetup.exe", Impact::Install),
+            (r"C:\x\tool.msi", Impact::Install),
+            ("https://example.com/get/app.msix", Impact::Install),
+            (r"C:\x\run.ps1", Impact::Permissions),
+            (r"C:\x\run.bat", Impact::Permissions),
+            (r"C:\x\shortcut.lnk", Impact::Permissions),
+            (r"C:\x\settings.reg", Impact::Permissions),
+            ("https://example.com/run.vbs", Impact::Permissions),
+            ("https://example.com/download/tool.exe", Impact::Install),
+            ("https://example.com/page.html", Impact::Routine),
+            (r"C:\x\tool.exe", Impact::Unknown),
+            (r"C:\x\Projects", Impact::Unknown),
+            ("http://example.com", Impact::Unknown),
+        ] {
+            assert_eq!(judge(&open(app), None), impact, "{app}");
+        }
+    }
+
+    #[test]
+    fn switching_to_an_open_window_launches_nothing_so_it_does_not_ask() {
+        let switch = act(Op::Switch {
+            window: "Budget.xlsx - Excel".into(),
+        });
+        assert_eq!(judge(&switch, None), Impact::Routine);
+        let snapshot = Snapshot {
+            version: 1,
+            window: "Form".into(),
+            window_id: None,
+            controls: Vec::new(),
+            focus: None,
+        };
+        assert_eq!(
+            describe(&switch, &snapshot),
+            "Switch to \"Budget.xlsx - Excel\""
+        );
     }
 
     #[test]

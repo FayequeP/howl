@@ -252,10 +252,11 @@ fn parse_fields(fields: &Map<String, Value>) -> Result<Record, String> {
     Err("it must start with \"step\", \"act\", \"cancel\", \"ask\" or \"done\"".into())
 }
 
-const ACT_KEYS: [&str; 11] = [
-    "act", "step", "do", "control", "onto", "text", "option", "keys", "lines", "app", "confirm",
+const ACT_KEYS: [&str; 12] = [
+    "act", "step", "do", "control", "onto", "text", "option", "keys", "lines", "app", "window",
+    "confirm",
 ];
-const VERBS: &str = "click, type, toggle, select, press, scroll, open, drag";
+const VERBS: &str = "click, type, toggle, select, press, scroll, open, switch, drag";
 
 struct Line<'a> {
     fields: &'a Map<String, Value>,
@@ -310,10 +311,11 @@ impl Line<'_> {
             "press" => (&["keys"], &["control"]),
             "scroll" => (&["control", "lines"], &[]),
             "open" => (&["app"], &[]),
+            "switch" => (&["window"], &[]),
             "drag" => (&["control", "onto"], &[]),
             _ => return Err(format!("\"do\" must be one of {VERBS}")),
         };
-        for field in &ACT_KEYS[3..10] {
+        for field in &ACT_KEYS[3..11] {
             let present = self.fields.contains_key(*field);
             if needs.contains(field) && !present {
                 return Err(format!("\"{verb}\" needs \"{field}\""));
@@ -369,6 +371,9 @@ impl Line<'_> {
                 control: control(self)?,
                 onto: self.id("onto")?,
             },
+            "switch" => Op::Switch {
+                window: self.text("window", MAX_NAME)?,
+            },
             _ => Op::Open {
                 app: self.text("app", MAX_NAME)?,
             },
@@ -423,6 +428,25 @@ mod tests {
         assert_eq!(
             parse_line(r#"{"done":"Ok."}"#),
             Ok(Record::Done("Ok.".into()))
+        );
+    }
+
+    #[test]
+    fn a_switch_names_an_open_window() {
+        assert_eq!(
+            parse_line(r#"{"act":5,"step":2,"do":"switch","window":"Budget.xlsx - Excel"}"#),
+            Ok(Record::Act(Action {
+                id: 5,
+                step: 2,
+                op: Op::Switch {
+                    window: "Budget.xlsx - Excel".into()
+                },
+                confirm: None,
+            }))
+        );
+        assert_eq!(
+            parse_line(r#"{"act":5,"step":2,"do":"switch","app":"Excel"}"#),
+            Err(r#""switch" does not take "app""#.into())
         );
     }
 
@@ -492,7 +516,7 @@ mod tests {
             (r#"{"step":1,"goal":"  "}"#, r#""goal" must not be empty"#),
             (
                 r#"{"act":1,"step":1,"do":"tap","control":3}"#,
-                r#""do" must be one of click, type, toggle, select, press, scroll, open, drag"#,
+                r#""do" must be one of click, type, toggle, select, press, scroll, open, switch, drag"#,
             ),
             (
                 r#"{"act":1,"step":1,"do":"type","control":3}"#,

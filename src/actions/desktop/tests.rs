@@ -310,6 +310,38 @@ fn app_resolution_prefers_registration_then_absolute_directories_only() {
 }
 
 #[test]
+fn a_shell_open_is_attributed_by_its_process_then_a_new_window_showing_its_name() {
+    let existing = window(1, 10, "Downloads", "explorer.exe");
+    let before = [existing.clone()];
+    let frame = window(8, 80, "Calculator", "ApplicationFrameHost.exe");
+    assert_eq!(
+        attribute_opened(&before, &[frame.clone(), existing.clone()], 0, "Calculator"),
+        Some((frame.clone(), Attribution::Title)),
+        "a Store app's frame shows its name"
+    );
+    let document = window(9, 90, "report.docx - Word", "WINWORD.EXE");
+    assert_eq!(
+        attribute_opened(&before, &[document.clone(), existing.clone()], 0, "report"),
+        Some((document.clone(), Attribution::Title))
+    );
+    let launched = window(10, 50, "Song - Artist", "Spotify.exe");
+    assert_eq!(
+        attribute_opened(&before, std::slice::from_ref(&launched), 50, "Spotify"),
+        Some((launched, Attribution::LaunchedProcess))
+    );
+    assert_eq!(
+        attribute_opened(&before, &before, 0, "Downloads"),
+        None,
+        "a window that was already open is not the one this opened"
+    );
+    assert_eq!(
+        attribute_opened(&before, &[frame, existing], 0, ""),
+        None,
+        "with no name to look for, a new window is no evidence"
+    );
+}
+
+#[test]
 fn launches_are_attributed_by_process_then_name_then_foreground() {
     let existing = window(1, 10, "notes - Notepad", "notepad.exe");
     let before = [existing.clone()];

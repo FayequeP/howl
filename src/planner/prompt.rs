@@ -24,7 +24,12 @@ pub struct TurnInput<'a> {
     pub blocked: Option<Blocked>,
     /// The held step's last action was a key press that showed no change.
     pub retry_without_keys: bool,
+    /// Titles of the open app windows, front first, when the observer can list them.
+    pub windows: &'a [String],
 }
+
+/// The most open windows a prompt lists.
+const WINDOWS_LISTED: usize = 15;
 
 /// The system message: the reply format and the rules, in short form. The
 /// full specification is docs/planner-reply-format.md.
@@ -39,7 +44,8 @@ Reply with JSON Lines only: one JSON object per line, no other text. Each line i
   select, with "control" and "option": choose an option in a combo box or list.
   press, with "keys" such as "ctrl+a" or "delete": press keys where the keyboard focus is.
   scroll, with "control" and "lines": scroll; negative lines scroll up.
-  open, with "app": open or switch to an app by name.
+  open, with "app": open an app by name, or a folder such as Downloads, a file path, an https link or a mailto draft. An app already open comes to the front.
+  switch, with "window": bring an open window to the front by its title from Open windows. It never starts an app.
   drag, with "control" and "onto": drag one control onto another, such as a file onto a folder or a list item to a new place.
 - cancel: {"cancel":N} cancels step N if it is not done.
 - ask: {"ask":"..."} asks the user one short question. It is the last line.
@@ -48,7 +54,7 @@ Reply with JSON Lines only: one JSON object per line, no other text. Each line i
 Rules:
 - Do only what the instruction asks, nothing more. Never add a step to save, send, submit or close unless the instruction says so.
 - Write a step line, then its one action, then the next step. Keep each step small: one field or one click.
-- A click, toggle, select, press, scroll, open or drag can change the screen, so it is the last line of your reply; the next turn shows the new screen. Only typing can be followed by another step.
+- A click, toggle, select, press, scroll, open, switch or drag can change the screen, so it is the last line of your reply; the next turn shows the new screen. Only typing can be followed by another step.
 - Use only control ids from the Controls table. A row leaves out an empty value and enabled yes. Role "other" covers menus, menu items, links, tabs and labels.
 - A menu's items are not in the table until the menu is open. To choose one, click the menu; the next turn shows its items to click.
 - A key press goes where the keyboard focus is, such as ctrl+a to select all text in the focused field and delete to delete the selection. Howl sees it work when the window, or the focused text or selection, changes.
@@ -101,6 +107,15 @@ pub fn build(input: &TurnInput<'_>) -> Prompt {
         ));
     }
     user.push(format!("Window: {}", cell(&input.snapshot.window, 100)));
+    if !input.windows.is_empty() {
+        let titles: Vec<String> = input
+            .windows
+            .iter()
+            .take(WINDOWS_LISTED)
+            .map(|title| format!("\"{}\"", cell(&title.replace('"', "'"), NAME_CHARS)))
+            .collect();
+        user.push(format!("Open windows: {}", titles.join(", ")));
+    }
     user.push("Controls (id|role|name|value|enabled):".into());
     for control in &input.snapshot.controls {
         let mut row = format!(
@@ -186,6 +201,55 @@ mod tests {
     }
 
     #[test]
+    fn the_user_message_lists_open_windows_to_switch_to_after_the_window() {
+        let snapshot = Snapshot {
+            version: 1,
+            window: "Untitled - Notepad".into(),
+            window_id: None,
+            controls: Vec::new(),
+            focus: None,
+        };
+        let mut windows = vec![
+            "Untitled - Notepad".to_owned(),
+            "Say \"hi\" - Outlook".to_owned(),
+        ];
+        windows.extend((1..=20).map(|n| format!("Doc{n} - Word")));
+        let prompt = build(&TurnInput {
+            instructions: &["go to Excel".to_owned()],
+            snapshot: &snapshot,
+            new_controls: &[],
+            plan: "Plan: empty",
+            feedback: None,
+            next_step: 1,
+            next_act: 1,
+            blocked: None,
+            retry_without_keys: false,
+            windows: &windows,
+        });
+        let line = prompt
+            .user
+            .lines()
+            .find(|line| line.starts_with("Open windows: "))
+            .expect("an open windows line");
+        assert!(
+            line.starts_with(
+                r#"Open windows: "Untitled - Notepad", "Say 'hi' - Outlook", "Doc1 - Word""#
+            ),
+            "{line}"
+        );
+        assert!(
+            line.ends_with(r#""Doc13 - Word""#),
+            "at most 15 are listed: {line}"
+        );
+        assert!(
+            prompt
+                .user
+                .contains("Window: Untitled - Notepad\nOpen windows: ")
+        );
+        assert!(prompt.grammar.contains("switch"));
+    }
+
+    #[test]
     fn the_rules_say_a_key_press_that_selects_text_can_be_seen() {
         assert!(SYSTEM.contains("ctrl+a to select all text in the focused field"));
         assert!(SYSTEM.contains("or the focused text or selection, changes"));
@@ -237,6 +301,7 @@ mod tests {
             next_act: 1,
             blocked: None,
             retry_without_keys: false,
+            windows: &[],
         });
         assert_eq!(
             prompt.user,

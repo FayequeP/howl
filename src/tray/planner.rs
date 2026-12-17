@@ -129,9 +129,17 @@ fn sentence(text: &str) -> String {
 /// loop does not cover.
 pub trait Desk {
     fn scope(&mut self) -> &mut dyn Scope;
-    /// Open or switch to an app by name. On success the scope is its window; `true`
-    /// when its window was seen.
+    /// Open an app, folder, file, link or mail draft as
+    /// [`howlpc::actions::open::resolve`] reads it, switching to the app's window when it
+    /// is already open. On success the scope is the window it opened, or the window it
+    /// ended in; `true` when that window was seen.
     fn open(&mut self, app: &str) -> Result<bool, String>;
+    /// Bring the open window `window` names (see [`howlpc::actions::open::running`]) to
+    /// the front, launching nothing. On success the scope is that window; `true` once it
+    /// is in front.
+    fn switch(&mut self, window: &str) -> Result<bool, String>;
+    /// Titles of the open app windows, front first.
+    fn windows(&mut self) -> Vec<String>;
     /// Press `chord` in the scope's window, wherever its focus is; `true` when a change
     /// was seen. Immediately before sending, after bringing the window to the front,
     /// the desk must look again: it refuses when the keyboard focus is outside the
@@ -324,7 +332,7 @@ fn loop_operation(op: &Op) -> Option<Operation> {
         Op::Toggle { .. } => Some(Operation::Toggle),
         Op::Scroll { lines, .. } => Some(Operation::Scroll { lines: *lines }),
         Op::Select { .. } => Some(Operation::Select),
-        Op::Open { .. } | Op::Press { .. } | Op::Drag { .. } => None,
+        Op::Open { .. } | Op::Switch { .. } | Op::Press { .. } | Op::Drag { .. } => None,
     }
 }
 
@@ -444,6 +452,7 @@ impl State<'_, '_> {
             }
             (Op::Press { keys, .. }, None) => format!("press {keys}"),
             (Op::Open { app }, None) => format!("open {}", typed.hide(app)),
+            (Op::Switch { window }, None) => format!("switch to {}", typed.hide(window)),
             (_, None) => op.verb().to_owned(),
         };
         let control = self.control_name(op).unwrap_or_else(|| "-".to_owned());
@@ -541,7 +550,7 @@ impl State<'_, '_> {
             return Execution::Failed(STOPPED_BY_USER.into());
         }
         match &action.op {
-            Op::Open { .. } | Op::Press { .. } => {
+            Op::Open { .. } | Op::Switch { .. } | Op::Press { .. } => {
                 let (execution, ran) = self.run_on_desk(&action.op);
                 if let Some(outcome) = ran {
                     let (instruction, control, words) = self.log_words(&action.op);
@@ -598,6 +607,20 @@ impl State<'_, '_> {
                         self.typed.note(None);
                         self.seen = opened.then(|| format!("{app} is open"));
                         (Execution::Performed, Some(seen(opened)))
+                    }
+                    Err(problem) => failed(problem),
+                }
+            }
+            Op::Switch { window } => {
+                let shown = self.show(format!("Switching to \"{}\"", shell::brief(window, 28)));
+                if let Some(held_back) = held_back(shown) {
+                    return held_back;
+                }
+                match self.desk.switch(window) {
+                    Ok(front) => {
+                        self.typed.note(None);
+                        self.seen = front.then(|| format!("{window} is in front"));
+                        (Execution::Performed, Some(seen(front)))
                     }
                     Err(problem) => failed(problem),
                 }
@@ -915,6 +938,10 @@ impl Executor for Bridge<'_, '_, '_> {
 impl Observer for Bridge<'_, '_, '_> {
     fn snapshot(&mut self) -> Table {
         self.0.borrow_mut().snapshot()
+    }
+
+    fn windows(&mut self) -> Vec<String> {
+        self.0.borrow_mut().desk.windows()
     }
 
     fn evidence(&mut self, _action: &Action, _before: &Table) -> Evidence {
@@ -1756,6 +1783,28 @@ mod tests {
                 .ok_or_else(|| format!("{app} is not installed"))?;
             self.current = index;
             Ok(true)
+        }
+
+        fn switch(&mut self, window: &str) -> Result<bool, String> {
+            self.log.borrow_mut().push(format!("switch to {window}"));
+            self.current = self
+                .windows
+                .iter()
+                .position(|open| open.title == window)
+                .ok_or_else(|| format!("No open window is \"{window}\"."))?;
+            Ok(true)
+        }
+
+        fn windows(&mut self) -> Vec<String> {
+            let front = self.window().title.clone();
+            std::iter::once(front.clone())
+                .chain(
+                    self.windows
+                        .iter()
+                        .map(|window| window.title.clone())
+                        .filter(|title| *title != front),
+                )
+                .collect()
         }
 
         fn press(&mut self, chord: &Chord) -> Result<bool, PressRefused> {
@@ -3347,6 +3396,41 @@ mod tests {
         );
     }
 
+    #[test]
+    fn go_to_an_open_app_switches_to_its_window_without_opening_another() {
+        let mut rig = Rig::new();
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Notepad is in front"}"#,
+                r#"{"act":1,"step":1,"do":"switch","window":"Untitled - Notepad"}"#,
+            ],
+            &[r#"{"done":"Notepad is in front."}"#],
+        ]);
+        let ended = rig.run(&mut task("go to Notepad"), &mut model, false, usize::MAX);
+        assert!(
+            model.prompts[0].user.contains(
+                "Window: Contact us - Example Shop\nOpen windows: \"Contact us - Example Shop\", \"Untitled - Notepad\"\n"
+            ),
+            "{}",
+            model.prompts[0].user
+        );
+        assert_eq!(rig.actions(), ["switch to Untitled - Notepad"]);
+        assert!(rig.questions.is_empty(), "switching asks nothing");
+        assert_eq!(
+            rig.previews[0],
+            "Step 1: Switching to \"Untitled - Notepad\""
+        );
+        assert!(model.prompts[1].user.contains("Window: Untitled - Notepad"));
+        assert_eq!(ended.result.message, "Done: Notepad is in front.");
+        assert!(
+            rig.log_lines()
+                .iter()
+                .any(|line| line.contains("| action: switch to Untitled - Notepad | result: done")),
+            "{:?}",
+            rig.log_lines()
+        );
+    }
+
     /// The fields of an activity-log line after its time stamp.
     fn fields(line: &str) -> Vec<&str> {
         line.split(" | ").skip(1).collect()
@@ -4871,13 +4955,18 @@ mod tray {
     use howlpc::{
         actions::{
             NativeDesktop,
-            desktop::{AppSpec, DesktopAction, DesktopExecutor, DesktopReport, WindowSelector},
+            desktop::{
+                AppSpec, DesktopAction, DesktopError, DesktopExecutor, DesktopReport, WindowInfo,
+                WindowSelector,
+            },
+            open::{self, Opening},
         },
         app::driver::window::WindowScope,
         brain::{
             CredentialStore,
             models::{self, SettingsFile},
         },
+        commands::quick::{self, Quick},
         llm::{LocalInstall, LocalModel, LocalModelConfig, memory::system_memory},
         planner::SystemClock,
     };
@@ -4966,6 +5055,61 @@ mod tray {
                 title: self.scope.window_title().to_owned(),
             }
         }
+
+        /// Act on `window` from now on.
+        fn attach(&mut self, window: WindowInfo) -> Result<(), String> {
+            let title = window.title.clone();
+            self.scope = WindowScope::attach(HWND(window.window.handle as *mut _), window.title)
+                .map_err(|_| format!("could not read the \"{title}\" window"))?;
+            Ok(())
+        }
+    }
+
+    /// Bring an open window to the front; `true` once it, or its dialog, is in front.
+    fn bring_forward(desktop: &mut NativeDesktop, window: &WindowInfo) -> Result<bool, String> {
+        match desktop.execute(&DesktopAction::SwitchTo(WindowSelector::Window(
+            window.window,
+        ))) {
+            Ok(DesktopReport::Switched(report)) => Ok(report.activated()),
+            Ok(_) => Ok(false),
+            Err(error) => Err(format!(
+                "could not bring \"{}\" to the front: {error}",
+                window.title
+            )),
+        }
+    }
+
+    /// Carry out what opening `app` resolved to. Returns the window it ended in, if
+    /// any, and whether that window was seen in front or opening.
+    fn carry_out(
+        desktop: &mut NativeDesktop,
+        app: &str,
+        opening: Opening,
+    ) -> Result<(Option<WindowInfo>, bool), String> {
+        let spec = match opening {
+            Opening::Switch(window) => {
+                let front = bring_forward(desktop, &window)?;
+                return Ok((Some(window), front));
+            }
+            Opening::Launch(spec) => spec,
+        };
+        let shell = matches!(spec, AppSpec::Shell { .. });
+        let report = desktop
+            .execute(&DesktopAction::Open {
+                app: spec,
+                timeout: OPEN_TIMEOUT,
+            })
+            .map_err(|error| format!("could not open {app}: {error}"))?;
+        let DesktopReport::Opened(report) = report else {
+            return Err(format!("could not open {app}"));
+        };
+        match report.window {
+            Some((window, _)) => Ok((Some(window), true)),
+            // A link or mail draft opened in an app that was already running shows no
+            // new window to find; that is not a failure.
+            None if shell => Ok((None, false)),
+            None => Err(format!("{app} started, but its window was not found")),
+        }
     }
 
     impl Desk for LiveDesk {
@@ -4974,22 +5118,33 @@ mod tray {
         }
 
         fn open(&mut self, app: &str) -> Result<bool, String> {
-            let report = self
+            let opening = self
                 .desktop
-                .execute(&DesktopAction::Open {
-                    app: AppSpec::Name(app.to_owned()),
-                    timeout: OPEN_TIMEOUT,
-                })
-                .map_err(|error| format!("could not open {app}: {error}"))?;
-            let DesktopReport::Opened(report) = report else {
-                return Err(format!("could not open {app}"));
-            };
-            let Some((window, _)) = report.window else {
-                return Err(format!("{app} started, but its window was not found"));
-            };
-            self.scope = WindowScope::attach(HWND(window.window.handle as *mut _), window.title)
-                .map_err(|_| format!("could not read the {app} window"))?;
-            Ok(true)
+                .opening(app)
+                .map_err(|error| open::refusal(app, &error))?;
+            let (window, seen) = carry_out(&mut self.desktop, app, opening)?;
+            if let Some(window) = window {
+                self.attach(window)?;
+            }
+            Ok(seen)
+        }
+
+        fn switch(&mut self, window: &str) -> Result<bool, String> {
+            let found = self
+                .desktop
+                .windows()
+                .and_then(|windows| open::running(window, &windows))
+                .map_err(|error| open::refusal(window, &error))?;
+            let front = bring_forward(&mut self.desktop, &found)?;
+            self.attach(found)?;
+            Ok(front)
+        }
+
+        fn windows(&mut self) -> Vec<String> {
+            self.desktop
+                .windows()
+                .map(|windows| windows.into_iter().map(|window| window.title).collect())
+                .unwrap_or_default()
         }
 
         fn press(&mut self, chord: &Chord) -> Result<bool, PressRefused> {
@@ -5053,6 +5208,97 @@ mod tray {
         }
     }
 
+    /// A result that only says something; `outcome` is `None` when nothing ran.
+    fn said(message: &str, outcome: Option<StepOutcome>) -> StepResult {
+        StepResult {
+            executed_any: outcome.is_some(),
+            outcome: outcome.unwrap_or(StepOutcome::Unmatched),
+            message: message.to_owned(),
+            clarification: None,
+            confirmation: None,
+            skipped_any: false,
+            bounds: None,
+            dialog: None,
+            tour: None,
+        }
+    }
+
+    /// Open `name`, or with `switch_only` switch to its open window, with no model. A
+    /// name nothing on the PC has returns `None`, so the request goes on to the grammar
+    /// or the planner; an ambiguous name asks which one and opens nothing. Opening asks
+    /// first when the planner's trusted safety would; switching launches nothing.
+    fn quick_open(
+        target: &TargetWindow,
+        name: &str,
+        switch_only: bool,
+        ask: &mut dyn FnMut(&Question) -> Option<Answer>,
+        log: &dyn Fn(Entry),
+    ) -> Option<(TargetWindow, StepResult, bool)> {
+        let mut desktop = NativeDesktop::new();
+        let opening = match switch_only {
+            true => desktop
+                .windows()
+                .and_then(|windows| open::running(name, &windows))
+                .map(Opening::Switch),
+            false => desktop.opening(name),
+        };
+        let stay = |message: &str| Some((target.clone(), said(message, None), false));
+        let opening = match opening {
+            Ok(opening) => opening,
+            Err(DesktopError::NoMatch | DesktopError::AppNotFound | DesktopError::InvalidApp) => {
+                return None;
+            }
+            Err(error) => return stay(&open::refusal(name, &error)),
+        };
+        let (verb, impact) = match &opening {
+            Opening::Switch(_) => ("Switch to", Impact::Routine),
+            Opening::Launch(_) => ("Open", safety::open_impact(name)),
+        };
+        let description = format!("{verb} {}", safety::quote(name, 60));
+        let approved = impact.needs_approval();
+        if approved {
+            let question = Question {
+                description: description.clone(),
+                reason: impact.reason(),
+                model_note: None,
+            };
+            if ask(&question) != Some(Answer::Approved) {
+                return stay("Nothing was opened.");
+            }
+        }
+        let (outcome, message, window) = match carry_out(&mut desktop, name, opening) {
+            Ok((window, seen)) => (
+                StepOutcome::Completed(if seen {
+                    Verification::Verified
+                } else {
+                    Verification::Unknown
+                }),
+                format!("{description}."),
+                window,
+            ),
+            Err(problem) => (
+                StepOutcome::ActionFailed(ActionError::Unavailable),
+                shell::brief(&problem, SUMMARY_LIMIT),
+                None,
+            ),
+        };
+        log(Entry::window_step(
+            description,
+            "-".into(),
+            format!("{} {name}", verb.to_lowercase()),
+            outcome,
+            approved,
+        ));
+        let window = window.map_or_else(
+            || target.clone(),
+            |window| TargetWindow {
+                hwnd: window.window.handle as isize,
+                title: window.title,
+            },
+        );
+        Some((window, said(&message, Some(outcome)), false))
+    }
+
     /// The tray's multi-step tasks. Kept on the worker thread between requests.
     #[derive(Default)]
     pub struct Tasks {
@@ -5063,6 +5309,8 @@ mod tray {
         planned: bool,
         /// See [`Ended::note`].
         note: Option<String>,
+        /// The last new instruction and whether it was spoken, for "again".
+        last: Option<(String, bool)>,
     }
 
     impl Tasks {
@@ -5092,6 +5340,29 @@ mod tray {
             self.planned = false;
             self.note = None;
             let waiting = self.asked.take(target.hwnd, answer, Instant::now());
+            let fresh = waiting.is_none() && pending.is_none() && !answer;
+            let quick = quick::parse(text).filter(|_| fresh);
+            match quick {
+                Some(Quick::Again) => {
+                    let Some((last, spoken)) = self.last.clone() else {
+                        return (
+                            target.clone(),
+                            said("There is nothing to do again yet.", None),
+                            false,
+                        );
+                    };
+                    return self.run(
+                        target, &last, spoken, None, false, presenter, ask, log, stopped, status,
+                    );
+                }
+                _ if fresh => self.last = Some((text.to_owned(), spoken)),
+                _ => {}
+            }
+            if let Some(Quick::Switch(name)) = quick
+                && let Some(done) = quick_open(target, name, true, ask, log)
+            {
+                return done;
+            }
             if waiting.is_none() {
                 match live::route(target, text, pending) {
                     Handler::Planner => {
@@ -5112,6 +5383,13 @@ mod tray {
             let (window, result) = live::run_on_window(target, text, spoken, pending, presenter);
             if !takes_over(text, &result, pending, stopped()) {
                 return (window, result, false);
+            }
+            // The grammar's "open" clicks a control of that name first; with none, the
+            // app, folder, path, link or mail draft opens with no model.
+            if let Some(Quick::Open(name)) = quick
+                && let Some(done) = quick_open(&window, name, false, ask, log)
+            {
+                return done;
             }
             let (task, grammar) = match waiting {
                 Some(mut task) => {

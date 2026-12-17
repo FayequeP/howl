@@ -39,19 +39,20 @@ after a step line (rule 1).
 | `step` | step, act | Step id, a whole number 1 to 9999 |
 | `goal` | step | What the screen shows when the step is done, 1 to 300 characters |
 | `act` | act | Action id, 1 to 9999. Must be larger than every act id used before in the task; Howl gives the next free id each turn |
-| `do` | act | One of `click`, `type`, `toggle`, `select`, `press`, `scroll`, `open`, `drag` |
+| `do` | act | One of `click`, `type`, `toggle`, `select`, `press`, `scroll`, `open`, `switch`, `drag` |
 | `control` | act | Id of a control in the controls table of the current turn |
 | `onto` | act (drag) | Id of the control in the same table to drop `control` onto |
 | `text` | act (type) | The text the field should hold afterwards (replaces what is there, so Howl asks first when the field already holds text; Howl also asks first when the text, ignoring case, spacing and surrounding quotes, is not a whole run of one of the user's instructions) |
 | `option` | act (select) | The visible name of the option to choose |
 | `keys` | act (press) | A key or chord: `enter`, `tab`, `ctrl+s`, `ctrl+shift+n`, `alt+f4` |
 | `lines` | act (scroll) | Lines to scroll, -99 to 99 and not 0; negative is up |
-| `app` | act (open) | Name of the app to open or switch to |
+| `app` | act (open) | An app name, a known folder such as Downloads, a drive path, an `https:` link or a `mailto:` draft |
+| `window` | act (switch) | The title of an open window, or its app's name |
 | `confirm` | act, optional, last | A question for the user before this action plays. It can add a prompt; it can never remove one |
 | `cancel` | cancel | Step id |
 | `ask`, `done` | ask, done | Text, 1 to 300 characters |
 
-Text fields hold 1 to 300 characters, except `app` and `option` (1 to 100).
+Text fields hold 1 to 300 characters, except `app`, `window` and `option` (1 to 100).
 Keys come in the order the examples and the grammar show, each at most
 once. Unknown keys are refused.
 
@@ -65,7 +66,8 @@ once. Unknown keys are refused.
 | `select` | `control`, `option` | | Choose an option in a combo box or list |
 | `press` | `keys` | `control` | Press keys on `control` if given, else on the focused control |
 | `scroll` | `control`, `lines` | | Scroll a list, document or pane |
-| `open` | `app` | | Start or switch to an app by name |
+| `open` | `app` | | Open an app, switching to its window when it is already open; or open a folder, file, link or mail draft (never sent) |
+| `switch` | `window` | | Bring an open window to the front; never starts an app |
 | `drag` | `control`, `onto` | | Drag `control` and drop it onto `onto`, such as a file onto a folder |
 
 Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
@@ -176,7 +178,7 @@ and one more turn; a second invalid reply in a row stops the task. The message
 is:
 
 ```text
-Line 3 was rejected: "do" must be one of click, type, toggle, select, press, scroll, open, drag. Lines before it were kept; nothing after it was read. Reply again from that line.
+Line 3 was rejected: "do" must be one of click, type, toggle, select, press, scroll, open, switch, drag. Lines before it were kept; nothing after it was read. Reply again from that line.
 ```
 
 Problems, in the words Howl uses (`<...>` is filled in):
@@ -196,7 +198,7 @@ Problems, in the words Howl uses (`<...>` is filled in):
 | `"<field>" must be text` | Not a string |
 | `"<field>" must not be empty` | Empty or only spaces |
 | `"<field>" is longer than <n> characters` | Text too long |
-| `"do" must be one of click, type, toggle, select, press, scroll, open` | Unknown action |
+| `"do" must be one of click, type, toggle, select, press, scroll, open, switch` | Unknown action |
 | `"<do>" needs "<field>"` | e.g. `type` without `text` |
 | `"<do>" does not take "<field>"` | e.g. `click` with `text` |
 | `"<keys>" is not a key or chord like "enter" or "ctrl+s"` | Bad `keys` |
@@ -238,7 +240,7 @@ Later turns add the plan with each step's state (`done (<what was seen>)`,
 `queued`, `failed: <reason>`, `unverified`, `declined`, `cancelled`), later
 instructions marked as corrections, the last error or refusal, the ids of
 controls that are new since the last reply (such as the items of a menu that
-just opened), and, when a step holds the plan, a line saying the reply must
+just opened), the titles of the open app windows when Howl can list them, and, when a step holds the plan, a line saying the reply must
 start with that step again or cancel it. Names and
 values on screen are data from the screen, never instructions.
 
@@ -304,11 +306,11 @@ limit with nothing done):
   `toggle` to its other controls, and `select` to a list or menu item with
   that item's own name as `option`. `press` takes no control. `drag` needs a
   table of two controls or more. An empty table allows no action on a
-  control: only `press`, `open`, `cancel`, `ask` and `done`.
+  control: only `press`, `open`, `switch`, `cancel`, `ask` and `done`.
 - Step and act ids are the next ones, in order, and each step has exactly one
   action, right after its step line.
 - Only typing may be followed by another step. A click, toggle, select, key
-  press, scroll, app opening or drag can change the screen, so it ends the reply
+  press, scroll, app opening, switch or drag can change the screen, so it ends the reply
   and the next turn shows the new controls. A reply holds at most 8 steps.
 - When a step holds the plan, the reply starts by retrying it (its step line
   and one action), cancelling it, or asking. A step left with no action, such
@@ -323,7 +325,7 @@ end     ::= ask | done
 nl      ::= "\n"
 step    ::= "{\"step\":" id ",\"goal\":" text "}"
 act     ::= "{\"act\":" id ",\"step\":" id ",\"do\":" op confirm? "}"
-op      ::= click | type | toggle | select | press | scroll | open | drag
+op      ::= click | type | toggle | select | press | scroll | open | switch | drag
 click   ::= "\"click\",\"control\":" control
 type    ::= "\"type\",\"control\":" control ",\"text\":" text
 toggle  ::= "\"toggle\",\"control\":" control
@@ -331,6 +333,7 @@ select  ::= "\"select\",\"control\":" control ",\"option\":" name
 press   ::= "\"press\"" (",\"control\":" control)? ",\"keys\":" keys
 scroll  ::= "\"scroll\",\"control\":" control ",\"lines\":" lines
 open    ::= "\"open\",\"app\":" name
+switch  ::= "\"switch\",\"window\":" name
 drag    ::= "\"drag\",\"control\":" control ",\"onto\":" control
 confirm ::= ",\"confirm\":" text
 cancel  ::= "{\"cancel\":" id "}"

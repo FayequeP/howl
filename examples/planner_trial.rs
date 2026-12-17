@@ -182,6 +182,7 @@ mod trial {
                     Err("that control does not support it".into())
                 }
                 Op::Open { app } => Err(format!("{app} is not installed")),
+                Op::Switch { window } => Err(format!("no open window is {window}")),
             }
         }
 
