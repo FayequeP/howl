@@ -266,6 +266,76 @@ fn a_sensitive_step_asks_although_the_model_did_not() {
 }
 
 #[test]
+fn the_planner_asks_before_clicking_no_in_a_save_prompt_and_a_no_answer_leaves_it_unclicked() {
+    let prompt = |trace: &Trace, question: &str| {
+        FakeScreen::new(
+            trace,
+            "Notepad",
+            &[
+                (30, "other", question),
+                (31, "button", "Yes"),
+                (32, "button", "No"),
+                (33, "button", "Cancel"),
+            ],
+        )
+    };
+    let click = |control: u32| {
+        [
+            r#"{"step":1,"goal":"The prompt is answered"}"#.to_string(),
+            format!(r#"{{"act":1,"step":1,"do":"click","control":{control}}}"#),
+            r#"{"done":"Answered."}"#.to_string(),
+        ]
+    };
+    let rig = |question: &str, control: u32, answers: &[Approval]| {
+        let lines = click(control);
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let mut rig = Rig::new(|model| model.lines(&lines));
+        rig.screen = prompt(&rig.trace, question);
+        rig.approver = ScriptedApprover::new(&rig.trace, answers);
+        rig
+    };
+    let save = "Do you want to save changes to Untitled?";
+
+    let mut declined = rig(save, 32, &[Approval::Declined]);
+    let Outcome::Declined(request) = declined.run(&mut task("Close it without saving")) else {
+        panic!("expected a decline");
+    };
+    assert_eq!(request.impact, Impact::Delete);
+    assert!(
+        declined.executed().is_empty(),
+        "a no answer leaves No unclicked"
+    );
+
+    let mut approved = rig(save, 32, &[Approval::Approved]);
+    assert_eq!(
+        approved.run(&mut task("Close it without saving")),
+        Outcome::Done("Answered.".into())
+    );
+    assert_eq!(approved.approver.requests[0].impact, Impact::Delete);
+    assert_eq!(approved.executed().len(), 1);
+
+    let mut saved = rig(save, 31, &[]);
+    assert_eq!(
+        saved.run(&mut task("Save it")),
+        Outcome::Done("Answered.".into())
+    );
+    assert!(
+        saved.approver.requests.is_empty(),
+        "Yes saves, so it stays routine"
+    );
+
+    let mut other = rig("Do you want to continue?", 32, &[]);
+    assert_eq!(
+        other.run(&mut task("Say no")),
+        Outcome::Done("Answered.".into())
+    );
+    assert!(
+        other.approver.requests.is_empty(),
+        "No elsewhere stays routine"
+    );
+}
+
+#[test]
 fn a_key_press_without_a_control_cannot_slip_past_approval() {
     let mail = "New message - Mail";
     let cases = [
