@@ -691,18 +691,15 @@ impl State<'_, '_> {
             // A yes the user gave through the planner, such as to a question the model
             // added to a routine step, is the step's approval too.
             report.approved |= approved_by_you;
-            // The step hook names the control from Howl's words, which quote its name;
-            // the log names it as the answer did, from the user's. A button's name
-            // reaches the log unchanged.
-            let mut logged = report.clone();
-            if let (Some(target), Some(control)) = (logged.target.as_mut(), log_control) {
-                target.name = control;
-                target.role = Role::Button;
+            // The step hook would judge the control against Howl's words, which quote
+            // its name; the log names it as the answer did, from the user's.
+            let presenter = &mut *operator.people.presenter;
+            match &log_control {
+                Some(control) => {
+                    presenter.step_done_naming(&operator.log_description, &report, control);
+                }
+                None => presenter.step_done(&operator.log_description, &report),
             }
-            operator
-                .people
-                .presenter
-                .step_done(&operator.log_description, &logged);
         }
         if let Some(halt) = operator.halt {
             self.halt = Some(halt);
@@ -1741,6 +1738,13 @@ mod tests {
         fn step_done(&mut self, clause: &str, report: &Report) {
             self.logged.borrow_mut().push(Entry::step(clause, report));
         }
+
+        fn step_done_naming(&mut self, clause: &str, report: &Report, control: &str) {
+            self.logged.borrow_mut().push(Entry {
+                control: control.to_owned(),
+                ..Entry::step(clause, report)
+            });
+        }
     }
 
     fn model(replies: &[&[&str]]) -> ScriptedModel {
@@ -2701,6 +2705,33 @@ mod tests {
                 );
             }
             assert_eq!(lines.len(), 2, "the answer, then the step: {lines:#?}");
+        }
+    }
+
+    /// Typed text that overlaps the control's label is hidden once, from the name, so
+    /// the step line names the control exactly as its answer line did.
+    #[test]
+    fn a_planner_step_line_keeps_its_label_when_the_typed_text_overlaps_it() {
+        for (role, name, typed, control) in [
+            (Role::Edit, "Name", "e", "control: edit box"),
+            (Role::Edit, "Name", "box", "control: edit box"),
+            (Role::Document, "Text editor", "cum", "control: document"),
+            (Role::Other, "Field", "ntro", "control: control"),
+        ] {
+            let mut rig = Rig::new();
+            rig.desk.windows[0] = Window::new("Notes", &[(role, name)], &rig.log);
+            let act = format!(r#"{{"act":1,"step":1,"do":"type","control":1,"text":"{typed}"}}"#);
+            let mut model = model(&[&[
+                r#"{"step":1,"goal":"The text is in"}"#,
+                &act,
+                r#"{"done":"Done."}"#,
+            ]]);
+            rig.run(&mut task("fill it in"), &mut model, true, usize::MAX);
+            let lines = rig.log_lines();
+            assert_eq!(lines.len(), 2, "the answer, then the step: {lines:#?}");
+            for line in &lines {
+                assert_eq!(fields(line)[1], control, "{typed}: {line}");
+            }
         }
     }
 

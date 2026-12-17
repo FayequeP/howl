@@ -109,6 +109,13 @@ pub trait Presenter {
     /// A step of the instruction ended, run or not. `clause` is the words it came from.
     fn step_done(&mut self, _clause: &str, _report: &Report) {}
 
+    /// A step ended as for [`Presenter::step_done`], and `control` is how the activity
+    /// log names its control, already decided by the caller. A presenter that wraps
+    /// another passes it on.
+    fn step_done_naming(&mut self, clause: &str, report: &Report, _control: &str) {
+        self.step_done(clause, report);
+    }
+
     /// What the instruction loop reported for one step, with the scope it ran in.
     fn reported(&mut self, _scope: &mut dyn Scope, _report: &Report) {}
 

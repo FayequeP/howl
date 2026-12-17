@@ -231,6 +231,15 @@ impl Presenter for LivePresenter<'_> {
         self.guarded().step_done(clause, report);
     }
 
+    fn step_done_naming(
+        &mut self,
+        clause: &str,
+        report: &howlpc::core::contract::Report,
+        control: &str,
+    ) {
+        self.guarded().step_done_naming(clause, report, control);
+    }
+
     fn stopped(&self) -> bool {
         (self.stopped)()
     }

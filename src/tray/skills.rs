@@ -374,6 +374,10 @@ impl Presenter for Recorder<'_> {
         self.inner.step_done(clause, report);
     }
 
+    fn step_done_naming(&mut self, clause: &str, report: &Report, control: &str) {
+        self.inner.step_done_naming(clause, report, control);
+    }
+
     fn reported(&mut self, scope: &mut dyn Scope, report: &Report) {
         let ran = matches!(
             report.outcome,
