@@ -346,7 +346,7 @@ pub fn instruction_text(clause: &str, operation: Option<&Operation>) -> String {
 /// down. A text field (an edit box, document or editable combo box) is named by its
 /// kind, since its name can be what it holds. Any other control can be a read-only combo
 /// box, slider or spinner whose name is its value, so its name is kept only when the
-/// instruction, as the log line writes it, already says it; a button's or checkbox's
+/// instruction, as the log line writes it, already says it as a whole word or phrase; a button's or checkbox's
 /// name is a label. The
 /// value Howl typed in this step is replaced in every name that is kept.
 pub fn control_text(
@@ -363,11 +363,7 @@ pub fn control_text(
         Role::Edit => "edit box".into(),
         Role::Document => "document".into(),
         Role::Button | Role::Checkbox => label,
-        Role::Other
-            if label.trim().is_empty() || hide(&field(instruction), label.trim()).is_some() =>
-        {
-            label
-        }
+        Role::Other if label.trim().is_empty() || says(&field(instruction), label.trim()) => label,
         Role::Other => "control".into(),
     }
 }
@@ -418,6 +414,23 @@ fn mentions_typing(clause: &str) -> bool {
             .any(|(a, b)| pair[0].eq_ignore_ascii_case(a) && pair[1].eq_ignore_ascii_case(b))
     };
     words.iter().any(typing) || words.windows(2).any(signs_in)
+}
+
+/// Whether `words` hold `name`, ignoring case, as a whole word or phrase: not joined to
+/// a letter or digit on a side where `name` itself ends in one.
+fn says(words: &str, name: &str) -> bool {
+    let joins = |edge: Option<char>, beside: Option<char>| {
+        edge.is_some_and(char::is_alphanumeric) && beside.is_some_and(char::is_alphanumeric)
+    };
+    words.char_indices().any(|(at, _)| {
+        prefix_match(&words[at..], name).is_some_and(|length| {
+            !joins(name.chars().next(), words[..at].chars().next_back())
+                && !joins(
+                    name.chars().next_back(),
+                    words[at + length..].chars().next(),
+                )
+        })
+    })
 }
 
 /// Replace every case-insensitive occurrence of `value` in `clause`; `None` when it
@@ -1030,6 +1043,33 @@ mod tests {
         for line in &lines {
             assert!(!line.contains("4417"), "{line}");
             assert!(line.contains("| control: control |"), "{line}");
+        }
+    }
+
+    /// A value control's name is kept only when the user's words hold it as a whole
+    /// word or phrase: "order 120" does not say a control named "12".
+    #[test]
+    fn a_value_control_is_named_only_when_the_words_hold_its_whole_name() {
+        for (clause, name, control) in [
+            ("click order 120", "12", "control"),
+            ("click order 12", "12", "12"),
+            ("click order 12.", "12", "12"),
+            ("open the font size list", "Font size", "Font size"),
+            ("open the fontsize list", "Font size", "control"),
+            ("open the font sizes list", "Font size", "control"),
+        ] {
+            let clicked = report(
+                StepOutcome::Completed(Verification::Verified),
+                Role::Other,
+                name,
+                Operation::Invoke,
+                false,
+            );
+            assert_eq!(
+                Entry::step(clause, &clicked).control,
+                control,
+                "{name} in {clause}"
+            );
         }
     }
 

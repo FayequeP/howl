@@ -2633,6 +2633,31 @@ mod tests {
         }
     }
 
+    /// A value control is named only when the user's words hold its whole name, not a
+    /// longer word or number that contains it.
+    #[test]
+    fn a_planner_log_line_names_a_value_control_only_by_its_whole_name() {
+        for (instruction, control) in [
+            ("open order 120", "control: control"),
+            ("open order 12", "control: 12"),
+        ] {
+            let mut rig = Rig::new();
+            rig.desk.windows[0] =
+                Window::new("Order - Example Shop", &[(Role::Other, "12")], &rig.log);
+            let mut model = model(&[&[
+                r#"{"step":1,"goal":"The order is open"}"#,
+                r#"{"act":1,"step":1,"do":"click","control":1}"#,
+                r#"{"done":"Opened."}"#,
+            ]]);
+            rig.run(&mut task(instruction), &mut model, true, usize::MAX);
+            let lines = rig.log_lines();
+            assert!(!lines.is_empty(), "{instruction}");
+            for line in &lines {
+                assert_eq!(fields(line)[1], control, "{instruction}: {line}");
+            }
+        }
+    }
+
     /// The answer line and the step line name a value control alike, from the user's
     /// own words: a Select's option, a scroll's line count, the window's title or a
     /// long name cut short in Howl's description never changes the decision.
