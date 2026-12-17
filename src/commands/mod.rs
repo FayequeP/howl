@@ -695,12 +695,11 @@ pub(crate) fn asks_to_save(text: &str) -> bool {
 }
 
 /// "Save ... before" in one sentence, however long the name in between, as in "Save
-/// \"Q3 budget review final v2.xlsx\" before closing?". A full stop ends a sentence only
-/// before a space and outside quotes, so neither "notes.docx" nor "\"Dr. Smith.docx\""
-/// does.
+/// \"Q3 budget review final v2.xlsx\" before closing?". Only a question or exclamation
+/// mark ends a sentence: a full stop may belong to a name, as in "Dr. Smith.docx", and
+/// Windows file names cannot hold a question mark.
 fn save_before(text: &str) -> bool {
     let mut saving = false;
-    let mut quoted = false;
     for token in text.split_whitespace() {
         for word in token
             .split(|c: char| !c.is_alphanumeric())
@@ -711,12 +710,7 @@ fn save_before(text: &str) -> bool {
             }
             saving |= word == "save";
         }
-        let quotes = token
-            .chars()
-            .filter(|c| matches!(c, '"' | '“' | '”'))
-            .count();
-        quoted ^= quotes % 2 == 1;
-        if !quoted && token.ends_with(['.', '?', '!']) {
+        if token.ends_with(['?', '!']) {
             saving = false;
         }
     }

@@ -672,26 +672,35 @@ mod tests {
             "Save \"Dr. Smith.docx\" before closing?",
             "Save \"Dr. Jones notes.docx\" before closing?",
             "Save Dr. Smith.docx before closing?",
+            "Save Dr. Smith meeting notes 2026.docx before closing?",
+            "Save Dr. Jones meeting notes final.docx before closing?",
+            "Save 'Dr. Smith meeting notes 2026.docx' before closing?",
         ] {
-            let legacy = dialog(
-                TreeQuality::Usable,
-                &[
-                    (Role::Other, "Notepad"),
-                    (Role::Other, text),
-                    (Role::Button, "Yes"),
-                    (Role::Button, "&No"),
-                    (Role::Button, "Cancel"),
-                ],
-            );
-            for operation in [Operation::Invoke, Operation::Toggle, Operation::Select] {
-                assert_eq!(
-                    act(&legacy, "&No", operation),
-                    Decision::Confirm(Impact::Delete),
-                    "{text}"
+            for quality in [TreeQuality::Usable, TreeQuality::Partial] {
+                let legacy = dialog(
+                    quality,
+                    &[
+                        (Role::Other, "Notepad"),
+                        (Role::Other, text),
+                        (Role::Button, "Yes"),
+                        (Role::Button, "&No"),
+                        (Role::Button, "Cancel"),
+                    ],
                 );
+                for operation in [Operation::Invoke, Operation::Toggle, Operation::Select] {
+                    assert_eq!(
+                        act(&legacy, "&No", operation),
+                        Decision::Confirm(Impact::Delete),
+                        "{text}"
+                    );
+                }
+                // A partly read tree asks before any click, so only a fully read one
+                // shows that Yes and Cancel run without a question.
+                if matches!(quality, TreeQuality::Usable) {
+                    assert_eq!(click(&legacy, "Yes"), Decision::Allow, "{text}");
+                    assert_eq!(click(&legacy, "Cancel"), Decision::Allow, "{text}");
+                }
             }
-            assert_eq!(click(&legacy, "Yes"), Decision::Allow, "{text}");
-            assert_eq!(click(&legacy, "Cancel"), Decision::Allow, "{text}");
         }
         // One unreadable element elsewhere does not turn the question off.
         let partly_read = dialog(

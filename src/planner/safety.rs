@@ -830,6 +830,18 @@ mod tests {
             ("Word", "Save \"Dr. Smith.docx\" before closing?"),
             ("Word", "Save \"Dr. Jones notes.docx\" before closing?"),
             ("Word", "Save Dr. Smith.docx before closing?"),
+            (
+                "Word",
+                "Save Dr. Smith meeting notes 2026.docx before closing?",
+            ),
+            (
+                "Word",
+                "Save Dr. Jones meeting notes final.docx before closing?",
+            ),
+            (
+                "Word",
+                "Save 'Dr. Smith meeting notes 2026.docx' before closing?",
+            ),
         ] {
             let prompt = screen(window, question);
             assert_eq!(classify(&click, &prompt), Impact::Delete, "{question}");
