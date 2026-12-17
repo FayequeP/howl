@@ -1610,6 +1610,7 @@ mod tray_skills {
         },
         core::contract::{
             InstructionLoop, Operator, Planned, Proceed, Resolved, Scope, Settings, Step,
+            StepOutcome,
         },
         overlay::contract::WolfState,
         safety::{
@@ -1618,19 +1619,20 @@ mod tray_skills {
         },
         skills::{
             FileSkills, TaskStore,
+            record::Executed,
             replay::{Confirmation, ReplayOutcome},
             session::{
                 FieldReading, Journal, REPLAY_TIMEOUT, ReplayDesktop, ReplayEvent, ReplayUi,
                 SkillCommand, delete, is_saved, list, parse_command, password_evidence, preview,
                 replay, save,
             },
-            task::{TaskOperation, TaskStep, WindowMatch, WindowView},
+            task::{AppRef, TaskOperation, TaskStep, WindowMatch, WindowView},
         },
         uia::contract::{
             Bounds, ChangeKind, Element, ElementRef, Role, Snapshot, TreeQuality, UiEvent,
             UiEvents, UiReader,
         },
-        verification::EventVerifier,
+        verification::{EventVerifier, contract::Verification},
     };
     use std::{
         cell::{Cell, RefCell},
@@ -1950,11 +1952,7 @@ mod tray_skills {
             );
             let after = scope.snapshot();
             journal.note(
-                WindowView {
-                    title: "Untitled - Notepad".into(),
-                    class: "Notepad".into(),
-                    process: "notepad.exe".into(),
-                },
+                notepad_view(),
                 &report,
                 after,
                 Some(*name == "Password"),
@@ -1962,6 +1960,14 @@ mod tray_skills {
             );
         }
         desk.log.borrow_mut().clear();
+    }
+
+    fn notepad_view() -> WindowView {
+        WindowView {
+            title: "Untitled - Notepad".into(),
+            class: "Notepad".into(),
+            process: "notepad.exe".into(),
+        }
     }
 
     fn typed(text: &str) -> Operation {
@@ -2270,75 +2276,236 @@ mod tray_skills {
         std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
     }
 
-    /// Whether `text` fits the tray's one-line wolf label: 696 px of 18 px Segoe UI,
-    /// which averages under 9 px a character with room for capitals.
-    fn fits_wolf_label(text: &str) -> bool {
-        text.chars().count() * 9 <= 696
+    #[test]
+    fn keys_pressed_between_control_steps_are_saved_and_replayed_in_order() {
+        let mut desk = desk(&[]);
+        let mut store = FileSkills::open(temp_file("tray-pressed")).unwrap();
+        let mut journal = Journal::default();
+        run_instructions(&mut desk, &mut journal, &[("Text editor", typed("x"))]);
+        journal.note_step(
+            Some(notepad_view()),
+            Executed::Press("Ctrl+S".into()),
+            &StepOutcome::Completed(Verification::Verified),
+            Impact::Routine,
+            Instant::now(),
+        );
+        journal.note_step(
+            Some(notepad_view()),
+            Executed::Press("Ctrl+P".into()),
+            &StepOutcome::Completed(Verification::Unknown),
+            Impact::Routine,
+            Instant::now(),
+        );
+        journal.note_step(
+            Some(notepad_view()),
+            Executed::Press("Ctrl+Q".into()),
+            &StepOutcome::Skipped,
+            Impact::Routine,
+            Instant::now(),
+        );
+        run_instructions(&mut desk, &mut journal, &[("Save", Operation::Invoke)]);
+        let reply = save(&mut store, &mut journal, "weekly note");
+        assert!(reply.done, "{}", reply.message);
+        assert!(
+            reply
+                .message
+                .starts_with("Saved \"weekly note\" (3 steps)."),
+            "{}",
+            reply.message
+        );
+        assert!(
+            reply
+                .message
+                .contains("Left out 1 step: press Ctrl+P: its effect was not confirmed."),
+            "{}",
+            reply.message
+        );
+        let steps = &store.task("weekly note").unwrap().steps;
+        assert!(
+            matches!(&steps[0], TaskStep::Control { .. })
+                && matches!(&steps[1], TaskStep::Press { chord, .. } if chord == "Ctrl+S")
+                && matches!(&steps[2], TaskStep::Control { .. }),
+            "{steps:?}"
+        );
+        std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
     }
 
     #[test]
-    fn steps_a_planner_task_ran_are_named_as_left_out_and_never_saved() {
-        let mut desk = desk(&[]);
-        let mut store = FileSkills::open(temp_file("tray-planned")).unwrap();
+    fn an_app_opened_with_no_window_in_front_is_saved_and_reopens_that_app() {
+        let mut store = FileSkills::open(temp_file("tray-open-from-nothing")).unwrap();
         let mut journal = Journal::default();
-        run_instructions(&mut desk, &mut journal, &[("Save", Operation::Invoke)]);
-        journal.note_planned(Instant::now());
-        let reply = save(&mut store, &mut journal, "weekly note");
+        journal.note_step(
+            None,
+            Executed::Open {
+                app: AppRef::Name("Notepad".into()),
+                window: Some(notepad_view()),
+            },
+            &StepOutcome::Completed(Verification::Verified),
+            Impact::Routine,
+            Instant::now(),
+        );
+        let reply = save(&mut store, &mut journal, "notepad starter");
         assert!(reply.done, "{}", reply.message);
         assert_eq!(
-            reply.message,
-            "Planner steps were left out. Saved \"weekly note\" (1 step)."
+            store.task("notepad starter").unwrap().steps,
+            [TaskStep::Open {
+                app: AppRef::Name("Notepad".into()),
+                window: WindowMatch::process("notepad"),
+                impact: Impact::Routine,
+            }]
         );
-        assert!(fits_wolf_label(&reply.message), "{}", reply.message);
-        assert_eq!(store.task("weekly note").unwrap().steps.len(), 1);
 
-        let long_names = [
-            "monthly expense report for the international sales and marketing team",
-            "weekly accounts receivable reconciliation and overdue invoice follow up report",
-        ];
-        let mut replies = Vec::new();
-        for name in long_names {
-            run_instructions(&mut desk, &mut journal, &[("Save", Operation::Invoke)]);
-            run_instructions(&mut desk, &mut journal, &[("Text editor", typed("x"))]);
-            journal.note_planned(Instant::now());
-            let saved = save(&mut store, &mut journal, name);
-            assert!(saved.done, "{}", saved.message);
-            assert!(store.task(name).is_some(), "the full name is saved");
-            assert!(
-                saved.message.starts_with("Planner steps were left out. "),
-                "the note comes before the name: {}",
-                saved.message
+        journal.note_step(
+            None,
+            Executed::Press("Ctrl+S".into()),
+            &StepOutcome::Completed(Verification::Verified),
+            Impact::Routine,
+            Instant::now(),
+        );
+        assert!(
+            journal.entries().is_empty(),
+            "a key press with no window to go to is never saved"
+        );
+        std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_replay_that_cannot_find_a_moved_control_hands_the_rest_to_the_planner() {
+        for moved in ["renamed", "doubled"] {
+            let mut desk = desk(&[]);
+            let store = saved_store(
+                &format!("tray-handoff-{moved}"),
+                &mut desk,
+                &[
+                    ("Text editor", typed("Monday notes")),
+                    ("Save", Operation::Invoke),
+                    ("Export", Operation::Invoke),
+                ],
             );
-            assert!(!saved.message.contains(name), "{}", saved.message);
-            assert!(fits_wolf_label(&saved.message), "{}", saved.message);
-            replies.push(saved.message);
+            let task = store.task("weekly note").unwrap().clone();
+            {
+                let mut windows = desk.windows.borrow_mut();
+                let elements = &mut windows.get_mut(&NOTEPAD).unwrap().elements;
+                match moved {
+                    "renamed" => elements
+                        .iter_mut()
+                        .filter(|(_, name)| name == "Export")
+                        .for_each(|(_, name)| *name = "Export as".into()),
+                    _ => elements.push((Role::Button, "Export".into())),
+                }
+            }
+            let result = replay(
+                &task,
+                &mut desk,
+                &mut Person::default(),
+                &FixedPolicy,
+                TIMEOUT,
+            );
+            assert!(
+                matches!(result.outcome, ReplayOutcome::Stopped(ref stop) if stop.step == 2),
+                "{moved}: {:?}",
+                result.outcome
+            );
+            assert_eq!(
+                *desk.log.borrow(),
+                ["SetValue(\"Monday notes\") Text editor", "Invoke Save"],
+                "{moved}: nothing was sent for the step"
+            );
+            let rest = result.rest.expect(moved);
+            assert_eq!(
+                rest.floor,
+                Impact::Routine,
+                "{moved}: nothing risky is left"
+            );
+            assert_eq!(
+                Some(rest.instruction.as_str()),
+                Some(
+                    "Finish the saved task \"weekly note\". Its steps: 1. type \"Monday notes\" into field \"Text editor\"; 2. press button \"Save\"; 3. press button \"Export\". 2 of 3 steps done; do not repeat them. Step 3 no longer matches the screen."
+                ),
+                "{moved}"
+            );
+            std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
         }
-        assert_eq!(
-            replies[0],
-            "Planner steps were left out. Saved \"monthly expense rep…\" (2 steps)."
-        );
-        assert_eq!(
-            replies[0].chars().count(),
-            replies[1].chars().count(),
-            "a longer name makes the reply no longer"
-        );
+    }
 
-        journal.note_planned(Instant::now());
-        let only_planned = save(&mut store, &mut journal, "planned report");
-        assert!(!only_planned.done);
-        assert_eq!(
-            only_planned.message,
-            "Nothing saved: planner tasks can't be saved yet."
+    #[test]
+    fn a_risky_step_left_to_the_planner_carries_its_recorded_class() {
+        let mut desk = desk(&[]);
+        let store = saved_store(
+            "tray-handoff-risky",
+            &mut desk,
+            &[
+                ("Save", Operation::Invoke),
+                ("Delete draft", Operation::Invoke),
+                ("Export", Operation::Invoke),
+            ],
         );
-        assert!(fits_wolf_label(&only_planned.message));
-        assert!(store.task("planned report").is_none());
+        let task = store.task("weekly note").unwrap().clone();
+        desk.windows
+            .borrow_mut()
+            .get_mut(&NOTEPAD)
+            .unwrap()
+            .elements
+            .iter_mut()
+            .filter(|(_, name)| name == "Delete draft")
+            .for_each(|(_, name)| *name = "Go".into());
+        let result = replay(
+            &task,
+            &mut desk,
+            &mut Person::default(),
+            &FixedPolicy,
+            TIMEOUT,
+        );
+        assert_eq!(result.rest.expect("handed over").floor, Impact::Delete);
+        std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
+    }
 
-        journal.clear();
-        let empty = save(&mut store, &mut journal, "empty task");
-        assert_eq!(
-            empty.message,
-            "Nothing saved: no step was confirmed, so nothing was saved."
+    #[test]
+    fn a_replay_that_sent_input_was_declined_or_stopped_is_never_handed_over() {
+        let mut desk = desk(&[]);
+        let store = saved_store(
+            "tray-no-handoff",
+            &mut desk,
+            &[
+                ("Save", Operation::Invoke),
+                ("Delete draft", Operation::Invoke),
+            ],
         );
+        let task = store.task("weekly note").unwrap().clone();
+
+        let declined = replay(
+            &task,
+            &mut desk,
+            &mut Person::default(),
+            &FixedPolicy,
+            TIMEOUT,
+        );
+        assert!(matches!(declined.outcome, ReplayOutcome::Stopped(_)));
+        assert_eq!(declined.rest, None, "a no is never routed around");
+
+        let mut person = Person {
+            stop_at: Some(1),
+            ..Person::default()
+        };
+        let stopped = replay(&task, &mut desk, &mut person, &FixedPolicy, TIMEOUT);
+        assert!(matches!(stopped.outcome, ReplayOutcome::Stopped(_)));
+        assert_eq!(stopped.rest, None);
+
+        desk.windows
+            .borrow_mut()
+            .get_mut(&NOTEPAD)
+            .unwrap()
+            .silent
+            .push("Save".into());
+        let unconfirmed = replay(
+            &task,
+            &mut desk,
+            &mut Person::default(),
+            &FixedPolicy,
+            TIMEOUT,
+        );
+        assert!(matches!(unconfirmed.outcome, ReplayOutcome::Stopped(ref stop) if stop.step == 0));
+        assert_eq!(unconfirmed.rest, None, "input went out for the step");
         std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
     }
 
