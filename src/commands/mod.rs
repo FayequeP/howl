@@ -659,9 +659,9 @@ pub(crate) fn names_only_no(name: &str) -> bool {
 }
 
 /// Text that asks whether to save changes, as a save prompt does: "Do you want to save
-/// changes to Untitled?", "Want to save your changes to 'Book1.xlsx'?" or "You have
-/// unsaved changes. Save them before closing?". The prompt's No button leaves the
-/// unsaved work behind, so it asks like a Delete.
+/// changes to Untitled?", "Want to save your changes to 'Book1.xlsx'?", "You have
+/// unsaved changes. Save them before closing?" or Notepad++'s "Save file \"new 1\" ?".
+/// The prompt's No button leaves the unsaved work behind, so it asks like a Delete.
 pub(crate) fn asks_to_save(text: &str) -> bool {
     const ASKING: &[&[&str]] = &[
         &["save", "changes"],
@@ -675,6 +675,7 @@ pub(crate) fn asks_to_save(text: &str) -> bool {
     // "Save ... before closing?" may name the document in between, as in "Save the
     // document before closing?" or "Save Untitled before closing?".
     const BEFORE_WITHIN: usize = 6;
+    let asks = save_question(&text.to_lowercase());
     let text = normalize_name(text);
     let words: Vec<&str> = text
         .split(|c: char| !c.is_alphanumeric())
@@ -687,18 +688,20 @@ pub(crate) fn asks_to_save(text: &str) -> bool {
                 .take(BEFORE_WITHIN)
                 .any(|word| *word == "before")
     });
-    near_before
-        || save_before(&text)
+    asks || near_before
         || ASKING
             .iter()
             .any(|phrase| words.windows(phrase.len()).any(|window| window == *phrase))
 }
 
-/// "Save ... before" in one sentence, however long the name in between, as in "Save
-/// \"Q3 budget review final v2.xlsx\" before closing?". Only a question or exclamation
-/// mark ends a sentence: a full stop may belong to a name, as in "Dr. Smith.docx", and
-/// Windows file names cannot hold a question mark.
-fn save_before(text: &str) -> bool {
+/// A sentence with "save" that ends in a question mark, or "save ... before" in one
+/// sentence, however long the name in between, as in "Save \"Q3 budget review final
+/// v2.xlsx\" before closing?" or "Would you like to save Untitled?". Only a question or
+/// exclamation mark ends a sentence: a full stop may belong to a name, as in "Dr.
+/// Smith.docx", and Windows file names cannot hold a question mark. Text that mentions
+/// saving and asks something else, as in "Save failed. Try again?", asks too, since an
+/// extra question is the safe side.
+fn save_question(text: &str) -> bool {
     let mut saving = false;
     for token in text.split_whitespace() {
         for word in token
@@ -709,6 +712,9 @@ fn save_before(text: &str) -> bool {
                 return true;
             }
             saving |= word == "save";
+        }
+        if token.ends_with('?') && saving {
+            return true;
         }
         if token.ends_with(['?', '!']) {
             saving = false;

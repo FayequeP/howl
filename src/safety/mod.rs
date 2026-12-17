@@ -675,6 +675,11 @@ mod tests {
             "Save Dr. Smith meeting notes 2026.docx before closing?",
             "Save Dr. Jones meeting notes final.docx before closing?",
             "Save 'Dr. Smith meeting notes 2026.docx' before closing?",
+            "Save file \"new 1\" ?",
+            "Would you like to save Untitled?",
+            "Save Untitled?",
+            "Do you wish to save 'Dr. Smith meeting notes 2026.docx'?",
+            "Save “Dr. Smith meeting notes 2026.docx” before closing?",
         ] {
             for quality in [TreeQuality::Usable, TreeQuality::Partial] {
                 let legacy = dialog(
@@ -717,7 +722,7 @@ mod tests {
         for text in [
             "Do you want to continue?",
             "The file was saved. Open it now?",
-            "Save failed. Try again later?",
+            "Saving is turned off for this folder. Continue?",
         ] {
             let other = dialog(
                 TreeQuality::Usable,

@@ -842,6 +842,17 @@ mod tests {
                 "Word",
                 "Save 'Dr. Smith meeting notes 2026.docx' before closing?",
             ),
+            ("Word", "Save file \"new 1\" ?"),
+            ("Word", "Would you like to save Untitled?"),
+            ("Word", "Save Untitled?"),
+            (
+                "Word",
+                "Do you wish to save 'Dr. Smith meeting notes 2026.docx'?",
+            ),
+            (
+                "Word",
+                "Save “Dr. Smith meeting notes 2026.docx” before closing?",
+            ),
         ] {
             let prompt = screen(window, question);
             assert_eq!(classify(&click, &prompt), Impact::Delete, "{question}");
@@ -851,7 +862,7 @@ mod tests {
         for question in [
             "Do you want to continue?",
             "The file was saved. Open it now?",
-            "Before you save, pick a folder. Continue?",
+            "Saving is turned off for this folder. Continue?",
         ] {
             let other = screen("Notepad", question);
             assert_eq!(classify(&click, &other), Impact::Routine, "{question}");
