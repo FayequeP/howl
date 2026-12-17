@@ -430,11 +430,6 @@ impl State<'_, '_> {
             .find(|element| element.reference == *reference)
     }
 
-    /// The control `op` acts on in the latest read.
-    fn element(&self, op: &Op) -> Option<&Element> {
-        self.element_of(op.control()?)
-    }
-
     /// `description` of `op` with each control it touches named for the activity log.
     fn masked(&self, description: &str, op: &Op) -> String {
         op.controls()
