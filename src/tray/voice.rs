@@ -124,7 +124,7 @@ impl Finished {
         }
     }
 
-    fn from_step(target: TargetWindow, result: StepResult) -> Self {
+    fn from_step(target: Option<TargetWindow>, result: StepResult) -> Self {
         Self {
             executed_any: result.executed_any,
             outcome: Some(result.outcome),
@@ -132,7 +132,7 @@ impl Finished {
             clarification: result.clarification,
             confirmation: result.confirmation,
             bounds: result.bounds,
-            target: Some(target),
+            target,
             voice_unavailable: false,
             wolf: None,
             question: false,
@@ -141,7 +141,7 @@ impl Finished {
         }
     }
 
-    fn from_task(target: TargetWindow, result: StepResult, question: bool) -> Self {
+    fn from_task(target: Option<TargetWindow>, result: StepResult, question: bool) -> Self {
         Self {
             question,
             ..Self::from_step(target, result)
@@ -428,28 +428,25 @@ fn work(
                         &stopped,
                         &status,
                     ),
-                    None => match target {
-                        Some(target) => {
-                            journal.begin(Instant::now());
-                            let (target, result, question) = tasks.run(
-                                &target,
-                                text,
-                                false,
-                                request.pending.as_ref(),
-                                request.answer,
-                                &mut Recorder::new(&mut presenter, &mut journal),
-                                &mut ask,
-                                &log,
-                                &stopped,
-                                &status,
-                            );
-                            if let Some(note) = tasks.take_note() {
-                                controls.log.record(Entry::note(&note));
-                            }
-                            Finished::from_task(target, result, question)
+                    None => {
+                        journal.begin(Instant::now());
+                        let (target, result, question) = tasks.run(
+                            target.as_ref(),
+                            text,
+                            false,
+                            request.pending.as_ref(),
+                            request.answer,
+                            &mut Recorder::new(&mut presenter, &mut journal),
+                            &mut ask,
+                            &log,
+                            &stopped,
+                            &status,
+                        );
+                        if let Some(note) = tasks.take_note() {
+                            controls.log.record(Entry::note(&note));
                         }
-                        None => Finished::without_action(None, NO_TARGET),
-                    },
+                        Finished::from_task(target, result, question)
+                    }
                 }
             }
             Job::Approved(confirmed) => match target {
@@ -459,7 +456,7 @@ fn work(
                         &confirmed,
                         &mut Recorder::new(&mut presenter, &mut journal),
                     );
-                    Finished::from_step(target, result)
+                    Finished::from_step(Some(target), result)
                 }
                 None => Finished::without_action(None, NO_TARGET),
             },
@@ -542,28 +539,25 @@ fn work(
                                 &stopped,
                                 &status,
                             ),
-                            None => match target {
-                                Some(target) => {
-                                    journal.begin(Instant::now());
-                                    let (target, result, question) = tasks.run(
-                                        &target,
-                                        text,
-                                        true,
-                                        request.pending.as_ref(),
-                                        request.answer,
-                                        &mut Recorder::new(&mut presenter, &mut journal),
-                                        &mut ask,
-                                        &log,
-                                        &stopped,
-                                        &status,
-                                    );
-                                    if let Some(note) = tasks.take_note() {
-                                        controls.log.record(Entry::note(&note));
-                                    }
-                                    Finished::from_task(target, result, question)
+                            None => {
+                                journal.begin(Instant::now());
+                                let (target, result, question) = tasks.run(
+                                    target.as_ref(),
+                                    text,
+                                    true,
+                                    request.pending.as_ref(),
+                                    request.answer,
+                                    &mut Recorder::new(&mut presenter, &mut journal),
+                                    &mut ask,
+                                    &log,
+                                    &stopped,
+                                    &status,
+                                );
+                                if let Some(note) = tasks.take_note() {
+                                    controls.log.record(Entry::note(&note));
                                 }
-                                None => Finished::without_action(None, NO_TARGET),
-                            },
+                                Finished::from_task(target, result, question)
+                            }
                         }
                     }
                     Ok(None) => Finished::without_action(
@@ -588,7 +582,8 @@ fn work(
 }
 
 /// A saved-task command's result. A replay that stopped at a step it could no longer
-/// find is finished by the planner in the window in front now, as a fresh task that
+/// find is finished by the planner in the window in front now, or from no window when
+/// none is open, as a fresh task that
 /// asks again at every risky step, at least as the saved steps left would. Its steps
 /// are not journaled, since saving them alone would save half the task.
 #[allow(clippy::too_many_arguments)]
@@ -601,12 +596,12 @@ fn finish_replay(
     stopped: &dyn Fn() -> bool,
     status: &dyn Fn(&str),
 ) -> Finished {
-    let (Some(rest), Some(target)) = (ran.rest, live::find_target_window(std::process::id()))
-    else {
+    let Some(rest) = ran.rest else {
         return ran.finished;
     };
+    let target = live::find_target_window(std::process::id());
     let (target, result, question) =
-        tasks.finish_replay(&target, rest, presenter, ask, log, stopped, status);
+        tasks.finish_replay(target.as_ref(), rest, presenter, ask, log, stopped, status);
     if let Some(note) = tasks.take_note() {
         log(Entry::note(&note));
     }
