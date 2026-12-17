@@ -94,6 +94,8 @@ pub(super) struct Finished {
     pub wolf: Option<WolfState>,
     /// The planner's model asked the user a question in `target`.
     pub question: bool,
+    /// A step of the command already acted before it finished.
+    pub executed_any: bool,
 }
 
 impl Finished {
@@ -108,11 +110,13 @@ impl Finished {
             voice_unavailable: false,
             wolf: None,
             question: false,
+            executed_any: false,
         }
     }
 
     fn from_step(target: TargetWindow, result: StepResult) -> Self {
         Self {
+            executed_any: result.executed_any,
             outcome: Some(result.outcome),
             detail: result.message,
             clarification: result.clarification,

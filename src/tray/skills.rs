@@ -163,6 +163,7 @@ pub(super) fn finished(reply: SkillReply) -> Finished {
         voice_unavailable: false,
         wolf: Some(reply.wolf),
         question: false,
+        executed_any: false,
     }
 }
 
@@ -312,7 +313,7 @@ impl ReplayUi for TrayReplay<'_> {
     }
 
     fn ask(&mut self, request: &Confirmation) -> bool {
-        ask_through(self.task, request, &|question| {
+        ask_through(self.task, request, self.stopped, &|question| {
             (self.post)(UpdateKind::Confirm(question));
         })
     }

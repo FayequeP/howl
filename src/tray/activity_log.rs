@@ -81,7 +81,12 @@ pub enum Answer {
     Declined,
     /// Nobody answered in time, which counts as no.
     TimedOut,
+    /// The user stopped the request while it asked, which counts as no.
+    Stopped,
 }
+
+/// How the log records a question that Stop closed or kept from opening.
+pub const STOPPED_ANSWER: &str = "stopped by you, counted as no";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -188,13 +193,16 @@ impl Entry {
             action,
             result: match answer {
                 Answer::Approved => "will run",
-                Answer::Declined | Answer::TimedOut => "canceled, nothing was run",
+                Answer::Declined | Answer::TimedOut | Answer::Stopped => {
+                    "canceled, nothing was run"
+                }
             }
             .to_string(),
             approval: match answer {
                 Answer::Approved => "approved by you".to_string(),
                 Answer::Declined => "declined by you".to_string(),
                 Answer::TimedOut => format!("no answer in {limit_seconds} s, counted as no"),
+                Answer::Stopped => STOPPED_ANSWER.to_string(),
             },
         }
     }
@@ -221,6 +229,19 @@ impl Entry {
                 "not needed"
             }
             .to_string(),
+        }
+    }
+
+    /// A planner step question that Stop closed. The question's own words are left out,
+    /// since they can quote text the model meant to type.
+    pub fn stopped_step_question() -> Self {
+        Self {
+            at: SystemTime::now(),
+            instruction: "-".into(),
+            control: "-".into(),
+            action: "step question".into(),
+            result: "canceled, nothing was run".into(),
+            approval: STOPPED_ANSWER.into(),
         }
     }
 
@@ -1043,6 +1064,39 @@ mod tests {
             Entry::answer(&detail, Answer::Declined, 30).control,
             "Delete draft"
         );
+    }
+
+    #[test]
+    fn a_live_question_closed_by_stop_is_logged_as_stopped() {
+        let detail = ConfirmationDetail {
+            impact: Impact::Delete,
+            target: "Delete draft".into(),
+            role: Role::Button,
+            operation: Operation::Invoke,
+            clause: "click delete draft".into(),
+            remaining: String::new(),
+            clarification: None,
+            gesture: None,
+        };
+        let entry = Entry::answer(&detail, Answer::Stopped, 30);
+        assert_eq!(entry.approval, STOPPED_ANSWER);
+        assert_eq!(entry.result, "canceled, nothing was run");
+        let line = entry.line();
+        for wrong in ["approved", "declined", "no answer in", "will run"] {
+            assert!(!line.contains(wrong), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_planner_question_closed_by_stop_is_logged_as_stopped() {
+        let entry = Entry::stopped_step_question();
+        assert_eq!(entry.approval, STOPPED_ANSWER);
+        assert_eq!(entry.result, "canceled, nothing was run");
+        assert_eq!(entry.action, "step question");
+        let line = entry.line();
+        for wrong in ["approved", "declined", "no answer in", "will run"] {
+            assert!(!line.contains(wrong), "{line}");
+        }
     }
 
     #[test]
