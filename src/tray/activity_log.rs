@@ -481,27 +481,33 @@ impl Typed {
     }
 
     /// The values typed so far and `current`, split into those [`Typed::hide`] hides
-    /// wherever they occur and those it hides only as whole words.
+    /// wherever they occur and those it hides only as whole words. A value with no
+    /// known character, such as one shifted key, would match any text and is left out.
     fn split<'a>(&'a self, current: Option<&'a str>) -> (Vec<&'a str>, Vec<&'a str>) {
         self.values
             .iter()
             .map(String::as_str)
             .chain(current.map(str::trim))
-            .filter(|value| !value.is_empty())
+            .filter(|value| {
+                value
+                    .chars()
+                    .any(|typed| typed != ANY_CHARACTER && typed != ' ')
+            })
             .partition(|value| value.chars().count() >= 3)
     }
 }
 
 /// The character a key chord types, if it types one. Ctrl+Alt counts, as AltGr types
-/// characters on many layouts. What Shift or AltGr makes of a key other than a letter
-/// depends on the layout, so it is [`ANY_CHARACTER`].
+/// characters on many layouts. What AltGr makes of any key, or Shift of a key other
+/// than a letter, depends on the layout, so it is [`ANY_CHARACTER`].
 pub fn typed_char(chord: &Chord) -> Option<char> {
     let Modifiers { ctrl, alt, shift } = chord.modifiers;
     if ctrl != alt {
         return None;
     }
     let typed = match chord.key {
-        Key::Letter(letter) => return Some(letter),
+        Key::Letter(letter) if !alt => return Some(letter),
+        Key::Letter(letter) => letter,
         Key::Digit(digit) => char::from_digit(u32::from(digit), 10)?,
         Key::Space => ' ',
         Key::Plus => '+',
@@ -581,9 +587,10 @@ fn whole_match(text: &str, at: usize, name: &str, joiners: &str) -> Option<usize
     (!before && !after).then_some(length)
 }
 
-/// Whether `edge`, a letter or digit, joins the characters `beside` it into one word.
+/// Whether `edge`, a letter or digit or a character only known to be typed, joins the
+/// characters `beside` it into one word.
 fn joined(edge: Option<char>, mut beside: impl Iterator<Item = char>, joiners: &str) -> bool {
-    edge.is_some_and(char::is_alphanumeric)
+    edge.is_some_and(|edge| edge.is_alphanumeric() || edge == ANY_CHARACTER)
         && match beside.next() {
             Some(c) if c.is_alphanumeric() => true,
             Some(c) => joiners.contains(c) && beside.next().is_some_and(char::is_alphanumeric),
@@ -1307,6 +1314,18 @@ mod tests {
             typed.note_key(keys);
         }
         assert_eq!(typed.hide("Submit 44!7"), "Submit [typed text hidden]");
+
+        let mut altgr = Typed::default();
+        for keys in ["4", "4", "Ctrl+Alt+Q", "7"] {
+            altgr.note_key(keys);
+        }
+        assert_eq!(altgr.hide("Submit 44@7"), "Submit [typed text hidden]");
+
+        let mut unknown = Typed::default();
+        for keys in ["Shift+1", "Enter", "Shift+1", "Shift+Minus", "Shift+1"] {
+            unknown.note_key(keys);
+        }
+        assert_eq!(unknown.hide("Save draft"), "Save draft");
     }
 
     #[test]
