@@ -259,6 +259,16 @@ impl InstructionLoop<'_> {
                     return report;
                 }
                 report.approved = true;
+                // The user may have paused or stopped the task while the field was
+                // read again; an approved step still waits for Continue or Stop.
+                let approved = Planned {
+                    approved: true,
+                    ..planned
+                };
+                if !self.operator.about_to_act(&approved) {
+                    report.outcome = StepOutcome::Stopped;
+                    return report;
+                }
             }
         }
         self.operator.stage(Stage::Outlined);
