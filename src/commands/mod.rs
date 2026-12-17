@@ -696,9 +696,9 @@ pub(crate) fn asks_to_save(text: &str) -> bool {
 
 /// A sentence with "save" that ends in a question mark, or "save ... before" in one
 /// sentence, however long the name in between, as in "Save \"Q3 budget review final
-/// v2.xlsx\" before closing?" or "Would you like to save Untitled?". Only a question or
-/// exclamation mark ends a sentence: a full stop may belong to a name, as in "Dr.
-/// Smith.docx", and Windows file names cannot hold a question mark. Text that mentions
+/// v2.xlsx\" before closing?" or "Would you like to save Untitled?". Only a question mark
+/// ends a sentence: a full stop or "!" may belong to a name, as in "Dr. Smith.docx" or
+/// "Wow! notes.docx", and Windows file names cannot hold a question mark. Text that mentions
 /// saving and asks something else, as in "Save failed. Try again?", asks too, since an
 /// extra question is the safe side.
 fn save_question(text: &str) -> bool {
@@ -713,10 +713,10 @@ fn save_question(text: &str) -> bool {
             }
             saving |= word == "save";
         }
-        if token.ends_with('?') && saving {
-            return true;
-        }
-        if token.ends_with(['?', '!']) {
+        if token.ends_with('?') {
+            if saving {
+                return true;
+            }
             saving = false;
         }
     }

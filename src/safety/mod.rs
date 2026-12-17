@@ -680,6 +680,7 @@ mod tests {
             "Save Untitled?",
             "Do you wish to save 'Dr. Smith meeting notes 2026.docx'?",
             "Save “Dr. Smith meeting notes 2026.docx” before closing?",
+            "Save \"Wow! meeting notes final 2026.docx\" before closing?",
         ] {
             for quality in [TreeQuality::Usable, TreeQuality::Partial] {
                 let legacy = dialog(
