@@ -6,7 +6,10 @@
 
 use crate::shell::ConfirmationDetail;
 use howlpc::{
-    actions::{contract::Operation, gesture::Gesture},
+    actions::{
+        contract::{ActionError, Operation},
+        gesture::Gesture,
+    },
     commands::speech::is_dictation,
     core::contract::{Report, StepOutcome},
     skills::{
@@ -246,6 +249,21 @@ impl Entry {
     }
 
     /// Something the user did to a running command, such as stopping or pausing it.
+    /// This entry, labelled as a step of Howl Jr job `number`. The label is the job's
+    /// number, never its goal, which can hold text the user asked Howl to type.
+    pub fn in_job(self, number: u64) -> Self {
+        let label = format!("Howl Jr job {number}");
+        let instruction = if self.instruction == "-" {
+            label
+        } else {
+            format!("{label}: {}", self.instruction)
+        };
+        Self {
+            instruction,
+            ..self
+        }
+    }
+
     pub fn note(result: &str) -> Self {
         Self {
             at: SystemTime::now(),
@@ -554,6 +572,7 @@ fn outcome_text(outcome: StepOutcome) -> &'static str {
         StepOutcome::NeedsConfirmation(_) => "waiting for your approval",
         StepOutcome::Blocked => "blocked",
         StepOutcome::PasswordField => "refused, a password field has focus",
+        StepOutcome::ActionFailed(ActionError::NeedsForeground) => "not run, it needs your screen",
         StepOutcome::ActionFailed(_) => "could not act",
         StepOutcome::Completed(Verification::Verified) => "done",
         StepOutcome::Completed(Verification::Unknown) => "sent, no change confirmed",

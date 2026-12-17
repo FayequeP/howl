@@ -9,6 +9,9 @@ mod guide;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod instance;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod jobs;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod live;

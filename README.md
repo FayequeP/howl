@@ -30,23 +30,27 @@ voice CLI can also replay a saved multi-step skill.
   not stop anything.
 - The result is **Done** only when a change was observed; otherwise the tray
   says the command was sent but no change was confirmed.
+- **Howl Jr** works on one multi-step goal in the background while you keep
+  using the PC. A job acts only through UI Automation patterns, never the
+  pointer, keyboard, focus or clipboard. See
+  [Howl Jr background jobs](#howl-jr-background-jobs).
 
 **What does not exist**
 
-- No planner and no model in the loop. A request such as "fill this form"
-  cannot be expressed. The planner core in `src/planner/` exists only as
-  tested logic: no binary calls it and no model runs it yet.
-- Key presses and shortcuts, opening or switching apps and waiting for a
-  window exist only in the action layer (`DesktopExecutor` in
-  `src/actions/`). No command, tray or engine path uses them yet.
+- The voice CLI has no planner and no model in the loop; only the tray runs
+  multi-step tasks and Howl Jr jobs with the model chosen in **Models...**.
+- The fixed command grammar cannot press keys, open or switch apps or wait
+  for a window. Those exist in the action layer (`DesktopExecutor` in
+  `src/actions/`), which the tray's multi-step tasks use to press keys and
+  open apps. Howl Jr jobs use neither.
+- Howl Jr jobs cannot be listed or stopped one by one, and have no step or
+  time limit; only one runs at a time.
 - No way to record a task from any shipped binary. Skill replay and the
   Explorer file commands exist only in the `howl.exe` voice CLI, not in the
   tray.
-- The model providers in `src/brain/` (local Ollama or LM Studio, bring your
-  own key, and Sign in with ChatGPT) are **not wired into the product yet**.
-  The tray uses none of them. `howl.exe --brain` can ask a local or
-  bring-your-own-key provider for one suggestion after a grammar miss; no
-  binary calls the ChatGPT sign-in. The code is kept for opt-in use later.
+- Outside the tray's multi-step tasks and Howl Jr jobs, the model providers in
+  `src/brain/` are not used. `howl.exe --brain` can ask a local or
+  bring-your-own-key provider for one suggestion after a grammar miss.
 
 **What is unmeasured or unverified**
 
@@ -127,6 +131,7 @@ Google Chrome installed, left idle while it runs:
 ```sh
 cargo test --locked --test windows_tasks --test windows_desktop -- --ignored --test-threads=1 --nocapture
 cargo test --locked --lib actions::native::desktop:: -- --ignored --test-threads=1 --nocapture
+cargo test --locked --bin howl-tray -- --ignored --test-threads=1 --nocapture
 ```
 
 It is not the product path. It drives the engine directly with a safety gate
@@ -145,7 +150,10 @@ one and checks which got the dialog, refuses the desktop and taskbar as
 targets, and waits for windows that appear, close or never come. The same job
 runs the ignored `actions::native::desktop` unit tests, which check that a
 press is refused when the target cannot come to the front or loses it inside
-the lease. The job uploads `windows-tasks-log`, including on failure.
+the lease. The tray's ignored tests include a Howl Jr job that types into a
+Windows Forms text box while another window has the focus, and check that the
+text changed and the focus did not move. The job uploads `windows-tasks-log`,
+including on failure.
 
 ## Tray app
 
@@ -183,6 +191,34 @@ use and load again on the next request. To answer sooner after a start, Howl
 saves the model's reading of its own fixed instructions (no task data, about
 90-240 MB) in `%LOCALAPPDATA%\HowlPC\llm\prompt-state`; uninstalling with
 data removal deletes it with the rest.
+
+### Howl Jr background jobs
+
+Start a typed or spoken command with "in the background" (for example "in the
+background, fill in the customer form"), end it with ", in the background", or
+type it and press **Run in background** in the command box. Howl starts a Howl
+Jr job on the window you were in and frees the command box at once, so the next
+command runs while the job works.
+
+- A job acts only through UI Automation patterns (invoke, set value, toggle,
+  select, scroll). It never moves the pointer, sends keys, takes the focus or
+  uses the clipboard. A step that would need them, such as a key press,
+  opening an app or a control with no pattern, does not run: the job pauses
+  and a notification names the step.
+- Send, delete, pay, install and permission changes still ask first. The
+  question names the job's goal, and a no stops that step.
+- A notification from the tray icon says when a job finishes, stops, does not
+  finish or pauses. If the model asks you a question, the job ends with it:
+  start the job again with the answer in its goal.
+- One job runs at a time. Starting a second one is refused with a message and
+  the first carries on. **Stop current command** in the tray menu ends the
+  job, and so do the Stop bar and Esc twice while a command of your own is
+  running. A paused job keeps its place until you stop it.
+- Activity log lines for a job's steps start with "Howl Jr job" and its
+  number, never its goal, and hide typed text like every other line.
+- A job asks the model chosen in **Models...** on its own. With the local
+  model it starts a second copy, which needs the free memory for it; without
+  that the job does not start and says why.
 
 ## Voice CLI
 
@@ -273,7 +309,7 @@ different features: `core::Engine` (tests and benchmarks only),
 | Brain | `src/brain/` | Model settings, keys in Windows Credential Manager, ChatGPT sign-in and the cloud model for tray tasks via `brain::models`, which the Models window and the tray planner use. `Brain` gives the voice CLI's `--brain` one suggested action for an unmatched step; providers never dispatch actions. |
 | Voice | `src/voice/` | CPU-only push-to-talk transcription with Vosk via `VoiceInput`. |
 | Overlay | `src/overlay/` | Click-through target outline and cursor, and the wolf companion with its status pill at the top of the screen (draggable by the head), for progress, confirmation, and result hints via `Overlay`. |
-| Tray | `src/tray/` | Native Windows notification icon, global shortcut (hold to talk, tap to type), stop keys and Stop bar, pause when the user touches the mouse or keyboard, outline before acting, voice setup, confirmation dialog that counts no answer in 30 s, or a Stop, as no, a local text-only activity log (`%LOCALAPPDATA%\HowlPC\activity.log`, never typed text), and the Models window that chooses the model for multi-step tasks. |
+| Tray | `src/tray/` | Native Windows notification icon, global shortcut (hold to talk, tap to type), Howl Jr background jobs (one at a time, UI Automation only), stop keys and Stop bar, pause when the user touches the mouse or keyboard, outline before acting, voice setup, confirmation dialog that counts no answer in 30 s, or a Stop, as no, a local text-only activity log (`%LOCALAPPDATA%\HowlPC\activity.log`, never typed text), and the Models window that chooses the model for multi-step tasks. |
 | Safety | `src/safety/` | Classify send, delete, pay, permissions and installer actions from English words in the control's name (or, for a click, toggle or select on a plain OK, Yes or Continue, in its window's text; a plain No in a prompt that asks about saving counts as a delete), require confirmation, veto admin/UAC, and audit decisions via `SafetyGate`. |
 | Benchmarks | `src/bench/`, `benchmarks/` | Time in-memory task fixtures and run the Windows spoken latency and memory gates. |
 | Distribution | `packaging/` | Build and test the unsigned Windows installer; no runtime interface. |

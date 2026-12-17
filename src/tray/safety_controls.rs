@@ -4,13 +4,14 @@
 
 use crate::{
     activity_log::{ActivityLog, Answer, Entry},
+    jobs::Jobs,
     shell::{Presenter, Preview},
 };
 use howlpc::core::contract::Report;
 use std::{
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -55,6 +56,8 @@ pub struct TaskControls {
     pub active: AtomicU64,
     /// While Howl's own action is being dispatched.
     pub dispatch: DispatchWindow,
+    /// The Howl Jr background job, which Stop ends too.
+    pub jobs: Jobs,
 }
 
 impl TaskControls {
@@ -65,14 +68,16 @@ impl TaskControls {
             stopped_through: Arc::new(AtomicU64::new(0)),
             active: AtomicU64::new(0),
             dispatch: DispatchWindow::default(),
+            jobs: Jobs::default(),
         }
     }
 
-    /// Stop the request the window thread last started, from wherever the stop arrives,
-    /// even from inside a menu or message box.
+    /// Stop the request the window thread last started, and the background job, from
+    /// wherever the stop arrives, even from inside a menu or message box.
     pub fn request_stop(&self) {
         self.stopped_through
             .fetch_max(self.active.load(Ordering::SeqCst), Ordering::SeqCst);
+        self.jobs.stop_all();
     }
 
     #[cfg(test)]
@@ -82,24 +87,36 @@ impl TaskControls {
 
     /// Whether request `id` has been stopped, for a question it asks.
     pub fn stop_check(&self, id: u64) -> StopCheck {
-        StopCheck {
+        StopCheck(Stop::Request {
             through: self.stopped_through.clone(),
             id,
-        }
+        })
     }
 }
 
-/// Whether the request a step question belongs to has been stopped. It can be read from
-/// any thread, including the timer that runs while the question's box is open.
+/// Whether the request or background job a step question belongs to has been stopped.
+/// It can be read from any thread, including the timer that runs while the question's
+/// box is open.
 #[derive(Clone, Debug)]
-pub struct StopCheck {
-    through: Arc<AtomicU64>,
-    id: u64,
+pub struct StopCheck(Stop);
+
+#[derive(Clone, Debug)]
+enum Stop {
+    Request { through: Arc<AtomicU64>, id: u64 },
+    Job(Arc<AtomicBool>),
 }
 
 impl StopCheck {
+    /// Follows a background job's stop.
+    pub fn job(stop: Arc<AtomicBool>) -> Self {
+        Self(Stop::Job(stop))
+    }
+
     pub fn stopped(&self) -> bool {
-        self.through.load(Ordering::SeqCst) >= self.id
+        match &self.0 {
+            Stop::Request { through, id } => through.load(Ordering::SeqCst) >= *id,
+            Stop::Job(stop) => stop.load(Ordering::SeqCst),
+        }
     }
 }
 

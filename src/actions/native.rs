@@ -185,7 +185,7 @@ impl NativeExecutor {
             Ok(false) if route == Route::ForegroundAllowed => {
                 self.foreground(&element, &action.operation, receipt.expected)?
             }
-            Ok(false) => return Err(ActionError::Unavailable),
+            Ok(false) => return Err(ActionError::NeedsForeground),
             Err(error) => return Err(action_error(error)),
         }
         Ok(receipt)

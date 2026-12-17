@@ -47,6 +47,9 @@ const STOPPED_BY_USER: &str = "the user stopped the task";
 const MODEL_OFF: &str =
     "The cloud model was switched off, so the task stopped. Nothing more was sent.";
 const SUMMARY_LIMIT: usize = 120;
+const TYPE_ANSWER: &str = "Type your answer to continue.";
+/// What the planner is told when a step needed the user's screen and did not run.
+const NEEDS_SCREEN: &str = "the step needs the pointer, keyboard or focus, so it did not run";
 
 /// Which model a task uses: the cloud model the user switched on, else the local model
 /// when it is on and downloaded, else nothing, with the reason in plain words. Cloud
@@ -126,13 +129,13 @@ pub trait Desk {
     fn scope(&mut self) -> &mut dyn Scope;
     /// Open or switch to an app by name. On success the scope is its window; `true`
     /// when its window was seen.
-    fn open(&mut self, app: &str) -> Result<bool, String>;
+    fn open(&mut self, app: &str) -> Result<bool, DeskRefused>;
     /// Press `chord` in the scope's window, wherever its focus is; `true` when a change
     /// was seen. Immediately before sending, after bringing the window to the front,
     /// the desk must look again: it refuses when the keyboard focus is outside the
     /// scope's window, or when the chord types or pastes and the focused control is,
     /// or may be, a password field.
-    fn press(&mut self, chord: &Chord) -> Result<bool, PressRefused>;
+    fn press(&mut self, chord: &Chord) -> Result<bool, DeskRefused>;
     /// What identifies an element of the latest snapshot across snapshots (UI
     /// Automation's runtime id), when it can be read.
     fn identity(&mut self, element: ElementRef) -> Option<Vec<i32>>;
@@ -142,11 +145,14 @@ pub trait Desk {
     fn focused_is_password(&mut self) -> Option<bool>;
 }
 
-/// Why a key press was not sent.
+/// Why an app was not opened or a key press was not sent.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PressRefused {
+pub enum DeskRefused {
     /// The chord would type or paste into a password field.
     Password,
+    /// The desk may not take the user's screen: the action needs the pointer, the
+    /// keyboard, the focus or the clipboard, as a background job's desk refuses.
+    NeedsScreen,
     Other(String),
 }
 
@@ -155,14 +161,14 @@ pub fn press_check(
     chord: &Chord,
     focus_in_window: bool,
     focused_is_password: Option<bool>,
-) -> Result<(), PressRefused> {
+) -> Result<(), DeskRefused> {
     if !focus_in_window {
-        return Err(PressRefused::Other(
+        return Err(DeskRefused::Other(
             "the keyboard focus is not in the window".into(),
         ));
     }
     secret_field::check_chord_into_focus(chord, focused_is_password)
-        .map_err(|_| PressRefused::Password)
+        .map_err(|_| DeskRefused::Password)
 }
 
 /// A question for the user before a step runs. Howl builds it from the action and
@@ -219,6 +225,9 @@ enum Halt {
     Blocked(String),
     Password,
     ModelOff,
+    /// The step, described by Howl, needs the pointer, keyboard, focus or clipboard,
+    /// which this task may not take.
+    NeedsScreen(String),
 }
 
 /// Control ids for the whole task. An id is bound to the control's identity (UI
@@ -512,10 +521,10 @@ impl State<'_, '_> {
         }
         match &action.op {
             Op::Open { .. } | Op::Press { .. } => {
-                let (execution, ran) = self.run_on_desk(&action.op);
+                let description = safety::describe(action, table);
+                let (execution, ran) = self.run_on_desk(&action.op, &description);
                 if let Some(outcome) = ran {
-                    let (instruction, control, words) =
-                        self.log_words(&safety::describe(action, table), &action.op);
+                    let (instruction, control, words) = self.log_words(&description, &action.op);
                     (self.people.log)(Entry::window_step(
                         instruction,
                         control,
@@ -532,8 +541,8 @@ impl State<'_, '_> {
 
     /// Open an app or press keys, outside the instruction loop. Also returns how the
     /// action ended once it was shown, for the activity log; `None` when it was refused
-    /// before then.
-    fn run_on_desk(&mut self, op: &Op) -> (Execution, Option<StepOutcome>) {
+    /// before then. `description` is Howl's own words for the action.
+    fn run_on_desk(&mut self, op: &Op, description: &str) -> (Execution, Option<StepOutcome>) {
         let stopped = || {
             (
                 Execution::Failed(STOPPED_BY_USER.into()),
@@ -553,6 +562,13 @@ impl State<'_, '_> {
                 Some(StepOutcome::ActionFailed(ActionError::Unavailable)),
             )
         };
+        let needs_screen = |state: &mut Self| {
+            state.halt = Some(Halt::NeedsScreen(description.to_owned()));
+            (
+                Execution::Failed(NEEDS_SCREEN.into()),
+                Some(StepOutcome::ActionFailed(ActionError::NeedsForeground)),
+            )
+        };
         match op {
             Op::Open { app } => {
                 if !self.show(format!("Opening \"{}\"", shell::brief(app, 28))) {
@@ -563,7 +579,11 @@ impl State<'_, '_> {
                         self.seen = opened.then(|| format!("{app} is open"));
                         (Execution::Performed, Some(seen(opened)))
                     }
-                    Err(problem) => failed(problem),
+                    Err(DeskRefused::NeedsScreen) => needs_screen(self),
+                    Err(DeskRefused::Password) => {
+                        failed(secret_field::PASSWORD_REFUSAL.into())
+                    }
+                    Err(DeskRefused::Other(problem)) => failed(problem),
                 }
             }
             Op::Press {
@@ -591,14 +611,15 @@ impl State<'_, '_> {
                         self.seen = changed.then(|| format!("{keys} changed the window"));
                         (Execution::Performed, Some(seen(changed)))
                     }
-                    Err(PressRefused::Password) => {
+                    Err(DeskRefused::Password) => {
                         self.halt = Some(Halt::Password);
                         (
                             Execution::Failed(secret_field::PASSWORD_REFUSAL.into()),
                             Some(StepOutcome::Blocked),
                         )
                     }
-                    Err(PressRefused::Other(problem)) => failed(problem),
+                    Err(DeskRefused::NeedsScreen) => needs_screen(self),
+                    Err(DeskRefused::Other(problem)) => failed(problem),
                 }
             }
             _ => (Execution::Failed("not a window action".into()), None),
@@ -703,6 +724,10 @@ impl State<'_, '_> {
         }
         if let Some(halt) = operator.halt {
             self.halt = Some(halt);
+        }
+        if report.outcome == StepOutcome::ActionFailed(ActionError::NeedsForeground) {
+            self.halt = Some(Halt::NeedsScreen(operator.description));
+            return Execution::Failed(NEEDS_SCREEN.into());
         }
         self.outcome(report)
     }
@@ -956,6 +981,8 @@ pub struct Ended {
     /// Why a task stopped on its own, in full for the activity log, as the pill may cut
     /// it short. It never holds text Howl typed.
     pub note: Option<String>,
+    /// The task stopped before a step that needs the user's screen.
+    pub needs_screen: bool,
 }
 
 /// A task and the control ids its model has seen. The ids stay with the task, so
@@ -1197,6 +1224,10 @@ fn stop_note(
         (_, Some(Halt::Password)) => secret_field::PASSWORD_REFUSAL.to_owned(),
         // Stop closes an open step question as a no; the user stopped, not declined.
         _ if stopped => return None,
+        (_, Some(Halt::NeedsScreen(_))) => format!(
+            "Needs your screen to {}.",
+            action(latest()).unwrap_or_else(|| "run a step".to_owned())
+        ),
         (_, Some(Halt::Declined(_))) => declined(latest()),
         (_, Some(Halt::NoAnswer(_))) => format!(
             "No answer in {} s, so Howl did not {}.",
@@ -1273,6 +1304,7 @@ fn ended(
     let note = stop_note(task, &outcome, halt.as_ref(), stopped, target_of)
         .map(|reason| format!("planner stopped: {reason} {progress}"));
     let stop = |message: String| (StepOutcome::Stopped, message, false);
+    let needs_screen = !stopped && matches!(halt, Some(Halt::NeedsScreen(_)));
     let (outcome, message, asked) = match (outcome, halt) {
         (_, Some(Halt::Blocked(name))) => (
             StepOutcome::Blocked,
@@ -1290,6 +1322,14 @@ fn ended(
         (_, Some(Halt::ModelOff)) => stop(format!("{MODEL_OFF} {progress}")),
         // Stop closes an open step question as a no; the user stopped, not declined.
         _ if stopped => stop(format!("Stopped. {progress}")),
+        (_, Some(Halt::NeedsScreen(description))) => (
+            StepOutcome::ActionFailed(ActionError::NeedsForeground),
+            format!(
+                "Needs your screen: Howl did not {}, because it needs the pointer, keyboard or focus. {progress}",
+                shell::brief(&lowercase_first(&description), SUMMARY_LIMIT)
+            ),
+            false,
+        ),
         (_, Some(Halt::NoAnswer(description))) => stop(format!(
             "Stopped: no answer in {} s, so Howl did not {}. {progress}",
             CONFIRM_TIMEOUT.as_secs(),
@@ -1309,7 +1349,7 @@ fn ended(
         (Outcome::Asked(question), None) => (
             StepOutcome::Ambiguous,
             format!(
-                "{} Type your answer to continue.",
+                "{} {TYPE_ANSWER}",
                 shell::brief(question.trim(), SUMMARY_LIMIT)
             ),
             true,
@@ -1336,7 +1376,17 @@ fn ended(
         },
         asked,
         note,
+        needs_screen,
     }
+}
+
+/// The model's question in a task's message, without the line that says how to answer
+/// it in the foreground.
+pub fn question_only(message: &str) -> &str {
+    message
+        .strip_suffix(TYPE_ANSWER)
+        .unwrap_or(message)
+        .trim_end()
 }
 
 fn lowercase_first(text: &str) -> String {
@@ -1551,18 +1601,18 @@ mod tests {
             &mut self.windows[self.current]
         }
 
-        fn open(&mut self, app: &str) -> Result<bool, String> {
+        fn open(&mut self, app: &str) -> Result<bool, DeskRefused> {
             self.log.borrow_mut().push(format!("open {app}"));
             let index = self
                 .windows
                 .iter()
                 .position(|window| window.title.contains(app))
-                .ok_or_else(|| format!("{app} is not installed"))?;
+                .ok_or_else(|| DeskRefused::Other(format!("{app} is not installed")))?;
             self.current = index;
             Ok(true)
         }
 
-        fn press(&mut self, chord: &Chord) -> Result<bool, PressRefused> {
+        fn press(&mut self, chord: &Chord) -> Result<bool, DeskRefused> {
             press_check(chord, true, Some(self.focused_password.get()))?;
             self.log.borrow_mut().push(format!("press {chord}"));
             Ok(false)
@@ -3324,7 +3374,7 @@ mod tests {
         );
         assert_eq!(
             press_check(&"ctrl+v".parse().unwrap(), false, Some(false)),
-            Err(PressRefused::Other(
+            Err(DeskRefused::Other(
                 "the keyboard focus is not in the window".into()
             ))
         );
@@ -3534,8 +3584,10 @@ mod tests {
     }
 }
 
+#[cfg(all(windows, test))]
+pub(super) use tray::LiveDesk;
 #[cfg(windows)]
-pub(super) use tray::{Ask, Tasks, ask_on_ui};
+pub(super) use tray::{Ask, Tasks, ask_on_ui, run_background};
 
 /// The tray's live side: the window and desktop, the chosen model, the question box,
 /// and the task kept while the model waits for the user's answer.
@@ -3543,6 +3595,7 @@ pub(super) use tray::{Ask, Tasks, ask_on_ui};
 #[allow(unsafe_code)]
 mod tray {
     use super::*;
+    use crate::jobs::{EndKind, JobEnd, JobPeople, run_job};
     use crate::{
         live::{self, TargetWindow},
         shell::PendingClarification,
@@ -3555,7 +3608,7 @@ mod tray {
         app::driver::window::WindowScope,
         brain::{
             CredentialStore,
-            models::{self, SettingsFile},
+            models::{self, PlannerModel, SettingsFile},
         },
         llm::{LocalInstall, LocalModel, LocalModelConfig, memory::system_memory},
         planner::SystemClock,
@@ -3592,13 +3645,10 @@ mod tray {
     pub fn ask_on_ui(
         post: &dyn Fn(Ask) -> bool,
         stopped: &dyn Fn() -> bool,
-        question: &Question,
+        question: String,
     ) -> Option<Answer> {
         let (answer, answered) = mpsc::sync_channel(1);
-        if !post(Ask {
-            question: question.text(),
-            answer,
-        }) {
+        if !post(Ask { question, answer }) {
             return None;
         }
         loop {
@@ -3633,12 +3683,22 @@ mod tray {
         }
     }
 
-    struct LiveDesk {
+    pub struct LiveDesk {
         scope: WindowScope,
         desktop: NativeDesktop,
     }
 
     impl LiveDesk {
+        /// Read `target` to act in it.
+        pub fn attach(target: &TargetWindow) -> Option<Self> {
+            let scope =
+                WindowScope::attach(HWND(target.hwnd as *mut _), target.title.clone()).ok()?;
+            Some(Self {
+                scope,
+                desktop: NativeDesktop::new(),
+            })
+        }
+
         fn window(&self) -> TargetWindow {
             TargetWindow {
                 hwnd: self.scope.window().0 as isize,
@@ -3652,26 +3712,29 @@ mod tray {
             &mut self.scope
         }
 
-        fn open(&mut self, app: &str) -> Result<bool, String> {
+        fn open(&mut self, app: &str) -> Result<bool, DeskRefused> {
+            let refused = |problem: String| DeskRefused::Other(problem);
             let report = self
                 .desktop
                 .execute(&DesktopAction::Open {
                     app: AppSpec::Name(app.to_owned()),
                     timeout: OPEN_TIMEOUT,
                 })
-                .map_err(|error| format!("could not open {app}: {error}"))?;
+                .map_err(|error| refused(format!("could not open {app}: {error}")))?;
             let DesktopReport::Opened(report) = report else {
-                return Err(format!("could not open {app}"));
+                return Err(refused(format!("could not open {app}")));
             };
             let Some((window, _)) = report.window else {
-                return Err(format!("{app} started, but its window was not found"));
+                return Err(refused(format!(
+                    "{app} started, but its window was not found"
+                )));
             };
             self.scope = WindowScope::attach(HWND(window.window.handle as *mut _), window.title)
-                .map_err(|_| format!("could not read the {app} window"))?;
+                .map_err(|_| refused(format!("could not read the {app} window")))?;
             Ok(true)
         }
 
-        fn press(&mut self, chord: &Chord) -> Result<bool, PressRefused> {
+        fn press(&mut self, chord: &Chord) -> Result<bool, DeskRefused> {
             let window = self.scope.window();
             let handle = window.0 as usize;
             let target = self
@@ -3683,7 +3746,7 @@ mod tray {
                         .into_iter()
                         .find(|info| info.window.handle == handle)
                 })
-                .ok_or_else(|| PressRefused::Other("the window is no longer open".into()))?
+                .ok_or_else(|| DeskRefused::Other("the window is no longer open".into()))?
                 .window;
             match self
                 .desktop
@@ -3691,7 +3754,7 @@ mod tray {
             {
                 Ok(DesktopReport::Switched(report)) if report.activated() => {}
                 _ => {
-                    return Err(PressRefused::Other(
+                    return Err(DeskRefused::Other(
                         "the window could not be brought to the front".into(),
                     ));
                 }
@@ -3708,7 +3771,7 @@ mod tray {
                 Ok(DesktopReport::Pressed(report)) => Ok(!report.changes.is_empty()
                     || text.is_some_and(|before| self.scope.focused_text_state() != Some(before))),
                 Ok(_) => Ok(false),
-                Err(error) => Err(PressRefused::Other(format!(
+                Err(error) => Err(DeskRefused::Other(format!(
                     "could not press {chord}: {error}"
                 ))),
             }
@@ -3839,65 +3902,17 @@ mod tray {
                 result.message = format!("{} {message}", result.message).trim().to_owned();
                 (target.clone(), result, false)
             };
-            let saved_cloud = || {
-                SettingsFile::default_location().map_or(Ok(ModelSettings::Off), |file| file.load())
+            let mut opened = match open_model(&mut self.local, status) {
+                Ok(opened) => opened,
+                Err(message) => return not_run(message),
             };
-            let install = LocalInstall::default_root().map(LocalInstall::new);
-            let total = system_memory().map(|memory| memory.total);
-            let local = saved_local(LocalSettingsFile::default_location().as_ref(), total);
-            let choice = choose(saved_cloud(), local, |spec| match &install {
-                Some(install) => install.check(spec).map(drop),
-                None => Err(LocalModelError::NotDownloaded {
-                    item: spec.name.to_owned(),
-                }),
-            });
-            // The settings are read again before each request, so switching the cloud
-            // model off in the Models window stops a running task.
-            let model_on = {
-                let choice = choice.clone();
-                move || choice.still_on(saved_cloud())
-            };
-            let mut cloud_model;
-            let model: &mut dyn Model = match choice {
-                Choice::None(message) => return not_run(message),
-                Choice::Cloud(settings) => {
-                    match models::open(&settings, CredentialStore::default()) {
-                        Ok(Some(model)) => {
-                            cloud_model = model;
-                            &mut cloud_model
-                        }
-                        Ok(None) => return not_run(NEEDS_MODEL.into()),
-                        Err(failure) => {
-                            return not_run(format!("{} Nothing was run.", failure.message()));
-                        }
-                    }
-                }
-                Choice::Local(spec) => {
-                    let Some(install) = install else {
-                        return not_run(NOT_DOWNLOADED.into());
-                    };
-                    let config = LocalModelConfig::new(install, spec.clone());
-                    if self
-                        .local
-                        .as_ref()
-                        .is_none_or(|model| *model.config() != config)
-                    {
-                        self.local = Some(LocalModel::new(config));
-                    }
-                    let local = self.local.as_mut().expect("just set");
-                    if !local.is_loaded() {
-                        status(LOADING_MODEL);
-                    }
-                    local
-                }
-            };
-            let Ok(scope) = WindowScope::attach(HWND(target.hwnd as *mut _), target.title.clone())
-            else {
+            let Some(mut desk) = LiveDesk::attach(target) else {
                 return not_run(format!("Could not connect to \"{}\".", target.title));
             };
-            let mut desk = LiveDesk {
-                scope,
-                desktop: NativeDesktop::new(),
+            let model_on = opened.model_on;
+            let model = match opened.cloud.as_mut() {
+                Some(cloud) => cloud as &mut dyn Model,
+                None => self.local.as_mut().expect("open_model loaded it"),
             };
             let ended = run(
                 &mut task,
@@ -3908,7 +3923,7 @@ mod tray {
                     ask: people.ask,
                     log: people.log,
                     stopped: people.stopped,
-                    model_on: &model_on,
+                    model_on: &*model_on,
                 },
                 &SystemClock::default(),
                 VERIFY_TIMEOUT,
@@ -3920,5 +3935,108 @@ mod tray {
             }
             (window, ended.result, ended.asked)
         }
+    }
+
+    /// The model a task asks: a cloud model it opened, or the local model it loaded
+    /// into the caller's slot, and whether that model may still be asked.
+    struct Opened {
+        cloud: Option<PlannerModel>,
+        /// The settings are read again before each request, so switching the cloud
+        /// model off in the Models window stops a running task.
+        model_on: Box<dyn Fn() -> bool>,
+    }
+
+    /// Open the model the saved settings choose. A local model is loaded into `local`,
+    /// which keeps it between tasks. The error says why nothing can run.
+    fn open_model(local: &mut Option<LocalModel>, status: &dyn Fn(&str)) -> Result<Opened, String> {
+        let saved_cloud =
+            || SettingsFile::default_location().map_or(Ok(ModelSettings::Off), |file| file.load());
+        let install = LocalInstall::default_root().map(LocalInstall::new);
+        let total = system_memory().map(|memory| memory.total);
+        let saved = saved_local(LocalSettingsFile::default_location().as_ref(), total);
+        let choice = choose(saved_cloud(), saved, |spec| match &install {
+            Some(install) => install.check(spec).map(drop),
+            None => Err(LocalModelError::NotDownloaded {
+                item: spec.name.to_owned(),
+            }),
+        });
+        let model_on = {
+            let choice = choice.clone();
+            Box::new(move || choice.still_on(saved_cloud()))
+        };
+        match choice {
+            Choice::None(message) => Err(message),
+            Choice::Cloud(settings) => match models::open(&settings, CredentialStore::default()) {
+                Ok(Some(model)) => Ok(Opened {
+                    cloud: Some(model),
+                    model_on,
+                }),
+                Ok(None) => Err(NEEDS_MODEL.into()),
+                Err(failure) => Err(format!("{} Nothing was run.", failure.message())),
+            },
+            Choice::Local(spec) => {
+                let Some(install) = install else {
+                    return Err(NOT_DOWNLOADED.into());
+                };
+                let config = LocalModelConfig::new(install, spec.clone());
+                if local.as_ref().is_none_or(|model| *model.config() != config) {
+                    *local = Some(LocalModel::new(config));
+                }
+                if !local.as_mut().is_some_and(|model| model.is_loaded()) {
+                    status(LOADING_MODEL);
+                }
+                Ok(Opened {
+                    cloud: None,
+                    model_on,
+                })
+            }
+        }
+    }
+
+    /// Run Howl Jr job `number` toward `goal` in `target`, with its own model, so the
+    /// tray's command thread stays free. Runs on the job's own thread.
+    pub fn run_background(
+        number: u64,
+        goal: &str,
+        target: &TargetWindow,
+        ask: &mut dyn FnMut(&str) -> Option<Answer>,
+        log: &dyn Fn(Entry),
+        stopped: &dyn Fn() -> bool,
+    ) -> JobEnd {
+        let not_run = |message: String| {
+            log(Entry::note(EndKind::DidNotFinish.words()).in_job(number));
+            JobEnd {
+                kind: EndKind::DidNotFinish,
+                message,
+            }
+        };
+        // The job's own local model, if it uses one: the command thread keeps its own,
+        // so neither waits for the other.
+        let mut local = None;
+        let mut opened = match open_model(&mut local, &|_| {}) {
+            Ok(opened) => opened,
+            Err(message) => return not_run(message),
+        };
+        let Some(mut desk) = LiveDesk::attach(target) else {
+            return not_run(format!("Could not connect to \"{}\".", target.title));
+        };
+        let model = match opened.cloud.as_mut() {
+            Some(cloud) => cloud as &mut dyn Model,
+            None => local.as_mut().expect("open_model loaded it"),
+        };
+        run_job(
+            number,
+            goal,
+            model,
+            &mut desk,
+            JobPeople {
+                ask,
+                log,
+                stopped,
+                model_on: &*opened.model_on,
+            },
+            &SystemClock::default(),
+            VERIFY_TIMEOUT,
+        )
     }
 }

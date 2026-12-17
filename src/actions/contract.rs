@@ -41,6 +41,9 @@ pub struct Receipt {
 pub enum ActionError {
     StaleTarget,
     Unavailable,
+    /// The action has no UI Automation pattern to run it in the background, and the
+    /// route does not allow the pointer, keyboard focus or clipboard.
+    NeedsForeground,
 }
 
 pub trait ActionExecutor {
