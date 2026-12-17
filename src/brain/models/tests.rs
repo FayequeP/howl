@@ -117,6 +117,7 @@ fn prompt() -> Prompt {
     Prompt {
         system: "SYSTEM RULES".into(),
         user: "Instruction 1: save the note".into(),
+        image: None,
         grammar: String::new(),
     }
 }
@@ -200,6 +201,114 @@ fn every_failure_has_plain_words_and_reaches_the_planner_without_a_double_stop()
         let shown = Stuck::Model(ModelError::from(failure).0).to_string();
         assert!(shown.ends_with('.') && !shown.ends_with(".."), "{shown}");
     }
+}
+
+fn seen_prompt() -> Prompt {
+    Prompt {
+        image: Some(crate::planner::Image {
+            png: b"\x89PNG fake".to_vec(),
+            width: 1280,
+            height: 720,
+            zoomed: false,
+        }),
+        ..prompt()
+    }
+}
+
+const PICTURE: &str = "iVBORyBmYWtl";
+
+#[test]
+fn only_cloud_models_known_to_read_images_see_and_are_told_so() {
+    let anthropic = ModelSettings::Anthropic {
+        model: "claude".into(),
+    };
+    let openai = ModelSettings::OpenAiCompatible {
+        base_url: OPENAI_BASE_URL.into(),
+        model: "gpt".into(),
+    };
+    let other = ModelSettings::OpenAiCompatible {
+        base_url: "https://models.example.com/v1".into(),
+        model: "text-only".into(),
+    };
+    let local = ModelSettings::Local {
+        url: "http://127.0.0.1:8080".into(),
+        model: "llama".into(),
+    };
+    for (settings, sees) in [
+        (&anthropic, true),
+        (&openai, true),
+        (&other, false),
+        (&local, false),
+    ] {
+        let model = open(settings, CredentialStore::default()).unwrap().unwrap();
+        assert_eq!(model.sees_images(), sees, "{settings:?}");
+        let notice = privacy_notice(settings);
+        assert_eq!(
+            notice.contains("a screenshot of that window alone"),
+            sees,
+            "{notice}"
+        );
+        assert_eq!(
+            notice.contains("It does not send screenshots"),
+            !sees,
+            "{notice}"
+        );
+    }
+}
+
+#[test]
+fn a_screenshot_goes_with_the_user_message_in_each_providers_format() {
+    let events = {
+        let mut events = vec![anthropic_text("{\"ask\":\"x\"}")];
+        events.extend(anthropic_stop("end_turn"));
+        events
+    };
+    let server = FakeServer::new(vec![sse(&events)]);
+    let mut model = anthropic(&server);
+    model.reply(&seen_prompt()).for_each(drop);
+    assert_eq!(
+        server.seen()[0].json()["messages"],
+        json!([{"role":"user","content":[
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":PICTURE}},
+            {"type":"text","text":"Instruction 1: save the note"},
+        ]}])
+    );
+
+    let _serial = crate::brain::test_serial();
+    let credentials = CredentialStore::default();
+    let store = ChatGptSignIn::new(credentials.clone());
+    let session = siwc::save_test_session(&store, "fresh", now() + 3600).unwrap();
+    let server = FakeServer::new(vec![sse(&[
+        json!({"type":"response.completed","response":{}}),
+    ])]);
+    let mut model = chatgpt(
+        &credentials,
+        &closed_port_url(),
+        &server.url,
+        session.registration_id(),
+    );
+    model.reply(&seen_prompt()).for_each(drop);
+    assert_eq!(
+        server.seen()[0].json()["input"][1],
+        json!({"role":"user","content":[
+            {"type":"input_text","text":"Instruction 1: save the note"},
+            {"type":"input_image","image_url":format!("data:image/png;base64,{PICTURE}")},
+        ]})
+    );
+}
+
+#[test]
+fn a_model_that_cannot_see_is_never_sent_a_screenshot() {
+    let server = FakeServer::new(vec![sse(&[chat_chunk("hi"), chat_stop()])]);
+    let (mut model, _) = keyed(&server.url);
+    assert!(!model.sees_images());
+    model.reply(&seen_prompt()).for_each(drop);
+    let seen = &server.seen()[0];
+    assert_eq!(
+        seen.json()["messages"][1]["content"],
+        "Instruction 1: save the note"
+    );
+    assert!(!seen.body.contains(PICTURE));
 }
 
 #[test]

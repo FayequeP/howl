@@ -1,8 +1,8 @@
 use super::{
-    action::{ActId, ControlId, Op, StepId},
+    action::{ActId, ControlId, Op, Point, Pointer, StepId},
     boundary::{
-        Approval, Approver, Boundaries, Clock, Evidence, Execution, Executor, Inbox, ModelError,
-        Observer, Snapshot,
+        Approval, Approver, Boundaries, Clock, Evidence, Execution, Executor, Image, Inbox,
+        ModelError, Observer, Snapshot,
     },
     grammar::Blocked,
     prompt::{self, TurnInput},
@@ -245,6 +245,8 @@ impl Task {
                 self.add_instruction(text);
             }
             let table = hands.observer.snapshot();
+            let vision = model.sees_images();
+            let image = if vision { hands.observer.look() } else { None };
             let plan = self.queue.summary();
             let ids: Vec<ControlId> = table.controls.iter().map(|control| control.id).collect();
             let new_controls: Vec<ControlId> = match &self.shown {
@@ -283,6 +285,8 @@ impl Task {
                 next_act: self.queue.next_act_id(),
                 blocked,
                 retry_without_keys,
+                vision,
+                image: image.as_ref(),
             });
             // Reading the screen can take a while: a stop during the read sends nothing.
             if hands.inbox.stopped() {
@@ -321,7 +325,13 @@ impl Task {
                             if new_step && self.new_steps >= self.limits.max_steps {
                                 return Outcome::Stuck(Stuck::StepLimit(self.limits.max_steps));
                             }
-                            if let Err(problem) = self.queue.apply(&record, &table) {
+                            let refused = match &record {
+                                Record::Act(action) => unseen(&action.op, vision, image.as_ref()),
+                                _ => None,
+                            };
+                            if let Err(problem) =
+                                refused.map_or_else(|| self.queue.apply(&record, &table), Err)
+                            {
                                 error = Some(LineError {
                                     line: parsed.line,
                                     problem,
@@ -531,6 +541,45 @@ impl Task {
         let steps = (!self.writing).then_some(live.len());
         (index + 1, steps, goal)
     }
+}
+
+/// Why a point or inspect action cannot be planned: the model does not see images, or
+/// the screenshot it points into was not shown this turn or does not hold the point.
+fn unseen(op: &Op, vision: bool, image: Option<&Image>) -> Option<String> {
+    if !op.sees() {
+        return None;
+    }
+    if !vision {
+        return Some(format!(
+            "\"{}\" needs a model that sees the screen",
+            op.verb()
+        ));
+    }
+    let points = match op {
+        Op::Point {
+            at,
+            pointer: Pointer::Drag(to),
+            ..
+        } => vec![*at, *to],
+        Op::Point { at, .. } => vec![*at],
+        Op::Inspect { area: Some(area) } => vec![Point {
+            x: area.x,
+            y: area.y,
+        }],
+        _ => return None,
+    };
+    let Some(image) = image else {
+        return Some("no screenshot was shown this turn; write inspect first".into());
+    };
+    points
+        .into_iter()
+        .find(|point| point.x >= image.width || point.y >= image.height)
+        .map(|point| {
+            format!(
+                "point {},{} is outside the {}x{} screenshot",
+                point.x, point.y, image.width, image.height
+            )
+        })
 }
 
 fn unusable_target(controls: &[u32], snapshot: &Snapshot) -> Option<String> {

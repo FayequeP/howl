@@ -19,10 +19,10 @@ pub mod reply;
 pub mod runner;
 pub mod safety;
 
-pub use action::{ActId, Action, ControlId, Op, StepId};
+pub use action::{ActId, Action, ControlId, Op, Point, Pointer, StepId};
 pub use boundary::{
-    Approval, Approver, Boundaries, Clock, Control, Evidence, Execution, Executor, Inbox, Model,
-    ModelError, Observer, Prompt, Snapshot, SystemClock,
+    Approval, Approver, Boundaries, Clock, Control, Evidence, Execution, Executor, Image, Inbox,
+    Model, ModelError, Observer, Prompt, Snapshot, SystemClock,
 };
 pub use queue::{ActState, Next, StepQueue, StepState};
 pub use reply::{LineError, Record, ReplyParser, parse_reply};

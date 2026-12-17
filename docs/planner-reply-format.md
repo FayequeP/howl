@@ -68,6 +68,44 @@ once. Unknown keys are refused.
 | `open` | `app` | | Start or switch to an app by name |
 | `drag` | `control`, `onto` | | Drag `control` and drop it onto `onto`, such as a file onto a folder |
 
+### Point actions (a model that sees only)
+
+A cloud model the user switched on, of a kind known to read images (Anthropic,
+ChatGPT sign-in, or OpenAI's own API), can also point into a screenshot of the
+target window. Its system message gets the extra "Seeing the window" rules
+(`prompt::SEEING`); every other model gets the system message unchanged, and
+the parser's error for these verbs tells it they need a model that sees. The
+local model's grammar does not include them.
+
+| `do` | Needs | Optional | Effect |
+|---|---|---|---|
+| `click`, `double`, `hover` | `at`, `what` | | Click, double-click or rest the pointer at a pixel of this turn's screenshot |
+| `scroll` | `at`, `lines`, `what` | | Turn the wheel there |
+| `drag` | `at`, `to`, `what` | | Press at `at`, move to `to`, release |
+| `inspect` | | `box` | Show a fresh screenshot next turn; with `box` (`[x,y,width,height]`), that part enlarged, at most four times |
+
+`at` and `to` are `[x,y]` in pixels of the screenshot the model was shown
+this turn; a point outside it is rejected. `what` names what is there. The key
+order is `at`, `to`, `box`, then `lines`, then `what`, then `confirm`.
+
+A turn carries a screenshot only for a model that sees, and only when the
+controls table is thin (fewer than four controls, or UI Automation cannot read
+the window fully), after the model wrote `inspect`, or once for a zoom. The
+screenshot shows the window's client area alone, at most 1280 pixels on its
+long side, and is never taken while a password field has, or may have, the
+keyboard focus, or for a window that asks not to be captured. Each screenshot
+sent is listed in the activity log by window and size; no pixels are written.
+
+Before a point action plays, Howl reads what UI Automation finds at each point.
+A click on a control of the table gets every rule a click on that control
+gets, and so does the model's `what`: either one naming send, delete, pay or
+install asks. A drag may not start or end on a control of the table (drag it
+by id instead) or on a password field. Right before sending, Howl brings the
+window forward and refuses if the window changed size, another window covers a
+point, or what is at a point changed. The action counts only when the window's
+pixels change and settle within 1.5 s; otherwise it is "sent, no change
+confirmed" and holds its step.
+
 Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
 `space`, `backspace`, `delete`, `insert`, `home`, `end`, `pageup`,
 `pagedown`, `up`, `down`, `left`, `right`. Modifiers, before the key:

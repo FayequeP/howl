@@ -16,6 +16,8 @@ mod tests;
 
 use std::{fmt, io::BufReader, sync::Arc, time::Duration};
 
+use base64::{Engine, prelude::BASE64_STANDARD};
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use ureq::{Agent, http::Uri};
@@ -317,21 +319,40 @@ pub fn open(
 /// What leaves the PC with this choice, in plain words, for the settings
 /// surface to show before the user switches a provider on.
 pub fn privacy_notice(settings: &ModelSettings) -> String {
-    const SENT: &str = "Each time the planner needs a reply (once per instruction and again after steps while a task runs) Howl sends your instruction and the controls table of the window you are working in: the window title, each control's role, name, current value and whether it is enabled, and the plan so far. It does not send screenshots, files or other windows.";
+    const TABLE: &str = "Each time the planner needs a reply (once per instruction and again after steps while a task runs) Howl sends your instruction and the controls table of the window you are working in: the window title, each control's role, name, current value and whether it is enabled, and the plan so far.";
+    let pictures = if sees_images(settings) {
+        "For a window it cannot read well, it also sends a screenshot of that window alone, listed in the activity log."
+    } else {
+        "It does not send screenshots, files or other windows."
+    };
+    let sent = format!("{TABLE} {pictures}");
     match settings {
         ModelSettings::Off => "No model is on. Nothing is sent anywhere.".into(),
         ModelSettings::Local { url, .. } => format!(
-            "{SENT} It goes only to the server at {url} on this PC; nothing leaves this PC."
+            "{sent} It goes only to the server at {url} on this PC; nothing leaves this PC."
         ),
         ModelSettings::OpenAiCompatible { base_url, .. } => format!(
-            "{SENT} It goes to {base_url} with your API key. That service's terms and charges apply."
+            "{sent} It goes to {base_url} with your API key. That service's terms and charges apply."
         ),
         ModelSettings::Anthropic { .. } => format!(
-            "{SENT} It goes to Anthropic ({ANTHROPIC_BASE_URL}) with your API key. Anthropic's terms and charges apply."
+            "{sent} It goes to Anthropic ({ANTHROPIC_BASE_URL}) with your API key. Anthropic's terms and charges apply."
         ),
         ModelSettings::ChatGpt { .. } => format!(
-            "{SENT} It goes to OpenAI using your ChatGPT sign-in and counts toward your ChatGPT plan's usage."
+            "{sent} It goes to OpenAI using your ChatGPT sign-in and counts toward your ChatGPT plan's usage."
         ),
+    }
+}
+
+/// Whether a model chosen with `settings` is sent screenshots: only a cloud model of a
+/// kind known to read images. A server on this PC, or another service's model whose
+/// image support Howl cannot know, gets text only.
+fn sees_images(settings: &ModelSettings) -> bool {
+    match settings {
+        ModelSettings::Anthropic { .. } | ModelSettings::ChatGpt { .. } => true,
+        ModelSettings::OpenAiCompatible { base_url, .. } => {
+            settings::normalize_base(base_url).is_ok_and(|base| base == OPENAI_BASE_URL)
+        }
+        ModelSettings::Off | ModelSettings::Local { .. } => false,
     }
 }
 
@@ -383,6 +404,14 @@ impl PlannerModel {
         self.last_failure
     }
 
+    /// See [`sees_images`].
+    fn sees(&self) -> bool {
+        match &self.backend {
+            Backend::Anthropic { .. } | Backend::ChatGpt { .. } => true,
+            Backend::OpenAiCompatible { base_url, key, .. } => *key && base_url == OPENAI_BASE_URL,
+        }
+    }
+
     /// Whether this provider sends data off this PC.
     pub fn is_remote(&self) -> bool {
         match &self.backend {
@@ -400,6 +429,12 @@ impl PlannerModel {
         may_send: &mut dyn FnMut() -> bool,
     ) -> Result<Option<(ureq::Body, Protocol, bool)>, ModelFailure> {
         let loopback = !self.is_remote();
+        let picture = prompt
+            .image
+            .as_ref()
+            .filter(|_| self.sees())
+            .map(|image| BASE64_STANDARD.encode(&image.png));
+        let data_url = |data: &str| format!("data:image/png;base64,{data}");
         let (url, headers, body, protocol) = match &self.backend {
             Backend::OpenAiCompatible {
                 base_url,
@@ -411,11 +446,18 @@ impl PlannerModel {
                     let key = load_key(&self.credentials, KeyProvider::OpenAiCompatible, base_url)?;
                     headers.push(("authorization", format!("Bearer {key}")));
                 }
+                let user = match &picture {
+                    Some(data) => json!([
+                        { "type": "text", "text": prompt.user },
+                        { "type": "image_url", "image_url": { "url": data_url(data) } },
+                    ]),
+                    None => json!(prompt.user),
+                };
                 let body = json!({
                     "model": model,
                     "messages": [
                         { "role": "system", "content": prompt.system },
-                        { "role": "user", "content": prompt.user },
+                        { "role": "user", "content": user },
                     ],
                     "stream": true,
                 });
@@ -432,10 +474,20 @@ impl PlannerModel {
                     ("x-api-key", key),
                     ("anthropic-version", "2023-06-01".to_owned()),
                 ];
+                let user = match &picture {
+                    Some(data) => json!([
+                        {
+                            "type": "image",
+                            "source": { "type": "base64", "media_type": "image/png", "data": data },
+                        },
+                        { "type": "text", "text": prompt.user },
+                    ]),
+                    None => json!(prompt.user),
+                };
                 let body = json!({
                     "model": model,
                     "system": prompt.system,
-                    "messages": [{ "role": "user", "content": prompt.user }],
+                    "messages": [{ "role": "user", "content": user }],
                     "max_tokens": ANTHROPIC_MAX_TOKENS,
                     "stream": true,
                 });
@@ -461,11 +513,18 @@ impl PlannerModel {
                     ("accept", "text/event-stream".to_owned()),
                     ("authorization", format!("Bearer {token}")),
                 ];
+                let user = match &picture {
+                    Some(data) => json!([
+                        { "type": "input_text", "text": prompt.user },
+                        { "type": "input_image", "image_url": data_url(data) },
+                    ]),
+                    None => json!(prompt.user),
+                };
                 let body = json!({
                     "model": model,
                     "input": [
                         { "role": "developer", "content": prompt.system },
-                        { "role": "user", "content": prompt.user },
+                        { "role": "user", "content": user },
                     ],
                     "store": false,
                     "stream": true,
@@ -510,6 +569,10 @@ impl PlannerModel {
 }
 
 impl Model for PlannerModel {
+    fn sees_images(&self) -> bool {
+        self.sees()
+    }
+
     fn reply<'a>(
         &'a mut self,
         prompt: &Prompt,

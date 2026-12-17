@@ -1,5 +1,5 @@
 use super::{
-    action::{ActId, Action, ControlId, Op, StepId},
+    action::{ActId, Action, ControlId, Op, Pointer, StepId},
     boundary::{Control, Snapshot},
 };
 use crate::{
@@ -427,7 +427,32 @@ pub fn classify(action: &Action, snapshot: &Snapshot) -> Impact {
         Op::Press { keys, .. } => press_impact(keys, target, snapshot),
         Op::Open { app } => app_impact(app),
         Op::Drag { onto, .. } => drag_impact(target, snapshot.control(*onto), snapshot),
+        Op::Point { pointer, what, .. } => point_impact(*pointer, what, &[], snapshot),
+        Op::Inspect { .. } => Impact::Routine,
     }
+}
+
+/// A point action that can activate something (a click, a double click, or a drag,
+/// which presses and releases) gets every rule a click on a control gets: by the
+/// model's own name for what is there, which can only add a question, and by each
+/// control Howl itself finds at the points, as in `hits`. Hovering and scrolling
+/// activate nothing.
+pub fn point_impact(pointer: Pointer, what: &str, hits: &[&Control], screen: &Snapshot) -> Impact {
+    if matches!(pointer, Pointer::Hover | Pointer::Scroll(_)) {
+        return Impact::Routine;
+    }
+    let named = Control {
+        id: 0,
+        role: "other".into(),
+        name: what.into(),
+        value: String::new(),
+        enabled: true,
+    };
+    first_sensitive(
+        std::iter::once(&named)
+            .chain(hits.iter().copied())
+            .map(|row| activation(row, screen)),
+    )
 }
 
 /// A drag is a click on each end, and a drop onto a recycle bin or trash deletes what
@@ -477,6 +502,8 @@ pub enum Slot<'a> {
     App(&'a str),
     /// The window's title.
     Window(&'a str),
+    /// The model's name for what is at a point.
+    Label(&'a str),
 }
 
 /// Describe an action from Howl's own data, for the approval prompt.
@@ -485,7 +512,9 @@ pub fn describe(action: &Action, snapshot: &Snapshot) -> String {
         Slot::Text(text) => quote(text, 80),
         Slot::Keys(keys) => keys.to_owned(),
         Slot::Control(row) => quote(&row.name, 60),
-        Slot::Option(text) | Slot::App(text) | Slot::Window(text) => quote(text, 60),
+        Slot::Option(text) | Slot::App(text) | Slot::Window(text) | Slot::Label(text) => {
+            quote(text, 60)
+        }
     })
 }
 
@@ -526,6 +555,22 @@ pub fn describe_with(op: &Op, snapshot: &Snapshot, show: &dyn Fn(Slot<'_>) -> St
         Op::Drag { control: id, onto } => {
             format!("Drag {} onto {}", control(*id), control(*onto))
         }
+        Op::Point { at, pointer, what } => {
+            let what = show(Slot::Label(what));
+            let (x, y) = (at.x, at.y);
+            match pointer {
+                Pointer::Click => format!("Click {what} at {x},{y}"),
+                Pointer::Double => format!("Double-click {what} at {x},{y}"),
+                Pointer::Hover => format!("Point at {what} at {x},{y}"),
+                Pointer::Scroll(lines) => format!("Scroll {what} at {x},{y} by {lines} lines"),
+                Pointer::Drag(to) => format!("Drag {what} from {x},{y} to {},{}", to.x, to.y),
+            }
+        }
+        Op::Inspect { area: None } => "Look at the whole window".to_owned(),
+        Op::Inspect { area: Some(area) } => format!(
+            "Look closer at {}x{} pixels from {},{}",
+            area.width, area.height, area.x, area.y
+        ),
     };
     format!("{what} in {}", show(Slot::Window(&snapshot.window)))
 }
@@ -1183,6 +1228,73 @@ mod tests {
                 row.name
             );
         }
+    }
+
+    #[test]
+    fn a_point_action_asks_by_what_is_there_and_never_less_than_a_click_on_it() {
+        use crate::planner::action::Point;
+        let at = Point { x: 40, y: 50 };
+        let point = |pointer, what: &str| {
+            act(Op::Point {
+                at,
+                pointer,
+                what: what.into(),
+            })
+        };
+        let canvas = Snapshot {
+            version: 1,
+            window: "Untitled - Paint".into(),
+            window_id: None,
+            controls: Vec::new(),
+            focus: None,
+        };
+        for (pointer, what, impact) in [
+            (Pointer::Click, "red square", Impact::Routine),
+            (Pointer::Click, "Send button", Impact::Send),
+            (Pointer::Double, "Delete layer", Impact::Delete),
+            (Pointer::Drag(at), "Pay now", Impact::Pay),
+            (Pointer::Click, "Install update", Impact::Install),
+            (Pointer::Hover, "Send button", Impact::Routine),
+            (Pointer::Scroll(3), "Delete list", Impact::Routine),
+        ] {
+            assert_eq!(classify(&point(pointer, what), &canvas), impact, "{what}");
+        }
+        assert_eq!(
+            classify(&act(Op::Inspect { area: None }), &canvas),
+            Impact::Routine
+        );
+
+        let send = control("Send");
+        assert_eq!(
+            point_impact(Pointer::Click, "blue square", &[&send], &canvas),
+            Impact::Send,
+            "the control Howl finds at the point counts whatever the model calls it"
+        );
+        let ok = control("OK");
+        let dialog = Snapshot {
+            window: "Delete file".into(),
+            ..canvas.clone()
+        };
+        assert_eq!(
+            point_impact(Pointer::Click, "button", &[&ok], &dialog),
+            Impact::Delete
+        );
+        assert_eq!(
+            describe(
+                &point(Pointer::Drag(Point { x: 90, y: 50 }), "clip"),
+                &canvas
+            ),
+            "Drag \"clip\" from 40,50 to 90,50 in \"Untitled - Paint\""
+        );
+
+        let mut asked = point(Pointer::Click, "red square");
+        asked.confirm = Some("Fill it?".into());
+        let request = approval_for(&asked, &canvas, &[]).expect("the model's question adds one");
+        assert_eq!(request.impact, Impact::Routine);
+        assert_eq!(
+            request.description,
+            "Click \"red square\" at 40,50 in \"Untitled - Paint\""
+        );
     }
 
     #[test]

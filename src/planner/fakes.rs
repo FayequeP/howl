@@ -4,7 +4,7 @@
 use super::{
     action::{Action, ControlId, Op},
     boundary::{
-        Approval, Approver, Clock, Control, Evidence, Execution, Executor, Inbox, Model,
+        Approval, Approver, Clock, Control, Evidence, Execution, Executor, Image, Inbox, Model,
         ModelError, Observer, Prompt, Snapshot,
     },
     safety::ApprovalRequest,
@@ -49,6 +49,7 @@ pub struct ScriptedModel {
     /// Every prompt the model was given, in order.
     pub prompts: Vec<Prompt>,
     trace: Trace,
+    seeing: bool,
 }
 
 impl ScriptedModel {
@@ -58,7 +59,14 @@ impl ScriptedModel {
             served: 0,
             prompts: Vec::new(),
             trace: trace.clone(),
+            seeing: false,
         }
+    }
+
+    /// The model sees images, as a cloud model that reads screenshots does.
+    pub fn seeing(mut self) -> Self {
+        self.seeing = true;
+        self
     }
 
     /// Add a reply streamed in the given chunks.
@@ -127,6 +135,10 @@ impl Drop for ScriptedStream {
 }
 
 impl Model for ScriptedModel {
+    fn sees_images(&self) -> bool {
+        self.seeing
+    }
+
     fn reply<'a>(
         &'a mut self,
         prompt: &Prompt,
@@ -162,6 +174,10 @@ struct Screen {
     reports_focus: bool,
     /// Names of controls that were really invoked, by a click or a key.
     invoked: Vec<String>,
+    /// The size of the screenshot the observer offers, if it offers one.
+    canvas: Option<(u32, u32)>,
+    /// Point actions claim success and change nothing.
+    still: bool,
 }
 
 /// A small simulated window. One clone is the executor and another the
@@ -196,6 +212,8 @@ impl FakeScreen {
                 focus: None,
                 reports_focus: true,
                 invoked: Vec::new(),
+                canvas: None,
+                still: false,
             })),
             trace: trace.clone(),
             clock: None,
@@ -205,6 +223,19 @@ impl FakeScreen {
     /// Actions on this control claim success and change nothing.
     pub fn ignore(self, control: ControlId) -> Self {
         self.screen.borrow_mut().ignored.push(control);
+        self
+    }
+
+    /// The observer offers a screenshot of this size every turn, and point actions
+    /// change what it shows.
+    pub fn canvas(self, width: u32, height: u32) -> Self {
+        self.screen.borrow_mut().canvas = Some((width, height));
+        self
+    }
+
+    /// Point actions claim success and change nothing.
+    pub fn still(self) -> Self {
+        self.screen.borrow_mut().still = true;
         self
     }
 
@@ -257,6 +288,15 @@ impl Executor for FakeScreen {
         if let Some(id) = action.op.control() {
             screen.focus = Some(id);
         }
+        if action.op.sees() {
+            if screen.still && matches!(action.op, Op::Point { .. }) {
+                return Execution::Performed;
+            }
+            screen.version += 1;
+            let change = format!("the screenshot shows {}", action.op.signature());
+            screen.changes.push((action.id, change));
+            return Execution::Performed;
+        }
         if let Op::Press { keys, .. } = &action.op {
             let change = press(&mut screen, keys);
             screen.version += 1;
@@ -284,7 +324,9 @@ impl Executor for FakeScreen {
             (Op::Scroll { .. }, Some(row)) => format!("{} scrolled", row.name),
             (Op::Open { app }, _) => format!("{app} is in front"),
             (Op::Drag { onto, .. }, Some(row)) => format!("{} was dropped onto {onto}", row.name),
-            (Op::Press { .. }, _) => unreachable!("presses are handled above"),
+            (Op::Press { .. } | Op::Point { .. } | Op::Inspect { .. }, _) => {
+                unreachable!("presses and point actions are handled above")
+            }
             (_, None) => return Execution::Failed("no such control".into()),
         };
         if let Some(name) = change.strip_suffix(" was invoked") {
@@ -345,6 +387,18 @@ impl Observer for FakeScreen {
             controls: screen.controls.clone(),
             focus: screen.focus.filter(|_| screen.reports_focus),
         }
+    }
+
+    fn look(&mut self) -> Option<Image> {
+        let screen = self.screen.borrow();
+        let (width, height) = screen.canvas?;
+        note(&self.trace, format!("look {width}x{height}"));
+        Some(Image {
+            png: screen.version.to_le_bytes().to_vec(),
+            width,
+            height,
+            zoomed: false,
+        })
     }
 
     fn evidence(&mut self, action: &Action, _before: &Snapshot) -> Evidence {

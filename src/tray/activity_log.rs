@@ -252,6 +252,20 @@ impl Entry {
         }
     }
 
+    /// A screenshot of one window sent to the cloud model with a planner request: the
+    /// window and the size only, never its pixels. `window` must already hold no typed
+    /// text.
+    pub fn screenshot(window: String, width: u32, height: u32) -> Self {
+        Self {
+            at: SystemTime::now(),
+            instruction: format!("window {window}"),
+            control: "-".into(),
+            action: "screenshot sent to the model".into(),
+            result: format!("{width}x{height} pixels of this window only"),
+            approval: "-".into(),
+        }
+    }
+
     /// A planner step question that Stop closed. The question's own words are left out,
     /// since they can quote text the model meant to type.
     pub fn stopped_step_question() -> Self {

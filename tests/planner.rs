@@ -117,7 +117,7 @@ fn a_multi_step_form_fill_runs_to_done() {
     );
     assert!(rig.prompt(1).contains("14|edit|First name\n"));
     assert!(
-        rig.prompt(1)
+        rig.prompt(2)
             .ends_with("Plan: empty\nNext ids: step 1, act 1")
     );
 }
@@ -1257,4 +1257,50 @@ fn a_stop_during_the_screen_read_sends_no_request() {
     assert_eq!(outcome, Outcome::Stopped);
     assert!(rig.model.prompts.is_empty(), "the model got no request");
     assert!(rig.executed().is_empty());
+}
+
+#[test]
+fn a_seeing_model_points_only_into_the_screenshot_it_was_shown_and_needs_a_change_to_count() {
+    let mut rig = Rig::new(|model| {
+        model
+            .seeing()
+            .lines(&[
+                r#"{"step":1,"goal":"The square is drawn"}"#,
+                r#"{"act":1,"step":1,"do":"click","at":[640,10],"what":"canvas"}"#,
+            ])
+            .lines(&[
+                r#"{"step":1,"goal":"The square is drawn"}"#,
+                r#"{"act":1,"step":1,"do":"click","at":[600,10],"what":"canvas"}"#,
+            ])
+            .lines(&[r#"{"done":"Drew it."}"#])
+    });
+    rig.screen = rig.screen.clone().canvas(640, 360);
+    let outcome = rig.run(&mut Task::new("draw a square", Limits::default()));
+    assert_eq!(outcome, Outcome::Done("Drew it.".into()));
+    assert!(
+        rig.prompt(2)
+            .contains("point 640,10 is outside the 640x360 screenshot"),
+        "{}",
+        rig.prompt(2)
+    );
+    assert_eq!(rig.executed(), ["exec act 1: click at 600,10 Click"]);
+
+    let mut still = Rig::new(|model| {
+        model
+            .seeing()
+            .lines(&[
+                r#"{"step":1,"goal":"The square is drawn"}"#,
+                r#"{"act":1,"step":1,"do":"click","at":[10,10],"what":"canvas"}"#,
+                r#"{"done":"Drew it."}"#,
+            ])
+            .lines(&[r#"{"ask":"It did not change. What now?"}"#])
+    });
+    still.screen = still.screen.clone().canvas(640, 360).still();
+    let mut task = Task::new("draw a square", Limits::default());
+    let outcome = still.run(&mut task);
+    assert_eq!(
+        outcome,
+        Outcome::Asked("It did not change. What now?".into())
+    );
+    assert_eq!(task.queue().acts()[0].state, ActState::Unverified);
 }

@@ -54,10 +54,30 @@ impl Snapshot {
     }
 }
 
+/// A screenshot of the target window only, as a PNG file kept in memory.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Image {
+    pub png: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    /// It shows part of the window enlarged, not the whole window.
+    pub zoomed: bool,
+}
+
+impl std::fmt::Debug for Image {
+    /// The size only: a screenshot never reaches a log or a panic message.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Image({}x{})", self.width, self.height)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Prompt {
     pub system: String,
     pub user: String,
+    /// A screenshot sent with the user message. Only a model that
+    /// [sees images](Model::sees_images) is ever given one.
+    pub image: Option<Image>,
     /// GBNF that every reply to this prompt fits, with `control` narrowed to
     /// this turn's ids. A model that can constrain its output, such as a
     /// local llama.cpp server, should use it; others may ignore it, since the
@@ -79,6 +99,12 @@ impl ModelError {
 /// JSON mode, and the grammar in the prompt is optional to honour. Dropping
 /// the stream cancels the reply.
 pub trait Model {
+    /// Whether the model takes a screenshot with a prompt: only a cloud model the user
+    /// switched on, of a kind known to read images.
+    fn sees_images(&self) -> bool {
+        false
+    }
+
     fn reply<'a>(
         &'a mut self,
         prompt: &Prompt,
@@ -128,6 +154,12 @@ pub enum Evidence {
 
 pub trait Observer {
     fn snapshot(&mut self) -> Snapshot;
+    /// A screenshot of the window for this turn's prompt, when the model needs one,
+    /// such as for a window whose controls UI Automation cannot read. Asked only for a
+    /// model that sees images, once per turn, right after that turn's snapshot.
+    fn look(&mut self) -> Option<Image> {
+        None
+    }
     /// Wait a bounded time for the change `action` should cause, compared
     /// with `before`.
     fn evidence(&mut self, action: &Action, before: &Snapshot) -> Evidence;
