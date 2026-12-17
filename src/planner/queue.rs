@@ -291,6 +291,32 @@ impl StepQueue {
         }
     }
 
+    /// Cancel the steps behind a step that holds the plan whose every action names its
+    /// control: they were planned for a screen that did not come. Steps with control ids
+    /// were planned on a screen the model saw, so they stay held.
+    pub fn cancel_guesses(&mut self) {
+        let Some(held) = self.steps.iter().position(|step| step.state.holds()) else {
+            return;
+        };
+        let guesses: Vec<StepId> = self.steps[held + 1..]
+            .iter()
+            .filter(|step| {
+                step.state == StepState::Queued
+                    && !step.acts.is_empty()
+                    && step.acts.iter().all(|id| {
+                        self.act(*id).is_some_and(|act| {
+                            act.state == ActState::Queued && act.action.name.is_some()
+                        })
+                    })
+            })
+            .map(|step| step.id)
+            .collect();
+        for id in guesses {
+            self.drop_queued(id);
+            self.step_mut(id).expect("step exists").state = StepState::Cancelled;
+        }
+    }
+
     /// Aim an action that names its control at the control found by that name.
     pub fn aim(&mut self, id: ActId, control: ControlId) {
         if let Some(act) = self.act_mut(id) {

@@ -126,7 +126,10 @@ Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
   that name the action fails without playing (`no control named "<name>" is
   on screen`, `<n> controls are named "<name>"; use the id of the one you
   mean`), so its step holds like any failed step. Safety, proof and holds
-  then apply to the control found, as for any action.
+  then apply to the control found, as for any action. Before the next turn,
+  Howl cancels the steps behind a held step whose every action gives a
+  `name`: they were planned for a screen that did not come. Steps that give
+  control ids stay held.
 - **Done.** `done` is accepted only when every step is done or cancelled and
   nothing is queued. Otherwise Howl refuses it and tells the model which
   steps are open.
@@ -341,7 +344,8 @@ limit with nothing done):
 - Actions on the current screen name their control by id. A click, toggle,
   select, key press, scroll, app opening or drag can change the screen, so the
   steps after it may also give a click, typing or toggle's control by `name`.
-  A reply holds at most 8 steps.
+  At most 2 steps follow such an action: given more, Qwen3.5-4B repeated its
+  last named click until the reply was full. A reply holds at most 8 steps.
 - When a step holds the plan, the reply starts by retrying it (its step line
   and one action), cancelling it, or asking. A step left with no action, such
   as after its action line was rejected, may get that action line directly.

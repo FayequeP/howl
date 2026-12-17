@@ -1326,10 +1326,11 @@ fn a_name_that_is_not_on_screen_when_its_act_plays_holds_the_step_and_sends_noth
         task.queue().step(2).unwrap().state,
         StepState::Failed(_)
     ));
-    assert_eq!(task.queue().act(3).unwrap().state, ActState::Queued);
+    assert_eq!(task.queue().act(3).unwrap().state, ActState::Dropped);
     assert!(
         rig.prompt(2)
-            .contains(r#"step 2 failed (act 2: no control named "Export" is on screen)"#),
+            .contains(r#"step 2 failed (act 2: no control named "Export" is on screen): The Save As dialog is open
+step 3 cancelled: The file name is report"#),
         "{}",
         rig.prompt(2)
     );
@@ -1394,7 +1395,30 @@ fn an_unconfirmed_act_holds_the_named_acts_behind_it() {
     assert_eq!(rig.run(&mut task), Outcome::Asked("Stuck".into()));
     assert_eq!(rig.executed(), ["exec act 1: click 2"]);
     assert_eq!(task.queue().step(1).unwrap().state, StepState::Unverified);
+    assert_eq!(task.queue().act(2).unwrap().state, ActState::Dropped);
+    assert_eq!(task.queue().step(3).unwrap().state, StepState::Cancelled);
+}
+
+#[test]
+fn guesses_behind_a_held_step_are_cancelled_but_steps_on_the_seen_screen_stay_held() {
+    let reply = [
+        r#"{"step":1,"goal":"The File menu is open"}"#,
+        r#"{"act":1,"step":1,"do":"click","control":2}"#,
+        r#"{"step":2,"goal":"Text is typed"}"#,
+        r#"{"act":2,"step":2,"do":"type","control":1,"text":"Hi"}"#,
+        r#"{"step":3,"goal":"The Save As dialog is open"}"#,
+        r#"{"act":3,"step":3,"do":"click","name":"Save As"}"#,
+    ];
+    let mut rig = in_notepad(|model| model.lines(&reply).lines(&[r#"{"ask":"Stuck"}"#]));
+    rig.screen = notepad(&rig.trace).ignore(2);
+    let mut task = task("open File, then type Hi and Save As");
+    assert_eq!(rig.run(&mut task), Outcome::Asked("Stuck".into()));
     assert_eq!(task.queue().act(2).unwrap().state, ActState::Queued);
+    assert_eq!(task.queue().step(3).unwrap().state, StepState::Cancelled);
+    assert!(
+        rig.prompt(2)
+            .contains("step 2 queued (act 2 to play): Text is typed\nstep 3 cancelled")
+    );
 }
 
 #[test]

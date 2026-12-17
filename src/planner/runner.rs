@@ -248,6 +248,7 @@ impl Task {
             if let Some(text) = hands.inbox.poll() {
                 self.add_instruction(text);
             }
+            self.queue.cancel_guesses();
             let table = hands.observer.snapshot();
             let plan = self.queue.summary();
             let ids: Vec<ControlId> = table.controls.iter().map(|control| control.id).collect();

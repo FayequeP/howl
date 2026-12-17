@@ -68,6 +68,11 @@ const KEPT: &[&str] = &[
 /// Actions one reply may hold, at most. The grammar gives each step one action.
 pub const ACTS_PER_REPLY: u32 = 8;
 
+/// Steps a turn's grammar allows after an action that can change the screen. A small
+/// model given more repeats its last step, and each guess past the screen it can
+/// foresee only fails when it plays.
+pub const LOOKAHEAD: u32 = 2;
+
 /// Where one turn's reply starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Turn {
@@ -98,8 +103,9 @@ pub enum Blocked {
 /// - Actions on this turn's screen name their control by id. A click, toggle, select,
 ///   key press, scroll, drag or app opening can change the screen, so the actions after
 ///   it may also name a click, typing or toggle's control by its visible name, which
-///   Howl finds when the action plays. At most [`ACTS_PER_REPLY`] steps fit in a reply,
-///   so a model that repeats itself stops and sees the screen.
+///   Howl finds when the action plays. At most [`LOOKAHEAD`] steps follow it, and at
+///   most [`ACTS_PER_REPLY`] steps fit in a reply, so a model that repeats itself stops
+///   and sees the screen.
 /// - When a step holds the plan, the reply starts by retrying that step with one
 ///   action, cancelling it, or asking. A step left with no action, such as after its
 ///   action line was rejected, can get that action line directly.
@@ -140,7 +146,7 @@ pub fn for_turn(snapshot: &Snapshot, turn: Turn) -> String {
                 next_act,
                 Then {
                     typed: Some("q0"),
-                    moved: Some("qn0"),
+                    moved: Some(&format!("q0n{LOOKAHEAD}")),
                 },
                 typing.then_some("type"),
                 moves,
@@ -295,14 +301,16 @@ impl Ops {
     }
 }
 
-/// Rules `{prefix}0` to `{prefix}{count - 1}` for steps on this turn's screen and
-/// `{prefix}n0` to `{prefix}n{count - 1}` for steps after one that can change it: step
-/// `step + k` with act `act + k`. Typing keeps the screen the next step is on; any
-/// other action leads to a step that may name its control.
+/// Rules for step `step + k` with act `act + k`, for `k` from 0 to `count - 1`:
+/// `{prefix}{k}` for a step on this turn's screen, and `{prefix}{k}n{d}` for a step
+/// after one that can change it, with `d` steps left to that screen including this one.
+/// Typing keeps the screen the next step is on; any other action leads to steps that may
+/// name their controls.
 fn chain(grammar: &mut String, prefix: &str, step: StepId, act: ActId, count: u32, typing: bool) {
     for k in 0..count {
-        let next = |family: &str| (k + 1 < count).then(|| format!("{prefix}{family}{}", k + 1));
-        let (here, later) = (next(""), next("n"));
+        let more = k + 1 < count;
+        let here = more.then(|| format!("{prefix}{}", k + 1));
+        let ahead = |left: u32| (more && left > 0).then(|| format!("{prefix}{}n{left}", k + 1));
         let _ = writeln!(
             grammar,
             "{prefix}{k} ::= {}",
@@ -311,26 +319,29 @@ fn chain(grammar: &mut String, prefix: &str, step: StepId, act: ActId, count: u3
                 act + k,
                 Then {
                     typed: here.as_deref(),
-                    moved: later.as_deref(),
+                    moved: ahead(LOOKAHEAD).as_deref(),
                 },
                 typing.then_some("type"),
                 "move"
             )
         );
-        let _ = writeln!(
-            grammar,
-            "{prefix}n{k} ::= {}",
-            pair(
-                step + k,
-                act + k,
-                Then {
-                    typed: later.as_deref(),
-                    moved: later.as_deref(),
-                },
-                Some(if typing { "typed" } else { "ntype" }),
-                "later"
-            )
-        );
+        for left in 1..=LOOKAHEAD {
+            let next = ahead(left - 1);
+            let _ = writeln!(
+                grammar,
+                "{prefix}{k}n{left} ::= {}",
+                pair(
+                    step + k,
+                    act + k,
+                    Then {
+                        typed: next.as_deref(),
+                        moved: next.as_deref(),
+                    },
+                    Some(if typing { "typed" } else { "ntype" }),
+                    "later"
+                )
+            );
+        }
     }
 }
 
@@ -544,22 +555,27 @@ mod tests {
         };
         assert!(
             rule("p0").ends_with(
-                r#"(type confirm? "}" (nl p1 | nl end)? | move confirm? "}" (nl pn1)?)"#
+                r#"(type confirm? "}" (nl p1 | nl end)? | move confirm? "}" (nl p1n2)?)"#
             ),
             "{}",
             rule("p0")
         );
-        assert!(rule("pn1").starts_with(
-            r#"pn1 ::= "{\"step\":5,\"goal\":" text "}" nl "{\"act\":10,\"step\":5,\"do\":" "#
+        assert!(rule("p1n2").starts_with(
+            r#"p1n2 ::= "{\"step\":5,\"goal\":" text "}" nl "{\"act\":10,\"step\":5,\"do\":" "#
         ));
         assert!(
-            rule("pn1").ends_with(
-                r#"(typed confirm? "}" (nl pn2 | nl end)? | later confirm? "}" (nl pn2)?)"#
+            rule("p1n2").ends_with(
+                r#"(typed confirm? "}" (nl p2n1 | nl end)? | later confirm? "}" (nl p2n1)?)"#
             ),
             "{}",
-            rule("pn1")
+            rule("p1n2")
         );
-        assert!(rule("pn7").ends_with(r#"(typed confirm? "}" (nl end)? | later confirm? "}")"#));
+        assert!(
+            rule("p2n1").ends_with(r#"(typed confirm? "}" (nl end)? | later confirm? "}")"#),
+            "at most {LOOKAHEAD} steps follow a screen change: {}",
+            rule("p2n1")
+        );
+        assert!(rule("p7n2").ends_with(r#"(typed confirm? "}" (nl end)? | later confirm? "}")"#));
         assert_eq!(rule("later"), "later ::= move | nclick | ntoggle");
         assert_eq!(rule("typed"), "typed ::= type | ntype");
         assert_eq!(rule("nclick"), r#"nclick ::= "\"click\",\"name\":" name"#);
@@ -592,11 +608,9 @@ mod tests {
                 retry_without_keys: false,
             },
         );
-        assert!(
-            grammar.contains(
-                r#"(ntype confirm? "}" (nl pn2 | nl end)? | later confirm? "}" (nl pn2)?)"#
-            )
-        );
+        assert!(grammar.contains(
+            r#"(ntype confirm? "}" (nl p2n1 | nl end)? | later confirm? "}" (nl p2n1)?)"#
+        ));
         assert!(!grammar.contains("typed ::="));
     }
 
@@ -613,12 +627,12 @@ mod tests {
         );
         assert!(grammar.starts_with("root ::= (cancel nl){0,3} (p0 | end) nl?\n"));
         assert!(grammar.contains(
-            r#"p0 ::= "{\"step\":4,\"goal\":" text "}" nl "{\"act\":9,\"step\":4,\"do\":" (type confirm? "}" (nl p1 | nl end)? | move confirm? "}" (nl pn1)?)"#
+            r#"p0 ::= "{\"step\":4,\"goal\":" text "}" nl "{\"act\":9,\"step\":4,\"do\":" (type confirm? "}" (nl p1 | nl end)? | move confirm? "}" (nl p1n2)?)"#
         ));
         assert!(grammar.contains(
-            r#"pn7 ::= "{\"step\":11,\"goal\":" text "}" nl "{\"act\":16,\"step\":11,\"do\":" (typed confirm? "}" (nl end)? | later confirm? "}")"#
+            r#"p7n2 ::= "{\"step\":11,\"goal\":" text "}" nl "{\"act\":16,\"step\":11,\"do\":" (typed confirm? "}" (nl end)? | later confirm? "}")"#
         ));
-        assert!(!grammar.contains("p8 ::=") && !grammar.contains("pn8 ::="));
+        assert!(!grammar.contains("p8"));
         assert!(grammar.contains(r#"control ::= "3" | "4" | "5""#));
         assert!(!grammar.contains("body"));
         for kept in KEPT {
@@ -641,7 +655,7 @@ mod tests {
             "root ::= \"{\\\"cancel\\\":2}\" (nl (p0 | end))? nl? | retry nl? | ask nl?\n"
         ));
         assert!(grammar.contains(
-            r#"retry ::= "{\"step\":2,\"goal\":" text "}" nl "{\"act\":9,\"step\":2,\"do\":" (type confirm? "}" (nl q0 | nl end)? | move confirm? "}" (nl qn0)?)"#
+            r#"retry ::= "{\"step\":2,\"goal\":" text "}" nl "{\"act\":9,\"step\":2,\"do\":" (type confirm? "}" (nl q0 | nl end)? | move confirm? "}" (nl q0n2)?)"#
         ));
         assert!(grammar.contains(r#"q0 ::= "{\"step\":4,\"goal\":" text "}" nl "{\"act\":10,"#));
         assert!(!grammar.contains("unkeyed"));
@@ -655,11 +669,9 @@ mod tests {
                 retry_without_keys: true,
             },
         );
-        assert!(
-            grammar.contains(
-                r#"(type confirm? "}" (nl q0 | nl end)? | unkeyed confirm? "}" (nl qn0)?)"#
-            )
-        );
+        assert!(grammar.contains(
+            r#"(type confirm? "}" (nl q0 | nl end)? | unkeyed confirm? "}" (nl q0n2)?)"#
+        ));
         assert!(grammar.contains("unkeyed ::= click | toggle | select | scroll | open | drag\n"));
     }
 }
