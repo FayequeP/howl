@@ -398,8 +398,15 @@ impl LocalModel {
         self.server = None;
     }
 
-    /// Send `prompt` with its grammar and stream the reply text.
-    pub fn complete(&mut self, prompt: &Prompt) -> Result<ReplyStream<'_>, LocalModelError> {
+    /// Send `prompt` with its grammar and stream the reply text. A start and
+    /// the system prompt's warm-up can take seconds, so `may_send` is asked
+    /// after both, immediately before the request; a no sends nothing and
+    /// gives `None`.
+    pub fn complete(
+        &mut self,
+        prompt: &Prompt,
+        may_send: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<ReplyStream<'_>>, LocalModelError> {
         self.start()?;
         let body = request_body(self.config.max_reply_tokens, prompt);
         let timeout = self.config.reply_timeout;
@@ -410,6 +417,9 @@ impl LocalModel {
         }
         if server.prompt_state.is_none() {
             server.load_prompt_state(&dir, &self.config.model, prompt);
+        }
+        if !may_send() {
+            return Ok(None);
         }
         let sent = server
             .agent
@@ -441,12 +451,12 @@ impl LocalModel {
             )));
         }
         let reader = BufReader::new(response.into_body().into_reader());
-        Ok(ReplyStream {
+        Ok(Some(ReplyStream {
             reader: Box::new(reader),
             server: &mut self.server,
             timeout,
             finished: false,
-        })
+        }))
     }
 }
 
@@ -461,26 +471,19 @@ impl Model for LocalModel {
         &'a mut self,
         prompt: &Prompt,
     ) -> Box<dyn Iterator<Item = Result<String, ModelError>> + 'a> {
-        match self.complete(prompt) {
-            Ok(stream) => Box::new(stream),
-            Err(error) => Box::new(std::iter::once(Err(error.into()))),
-        }
+        self.reply_if(prompt, &mut || true)
     }
 
-    /// A cold start can take seconds, so `may_send` is asked once the server
-    /// is healthy, immediately before the request.
     fn reply_if<'a>(
         &'a mut self,
         prompt: &Prompt,
         may_send: &mut dyn FnMut() -> bool,
     ) -> Box<dyn Iterator<Item = Result<String, ModelError>> + 'a> {
-        if let Err(error) = self.start() {
-            return Box::new(std::iter::once(Err(error.into())));
+        match self.complete(prompt, may_send) {
+            Ok(Some(stream)) => Box::new(stream),
+            Ok(None) => Box::new(std::iter::once(Err(ModelError::not_sent()))),
+            Err(error) => Box::new(std::iter::once(Err(error.into()))),
         }
-        if !may_send() {
-            return Box::new(std::iter::once(Err(ModelError::not_sent())));
-        }
-        self.reply(prompt)
     }
 }
 
