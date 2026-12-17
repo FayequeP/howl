@@ -5,14 +5,14 @@
 //! a model can add a question but never remove one.
 
 use crate::{
-    activity_log::{self, Answer, Entry},
+    activity_log::{self, Answer, Entry, Typed},
     safety_controls::CONFIRM_TIMEOUT,
     shell::{self, Presenter, Preview, StepResult},
 };
 use howlpc::{
     actions::{
         contract::{Action as UiAction, ActionError, Operation, Route},
-        desktop::{Chord, Key, Modifiers},
+        desktop::Chord,
         gesture::Gesture,
     },
     brain::models::{ModelFailure, ModelSettings},
@@ -25,7 +25,8 @@ use howlpc::{
     planner::{
         ActState, Action, Approval, ApprovalRequest, Approver, Boundaries, Clock, Control,
         Evidence, Execution, Executor, Impact, Inbox, Limits, Model, ModelError, Observer, Op,
-        Outcome, Prompt, Snapshot as Table, StepState, Stuck, Task, safety,
+        Outcome, Prompt, Snapshot as Table, StepState, Stuck, Task,
+        safety::{self, Slot},
     },
     safety::{
         FixedPolicy,
@@ -155,15 +156,19 @@ pub trait Desk {
     }
 }
 
-/// Why an app was not opened or a key press was not sent.
+/// Why an app was not opened or a key press did not complete.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeskRefused {
-    /// The chord would type or paste into a password field.
+    /// The chord would type or paste into a password field. Nothing was sent.
     Password,
     /// The desk may not take the user's screen: the action needs the pointer, the
     /// keyboard, the focus or the clipboard, as a background job's desk refuses.
+    /// Nothing was sent.
     NeedsScreen,
+    /// Nothing was sent.
     Other(String),
+    /// Sending began but did not finish, so some of the keys may have arrived.
+    Interrupted(String),
 }
 
 /// The check a desk makes right before sending `chord`.
@@ -232,7 +237,11 @@ enum Halt {
     Declined(String),
     /// Nobody answered the question about this step in time.
     NoAnswer(String),
-    Blocked(String),
+    /// An administrator control, by its name and as the activity log names it.
+    Blocked {
+        name: String,
+        logged: String,
+    },
     Password,
     ModelOff,
     /// The step, described by Howl, needs the pointer, keyboard, focus or clipboard,
@@ -335,77 +344,28 @@ fn loop_operation(op: &Op) -> Option<Operation> {
     }
 }
 
-/// The activity log's instruction and action for `op`, described by Howl as
-/// `description`, with any text it types left out.
-fn log_words(description: &str, op: &Op) -> (String, String) {
-    match (op, loop_operation(op)) {
-        (_, Some(operation)) => (
-            activity_log::instruction_text(description, Some(&operation)),
-            activity_log::action_text(&operation),
-        ),
-        (Op::Press { keys, .. }, None) if types_a_character(keys) => (
-            description
-                .strip_prefix(&format!("Press {keys}"))
-                .map_or_else(
-                    || activity_log::HIDDEN_INSTRUCTION.to_owned(),
-                    |rest| format!("Press {}{rest}", activity_log::HIDDEN_TEXT),
-                ),
-            "press 1 character key (key not logged)".to_owned(),
-        ),
-        (Op::Press { keys, .. }, None) => (description.to_owned(), format!("press {keys}")),
-        (Op::Open { app }, None) => (description.to_owned(), format!("open {app}")),
-        (_, None) => (description.to_owned(), op.verb().to_owned()),
-    }
-}
-
 /// `element` named for the activity log as [`activity_log::control_text`] names it,
 /// judged against `words`, the user's own instructions: Howl's description always
-/// quotes the name, so it cannot show whether the user said it. A name it keeps is
-/// quoted as [`safety::describe`] quotes it.
-fn log_target(element: &Element, op: &Op, words: &str) -> String {
+/// quotes the name, so it cannot show whether the user said it. Text in `typed`, which
+/// the task typed before, is left out of it.
+fn log_target(element: &Element, op: &Op, words: &str, typed: &Typed) -> String {
     let operation = loop_operation(op);
-    let label = activity_log::control_text(&element.name, element.role, operation.as_ref(), words);
+    log_label(activity_log::control_text(
+        &element.name,
+        element.role,
+        operation.as_ref(),
+        typed,
+        words,
+    ))
+}
+
+/// A control's name as [`activity_log::control_text`] wrote it, quoted as
+/// [`safety::describe`] quotes a name unless it is a kind such as "edit box".
+fn log_label(label: String) -> String {
     match label.as_str() {
         "edit box" | "document" | "control" => label,
         _ => safety::quote(&label, 60),
     }
-}
-
-/// `description` with every quoted copy of `element`'s name replaced by
-/// [`log_target`], as Windows can fill a control's name from what it holds. A Select
-/// quotes it twice, as the option chosen and as the control.
-fn log_description(description: &str, element: &Element, op: &Op, words: &str) -> String {
-    let quoted = safety::quote(&element.name, 60);
-    let target = log_target(element, op, words);
-    if target == quoted {
-        return description.to_owned();
-    }
-    let masked = description.replace(&quoted, &target);
-    match op {
-        Op::Select { option, .. } if option.trim().eq_ignore_ascii_case(element.name.trim()) => {
-            masked.replace(&safety::quote(option, 60), &target)
-        }
-        _ => masked,
-    }
-}
-
-/// Whether pressing `keys` types a character, so a run of presses could spell out text.
-/// Ctrl+Alt counts too, as AltGr types characters on many layouts.
-fn types_a_character(keys: &str) -> bool {
-    keys.parse::<Chord>().is_ok_and(|chord| {
-        let printable = matches!(
-            chord.key,
-            Key::Letter(_)
-                | Key::Digit(_)
-                | Key::Space
-                | Key::Plus
-                | Key::Minus
-                | Key::Comma
-                | Key::Period
-        );
-        let Modifiers { ctrl, alt, .. } = chord.modifiers;
-        printable && ctrl == alt
-    })
 }
 
 /// The latest table the planner was given and the loop's snapshot it was read from.
@@ -414,6 +374,8 @@ struct Read {
     version: u64,
     snapshot: Snapshot,
     refs: HashMap<u32, ElementRef>,
+    /// The table the planner was given from it.
+    table: Table,
 }
 
 struct State<'d, 'p> {
@@ -431,6 +393,8 @@ struct State<'d, 'p> {
     timeout: Duration,
     /// The user's own instructions, which alone show whether they named a control.
     words: String,
+    /// The text the task has typed so far.
+    typed: Typed,
 }
 
 impl State<'_, '_> {
@@ -438,30 +402,66 @@ impl State<'_, '_> {
         (self.people.stopped)()
     }
 
-    /// The control with this id in the latest read.
-    fn element_of(&self, control: u32) -> Option<&Element> {
+    /// The control with `id` in the latest read.
+    fn element_of(&self, id: u32) -> Option<&Element> {
         let read = self.last.as_ref()?;
-        let reference = read.refs.get(&control)?;
+        let reference = read.refs.get(&id)?;
         read.snapshot
             .elements
             .iter()
             .find(|element| element.reference == *reference)
     }
 
-    /// `description` of `op` with each control it touches named for the activity log.
-    fn masked(&self, description: &str, op: &Op) -> String {
-        op.controls()
-            .into_iter()
-            .filter_map(|control| self.element_of(control))
-            .fold(description.to_owned(), |text, element| {
-                log_description(&text, element, op, &self.words)
-            })
+    /// The control `op` acts on in the latest read.
+    fn element(&self, op: &Op) -> Option<&Element> {
+        self.element_of(op.control()?)
     }
 
-    /// The activity log's instruction, control and action for `op`, described by Howl
-    /// as `description`, with no typed text and no field contents.
-    fn log_words(&self, description: &str, op: &Op) -> (String, String, String) {
-        let (instruction, action) = log_words(&self.masked(description, op), op);
+    /// The activity log's instruction, control and action for `op`. The instruction is
+    /// worded as [`safety::describe`] words it on the latest table, with each part that
+    /// is not Howl's own wording written for the log in its own place: text to type and
+    /// a character key hidden, a control named as [`log_target`] names it, and an
+    /// option, app or window title without the text the task typed, this step's
+    /// included. Nothing else is searched.
+    fn log_words(&self, op: &Op) -> (String, String, String) {
+        let mut typed = self.typed.clone();
+        typed.note(loop_operation(op).as_ref());
+        let target = |id| {
+            self.element_of(id).map_or_else(
+                || "control".to_owned(),
+                |element| log_target(element, op, &self.words, &self.typed),
+            )
+        };
+        let instruction = match &self.last {
+            None => activity_log::HIDDEN_INSTRUCTION.to_owned(),
+            Some(read) => safety::describe_with(op, &read.table, &|slot| match slot {
+                Slot::Text(_) => safety::quote(activity_log::HIDDEN_TEXT, 80),
+                Slot::Keys(keys) if activity_log::types_a_character(keys) => {
+                    activity_log::HIDDEN_TEXT.to_owned()
+                }
+                Slot::Keys(keys) => keys.to_owned(),
+                Slot::Control(row) => target(row.id),
+                Slot::Option(option)
+                    if self.element(op).is_some_and(|element| {
+                        option.trim().eq_ignore_ascii_case(element.name.trim())
+                    }) =>
+                {
+                    op.control().map_or_else(|| "control".to_owned(), target)
+                }
+                Slot::Option(text) | Slot::App(text) | Slot::Window(text) => {
+                    safety::quote(&typed.hide(text), 60)
+                }
+            }),
+        };
+        let action = match (op, loop_operation(op)) {
+            (_, Some(operation)) => activity_log::action_text(&operation),
+            (Op::Press { keys, .. }, None) if activity_log::types_a_character(keys) => {
+                activity_log::CHARACTER_KEY.to_owned()
+            }
+            (Op::Press { keys, .. }, None) => format!("press {keys}"),
+            (Op::Open { app }, None) => format!("open {}", typed.hide(app)),
+            (_, None) => op.verb().to_owned(),
+        };
         let control = self.control_name(op).unwrap_or_else(|| "-".to_owned());
         (instruction, control, action)
     }
@@ -480,6 +480,7 @@ impl State<'_, '_> {
                         &element.name,
                         element.role,
                         operation.as_ref(),
+                        &self.typed,
                         &self.words,
                     )
                 })
@@ -489,8 +490,8 @@ impl State<'_, '_> {
     }
 
     /// Write the user's answer about `op` to the activity log.
-    fn log_answer(&self, description: &str, op: &Op, answer: Answer) {
-        let (instruction, control, action) = self.log_words(description, op);
+    fn log_answer(&self, op: &Op, answer: Answer) {
+        let (instruction, control, action) = self.log_words(op);
         (self.people.log)(Entry::answered(
             instruction,
             control,
@@ -515,18 +516,20 @@ impl State<'_, '_> {
             .map(|(reference, control)| (control.id, *reference))
             .collect();
         let controls = rows.into_iter().map(|(_, control)| control).collect();
-        self.last = Some(Read {
-            version: self.version,
-            snapshot,
-            refs,
-        });
-        Table {
+        let table = Table {
             version: self.version,
             window,
             window_id,
             controls,
             focus: None,
-        }
+        };
+        self.last = Some(Read {
+            version: self.version,
+            snapshot,
+            refs,
+            table: table.clone(),
+        });
+        table
     }
 
     /// Show a window-level action for the outline's second, or until the user picks Go
@@ -555,10 +558,9 @@ impl State<'_, '_> {
         }
         match &action.op {
             Op::Open { .. } | Op::Press { .. } => {
-                let description = safety::describe(action, table);
-                let (execution, ran) = self.run_on_desk(&action.op, &description);
+                let (execution, ran) = self.run_on_desk(&action.op);
                 if let Some(outcome) = ran {
-                    let (instruction, control, words) = self.log_words(&description, &action.op);
+                    let (instruction, control, words) = self.log_words(&action.op);
                     (self.people.log)(Entry::window_step(
                         instruction,
                         control,
@@ -573,10 +575,10 @@ impl State<'_, '_> {
         }
     }
 
-    /// Open an app or press keys, outside the instruction loop. Also returns how the
-    /// action ended once it was shown, for the activity log; `None` when it was refused
-    /// before then. `description` is Howl's own words for the action.
-    fn run_on_desk(&mut self, op: &Op, description: &str) -> (Execution, Option<StepOutcome>) {
+    /// Open an app or press keys, outside the instruction loop, noting in the typed
+    /// record any keys that may have been sent. Also returns how the action ended once it
+    /// was shown, for the activity log; `None` when it was refused before then.
+    fn run_on_desk(&mut self, op: &Op) -> (Execution, Option<StepOutcome>) {
         let held_back = |shown| match shown {
             Proceed::Skip => Some((
                 Execution::Failed(SKIPPED_BY_USER.into()),
@@ -601,8 +603,9 @@ impl State<'_, '_> {
                 Some(StepOutcome::ActionFailed(ActionError::Unavailable)),
             )
         };
+        // Named in the log's masked words: the end notice must not echo typed text.
         let needs_screen = |state: &mut Self| {
-            state.halt = Some(Halt::NeedsScreen(description.to_owned()));
+            state.halt = Some(Halt::NeedsScreen(state.log_words(op).0));
             (
                 Execution::Failed(NEEDS_SCREEN.into()),
                 Some(StepOutcome::ActionFailed(ActionError::NeedsForeground)),
@@ -619,6 +622,7 @@ impl State<'_, '_> {
                 }
                 match self.desk.open(app) {
                     Ok(opened) => {
+                        self.typed.note(None);
                         self.seen = opened.then(|| format!("{app} is open"));
                         (Execution::Performed, Some(seen(opened)))
                     }
@@ -626,7 +630,9 @@ impl State<'_, '_> {
                     Err(DeskRefused::Password) => {
                         failed(secret_field::PASSWORD_REFUSAL.into())
                     }
-                    Err(DeskRefused::Other(problem)) => failed(problem),
+                    Err(DeskRefused::Other(problem) | DeskRefused::Interrupted(problem)) => {
+                        failed(problem)
+                    }
                 }
             }
             Op::Press {
@@ -649,7 +655,11 @@ impl State<'_, '_> {
                 if let Some(held_back) = held_back(self.show(format!("Pressing {keys}"))) {
                     return held_back;
                 }
-                match self.desk.press(&chord) {
+                let pressed = self.desk.press(&chord);
+                if matches!(pressed, Ok(_) | Err(DeskRefused::Interrupted(_))) {
+                    self.typed.note_key(keys);
+                }
+                match pressed {
                     Ok(changed) => {
                         self.seen = changed.then(|| format!("{keys} changed the window"));
                         (Execution::Performed, Some(seen(changed)))
@@ -662,7 +672,9 @@ impl State<'_, '_> {
                         )
                     }
                     Err(DeskRefused::NeedsScreen) => needs_screen(self),
-                    Err(DeskRefused::Other(problem)) => failed(problem),
+                    Err(DeskRefused::Other(problem) | DeskRefused::Interrupted(problem)) => {
+                        failed(problem)
+                    }
                 }
             }
             _ => (Execution::Failed("not a window action".into()), None),
@@ -698,6 +710,7 @@ impl State<'_, '_> {
                 ));
             }
         }
+        let before = self.typed.clone();
         let resolved = match (&action.op, loop_operation(&action.op)) {
             (Op::Drag { onto, .. }, _) => {
                 let Some(&to) = read.refs.get(onto) else {
@@ -715,6 +728,7 @@ impl State<'_, '_> {
                     self.halt = Some(Halt::Password);
                     return Execution::Failed(secret_field::PASSWORD_REFUSAL.into());
                 }
+                self.typed.note(Some(&operation));
                 Resolved::Proposal(Proposal {
                     action: UiAction { target, operation },
                     impact: product_impact(safety::classify(action, table)),
@@ -722,20 +736,21 @@ impl State<'_, '_> {
             }
         };
         let description = safety::describe(action, table);
-        let log_description = self.masked(&description, &action.op);
-        let log_control = self.control_name(&action.op);
+        let (log_description, log_control, _) = self.log_words(&action.op);
         let State {
             desk,
             people,
             progress,
             timeout,
             words,
+            typed,
             ..
         } = self;
         let mut operator = TaskOperator {
             people,
             progress,
             words,
+            typed,
             approved,
             description,
             log_description,
@@ -767,19 +782,22 @@ impl State<'_, '_> {
             report.approved |= approved_by_you;
             // The step hook would judge the control against Howl's words, which quote
             // its name; the log names it as the answer did, from the user's.
-            let presenter = &mut *operator.people.presenter;
-            match &log_control {
-                Some(control) => {
-                    presenter.step_done_naming(&operator.log_description, &report, control);
-                }
-                None => presenter.step_done(&operator.log_description, &report),
-            }
+            operator.people.presenter.step_done_naming(
+                &operator.log_description,
+                &report,
+                &log_control,
+            );
         }
         if let Some(halt) = operator.halt {
             self.halt = Some(halt);
         }
+        // Named in the log's masked words: the end notice must not echo typed text.
+        let step_name = operator.log_description;
+        self.typed = before;
+        self.typed
+            .note_outcome(&report.outcome, loop_operation(&action.op).as_ref());
         if report.outcome == StepOutcome::ActionFailed(ActionError::NeedsForeground) {
-            self.halt = Some(Halt::NeedsScreen(operator.description));
+            self.halt = Some(Halt::NeedsScreen(step_name));
             return Execution::Failed(NEEDS_SCREEN.into());
         }
         self.outcome(report)
@@ -808,7 +826,19 @@ impl State<'_, '_> {
                 Execution::Failed(secret_field::PASSWORD_REFUSAL.into())
             }
             StepOutcome::Blocked => {
-                self.halt = Some(Halt::Blocked(name));
+                let logged = report.target.as_ref().map_or_else(
+                    || "-".to_owned(),
+                    |target| {
+                        log_label(activity_log::control_text(
+                            &target.name,
+                            target.role,
+                            report.operation.as_ref(),
+                            &self.typed,
+                            &self.words,
+                        ))
+                    },
+                );
+                self.halt = Some(Halt::Blocked { name, logged });
                 Execution::Failed("Howl never runs administrator actions".into())
             }
             StepOutcome::Stopped => Execution::Failed(STOPPED_BY_USER.into()),
@@ -831,13 +861,15 @@ struct TaskOperator<'a, 'p> {
     progress: &'a str,
     /// The user's own instructions, as [`State`] keeps them.
     words: &'a str,
+    /// The text the task typed before this step, as [`State`] keeps it.
+    typed: &'a Typed,
     approved: Option<Impact>,
     description: String,
-    /// `description` for the activity log, without the control's name where it may hold
-    /// field contents.
+    /// `description` as the activity log writes it: without the text it types or the
+    /// control's name where it may hold field contents.
     log_description: String,
     /// How the activity log names the step's controls, as [`State::control_name`] does.
-    log_control: Option<String>,
+    log_control: String,
     model_note: Option<String>,
     /// Why the task stops after the user did not say yes.
     halt: Option<Halt>,
@@ -861,20 +893,21 @@ impl Operator for TaskOperator<'_, '_> {
         if let Some(answer) = answer.filter(|answer| *answer != Answer::Stopped) {
             // A question about one control of a gesture is about the whole gesture, such
             // as the drag of both its controls, never a click on that control.
-            let (control, action) = match (planned.words, &self.log_control) {
-                (Some(words), Some(control)) => (control.clone(), words.action.to_owned()),
-                _ => (
+            let (control, action) = match planned.words {
+                Some(words) => (self.log_control.clone(), words.action.to_owned()),
+                None => (
                     activity_log::control_text(
                         &planned.target.name,
                         planned.target.role,
                         Some(planned.operation),
+                        self.typed,
                         self.words,
                     ),
                     activity_log::action_text(planned.operation),
                 ),
             };
             (self.people.log)(Entry::answered(
-                activity_log::instruction_text(&self.log_description, Some(planned.operation)),
+                self.log_description.clone(),
                 control,
                 action,
                 answer,
@@ -955,7 +988,7 @@ impl Approver for Bridge<'_, '_, '_> {
         let answer = (state.people.ask)(&Question::from_request(&request));
         // Stop logs its own line where it closed the question.
         if let Some(answer) = answer.filter(|answer| *answer != Answer::Stopped) {
-            state.log_answer(&request.description, &request.op, answer);
+            state.log_answer(&request.op, answer);
         }
         match answer {
             Some(Answer::Approved) => {
@@ -1047,10 +1080,12 @@ pub struct Ended {
 }
 
 /// A task and the control ids its model has seen. The ids stay with the task, so
-/// steps queued before a question still reach the same controls after the answer.
+/// steps queued before a question still reach the same controls after the answer, as
+/// does the text it typed, so the log leaves it out of later lines too.
 pub struct PlanTask {
     task: Task,
     ids: Ids,
+    typed: Typed,
 }
 
 impl PlanTask {
@@ -1070,6 +1105,7 @@ pub fn task(instruction: &str) -> PlanTask {
     PlanTask {
         task: Task::new(instruction, Limits::default()),
         ids: Ids::default(),
+        typed: Typed::default(),
     }
 }
 
@@ -1215,6 +1251,7 @@ pub fn run(
         halt: None,
         timeout,
         words: planned.task.instructions().join("\n"),
+        typed: std::mem::take(&mut planned.typed),
     });
     let task = &mut planned.task;
     let outcome = task.run(&mut Boundaries {
@@ -1233,6 +1270,8 @@ pub fn run(
     planned.ids = state.ids;
     let last = state.last;
     let words = state.words;
+    planned.typed = state.typed;
+    let typed = &planned.typed;
     let target_of = |op: &Op| {
         let read = last.as_ref()?;
         let reference = read.refs.get(&op.control()?)?;
@@ -1240,7 +1279,7 @@ pub fn run(
             .elements
             .iter()
             .find(|element| element.reference == *reference)
-            .map(|element| log_target(element, op, &words))
+            .map(|element| log_target(element, op, &words, typed))
     };
     ended(&planned.task, outcome, state.halt, stopped, &target_of)
 }
@@ -1248,7 +1287,7 @@ pub fn run(
 /// What the activity log keeps of why a task stopped on its own. It is written by Howl
 /// alone: model output and the text of a typing action may hold text Howl typed, so
 /// neither appears. An action is named by its kind, step and control, which is named as
-/// [`log_target`] names it.
+/// [`log_target`] names it, and so is a blocked control.
 fn stop_note(
     task: &Task,
     outcome: &Outcome,
@@ -1281,10 +1320,9 @@ fn stop_note(
         None => "You declined an action.".to_owned(),
     };
     Some(match (outcome, halt) {
-        (_, Some(Halt::Blocked(name))) => format!(
-            "Howl never runs administrator actions (\"{}\").",
-            shell::brief(name, 60)
-        ),
+        (_, Some(Halt::Blocked { logged, .. })) => {
+            format!("Howl never runs administrator actions ({logged}).")
+        }
         (_, Some(Halt::Password)) => secret_field::PASSWORD_REFUSAL.to_owned(),
         // Stop closes an open step question as a no; the user stopped, not declined.
         _ if stopped => return None,
@@ -1370,7 +1408,7 @@ fn ended(
     let stop = |message: String| (StepOutcome::Stopped, message, false);
     let needs_screen = !stopped && matches!(halt, Some(Halt::NeedsScreen(_)));
     let (outcome, message, asked) = match (outcome, halt) {
-        (_, Some(Halt::Blocked(name))) => (
+        (_, Some(Halt::Blocked { name, .. })) => (
             StepOutcome::Blocked,
             format!(
                 "Stopped: Howl never runs administrator actions (\"{}\"). {progress}",
@@ -1513,6 +1551,13 @@ mod tests {
         texts: Vec<(i32, String)>,
         /// Whether the focused control is a password field; unreadable when unset.
         focus: Option<Rc<Cell<bool>>>,
+        /// Typing delivers its text, then fails, as a partly accepted SendInput does.
+        typing_fails_after_delivery: bool,
+        /// Acting on the control with this name fails before anything is sent, as on a
+        /// disabled button.
+        refuses: Option<&'static str>,
+        /// A drag fails this way instead of running.
+        drag_fails: Option<GestureError>,
     }
 
     impl Window {
@@ -1535,6 +1580,9 @@ mod tests {
                 cold: Vec::new(),
                 texts: Vec::new(),
                 focus: None,
+                typing_fails_after_delivery: false,
+                refuses: None,
+                drag_fails: None,
             }
         }
 
@@ -1622,7 +1670,15 @@ mod tests {
                 }
                 other => (format!("{other:?}"), ChangeKind::StateChanged),
             };
+            if self.refuses == Some(name.as_str()) {
+                return Err(ActionError::Unavailable);
+            }
             self.log.borrow_mut().push(format!("{verb} {name}"));
+            if self.typing_fails_after_delivery
+                && matches!(action.operation, Operation::SetValue(_))
+            {
+                return Err(ActionError::Interrupted);
+            }
             if std::mem::take(&mut self.remove_first_after_action) {
                 self.controls.remove(0);
             }
@@ -1680,6 +1736,9 @@ mod tests {
                 (Some(source), Some(onto)) => (source.clone(), onto.2.clone()),
                 _ => return Err(GestureError::StaleTarget),
             };
+            if let Some(error) = self.drag_fails {
+                return Err(error);
+            }
             self.log
                 .borrow_mut()
                 .push(format!("drag {} onto {onto}", source.2));
@@ -1735,6 +1794,11 @@ mod tests {
         log: Log,
         /// Shared, so a test can move the focus while an action is outlined.
         focused_password: Rc<Cell<bool>>,
+        /// The keyboard focus is outside the window the first time this key is pressed.
+        focus_outside_for: Option<&'static str>,
+        /// The first press of this key is delivered, then reported as failed, as a
+        /// partly accepted SendInput is.
+        fails_after_delivery: Option<&'static str>,
     }
 
     impl FakeDesk {
@@ -1760,8 +1824,21 @@ mod tests {
         }
 
         fn press(&mut self, chord: &Chord) -> Result<bool, DeskRefused> {
-            press_check(chord, true, Some(self.focused_password.get()))?;
+            let outside = self
+                .focus_outside_for
+                .take_if(|key| key.parse::<Chord>().ok() == Some(*chord))
+                .is_some();
+            press_check(chord, !outside, Some(self.focused_password.get()))?;
             self.log.borrow_mut().push(format!("press {chord}"));
+            if self
+                .fails_after_delivery
+                .take_if(|key| key.parse::<Chord>().ok() == Some(*chord))
+                .is_some()
+            {
+                return Err(DeskRefused::Interrupted(format!(
+                    "Windows took only part of {chord}"
+                )));
+            }
             Ok(false)
         }
 
@@ -1819,6 +1896,8 @@ mod tests {
                 current: 0,
                 log: log.clone(),
                 focused_password: Rc::default(),
+                focus_outside_for: None,
+                fails_after_delivery: None,
             };
             Self {
                 log,
@@ -1932,12 +2011,15 @@ mod tests {
             (self.shown.get() < self.stop_after).into()
         }
 
-        fn step_done(&mut self, clause: &str, report: &Report) {
-            self.logged.borrow_mut().push(Entry::step(clause, report));
+        fn step_done(&mut self, clause: &str, report: &Report, typed: &Typed) {
+            self.logged
+                .borrow_mut()
+                .push(Entry::step_after(clause, report, typed));
         }
 
         fn step_done_naming(&mut self, clause: &str, report: &Report, control: &str) {
             self.logged.borrow_mut().push(Entry {
+                instruction: clause.to_owned(),
                 control: control.to_owned(),
                 ..Entry::step(clause, report)
             });
@@ -2438,6 +2520,540 @@ mod tests {
         );
     }
 
+    /// Picks Skip for the `n`th step shown in preview and Go for every other.
+    struct SkipNth<'a> {
+        logged: &'a RefCell<Vec<Entry>>,
+        n: usize,
+        shown: usize,
+    }
+
+    impl Presenter for SkipNth<'_> {
+        fn stopped(&self) -> bool {
+            false
+        }
+
+        fn paused(&self) -> bool {
+            false
+        }
+
+        fn about_to_act(&mut self, _: &Preview) -> Proceed {
+            self.shown += 1;
+            if self.shown == self.n {
+                Proceed::Skip
+            } else {
+                Proceed::Act
+            }
+        }
+
+        fn step_done(&mut self, clause: &str, report: &Report, typed: &Typed) {
+            self.logged
+                .borrow_mut()
+                .push(Entry::step_after(clause, report, typed));
+        }
+
+        fn step_done_naming(&mut self, clause: &str, report: &Report, control: &str) {
+            self.logged.borrow_mut().push(Entry {
+                instruction: clause.to_owned(),
+                control: control.to_owned(),
+                ..Entry::step(clause, report)
+            });
+        }
+    }
+
+    /// A key press or typed text skipped in preview typed nothing, so the keys pressed
+    /// around it still count as one typed value and stay out of a later label.
+    #[test]
+    fn a_step_skipped_in_preview_does_not_split_the_typed_keys_around_it() {
+        for skipped in [
+            r#"{"act":2,"step":1,"do":"press","keys":"8"}"#,
+            r#"{"act":2,"step":1,"do":"type","control":1,"text":"8"}"#,
+        ] {
+            let mut rig = Rig::new();
+            rig.desk.windows[0] = Window::new(
+                "Form",
+                &[(Role::Edit, "Code"), (Role::Button, "Submit 417")],
+                &rig.log,
+            );
+            let mut model = model(&[
+                &[
+                    r#"{"step":1,"goal":"4"}"#,
+                    r#"{"act":1,"step":1,"do":"press","keys":"4"}"#,
+                ],
+                &[r#"{"step":1,"goal":"8"}"#, skipped],
+                &[
+                    r#"{"step":1,"goal":"1"}"#,
+                    r#"{"act":3,"step":1,"do":"press","keys":"1"}"#,
+                ],
+                &[
+                    r#"{"step":1,"goal":"7"}"#,
+                    r#"{"act":4,"step":1,"do":"press","keys":"7"}"#,
+                ],
+                &[
+                    r#"{"step":1,"goal":"Submitted"}"#,
+                    r#"{"act":5,"step":1,"do":"click","control":2}"#,
+                ],
+                &[r#"{"done":"Entered."}"#],
+            ]);
+            let logged = RefCell::new(Vec::new());
+            let mut presenter = SkipNth {
+                logged: &logged,
+                n: 2,
+                shown: 0,
+            };
+            run(
+                &mut task("enter the code and submit"),
+                &mut model,
+                &mut rig.desk,
+                People {
+                    presenter: &mut presenter,
+                    ask: &mut |_| Some(Answer::Approved),
+                    log: &|entry| logged.borrow_mut().push(entry),
+                    stopped: &|| false,
+                    model_on: &|| true,
+                },
+                &SystemClock::default(),
+                Duration::from_millis(50),
+            );
+            assert!(
+                rig.actions()
+                    .iter()
+                    .any(|action| action.contains("Submit 417")),
+                "{:?}",
+                rig.actions()
+            );
+            let lines: Vec<String> = logged.borrow().iter().map(Entry::line).collect();
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("Submit [typed text hidden]")),
+                "{skipped}: {lines:#?}"
+            );
+            for line in &lines {
+                assert!(!line.contains("417"), "{skipped}: {line}");
+            }
+        }
+    }
+
+    /// Run each action in `acts`, with the plan step it belongs to, on a window of
+    /// `controls`, approving every question, and return the activity-log lines.
+    fn logged_steps(
+        rig: &mut Rig,
+        controls: &[(Role, &'static str)],
+        acts: &[(usize, &str)],
+    ) -> Vec<String> {
+        rig.desk.windows[0] = Window::new("Documents - File Explorer", controls, &rig.log);
+        run_steps(rig, acts)
+    }
+
+    /// Run each action in `acts`, with the plan step it belongs to, on the rig's window,
+    /// approving every question, and return the activity-log lines.
+    fn run_steps(rig: &mut Rig, acts: &[(usize, &str)]) -> Vec<String> {
+        let turns: Vec<[String; 2]> = acts
+            .iter()
+            .enumerate()
+            .map(|(index, (step, act))| {
+                let number = index + 1;
+                [
+                    format!(r#"{{"step":{step},"goal":"action {number}"}}"#),
+                    act.replace("ACT", &number.to_string())
+                        .replace("STEP", &step.to_string()),
+                ]
+            })
+            .collect();
+        let mut replies: Vec<Vec<&str>> = turns
+            .iter()
+            .map(|turn| turn.iter().map(String::as_str).collect())
+            .collect();
+        replies.push(vec![r#"{"done":"Done."}"#]);
+        let replies: Vec<&[&str]> = replies.iter().map(Vec::as_slice).collect();
+        rig.run(
+            &mut task("enter the code and submit"),
+            &mut model(&replies),
+            true,
+            usize::MAX,
+        );
+        rig.log_lines()
+    }
+
+    fn press_key(key: &str) -> String {
+        format!(r#"{{"act":ACT,"step":STEP,"do":"press","keys":"{key}"}}"#)
+    }
+
+    /// A key press refused before it was sent typed nothing, so the keys sent around it
+    /// still count as one typed value.
+    #[test]
+    fn a_key_press_refused_before_it_was_sent_is_not_remembered_as_typed() {
+        let mut rig = Rig::new();
+        rig.desk.focus_outside_for = Some("8");
+        let lines = logged_steps(
+            &mut rig,
+            &[(Role::Edit, "Code"), (Role::Button, "Submit 4817")],
+            &[
+                (1, &press_key("4")),
+                (1, &press_key("8")),
+                (1, &press_key("8")),
+                (1, &press_key("1")),
+                (1, &press_key("7")),
+                (1, r#"{"act":ACT,"step":STEP,"do":"click","control":2}"#),
+            ],
+        );
+        assert_eq!(
+            rig.actions(),
+            [
+                "press 4",
+                "press 8",
+                "press 1",
+                "press 7",
+                "click Submit 4817"
+            ]
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("Submit [typed text hidden]")),
+            "{lines:#?}"
+        );
+        for line in &lines {
+            assert!(!line.contains("4817"), "{line}");
+        }
+    }
+
+    /// A key press that failed after Windows took it may have typed, so it still counts
+    /// toward the run of typed keys.
+    #[test]
+    fn a_key_press_that_failed_after_it_was_sent_is_remembered_as_typed() {
+        let mut rig = Rig::new();
+        rig.desk.fails_after_delivery = Some("8");
+        let lines = logged_steps(
+            &mut rig,
+            &[(Role::Edit, "Code"), (Role::Button, "Submit 418")],
+            &[
+                (1, &press_key("4")),
+                (1, &press_key("1")),
+                (1, &press_key("8")),
+                (1, r#"{"act":ACT,"step":STEP,"do":"click","control":2}"#),
+            ],
+        );
+        assert_eq!(
+            rig.actions(),
+            ["press 4", "press 1", "press 8", "click Submit 418"]
+        );
+        for line in &lines {
+            assert!(!line.contains("418"), "{line}");
+        }
+    }
+
+    /// Typing that failed after its text was delivered may have typed it, so a later
+    /// label that repeats the text is logged without it.
+    #[test]
+    fn typing_that_failed_after_its_text_was_sent_is_remembered_as_typed() {
+        // Windows may have taken all of the text or only the start of it.
+        for label in ["Submit 4417", "Submit 441"] {
+            typing_fails_after_delivery_then_click(label);
+        }
+    }
+
+    fn typing_fails_after_delivery_then_click(label: &'static str) {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Documents - File Explorer",
+            &[(Role::Edit, "Code"), (Role::Button, label)],
+            &rig.log,
+        );
+        rig.desk.windows[0].typing_fails_after_delivery = true;
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"The code is in"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":1,"text":"4417"}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"Submitted"}"#,
+                r#"{"act":2,"step":1,"do":"click","control":2}"#,
+            ],
+            &[r#"{"done":"Done."}"#],
+        ]);
+        rig.run(
+            &mut task("enter 4417 and submit"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        assert_eq!(
+            rig.actions(),
+            [
+                "type \"4417\" into Code".to_owned(),
+                format!("click {label}")
+            ]
+        );
+        for line in rig.log_lines() {
+            assert!(!line.contains("441"), "{line}");
+        }
+    }
+
+    /// After a drag whose drop was not seen, the focus may still be where it was, so the
+    /// keys before and after it count both as one typed value and as two.
+    #[test]
+    fn keys_around_a_drag_whose_drop_was_not_seen_are_remembered_joined_and_apart() {
+        let mut rig = Rig::new();
+        let controls = &[
+            (Role::Other, "Report.txt"),
+            (Role::Other, "Archive"),
+            (Role::Button, "Submit 417"),
+        ];
+        rig.desk.windows[0] = Window::new("Documents - File Explorer", controls, &rig.log);
+        rig.desk.windows[0].silent = true;
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"4"}"#,
+                r#"{"act":1,"step":1,"do":"press","keys":"4"}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"Moved"}"#,
+                r#"{"act":2,"step":1,"do":"drag","control":1,"onto":2}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"1"}"#,
+                r#"{"act":3,"step":1,"do":"press","keys":"1"}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"7"}"#,
+                r#"{"act":4,"step":1,"do":"press","keys":"7"}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"Submitted"}"#,
+                r#"{"act":5,"step":1,"do":"click","control":3}"#,
+            ],
+            &[r#"{"done":"Done."}"#],
+        ]);
+        rig.run(
+            &mut task("enter the code, move the report and submit"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        assert_eq!(
+            rig.actions(),
+            [
+                "press 4",
+                "drag Report.txt onto Archive",
+                "press 1",
+                "press 7",
+                "click Submit 417"
+            ]
+        );
+        for line in rig.log_lines() {
+            assert!(!line.contains("417"), "{line}");
+        }
+    }
+
+    /// Press 4, 1 and 7 with a drag that fails with `error` after the first `before` of
+    /// them, then click "Submit 417"; the activity-log lines.
+    fn keys_around_a_failed_drag(error: GestureError, before: usize) -> Vec<String> {
+        let mut rig = Rig::new();
+        let controls = &[
+            (Role::Other, "Report.txt"),
+            (Role::Other, "Archive"),
+            (Role::Button, "Submit 417"),
+        ];
+        rig.desk.windows[0] = Window::new("Documents - File Explorer", controls, &rig.log);
+        rig.desk.windows[0].drag_fails = Some(error);
+        let mut acts: Vec<(usize, String)> = ["4", "1", "7"]
+            .into_iter()
+            .map(|key| (1, press_key(key)))
+            .collect();
+        acts.insert(
+            before,
+            (
+                1,
+                r#"{"act":ACT,"step":STEP,"do":"drag","control":1,"onto":2}"#.to_owned(),
+            ),
+        );
+        acts.push((
+            1,
+            r#"{"act":ACT,"step":STEP,"do":"click","control":3}"#.to_owned(),
+        ));
+        let acts: Vec<(usize, &str)> = acts
+            .iter()
+            .map(|(step, act)| (*step, act.as_str()))
+            .collect();
+        let lines = run_steps(&mut rig, &acts);
+        assert_eq!(
+            rig.actions(),
+            ["press 4", "press 1", "press 7", "click Submit 417"]
+        );
+        lines
+    }
+
+    /// A drag the system refused partway may have moved the focus, so the keys before it
+    /// are remembered on their own too.
+    #[test]
+    fn a_drag_refused_partway_is_remembered_as_a_step_that_may_have_acted() {
+        for line in keys_around_a_failed_drag(GestureError::Interrupted, 3) {
+            assert!(!line.contains("417"), "{line}");
+        }
+    }
+
+    /// A drag that timed out or found a key stuck before any input went out sent nothing,
+    /// so it does not split the keys around it.
+    #[test]
+    fn a_drag_that_ended_before_sending_does_not_split_the_keys_around_it() {
+        for error in [GestureError::TimedOut, GestureError::InputStuck] {
+            for line in keys_around_a_failed_drag(error, 1) {
+                assert!(!line.contains("417"), "{error:?}: {line}");
+            }
+        }
+    }
+
+    /// A drag whose drop was not seen to take effect still moved the mouse, and maybe the
+    /// focus, so it ends a run of typed keys as a drag that worked does.
+    #[test]
+    fn a_drag_whose_drop_was_not_seen_ends_a_run_of_typed_keys() {
+        let mut rig = Rig::new();
+        let controls = &[
+            (Role::Other, "Report.txt"),
+            (Role::Other, "Archive"),
+            (Role::Button, "Submit 417"),
+        ];
+        rig.desk.windows[0] = Window::new("Documents - File Explorer", controls, &rig.log);
+        rig.desk.windows[0].silent = true;
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"4"}"#,
+                r#"{"act":1,"step":1,"do":"press","keys":"4"}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"1"}"#,
+                r#"{"act":2,"step":1,"do":"press","keys":"1"}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"7"}"#,
+                r#"{"act":3,"step":1,"do":"press","keys":"7"}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"Moved"}"#,
+                r#"{"act":4,"step":1,"do":"drag","control":1,"onto":2}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"8"}"#,
+                r#"{"act":5,"step":1,"do":"press","keys":"8"}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"Submitted"}"#,
+                r#"{"act":6,"step":1,"do":"click","control":3}"#,
+            ],
+            &[r#"{"done":"Done."}"#],
+        ]);
+        rig.run(
+            &mut task("enter the code, move the report and submit"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        assert_eq!(
+            rig.actions(),
+            [
+                "press 4",
+                "press 1",
+                "press 7",
+                "drag Report.txt onto Archive",
+                "press 8",
+                "click Submit 417"
+            ]
+        );
+        for line in rig.log_lines() {
+            assert!(!line.contains("417"), "{line}");
+        }
+    }
+
+    /// A step that failed before anything was sent typed nothing and ends no run of
+    /// typed keys.
+    #[test]
+    fn a_step_that_failed_before_sending_does_not_split_the_typed_keys_around_it() {
+        let mut rig = Rig::new();
+        let controls = &[
+            (Role::Edit, "Code"),
+            (Role::Button, "Refresh"),
+            (Role::Button, "Submit 417"),
+        ];
+        rig.desk.windows[0] = Window::new("Documents - File Explorer", controls, &rig.log);
+        rig.desk.windows[0].refuses = Some("Refresh");
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"4"}"#,
+                r#"{"act":1,"step":1,"do":"press","keys":"4"}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"Refreshed"}"#,
+                r#"{"act":2,"step":1,"do":"click","control":2}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"1"}"#,
+                r#"{"act":3,"step":1,"do":"press","keys":"1"}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"7"}"#,
+                r#"{"act":4,"step":1,"do":"press","keys":"7"}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"Submitted"}"#,
+                r#"{"act":5,"step":1,"do":"click","control":3}"#,
+            ],
+            &[r#"{"done":"Done."}"#],
+        ]);
+        rig.run(
+            &mut task("enter the code and submit"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        assert_eq!(
+            rig.actions(),
+            ["press 4", "press 1", "press 7", "click Submit 417"]
+        );
+        for line in rig.log_lines() {
+            assert!(!line.contains("417"), "{line}");
+        }
+    }
+
+    /// A drag ends a run of typed keys, as a click does, so the keys before it and the
+    /// keys after it are two typed values.
+    #[test]
+    fn a_drag_ends_a_run_of_typed_keys() {
+        for middle in [
+            r#"{"act":ACT,"step":STEP,"do":"drag","control":1,"onto":2}"#,
+            r#"{"act":ACT,"step":STEP,"do":"click","control":4}"#,
+        ] {
+            let mut rig = Rig::new();
+            let lines = logged_steps(
+                &mut rig,
+                &[
+                    (Role::Other, "Report.txt"),
+                    (Role::Other, "Archive"),
+                    (Role::Button, "Submit 417"),
+                    (Role::Button, "Other"),
+                ],
+                &[
+                    (1, &press_key("4")),
+                    (1, &press_key("1")),
+                    (1, &press_key("7")),
+                    (1, middle),
+                    (2, &press_key("8")),
+                    (2, r#"{"act":ACT,"step":STEP,"do":"click","control":3}"#),
+                ],
+            );
+            assert!(
+                rig.actions()
+                    .iter()
+                    .any(|action| action == "click Submit 417"),
+                "{middle}: {:?}",
+                rig.actions()
+            );
+            for line in &lines {
+                assert!(!line.contains("417"), "{middle}: {line}");
+            }
+        }
+    }
+
     /// Switches the cloud model off in `file` while its first reply streams, as the user
     /// would in the Models window.
     struct SwitchedOffDuringFirstReply {
@@ -2853,6 +3469,350 @@ mod tests {
         }
     }
 
+    /// The typed text is hidden in its own slot of the instruction, so short text that
+    /// also occurs in Howl's own words or the window's title neither garbles them nor
+    /// shows where it was.
+    #[test]
+    fn a_planner_log_line_hides_short_typed_text_without_touching_howls_words() {
+        let mut rig = Rig::new();
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"The email is filled in"}"#,
+            r#"{"act":1,"step":1,"do":"type","control":2,"text":"e"}"#,
+            r#"{"done":"Filled in."}"#,
+        ]]);
+        rig.run(&mut task("fill in the form"), &mut model, true, usize::MAX);
+        let lines = rig.log_lines();
+        assert_eq!(lines.len(), 2, "the answer, then the step: {lines:#?}");
+        for line in &lines {
+            assert_eq!(
+                fields(line)[0],
+                "instruction: Type \"[typed text hidden]\" into edit box (edit) in \"Contact us - Example Shop\"",
+                "{line}"
+            );
+        }
+    }
+
+    /// A later button whose label repeats text the task typed loses that text in every
+    /// line about it: the question, the step and the note on why the task stopped.
+    #[test]
+    fn a_planner_log_line_hides_typed_text_a_later_button_repeats() {
+        let secret = "meet me at 5, code 4417";
+        for answer in [true, false] {
+            let mut rig = Rig::new();
+            rig.desk.windows[0] = Window::new(
+                "Messages",
+                &[(Role::Edit, "Message"), (Role::Button, secret)],
+                &rig.log,
+            );
+            let mut model = model(&[&[
+                r#"{"step":1,"goal":"The message is written"}"#,
+                &format!(r#"{{"act":1,"step":1,"do":"type","control":1,"text":"{secret}"}}"#),
+                r#"{"step":2,"goal":"The message is pinned"}"#,
+                r#"{"act":2,"step":2,"do":"click","control":2,"confirm":"Check first"}"#,
+                r#"{"done":"Pinned."}"#,
+            ]]);
+            let ended = rig.run(
+                &mut task(&format!("type {secret} into the message box and pin it")),
+                &mut model,
+                answer,
+                usize::MAX,
+            );
+            let mut lines = rig.log_lines();
+            lines.extend(ended.note);
+            assert!(lines.len() >= 3, "{lines:#?}");
+            for line in &lines {
+                assert!(!line.contains("4417"), "the typed text leaked into {line}");
+            }
+            assert!(
+                lines[1..]
+                    .iter()
+                    .all(|line| line.contains("\"[typed text hidden]\"")),
+                "{lines:#?}"
+            );
+        }
+    }
+
+    /// Run `acts`, one step each, in a window titled `title` with `controls`, and return
+    /// every log line and the stop note.
+    fn logged_run(
+        title: &str,
+        controls: &[(Role, &'static str)],
+        acts: &[&str],
+        words: &str,
+    ) -> Vec<String> {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(title, controls, &rig.log);
+        let mut script = Vec::new();
+        for (index, act) in acts.iter().enumerate() {
+            let step = index + 1;
+            script.push(format!(r#"{{"step":{step},"goal":"Goal {step}"}}"#));
+            script.push(act.replace("STEP", &step.to_string()));
+        }
+        script.push(r#"{"done":"Done."}"#.to_owned());
+        let script: Vec<&str> = script.iter().map(String::as_str).collect();
+        let ended = rig.run(&mut task(words), &mut model(&[&script]), true, usize::MAX);
+        let mut lines = rig.log_lines();
+        lines.extend(ended.note);
+        lines
+    }
+
+    fn assert_hidden(lines: &[String], value: &str) {
+        assert!(!lines.is_empty());
+        for line in lines {
+            assert!(!line.contains(value), "{value} leaked into {line}");
+        }
+    }
+
+    /// The title is its own slot: a control renamed for the log never stops the typed
+    /// text in the title from being hidden.
+    #[test]
+    fn a_title_that_quotes_the_control_name_still_hides_the_typed_text() {
+        let lines = logged_run(
+            "Search results for 4417 - \"Search\"",
+            &[(Role::Edit, "Search")],
+            &[r#"{"act":STEP,"step":STEP,"do":"type","control":1,"text":"4417"}"#],
+            "search for 4417",
+        );
+        assert_hidden(&lines, "4417");
+    }
+
+    /// Typed text joined to other characters in a title, label or option is still hidden.
+    #[test]
+    fn typed_text_joined_to_other_characters_is_hidden_in_title_and_labels() {
+        let lines = logged_run(
+            "4417.txt - Notepad",
+            &[
+                (Role::Edit, "Name"),
+                (Role::Button, "Open 4417.txt"),
+                (Role::Button, "Code4417"),
+            ],
+            &[
+                r#"{"act":STEP,"step":STEP,"do":"type","control":1,"text":"4417"}"#,
+                r#"{"act":STEP,"step":STEP,"do":"click","control":2}"#,
+                r#"{"act":STEP,"step":STEP,"do":"click","control":3}"#,
+            ],
+            "type 4417 into the name box, open it and copy the code",
+        );
+        assert_hidden(&lines, "4417");
+    }
+
+    /// Text typed one character key at a time is remembered like typed text.
+    #[test]
+    fn text_typed_key_by_key_is_hidden_in_a_later_label() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Form",
+            &[(Role::Edit, "Code"), (Role::Button, "Submit 417")],
+            &rig.log,
+        );
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"4"}"#,
+                r#"{"act":1,"step":1,"do":"press","keys":"4"}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"1"}"#,
+                r#"{"act":2,"step":1,"do":"press","keys":"1"}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"7"}"#,
+                r#"{"act":3,"step":1,"do":"press","keys":"7"}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"Submitted"}"#,
+                r#"{"act":4,"step":1,"do":"click","control":2}"#,
+            ],
+            &[r#"{"done":"Entered."}"#],
+        ]);
+        rig.run(
+            &mut task("enter the code and submit"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        let lines = rig.log_lines();
+        assert!(
+            lines.iter().any(|line| line.contains("action: click")),
+            "{lines:#?}"
+        );
+        assert_hidden(&lines, "417");
+    }
+
+    /// Run `text` through the command grammar, answering an earlier question with
+    /// `pending`, and log its steps as the tray does.
+    fn in_grammar(
+        rig: &mut Rig,
+        text: &str,
+        pending: Option<&shell::PendingClarification>,
+    ) -> StepResult {
+        let shown = Cell::new(0);
+        let mut presenter = Recorder {
+            previews: &mut rig.previews,
+            logged: &rig.logged,
+            shown: &shown,
+            stop_after: usize::MAX,
+            focus: None,
+        };
+        run_in_grammar(
+            rig.desk.scope(),
+            &mut presenter,
+            text,
+            false,
+            pending,
+            Duration::from_millis(50),
+            &mut || {},
+        )
+    }
+
+    fn grammar_rig() -> Rig {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Form",
+            &[
+                (Role::Edit, "Search box"),
+                (Role::Button, "Source Wikipedia"),
+                (Role::Button, "Source docs"),
+                (Role::Button, "Code 4417"),
+            ],
+            &rig.log,
+        );
+        rig
+    }
+
+    /// A later clause that repeats text an earlier clause typed is logged without it, in
+    /// its instruction as in its control.
+    #[test]
+    fn a_later_clause_that_repeats_typed_text_is_logged_without_it() {
+        let mut rig = grammar_rig();
+        in_grammar(
+            &mut rig,
+            "type 4417 into Search box, then click Code 4417",
+            None,
+        );
+        let lines = rig.log_lines();
+        assert_eq!(lines.len(), 2, "{lines:#?}");
+        assert!(
+            lines[1].contains("instruction: click Code [typed text hidden] |"),
+            "{lines:#?}"
+        );
+        assert_hidden(&lines, "4417");
+    }
+
+    /// The clauses that resume after a clarifying question keep the command's record of
+    /// what it typed.
+    #[test]
+    fn clauses_resumed_after_a_clarifying_question_hide_earlier_typed_text() {
+        let mut rig = grammar_rig();
+        let asked = in_grammar(
+            &mut rig,
+            "type 4417 into Search box, then click Source, then click Code",
+            None,
+        );
+        let pending = asked.clarification.expect("asks which Source");
+        in_grammar(&mut rig, "Wikipedia", Some(&pending));
+        let lines = rig.log_lines();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("instruction: click Code")),
+            "{lines:#?}"
+        );
+        assert_hidden(&lines, "4417");
+    }
+
+    /// The stop note names a blocked control as its step line does: a text field by
+    /// its kind.
+    #[test]
+    fn the_administrator_stop_note_names_a_field_by_its_kind() {
+        let lines = logged_run(
+            "Form",
+            &[(Role::Edit, "Run as administrator 9876")],
+            &[r#"{"act":STEP,"step":STEP,"do":"click","control":1}"#],
+            "click the box",
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("administrator actions (edit box)")),
+            "{lines:#?}"
+        );
+        assert_hidden(&lines, "9876");
+    }
+
+    /// A Select's option is its own slot, hidden when it repeats typed text.
+    #[test]
+    fn a_select_option_that_repeats_typed_text_is_hidden() {
+        let lines = logged_run(
+            "Form",
+            &[(Role::Edit, "Code"), (Role::Button, "Select 4417")],
+            &[
+                r#"{"act":STEP,"step":STEP,"do":"type","control":1,"text":"4417"}"#,
+                r#"{"act":STEP,"step":STEP,"do":"select","control":2,"option":"4417","confirm":"Check first"}"#,
+            ],
+            "type the code and pick it",
+        );
+        assert!(lines.len() >= 2, "{lines:#?}");
+        assert_hidden(&lines, "4417");
+    }
+
+    /// A grammar chain keeps one record of what it typed across its clauses.
+    #[test]
+    fn a_grammar_chain_hides_typed_text_a_later_clause_repeats() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Form",
+            &[(Role::Edit, "Search"), (Role::Button, "Code 4417")],
+            &rig.log,
+        );
+        let mut model = model(&[&[r#"{"done":"Done."}"#]]);
+        tray_instruction(
+            &mut rig,
+            "type 4417 into Search, then click Code",
+            &mut model,
+        );
+        let lines = rig.log_lines();
+        assert_eq!(lines.len(), 2, "{lines:#?}");
+        assert_hidden(&lines, "4417");
+    }
+
+    /// Typed text the window's title or a blocked button repeats is hidden there too,
+    /// in the stop note as well as on each step's line.
+    #[test]
+    fn a_planner_log_line_hides_typed_text_a_title_or_blocked_button_repeats() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "4417 - Search",
+            &[
+                (Role::Edit, "Search"),
+                (Role::Button, "Run as administrator 4417"),
+            ],
+            &rig.log,
+        );
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"The search is typed"}"#,
+            r#"{"act":1,"step":1,"do":"type","control":1,"text":"4417"}"#,
+            r#"{"step":2,"goal":"The search runs"}"#,
+            r#"{"act":2,"step":2,"do":"click","control":2}"#,
+            r#"{"done":"Searched."}"#,
+        ]]);
+        let ended = rig.run(
+            &mut task("type 4417 into the search box and run it"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        let mut lines = rig.log_lines();
+        lines.extend(ended.note);
+        assert!(lines.len() >= 2, "{lines:#?}");
+        for line in &lines {
+            assert!(!line.contains("4417"), "the typed text leaked into {line}");
+        }
+        assert!(
+            lines[0].contains("in \"[typed text hidden] - Search\""),
+            "{lines:#?}"
+        );
+    }
+
     #[test]
     fn a_planner_log_line_never_holds_a_field_name_that_echoes_its_contents() {
         let mut rig = Rig::new();
@@ -2913,6 +3873,31 @@ mod tests {
                 if !kept {
                     assert!(!line.contains("418"), "the value leaked into {line}");
                 }
+            }
+        }
+    }
+
+    /// A value control is named only when the user's words hold its whole name, not a
+    /// longer word or number that contains it.
+    #[test]
+    fn a_planner_log_line_names_a_value_control_only_by_its_whole_name() {
+        for (instruction, control) in [
+            ("open order 120", "control: control"),
+            ("open order 12", "control: 12"),
+        ] {
+            let mut rig = Rig::new();
+            rig.desk.windows[0] =
+                Window::new("Order - Example Shop", &[(Role::Other, "12")], &rig.log);
+            let mut model = model(&[&[
+                r#"{"step":1,"goal":"The order is open"}"#,
+                r#"{"act":1,"step":1,"do":"click","control":1}"#,
+                r#"{"done":"Opened."}"#,
+            ]]);
+            rig.run(&mut task(instruction), &mut model, true, usize::MAX);
+            let lines = rig.log_lines();
+            assert!(!lines.is_empty(), "{instruction}");
+            for line in &lines {
+                assert_eq!(fields(line)[1], control, "{instruction}: {line}");
             }
         }
     }
@@ -4122,9 +5107,14 @@ mod tray {
                 Ok(DesktopReport::Pressed(report)) => Ok(!report.changes.is_empty()
                     || text.is_some_and(|before| self.scope.focused_text_state() != Some(before))),
                 Ok(_) => Ok(false),
-                Err(error) => Err(DeskRefused::Other(format!(
-                    "could not press {chord}: {error}"
-                ))),
+                Err(error) => {
+                    let problem = format!("could not press {chord}: {error}");
+                    Err(if error.sent_nothing() {
+                        DeskRefused::Other(problem)
+                    } else {
+                        DeskRefused::Interrupted(problem)
+                    })
+                }
             }
         }
 

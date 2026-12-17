@@ -3,7 +3,7 @@
 //! the activity log. This part holds the decisions; [`native`] puts them on screen.
 
 use crate::{
-    activity_log::{ActivityLog, Answer, Entry},
+    activity_log::{ActivityLog, Answer, Entry, Typed},
     jobs::Jobs,
     shell::{Presenter, Preview},
 };
@@ -434,14 +434,17 @@ impl Presenter for GuardedPresenter<'_> {
         go.into()
     }
 
-    fn step_done(&mut self, clause: &str, report: &Report) {
+    fn step_done(&mut self, clause: &str, report: &Report, typed: &Typed) {
         self.controls.dispatch.end(Instant::now());
-        self.controls.log.record(Entry::step(clause, report));
+        self.controls
+            .log
+            .record(Entry::step_after(clause, report, typed));
     }
 
     fn step_done_naming(&mut self, clause: &str, report: &Report, control: &str) {
         self.controls.dispatch.end(Instant::now());
         self.controls.log.record(Entry {
+            instruction: clause.to_owned(),
             control: control.to_owned(),
             ..Entry::step(clause, report)
         });

@@ -198,3 +198,12 @@ fn every_synthesized_event_carries_the_howl_tag() {
         "the user's input carries no tag"
     );
 }
+
+/// A pattern call that failed or timed out may have acted, while a check that failed
+/// before any call sent nothing.
+#[test]
+fn a_failed_pattern_call_may_have_acted_and_a_failed_check_sent_nothing() {
+    let timed_out = || Error::from_hresult(windows::Win32::Foundation::E_FAIL);
+    assert_eq!(dispatch_failed(timed_out()), ActionError::Interrupted);
+    assert_eq!(action_error(timed_out()), ActionError::Unavailable);
+}

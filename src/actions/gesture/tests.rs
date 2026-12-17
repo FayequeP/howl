@@ -1378,3 +1378,31 @@ fn a_number_that_names_a_control_is_a_drop_only_when_the_source_is_no_slider() {
         Some(&FixtureStep::Dragged(report, forty))
     );
 }
+
+/// A gesture whose input the system took in part may have acted, whatever ended it; one
+/// that ended before any input went out keeps its reason.
+#[test]
+fn a_gesture_that_ended_after_its_input_went_out_is_interrupted() {
+    let unplayed = |error, sent| GestureError::from(Unplayed { error, sent });
+    for error in [
+        PlayError::TimedOut,
+        PlayError::Rejected,
+        PlayError::StillHeld,
+    ] {
+        assert_eq!(
+            unplayed(error, true),
+            GestureError::Interrupted,
+            "{error:?}"
+        );
+    }
+    assert_eq!(unplayed(PlayError::TimedOut, false), GestureError::TimedOut);
+    assert_eq!(
+        unplayed(PlayError::Rejected, false),
+        GestureError::Unavailable
+    );
+    assert_eq!(
+        unplayed(PlayError::StillHeld, false),
+        GestureError::InputStuck
+    );
+    assert_eq!(unplayed(PlayError::Stopped, true), GestureError::Stopped);
+}

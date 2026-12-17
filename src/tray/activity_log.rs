@@ -8,6 +8,7 @@ use crate::shell::ConfirmationDetail;
 use howlpc::{
     actions::{
         contract::{ActionError, Operation},
+        desktop::{Chord, Key, Modifiers},
         gesture::Gesture,
     },
     commands::speech::is_dictation,
@@ -34,6 +35,8 @@ pub const HEADER: &str =
 const ZIPLINE_HEADER: &str = "Zipline activity log. Text only: no screenshots, and text Zipline types is never written here.";
 /// Shown in place of a typed value inside an instruction.
 pub const HIDDEN_TEXT: &str = "[typed text hidden]";
+/// The action of a key press that types a character, which could spell out text.
+pub const CHARACTER_KEY: &str = "press 1 character key (key not logged)";
 /// Shown in place of an instruction that may hold typed text Howl could not pick out.
 pub const HIDDEN_INSTRUCTION: &str = "[instruction hidden: it may contain typed text]";
 /// Shown in place of an instruction Howl did not understand. Any text in it, a
@@ -104,6 +107,12 @@ pub struct Entry {
 impl Entry {
     /// One step the instruction loop ran, or tried to.
     pub fn step(clause: &str, report: &Report) -> Self {
+        Self::step_after(clause, report, &Typed::default())
+    }
+
+    /// [`Entry::step`] for a step of a task, replay or command that typed `typed` before
+    /// it.
+    pub fn step_after(clause: &str, report: &Report, typed: &Typed) -> Self {
         let operation = report.operation.as_ref();
         let approval = match (report.outcome, report.approved) {
             (_, true) => "approved by you".to_string(),
@@ -112,7 +121,7 @@ impl Entry {
         };
         let instruction = match report.outcome {
             StepOutcome::Shown => GUIDE_QUESTION.to_string(),
-            _ => instruction_text(clause, operation),
+            _ => instruction_after(clause, operation, typed),
         };
         let (control, action) = match &report.gesture {
             Some(gesture) => {
@@ -124,14 +133,16 @@ impl Entry {
                     .filter(|element| touched.contains(&element.reference))
                     .cloned();
                 (
-                    gesture_controls(gesture, controls, &instruction),
+                    gesture_controls(gesture, controls, typed, &instruction),
                     gesture.words(&report.before).action.to_string(),
                 )
             }
             None => (
                 report.target.as_ref().map_or_else(
                     || "-".to_string(),
-                    |target| control_text(&target.name, target.role, operation, &instruction),
+                    |target| {
+                        control_text(&target.name, target.role, operation, typed, &instruction)
+                    },
                 ),
                 operation.map_or_else(|| "-".to_string(), action_text),
             ),
@@ -153,11 +164,12 @@ impl Entry {
 
     /// The user's answer to a confirmation box.
     pub fn answer(detail: &ConfirmationDetail, answer: Answer, limit_seconds: u64) -> Self {
-        let instruction = instruction_text(&detail.clause, Some(&detail.operation));
+        let instruction = instruction_after(&detail.clause, Some(&detail.operation), &detail.typed);
         let target = control_text(
             &detail.target,
             detail.role,
             Some(&detail.operation),
+            &detail.typed,
             &instruction,
         );
         let (control, action) = match &detail.gesture {
@@ -175,7 +187,7 @@ impl Entry {
                 (
                     format!(
                         "{} (asked about {target})",
-                        gesture_controls(&approval.gesture, controls, &instruction)
+                        gesture_controls(&approval.gesture, controls, &detail.typed, &instruction)
                     ),
                     approval.words.action.to_string(),
                 )
@@ -290,8 +302,9 @@ impl Entry {
 
     /// One thing a saved-task replay did. A step is named by its number, never by its
     /// saved description, which can hold the text it types; a window is named by its
-    /// program, never by its title, which can hold a filled-in parameter.
-    pub fn replay(task: &str, event: &ReplayEvent<'_>) -> Self {
+    /// program, never by its title, which can hold a filled-in parameter. `typed` holds
+    /// the text the replay typed before, and notes any this event typed.
+    pub fn replay(task: &str, event: &ReplayEvent<'_>, typed: &mut Typed) -> Self {
         let replay = format!("replay \"{task}\"");
         let step = |index: usize| format!("{replay}, step {}", index + 1);
         match event {
@@ -302,35 +315,48 @@ impl Entry {
             ReplayEvent::Acted {
                 step: index,
                 report,
-            } => Self {
-                instruction: step(*index),
-                ..Self::step("", report)
-            },
+            } => {
+                let entry = Self {
+                    instruction: step(*index),
+                    ..Self::step_after("", report, typed)
+                };
+                typed.note_outcome(&report.outcome, report.operation.as_ref());
+                entry
+            }
             ReplayEvent::Desktop {
                 step: index,
                 operation,
                 approved,
                 verification,
-            } => Self {
-                instruction: step(*index),
-                action: desktop_action(operation),
-                result: match verification {
-                    Some(verification) => outcome_text(StepOutcome::Completed(*verification)),
-                    None => "could not act",
+                sent,
+            } => {
+                match operation {
+                    DesktopOperation::Press { chord, .. } if *sent => typed.note_key(chord),
+                    _ if verification.is_some() => typed.note(None),
+                    _ if *sent => typed.note_unsure_step(),
+                    _ => {}
                 }
-                .into(),
-                approval: if *approved {
-                    "approved by you"
-                } else {
-                    "not needed"
+                Self {
+                    instruction: step(*index),
+                    action: desktop_action(operation, typed),
+                    result: match verification {
+                        Some(verification) => outcome_text(StepOutcome::Completed(*verification)),
+                        None => "could not act",
+                    }
+                    .into(),
+                    approval: if *approved {
+                        "approved by you"
+                    } else {
+                        "not needed"
+                    }
+                    .into(),
+                    ..Self::note_for(step(*index))
                 }
-                .into(),
-                ..Self::note_for(step(*index))
-            },
+            }
             ReplayEvent::Passed {
                 step: index,
                 task_step,
-            } => passed(task_step, step(*index)),
+            } => passed(task_step, step(*index), typed),
             ReplayEvent::Skipped { step: index } => Self {
                 result: outcome_text(StepOutcome::Skipped).into(),
                 ..Self::note_for(step(*index))
@@ -371,18 +397,32 @@ impl Entry {
     }
 }
 
+/// [`instruction_after`] for a request that typed nothing before.
+#[cfg(test)]
+fn instruction_text(clause: &str, operation: Option<&Operation>) -> String {
+    instruction_after(clause, operation, &Typed::default())
+}
+
 /// The instruction as it may be written down: any value Howl was asked to type is
 /// replaced, and an instruction whose typed text cannot be picked out is hidden whole.
-pub fn instruction_text(clause: &str, operation: Option<&Operation>) -> String {
+/// Text the request typed before, in `typed`, is hidden from the user's words too, as
+/// [`Typed::hide`] hides it.
+fn instruction_after(clause: &str, operation: Option<&Operation>, typed: &Typed) -> String {
     let clause = clause.trim();
-    match operation.and_then(typed_text) {
-        Some(value) if !value.trim().is_empty() => {
-            hide(clause, value.trim()).unwrap_or_else(|| HIDDEN_INSTRUCTION.to_string())
-        }
-        Some(_) => clause.to_string(),
+    let (parts, words) = typed.split(None);
+    let earlier = || hide(clause, &parts, &words).unwrap_or_else(|| clause.to_string());
+    match operation.and_then(typed_text).map(str::trim) {
+        Some(value) if !value.is_empty() => match hide(clause, &[known(value)], &[]) {
+            Some(_) => {
+                let parts: Vec<Vec<Glyph>> = parts.iter().cloned().chain([known(value)]).collect();
+                hide(clause, &parts, &words).unwrap_or_else(|| HIDDEN_INSTRUCTION.to_string())
+            }
+            None => HIDDEN_INSTRUCTION.to_string(),
+        },
+        Some(_) => earlier(),
         None if operation.is_none() => NOT_UNDERSTOOD.to_string(),
         None if is_dictation(clause) || mentions_typing(clause) => HIDDEN_INSTRUCTION.to_string(),
-        None => clause.to_string(),
+        None => earlier(),
     }
 }
 
@@ -390,37 +430,33 @@ pub fn instruction_text(clause: &str, operation: Option<&Operation>) -> String {
 /// down. A text field (an edit box, document or editable combo box) is named by its
 /// kind, since its name can be what it holds. Any other control can be a read-only combo
 /// box, slider or spinner whose name is its value, so its name is kept only when the
-/// instruction, as the log line writes it, already says it; a button's or checkbox's
-/// name is a label. The
-/// value Howl typed in this step is replaced in every name that is kept.
+/// instruction, as the log line writes it, already says it as a whole word or phrase;
+/// a button's or checkbox's name is a label. The value Howl typed in this step, and as
+/// a whole word or phrase any in `typed` before it, is replaced in every name that is
+/// kept.
 pub fn control_text(
     name: &str,
     role: Role,
     operation: Option<&Operation>,
+    typed: &Typed,
     instruction: &str,
 ) -> String {
-    let label = match operation.and_then(typed_text).map(str::trim) {
-        Some(value) if !value.is_empty() => hide(name, value).unwrap_or_else(|| name.to_string()),
-        _ => name.to_string(),
-    };
+    let label = typed.hide_with(name, operation.and_then(typed_text));
     match role {
         Role::Edit => "edit box".into(),
         Role::Document => "document".into(),
         Role::Button | Role::Checkbox => label,
-        Role::Other
-            if label.trim().is_empty() || hide(&field(instruction), label.trim()).is_some() =>
-        {
-            label
-        }
+        Role::Other if label.trim().is_empty() || says(instruction, label.trim()) => label,
         Role::Other => "control".into(),
     }
 }
 
 /// The controls a gesture touched, each named as [`control_text`] names it. A gesture
-/// types nothing, so no typed value is left out.
+/// types nothing itself, so only text in `typed` is left out.
 fn gesture_controls(
     gesture: &Gesture,
     touched: impl IntoIterator<Item = Element>,
+    typed: &Typed,
     instruction: &str,
 ) -> String {
     let labels = Snapshot {
@@ -429,12 +465,175 @@ fn gesture_controls(
         elements: touched
             .into_iter()
             .map(|element| Element {
-                name: control_text(&element.name, element.role, None, instruction),
+                name: control_text(&element.name, element.role, None, typed, instruction),
                 ..element
             })
             .collect(),
     };
     gesture.words(&labels).controls
+}
+
+/// The text a task, replay or command has typed so far, so text an app shows later,
+/// such as a label or a title that repeats it, is logged without it. A run of character
+/// key presses counts as one typed value.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Typed {
+    values: Vec<Vec<Glyph>>,
+    /// The values that are runs of key presses the next character key extends.
+    open: Vec<usize>,
+    /// A step that may have moved the focus came after the open runs: the next character
+    /// key extends copies of them, leaving them as they were, and starts a run of its own.
+    fork: bool,
+}
+
+impl Typed {
+    /// Remember the text `operation` types, if any. Any action ends a run of keys.
+    pub fn note(&mut self, operation: Option<&Operation>) {
+        self.end_runs();
+        if let Some(value) = operation.and_then(typed_text).map(str::trim)
+            && !value.is_empty()
+        {
+            self.values.push(known(value));
+        }
+    }
+
+    /// Remember the text `operation` may have typed in a step that ended with `outcome`:
+    /// all of it when the step ran, and every start of it when Windows took only part of
+    /// it. A step that sent nothing is not remembered, so it ends no run of keys. One
+    /// that typed nothing and may have sent its input may or may not have moved the
+    /// focus, so the keys around it are remembered both joined and apart.
+    pub fn note_outcome(&mut self, outcome: &StepOutcome, operation: Option<&Operation>) {
+        match outcome {
+            StepOutcome::Completed(_) => self.note(operation),
+            StepOutcome::ActionFailed(ActionError::Interrupted) => {
+                match operation.and_then(typed_text).map(str::trim) {
+                    Some(text) if !text.is_empty() => {
+                        self.end_runs();
+                        let value = known(text);
+                        for end in 1..=value.len() {
+                            self.values.push(value[..end].to_vec());
+                        }
+                    }
+                    _ => self.note_unsure_step(),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Remember that a step which typed nothing may have sent its input, so the focus
+    /// may or may not have moved: the keys around it count both joined and apart.
+    pub fn note_unsure_step(&mut self) {
+        self.fork = !self.open.is_empty();
+    }
+
+    fn end_runs(&mut self) {
+        self.open.clear();
+        self.fork = false;
+    }
+
+    /// Remember the character `keys` type, if they type one, as part of every open run,
+    /// or of a new run when none is open or the focus may have moved.
+    pub fn note_key(&mut self, keys: &str) {
+        let Some(typed) = keys.parse().ok().as_ref().and_then(typed_char) else {
+            self.end_runs();
+            return;
+        };
+        if std::mem::take(&mut self.fork) {
+            let copies = self
+                .open
+                .iter()
+                .map(|&run| self.values[run].clone())
+                .collect::<Vec<_>>();
+            self.open.clear();
+            for copy in copies {
+                self.open.push(self.values.len());
+                self.values.push(copy);
+            }
+            self.open.push(self.values.len());
+            self.values.push(Vec::new());
+        } else if self.open.is_empty() {
+            self.open.push(self.values.len());
+            self.values.push(Vec::new());
+        }
+        for &run in &self.open {
+            self.values[run].push(typed);
+        }
+    }
+
+    /// `text`, which an app wrote, with every value typed so far replaced: one of three
+    /// or more characters wherever it occurs, a shorter one where it stands as a whole
+    /// word, so a single letter never garbles the words around it.
+    pub fn hide(&self, text: &str) -> String {
+        self.hide_with(text, None)
+    }
+
+    /// [`Typed::hide`], with `current` typed too.
+    pub fn hide_with(&self, text: &str, current: Option<&str>) -> String {
+        let (parts, words) = self.split(current);
+        hide(text, &parts, &words).unwrap_or_else(|| text.to_string())
+    }
+
+    /// The values typed so far and `current`, split into those [`Typed::hide`] hides
+    /// wherever they occur and those it hides only as whole words. A value with no
+    /// known character, such as one shifted key, would match any text and is left out.
+    fn split(&self, current: Option<&str>) -> (Vec<Vec<Glyph>>, Vec<Vec<Glyph>>) {
+        self.values
+            .iter()
+            .cloned()
+            .chain(current.map(|value| known(value.trim())))
+            .filter(|value| {
+                value
+                    .iter()
+                    .any(|typed| matches!(typed, Glyph::Known(c) if *c != ' '))
+            })
+            .partition(|value| value.len() >= 3)
+    }
+}
+
+/// One character of typed text, or one typed by a key whose character depends on the
+/// keyboard layout and so matches any character. Text typed as a value is all known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Glyph {
+    Known(char),
+    Unknown,
+}
+
+/// `text`, every character of it known.
+fn known(text: &str) -> Vec<Glyph> {
+    text.chars().map(Glyph::Known).collect()
+}
+
+/// The character a key chord types, if it types one. Ctrl+Alt counts, as AltGr types
+/// characters on many layouts. What AltGr makes of any key, or Shift of a key other
+/// than a letter, depends on the layout, so it is [`Glyph::Unknown`].
+pub fn typed_char(chord: &Chord) -> Option<Glyph> {
+    let Modifiers { ctrl, alt, shift } = chord.modifiers;
+    if ctrl != alt {
+        return None;
+    }
+    let typed = match chord.key {
+        Key::Letter(letter) if !alt => return Some(Glyph::Known(letter)),
+        Key::Letter(letter) => letter,
+        Key::Digit(digit) => char::from_digit(u32::from(digit), 10)?,
+        Key::Space => ' ',
+        Key::Plus => '+',
+        Key::Minus => '-',
+        Key::Comma => ',',
+        Key::Period => '.',
+        _ => return None,
+    };
+    Some(if shift || alt {
+        Glyph::Unknown
+    } else {
+        Glyph::Known(typed)
+    })
+}
+
+/// Whether `keys` name a chord that types a character.
+pub fn types_a_character(keys: &str) -> bool {
+    keys.parse::<Chord>()
+        .is_ok_and(|chord| typed_char(&chord).is_some())
 }
 
 fn typed_text(operation: &Operation) -> Option<&str> {
@@ -464,40 +663,106 @@ fn mentions_typing(clause: &str) -> bool {
     words.iter().any(typing) || words.windows(2).any(signs_in)
 }
 
-/// Replace every case-insensitive occurrence of `value` in `clause`; `None` when it
-/// does not occur, so the caller hides the whole instruction.
-fn hide(clause: &str, value: &str) -> Option<String> {
+/// Marks that join the letters or digits on either side into one word or number, as
+/// in 12,000, 12-3 or 12.5, when judging whether the user named a control.
+const JOINERS: &str = ",.-/:_'";
+
+/// Whether `instruction`, as the log line writes it, holds `name` as a whole word or
+/// phrase. The match must lie in the part the line keeps, but whether it is whole is
+/// judged on the full wording, so a cut never turns "120" into "12…".
+fn says(instruction: &str, name: &str) -> bool {
+    let wording = whole(instruction);
+    let kept = match wording.char_indices().nth(FIELD_LIMIT) {
+        Some(_) => wording
+            .char_indices()
+            .nth(FIELD_LIMIT - 1)
+            .map_or(wording.len(), |(cut, _)| wording[..cut].trim_end().len()),
+        None => wording.len(),
+    };
+    wording.char_indices().any(|(at, _)| {
+        whole_match(&wording, at, &known(name), JOINERS).is_some_and(|length| at + length <= kept)
+    })
+}
+
+/// The byte length of `name` at byte `at` of `text`, ignoring case, when it stands
+/// there whole: on a side where `name` ends in a letter or digit, `text` has none
+/// beside it, directly or across one of `joiners`.
+fn whole_match(text: &str, at: usize, name: &[Glyph], joiners: &str) -> Option<usize> {
+    let length = prefix_match(&text[at..], name)?;
+    let before = joined(name.first(), text[..at].chars().rev(), joiners);
+    let after = joined(name.last(), text[at + length..].chars(), joiners);
+    (!before && !after).then_some(length)
+}
+
+/// Whether `edge`, a letter or digit or a character only known to be typed, joins the
+/// characters `beside` it into one word.
+fn joined(edge: Option<&Glyph>, mut beside: impl Iterator<Item = char>, joiners: &str) -> bool {
+    edge.is_some_and(|edge| match edge {
+        Glyph::Known(edge) => edge.is_alphanumeric(),
+        Glyph::Unknown => true,
+    }) && match beside.next() {
+        Some(c) if c.is_alphanumeric() => true,
+        Some(c) => joiners.contains(c) && beside.next().is_some_and(char::is_alphanumeric),
+        None => false,
+    }
+}
+
+/// Replace in `clause` every case-insensitive occurrence of any of `parts`, and of any
+/// of `words` where no letter or digit is joined to it, the longest first where they
+/// overlap, in one pass, so a replacement is never searched again; `None` when none
+/// occurs, so the caller can hide the whole instruction.
+fn hide(clause: &str, parts: &[Vec<Glyph>], words: &[Vec<Glyph>]) -> Option<String> {
     let mut hidden = String::with_capacity(clause.len());
     let mut found = false;
-    let mut rest = clause;
-    while !rest.is_empty() {
-        if let Some(length) = prefix_match(rest, value) {
+    let mut at = 0;
+    while at < clause.len() {
+        let longest = parts
+            .iter()
+            .filter_map(|part| prefix_match(&clause[at..], part))
+            .chain(
+                words
+                    .iter()
+                    .filter_map(|word| whole_match(clause, at, word, "")),
+            )
+            .filter(|length| *length > 0)
+            .max();
+        if let Some(length) = longest {
             hidden.push_str(HIDDEN_TEXT);
-            rest = &rest[length..];
+            at += length;
             found = true;
             continue;
         }
-        let next = rest.chars().next().map_or(1, char::len_utf8);
-        hidden.push_str(&rest[..next]);
-        rest = &rest[next..];
+        let next = clause[at..].chars().next().map_or(1, char::len_utf8);
+        hidden.push_str(&clause[at..at + next]);
+        at += next;
     }
     found.then_some(hidden)
 }
 
 /// The byte length of the start of `haystack` that equals `needle`, ignoring case.
-fn prefix_match(haystack: &str, needle: &str) -> Option<usize> {
-    let mut wanted = needle.chars().flat_map(char::to_lowercase).peekable();
+/// A [`Glyph::Unknown`] in `needle` matches any one character.
+fn prefix_match(haystack: &str, needle: &[Glyph]) -> Option<usize> {
+    let mut wanted = needle
+        .iter()
+        .flat_map(|glyph| match glyph {
+            Glyph::Known(c) => c.to_lowercase().map(Glyph::Known).collect::<Vec<_>>(),
+            Glyph::Unknown => vec![Glyph::Unknown],
+        })
+        .peekable();
     let mut length = 0;
     for character in haystack.chars() {
         if wanted.peek().is_none() {
             break;
         }
+        length += character.len_utf8();
+        if wanted.next_if_eq(&Glyph::Unknown).is_some() {
+            continue;
+        }
         for lower in character.to_lowercase() {
-            if wanted.next() != Some(lower) {
+            if wanted.next() != Some(Glyph::Known(lower)) {
                 return None;
             }
         }
-        length += character.len_utf8();
     }
     wanted.peek().is_none().then_some(length)
 }
@@ -518,37 +783,47 @@ pub fn action_text(operation: &Operation) -> String {
     }
 }
 
-/// A replayed window action, by program and key, never with a window title.
-fn desktop_action(operation: &DesktopOperation) -> String {
+/// A replayed window action, by program and key, never with a window title, and
+/// without the text in `typed`.
+fn desktop_action(operation: &DesktopOperation, typed: &Typed) -> String {
     match operation {
-        DesktopOperation::Open(app) => format!("open {}", app.label()),
+        DesktopOperation::Open(app) => format!("open {}", typed.hide(&app.label())),
         DesktopOperation::SwitchTo(view) => {
-            format!("switch to {}", window_label(Some(&view.process)))
+            format!("switch to {}", window_label(Some(&view.process), typed))
+        }
+        DesktopOperation::Press { chord, .. } if types_a_character(chord) => {
+            CHARACTER_KEY.to_string()
         }
         DesktopOperation::Press { chord, .. } => format!("press {chord}"),
         DesktopOperation::WaitFor { window: wanted, .. } => {
-            format!("wait for {}", window_label(wanted.process.as_deref()))
+            format!(
+                "wait for {}",
+                window_label(wanted.process.as_deref(), typed)
+            )
         }
     }
 }
 
-/// A window by its program, never by its title.
-fn window_label(process: Option<&str>) -> String {
+/// A window by its program, never by its title, and without the text in `typed`.
+fn window_label(process: Option<&str>, typed: &Typed) -> String {
     match process_stem(process.unwrap_or("")) {
         stem if stem.is_empty() => "a window".to_string(),
-        stem => format!("the {stem} window"),
+        stem => format!("the {} window", typed.hide(&stem)),
     }
 }
 
 /// A replayed step that finished without an action: a check, never with its saved control
 /// name (it can be text the person typed while recording), or a switch to a window already
 /// in front.
-fn passed(task_step: &TaskStep, instruction: String) -> Entry {
+fn passed(task_step: &TaskStep, instruction: String, typed: &Typed) -> Entry {
     let (control, action, result) = match task_step {
         TaskStep::Check { .. } => ("-".into(), "check a control appears".into(), "done"),
         TaskStep::SwitchTo(window) => (
             "-".into(),
-            format!("switch to {}", window_label(window.process.as_deref())),
+            format!(
+                "switch to {}",
+                window_label(window.process.as_deref(), typed)
+            ),
             "already in front",
         ),
         _ => ("-".into(), "-".into(), "done"),
@@ -885,6 +1160,7 @@ mod tests {
             remaining: String::new(),
             clarification: None,
             gesture: None,
+            typed: Typed::default(),
         };
         log.append(&Entry::answer(&detail, Answer::TimedOut, 30))
             .unwrap();
@@ -947,6 +1223,7 @@ mod tests {
             remaining: String::new(),
             clarification: None,
             gesture: None,
+            typed: Typed::default(),
         };
         let asked = ConfirmationDetail {
             impact: Impact::Delete,
@@ -1013,6 +1290,7 @@ mod tests {
             remaining: String::new(),
             clarification: None,
             gesture: None,
+            typed: Typed::default(),
         };
         let asked = ConfirmationDetail {
             clause: "open the label list".into(),
@@ -1073,6 +1351,7 @@ mod tests {
             remaining: String::new(),
             clarification: None,
             gesture: None,
+            typed: Typed::default(),
         };
         let mut lines = vec![Entry::step(&clause, &clicked).line()];
         for answer in [Answer::Approved, Answer::Declined, Answer::TimedOut] {
@@ -1084,21 +1363,296 @@ mod tests {
         }
     }
 
+    /// A value control's name is kept only when the user's words hold it as a whole
+    /// word or phrase: "order 120" does not say a control named "12".
+    #[test]
+    fn a_value_control_is_named_only_when_the_words_hold_its_whole_name() {
+        for (clause, name, control) in [
+            ("click order 120", "12", "control"),
+            ("click order 12", "12", "12"),
+            ("click order 12.", "12", "12"),
+            ("click order 12,000", "12", "control"),
+            ("click order 12-3", "12", "control"),
+            ("click order 12", "1\u{FFFD}", "control"),
+            ("open the font size list", "Font size", "Font size"),
+            ("open the fontsize list", "Font size", "control"),
+            ("open the font sizes list", "Font size", "control"),
+        ] {
+            let clicked = report(
+                StepOutcome::Completed(Verification::Verified),
+                Role::Other,
+                name,
+                Operation::Invoke,
+                false,
+            );
+            assert_eq!(
+                Entry::step(clause, &clicked).control,
+                control,
+                "{name} in {clause}"
+            );
+        }
+    }
+
+    /// The cut that shortens a long instruction never makes a longer number look like a
+    /// control's whole name.
+    #[test]
+    fn a_name_is_judged_whole_on_the_full_wording_not_the_cut() {
+        let head = format!("{} click order 12", "a".repeat(FIELD_LIMIT - 1 - 15));
+        let clause = format!("{head}0 now");
+        let clicked = report(
+            StepOutcome::Completed(Verification::Verified),
+            Role::Other,
+            "12",
+            Operation::Invoke,
+            false,
+        );
+        assert_eq!(Entry::step(&clause, &clicked).control, "control");
+    }
+
+    /// Text from an app hides a typed value of three or more characters wherever it
+    /// stands, and a shorter one only as a whole word.
+    #[test]
+    fn typed_text_is_hidden_in_app_text_by_its_length() {
+        let mut typed = Typed::default();
+        typed.note(Some(&Operation::SetValue("4417".into())));
+        for (text, hidden) in [
+            ("Code4417", "Code[typed text hidden]"),
+            ("Code:4417", "Code:[typed text hidden]"),
+            ("4417.txt - Notepad", "[typed text hidden].txt - Notepad"),
+            ("Delete 4417-A", "Delete [typed text hidden]-A"),
+        ] {
+            assert_eq!(typed.hide(text), hidden, "{text}");
+        }
+        let mut short = Typed::default();
+        short.note(Some(&Operation::SetValue("e".into())));
+        short.note(Some(&Operation::SetValue("ab".into())));
+        for (text, hidden) in [
+            ("Save", "Save"),
+            ("e mail", "[typed text hidden] mail"),
+            ("ab.cd", "[typed text hidden].cd"),
+            ("Tab", "Tab"),
+        ] {
+            assert_eq!(short.hide(text), hidden, "{text}");
+        }
+    }
+
+    /// After a step that may have moved the focus, the keys around it are remembered
+    /// both joined and apart, across every such step.
+    #[test]
+    fn keys_around_a_step_that_may_have_moved_the_focus_are_remembered_joined_and_apart() {
+        let unsure = StepOutcome::ActionFailed(ActionError::Interrupted);
+        let mut typed = Typed::default();
+        typed.note_key("4");
+        typed.note_outcome(&unsure, Some(&Operation::Invoke));
+        typed.note_key("1");
+        typed.note_outcome(&unsure, None);
+        typed.note_key("7");
+        for text in [
+            "Submit 4",
+            "Submit 41",
+            "Submit 417",
+            "Submit 17",
+            "Submit 7",
+        ] {
+            assert_eq!(typed.hide(text), "Submit [typed text hidden]", "{text}");
+        }
+        typed.note_outcome(&StepOutcome::Completed(Verification::Verified), None);
+        typed.note_key("8");
+        assert_eq!(typed.hide("Submit 78"), "Submit 78");
+    }
+
+    /// A shifted key's character depends on the layout, so it matches any character.
+    #[test]
+    fn a_shifted_key_in_a_typed_run_matches_whatever_it_typed() {
+        let mut typed = Typed::default();
+        for keys in ["4", "4", "Shift+1", "7"] {
+            typed.note_key(keys);
+        }
+        assert_eq!(typed.hide("Submit 44!7"), "Submit [typed text hidden]");
+
+        let mut altgr = Typed::default();
+        for keys in ["4", "4", "Ctrl+Alt+Q", "7"] {
+            altgr.note_key(keys);
+        }
+        assert_eq!(altgr.hide("Submit 44@7"), "Submit [typed text hidden]");
+
+        let mut unknown = Typed::default();
+        for keys in ["Shift+1", "Enter", "Shift+1", "Shift+Minus", "Shift+1"] {
+            unknown.note_key(keys);
+        }
+        assert_eq!(unknown.hide("Save draft"), "Save draft");
+    }
+
+    /// A typed U+FFFD is a character like any other, never a key of unknown character.
+    #[test]
+    fn a_typed_replacement_character_is_hidden_as_itself() {
+        let typed_text = Operation::SetValue("\u{FFFD}".into());
+        let mut typed = Typed::default();
+        typed.note(Some(&typed_text));
+        assert_eq!(typed.hide("Submit \u{FFFD}"), "Submit [typed text hidden]");
+        assert_eq!(typed.hide("Submit 7"), "Submit 7");
+        assert_eq!(
+            instruction_text("type \u{FFFD} into Search box", Some(&typed_text)),
+            "type [typed text hidden] into Search box"
+        );
+    }
+
+    /// A replayed open names its app or path without the text the replay typed before.
+    #[test]
+    fn a_replayed_open_logs_its_path_without_the_typed_text() {
+        let mut typed = Typed::default();
+        typed.note(Some(&Operation::SetValue("4417".into())));
+        let open = DesktopOperation::Open(howlpc::skills::task::AppRef::Path(
+            "C:\\Clients\\4417\\viewer.exe".into(),
+        ));
+        let entry = Entry::replay(
+            "t",
+            &ReplayEvent::Desktop {
+                step: 1,
+                operation: &open,
+                approved: true,
+                verification: Some(Verification::Verified),
+                sent: true,
+            },
+            &mut typed,
+        );
+        assert_eq!(
+            entry.action,
+            "open C:\\Clients\\[typed text hidden]\\viewer.exe"
+        );
+    }
+
+    /// The typed record after a replay pressed each of `keys`: its verification, `None`
+    /// when it could not act, and whether any of it may have been sent.
+    fn replayed_keys(keys: &[(&str, Option<Verification>, bool)]) -> Typed {
+        let window = howlpc::skills::task::WindowView {
+            title: "Form".into(),
+            class: String::new(),
+            process: "notepad.exe".into(),
+        };
+        let mut typed = Typed::default();
+        for (key, verification, sent) in keys {
+            let press = DesktopOperation::Press {
+                window: window.clone(),
+                chord: (*key).into(),
+            };
+            Entry::replay(
+                "t",
+                &ReplayEvent::Desktop {
+                    step: 0,
+                    operation: &press,
+                    approved: false,
+                    verification: *verification,
+                    sent: *sent,
+                },
+                &mut typed,
+            );
+        }
+        typed
+    }
+
+    /// A replayed key press refused before it was sent never joins a run of keys.
+    #[test]
+    fn a_replayed_key_that_could_not_be_pressed_is_not_remembered_as_typed() {
+        let done = Some(Verification::Verified);
+        let typed = replayed_keys(&[
+            ("4", done, true),
+            ("8", None, false),
+            ("1", done, true),
+            ("7", done, true),
+        ]);
+        assert_eq!(typed.hide("Submit 417"), "Submit [typed text hidden]");
+    }
+
+    /// A replayed key press that failed after Windows took some of it may have typed,
+    /// so it still joins the run of keys.
+    #[test]
+    fn a_replayed_key_that_failed_after_it_was_sent_is_remembered_as_typed() {
+        let done = Some(Verification::Verified);
+        let typed = replayed_keys(&[("4", done, true), ("1", done, true), ("8", None, true)]);
+        assert_eq!(typed.hide("Submit 418"), "Submit [typed text hidden]");
+    }
+
+    /// A replay step skipped in preview typed nothing, so it never splits a run of keys.
+    #[test]
+    fn a_replay_step_skipped_in_preview_is_not_remembered_as_typed() {
+        let window = howlpc::skills::task::WindowView {
+            title: "Form".into(),
+            class: String::new(),
+            process: "notepad.exe".into(),
+        };
+        let mut typed = Typed::default();
+        let press = |key: &str, typed: &mut Typed| {
+            let press = DesktopOperation::Press {
+                window: window.clone(),
+                chord: key.into(),
+            };
+            Entry::replay(
+                "t",
+                &ReplayEvent::Desktop {
+                    step: 0,
+                    operation: &press,
+                    approved: false,
+                    verification: Some(Verification::Verified),
+                    sent: true,
+                },
+                typed,
+            );
+        };
+        press("4", &mut typed);
+        let skipped = report(
+            StepOutcome::Skipped,
+            Role::Edit,
+            "Code",
+            Operation::SetValue("8".into()),
+            false,
+        );
+        Entry::replay(
+            "t",
+            &ReplayEvent::Acted {
+                step: 1,
+                report: &skipped,
+            },
+            &mut typed,
+        );
+        press("1", &mut typed);
+        press("7", &mut typed);
+        assert_eq!(typed.hide("Submit 417"), "Submit [typed text hidden]");
+    }
+
     #[test]
     fn labels_stay_readable_and_lose_only_the_typed_value() {
         let click = Some(&Operation::Invoke);
         let said = "choose Save as from the File menu";
-        assert_eq!(control_text("Save", Role::Button, click, said), "Save");
-        assert_eq!(control_text("Bold", Role::Checkbox, click, said), "Bold");
-        assert_eq!(control_text("File", Role::Other, click, said), "File");
-        assert_eq!(control_text("Subject", Role::Edit, click, said), "edit box");
         assert_eq!(
-            control_text("Page", Role::Document, click, said),
+            control_text("Save", Role::Button, click, &Typed::default(), said),
+            "Save"
+        );
+        assert_eq!(
+            control_text("Bold", Role::Checkbox, click, &Typed::default(), said),
+            "Bold"
+        );
+        assert_eq!(
+            control_text("File", Role::Other, click, &Typed::default(), said),
+            "File"
+        );
+        assert_eq!(
+            control_text("Subject", Role::Edit, click, &Typed::default(), said),
+            "edit box"
+        );
+        assert_eq!(
+            control_text("Page", Role::Document, click, &Typed::default(), said),
             "document"
         );
         let typed = Operation::SetValue("4417".into());
         assert_eq!(
-            control_text("Code 4417", Role::Button, Some(&typed), said),
+            control_text(
+                "Code 4417",
+                Role::Button,
+                Some(&typed),
+                &Typed::default(),
+                said
+            ),
             "Code [typed text hidden]"
         );
         let detail = ConfirmationDetail {
@@ -1111,6 +1665,7 @@ mod tests {
             remaining: String::new(),
             clarification: None,
             gesture: None,
+            typed: Typed::default(),
         };
         assert_eq!(
             Entry::answer(&detail, Answer::Declined, 30).control,
@@ -1130,6 +1685,7 @@ mod tests {
             remaining: String::new(),
             clarification: None,
             gesture: None,
+            typed: Typed::default(),
         };
         let entry = Entry::answer(&detail, Answer::Stopped, 30);
         assert_eq!(entry.approval, STOPPED_ANSWER);
@@ -1390,11 +1946,14 @@ mod tests {
 
         const TASK: &str = "weekly note";
         const SECRET: &str = "meet me at 5, code 4417";
-        const CONTROLS: [(Role, &str); 3] = [
+        const CONTROLS: [(Role, &str); 4] = [
             (Role::Edit, "Text editor"),
             (Role::Button, "Save"),
             (Role::Button, "Delete draft"),
+            (Role::Button, ECHO),
         ];
+        /// A risky button whose label repeats the text the replay types.
+        const ECHO: &str = "Delete meet me at 5, code 4417";
 
         /// The opened window's controls; every action shows its effect at once.
         #[derive(Default)]
@@ -1471,6 +2030,7 @@ mod tests {
             answer: Answer,
             stop_at: Option<&'a str>,
             stopped: Cell<bool>,
+            typed: Typed,
             /// The person picks Skip when this control is shown in preview.
             skip_at: Option<&'a str>,
         }
@@ -1503,13 +2063,14 @@ mod tests {
             fn ask(&mut self, request: &Confirmation) -> bool {
                 if self
                     .stop_at
-                    .is_some_and(|name| request.description.contains(name))
+                    .is_some_and(|name| request.description.to_string().contains(name))
                 {
                     self.stopped.set(true);
                 }
                 let question = SavedStepQuestion {
                     task: TASK.into(),
                     request: request.clone(),
+                    typed: self.typed.clone(),
                     reply: mpsc::channel().0,
                 };
                 self.log.record(question.entry(self.answer, 30));
@@ -1517,7 +2078,8 @@ mod tests {
             }
 
             fn record(&mut self, event: ReplayEvent<'_>) {
-                self.log.record(Entry::replay(TASK, &event));
+                self.log
+                    .record(Entry::replay(TASK, &event, &mut self.typed));
             }
         }
 
@@ -1584,6 +2146,7 @@ mod tests {
                 answer: Answer::Declined,
                 stop_at: None,
                 stopped: Cell::new(false),
+                typed: Typed::default(),
                 skip_at: None,
             };
             run(&mut desk, &mut person);
@@ -1616,6 +2179,88 @@ mod tests {
                     "instruction: replay \"weekly note\" | control: - | action: - | result: completed | approval: -",
                 ]
             );
+        }
+
+        #[test]
+        fn a_later_button_that_repeats_the_typed_text_is_logged_without_it() {
+            let lines = replay_logged("replay-echo", &task(ECHO), Answer::Approved, None);
+            assert!(
+                lines[3].contains("step 3: press button \"Delete [typed text hidden]\""),
+                "{lines:#?}"
+            );
+            assert!(
+                lines[4].contains("step 3 | control: Delete [typed text hidden] | action: click"),
+                "{lines:#?}"
+            );
+        }
+
+        /// Text a replay types key by key is remembered like typed text.
+        #[test]
+        fn a_replay_hides_text_it_pressed_key_by_key_in_a_later_label() {
+            let mut typed = Typed::default();
+            let window = howlpc::skills::task::WindowView {
+                title: "Form".into(),
+                class: String::new(),
+                process: "notepad.exe".into(),
+            };
+            for (step, key) in ["4", "1", "7"].into_iter().enumerate() {
+                let press = DesktopOperation::Press {
+                    window: window.clone(),
+                    chord: key.into(),
+                };
+                Entry::replay(
+                    TASK,
+                    &ReplayEvent::Desktop {
+                        step,
+                        operation: &press,
+                        approved: false,
+                        verification: Some(Verification::Verified),
+                        sent: true,
+                    },
+                    &mut typed,
+                );
+            }
+            let clicked = super::report(
+                StepOutcome::Completed(Verification::Verified),
+                Role::Button,
+                "Submit 417",
+                Operation::Invoke,
+                false,
+            );
+            let entry = Entry::replay(
+                TASK,
+                &ReplayEvent::Acted {
+                    step: 3,
+                    report: &clicked,
+                },
+                &mut typed,
+            );
+            assert_eq!(entry.control, "Submit [typed text hidden]");
+        }
+
+        /// A replayed character key is logged as one, never by the character it types.
+        #[test]
+        fn a_replayed_character_key_is_logged_without_the_key() {
+            let press = DesktopOperation::Press {
+                window: howlpc::skills::task::WindowView {
+                    title: "Form".into(),
+                    class: String::new(),
+                    process: "notepad.exe".into(),
+                },
+                chord: "7".into(),
+            };
+            let entry = Entry::replay(
+                TASK,
+                &ReplayEvent::Desktop {
+                    step: 0,
+                    operation: &press,
+                    approved: false,
+                    verification: Some(Verification::Verified),
+                    sent: true,
+                },
+                &mut Typed::default(),
+            );
+            assert_eq!(entry.action, "press 1 character key (key not logged)");
         }
 
         #[test]
@@ -1743,7 +2388,9 @@ mod tests {
                     operation: &wait,
                     approved: false,
                     verification: None,
+                    sent: false,
                 },
+                &mut Typed::default(),
             );
             assert_eq!(entry.action, "wait for the notepad window");
             let ended = ReplayOutcome::Stopped(howlpc::skills::replay::ReplayStop {
@@ -1751,7 +2398,8 @@ mod tests {
                 description: format!("type \"{filled}\" into field \"Name\""),
                 reason: StopReason::WindowNotFound(format!("\"{filled}\"")),
             });
-            let line = Entry::replay(TASK, &ReplayEvent::Ended(&ended)).line();
+            let line =
+                Entry::replay(TASK, &ReplayEvent::Ended(&ended), &mut Typed::default()).line();
             assert!(!line.contains("4417"), "{line}");
             assert!(
                 line.contains("failed at step 2: the window it needs is not open"),
@@ -1763,7 +2411,8 @@ mod tests {
                 description: "press Ctrl+S".into(),
                 reason: StopReason::Failed(format!("the window \"{filled} - Notepad\" closed")),
             });
-            let line = Entry::replay(TASK, &ReplayEvent::Ended(&closed)).line();
+            let line =
+                Entry::replay(TASK, &ReplayEvent::Ended(&closed), &mut Typed::default()).line();
             assert!(!line.contains("4417"), "{line}");
             assert!(
                 line.contains("failed at step 3: it could not be carried out"),
@@ -1775,7 +2424,8 @@ mod tests {
                 description: "press button \"Install\"".into(),
                 reason: StopReason::Failed("Howl never runs administrator actions".into()),
             });
-            let line = Entry::replay(TASK, &ReplayEvent::Ended(&blocked)).line();
+            let line =
+                Entry::replay(TASK, &ReplayEvent::Ended(&blocked), &mut Typed::default()).line();
             assert!(
                 line.contains("failed at step 1: Howl never runs administrator actions"),
                 "{line}"
@@ -1792,7 +2442,8 @@ mod tests {
                     description: "press button \"Save\"".into(),
                     reason: StopReason::Failed(reason.into()),
                 });
-                let line = Entry::replay(TASK, &ReplayEvent::Ended(&failed)).line();
+                let line =
+                    Entry::replay(TASK, &ReplayEvent::Ended(&failed), &mut Typed::default()).line();
                 assert!(
                     line.contains(&format!("failed at step 1: {reason} |")),
                     "{line}"
@@ -1809,6 +2460,7 @@ mod tests {
                     step: 0,
                     task_step: &check,
                 },
+                &mut Typed::default(),
             )
             .line();
             assert!(!line.contains("4417"), "{line}");

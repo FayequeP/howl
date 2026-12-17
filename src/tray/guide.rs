@@ -2,7 +2,10 @@
 //! It reads the window and never acts on it. Only "open it", after an answer that
 //! outlined a menu, opens that same menu, through the normal instruction loop.
 
-use crate::shell::{PendingClarification, StepResult};
+use crate::{
+    activity_log::Typed,
+    shell::{PendingClarification, StepResult},
+};
 use howlpc::{
     commands::guide::{self, GuideRequest, Located},
     core::contract::{Scope, StepOutcome},
@@ -273,6 +276,7 @@ fn follow_up(
         spoken,
         remaining: String::new(),
         guide: Some(Box::new(guide)),
+        typed: Typed::default(),
     })
 }
 
@@ -313,7 +317,7 @@ fn pointed(answer: Guided, control: Element, tour: Option<Tour>) -> Guided {
 mod tests {
     use super::{Tour, TourStep};
     use crate::{
-        activity_log::Entry,
+        activity_log::{Entry, Typed},
         push_to_talk::{Event, Status},
         shell::{
             PendingClarification, Presenter, Preview, StepResult, execute_approved_in_window,
@@ -465,7 +469,7 @@ mod tests {
             Proceed::Act
         }
 
-        fn step_done(&mut self, clause: &str, report: &Report) {
+        fn step_done(&mut self, clause: &str, report: &Report, _typed: &Typed) {
             self.1.push((clause.to_string(), report.clone()));
         }
     }

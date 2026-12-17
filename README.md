@@ -263,7 +263,9 @@ command runs while the job works.
   job, and so do the Stop bar and Esc twice while a command of your own is
   running. A paused job keeps its place until you stop it.
 - Activity log lines for a job's steps start with "Howl Jr job" and its
-  number, never its goal, and hide typed text like every other line.
+  number, never its goal, and hide typed text like every other line, text an
+  earlier step typed included. The pause notification names its step the same
+  way.
 - A job asks the model chosen in **Models...** on its own. With the local
   model it starts a second copy, which needs the free memory for it; without
   that the job does not start and says why.

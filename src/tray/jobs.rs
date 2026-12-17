@@ -7,7 +7,7 @@
 //! log's masking are the planner's own, so a job asks what a foreground task asks.
 
 use crate::{
-    activity_log::{Answer, Entry},
+    activity_log::{Answer, Entry, Typed},
     planner::{self, Desk, DeskRefused, People, Question},
     shell::{self, Presenter, Preview},
 };
@@ -246,12 +246,15 @@ impl Presenter for JobPresenter<'_> {
         }
     }
 
-    fn step_done(&mut self, clause: &str, report: &Report) {
-        (self.log)(Entry::step(clause, report));
+    // The same shared masking as the tray's own presenter: a step never names text an
+    // earlier step typed.
+    fn step_done(&mut self, clause: &str, report: &Report, typed: &Typed) {
+        (self.log)(Entry::step_after(clause, report, typed));
     }
 
     fn step_done_naming(&mut self, clause: &str, report: &Report, control: &str) {
         (self.log)(Entry {
+            instruction: clause.to_owned(),
             control: control.to_owned(),
             ..Entry::step(clause, report)
         });

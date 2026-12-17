@@ -13,7 +13,10 @@ use super::{
         CONTROLS_UNREADABLE, Confirmation, DesktopOperation, ReplayHost, ReplayOutcome, SKIPPED,
         StopReason, replay_task,
     },
-    task::{AppRef, Place, Task, TaskStep, TitleMatch, WindowMatch, WindowView, parameter_key},
+    task::{
+        AppRef, Description, Place, Task, TaskStep, TitleMatch, WindowMatch, WindowView,
+        parameter_key,
+    },
 };
 use crate::{
     actions::{
@@ -489,12 +492,14 @@ pub enum ReplayEvent<'a> {
     },
     /// A window action ran for the zero-based `step`, including opening an app or
     /// switching to a window before a step. `verification` is `None` when the action
-    /// could not be carried out.
+    /// could not be carried out; `sent` is whether any of its input may still have
+    /// reached the window, as it always has when it was carried out.
     Desktop {
         step: usize,
         operation: &'a DesktopOperation,
         approved: bool,
         verification: Option<Verification>,
+        sent: bool,
     },
     /// The zero-based `step` finished without an action of its own: a check, or a switch
     /// to a window that was already in front.
@@ -541,6 +546,7 @@ pub fn fixed_reason(reason: &str) -> bool {
             ActionError::StaleTarget,
             ActionError::Unavailable,
             ActionError::NeedsForeground,
+            ActionError::Interrupted,
         ]
         .into_iter()
         .any(|error| action_failed(error) == reason)
@@ -558,6 +564,7 @@ pub fn fixed_reason(reason: &str) -> bool {
             DesktopError::FocusRefused,
             DesktopError::FocusLost,
             DesktopError::InputRejected,
+            DesktopError::InputBlocked,
             DesktopError::Unavailable,
         ]
         .iter()
@@ -964,9 +971,11 @@ impl ReplayHost for LoopHost<'_> {
         };
         self.scope = None;
         self.snapshot = None;
-        let result = self
-            .desktop
-            .execute(&action)
+        let result = self.desktop.execute(&action);
+        let sent = result
+            .as_ref()
+            .map_or_else(|error| !error.sent_nothing(), |_| true);
+        let result = result
             .map(|report| report.verification())
             .map_err(|error| error.to_string());
         self.logged = true;
@@ -975,6 +984,7 @@ impl ReplayHost for LoopHost<'_> {
             operation,
             approved,
             verification: result.as_ref().ok().copied(),
+            sent,
         });
         result
     }
@@ -1054,7 +1064,11 @@ impl Operator for ReplayOperator<'_> {
             Some(approved) if approved.impact == planned.impact => true,
             approved => {
                 let (step, description, value) = approved.map_or_else(
-                    || (0, format!("act on \"{}\"", planned.target.name), None),
+                    || {
+                        let description =
+                            Description::acting_on(planned.target.role, &planned.target.name);
+                        (0, description, None)
+                    },
                     |approved| (approved.step, approved.description, approved.value),
                 );
                 !self.ui.stopped()

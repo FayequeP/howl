@@ -265,8 +265,13 @@ impl Presenter for LivePresenter<'_> {
         self.guarded().about_to_act(preview)
     }
 
-    fn step_done(&mut self, clause: &str, report: &howlpc::core::contract::Report) {
-        self.guarded().step_done(clause, report);
+    fn step_done(
+        &mut self,
+        clause: &str,
+        report: &howlpc::core::contract::Report,
+        typed: &crate::activity_log::Typed,
+    ) {
+        self.guarded().step_done(clause, report, typed);
     }
 
     fn step_done_naming(

@@ -328,7 +328,7 @@ fn a_drag_that_moved_nothing_fails_and_is_never_done() {
     assert_eq!(person.asked, [("Report.txt".to_string(), Impact::Move)]);
     assert_eq!(
         report.outcome,
-        StepOutcome::ActionFailed(ActionError::Unavailable)
+        StepOutcome::ActionFailed(ActionError::Interrupted)
     );
 }
 

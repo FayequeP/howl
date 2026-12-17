@@ -323,9 +323,9 @@ fn every_step_that_needs_the_screen_pauses_the_job_and_names_the_step() {
             "ctrl+v",
         ),
         (
-            "a typing key, which the password guard would refuse",
+            "a typing key, which the password guard would refuse and the log masks",
             r#"{"act":1,"step":1,"do":"press","keys":"a"}"#,
-            "press a",
+            "press [typed text hidden]",
         ),
         (
             "Enter",
@@ -719,4 +719,32 @@ fn a_job_stopped_during_its_run_ends_as_stopped_by_you() {
         log.last().unwrap().contains("result: stopped by you |"),
         "{log:#?}"
     );
+}
+
+#[test]
+fn a_pause_after_typing_never_echoes_the_typed_text() {
+    // The job types a word that is also in the next control's name; the pause on that
+    // control must name it in the log's masked words, as the log itself does.
+    let run = run(
+        "pick a colour",
+        &[
+            r#"{"step":1,"goal":"A colour is picked"}"#,
+            r#"{"act":1,"step":1,"do":"type","control":1,"text":"Colour"}"#,
+            r#"{"act":2,"step":1,"do":"click","control":4}"#,
+            r#"{"done":"Picked."}"#,
+        ],
+        Answer::Approved,
+    );
+    assert_eq!(run.end.kind, EndKind::NeedsScreen, "{}", run.end.message);
+    assert!(
+        !run.end.message.contains("Colour"),
+        "the notice echoed typed text: {}",
+        run.end.message
+    );
+    for line in &run.log {
+        assert!(
+            !line.contains("Colour"),
+            "the log echoed typed text: {line}"
+        );
+    }
 }

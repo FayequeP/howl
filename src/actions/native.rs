@@ -105,7 +105,7 @@ impl NativeExecutor {
         &self,
         action: &Action,
         route: Route,
-        dispatch: impl FnOnce(&IUIAutomationElement, &Operation) -> windows::core::Result<bool>,
+        dispatch: impl FnOnce(&IUIAutomationElement, &Operation) -> Result<bool, ActionError>,
     ) -> Result<Receipt, ActionError> {
         let element = self
             .session
@@ -196,7 +196,7 @@ impl NativeExecutor {
                 self.foreground(&element, &action.operation, receipt.expected)?
             }
             Ok(false) => return Err(ActionError::NeedsForeground),
-            Err(error) => return Err(action_error(error)),
+            Err(error) => return Err(error),
         }
         Ok(receipt)
     }
@@ -226,6 +226,12 @@ fn is_notepad_save_dialog(dialog: HWND) -> bool {
     len > 0 && String::from_utf16_lossy(&class[..len as usize]).eq_ignore_ascii_case("Notepad")
 }
 
+/// A UI Automation call that acts, failed or timed out: the app may have acted on it
+/// before it answered.
+fn dispatch_failed(_: Error) -> ActionError {
+    ActionError::Interrupted
+}
+
 fn action_error(error: Error) -> ActionError {
     if error.code() == HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32) {
         ActionError::StaleTarget
@@ -252,72 +258,80 @@ fn pattern<T: Interface>(
     }
 }
 
-fn background(
-    element: &IUIAutomationElement,
-    operation: &Operation,
-) -> windows::core::Result<bool> {
+/// Act on `element` through its UI Automation pattern; `Ok(false)` when it has none. A
+/// failed check before the pattern's call sent nothing, as [`action_error`] says; a
+/// failed call is [`dispatch_failed`].
+fn background(element: &IUIAutomationElement, operation: &Operation) -> Result<bool, ActionError> {
     match operation {
         Operation::Explorer(_) => return Ok(false),
         Operation::Invoke => {
-            let Some(pattern) =
-                pattern::<IUIAutomationInvokePattern>(element, UIA_InvokePatternId)?
+            let Some(pattern) = pattern::<IUIAutomationInvokePattern>(element, UIA_InvokePatternId)
+                .map_err(action_error)?
             else {
                 return Ok(false);
             };
-            unsafe { pattern.Invoke()? };
+            unsafe { pattern.Invoke() }.map_err(dispatch_failed)?;
         }
         Operation::SetValue(text) => {
-            let Some(pattern) = pattern::<IUIAutomationValuePattern>(element, UIA_ValuePatternId)?
+            let Some(pattern) = pattern::<IUIAutomationValuePattern>(element, UIA_ValuePatternId)
+                .map_err(action_error)?
             else {
                 return Ok(false);
             };
-            unsafe { pattern.SetValue(&BSTR::from(text.as_str()))? };
+            unsafe { pattern.SetValue(&BSTR::from(text.as_str())) }.map_err(dispatch_failed)?;
         }
         Operation::Append(text) | Operation::AppendSpoken(text) => {
-            let control = unsafe { element.CurrentControlType()? };
+            let control = unsafe { element.CurrentControlType() }.map_err(action_error)?;
             if (control != UIA_EditControlTypeId && control != UIA_DocumentControlTypeId)
-                || unsafe { element.CurrentIsPassword()? }.as_bool()
+                || unsafe { element.CurrentIsPassword() }
+                    .map_err(action_error)?
+                    .as_bool()
             {
                 return Ok(false);
             }
-            let Some(pattern) = pattern::<IUIAutomationValuePattern>(element, UIA_ValuePatternId)?
+            let Some(pattern) = pattern::<IUIAutomationValuePattern>(element, UIA_ValuePatternId)
+                .map_err(action_error)?
             else {
                 return Ok(false);
             };
-            unsafe {
-                if pattern.CurrentIsReadOnly()?.as_bool() {
-                    return Ok(false);
-                }
-                let mut value = pattern.CurrentValue()?.to_string();
-                if matches!(operation, Operation::AppendSpoken(_))
-                    && value.ends_with(can_space_after)
-                    && spoken_append_needs_separator(text)
-                {
-                    value.push(' ');
-                }
-                value.push_str(text);
-                pattern.SetValue(&BSTR::from(value.as_str()))?;
+            if unsafe { pattern.CurrentIsReadOnly() }
+                .map_err(action_error)?
+                .as_bool()
+            {
+                return Ok(false);
             }
+            let mut value = unsafe { pattern.CurrentValue() }
+                .map_err(action_error)?
+                .to_string();
+            if matches!(operation, Operation::AppendSpoken(_))
+                && value.ends_with(can_space_after)
+                && spoken_append_needs_separator(text)
+            {
+                value.push(' ');
+            }
+            value.push_str(text);
+            unsafe { pattern.SetValue(&BSTR::from(value.as_str())) }.map_err(dispatch_failed)?;
         }
         Operation::Toggle => {
-            let Some(pattern) =
-                pattern::<IUIAutomationTogglePattern>(element, UIA_TogglePatternId)?
+            let Some(pattern) = pattern::<IUIAutomationTogglePattern>(element, UIA_TogglePatternId)
+                .map_err(action_error)?
             else {
                 return Ok(false);
             };
-            unsafe { pattern.Toggle()? };
+            unsafe { pattern.Toggle() }.map_err(dispatch_failed)?;
         }
         Operation::Select => {
             let Some(pattern) =
-                pattern::<IUIAutomationSelectionItemPattern>(element, UIA_SelectionItemPatternId)?
+                pattern::<IUIAutomationSelectionItemPattern>(element, UIA_SelectionItemPatternId)
+                    .map_err(action_error)?
             else {
                 return Ok(false);
             };
-            unsafe { pattern.Select()? };
+            unsafe { pattern.Select() }.map_err(dispatch_failed)?;
         }
         Operation::Scroll { lines } => {
-            let Some(pattern) =
-                pattern::<IUIAutomationScrollPattern>(element, UIA_ScrollPatternId)?
+            let Some(pattern) = pattern::<IUIAutomationScrollPattern>(element, UIA_ScrollPatternId)
+                .map_err(action_error)?
             else {
                 return Ok(false);
             };
@@ -327,7 +341,8 @@ fn background(
                 ScrollAmount_SmallDecrement
             };
             for _ in 0..lines.unsigned_abs() {
-                unsafe { pattern.Scroll(ScrollAmount_NoAmount, amount)? };
+                unsafe { pattern.Scroll(ScrollAmount_NoAmount, amount) }
+                    .map_err(dispatch_failed)?;
             }
         }
     }
@@ -553,10 +568,7 @@ impl ForegroundLease {
                     .is_ok();
         }
         session.stop_watching_input();
-        if sent as usize != inputs.len() {
-            return Err(ActionError::Unavailable);
-        }
-        Ok(())
+        ActionError::from_sent(sent as usize, inputs.len())
     }
 }
 

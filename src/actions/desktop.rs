@@ -886,10 +886,36 @@ pub enum DesktopError {
     FocusLost,
     /// Windows accepted only part of the input; any held modifiers were released.
     InputRejected,
+    /// Windows took none of the input, or only modifier keys, so no key was pressed.
+    /// Any held modifiers were released.
+    InputBlocked,
     /// The chord would type or paste into the focused control, which is a password field
     /// or could not be shown not to be one. Nothing was sent.
     PasswordField(PasswordRefused),
     Unavailable,
+}
+
+impl DesktopError {
+    /// How sending a chord's `strokes` ended when Windows accepted the first `accepted`
+    /// of them. Its key was pressed only once its key-down, the last stroke down, was.
+    pub fn from_sent(accepted: usize, strokes: &[KeyStroke]) -> Result<(), DesktopError> {
+        let key_down = strokes.iter().filter(|stroke| !stroke.up).count();
+        match accepted {
+            _ if accepted >= strokes.len() => Ok(()),
+            _ if accepted < key_down => Err(DesktopError::InputBlocked),
+            _ => Err(DesktopError::InputRejected),
+        }
+    }
+
+    /// Whether the action was refused before any input reached Windows or any program
+    /// was started. When it failed later, such as with input Windows took only part of,
+    /// some of it may have arrived.
+    pub fn sent_nothing(&self) -> bool {
+        !matches!(
+            self,
+            DesktopError::InputRejected | DesktopError::LaunchFailed(_)
+        )
+    }
 }
 
 impl fmt::Display for DesktopError {
