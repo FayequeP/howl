@@ -4,11 +4,15 @@ use super::{
         Approval, Approver, Boundaries, Clock, Evidence, Execution, Executor, Inbox, ModelError,
         Observer, Snapshot,
     },
-    grammar::Blocked,
+    grammar::{ACTS_PER_REPLY, Blocked},
     prompt::{self, TurnInput},
     queue::{ActState, Next, StepQueue, StepState},
     reply::{LineError, Record, ReplyParser},
     safety::{self, ApprovalRequest},
+};
+use crate::{
+    commands,
+    uia::contract::{Element, ElementRef, Role, Snapshot as Screen, TreeQuality},
 };
 use std::{collections::HashMap, fmt, time::Duration};
 
@@ -298,6 +302,7 @@ impl Task {
             let mut end = None;
             let mut error: Option<LineError> = None;
             let mut corrected = false;
+            let mut acts = 0;
             'reading: loop {
                 while let Some(item) = parser.next_record() {
                     let parsed = match item {
@@ -317,6 +322,18 @@ impl Task {
                             break 'reading;
                         }
                         record => {
+                            if matches!(record, Record::Act(_)) {
+                                acts += 1;
+                                if acts > ACTS_PER_REPLY {
+                                    error = Some(LineError {
+                                        line: parsed.line,
+                                        problem: format!(
+                                            "a reply holds at most {ACTS_PER_REPLY} actions; the next reply goes on from here"
+                                        ),
+                                    });
+                                    break 'reading;
+                                }
+                            }
                             let new_step = matches!(record, Record::Step { id, .. } if self.queue.step(id).is_none());
                             if new_step && self.new_steps >= self.limits.max_steps {
                                 return Outcome::Stuck(Stuck::StepLimit(self.limits.max_steps));
@@ -442,7 +459,7 @@ impl Task {
     }
 
     fn play(&mut self, act: ActId, hands: &mut Hands<'_>) -> Result<(), Interrupt> {
-        let action = self
+        let mut action = self
             .queue
             .act(act)
             .expect("queued act exists")
@@ -450,6 +467,18 @@ impl Task {
             .clone();
         self.queue.seal_before(action.step);
         let mut before = hands.observer.snapshot();
+        if let Some(name) = &action.name {
+            match named(&action.op, name, &before) {
+                Ok(control) => {
+                    action.op.aim(control);
+                    self.queue.aim(act, control);
+                }
+                Err(problem) => {
+                    self.queue.record(act, ActState::Failed(problem));
+                    return Ok(());
+                }
+            }
+        }
         if let Some(problem) = unusable_target(&action.op.controls(), &before) {
             self.queue.record(act, ActState::Failed(problem));
             return Ok(());
@@ -530,6 +559,47 @@ impl Task {
         let goal = live.get(index).map(|s| s.goal.clone()).unwrap_or_default();
         let steps = (!self.writing).then_some(live.len());
         (index + 1, steps, goal)
+    }
+}
+
+/// The one control on `table` that `name` names for `op`, found as the command grammar
+/// finds a control the user names: among the roles its click, toggle or typing works
+/// on, by exact name, ignoring case, spacing, access keys and a trailing ellipsis.
+fn named(op: &Op, name: &str, table: &Snapshot) -> Result<ControlId, String> {
+    let roles: &[Role] = match op {
+        Op::Type { .. } => &[Role::Edit, Role::Document],
+        Op::Toggle { .. } => &[Role::Checkbox],
+        _ => &[Role::Button, Role::Other],
+    };
+    let screen = Screen {
+        version: table.version,
+        quality: TreeQuality::Usable,
+        elements: table
+            .controls
+            .iter()
+            .map(|row| Element {
+                reference: ElementRef {
+                    snapshot: table.version,
+                    id: row.id.into(),
+                },
+                role: match row.role.as_str() {
+                    "button" => Role::Button,
+                    "edit" => Role::Edit,
+                    "checkbox" => Role::Checkbox,
+                    "document" => Role::Document,
+                    _ => Role::Other,
+                },
+                name: row.name.clone(),
+            })
+            .collect(),
+    };
+    match commands::find_named(&screen, name, roles) {
+        Ok(element) => Ok(element.reference.id as ControlId),
+        Err(found) if found.is_empty() => Err(format!("no control named {name:?} is on screen")),
+        Err(found) => Err(format!(
+            "{} controls are named {name:?}; use the id of the one you mean",
+            found.len()
+        )),
     }
 }
 

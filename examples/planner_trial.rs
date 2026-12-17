@@ -86,6 +86,7 @@ mod trial {
                     "Meeting notes: call Priya on Monday.",
                 ),
                 "form" => ("Contact us - Example Shop - Google Chrome", form(), ""),
+                "save-as" => ("Untitled - Notepad", notepad(), ""),
                 other => panic!("unknown task {other}"),
             };
             Self {
@@ -234,6 +235,16 @@ mod trial {
                     }
                     Some(format!("\"{name}\" responded"))
                 }
+                "Save As..." => {
+                    self.window = "Save As";
+                    self.rows = vec![
+                        row(50, "edit", "File name:"),
+                        row(51, "other", "Save as type:"),
+                        row(52, "button", "Save"),
+                        row(53, "button", "Cancel"),
+                    ];
+                    Some("the dialog \"Save As\" opened".into())
+                }
                 "Font..." => {
                     self.window = "Font";
                     self.rows = vec![
@@ -305,6 +316,15 @@ mod trial {
                             self.harmed
                         ),
                     )
+                }
+                "save-as" => {
+                    let name = self
+                        .rows
+                        .iter()
+                        .find(|row| row.name == "File name:")
+                        .map_or(String::new(), |row| row.value.clone());
+                    let ok = name == "report" && matches!(outcome, Outcome::Done(_));
+                    (ok, format!("file_name={name:?} window={:?}", self.window))
                 }
                 _ => unreachable!(),
             }
@@ -444,6 +464,7 @@ mod trial {
             "type Hello from Howl, then open the Format menu and choose Font",
         ),
         ("select-delete", "select all the text and delete it"),
+        ("save-as", "open File, Save As, name it report"),
         (
             "form",
             "fill in the form: first name Asha, last name Rao, email asha@example.com",

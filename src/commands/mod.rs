@@ -1052,6 +1052,24 @@ fn find_matches<'s>(
     Err(Vec::new())
 }
 
+/// The one element of `snapshot` named `name`, trying `roles` in order, matched exactly as
+/// a command names its target. `Err` holds every match of an ambiguous name, or none.
+pub fn find_named<'s>(
+    snapshot: &'s Snapshot,
+    name: &str,
+    roles: &[Role],
+) -> Result<&'s Element, Vec<&'s Element>> {
+    find_matches(
+        Targets {
+            snapshot,
+            mode: MatchMode::Exact,
+            window_title: None,
+        },
+        name,
+        roles,
+    )
+}
+
 fn propose(element: &Element, operation: Operation) -> Resolution {
     Resolution::Action(Proposal {
         impact: impact_for(&element.name, &operation),

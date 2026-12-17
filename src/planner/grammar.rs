@@ -16,14 +16,15 @@ nl      ::= "\n"
 step    ::= "{\"step\":" id ",\"goal\":" text "}"
 act     ::= "{\"act\":" id ",\"step\":" id ",\"do\":" op confirm? "}"
 op      ::= click | type | toggle | select | press | scroll | open | drag
-click   ::= "\"click\",\"control\":" control
-type    ::= "\"type\",\"control\":" control ",\"text\":" text
-toggle  ::= "\"toggle\",\"control\":" control
+click   ::= "\"click\"," target
+type    ::= "\"type\"," target ",\"text\":" text
+toggle  ::= "\"toggle\"," target
 select  ::= "\"select\",\"control\":" control ",\"option\":" name
 press   ::= "\"press\"" (",\"control\":" control)? ",\"keys\":" keys
 scroll  ::= "\"scroll\",\"control\":" control ",\"lines\":" lines
 open    ::= "\"open\",\"app\":" name
 drag    ::= "\"drag\",\"control\":" control ",\"onto\":" control
+target  ::= "\"control\":" control | "\"name\":" name
 confirm ::= ",\"confirm\":" text
 cancel  ::= "{\"cancel\":" id "}"
 ask     ::= "{\"ask\":" text "}"
@@ -64,8 +65,8 @@ const KEPT: &[&str] = &[
     "blank", "char",
 ];
 
-/// Steps one reply may add, at most.
-pub const STEPS_PER_REPLY: u32 = 8;
+/// Actions one reply may hold, at most. The grammar gives each step one action.
+pub const ACTS_PER_REPLY: u32 = 8;
 
 /// Where one turn's reply starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,10 +95,11 @@ pub enum Blocked {
 ///
 /// - Step and act ids are the next ones, in order, so none is reused or skipped.
 /// - Each step has one action, right after its step line.
-/// - Only typing may be followed by another step. A click, toggle, select, key press,
-///   scroll or app opening can change the screen, so it ends the reply and the next
-///   turn shows the new controls. At most [`STEPS_PER_REPLY`] steps fit in a reply, so
-///   a model that repeats itself stops and sees the screen.
+/// - Actions on this turn's screen name their control by id. A click, toggle, select,
+///   key press, scroll, drag or app opening can change the screen, so the actions after
+///   it may also name a click, typing or toggle's control by its visible name, which
+///   Howl finds when the action plays. At most [`ACTS_PER_REPLY`] steps fit in a reply,
+///   so a model that repeats itself stops and sees the screen.
 /// - When a step holds the plan, the reply starts by retrying that step with one
 ///   action, cancelling it, or asking. A step left with no action, such as after its
 ///   action line was rejected, can get that action line directly.
@@ -119,7 +121,7 @@ pub fn for_turn(snapshot: &Snapshot, turn: Turn) -> String {
                 "p",
                 next_step,
                 next_act,
-                STEPS_PER_REPLY,
+                ACTS_PER_REPLY,
                 typing,
             );
         }
@@ -133,7 +135,16 @@ pub fn for_turn(snapshot: &Snapshot, turn: Turn) -> String {
             } else {
                 "move"
             };
-            let mut retry = pair(step, next_act, Some("q0"), typing, moves);
+            let mut retry = pair(
+                step,
+                next_act,
+                Then {
+                    typed: Some("q0"),
+                    moved: Some("qn0"),
+                },
+                typing.then_some("type"),
+                moves,
+            );
             if matches!(blocked, Some(Blocked::Empty(_))) {
                 retry = retry.replacen(" nl ", " nl)? ", 1);
                 retry.insert(0, '(');
@@ -144,7 +155,7 @@ pub fn for_turn(snapshot: &Snapshot, turn: Turn) -> String {
                 "p",
                 next_step,
                 next_act,
-                STEPS_PER_REPLY,
+                ACTS_PER_REPLY,
                 typing,
             );
             chain(
@@ -152,13 +163,17 @@ pub fn for_turn(snapshot: &Snapshot, turn: Turn) -> String {
                 "q",
                 next_step,
                 next_act + 1,
-                STEPS_PER_REPLY - 1,
+                ACTS_PER_REPLY - 1,
                 typing,
             );
         }
     }
     grammar.push_str("end ::= ask | done\n");
     let _ = writeln!(grammar, "move ::= {}", ops.moves.join(" | "));
+    grammar.push_str(NAMED);
+    if typing {
+        grammar.push_str("typed ::= type | ntype\n");
+    }
     if blocked.is_some() && retry_without_keys {
         let unkeyed: Vec<_> = ops
             .moves
@@ -189,7 +204,14 @@ struct Ops {
     rules: String,
 }
 
-const REPLACED: &[&str] = &["type", "toggle", "select", "press"];
+const REPLACED: &[&str] = &["click", "type", "toggle", "select", "press"];
+
+/// Actions that name their control, for a screen an earlier action of the reply opens.
+const NAMED: &str = r#"later ::= move | nclick | ntoggle
+nclick ::= "\"click\",\"name\":" name
+ntype ::= "\"type\",\"name\":" name ",\"text\":" text
+ntoggle ::= "\"toggle\",\"name\":" name
+"#;
 
 impl Ops {
     fn of(snapshot: &Snapshot) -> Self {
@@ -225,6 +247,8 @@ impl Ops {
         let mut moves = Vec::new();
         if !snapshot.controls.is_empty() {
             moves.push("click");
+            rules.push_str(r#"click ::= "\"click\",\"control\":" control"#);
+            rules.push('\n');
         }
         if !fields.is_empty() {
             let _ = writeln!(
@@ -271,33 +295,69 @@ impl Ops {
     }
 }
 
-/// Rules `{prefix}0` to `{prefix}{count - 1}`: step `step + k` with act `act + k`, each
-/// followed by the next only after typing.
+/// Rules `{prefix}0` to `{prefix}{count - 1}` for steps on this turn's screen and
+/// `{prefix}n0` to `{prefix}n{count - 1}` for steps after one that can change it: step
+/// `step + k` with act `act + k`. Typing keeps the screen the next step is on; any
+/// other action leads to a step that may name its control.
 fn chain(grammar: &mut String, prefix: &str, step: StepId, act: ActId, count: u32, typing: bool) {
     for k in 0..count {
-        let next = (k + 1 < count).then(|| format!("{prefix}{}", k + 1));
+        let next = |family: &str| (k + 1 < count).then(|| format!("{prefix}{family}{}", k + 1));
+        let (here, later) = (next(""), next("n"));
         let _ = writeln!(
             grammar,
             "{prefix}{k} ::= {}",
-            pair(step + k, act + k, next.as_deref(), typing, "move")
+            pair(
+                step + k,
+                act + k,
+                Then {
+                    typed: here.as_deref(),
+                    moved: later.as_deref(),
+                },
+                typing.then_some("type"),
+                "move"
+            )
+        );
+        let _ = writeln!(
+            grammar,
+            "{prefix}n{k} ::= {}",
+            pair(
+                step + k,
+                act + k,
+                Then {
+                    typed: later.as_deref(),
+                    moved: later.as_deref(),
+                },
+                Some(if typing { "typed" } else { "ntype" }),
+                "later"
+            )
         );
     }
 }
 
-/// A step line and its one action. Typing may go on to `next` or end the reply with
-/// `end`; any other action, one of the rule `moves`, ends the reply.
-fn pair(step: StepId, act: ActId, next: Option<&str>, typing: bool, moves: &str) -> String {
-    let after_typing = match next {
+/// The rule a reply may go on with after a step's action: after typing, or after one of
+/// the actions that can change the screen. `None` when the reply is full.
+struct Then<'a> {
+    typed: Option<&'a str>,
+    moved: Option<&'a str>,
+}
+
+/// A step line and its one action: typing by the rule `typed`, which may also end the
+/// reply with `end`, or one of the rule `moves`.
+fn pair(step: StepId, act: ActId, then: Then<'_>, typed: Option<&str>, moves: &str) -> String {
+    let after_typing = match then.typed {
         Some(next) => format!("(nl {next} | nl end)?"),
         None => "(nl end)?".to_owned(),
     };
-    let typed = if typing {
-        format!(r#"type confirm? "}}" {after_typing} | "#)
-    } else {
-        String::new()
+    let typed = match typed {
+        Some(rule) => format!(r#"{rule} confirm? "}}" {after_typing} | "#),
+        None => String::new(),
+    };
+    let after_move = match then.moved {
+        Some(next) => format!(" (nl {next})?"),
+        None => String::new(),
     };
     format!(
-        r#""{{\"step\":{step},\"goal\":" text "}}" nl "{{\"act\":{act},\"step\":{step},\"do\":" ({typed}{moves} confirm? "}}")"#
+        r#""{{\"step\":{step},\"goal\":" text "}}" nl "{{\"act\":{act},\"step\":{step},\"do\":" ({typed}{moves} confirm? "}}"{after_move})"#
     )
 }
 
@@ -369,7 +429,12 @@ mod tests {
                 retry_without_keys: false,
             },
         );
-        assert!(!grammar.contains("type"));
+        assert!(!grammar.lines().any(|line| line.starts_with("type ::=")));
+        assert!(
+            !grammar
+                .lines()
+                .any(|line| line.starts_with("p0 ") && line.contains("type"))
+        );
         assert!(
             grammar.contains("move ::= click | toggle | press | scroll | open\n"),
             "a drag needs two controls"
@@ -461,6 +526,81 @@ mod tests {
     }
 
     #[test]
+    fn after_an_action_that_can_change_the_screen_a_reply_goes_on_by_control_names() {
+        let grammar = for_turn(
+            &table(),
+            Turn {
+                next_step: 4,
+                next_act: 9,
+                blocked: None,
+                retry_without_keys: false,
+            },
+        );
+        let rule = |name: &str| {
+            grammar
+                .lines()
+                .find(|line| line.starts_with(&format!("{name} ::= ")))
+                .unwrap_or_else(|| panic!("no {name} rule in {grammar}"))
+        };
+        assert!(
+            rule("p0").ends_with(
+                r#"(type confirm? "}" (nl p1 | nl end)? | move confirm? "}" (nl pn1)?)"#
+            ),
+            "{}",
+            rule("p0")
+        );
+        assert!(rule("pn1").starts_with(
+            r#"pn1 ::= "{\"step\":5,\"goal\":" text "}" nl "{\"act\":10,\"step\":5,\"do\":" "#
+        ));
+        assert!(
+            rule("pn1").ends_with(
+                r#"(typed confirm? "}" (nl pn2 | nl end)? | later confirm? "}" (nl pn2)?)"#
+            ),
+            "{}",
+            rule("pn1")
+        );
+        assert!(rule("pn7").ends_with(r#"(typed confirm? "}" (nl end)? | later confirm? "}")"#));
+        assert_eq!(rule("later"), "later ::= move | nclick | ntoggle");
+        assert_eq!(rule("typed"), "typed ::= type | ntype");
+        assert_eq!(rule("nclick"), r#"nclick ::= "\"click\",\"name\":" name"#);
+        assert_eq!(
+            rule("ntype"),
+            r#"ntype ::= "\"type\",\"name\":" name ",\"text\":" text"#
+        );
+        assert_eq!(
+            rule("ntoggle"),
+            r#"ntoggle ::= "\"toggle\",\"name\":" name"#
+        );
+        assert_eq!(
+            rule("click"),
+            r#"click ::= "\"click\",\"control\":" control"#
+        );
+        for current in ["p0", "move", "type", "toggle", "select"] {
+            assert!(!rule(current).contains("name"), "{}", rule(current));
+        }
+
+        let no_fields = Snapshot {
+            controls: vec![control(5, "button", "OK")],
+            ..table()
+        };
+        let grammar = for_turn(
+            &no_fields,
+            Turn {
+                next_step: 1,
+                next_act: 1,
+                blocked: None,
+                retry_without_keys: false,
+            },
+        );
+        assert!(
+            grammar.contains(
+                r#"(ntype confirm? "}" (nl pn2 | nl end)? | later confirm? "}" (nl pn2)?)"#
+            )
+        );
+        assert!(!grammar.contains("typed ::="));
+    }
+
+    #[test]
     fn a_turn_grammar_numbers_steps_and_acts_and_ends_after_a_click() {
         let grammar = for_turn(
             &table(),
@@ -473,12 +613,12 @@ mod tests {
         );
         assert!(grammar.starts_with("root ::= (cancel nl){0,3} (p0 | end) nl?\n"));
         assert!(grammar.contains(
-            r#"p0 ::= "{\"step\":4,\"goal\":" text "}" nl "{\"act\":9,\"step\":4,\"do\":" (type confirm? "}" (nl p1 | nl end)? | move confirm? "}")"#
+            r#"p0 ::= "{\"step\":4,\"goal\":" text "}" nl "{\"act\":9,\"step\":4,\"do\":" (type confirm? "}" (nl p1 | nl end)? | move confirm? "}" (nl pn1)?)"#
         ));
         assert!(grammar.contains(
-            r#"p7 ::= "{\"step\":11,\"goal\":" text "}" nl "{\"act\":16,\"step\":11,\"do\":" (type confirm? "}" (nl end)? | move confirm? "}")"#
+            r#"pn7 ::= "{\"step\":11,\"goal\":" text "}" nl "{\"act\":16,\"step\":11,\"do\":" (typed confirm? "}" (nl end)? | later confirm? "}")"#
         ));
-        assert!(!grammar.contains("p8 ::="));
+        assert!(!grammar.contains("p8 ::=") && !grammar.contains("pn8 ::="));
         assert!(grammar.contains(r#"control ::= "3" | "4" | "5""#));
         assert!(!grammar.contains("body"));
         for kept in KEPT {
@@ -501,7 +641,7 @@ mod tests {
             "root ::= \"{\\\"cancel\\\":2}\" (nl (p0 | end))? nl? | retry nl? | ask nl?\n"
         ));
         assert!(grammar.contains(
-            r#"retry ::= "{\"step\":2,\"goal\":" text "}" nl "{\"act\":9,\"step\":2,\"do\":" (type confirm? "}" (nl q0 | nl end)? | move confirm? "}")"#
+            r#"retry ::= "{\"step\":2,\"goal\":" text "}" nl "{\"act\":9,\"step\":2,\"do\":" (type confirm? "}" (nl q0 | nl end)? | move confirm? "}" (nl qn0)?)"#
         ));
         assert!(grammar.contains(r#"q0 ::= "{\"step\":4,\"goal\":" text "}" nl "{\"act\":10,"#));
         assert!(!grammar.contains("unkeyed"));
@@ -516,7 +656,9 @@ mod tests {
             },
         );
         assert!(
-            grammar.contains(r#"(type confirm? "}" (nl q0 | nl end)? | unkeyed confirm? "}")"#)
+            grammar.contains(
+                r#"(type confirm? "}" (nl q0 | nl end)? | unkeyed confirm? "}" (nl qn0)?)"#
+            )
         );
         assert!(grammar.contains("unkeyed ::= click | toggle | select | scroll | open | drag\n"));
     }

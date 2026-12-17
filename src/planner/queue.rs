@@ -1,5 +1,5 @@
 use super::{
-    action::{ActId, Action, StepId},
+    action::{ActId, Action, ControlId, StepId},
     boundary::Snapshot,
     reply::Record,
 };
@@ -195,11 +195,12 @@ impl StepQueue {
                     }
                     Some(_) => {}
                 }
-                if let Some(control) = action
-                    .op
-                    .controls()
-                    .into_iter()
-                    .find(|&control| table.control(control).is_none())
+                if action.name.is_none()
+                    && let Some(control) = action
+                        .op
+                        .controls()
+                        .into_iter()
+                        .find(|&control| table.control(control).is_none())
                 {
                     return Err(format!("control {control} is not in the controls table"));
                 }
@@ -287,6 +288,13 @@ impl StepQueue {
             if complete {
                 step.state = StepState::Done;
             }
+        }
+    }
+
+    /// Aim an action that names its control at the control found by that name.
+    pub fn aim(&mut self, id: ActId, control: ControlId) {
+        if let Some(act) = self.act_mut(id) {
+            act.action.op.aim(control);
         }
     }
 

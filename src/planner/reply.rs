@@ -1,4 +1,4 @@
-use super::action::{ActId, Action, ControlId, Op, StepId, valid_keys};
+use super::action::{ActId, Action, ControlId, Op, StepId, UNAIMED, valid_keys};
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::{Map, Value};
 use std::fmt;
@@ -252,8 +252,9 @@ fn parse_fields(fields: &Map<String, Value>) -> Result<Record, String> {
     Err("it must start with \"step\", \"act\", \"cancel\", \"ask\" or \"done\"".into())
 }
 
-const ACT_KEYS: [&str; 11] = [
-    "act", "step", "do", "control", "onto", "text", "option", "keys", "lines", "app", "confirm",
+const ACT_KEYS: [&str; 12] = [
+    "act", "step", "do", "control", "name", "onto", "text", "option", "keys", "lines", "app",
+    "confirm",
 ];
 const VERBS: &str = "click, type, toggle, select, press, scroll, open, drag";
 
@@ -304,8 +305,8 @@ impl Line<'_> {
         let step: StepId = self.id("step")?;
         let verb = self.get("do")?.as_str().unwrap_or_default();
         let (needs, optional): (&[&str], &[&str]) = match verb {
-            "click" | "toggle" => (&["control"], &[]),
-            "type" => (&["control", "text"], &[]),
+            "click" | "toggle" => (&[], &["control", "name"]),
+            "type" => (&["text"], &["control", "name"]),
             "select" => (&["control", "option"], &[]),
             "press" => (&["keys"], &["control"]),
             "scroll" => (&["control", "lines"], &[]),
@@ -313,16 +314,40 @@ impl Line<'_> {
             "drag" => (&["control", "onto"], &[]),
             _ => return Err(format!("\"do\" must be one of {VERBS}")),
         };
-        for field in &ACT_KEYS[3..10] {
-            let present = self.fields.contains_key(*field);
-            if needs.contains(field) && !present {
-                return Err(format!("\"{verb}\" needs \"{field}\""));
-            }
-            if present && !needs.contains(field) && !optional.contains(field) {
-                return Err(format!("\"{verb}\" does not take \"{field}\""));
-            }
+        let fields = &ACT_KEYS[3..11];
+        if let Some(field) = fields.iter().find(|field| {
+            self.fields.contains_key(**field) && !needs.contains(field) && !optional.contains(field)
+        }) {
+            return Err(format!("\"{verb}\" does not take \"{field}\""));
         }
-        let control = |line: &Self| -> Result<ControlId, String> { line.id("control") };
+        if let Some(field) = needs
+            .iter()
+            .find(|field| !self.fields.contains_key(**field))
+        {
+            return Err(format!("\"{verb}\" needs \"{field}\""));
+        }
+        let name = match (
+            optional.contains(&"name"),
+            self.fields.contains_key("control"),
+            self.fields.contains_key("name"),
+        ) {
+            (true, true, true) => {
+                return Err(format!(
+                    "\"{verb}\" takes \"control\" or \"name\", not both"
+                ));
+            }
+            (true, false, false) => {
+                return Err(format!("\"{verb}\" needs \"control\" or \"name\""));
+            }
+            (_, _, true) => Some(self.text("name", MAX_NAME)?),
+            _ => None,
+        };
+        let control = |line: &Self| -> Result<ControlId, String> {
+            match name {
+                Some(_) => Ok(UNAIMED),
+                None => line.id("control"),
+            }
+        };
         let op = match verb {
             "click" => Op::Click {
                 control: control(self)?,
@@ -382,6 +407,7 @@ impl Line<'_> {
             step,
             op,
             confirm,
+            name,
         })
     }
 }
@@ -413,6 +439,7 @@ mod tests {
                     keys: "ctrl+s".into()
                 },
                 confirm: Some("Save?".into()),
+                name: None,
             }))
         );
         assert_eq!(parse_line(r#"{"cancel":4}"#), Ok(Record::Cancel(4)));
@@ -438,6 +465,7 @@ mod tests {
                     onto: 15
                 },
                 confirm: None,
+                name: None,
             }))
         );
         for (line, expected) in [
@@ -460,6 +488,53 @@ mod tests {
             (
                 r#"{"act":4,"step":3,"do":"drag","control":12,"onto":0}"#,
                 "\"onto\" must be a whole number from 1 to 9999",
+            ),
+        ] {
+            assert_eq!(problem(line), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_click_type_or_toggle_may_name_its_control_instead_of_giving_its_id() {
+        assert_eq!(
+            parse_line(r#"{"act":5,"step":4,"do":"type","name":"File name","text":"report"}"#),
+            Ok(Record::Act(Action {
+                id: 5,
+                step: 4,
+                op: Op::Type {
+                    control: UNAIMED,
+                    text: "report".into()
+                },
+                confirm: None,
+                name: Some("File name".into()),
+            }))
+        );
+        for line in [
+            r#"{"act":5,"step":4,"do":"click","name":"Save As..."}"#,
+            r#"{"act":5,"step":4,"do":"toggle","name":"Word Wrap","confirm":"Wrap?"}"#,
+        ] {
+            assert!(parse_line(line).is_ok(), "{line}");
+        }
+        for (line, expected) in [
+            (
+                r#"{"act":5,"step":4,"do":"click","control":3,"name":"Save"}"#,
+                r#""click" takes "control" or "name", not both"#,
+            ),
+            (
+                r#"{"act":5,"step":4,"do":"click"}"#,
+                r#""click" needs "control" or "name""#,
+            ),
+            (
+                r#"{"act":5,"step":4,"do":"scroll","name":"List","lines":3}"#,
+                r#""scroll" does not take "name""#,
+            ),
+            (
+                r#"{"act":5,"step":4,"do":"type","text":"report","name":"File name"}"#,
+                r#"keys must come in this order: "act", "step", "do", "name", "text""#,
+            ),
+            (
+                r#"{"act":5,"step":4,"do":"click","name":" "}"#,
+                r#""name" must not be empty"#,
             ),
         ] {
             assert_eq!(problem(line), expected, "{line}");

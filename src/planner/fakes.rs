@@ -27,6 +27,19 @@ fn note(trace: &Trace, line: String) {
     trace.borrow_mut().push(line);
 }
 
+fn rows(controls: &[(ControlId, &str, &str)]) -> Vec<Control> {
+    controls
+        .iter()
+        .map(|(id, role, name)| Control {
+            id: *id,
+            role: (*role).into(),
+            name: (*name).into(),
+            value: String::new(),
+            enabled: true,
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct FakeClock(Rc<Cell<Duration>>);
 
@@ -162,6 +175,8 @@ struct Screen {
     reports_focus: bool,
     /// Names of controls that were really invoked, by a click or a key.
     invoked: Vec<String>,
+    /// Controls a click on a control shows, such as a menu's items or a dialog.
+    reveals: Vec<(ControlId, Vec<Control>)>,
 }
 
 /// A small simulated window. One clone is the executor and another the
@@ -180,22 +195,14 @@ impl FakeScreen {
             screen: Rc::new(RefCell::new(Screen {
                 version: 1,
                 window: window.into(),
-                controls: controls
-                    .iter()
-                    .map(|(id, role, name)| Control {
-                        id: *id,
-                        role: (*role).into(),
-                        name: (*name).into(),
-                        value: String::new(),
-                        enabled: true,
-                    })
-                    .collect(),
+                controls: rows(controls),
                 ignored: Vec::new(),
                 changes: Vec::new(),
                 cost: Duration::ZERO,
                 focus: None,
                 reports_focus: true,
                 invoked: Vec::new(),
+                reveals: Vec::new(),
             })),
             trace: trace.clone(),
             clock: None,
@@ -205,6 +212,16 @@ impl FakeScreen {
     /// Actions on this control claim success and change nothing.
     pub fn ignore(self, control: ControlId) -> Self {
         self.screen.borrow_mut().ignored.push(control);
+        self
+    }
+
+    /// A click on `control` shows `controls` (id, role, name), as a menu shows its
+    /// items or a button opens a dialog.
+    pub fn reveals(self, control: ControlId, controls: &[(ControlId, &str, &str)]) -> Self {
+        self.screen
+            .borrow_mut()
+            .reveals
+            .push((control, rows(controls)));
         self
     }
 
@@ -289,6 +306,15 @@ impl Executor for FakeScreen {
         };
         if let Some(name) = change.strip_suffix(" was invoked") {
             screen.invoked.push(name.to_owned());
+        }
+        if let Op::Click { control } = action.op {
+            let shown: Vec<Control> = screen
+                .reveals
+                .iter()
+                .filter(|(by, _)| *by == control)
+                .flat_map(|(_, rows)| rows.clone())
+                .collect();
+            screen.controls.extend(shown);
         }
         screen.version += 1;
         screen.changes.push((action.id, change));

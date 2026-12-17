@@ -650,6 +650,7 @@ mod tests {
             step: 1,
             op,
             confirm: None,
+            name: None,
         }
     }
 
