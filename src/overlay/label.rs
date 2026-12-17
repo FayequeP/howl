@@ -8,8 +8,8 @@ const ELLIPSIS: char = '\u{2026}';
 pub(super) const INK: u32 = 0x1f1e22;
 /// The pill's light surface.
 pub(super) const SURFACE: u32 = 0xfcfbf9;
-const SIGNAL_ORANGE: u32 = 0xcc5120;
-const SLATE: u32 = 0x77737f;
+pub(super) const SIGNAL_ORANGE: u32 = 0xcc5120;
+pub(super) const SLATE: u32 = 0x77737f;
 const AMBER: u32 = 0xf2b33d;
 const GREEN: u32 = 0x2f8a57;
 const RED: u32 = 0xc8374a;
@@ -46,6 +46,17 @@ pub(super) struct Metrics {
     pub vertical_padding: i32,
     pub max_pill_width: i32,
     pub max_corner_radius: i32,
+    /// Diameter of a guide step's number badge.
+    pub badge: i32,
+    /// Width of the highlight ring around a guide's current step.
+    pub ring: i32,
+    /// Width of the arrow from the label to a guide's current step, and of its head.
+    pub arrow: i32,
+    pub arrow_head: i32,
+    /// The widest a line of a guide step's note can be.
+    pub note_text_width: i32,
+    /// Space between a note's edge and its text.
+    pub note_padding: i32,
 }
 
 impl Metrics {
@@ -70,6 +81,12 @@ impl Metrics {
             vertical_padding: px(5),
             max_pill_width: px(340),
             max_corner_radius: px(14),
+            badge: px(22),
+            ring: px(4),
+            arrow: px(3),
+            arrow_head: px(12),
+            note_text_width: px(200),
+            note_padding: px(8),
         }
     }
 
@@ -86,6 +103,21 @@ impl Metrics {
     /// Distance from the pill's left edge to its text.
     pub fn text_inset(&self) -> i32 {
         self.padding + self.dot + self.dot_gap
+    }
+
+    /// How far a guide's highlight ring and its halo reach outside the control.
+    pub fn ring_reach(&self) -> i32 {
+        self.border + self.ring + self.halo
+    }
+
+    /// Size of a guide step's note for `lines` lines of text, the widest `text_width`
+    /// pixels wide.
+    pub fn note_size(&self, text_width: i32, lines: usize) -> (i32, i32) {
+        let lines = lines.clamp(1, MAX_LINES) as i32;
+        (
+            text_width.clamp(0, self.note_text_width) + 2 * self.note_padding,
+            lines * self.line_height + 2 * self.vertical_padding,
+        )
     }
 
     /// Pill size for `lines` lines of text, the widest `text_width` pixels wide.

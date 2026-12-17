@@ -1,4 +1,4 @@
-use crate::guide::{self, GuideFollowUp, Guided};
+use crate::guide::{self, GuideFollowUp, Guided, Tour};
 use howlpc::{
     actions::{
         contract::{ActionError, Operation, Route},
@@ -85,6 +85,8 @@ pub struct StepResult {
     pub bounds: Option<Bounds>,
     /// The title of a dialog an action opened, which the instruction followed.
     pub dialog: Option<String>,
+    /// A guide answer's steps, for the overlay to annotate.
+    pub tour: Option<Tour>,
 }
 
 impl StepResult {
@@ -98,6 +100,7 @@ impl StepResult {
             skipped_any: false,
             bounds: None,
             dialog: None,
+            tour: None,
         }
     }
 }
@@ -462,6 +465,7 @@ fn open_guided_menu(
         spoken,
     } = opening;
     let shown_menu = brief(menu.trim(), NAME_LIMIT).replace('&', "");
+    let before = snapshot.clone();
     let report = run_step(
         scope,
         presenter,
@@ -477,11 +481,21 @@ fn open_guided_menu(
         original_command: OPEN_IT.into(),
         spoken,
         remaining: String::new(),
-        guide: Some(Box::new(GuideFollowUp::OpenMenu { menu, item, bounds })),
+        guide: Some(Box::new(GuideFollowUp::OpenMenu {
+            menu: menu.clone(),
+            item: item.clone(),
+            bounds,
+        })),
     };
     let mut result = action_result(report, OPEN_IT, "", Some(follow_up));
     if result.outcome == StepOutcome::Completed(Verification::Verified) {
-        result.message = format!("Opened {shown_menu}. \"{shown_item}\" is in this menu.");
+        let item_bounds = guide::opened_item(scope, &before, &item);
+        result.message = if item_bounds.is_some() {
+            format!("Opened {shown_menu}. \"{shown_item}\" is in this menu.")
+        } else {
+            format!("Opened {shown_menu}. \"{shown_item}\" is usually here, but I can't see it.")
+        };
+        result.tour = guide::opened_menu_tour(&menu, bounds, &item, item_bounds);
     }
     result
 }
@@ -1016,6 +1030,7 @@ fn action_result(
         skipped_any: report.outcome == StepOutcome::Skipped,
         bounds: report.bounds,
         dialog: report.dialog,
+        tour: None,
     }
 }
 

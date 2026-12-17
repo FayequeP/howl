@@ -231,9 +231,8 @@ pub fn locate<'s>(
     if catalog {
         return Located::Missing(suggestions(target, snapshot));
     }
-    let stripped = normalize_name(strip_target(target));
-    let stripped = strip_suffix_ci(&stripped, " option").unwrap_or(&stripped);
-    if let Some(found) = in_standard_menu(stripped, snapshot, &mut opens_menu) {
+    let stripped = bare_item(target);
+    if let Some(found) = in_standard_menu(&stripped, snapshot, &mut opens_menu) {
         return found;
     }
     Located::Missing(suggestions(target, snapshot))
@@ -292,12 +291,85 @@ pub fn message(target: &str, located: &Located<'_>) -> String {
     }
 }
 
+/// The note shown beside each control on the way to the requested one, step by step:
+/// the control itself, or the menu to open and then the item in it. Empty when no one
+/// control was found.
+pub fn step_notes(target: &str, located: &Located<'_>) -> Vec<String> {
+    let wanted = brief(&wanted(target));
+    match located {
+        Located::Here(element) => vec![format!("\"{}\" is here", shown(element, &wanted))],
+        Located::InMenu { menu } => menu_step_notes(&menu.name, target),
+        Located::Several(_) | Located::Missing(_) | Located::Unreadable => Vec::new(),
+    }
+}
+
+/// The notes for opening the menu named `menu`, then choosing `target` in it.
+pub fn menu_step_notes(menu: &str, target: &str) -> Vec<String> {
+    vec![
+        format!("Open {}", brief(menu.trim()).replace('&', "")),
+        format!("Choose \"{}\"", brief(&wanted(target))),
+    ]
+}
+
 /// The answer for a control that is in the window but has no visible area on screen.
 pub fn not_visible_message(element: &Element) -> String {
     format!(
         "\"{}\" is in this window but not visible. Scroll or resize the window to find it.",
         brief(element.name.trim()).replace('&', "")
     )
+}
+
+/// The item named `target` among `items`, the controls a menu showed when it opened:
+/// the one whose name, without a shortcut such as "\tCtrl+S" or " (Ctrl+W)", is the
+/// target as said, else, unless the target as said is itself a menu command such as
+/// "Close tab", the target as [`locate`] matched it to a menu ("the Save as option" is
+/// "Save as"). `None` when the menu lists no such item, or more than one.
+pub fn find_in_menu<'s>(target: &str, items: &[&'s Element]) -> Option<&'s Element> {
+    let named = |phrase: &str| -> Vec<&'s Element> {
+        items
+            .iter()
+            .copied()
+            .filter(|item| normalize_name(without_shortcut(&item.name)) == phrase)
+            .collect()
+    };
+    let phrase = normalize_name(&wanted(target));
+    let found = match named(&phrase).as_slice() {
+        [] if menu_of(&phrase).is_none() => named(&bare_item(target)),
+        found => found.to_vec(),
+    };
+    match found.as_slice() {
+        [one] => Some(one),
+        _ => None,
+    }
+}
+
+/// The item `target` names without a leading "the" or a trailing "option", "button",
+/// "item" or the like, as [`locate`] looks it up in a standard menu.
+fn bare_item(target: &str) -> String {
+    let stripped = normalize_name(strip_target(target));
+    strip_suffix_ci(&stripped, " option")
+        .unwrap_or(&stripped)
+        .to_string()
+}
+
+/// A menu item's name without the shortcut after a tab or in final brackets.
+fn without_shortcut(name: &str) -> &str {
+    let name = name.split('\t').next().unwrap_or(name).trim_end();
+    match name
+        .strip_suffix(')')
+        .and_then(|head| head.rsplit_once(" ("))
+    {
+        Some((label, keys)) if is_shortcut(keys) => label,
+        _ => name,
+    }
+}
+
+/// Whether `keys` names a key or chord, such as "Ctrl+Shift+S", "F5" or "Del".
+fn is_shortcut(keys: &str) -> bool {
+    let function_key = keys
+        .strip_prefix('F')
+        .is_some_and(|number| !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()));
+    keys.contains('+') || function_key || matches!(keys, "Del" | "Delete" | "Esc" | "Enter")
 }
 
 /// The click that opens `menu`, the opener a guide answer outlined. It goes through the
@@ -740,5 +812,46 @@ mod tests {
             &locate("quarterly report", &snapshot, menu_bar),
         );
         assert_eq!(text, "Here is \"Export the quarterly report to…\".");
+    }
+
+    #[test]
+    fn step_notes_name_the_control_or_the_menu_then_its_item() {
+        let window = notepad();
+        let here = locate("the settings button", &window, menu_bar);
+        assert_eq!(
+            step_notes("the settings button", &here),
+            ["\"Settings\" is here"]
+        );
+        let in_menu = locate("Save as", &window, menu_bar);
+        assert_eq!(
+            step_notes("Save as", &in_menu),
+            ["Open File", "Choose \"Save as\""]
+        );
+        let missing = locate("Frobnicate", &window, menu_bar);
+        assert!(step_notes("Frobnicate", &missing).is_empty(), "{missing:?}");
+    }
+
+    #[test]
+    fn an_opened_menu_item_is_found_by_its_name_without_the_shortcut() {
+        let menu = snapshot(&[
+            (10, Role::Other, "Save\tCtrl+S"),
+            (11, Role::Other, "Save as\tCtrl+Shift+S"),
+            (12, Role::Other, "Save all"),
+            (13, Role::Other, "Close tab (Ctrl+W)"),
+            (14, Role::Other, "Find (F3)"),
+            (15, Role::Other, "Print..."),
+        ]);
+        let items: Vec<&Element> = menu.elements.iter().collect();
+        let found = |target| find_in_menu(target, &items).map(|item| item.reference.id);
+        assert_eq!(found("Save"), Some(10));
+        assert_eq!(found("Save as"), Some(11));
+        assert_eq!(found("Save all"), Some(12));
+        assert_eq!(found("close tab"), Some(13));
+        assert_eq!(found("Find"), Some(14));
+        assert_eq!(found("Print"), Some(15));
+        assert_eq!(found("Save as PDF"), None);
+        assert_eq!(found("Close"), None, "never a longer name");
+        assert_eq!(found("the Save as option"), Some(11));
+        assert_eq!(found("Save all item"), Some(12));
     }
 }

@@ -175,6 +175,7 @@ pub(super) fn finished(reply: SkillReply) -> Finished {
         wolf: Some(reply.wolf),
         question: false,
         executed_any: false,
+        tour: None,
         preview: false,
     }
 }
