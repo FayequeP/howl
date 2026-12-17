@@ -2720,6 +2720,16 @@ $form.Controls.Add($edit)
             );
             thread::sleep(Duration::from_millis(100));
         };
+        // The form exists before it is shown, and showing it activates it. Wait for that
+        // to settle so the window below is in front before the job starts, not after.
+        while !unsafe { IsWindowVisible(form) }.as_bool() {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "the fixture window shows"
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+        thread::sleep(Duration::from_millis(500));
         unsafe {
             let instance = HINSTANCE(GetModuleHandleW(None)?.0);
             let class = WNDCLASSW {
@@ -2744,6 +2754,12 @@ $form.Controls.Add($edit)
                 None,
             )?;
             bring_to_front(other);
+            thread::sleep(Duration::from_millis(300));
+            assert_eq!(
+                GetForegroundWindow(),
+                other,
+                "the window the user works in is in front before the job starts"
+            );
 
             let target = TargetWindow {
                 hwnd: form.0 as isize,
@@ -2769,6 +2785,7 @@ $form.Controls.Add($edit)
                 Duration::from_millis(750),
             );
             let front = GetForegroundWindow();
+            let front_title = window_text(front);
             let typed = std::fs::read_to_string(&out).unwrap_or_default();
 
             DestroyWindow(other)?;
@@ -2779,7 +2796,10 @@ $form.Controls.Add($edit)
             assert!(questions.is_empty(), "{questions:?}");
             assert_eq!(end.kind, EndKind::Finished, "{}", end.message);
             assert_eq!(typed, "Asha Rao", "the job set the text in its window");
-            assert_eq!(front, other, "the window the user works in kept the focus");
+            assert_eq!(
+                front, other,
+                "the window the user works in kept the focus, but {front_title:?} has it"
+            );
             Ok(())
         }
     }
