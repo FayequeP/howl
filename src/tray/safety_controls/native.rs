@@ -198,6 +198,21 @@ impl SafetyControls {
         }
     }
 
+    /// Ask a saved-task replay's step question with [`confirm_timed`]. The replay is still
+    /// working while the box is open, so the pause latch stays armed and a pause from
+    /// before the question still holds the step after it, until Continue or Stop.
+    pub unsafe fn confirm_replay_step(
+        &mut self,
+        question: &str,
+        limit: Duration,
+        pause: &PauseLatch,
+        stop: &StopCheck,
+        settle: impl FnOnce(),
+    ) -> Answer {
+        self.sync(true, true, pause);
+        unsafe { confirm_timed(self.owner, question, limit, stop, settle) }
+    }
+
     /// Match the controls to the command: the bar shows while a command listens or runs,
     /// and touching the mouse or keyboard pauses it only while it acts.
     pub fn sync(&mut self, active: bool, working: bool, pause: &PauseLatch) {
@@ -1084,6 +1099,46 @@ mod tests {
                     post_cancel(dialog);
                 }
             }
+        }
+    }
+
+    unsafe extern "system" fn cancel_tick(_: HWND, _: u32, _: usize, _: u32) {
+        if let Some(dialog) = unsafe { find_box(TEST_WINDOW.load(Ordering::SeqCst)) } {
+            post_cancel(dialog);
+        }
+    }
+
+    #[test]
+    fn a_pause_from_before_a_replay_step_question_holds_after_it() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        unsafe {
+            let window = test_window(WINDOW_EX_STYLE(0));
+            TEST_WINDOW.store(window.0 as isize, Ordering::SeqCst);
+            let controls = Arc::new(TaskControls::new(ActivityLog::new(None)));
+            controls.active.store(4, Ordering::SeqCst);
+            let mut safety = SafetyControls::new(window, TEST_STOP, controls.clone());
+            safety.sync(true, true, &controls.pause);
+            assert!(controls.pause.touched(), "the user paused the replay");
+            let timer = SetTimer(None, 0, 60, Some(cancel_tick));
+            assert_ne!(timer, 0);
+            let answer = safety.confirm_replay_step(
+                "Press delete?",
+                Duration::from_secs(5),
+                &controls.pause,
+                &controls.stop_check(4),
+                || {},
+            );
+            let _ = KillTimer(None, timer);
+            assert_eq!(answer, Answer::Declined, "the box was open and answered");
+            assert!(
+                controls.pause.is_paused(),
+                "the question did not clear the pause, so the step waits for Continue"
+            );
+            controls.pause.disarm();
+            drop(safety);
+            *WATCH.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            PAUSE_POSTED.store(false, Ordering::SeqCst);
+            let _ = DestroyWindow(window);
         }
     }
 

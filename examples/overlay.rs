@@ -65,9 +65,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
         (
             "guide",
-            WolfState::Idle,
+            WolfState::Targeting,
             HintKind::Result,
-            "\"Save as\" is in the File menu. Say \"open it\" to open File.",
+            "\"Save as\" is usually in the File menu. Say \"open it\" to open File.",
         ),
         ("done", WolfState::Done, HintKind::Result, "Done"),
         (

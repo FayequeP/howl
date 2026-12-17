@@ -23,6 +23,11 @@ pub enum StepOutcome {
     Completed(Verification),
     /// The user stopped the command before this step ran.
     Stopped,
+    /// A guide answer outlined a control and ran nothing.
+    Shown,
+    /// Refused before anything was outlined or run: the step would put text into a
+    /// password field, or into a focused control that cannot be shown not to be one.
+    PasswordField,
 }
 
 pub struct Engine<'a> {
