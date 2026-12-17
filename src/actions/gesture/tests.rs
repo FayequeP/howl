@@ -1254,8 +1254,34 @@ fn a_dragged_item_that_kept_its_place_while_others_swapped_across_it_did_not_mov
         );
     }
     assert!(
-        left_its_place(&before, &[1, 5, 4, 2, 3], &source, &4),
-        "it moved onto 4 while the others re-sorted"
+        !left_its_place(&before, &[1, 5, 4, 2, 3], &source, &4),
+        "a move while the others re-sorted cannot be told from the re-sort"
+    );
+}
+
+#[test]
+fn a_drop_counts_only_when_every_other_item_kept_its_order() {
+    let source = 2;
+    assert!(
+        !left_its_place(&[1, 2, 3, 4], &[1, 4, 2, 3], &source, &4),
+        "only the target moved"
+    );
+    assert!(
+        !left_its_place(&[1, 2, 3, 4, 5], &[1, 3, 2, 5, 4], &source, &3),
+        "it crossed the target while two other items swapped"
+    );
+
+    assert!(
+        left_its_place(&[1, 2, 3, 4], &[1, 3, 4, 2], &source, &4),
+        "a real drop onto 4"
+    );
+    assert!(
+        left_its_place(&[1, 2, 3, 4], &[9, 1, 3, 4, 2], &source, &4),
+        "a real drop onto 4 while an unrelated item appeared"
+    );
+    assert!(
+        left_its_place(&[1, 2, 3, 4], &[1, 3, 2, 4], &source, &3),
+        "a real drop that looks exactly like the target moving stays accepted"
     );
 }
 

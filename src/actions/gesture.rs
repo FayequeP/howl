@@ -865,8 +865,9 @@ pub fn slide_value(to: &str) -> Option<f64> {
 /// such as UI Automation runtime ids) read before and after it was dropped onto
 /// `target`: it is gone from the container, or, among the items listed both times, it
 /// moved and now sits next to the target where it was not next to it, or not on that
-/// side, before. Other items appearing, going or trading places, even across it, and
-/// any text changing, are not the drag's effect. An item not listed before cannot be
+/// side, before, while every other item kept its order. Other items appearing, going or
+/// trading places, even across it or as the target, and any text changing, are not the
+/// drag's effect. An item not listed before cannot be
 /// shown to move, and one still listed moved only onto a target in the same container.
 pub fn left_its_place<T: PartialEq>(before: &[T], after: &[T], source: &T, target: &T) -> bool {
     if !before.contains(source) {
@@ -890,8 +891,18 @@ pub fn left_its_place<T: PartialEq>(before: &[T], after: &[T], source: &T, targe
     ) else {
         return false;
     };
+    let others = |reading: &[T], other: &[T]| -> Vec<usize> {
+        reading
+            .iter()
+            .filter(|item| *item != source && other.contains(item))
+            .filter_map(|item| before.iter().position(|known| known == item))
+            .collect()
+    };
     let (from, to) = (was - target_was, is - target_is);
-    was != is && to.abs() == 1 && (from.abs() != 1 || from.signum() != to.signum())
+    was != is
+        && to.abs() == 1
+        && (from.abs() != 1 || from.signum() != to.signum())
+        && others(before, after) == others(after, before)
 }
 
 /// What a [`FixtureGestures`] did, in order.
