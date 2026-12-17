@@ -180,19 +180,27 @@ fn combo_shows(combo: &IUIAutomationElement, item: &str) -> bool {
         .is_some_and(|shown| same_name(&shown, item))
 }
 
-/// A part with no action of its own (text, an image, a pane drawing the item): a click
-/// on it is a click on what contains it.
+/// A part with no action of its own (text, an image, a pane drawing the item, or a
+/// read-only value such as a file's name or date cell in Explorer's details view): a
+/// click on it is a click on what contains it.
 fn is_passive_part(element: &IUIAutomationElement) -> bool {
     let has = |id| unsafe { element.GetCurrentPattern(id) }.is_ok();
-    ![
-        UIA_InvokePatternId,
-        UIA_TogglePatternId,
-        UIA_SelectionItemPatternId,
-        UIA_ExpandCollapsePatternId,
-        UIA_ValuePatternId,
-    ]
-    .into_iter()
-    .any(has)
+    let editable = match pattern::<IUIAutomationValuePattern>(element, UIA_ValuePatternId) {
+        Ok(None) => false,
+        Ok(Some(value)) => {
+            !unsafe { value.CurrentIsReadOnly() }.is_ok_and(|read_only| read_only.as_bool())
+        }
+        Err(_) => true,
+    };
+    !editable
+        && ![
+            UIA_InvokePatternId,
+            UIA_TogglePatternId,
+            UIA_SelectionItemPatternId,
+            UIA_ExpandCollapsePatternId,
+        ]
+        .into_iter()
+        .any(has)
 }
 
 /// A list, tree or grid shows its items without being opened, and a click on it would
