@@ -54,6 +54,36 @@ pub fn assess_resolved_target(
     Ok((proposal, element))
 }
 
+/// What typing over a field adds to an action's impact. It never lowers one.
+pub fn with_typing(impact: Impact, typing: Impact) -> Impact {
+    match (impact, typing) {
+        (Impact::Routine | Impact::Unknown, Impact::Delete) => Impact::Delete,
+        (Impact::Routine, typing) => typing,
+        (impact, _) => impact,
+    }
+}
+
+/// The impact the instruction loop gives typing into `target`: what its name says,
+/// else what replacing its value risks. `None` when `target` is not in `snapshot`.
+pub fn typing_into<R: UiReader + ?Sized>(
+    snapshot: &Snapshot,
+    reader: &mut R,
+    target: ElementRef,
+) -> Option<Impact> {
+    let proposal = Proposal {
+        action: crate::actions::contract::Action {
+            target,
+            operation: Operation::SetValue(" ".into()),
+        },
+        impact: Impact::Routine,
+    };
+    let (proposal, _) = assess_resolved_target(snapshot, proposal, false).ok()?;
+    Some(with_typing(
+        proposal.impact,
+        replacing_impact(reader, target),
+    ))
+}
+
 /// Typing sets a field's whole value: into a field that holds text it deletes that text,
 /// and into a field whose text cannot be read nobody can tell. A Save As dialog's
 /// file-name box holds only the name the dialog suggests, and clearing a field is what
@@ -63,9 +93,15 @@ pub fn typing_impact<R: UiReader + ?Sized>(
     reader: &mut R,
     target: ElementRef,
 ) -> Impact {
-    if !matches!(operation, Operation::SetValue(text) if !text.is_empty())
-        || reader.is_save_file_name(target)
-    {
+    if !matches!(operation, Operation::SetValue(text) if !text.is_empty()) {
+        return Impact::Routine;
+    }
+    replacing_impact(reader, target)
+}
+
+/// What typing text into `target` risks, the field's whole value being replaced.
+pub fn replacing_impact<R: UiReader + ?Sized>(reader: &mut R, target: ElementRef) -> Impact {
+    if reader.is_save_file_name(target) {
         return Impact::Routine;
     }
     match reader.value(target).as_deref() {

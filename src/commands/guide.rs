@@ -201,15 +201,35 @@ pub fn locate<'s>(
     if let Some(found) = in_standard_menu(&phrase, snapshot, &mut opens_menu) {
         return found;
     }
+    // A menu command such as "close tab" never points at a control that names only
+    // part of it, such as a window's Close button.
+    let catalog = menu_of(&phrase).is_some();
+    let names_it = |element: &Element| !catalog || names_all_of(&element.name, &phrase);
     let targets = Targets {
         snapshot,
         mode: MatchMode::Partial,
         window_title: None,
     };
-    match find_matches(targets, target, ALL_ROLES) {
-        Ok(element) => return Located::Here(element),
-        Err(matches) if !matches.is_empty() => return Located::Several(matches),
-        Err(_) => {}
+    let matches = match find_matches(targets, target, ALL_ROLES) {
+        Ok(element) => vec![element],
+        Err(matches) => matches,
+    };
+    let mut matches: Vec<_> = matches
+        .into_iter()
+        .filter(|element| names_it(element))
+        .collect();
+    if matches.is_empty() && catalog {
+        // The best partial match named only part of it; a control that names all of it,
+        // such as "Close tab (Ctrl+W)", is still the one.
+        matches = snapshot.elements.iter().filter(|e| names_it(e)).collect();
+    }
+    match matches.as_slice() {
+        [] => {}
+        [element] => return Located::Here(element),
+        _ => return Located::Several(matches),
+    }
+    if catalog {
+        return Located::Missing(suggestions(target, snapshot));
     }
     let stripped = normalize_name(strip_target(target));
     let stripped = strip_suffix_ci(&stripped, " option").unwrap_or(&stripped);
@@ -249,7 +269,7 @@ pub fn message(target: &str, located: &Located<'_>) -> String {
         Located::Here(element) => format!("Here is \"{}\".", shown(element, &wanted)),
         Located::InMenu { menu } => {
             let menu = brief(menu.name.trim()).replace('&', "");
-            format!("\"{wanted}\" is in the {menu} menu. Say \"open it\" to open {menu}.")
+            format!("\"{wanted}\" is usually in the {menu} menu. Say \"open it\" to open {menu}.")
         }
         Located::Several(elements) => {
             let names = distinct(elements.iter().map(|element| element.name.trim()));
@@ -308,14 +328,32 @@ fn shown(element: &Element, wanted: &str) -> String {
     }
 }
 
+/// Whether `name` holds the words of `phrase` together and in order, as "Close tab
+/// (Ctrl+W)" holds "close tab" and "Close tabs to the right" does not.
+fn names_all_of(name: &str, phrase: &str) -> bool {
+    let name = normalize_name(name);
+    let words = target_words(&name);
+    let wanted = target_words(phrase);
+    !wanted.is_empty()
+        && words
+            .windows(wanted.len())
+            .any(|run| run == wanted.as_slice())
+}
+
+/// The standard menu that usually holds `item`.
+fn menu_of(item: &str) -> Option<&'static str> {
+    STANDARD_MENUS
+        .iter()
+        .find(|(_, items)| items.contains(&item))
+        .map(|(menu, _)| *menu)
+}
+
 fn in_standard_menu<'s>(
     item: &str,
     snapshot: &'s Snapshot,
     opens_menu: &mut impl FnMut(&Element) -> bool,
 ) -> Option<Located<'s>> {
-    let (menu, _) = STANDARD_MENUS
-        .iter()
-        .find(|(_, items)| items.contains(&item))?;
+    let menu = menu_of(item)?;
     let openers: Vec<_> = snapshot
         .elements
         .iter()
@@ -549,7 +587,7 @@ mod tests {
         );
         assert_eq!(
             message("Save as", &located),
-            "\"Save as\" is in the File menu. Say \"open it\" to open File."
+            "\"Save as\" is usually in the File menu. Say \"open it\" to open File."
         );
         assert_eq!(
             locate("the font option", &snapshot, menu_bar),
@@ -602,7 +640,7 @@ mod tests {
         );
         assert_eq!(
             message("new tab", &locate("new tab", &snapshot, menu_bar)),
-            "\"new tab\" is in the File menu. Say \"open it\" to open File."
+            "\"new tab\" is usually in the File menu. Say \"open it\" to open File."
         );
         assert_eq!(
             locate("close", &snapshot, menu_bar),
