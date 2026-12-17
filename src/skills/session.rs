@@ -15,20 +15,21 @@ use super::{
 };
 use crate::{
     actions::{
-        contract::{Action, ExplorerCommand, Route},
+        contract::{Action, ActionError, ExplorerCommand, Route},
         desktop::{
             AppSpec, Chord, DesktopAction, DesktopError, DesktopReport, MAX_WAIT, WaitCondition,
             WindowInfo, WindowQuery, WindowRef, WindowSelector,
         },
     },
     app::cli::DEFAULT_TIMEOUT_MS,
+    commands::reads_as_instruction,
     core::contract::{
         InstructionLoop, Operator, Planned, Report, Resolved, Scope, Settings, Step, StepOutcome,
     },
     overlay::contract::WolfState,
     safety::{
         contract::{Impact, Proposal, SafetyGate},
-        secret_field::check_secret_field,
+        secret_field::{PASSWORD_REFUSAL, check_secret_field},
     },
     uia::contract::{Snapshot, TreeQuality},
     verification::{EventVerifier, contract::Verification},
@@ -82,6 +83,17 @@ const RUN_PREFIXES: [&str; 3] = ["run ", "replay ", "do "];
 /// "run" on a Run button still reach the window.
 pub fn parse_command(text: &str, saved: impl Fn(&str) -> bool) -> Option<SkillCommand> {
     let text = text.trim().trim_end_matches(['.', '?', '!']).trim();
+    if let Some(command) = worded_command(text, &saved) {
+        return Some(command);
+    }
+    let name = unquote(text);
+    (!name.is_empty() && saved(&name) && name_problem(&name).is_none())
+        .then_some(SkillCommand::Replay(name))
+}
+
+/// `text` as a saved-task command in words: save, list, delete, or "run <name>" for a
+/// saved name. A bare name is not one.
+fn worded_command(text: &str, saved: &impl Fn(&str) -> bool) -> Option<SkillCommand> {
     let lower = text.to_lowercase();
     let rest = |prefix: &str| {
         lower
@@ -97,20 +109,17 @@ pub fn parse_command(text: &str, saved: impl Fn(&str) -> bool) -> Option<SkillCo
     if let Some(name) = DELETE_PREFIXES.iter().find_map(|prefix| rest(prefix)) {
         return Some(SkillCommand::Delete(name));
     }
-    if let Some(name) = RUN_PREFIXES
+    RUN_PREFIXES
         .iter()
         .filter_map(|prefix| rest(prefix))
         .find(|name| saved(name))
-    {
-        return Some(SkillCommand::Replay(name));
-    }
-    let name = unquote(text);
-    (!name.is_empty() && name_problem(&name).is_none() && saved(&name))
-        .then_some(SkillCommand::Replay(name))
+        .map(SkillCommand::Replay)
 }
 
-/// Words an instruction can start with, and answers to Howl's questions. A saved
-/// name starting with one would take over that instruction when said on its own.
+/// Words an instruction to the planner can start with, and answers to Howl's questions.
+/// A saved name starting with one would take over that instruction when said on its
+/// own. What the guide, gesture and command resolvers read as an instruction is asked of
+/// them instead, in [`name_problem`], so this list does not have to follow them.
 const INSTRUCTION_WORDS: [&str; 64] = [
     "click", "press", "tap", "push", "hit", "select", "choose", "pick", "check", "uncheck", "tick",
     "untick", "toggle", "type", "enter", "write", "set", "fill", "clear", "append", "add",
@@ -121,9 +130,10 @@ const INSTRUCTION_WORDS: [&str; 64] = [
 ];
 
 /// What to change about `name` before it can be a saved task's name, and why, when it
-/// cannot be one: a bare name replays the task, so it must not read as an instruction or a
-/// single button word. What to do comes first, so a long name never pushes it out of the
-/// tray's one-line label.
+/// cannot be one: a bare name replays the task, so it must not read as an instruction,
+/// a saved-task command or a single button word. Whether the guide, gesture and command
+/// resolvers act on it is asked of them, so the check follows them as they change. What
+/// to do comes first, so a long name never pushes it out of the tray's one-line label.
 pub fn name_problem(name: &str) -> Option<String> {
     let words: Vec<String> = name
         .split(|c: char| !c.is_alphanumeric())
@@ -134,6 +144,12 @@ pub fn name_problem(name: &str) -> Option<String> {
     if INSTRUCTION_WORDS.contains(&first.as_str()) {
         return Some(format!(
             "use two or more words, not starting with \"{first}\" (an instruction)"
+        ));
+    }
+    let text = name.trim().trim_end_matches(['.', '?', '!']).trim();
+    if reads_as_instruction(text) || worded_command(text, &|_: &str| true).is_some() {
+        return Some(format!(
+            "use two or more words that are not an instruction, as \"{name}\" is one"
         ));
     }
     if words.len() < 2 {
@@ -495,7 +511,17 @@ pub fn stopped_by_user(reason: &StopReason) -> bool {
 /// Whether a failed replay's reason is one of Howl's fixed texts, so it holds no window
 /// title, typed text or launch error and can be shown as is.
 pub fn fixed_reason(reason: &str) -> bool {
-    [NOT_APPROVED, NO_ADMIN, CONTROL_CHANGED, CONTROLS_UNREADABLE].contains(&reason)
+    [
+        NOT_APPROVED,
+        NO_ADMIN,
+        CONTROL_CHANGED,
+        CONTROLS_UNREADABLE,
+        PASSWORD_REFUSAL,
+    ]
+    .contains(&reason)
+        || [ActionError::StaleTarget, ActionError::Unavailable]
+            .into_iter()
+            .any(|error| action_failed(error) == reason)
         || [
             DesktopError::EmptyQuery,
             DesktopError::NoMatch,
@@ -510,9 +536,14 @@ pub fn fixed_reason(reason: &str) -> bool {
             DesktopError::FocusRefused,
             DesktopError::FocusLost,
             DesktopError::InputRejected,
+            DesktopError::Unavailable,
         ]
         .iter()
         .any(|error| error.to_string() == reason)
+}
+
+fn action_failed(error: ActionError) -> String {
+    format!("the action failed ({error:?})")
 }
 
 /// How long replay waits for each step's effect: the same as a live instruction, so a
@@ -707,8 +738,11 @@ impl ReplayHost for LoopHost<'_> {
             StepOutcome::NeedsConfirmation(_) if self.ui.stopped() => Err(STOPPED.into()),
             StepOutcome::NeedsConfirmation(_) => Err(NOT_APPROVED.into()),
             StepOutcome::Blocked => Err(NO_ADMIN.into()),
-            StepOutcome::ActionFailed(error) => Err(format!("the action failed ({error:?})")),
-            StepOutcome::Unmatched | StepOutcome::Ambiguous => Err(CONTROL_CHANGED.into()),
+            StepOutcome::PasswordField => Err(PASSWORD_REFUSAL.into()),
+            StepOutcome::ActionFailed(error) => Err(action_failed(error)),
+            StepOutcome::Unmatched | StepOutcome::Ambiguous | StepOutcome::Shown => {
+                Err(CONTROL_CHANGED.into())
+            }
         }
     }
 

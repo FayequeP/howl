@@ -473,7 +473,7 @@ impl Task {
             })));
         }
 
-        if let Some(request) = safety::approval_for(&action, &before) {
+        if let Some(request) = safety::approval_for(&action, &before, &self.instructions) {
             if hands.approver.approve(&request) == Approval::Declined {
                 self.queue.record(act, ActState::Declined);
                 return Err(Interrupt::Stop(Outcome::Declined(request)));

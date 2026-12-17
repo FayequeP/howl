@@ -9,7 +9,8 @@ use crate::{
     safety::{
         assess_resolved_target,
         contract::{Decision, Impact, Proposal},
-        typing_impact,
+        secret_field::check_click_into_focus,
+        typing_impact, with_typing,
     },
     skills::contract::{ReplayResolution, Skill, SkillReplayer, SkillStep},
     uia::contract::{Bounds, Element, ElementRef, Snapshot, UiEvent, UiEvents, UiReader},
@@ -88,9 +89,13 @@ impl Engine<'_> {
                 StepOutcome::Completed(Verification::Unknown) => SkillStop::Unverified,
                 StepOutcome::NeedsConfirmation(impact) => SkillStop::NeedsConfirmation(impact),
                 // The engine outlines nothing, so `Stopped` cannot come back from it.
-                StepOutcome::Blocked | StepOutcome::Stopped => SkillStop::Blocked,
+                StepOutcome::Blocked | StepOutcome::Stopped | StepOutcome::PasswordField => {
+                    SkillStop::Blocked
+                }
                 StepOutcome::ActionFailed(error) => SkillStop::ActionFailed(error),
-                StepOutcome::Unmatched | StepOutcome::Ambiguous => SkillStop::Unresolved,
+                StepOutcome::Unmatched | StepOutcome::Ambiguous | StepOutcome::Shown => {
+                    SkillStop::Unresolved
+                }
             };
             return stop(reason);
         }
@@ -192,6 +197,11 @@ impl InstructionLoop<'_> {
                 }
             };
         let target = proposal.action.target;
+        if self.pastes_into_password(&element, &proposal.action.operation) {
+            report.target = Some(element);
+            report.outcome = StepOutcome::PasswordField;
+            return report;
+        }
         let typing = typing_impact(&proposal.action.operation, &mut *self.scope, target);
         proposal.impact = with_typing(proposal.impact, typing);
         report.target = Some(element.clone());
@@ -249,9 +259,25 @@ impl InstructionLoop<'_> {
                     return report;
                 }
                 report.approved = true;
+                // The user may have paused or stopped the task while the field was
+                // read again; an approved step still waits for Continue or Stop.
+                let approved = Planned {
+                    approved: true,
+                    ..planned
+                };
+                if !self.operator.about_to_act(&approved) {
+                    report.outcome = StepOutcome::Stopped;
+                    return report;
+                }
             }
         }
         self.operator.stage(Stage::Outlined);
+        // The focus may have moved to a password field while the action was outlined.
+        if self.pastes_into_password(&element, &proposal.action.operation) {
+            report.bounds = bounds;
+            report.outcome = StepOutcome::PasswordField;
+            return report;
+        }
 
         self.scope.before_action(&proposal.action, &element);
         self.scope.discard_pending();
@@ -292,15 +318,6 @@ impl InstructionLoop<'_> {
         self.operator.stage(Stage::Verified(verification));
         report.outcome = StepOutcome::Completed(verification);
         report
-    }
-}
-
-/// What typing over a field adds to an action's impact. It never lowers one.
-fn with_typing(impact: Impact, typing: Impact) -> Impact {
-    match (impact, typing) {
-        (Impact::Routine | Impact::Unknown, Impact::Delete) => Impact::Delete,
-        (Impact::Routine, typing) => typing,
-        (impact, _) => impact,
     }
 }
 
@@ -399,6 +416,13 @@ impl GestureOperator for GestureSide<'_, '_> {
 }
 
 impl InstructionLoop<'_> {
+    /// A click, toggle or select on a control that puts text into the focused control,
+    /// such as a Paste button, while that control is or may be a password field. The
+    /// same rule as a menu gesture's paste item and a Ctrl+V key press.
+    fn pastes_into_password(&mut self, target: &Element, operation: &Operation) -> bool {
+        check_click_into_focus(&target.name, operation, || self.scope.focus_is_password()).is_err()
+    }
+
     /// Run a gesture: each control it touches is checked as a click (and asked about
     /// when the policy says so), outlined, then acted on; the gesture's own effect check
     /// verifies it, and a dialog it opened becomes the scope.
@@ -495,8 +519,8 @@ impl InstructionLoop<'_> {
                     GestureStop::Failed(GestureError::StaleTarget) => {
                         StepOutcome::ActionFailed(ActionError::StaleTarget)
                     }
-                    GestureStop::PasswordField(_)
-                    | GestureStop::Failed(
+                    GestureStop::PasswordField(_) => StepOutcome::PasswordField,
+                    GestureStop::Failed(
                         GestureError::Unavailable
                         | GestureError::TimedOut
                         | GestureError::InputStuck,
@@ -527,6 +551,10 @@ impl UiReader for SplitScope<'_> {
 
     fn is_save_file_name(&mut self, element: ElementRef) -> bool {
         self.reader.is_save_file_name(element)
+    }
+
+    fn focus_is_password(&mut self) -> Option<bool> {
+        self.reader.focus_is_password()
     }
 }
 

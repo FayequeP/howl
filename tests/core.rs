@@ -814,3 +814,267 @@ fn a_click_that_times_out_on_the_modal_dialog_it_opened_still_follows_it() {
     );
     assert_eq!(failed.dialog, None);
 }
+
+/// A field that fills in while its typing is outlined. The overwrite question that
+/// follows is approved, and the step then waits on the operator's hold again, so a
+/// pause or Stop that came in meanwhile still holds the approved step.
+#[test]
+fn an_overwrite_approved_after_the_outline_waits_for_the_hold_again() {
+    use howlpc::core::contract::{InstructionLoop, Operator, Planned, Scope, Settings, Step};
+    use std::{cell::RefCell, rc::Rc};
+
+    type Calls = Rc<RefCell<Vec<String>>>;
+
+    struct Form {
+        filled: Rc<RefCell<bool>>,
+        calls: Calls,
+    }
+
+    impl UiReader for Form {
+        fn snapshot(&mut self) -> Snapshot {
+            Snapshot {
+                version: 1,
+                quality: TreeQuality::Usable,
+                elements: vec![Element {
+                    reference: ElementRef { snapshot: 1, id: 1 },
+                    role: Role::Edit,
+                    name: "Name".into(),
+                }],
+            }
+        }
+
+        fn value(&mut self, _element: ElementRef) -> Option<String> {
+            Some(if *self.filled.borrow() { "Ada" } else { "" }.into())
+        }
+    }
+
+    impl UiEvents for Form {
+        fn discard_pending(&mut self) {}
+
+        fn next_event(&mut self, _timeout: Duration) -> Option<UiEvent> {
+            None
+        }
+    }
+
+    impl Scope for Form {
+        fn execute(&mut self, action: &Action, _route: Route) -> Result<Receipt, ActionError> {
+            self.calls.borrow_mut().push("execute".into());
+            Ok(Receipt {
+                expected: UiEvent {
+                    source: action.target,
+                    kind: ChangeKind::ValueChanged,
+                },
+            })
+        }
+    }
+
+    /// Text arrives while the first outline shows; the second hold is answered with
+    /// `release`, as Continue (true) or Stop while still paused (false).
+    struct Holding {
+        filled: Rc<RefCell<bool>>,
+        calls: Calls,
+        release: bool,
+    }
+
+    impl Operator for Holding {
+        fn confirm(&mut self, planned: &Planned<'_>) -> bool {
+            self.calls
+                .borrow_mut()
+                .push(format!("confirm {:?}", planned.impact));
+            true
+        }
+
+        fn about_to_act(&mut self, planned: &Planned<'_>) -> bool {
+            self.calls
+                .borrow_mut()
+                .push(format!("hold approved={}", planned.approved));
+            let first = !*self.filled.borrow();
+            *self.filled.borrow_mut() = true;
+            first || self.release
+        }
+    }
+
+    for release in [false, true] {
+        let filled = Rc::new(RefCell::new(false));
+        let calls = Calls::default();
+        let report = InstructionLoop {
+            scope: &mut Form {
+                filled: filled.clone(),
+                calls: calls.clone(),
+            },
+            safety: &FixedPolicy,
+            verifier: &mut EventVerifier,
+            operator: &mut Holding {
+                filled,
+                calls: calls.clone(),
+                release,
+            },
+            settings: Settings {
+                route: Route::BackgroundOnly,
+                confirm_live: false,
+                timeout: Duration::from_millis(10),
+            },
+        }
+        .run(Step::command(
+            "type Grace into Name",
+            &SpeechResolver::default(),
+        ));
+        let mut expected = vec![
+            "hold approved=false".to_string(),
+            "confirm Delete".into(),
+            "hold approved=true".into(),
+        ];
+        if release {
+            expected.push("execute".into());
+            assert!(report.approved);
+            assert_ne!(report.outcome, StepOutcome::Stopped);
+        } else {
+            assert_eq!(report.outcome, StepOutcome::Stopped, "nothing ran");
+        }
+        assert_eq!(*calls.borrow(), expected);
+    }
+}
+
+mod paste_window {
+    use super::*;
+    use howlpc::core::contract::{Operator, Planned, Scope};
+    use std::{cell::Cell, rc::Rc};
+
+    /// A window with a visible Paste button and a paste item in a list. The focused control
+    /// is a password field, a plain field, or cannot be read.
+    pub struct PasteWindow {
+        pub focus: Rc<Cell<Option<bool>>>,
+        pub executed: Vec<String>,
+        pending: Vec<UiEvent>,
+    }
+
+    impl PasteWindow {
+        pub fn new(focus: Option<bool>) -> Self {
+            Self {
+                focus: Rc::new(Cell::new(focus)),
+                executed: Vec::new(),
+                pending: Vec::new(),
+            }
+        }
+    }
+
+    impl UiReader for PasteWindow {
+        fn snapshot(&mut self) -> Snapshot {
+            Snapshot {
+                version: 1,
+                quality: TreeQuality::Usable,
+                elements: vec![
+                    dialog_window::element(1, 1, Role::Button, "Paste"),
+                    dialog_window::element(1, 2, Role::Other, "Paste as plain text"),
+                ],
+            }
+        }
+
+        fn focus_is_password(&mut self) -> Option<bool> {
+            self.focus.get()
+        }
+    }
+
+    impl UiEvents for PasteWindow {
+        fn discard_pending(&mut self) {
+            self.pending.clear();
+        }
+
+        fn next_event(&mut self, _timeout: Duration) -> Option<UiEvent> {
+            self.pending.pop()
+        }
+    }
+
+    impl Scope for PasteWindow {
+        fn execute(&mut self, action: &Action, _route: Route) -> Result<Receipt, ActionError> {
+            self.executed.push(format!("{:?}", action.operation));
+            let expected = UiEvent {
+                source: action.target,
+                kind: ChangeKind::Invoked,
+            };
+            self.pending.push(expected);
+            Ok(Receipt { expected })
+        }
+    }
+
+    /// Approves every question and records what was outlined. Outlining can move the
+    /// focus, as a real outline window can.
+    #[derive(Default)]
+    pub struct Outlines {
+        pub outlined: usize,
+        /// Set, outlining moves the focus to a password field.
+        pub focus_moves: Option<Rc<Cell<Option<bool>>>>,
+    }
+
+    impl Operator for Outlines {
+        fn confirm(&mut self, _planned: &Planned<'_>) -> bool {
+            true
+        }
+
+        fn about_to_act(&mut self, _planned: &Planned<'_>) -> bool {
+            self.outlined += 1;
+            if let Some(focus) = &self.focus_moves {
+                focus.set(Some(true));
+            }
+            true
+        }
+    }
+}
+
+#[test]
+fn a_click_on_paste_is_refused_while_the_focus_is_or_may_be_a_password_field() {
+    use howlpc::core::contract::{InstructionLoop, Settings, Step};
+    use paste_window::{Outlines, PasteWindow};
+
+    let settings = Settings {
+        route: Route::BackgroundOnly,
+        confirm_live: false,
+        timeout: TIMEOUT,
+    };
+    let run = |window: &mut PasteWindow, operator: &mut Outlines, command: &str| {
+        InstructionLoop {
+            scope: window,
+            safety: &FixedPolicy,
+            verifier: &mut EventVerifier,
+            operator,
+            settings,
+        }
+        .run(Step::command(command, &Grammar))
+        .outcome
+    };
+
+    for focus in [Some(true), None] {
+        for command in ["click Paste", "select Paste as plain text"] {
+            let mut window = PasteWindow::new(focus);
+            let mut operator = Outlines::default();
+            assert_eq!(
+                run(&mut window, &mut operator, command),
+                StepOutcome::PasswordField,
+                "{command} with focus {focus:?}"
+            );
+            assert_eq!(operator.outlined, 0, "nothing was outlined");
+            assert!(window.executed.is_empty(), "nothing ran");
+        }
+    }
+
+    // The focus moves to a password field while the click is outlined.
+    let mut window = PasteWindow::new(Some(false));
+    let mut operator = Outlines {
+        focus_moves: Some(window.focus.clone()),
+        ..Outlines::default()
+    };
+    assert_eq!(
+        run(&mut window, &mut operator, "click Paste"),
+        StepOutcome::PasswordField
+    );
+    assert!(window.executed.is_empty(), "nothing ran");
+
+    // A plain field takes the paste.
+    let mut window = PasteWindow::new(Some(false));
+    let mut operator = Outlines::default();
+    assert_eq!(
+        run(&mut window, &mut operator, "click Paste"),
+        StepOutcome::Completed(Verification::Verified)
+    );
+    assert_eq!(window.executed, ["Invoke"]);
+}
