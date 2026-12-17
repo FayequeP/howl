@@ -3979,7 +3979,7 @@ mod tray {
     const VERIFY_TIMEOUT: Duration = Duration::from_millis(750);
     const ANSWER_POLL: Duration = Duration::from_millis(15);
 
-    /// A question the worker waits on while the tray window shows it.
+    /// A question the worker waits on while the tray shows it.
     pub struct Ask {
         pub question: String,
         answer: mpsc::SyncSender<Answer>,

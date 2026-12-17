@@ -420,11 +420,13 @@ pub struct Jobs {
 impl Jobs {
     /// Start `body` for `goal` on a thread of its own and return the job's number;
     /// `done` hears how it ended. Refused with a message while another job runs or is
-    /// paused, and that job is left as it is.
+    /// paused, and that job is left as it is. `log` takes the line for a job that was
+    /// stopped just as it paused, so the log says how it ended.
     pub fn start(
         &self,
         goal: &str,
         body: impl FnOnce(&JobContext) -> JobEnd + Send + 'static,
+        log: impl Fn(Entry) + Send + 'static,
         done: impl FnOnce(u64, JobEnd) + Send + 'static,
     ) -> Result<u64, String> {
         let mut shared = self.lock();
@@ -447,7 +449,7 @@ impl Jobs {
             .name("howl-jr-job".into())
             .spawn(move || {
                 let end = body(&context);
-                jobs.finish(number, &end);
+                let end = jobs.finish(number, end, &log);
                 done(number, end);
             });
         match started {
@@ -478,15 +480,7 @@ impl Jobs {
             }
             shared.slot.take()?.number
         };
-        let kind = EndKind::StoppedByYou;
-        log(Entry::note(kind.words()).in_job(number));
-        Some((
-            number,
-            JobEnd {
-                kind,
-                message: "Stopped by you. The step that needed your screen was not run.".into(),
-            },
-        ))
+        Some((number, stopped_at_pause(number, log)))
     }
 
     /// Whether a job runs or is paused.
@@ -494,20 +488,39 @@ impl Jobs {
         self.lock().slot.is_some()
     }
 
-    fn finish(&self, number: u64, end: &JobEnd) {
+    /// Free the slot, or keep it for a job that paused, and return the end to report.
+    /// A job stopped as it paused has ended, so it reports a stop, never a pause.
+    fn finish(&self, number: u64, end: JobEnd, log: &dyn Fn(Entry)) -> JobEnd {
         let mut shared = self.lock();
         let Some(slot) = shared.slot.as_mut().filter(|slot| slot.number == number) else {
-            return;
+            return end;
         };
-        if end.kind == EndKind::NeedsScreen && !slot.stop.load(Ordering::SeqCst) {
+        let stopped = slot.stop.load(Ordering::SeqCst);
+        if end.kind == EndKind::NeedsScreen && !stopped {
             slot.paused = true;
+            return end;
+        }
+        shared.slot = None;
+        drop(shared);
+        if end.kind == EndKind::NeedsScreen {
+            stopped_at_pause(number, log)
         } else {
-            shared.slot = None;
+            end
         }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Shared> {
         self.shared.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The end of job `number`, stopped by the user while it paused for the screen, logged.
+fn stopped_at_pause(number: u64, log: &dyn Fn(Entry)) -> JobEnd {
+    let kind = EndKind::StoppedByYou;
+    log(Entry::note(kind.words()).in_job(number));
+    JobEnd {
+        kind,
+        message: "Stopped by you. The step that needed your screen was not run.".into(),
     }
 }
 

@@ -251,7 +251,10 @@ command runs while the job works.
   opening an app or a control with no pattern, does not run: the job pauses
   and a notification names the step.
 - Send, delete, pay, install and permission changes still ask first. The
-  question names the job's goal, and a no stops that step.
+  question names the job's goal, and a no stops that step. It opens in the
+  corner above the Stop bar without taking the focus, so you keep typing where
+  you are and your own commands keep running. No answer within 30 seconds
+  counts as no.
 - A notification from the tray icon says when a job finishes, stops, does not
   finish or pauses. If the model asks you a question, the job ends with it:
   start the job again with the answer in its goal.

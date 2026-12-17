@@ -364,6 +364,10 @@ fn start_job(
                 &stopped,
             )
         },
+        {
+            let controls = controls.clone();
+            move |entry| controls.log.record(entry)
+        },
         move |number, end| {
             ends(JobEvent::Ended { number, end });
         },

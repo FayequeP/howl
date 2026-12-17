@@ -1111,27 +1111,27 @@ impl App {
         })
     }
 
-    /// Answer the background job's questions and tell the user how jobs ended. Runs on
-    /// the tray's own loop, so a question's box never opens inside another box.
+    /// Show the background job's questions and tell the user how jobs ended. A question
+    /// waits on its own thread in a window that never takes the focus, so the tray's
+    /// loop and the user's own commands keep going while it is open. A thread that
+    /// cannot start drops the question, which the job counts as no.
     fn drain_job_events(&mut self) {
         while let Ok(event) = self.job_rx.try_recv() {
             match event {
                 JobEvent::Ask { number, ask, stop } => {
-                    let answer = unsafe {
-                        safety::confirm_timed(
-                            self.command,
-                            &ask.question,
-                            CONFIRM_TIMEOUT,
-                            &stop,
-                            || await_second_escape(&stop),
-                        )
-                    };
-                    if answer == Answer::Stopped {
-                        self.controls
-                            .log
-                            .record(Entry::stopped_step_question().in_job(number));
-                    }
-                    ask.answer(answer);
+                    let controls = self.controls.clone();
+                    let _ = thread::Builder::new()
+                        .name("howl-jr-question".into())
+                        .spawn(move || {
+                            let answer =
+                                safety::ask_without_focus(&ask.question, CONFIRM_TIMEOUT, &stop);
+                            if answer == Answer::Stopped {
+                                controls
+                                    .log
+                                    .record(Entry::stopped_step_question().in_job(number));
+                            }
+                            ask.answer(answer);
+                        });
                 }
                 JobEvent::Ended { number, end } => self.notify_job(number, &end),
             }
@@ -2849,6 +2849,90 @@ $form.Controls.Add($edit)
             );
             Ok(())
         }
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn a_job_question_opens_without_taking_the_focus_and_stop_closes_it() -> Result<()> {
+        use crate::safety_controls::StopCheck;
+        use std::sync::{Arc, atomic::AtomicBool};
+
+        unsafe {
+            let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(plain_window),
+                hInstance: instance,
+                lpszClassName: w!("HowlPCJobQuestionFocusTest"),
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&class), 0);
+            let other = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class.lpszClassName,
+                w!("The window the user types in"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                500,
+                100,
+                400,
+                300,
+                None,
+                None,
+                Some(instance),
+                None,
+            )?;
+            bring_to_front(other);
+            thread::sleep(Duration::from_millis(300));
+            assert_eq!(GetForegroundWindow(), other, "the test window is in front");
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let asking = {
+                let stop = StopCheck::job(stop.clone());
+                thread::spawn(move || {
+                    safety::ask_without_focus(
+                        "Howl Jr job 1 (\"test\") wants to press Send. Run this step?",
+                        CONFIRM_TIMEOUT,
+                        &stop,
+                    )
+                })
+            };
+            let started = Instant::now();
+            let question = loop {
+                if let Ok(found) = FindWindowW(w!("HowlPCJobQuestion"), None)
+                    && !found.is_invalid()
+                    && IsWindowVisible(found).as_bool()
+                {
+                    break found;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(10),
+                    "the question opens"
+                );
+                thread::sleep(Duration::from_millis(50));
+            };
+            thread::sleep(Duration::from_millis(300));
+            let front = GetForegroundWindow();
+            let front_title = window_text(front);
+            stop.store(true, Ordering::SeqCst);
+            let answer = asking.join().expect("the question's thread ends");
+            let closed = !IsWindow(Some(question)).as_bool();
+            let _ = DestroyWindow(other);
+            let _ = UnregisterClassW(class.lpszClassName, Some(instance));
+
+            assert_eq!(
+                front, other,
+                "the question left the focus where it was, but {front_title:?} has it"
+            );
+            assert_eq!(answer, Answer::Stopped);
+            assert!(closed, "Stop closed the question");
+
+            let quiet = StopCheck::job(Arc::new(AtomicBool::new(false)));
+            assert_eq!(
+                safety::ask_without_focus("Nobody answers this.", Duration::from_secs(1), &quiet),
+                Answer::TimedOut,
+                "an unanswered question is a no"
+            );
+        }
+        Ok(())
     }
 
     #[test]

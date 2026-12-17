@@ -148,8 +148,10 @@ impl Desk for Form {
         self.name(element).map(|_| false)
     }
 
+    /// The user works in another window, so the focus in the job's window cannot be
+    /// read, which the password guard treats as maybe a password field.
     fn focused_is_password(&mut self) -> Option<bool> {
-        Some(false)
+        None
     }
 }
 
@@ -316,6 +318,21 @@ fn every_step_that_needs_the_screen_pauses_the_job_and_names_the_step() {
             "ctrl+s",
         ),
         (
+            "a paste, which the password guard would refuse",
+            r#"{"act":1,"step":1,"do":"press","keys":"ctrl+v"}"#,
+            "ctrl+v",
+        ),
+        (
+            "a typing key, which the password guard would refuse",
+            r#"{"act":1,"step":1,"do":"press","keys":"a"}"#,
+            "press a",
+        ),
+        (
+            "Enter",
+            r#"{"act":1,"step":1,"do":"press","keys":"enter"}"#,
+            "enter",
+        ),
+        (
             "opening an app",
             r#"{"act":1,"step":1,"do":"open","app":"Notepad"}"#,
             "Notepad",
@@ -332,8 +349,18 @@ fn every_step_that_needs_the_screen_pauses_the_job_and_names_the_step() {
             ],
             Answer::Approved,
         );
-        assert_eq!(run.end.kind, EndKind::NeedsScreen, "{case}");
+        assert_eq!(
+            run.end.kind,
+            EndKind::NeedsScreen,
+            "{case}: {}",
+            run.end.message
+        );
         assert!(run.acted.is_empty(), "{case}: nothing after the pause ran");
+        assert!(
+            !run.end.message.contains("password"),
+            "{case}: a pause, not a password refusal: {}",
+            run.end.message
+        );
         assert!(
             run.end.message.starts_with("Needs your screen:"),
             "{case}: {}",
@@ -440,6 +467,7 @@ fn held_job(jobs: &Jobs, goal: &str) -> (u64, mpsc::Sender<()>, mpsc::Receiver<(
                 let _ = held.recv();
                 finished("Done: held job.")
             },
+            |_| {},
             move |number, end| {
                 let _ = report.send((number, end));
             },
@@ -508,6 +536,7 @@ fn a_second_job_is_refused_and_the_running_job_carries_on() {
                 second_ran.store(true, Ordering::Relaxed);
                 finished("Done.")
             },
+            |_| {},
             |_, _| {},
         )
         .unwrap_err();
@@ -540,6 +569,7 @@ fn a_paused_job_keeps_its_place_until_the_user_stops_it() {
                 kind: EndKind::NeedsScreen,
                 message: "Needs your screen: Howl did not press ctrl+s.".into(),
             },
+            |_| {},
             move |number, end| {
                 let _ = report.send((number, end));
             },
@@ -549,7 +579,7 @@ fn a_paused_job_keeps_its_place_until_the_user_stops_it() {
     assert_eq!(end.kind, EndKind::NeedsScreen);
     assert!(jobs.busy(), "a paused job holds its place");
     let refused = jobs
-        .start("tidy", |_| finished("Done."), |_, _| {})
+        .start("tidy", |_| finished("Done."), |_| {}, |_, _| {})
         .unwrap_err();
     assert!(
         refused.contains("is paused because it needs your screen"),
@@ -579,6 +609,51 @@ fn a_paused_job_keeps_its_place_until_the_user_stops_it() {
 }
 
 #[test]
+fn a_job_stopped_as_it_pauses_reports_a_stop_not_a_pause() {
+    let jobs = Jobs::default();
+    let (report, ended) = mpsc::channel();
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let logged = lines.clone();
+    let number = jobs
+        .start(
+            "save the form",
+            |context| {
+                // Stop lands while the step that needs the screen is being refused.
+                context.stop().store(true, Ordering::SeqCst);
+                JobEnd {
+                    kind: EndKind::NeedsScreen,
+                    message: "Needs your screen: Howl did not press ctrl+s.".into(),
+                }
+            },
+            move |entry: Entry| logged.lock().unwrap().push(entry.line()),
+            move |number, end| {
+                let _ = report.send((number, end));
+            },
+        )
+        .unwrap();
+    let (_, end) = ended.recv_timeout(WAIT).unwrap();
+    assert_eq!(end.kind, EndKind::StoppedByYou);
+    assert_eq!(
+        end.notice(number).0,
+        format!("Howl Jr job {number} stopped by you")
+    );
+    assert!(
+        !end.message.contains("Needs your screen"),
+        "{}",
+        end.message
+    );
+    assert!(!jobs.busy(), "a stopped job holds no place");
+    assert_eq!(jobs.release_stopped(&|_| {}), None, "it was reported once");
+    let lines = lines.lock().unwrap();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].contains(&format!("instruction: Howl Jr job {number} |"))
+            && lines[0].contains("stopped by you"),
+        "{lines:?}"
+    );
+}
+
+#[test]
 fn stop_ends_a_running_job_which_reports_its_own_end() {
     let controls =
         crate::safety_controls::TaskControls::new(crate::activity_log::ActivityLog::new(None));
@@ -597,6 +672,7 @@ fn stop_ends_a_running_job_which_reports_its_own_end() {
                 message: "Stopped. 0 steps done.".into(),
             }
         },
+        |_| {},
         move |number, end| {
             let _ = report.send((number, end));
         },
