@@ -71,6 +71,12 @@ impl Status {
         matches!(self, Self::Starting | Self::Listening | Self::Working)
     }
 
+    /// Whether Stop (Esc twice and the Stop bar) applies: a command is active, or a step
+    /// question it asked is still open although the command itself has finished.
+    pub fn stop_applies(self, asking: bool) -> bool {
+        self.is_active() || asking
+    }
+
     pub fn hint<'a>(self, detail: Option<&'a str>) -> Option<Hint<'a>> {
         let detail = detail.filter(|text| !text.is_empty());
         match self {
@@ -188,6 +194,12 @@ impl DoubleTap {
 
     pub fn key_up(&mut self) {
         self.held = false;
+    }
+
+    /// Whether a first tap at or before `now` could still become a double tap.
+    pub fn waiting(&self, now: u32) -> bool {
+        self.last
+            .is_some_and(|last| now.wrapping_sub(last) <= Self::WINDOW_MS)
     }
 }
 
@@ -439,5 +451,34 @@ mod tests {
         assert!(tap.key_down(31_500));
         tap.key_up();
         assert!(!tap.key_down(31_700), "a third press starts over");
+    }
+
+    #[test]
+    fn stop_still_applies_while_a_finished_command_asks_its_step_question() {
+        let mut status = Status::default();
+        begin(&mut status);
+        assert!(status.stop_applies(false));
+        assert!(
+            status.update(Event::Finished(Some(StepOutcome::NeedsConfirmation(
+                Impact::Delete
+            ))))
+        );
+        assert!(!status.is_active());
+        assert!(status.stop_applies(true), "the question is open");
+        assert!(!status.stop_applies(false), "the question has closed");
+    }
+
+    #[test]
+    fn a_first_tap_waits_for_its_second_for_one_window() {
+        let mut tap = DoubleTap::new();
+        assert!(!tap.waiting(5_000), "no tap yet");
+        assert!(!tap.key_down(10_000));
+        tap.key_up();
+        assert!(tap.waiting(10_000));
+        assert!(tap.waiting(10_000 + DoubleTap::WINDOW_MS));
+        assert!(!tap.waiting(10_001 + DoubleTap::WINDOW_MS));
+        assert!(tap.key_down(10_600));
+        tap.key_up();
+        assert!(!tap.waiting(10_600), "the pair is complete");
     }
 }
