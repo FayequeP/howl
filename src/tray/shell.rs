@@ -22,7 +22,7 @@ use howlpc::{
         contract::{Impact, Proposal},
         secret_field,
     },
-    skills::record::Executed,
+    skills::{record::Executed, task::WindowView},
     uia::contract::{Bounds, Element, ElementRef, Role, Snapshot, TreeQuality},
     verification::{EventVerifier, contract::Verification},
 };
@@ -180,6 +180,10 @@ pub trait Presenter {
     fn step_done_naming(&mut self, clause: &str, report: &Report, _control: &str) {
         self.step_done(clause, report, &Typed::default());
     }
+
+    /// A task acts in `window`, with its handle, from its next step on, whichever window
+    /// is in front; `None` when its window cannot be read.
+    fn acting_in(&mut self, _window: Option<(WindowView, usize)>) {}
 
     /// What the instruction loop reported for one step, with the scope it ran in.
     fn reported(&mut self, _scope: &mut dyn Scope, _report: &Report) {}

@@ -145,6 +145,9 @@ pub trait Desk {
     fn open(&mut self, app: &str) -> Result<WindowView, String>;
     /// Whether an app window is in front for the desk to act in.
     fn window_in_front(&self) -> bool;
+    /// The scope's window as the desktop lists it, with its handle, when it can be read.
+    /// It need not be the window in front.
+    fn scope_window(&mut self) -> Option<(WindowView, usize)>;
     /// Press `chord` in the scope's window, wherever its focus is; `true` when a change
     /// was seen. Immediately before sending, after bringing the window to the front,
     /// the desk must look again: it refuses when the keyboard focus is outside the
@@ -587,6 +590,8 @@ impl State<'_, '_> {
         if self.stopped() {
             return Execution::Failed(STOPPED_BY_USER.into());
         }
+        let window = self.desk.scope_window();
+        self.people.presenter.acting_in(window);
         match &action.op {
             Op::Open { .. } | Op::Press { .. } => {
                 let (execution, ran) = self.run_on_desk(&action.op);
@@ -1907,6 +1912,18 @@ mod tests {
 
         fn window_in_front(&self) -> bool {
             !self.nothing_in_front
+        }
+
+        fn scope_window(&mut self) -> Option<(WindowView, usize)> {
+            (!self.nothing_in_front).then(|| {
+                let window = &self.windows[self.current];
+                let view = WindowView {
+                    title: window.title.clone(),
+                    class: String::new(),
+                    process: String::new(),
+                };
+                (view, self.current)
+            })
         }
 
         fn press(&mut self, chord: &Chord) -> Result<bool, PressRefused> {
@@ -3619,6 +3636,8 @@ mod tests {
     /// Notes each step a task ran in a saved-task journal, as the tray's recorder does.
     struct Journaling {
         journal: howlpc::skills::session::Journal,
+        /// The window the planner said it acts in, when it said one.
+        acting_in: Option<WindowView>,
     }
 
     impl Journaling {
@@ -3644,15 +3663,20 @@ mod tests {
             Proceed::Act
         }
 
+        fn acting_in(&mut self, window: Option<(WindowView, usize)>) {
+            self.acting_in = window.map(|(window, _)| window);
+        }
+
         fn reported(&mut self, scope: &mut dyn Scope, report: &Report) {
             let after = scope.snapshot();
+            let window = self.acting_in.clone().unwrap_or_else(Self::window);
             self.journal
-                .note(Self::window(), report, after, Some(false), Instant::now());
+                .note(window, report, after, Some(false), Instant::now());
         }
 
         fn desk_step(&mut self, step: &Executed, outcome: &StepOutcome, impact: ProductImpact) {
             self.journal.note_step(
-                Some(Self::window()),
+                Some(self.acting_in.clone().unwrap_or_else(Self::window)),
                 step.clone(),
                 outcome,
                 impact,
@@ -3682,6 +3706,7 @@ mod tests {
         ]);
         let mut presenter = Journaling {
             journal: Default::default(),
+            acting_in: None,
         };
         run(
             &mut task("send the contact form as Ada"),
@@ -3924,6 +3949,7 @@ mod tests {
         let mut rig = Rig::new();
         let mut presenter = Journaling {
             journal: Default::default(),
+            acting_in: None,
         };
         run(
             &mut task("open Notepad"),
@@ -3975,6 +4001,50 @@ mod tests {
         assert_eq!(steps.len(), 1, "{steps:?}");
         assert!(steps[0].to_lowercase().contains("notepad"), "{steps:?}");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_step_in_an_app_the_planner_opened_behind_the_browser_is_saved_in_that_app() {
+        let mut rig = Rig::new();
+        let mut presenter = Journaling {
+            journal: Default::default(),
+            acting_in: None,
+        };
+        run(
+            &mut task("open Notepad and click in the text"),
+            &mut model(&[
+                &[
+                    r#"{"step":1,"goal":"Notepad is open"}"#,
+                    r#"{"act":1,"step":1,"do":"open","app":"Notepad"}"#,
+                ],
+                &[
+                    r#"{"step":2,"goal":"The text has focus"}"#,
+                    r#"{"act":2,"step":2,"do":"click","control":5}"#,
+                ],
+                &[r#"{"done":"Done."}"#],
+            ]),
+            &mut rig.desk,
+            People {
+                presenter: &mut presenter,
+                ask: &mut |_: &Question| Some(Answer::Approved),
+                log: &|_| {},
+                stopped: &|| false,
+                model_on: &|| true,
+            },
+            &SystemClock::default(),
+            Duration::from_millis(50),
+        );
+        assert_eq!(rig.actions(), ["open Notepad", "click Text editor"]);
+        let windows: Vec<&str> = presenter
+            .journal
+            .entries()
+            .iter()
+            .map(|entry| entry.window.title.as_str())
+            .collect();
+        assert_eq!(
+            windows[1], "Untitled - Notepad",
+            "the browser stayed in front, but the click went to Notepad: {windows:?}"
+        );
     }
 
     #[test]
@@ -5631,6 +5701,24 @@ mod tray {
 
         fn window_in_front(&self) -> bool {
             self.scope.is_some()
+        }
+
+        fn scope_window(&mut self) -> Option<(WindowView, usize)> {
+            let handle = self.scope.as_ref()?.window().0 as usize;
+            let window = self
+                .desktop
+                .windows()
+                .ok()?
+                .into_iter()
+                .find(|info| info.window.handle == handle)?;
+            Some((
+                WindowView {
+                    title: window.title,
+                    class: window.class,
+                    process: window.process,
+                },
+                handle,
+            ))
         }
 
         fn press(&mut self, chord: &Chord) -> Result<bool, PressRefused> {

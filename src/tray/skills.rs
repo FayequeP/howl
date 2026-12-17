@@ -405,8 +405,11 @@ impl ReplayUi for TrayReplay<'_> {
 pub(super) struct Recorder<'a> {
     pub inner: &'a mut dyn Presenter,
     pub journal: &'a mut Journal,
-    /// The window in front when the step was outlined, and its handle.
+    /// The window the step ran in, and its handle: the one in front when it was
+    /// outlined, unless a planner task said which window it acts in.
     window: Option<(WindowView, usize)>,
+    /// The window a planner task said it acts in, which need not be in front.
+    acting_in: Option<(WindowView, usize)>,
 }
 
 impl<'a> Recorder<'a> {
@@ -415,6 +418,7 @@ impl<'a> Recorder<'a> {
             inner,
             journal,
             window: None,
+            acting_in: None,
         }
     }
 }
@@ -428,8 +432,13 @@ impl Presenter for Recorder<'_> {
         self.inner.paused()
     }
 
+    fn acting_in(&mut self, window: Option<(WindowView, usize)>) {
+        self.inner.acting_in(window.clone());
+        self.acting_in = window;
+    }
+
     fn about_to_act(&mut self, preview: &Preview) -> Proceed {
-        self.window = front_window();
+        self.window = self.acting_in.clone().or_else(front_window);
         self.inner.about_to_act(preview)
     }
 
