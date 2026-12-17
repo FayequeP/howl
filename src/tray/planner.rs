@@ -2167,6 +2167,93 @@ mod tests {
         assert_eq!(ended.result.message, "Stopped. 0 steps done.");
     }
 
+    #[test]
+    fn in_preview_a_planner_step_runs_only_after_go_and_a_skip_reaches_the_model() {
+        use crate::{
+            activity_log::ActivityLog,
+            safety_controls::{GuardedPresenter, TaskControls},
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let mut rig = Rig::new();
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Name is Asha"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":1,"text":"Asha"}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"Email is set"}"#,
+                r#"{"act":2,"step":1,"do":"type","control":2,"text":"a@example.com"}"#,
+                r#"{"done":"Done."}"#,
+            ],
+        ]);
+        let controls = Arc::new(TaskControls::new(ActivityLog::new(None)));
+        let finished = Arc::new(AtomicBool::new(false));
+        let user = {
+            let (controls, finished) = (controls.clone(), finished.clone());
+            std::thread::spawn(move || {
+                let mut picks = [false, true].into_iter();
+                while !finished.load(Ordering::SeqCst) {
+                    if controls.step.is_waiting()
+                        && let Some(go) = picks.next()
+                    {
+                        assert!(controls.step.answer(go));
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            })
+        };
+        let dispatched_when_waiting = RefCell::new(Vec::new());
+        let show = |_: Preview| {
+            if controls.step.is_waiting() {
+                dispatched_when_waiting
+                    .borrow_mut()
+                    .push(rig.log.borrow().clone());
+            }
+        };
+        let mut presenter = GuardedPresenter {
+            show: &show,
+            stopped: &|| false,
+            controls: &controls,
+            dwell: Duration::from_millis(5),
+            poll: Duration::from_millis(2),
+            preview: Some(Duration::from_secs(5)),
+        };
+        let ended = run(
+            &mut task("fill the form"),
+            &mut model,
+            &mut rig.desk,
+            People {
+                presenter: &mut presenter,
+                ask: &mut |_| Some(Answer::Approved),
+                log: &|_| {},
+                stopped: &|| false,
+                model_on: &|| true,
+            },
+            &SystemClock::default(),
+            Duration::from_millis(50),
+        );
+        finished.store(true, Ordering::SeqCst);
+        user.join().unwrap();
+        assert_eq!(
+            *dispatched_when_waiting.borrow(),
+            [Vec::<String>::new(), Vec::new()],
+            "each step waited with nothing dispatched"
+        );
+        assert_eq!(rig.actions(), ["type \"a@example.com\" into Email"]);
+        assert!(
+            model.prompts[1].user.contains(SKIPPED_BY_USER),
+            "the model is told the step was skipped"
+        );
+        assert_eq!(model.prompts.len(), 2);
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+    }
+
     /// Switches the cloud model off in `file` while its first reply streams, as the user
     /// would in the Models window.
     struct SwitchedOffDuringFirstReply {
