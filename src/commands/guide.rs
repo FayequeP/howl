@@ -321,8 +321,9 @@ pub fn not_visible_message(element: &Element) -> String {
 
 /// The item named `target` among `items`, the controls a menu showed when it opened:
 /// the one whose name, without a shortcut such as "\tCtrl+S" or " (Ctrl+W)", is the
-/// target as said, else the target as [`locate`] matched it to a menu ("the Save as
-/// option" is "Save as"). `None` when the menu lists no such item, or more than one.
+/// target as said, else, unless the target as said is itself a menu command such as
+/// "Close tab", the target as [`locate`] matched it to a menu ("the Save as option" is
+/// "Save as"). `None` when the menu lists no such item, or more than one.
 pub fn find_in_menu<'s>(target: &str, items: &[&'s Element]) -> Option<&'s Element> {
     let named = |phrase: &str| -> Vec<&'s Element> {
         items
@@ -333,7 +334,7 @@ pub fn find_in_menu<'s>(target: &str, items: &[&'s Element]) -> Option<&'s Eleme
     };
     let phrase = normalize_name(&wanted(target));
     let found = match named(&phrase).as_slice() {
-        [] => named(&bare_item(target)),
+        [] if menu_of(&phrase).is_none() => named(&bare_item(target)),
         found => found.to_vec(),
     };
     match found.as_slice() {

@@ -1079,4 +1079,17 @@ mod tests {
             assert_eq!(pointed, Some(place(7)), "{target}: {message}");
         }
     }
+
+    #[test]
+    fn open_it_never_takes_a_shorter_command_for_a_tab_command() {
+        for (target, shorter) in [("Close tab", "Close"), ("New tab", "New")] {
+            let items = [(7, Role::Other, shorter)];
+            let (pointed, message) = open_menu_showing(&mut Window::default(), target, &items);
+            assert_eq!(pointed, None, "{target}");
+            assert_eq!(
+                message,
+                format!("Opened File. \"{target}\" is usually here, but I can't see it.")
+            );
+        }
+    }
 }
