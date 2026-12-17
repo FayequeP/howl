@@ -16,6 +16,7 @@ use howlpc::{
     safety::{
         FixedPolicy,
         contract::{Impact, Proposal},
+        secret_field,
     },
     uia::contract::{Bounds, Element, ElementRef, Role, Snapshot, TreeQuality},
     verification::{EventVerifier, contract::Verification},
@@ -35,6 +36,8 @@ pub struct PendingClarification {
 pub struct ConfirmationDetail {
     pub impact: Impact,
     pub target: String,
+    /// The target's kind, so the log can tell a label from a field's content.
+    pub role: Role,
     pub operation: Operation,
     pub clause: String,
     pub remaining: String,
@@ -178,7 +181,10 @@ pub fn execute_command_in_window(
     }
 
     match guide::intercept(scope, trimmed, spoken, pending) {
-        Some(Guided::Shown(result)) => return *result,
+        Some(Guided::Shown(result, pointed)) => {
+            presenter.step_done(trimmed, &guide_report(&result, pointed));
+            return *result;
+        }
         Some(Guided::OpenMenu {
             snapshot,
             proposal,
@@ -873,6 +879,7 @@ fn action_result(
     let shown_name = brief(&target.name, NAME_LIMIT);
     let message = match report.outcome {
         StepOutcome::Blocked => "Blocked: Howl never runs administrator actions.".to_string(),
+        StepOutcome::PasswordField => secret_field::PASSWORD_REFUSAL.to_string(),
         StepOutcome::NeedsConfirmation(_) => match &report.gesture {
             Some(gesture) => format!(
                 "{}: confirm \"{shown_name}\" to run.",
@@ -881,6 +888,7 @@ fn action_result(
             None => format!("Confirm \"{shown_name}\" to run."),
         },
         StepOutcome::Stopped => format!("Stopped before acting on \"{shown_name}\"."),
+        StepOutcome::Shown => format!("Here is \"{shown_name}\"."),
         StepOutcome::ActionFailed(_) => format!("Could not act on \"{shown_name}\"."),
         StepOutcome::Completed(Verification::Verified) => match &report.gesture {
             Some(gesture) => gesture.done(&shown_name),
@@ -897,6 +905,7 @@ fn action_result(
         StepOutcome::NeedsConfirmation(impact) => Some(ConfirmationDetail {
             impact,
             target: target.name,
+            role: target.role,
             operation,
             clause: clause.to_string(),
             remaining: remaining.trim().to_string(),
@@ -920,6 +929,26 @@ const PREVIEW_TEXT_LIMIT: usize = 28;
 /// A control's name is cut to this many characters in a hint, so the words after it,
 /// which say what happened, always fit in the label.
 pub(crate) const NAME_LIMIT: usize = 32;
+
+/// A guide answer as a step that ran nothing, so it is logged as shown, never done.
+fn guide_report(result: &StepResult, pointed: Option<Element>) -> Report {
+    Report {
+        outcome: result.outcome,
+        before: Snapshot {
+            version: 0,
+            quality: TreeQuality::Usable,
+            elements: Vec::new(),
+        },
+        target: pointed,
+        operation: None,
+        gesture: None,
+        impact: None,
+        bounds: result.bounds,
+        approved: false,
+        suggested: false,
+        dialog: None,
+    }
+}
 
 /// What the overlay says while `operation` on `target` is about to run.
 pub(crate) fn preview_text(target: &str, operation: &Operation) -> String {
@@ -1089,6 +1118,7 @@ mod tests {
             ),
             (11, Role::Edit, "Notes"),
             (12, Role::Edit, "Subject"),
+            (13, Role::Button, "Paste"),
         ])
     }
 
@@ -1467,6 +1497,15 @@ mod tests {
             ),
             "{seen:?}"
         );
+    }
+
+    #[test]
+    fn a_typed_click_on_paste_is_refused_with_the_password_wording_when_the_focus_is_unknown() {
+        let (refused, seen) = run_live("click Paste", usize::MAX, None);
+        assert_eq!(refused.outcome, StepOutcome::PasswordField);
+        assert_eq!(refused.message, secret_field::PASSWORD_REFUSAL);
+        assert!(!refused.executed_any);
+        assert!(seen.is_empty(), "nothing was outlined or run: {seen:?}");
     }
 
     #[test]

@@ -24,7 +24,7 @@ use howlpc::{
     safety::{
         FixedPolicy,
         contract::{Impact as ProductImpact, Proposal},
-        secret_field,
+        secret_field, typing_into,
     },
     uia::contract::{ElementRef, Role, Snapshot, TreeQuality},
     verification::{EventVerifier, contract::Verification},
@@ -273,6 +273,7 @@ fn product_impact(impact: Impact) -> ProductImpact {
         Impact::Install => ProductImpact::Install,
         Impact::Permissions => ProductImpact::Permissions,
         Impact::Unknown => ProductImpact::Unknown,
+        Impact::Unrequested => ProductImpact::Routine,
     }
 }
 
@@ -516,6 +517,10 @@ impl State<'_, '_> {
             StepOutcome::NeedsConfirmation(_) => {
                 Execution::Failed("the user declined this action".into())
             }
+            StepOutcome::PasswordField => {
+                self.halt = Some(Halt::Password);
+                Execution::Failed(secret_field::PASSWORD_REFUSAL.into())
+            }
             StepOutcome::Blocked => {
                 self.halt = Some(Halt::Blocked(name));
                 Execution::Failed("Howl never runs administrator actions".into())
@@ -524,7 +529,7 @@ impl State<'_, '_> {
             StepOutcome::ActionFailed(error) => {
                 Execution::Failed(format!("the action on \"{name}\" failed ({error:?})"))
             }
-            StepOutcome::Unmatched | StepOutcome::Ambiguous => {
+            StepOutcome::Unmatched | StepOutcome::Ambiguous | StepOutcome::Shown => {
                 Execution::Failed("the control is no longer on screen".into())
             }
         }
@@ -615,7 +620,18 @@ impl Approver for Bridge<'_, '_, '_> {
         if state.stopped() {
             return Approval::Declined;
         }
-        if (state.people.ask)(&Question::from_request(request)) {
+        let mut request = request.clone();
+        // Ask the question the loop would ask, so it asks once; text the user did not
+        // give only replaces a routine write.
+        if request.impact == Impact::Unrequested
+            && let Some(read) = state.last.clone()
+            && let Some(&target) = request.control.and_then(|control| read.refs.get(&control))
+            && let Some(impact) = typing_into(&read.snapshot, state.desk.scope(), target)
+            && impact != ProductImpact::Routine
+        {
+            request.impact = planner_impact(impact);
+        }
+        if (state.people.ask)(&Question::from_request(&request)) {
             state.approved = Some((request.act, request.impact));
             Approval::Approved
         } else {
@@ -1116,6 +1132,8 @@ mod tests {
         cold: Vec<TreeQuality>,
         /// Text a control already holds, by identity; every other control is empty.
         texts: Vec<(i32, String)>,
+        /// Whether the focused control is a password field; unreadable when unset.
+        focus: Option<Rc<Cell<bool>>>,
     }
 
     impl Window {
@@ -1137,6 +1155,7 @@ mod tests {
                 menu: None,
                 cold: Vec::new(),
                 texts: Vec::new(),
+                focus: None,
             }
         }
 
@@ -1194,6 +1213,10 @@ mod tests {
                     .map(|(_, text)| text.clone())
                     .unwrap_or_default(),
             )
+        }
+
+        fn focus_is_password(&mut self) -> Option<bool> {
+            self.focus.as_ref().map(|focus| focus.get())
         }
     }
 
@@ -1725,7 +1748,12 @@ mod tests {
             r#"{"done":"Sent."}"#,
         ]];
         let mut rig = Rig::new();
-        let ended = rig.run(&mut task("send it"), &mut model(replies), false, usize::MAX);
+        let ended = rig.run(
+            &mut task("type Asha and send it"),
+            &mut model(replies),
+            false,
+            usize::MAX,
+        );
         assert_eq!(rig.actions(), ["type \"Asha\" into Name"]);
         assert_eq!(rig.questions.len(), 1);
         assert_eq!(rig.questions[0].reason, Impact::Send.reason());
@@ -1741,7 +1769,12 @@ mod tests {
         );
 
         let mut rig = Rig::new();
-        let ended = rig.run(&mut task("send it"), &mut model(replies), true, usize::MAX);
+        let ended = rig.run(
+            &mut task("type Asha and send it"),
+            &mut model(replies),
+            true,
+            usize::MAX,
+        );
         assert_eq!(
             rig.actions(),
             ["type \"Asha\" into Name", "click Send message"]
@@ -2050,6 +2083,74 @@ mod tests {
     }
 
     #[test]
+    fn text_the_user_did_not_give_asks_before_it_is_typed_into_an_empty_document() {
+        let replies = |text: &str| {
+            [
+                r#"{"step":1,"goal":"Notepad is open"}"#.to_owned(),
+                r#"{"act":1,"step":1,"do":"open","app":"Notepad"}"#.to_owned(),
+                r#"{"step":2,"goal":"The text is written"}"#.to_owned(),
+                format!(r#"{{"act":2,"step":2,"do":"type","control":5,"text":"{text}"}}"#),
+                r#"{"done":"Wrote it."}"#.to_owned(),
+            ]
+        };
+        let run = |instruction: &str, text: &str, answer: bool| {
+            let lines = replies(text);
+            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+            let mut rig = Rig::new();
+            rig.run(
+                &mut task(instruction),
+                &mut model(&[&lines[..2], &lines[2..]]),
+                answer,
+                usize::MAX,
+            );
+            rig
+        };
+
+        let rig = run("open Notepad and write a note", "Hello World", false);
+        assert_eq!(rig.actions(), ["open Notepad"]);
+        assert_eq!(rig.questions.len(), 1);
+        assert_eq!(rig.questions[0].reason, Impact::Unrequested.reason());
+        assert!(rig.questions[0].description.contains("\"Hello World\""));
+
+        let rig = run("open Notepad and write a note", "Hello World", true);
+        assert_eq!(
+            rig.actions(),
+            ["open Notepad", "type \"Hello World\" into Text editor"]
+        );
+
+        let rig = run("open notepad and write hello world", "Hello World", true);
+        assert!(rig.questions.is_empty(), "{:?}", rig.questions.len());
+        assert_eq!(
+            rig.actions(),
+            ["open Notepad", "type \"Hello World\" into Text editor"]
+        );
+    }
+
+    #[test]
+    fn text_the_user_did_not_give_into_a_send_or_pay_field_asks_once_as_send_or_pay() {
+        let replies: &[&[&str]] = &[&[
+            r#"{"step":1,"goal":"The text is written"}"#,
+            r#"{"act":1,"step":1,"do":"type","control":1,"text":"Hello World"}"#,
+            r#"{"done":"Wrote it."}"#,
+        ]];
+        for (name, impact) in [("Reply", Impact::Send), ("Payment amount", Impact::Pay)] {
+            for answer in [false, true] {
+                let mut rig = Rig::new();
+                rig.desk.windows[0] = Window::new("Mail", &[(Role::Edit, name)], &rig.log);
+                rig.run(
+                    &mut task("write it"),
+                    &mut model(replies),
+                    answer,
+                    usize::MAX,
+                );
+                assert_eq!(rig.questions.len(), 1, "{name} {answer}");
+                assert_eq!(rig.questions[0].reason, impact.reason(), "{name}");
+                assert_eq!(rig.actions().len(), usize::from(answer), "{name} {answer}");
+            }
+        }
+    }
+
+    #[test]
     fn open_an_app_then_write_in_it() {
         let mut rig = Rig::new();
         let mut model = model(&[
@@ -2064,7 +2165,7 @@ mod tests {
             ],
         ]);
         let ended = rig.run(
-            &mut task("open Notepad and write a shopping list"),
+            &mut task("open Notepad and write Milk, eggs, bread"),
             &mut model,
             false,
             usize::MAX,
@@ -2178,6 +2279,52 @@ mod tests {
                 .result
                 .message
                 .starts_with(secret_field::PASSWORD_REFUSAL)
+        );
+    }
+
+    #[test]
+    fn a_model_cannot_click_paste_while_a_password_field_has_focus() {
+        /// The model clicks Paste; `focus` is whether the focused control is a password
+        /// field, or `None` when it cannot be read.
+        fn paste(field: &'static str, focus: Option<bool>) -> (Rig, Ended) {
+            let mut rig = Rig::new();
+            rig.desk.windows[0] = Window::new(
+                "Sign in",
+                &[(Role::Edit, field), (Role::Button, "Paste")],
+                &rig.log,
+            );
+            if let Some(focus) = focus {
+                rig.desk.focused_password.set(focus);
+                rig.desk.windows[0].focus = Some(rig.desk.focused_password.clone());
+            }
+            let mut model = model(&[&[
+                r#"{"step":1,"goal":"The field is pasted into"}"#,
+                r#"{"act":1,"step":1,"do":"click","control":2}"#,
+                r#"{"done":"Done."}"#,
+            ]]);
+            let ended = rig.run(&mut task("paste it"), &mut model, true, usize::MAX);
+            (rig, ended)
+        }
+
+        for focus in [Some(true), None] {
+            let (rig, ended) = paste("Password", focus);
+            assert!(rig.actions().is_empty(), "{:?}", rig.actions());
+            assert!(rig.previews.is_empty(), "nothing is even outlined");
+            assert!(
+                ended
+                    .result
+                    .message
+                    .starts_with(secret_field::PASSWORD_REFUSAL),
+                "{focus:?}: {}",
+                ended.result.message
+            );
+        }
+
+        let (rig, _) = paste("User name", Some(false));
+        assert_eq!(
+            rig.actions(),
+            ["click Paste"],
+            "a plain field takes the paste"
         );
     }
 

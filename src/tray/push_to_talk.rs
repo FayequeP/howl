@@ -291,6 +291,7 @@ mod tests {
             Some(StepOutcome::NeedsConfirmation(Impact::Delete)),
             Some(StepOutcome::Unmatched),
             Some(StepOutcome::Ambiguous),
+            Some(StepOutcome::Shown),
             Some(StepOutcome::Completed(Verification::Unknown)),
         ] {
             let mut status = Status::default();
