@@ -245,6 +245,14 @@ impl Entry {
         }
     }
 
+    /// The user picked Go for a step shown in preview. The step's own entry follows it.
+    pub fn preview_go() -> Self {
+        Self {
+            action: "preview".into(),
+            ..Self::note("Go by you; the next entry is how the step went")
+        }
+    }
+
     /// Something the user did to a running command, such as stopping or pausing it.
     pub fn note(result: &str) -> Self {
         Self {
@@ -300,6 +308,22 @@ impl Entry {
                 step: index,
                 task_step,
             } => passed(task_step, step(*index)),
+            ReplayEvent::Skipped { step: index } => Self {
+                result: outcome_text(StepOutcome::Skipped).into(),
+                ..Self::note_for(step(*index))
+            },
+            ReplayEvent::Shown {
+                step: index,
+                found,
+            } => Self {
+                result: if *found {
+                    "shown in preview, nothing was run"
+                } else {
+                    "shown in preview, not on screen now, nothing was run"
+                }
+                .into(),
+                ..Self::note_for(step(*index))
+            },
             ReplayEvent::Ended(outcome) => Self {
                 result: ended_text(outcome),
                 ..Self::note_for(replay)
@@ -559,6 +583,7 @@ fn outcome_text(outcome: StepOutcome) -> &'static str {
         StepOutcome::Completed(Verification::Unknown) => "sent, no change confirmed",
         StepOutcome::Stopped => "stopped before acting",
         StepOutcome::Shown => "shown, nothing was run",
+        StepOutcome::Skipped => "skipped by you in preview, nothing was run",
     }
 }
 
@@ -1320,7 +1345,7 @@ mod tests {
                     WindowInfo,
                 },
             },
-            core::contract::{Planned, Scope},
+            core::contract::{Planned, Proceed, Scope},
             safety::{FixedPolicy, contract::Impact},
             skills::{
                 contract::Anchor,
@@ -1329,8 +1354,8 @@ mod tests {
                 task::{AppRef, Task, TaskOperation, TaskStep, Template, WindowMatch},
             },
             uia::contract::{
-                ChangeKind, Element, ElementRef, Role, Snapshot, TreeQuality, UiEvent, UiEvents,
-                UiReader,
+                Bounds, ChangeKind, Element, ElementRef, Role, Snapshot, TreeQuality, UiEvent,
+                UiEvents, UiReader,
             },
         };
         use std::{cell::Cell, collections::VecDeque, sync::mpsc, time::Duration};
@@ -1427,14 +1452,18 @@ mod tests {
 
             fn progress(&mut self, _text: &str) {}
 
-            fn outline(&mut self, planned: &Planned<'_>) -> bool {
+            fn outline(&mut self, planned: &Planned<'_>) -> Proceed {
                 if self.stop_at == Some(planned.target.name.as_str()) {
                     self.stopped.set(true);
                 }
-                !self.stopped.get()
+                (!self.stopped.get()).into()
             }
 
-            fn announce_action(&mut self, _text: &str) -> bool {
+            fn announce_action(&mut self, _text: &str) -> Proceed {
+                Proceed::Act
+            }
+
+            fn show_step(&mut self, _text: &str, _bounds: Option<Bounds>) -> bool {
                 true
             }
 

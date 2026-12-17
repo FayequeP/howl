@@ -426,9 +426,9 @@ $form.Add_Shown($report)
             false
         }
 
-        fn about_to_act(&mut self, preview: &Preview) -> bool {
+        fn about_to_act(&mut self, preview: &Preview) -> Proceed {
             self.shown.push((preview.clone(), self.form.title()));
-            !self.stop
+            (!self.stop).into()
         }
     }
 

@@ -28,6 +28,9 @@ pub enum StepOutcome {
     /// Refused before anything was outlined or run: the step would put text into a
     /// password field, or into a focused control that cannot be shown not to be one.
     PasswordField,
+    /// The user chose Skip when the step was shown before it ran: nothing ran, and the
+    /// instruction goes on with its next step.
+    Skipped,
 }
 
 pub struct Engine<'a> {
@@ -183,15 +186,32 @@ pub struct Planned<'a> {
     pub approved: bool,
 }
 
+/// What the user chose for an action shown before it runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Proceed {
+    Act,
+    /// Leave this action out and go on with the next step.
+    Skip,
+    Stop,
+}
+
+impl From<bool> for Proceed {
+    /// `true` acts, `false` stops.
+    fn from(act: bool) -> Self {
+        if act { Proceed::Act } else { Proceed::Stop }
+    }
+}
+
 /// The user's side of the loop.
 pub trait Operator {
     /// A sensitive action is about to run. Return `true` only when the user approved
     /// this exact action; `false` stops the step with `NeedsConfirmation`.
     fn confirm(&mut self, planned: &Planned<'_>) -> bool;
 
-    /// Outline the target before acting. Return `false` to stop before the action runs.
-    fn about_to_act(&mut self, _planned: &Planned<'_>) -> bool {
-        true
+    /// Outline the target before acting. Anything but `Act` ends the step before the
+    /// action runs.
+    fn about_to_act(&mut self, _planned: &Planned<'_>) -> Proceed {
+        Proceed::Act
     }
 
     /// Each stage of the loop as it happens.

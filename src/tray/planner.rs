@@ -17,7 +17,8 @@ use howlpc::{
     brain::models::{ModelFailure, ModelSettings},
     commands::guide,
     core::contract::{
-        InstructionLoop, Operator, Planned, Report, Resolved, Scope, Settings, Step, StepOutcome,
+        InstructionLoop, Operator, Planned, Proceed, Report, Resolved, Scope, Settings, Step,
+        StepOutcome,
     },
     llm::{LocalModelError, LocalSettings, LocalSettingsFile, ModelSpec},
     planner::{
@@ -43,6 +44,8 @@ use std::{
 pub const NEEDS_MODEL: &str = "A multi-step task needs a model. Switch on a cloud model in model settings, or turn on the local model, then try again.";
 const NOT_DOWNLOADED: &str = "A multi-step task needs a model. The local model is on but not downloaded yet: download it in model settings, or switch on a cloud model.";
 const STOPPED_BY_USER: &str = "the user stopped the task";
+/// Why a step the user chose Skip for, when it was shown in preview, did not run.
+const SKIPPED_BY_USER: &str = "the user chose Skip in preview, so this step did not run";
 /// Shown when the cloud model a task uses was switched off while the task ran.
 const MODEL_OFF: &str =
     "The cloud model was switched off, so the task stopped. Nothing more was sent.";
@@ -489,15 +492,18 @@ impl State<'_, '_> {
         }
     }
 
-    /// Show a window-level action for the outline's second; `false` when stopped.
-    fn show(&mut self, text: String) -> bool {
+    /// Show a window-level action for the outline's second, or until the user picks Go
+    /// or Skip in preview.
+    fn show(&mut self, text: String) -> Proceed {
         let text = format!("{}: {text}", self.progress);
-        !self.stopped()
-            && self.people.presenter.about_to_act(&Preview {
-                text,
-                bounds: None,
-                approved: false,
-            })
+        if self.stopped() {
+            return Proceed::Stop;
+        }
+        self.people.presenter.about_to_act(&Preview {
+            text,
+            bounds: None,
+            approved: false,
+        })
     }
 
     fn execute(&mut self, action: &Action, table: &Table) -> Execution {
@@ -534,11 +540,16 @@ impl State<'_, '_> {
     /// action ended once it was shown, for the activity log; `None` when it was refused
     /// before then.
     fn run_on_desk(&mut self, op: &Op) -> (Execution, Option<StepOutcome>) {
-        let stopped = || {
-            (
+        let held_back = |shown| match shown {
+            Proceed::Skip => Some((
+                Execution::Failed(SKIPPED_BY_USER.into()),
+                Some(StepOutcome::Skipped),
+            )),
+            Proceed::Stop => Some((
                 Execution::Failed(STOPPED_BY_USER.into()),
                 Some(StepOutcome::Stopped),
-            )
+            )),
+            Proceed::Act => None,
         };
         let seen = |seen: bool| {
             StepOutcome::Completed(if seen {
@@ -555,8 +566,9 @@ impl State<'_, '_> {
         };
         match op {
             Op::Open { app } => {
-                if !self.show(format!("Opening \"{}\"", shell::brief(app, 28))) {
-                    return stopped();
+                let shown = self.show(format!("Opening \"{}\"", shell::brief(app, 28)));
+                if let Some(held_back) = held_back(shown) {
+                    return held_back;
                 }
                 match self.desk.open(app) {
                     Ok(opened) => {
@@ -583,8 +595,8 @@ impl State<'_, '_> {
                     self.halt = Some(Halt::Password);
                     return (Execution::Failed(secret_field::PASSWORD_REFUSAL.into()), None);
                 }
-                if !self.show(format!("Pressing {keys}")) {
-                    return stopped();
+                if let Some(held_back) = held_back(self.show(format!("Pressing {keys}"))) {
+                    return held_back;
                 }
                 match self.desk.press(&chord) {
                     Ok(changed) => {
@@ -734,6 +746,7 @@ impl State<'_, '_> {
                 Execution::Failed("Howl never runs administrator actions".into())
             }
             StepOutcome::Stopped => Execution::Failed(STOPPED_BY_USER.into()),
+            StepOutcome::Skipped => Execution::Failed(SKIPPED_BY_USER.into()),
             StepOutcome::ActionFailed(error) => {
                 Execution::Failed(format!("the action on \"{name}\" failed ({error:?})"))
             }
@@ -801,9 +814,9 @@ impl Operator for TaskOperator<'_, '_> {
         answer == Some(Answer::Approved)
     }
 
-    fn about_to_act(&mut self, planned: &Planned<'_>) -> bool {
+    fn about_to_act(&mut self, planned: &Planned<'_>) -> Proceed {
         if (self.people.stopped)() {
-            return false;
+            return Proceed::Stop;
         }
         self.people.presenter.about_to_act(&Preview {
             text: format!(
@@ -1726,13 +1739,13 @@ mod tests {
             false
         }
 
-        fn about_to_act(&mut self, preview: &Preview) -> bool {
+        fn about_to_act(&mut self, preview: &Preview) -> Proceed {
             if let Some(focus) = &self.focus {
                 focus.set(true);
             }
             self.previews.push(preview.text.clone());
             self.shown.set(self.shown.get() + 1);
-            self.shown.get() < self.stop_after
+            (self.shown.get() < self.stop_after).into()
         }
 
         fn step_done(&mut self, clause: &str, report: &Report) {

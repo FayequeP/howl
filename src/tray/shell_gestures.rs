@@ -93,9 +93,9 @@ impl Presenter for Shown {
         false
     }
 
-    fn about_to_act(&mut self, preview: &Preview) -> bool {
+    fn about_to_act(&mut self, preview: &Preview) -> Proceed {
         self.previews.push(preview.text.clone());
-        true
+        Proceed::Act
     }
 
     fn stopped(&self) -> bool {
@@ -472,8 +472,8 @@ fn the_log_names_every_control_a_gesture_touches() {
             false
         }
 
-        fn about_to_act(&mut self, _preview: &Preview) -> bool {
-            true
+        fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
+            Proceed::Act
         }
         fn step_done(&mut self, clause: &str, report: &Report) {
             let entry = Entry::step(clause, report);
@@ -513,8 +513,8 @@ fn a_pause_cancels_a_drag_in_progress() {
             false
         }
 
-        fn about_to_act(&mut self, _preview: &Preview) -> bool {
-            true
+        fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
+            Proceed::Act
         }
         fn paused(&self) -> bool {
             true

@@ -17,8 +17,8 @@ use crate::{
     verification::contract::Verification,
 };
 use contract::{
-    Engine, InstructionLoop, NoOperator, Operator, Planned, Report, Resolved, Scope, Settings,
-    SkillOutcome, SkillStop, SplitScope, Stage, Step, StepOutcome,
+    Engine, InstructionLoop, NoOperator, Operator, Planned, Proceed, Report, Resolved, Scope,
+    Settings, SkillOutcome, SkillStop, SplitScope, Stage, Step, StepOutcome,
 };
 use std::time::{Duration, Instant};
 
@@ -88,8 +88,12 @@ impl Engine<'_> {
                 StepOutcome::Completed(Verification::Verified) => continue,
                 StepOutcome::Completed(Verification::Unknown) => SkillStop::Unverified,
                 StepOutcome::NeedsConfirmation(impact) => SkillStop::NeedsConfirmation(impact),
-                // The engine outlines nothing, so `Stopped` cannot come back from it.
-                StepOutcome::Blocked | StepOutcome::Stopped | StepOutcome::PasswordField => {
+                // The engine outlines nothing, so `Stopped` and `Skipped` cannot come
+                // back from it.
+                StepOutcome::Blocked
+                | StepOutcome::Stopped
+                | StepOutcome::Skipped
+                | StepOutcome::PasswordField => {
                     SkillStop::Blocked
                 }
                 StepOutcome::ActionFailed(error) => SkillStop::ActionFailed(error),
@@ -232,12 +236,12 @@ impl InstructionLoop<'_> {
         }
 
         let bounds = self.scope.bounds(target);
-        if !self
+        let shown = self
             .operator
-            .about_to_act(&planned(&element, &proposal, bounds, report.approved))
-        {
+            .about_to_act(&planned(&element, &proposal, bounds, report.approved));
+        if let Some(outcome) = held_back(shown) {
             report.bounds = bounds;
-            report.outcome = StepOutcome::Stopped;
+            report.outcome = outcome;
             return report;
         }
         // The field may have filled in while the action was outlined.
@@ -265,8 +269,8 @@ impl InstructionLoop<'_> {
                     approved: true,
                     ..planned
                 };
-                if !self.operator.about_to_act(&approved) {
-                    report.outcome = StepOutcome::Stopped;
+                if let Some(outcome) = held_back(self.operator.about_to_act(&approved)) {
+                    report.outcome = outcome;
                     return report;
                 }
             }
@@ -321,6 +325,15 @@ impl InstructionLoop<'_> {
     }
 }
 
+/// How a step ends when the user did not let its shown action run.
+fn held_back(shown: Proceed) -> Option<StepOutcome> {
+    match shown {
+        Proceed::Act => None,
+        Proceed::Skip => Some(StepOutcome::Skipped),
+        Proceed::Stop => Some(StepOutcome::Stopped),
+    }
+}
+
 fn planned<'a>(
     target: &'a Element,
     proposal: &'a Proposal,
@@ -351,6 +364,8 @@ struct GestureSide<'a, 'b> {
     /// Where the menu's opener is. A question about a menu item is answered after the
     /// menu closed, so it points at the opener rather than at where the item was.
     opener_bounds: Option<Bounds>,
+    /// The user chose Skip when a control of the gesture was shown.
+    skipped: bool,
 }
 
 impl GestureOperator for GestureSide<'_, '_> {
@@ -391,7 +406,7 @@ impl GestureOperator for GestureSide<'_, '_> {
 
     fn about_to_act(&mut self, target: &Element, _what: &str, bounds: Option<Bounds>) -> bool {
         let approved = self.report.approved;
-        let shown = self.operator.about_to_act(&Planned {
+        match self.operator.about_to_act(&Planned {
             target,
             operation: &CLICK,
             gesture: Some(self.gesture),
@@ -399,11 +414,17 @@ impl GestureOperator for GestureSide<'_, '_> {
             impact: self.report.impact.unwrap_or(Impact::Routine),
             bounds,
             approved,
-        });
-        if shown {
-            self.operator.stage(Stage::Outlined);
+        }) {
+            Proceed::Act => {
+                self.operator.stage(Stage::Outlined);
+                true
+            }
+            Proceed::Skip => {
+                self.skipped = true;
+                false
+            }
+            Proceed::Stop => false,
         }
-        shown
     }
 
     fn stopped(&self) -> bool {
@@ -469,15 +490,16 @@ impl InstructionLoop<'_> {
             return report;
         };
         executor.allow_foreground(foreground);
-        let result = {
+        let (result, skipped) = {
             let mut side = GestureSide {
                 operator: &mut **operator,
                 gesture: &gesture,
                 words: gesture.words(&snapshot),
                 report: &mut report,
                 opener_bounds,
+                skipped: false,
             };
-            gesture::run(
+            let result = gesture::run(
                 executor,
                 &snapshot,
                 &gesture,
@@ -486,7 +508,8 @@ impl InstructionLoop<'_> {
                     require_confirmation,
                     operator: &mut side,
                 },
-            )
+            );
+            (result, side.skipped)
         };
         let target = report
             .target
@@ -515,6 +538,7 @@ impl InstructionLoop<'_> {
                     GestureStop::Declined(impact) => StepOutcome::NeedsConfirmation(impact),
                     GestureStop::NoSuchItem { .. } => StepOutcome::Unmatched,
                     GestureStop::AmbiguousItem => StepOutcome::Ambiguous,
+                    GestureStop::Failed(GestureError::Stopped) if skipped => StepOutcome::Skipped,
                     GestureStop::Failed(GestureError::Stopped) => StepOutcome::Stopped,
                     GestureStop::Failed(GestureError::StaleTarget) => {
                         StepOutcome::ActionFailed(ActionError::StaleTarget)

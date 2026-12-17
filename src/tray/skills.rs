@@ -351,7 +351,7 @@ impl Presenter for Recorder<'_> {
         self.inner.paused()
     }
 
-    fn about_to_act(&mut self, preview: &Preview) -> bool {
+    fn about_to_act(&mut self, preview: &Preview) -> Proceed {
         self.window = NativeDesktop::new()
             .windows()
             .ok()
@@ -539,9 +539,9 @@ mod tests {
     }
 
     impl Presenter for Controls {
-        fn about_to_act(&mut self, _preview: &Preview) -> bool {
+        fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
             self.outlines.set(self.outlines.get() + 1);
-            true
+            Proceed::Act
         }
 
         fn stopped(&self) -> bool {

@@ -1605,7 +1605,9 @@ mod tray_skills {
                 WindowInfo, WindowRef,
             },
         },
-        core::contract::{InstructionLoop, Operator, Planned, Resolved, Scope, Settings, Step},
+        core::contract::{
+            InstructionLoop, Operator, Planned, Proceed, Resolved, Scope, Settings, Step,
+        },
         overlay::contract::WolfState,
         safety::{
             FixedPolicy,
@@ -1621,8 +1623,8 @@ mod tray_skills {
             task::WindowView,
         },
         uia::contract::{
-            ChangeKind, Element, ElementRef, Role, Snapshot, TreeQuality, UiEvent, UiEvents,
-            UiReader,
+            Bounds, ChangeKind, Element, ElementRef, Role, Snapshot, TreeQuality, UiEvent,
+            UiEvents, UiReader,
         },
         verification::EventVerifier,
     };
@@ -1841,6 +1843,10 @@ mod tray_skills {
         stop: Rc<Cell<bool>>,
         /// The person presses the stop key while a step question is open.
         stop_when_asked: bool,
+        /// What the person picks for each action shown, in order; then each one acts.
+        picks: VecDeque<Proceed>,
+        /// The steps a preview showed, with where it outlined them.
+        shown: Vec<(String, Option<Bounds>)>,
     }
 
     impl ReplayUi for Person {
@@ -1852,18 +1858,23 @@ mod tray_skills {
             self.progress.push(text.into());
         }
 
-        fn outline(&mut self, planned: &Planned<'_>) -> bool {
+        fn outline(&mut self, planned: &Planned<'_>) -> Proceed {
             self.outlined.push(planned.target.name.clone());
             if self.stop_at == Some(self.outlined.len()) {
                 self.stop.set(true);
-                return false;
+                return Proceed::Stop;
             }
-            true
+            self.picks.pop_front().unwrap_or(Proceed::Act)
         }
 
-        fn announce_action(&mut self, text: &str) -> bool {
+        fn announce_action(&mut self, text: &str) -> Proceed {
             self.outlined.push(text.into());
-            true
+            self.picks.pop_front().unwrap_or(Proceed::Act)
+        }
+
+        fn show_step(&mut self, text: &str, bounds: Option<Bounds>) -> bool {
+            self.shown.push((text.into(), bounds));
+            !self.stop.get()
         }
 
         fn ask(&mut self, request: &Confirmation) -> bool {
@@ -2364,13 +2375,17 @@ mod tray_skills {
 
         fn progress(&mut self, _text: &str) {}
 
-        fn outline(&mut self, _planned: &Planned<'_>) -> bool {
-            true
+        fn outline(&mut self, _planned: &Planned<'_>) -> Proceed {
+            Proceed::Act
         }
 
-        fn announce_action(&mut self, text: &str) -> bool {
+        fn announce_action(&mut self, text: &str) -> Proceed {
             self.previews.push((text.into(), self.log.borrow().clone()));
-            !self.refuse
+            (!self.refuse).into()
+        }
+
+        fn show_step(&mut self, _text: &str, _bounds: Option<Bounds>) -> bool {
+            true
         }
 
         fn ask(&mut self, _request: &Confirmation) -> bool {

@@ -11,7 +11,8 @@ use howlpc::{
         speech::{SpeechResolver, next_clause},
     },
     core::contract::{
-        InstructionLoop, Operator, Planned, Report, Resolved, Scope, Settings, Step, StepOutcome,
+        InstructionLoop, Operator, Planned, Proceed, Report, Resolved, Scope, Settings, Step,
+        StepOutcome,
     },
     safety::{
         FixedPolicy,
@@ -103,8 +104,9 @@ pub struct Preview {
 }
 
 pub trait Presenter {
-    /// Show the action that is about to run. Return `false` to stop before it does.
-    fn about_to_act(&mut self, preview: &Preview) -> bool;
+    /// Show the action that is about to run. Anything but `Act` keeps it from running:
+    /// `Skip` goes on with the next step, `Stop` ends the instruction.
+    fn about_to_act(&mut self, preview: &Preview) -> Proceed;
 
     /// A step of the instruction ended, run or not. `clause` is the words it came from.
     fn step_done(&mut self, _clause: &str, _report: &Report) {}
@@ -140,8 +142,8 @@ impl Presenter for NoPresenter {
         false
     }
 
-    fn about_to_act(&mut self, _preview: &Preview) -> bool {
-        true
+    fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
+        Proceed::Act
     }
 }
 
@@ -254,9 +256,7 @@ pub fn execute_command_in_window(
                     "No matching control found in the active window.",
                 ),
             };
-            if result.outcome == StepOutcome::Completed(Verification::Verified)
-                && !pending.remaining.trim().is_empty()
-            {
+            if goes_on(result.outcome) && !pending.remaining.trim().is_empty() {
                 let mut rest = execute_spoken(
                     scope,
                     presenter,
@@ -480,9 +480,7 @@ pub fn execute_approved_in_window(
             timeout,
         )
     };
-    if step.outcome == StepOutcome::Completed(Verification::Verified)
-        && !confirmed.remaining.trim().is_empty()
-    {
+    if goes_on(step.outcome) && !confirmed.remaining.trim().is_empty() {
         let mut rest = execute_spoken(
             scope,
             presenter,
@@ -512,6 +510,15 @@ fn resolver(title: Option<&str>) -> SpeechResolver<'_> {
         Some(title) => SpeechResolver::default().with_window_title(title),
         None => SpeechResolver::default(),
     }
+}
+
+/// Whether an instruction goes on with its next clause after a step ended this way: the
+/// step's change was seen, or the user skipped it.
+fn goes_on(outcome: StepOutcome) -> bool {
+    matches!(
+        outcome,
+        StepOutcome::Completed(Verification::Verified) | StepOutcome::Skipped
+    )
 }
 
 fn execute_spoken(
@@ -546,7 +553,7 @@ fn execute_spoken(
         }
         last.executed_any = executed_any;
         dialog = last.dialog.take().or(dialog);
-        if last.outcome != StepOutcome::Completed(Verification::Verified) {
+        if !goes_on(last.outcome) {
             break;
         }
         remaining = tail;
@@ -806,7 +813,7 @@ impl Operator for TrayOperator<'_> {
         }
     }
 
-    fn about_to_act(&mut self, planned: &Planned<'_>) -> bool {
+    fn about_to_act(&mut self, planned: &Planned<'_>) -> Proceed {
         self.presenter.about_to_act(&Preview {
             text: match planned.gesture {
                 Some(gesture) => gesture.doing(&brief(&planned.target.name, NAME_LIMIT)),
@@ -895,6 +902,7 @@ fn action_result(
             None => format!("Confirm \"{shown_name}\" to run."),
         },
         StepOutcome::Stopped => format!("Stopped before acting on \"{shown_name}\"."),
+        StepOutcome::Skipped => format!("Skipped \"{shown_name}\". Nothing was run."),
         StepOutcome::Shown => format!("Here is \"{shown_name}\"."),
         StepOutcome::ActionFailed(_) => format!("Could not act on \"{shown_name}\"."),
         StepOutcome::Completed(Verification::Verified) => match &report.gesture {
@@ -1102,11 +1110,11 @@ mod tests {
             false
         }
 
-        fn about_to_act(&mut self, preview: &Preview) -> bool {
+        fn about_to_act(&mut self, preview: &Preview) -> Proceed {
             self.log.borrow_mut().push(Seen::Preview(preview.clone()));
             let go = self.allow > 0;
             self.allow = self.allow.saturating_sub(1);
-            go
+            go.into()
         }
     }
 
@@ -1284,9 +1292,9 @@ mod tests {
         }
         struct LoadsDraft(Shared);
         impl Presenter for LoadsDraft {
-            fn about_to_act(&mut self, _preview: &Preview) -> bool {
+            fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
                 *self.0.borrow_mut() = "Draft the app restored".into();
-                true
+                Proceed::Act
             }
             fn stopped(&self) -> bool {
                 false
@@ -1421,8 +1429,8 @@ mod tests {
             false
         }
 
-        fn about_to_act(&mut self, _preview: &Preview) -> bool {
-            true
+        fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
+            Proceed::Act
         }
 
         fn reported(&mut self, _scope: &mut dyn Scope, report: &Report) {

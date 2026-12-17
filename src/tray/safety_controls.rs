@@ -6,7 +6,7 @@ use crate::{
     activity_log::{ActivityLog, Answer, Entry},
     shell::{Presenter, Preview},
 };
-use howlpc::core::contract::Report;
+use howlpc::core::contract::{Proceed, Report};
 use std::{
     sync::{
         Arc, Mutex, PoisonError,
@@ -43,6 +43,10 @@ pub const DISPATCH_LIMIT: Duration = Duration::from_secs(2);
 pub const PAUSED_TEXT: &str = "Paused: you used the mouse or keyboard.";
 pub const PAUSED_HINT: &str = "Paused. Continue or Stop?";
 pub const WORKING_TEXT: &str = "Working. Esc twice also stops.";
+/// The Stop bar's text while a step shown in preview waits for Go, Skip or Stop.
+pub const PREVIEW_TEXT: &str = "Preview: nothing runs until you pick Go.";
+/// How long a step shown in preview waits for Go or Skip. No answer counts as Stop.
+pub const PREVIEW_LIMIT: Duration = CONFIRM_TIMEOUT;
 
 /// What a running command shares with the window thread: whether it is paused or
 /// stopped, and the log it writes each step to.
@@ -55,6 +59,8 @@ pub struct TaskControls {
     pub active: AtomicU64,
     /// While Howl's own action is being dispatched.
     pub dispatch: DispatchWindow,
+    /// The Go or Skip for the step a request in preview shows.
+    pub step: StepGate,
 }
 
 impl TaskControls {
@@ -65,6 +71,7 @@ impl TaskControls {
             stopped_through: Arc::new(AtomicU64::new(0)),
             active: AtomicU64::new(0),
             dispatch: DispatchWindow::default(),
+            step: StepGate::default(),
         }
     }
 
@@ -182,6 +189,79 @@ impl PauseLatch {
     }
 }
 
+const IDLE: u8 = 0;
+const WAITING: u8 = 1;
+const GO: u8 = 2;
+const SKIP: u8 = 3;
+
+/// The answer to a step shown in preview. Go and Skip count only while a step waits for
+/// them, so a late or repeated click never answers the step after it.
+#[derive(Debug, Default)]
+pub struct StepGate(AtomicU8);
+
+impl StepGate {
+    fn open(&self) {
+        self.0.store(WAITING, Ordering::SeqCst);
+    }
+
+    pub fn is_waiting(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == WAITING
+    }
+
+    /// The user picked Go (`true`) or Skip. True when a step was waiting for it.
+    pub fn answer(&self, go: bool) -> bool {
+        self.0
+            .compare_exchange(
+                WAITING,
+                if go { GO } else { SKIP },
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+    }
+
+    fn take(&self) -> Option<Proceed> {
+        match self.0.load(Ordering::SeqCst) {
+            GO => Some(Proceed::Act),
+            SKIP => Some(Proceed::Skip),
+            _ => None,
+        }
+    }
+
+    fn close(&self) {
+        self.0.store(IDLE, Ordering::SeqCst);
+    }
+}
+
+/// Show a step in preview and wait for the user's Go or Skip. Stop, or no answer within
+/// `limit`, is `Stop`. A pause holds the step before it is shown, as for any action.
+pub fn wait_for_go(
+    show: &dyn Fn(),
+    stopped: &dyn Fn() -> bool,
+    pause: &PauseLatch,
+    gate: &StepGate,
+    limit: Duration,
+    poll: Duration,
+) -> Proceed {
+    if !pause.hold(stopped, poll) {
+        return Proceed::Stop;
+    }
+    gate.open();
+    show();
+    let shown = Instant::now();
+    let answer = loop {
+        if let Some(answer) = gate.take() {
+            break answer;
+        }
+        if stopped() || shown.elapsed() >= limit {
+            break Proceed::Stop;
+        }
+        thread::sleep(poll);
+    };
+    gate.close();
+    answer
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Dispatch {
     Running(Instant),
@@ -274,13 +354,16 @@ pub fn show_then_wait(
 }
 
 /// The tray's presenter with the safety controls on: each action waits out a pause, can
-/// be stopped while shown, and is written to the activity log when its step ends.
+/// be stopped while shown, and is written to the activity log when its step ends. In
+/// preview, each action first waits for the user's Go or Skip.
 pub struct GuardedPresenter<'a> {
     pub show: &'a dyn Fn(Preview),
     pub stopped: &'a dyn Fn() -> bool,
     pub controls: &'a TaskControls,
     pub dwell: Duration,
     pub poll: Duration,
+    /// Set for a request in preview: how long each action waits for Go or Skip.
+    pub preview: Option<Duration>,
 }
 
 impl Presenter for GuardedPresenter<'_> {
@@ -292,8 +375,35 @@ impl Presenter for GuardedPresenter<'_> {
         self.controls.pause.is_paused()
     }
 
-    fn about_to_act(&mut self, preview: &Preview) -> bool {
+    fn about_to_act(&mut self, preview: &Preview) -> Proceed {
         self.controls.dispatch.end(Instant::now());
+        if let Some(limit) = self.preview {
+            let asking = Preview {
+                text: format!("{} - Go, Skip or Stop?", preview.text),
+                ..preview.clone()
+            };
+            match wait_for_go(
+                &|| (self.show)(asking.clone()),
+                self.stopped,
+                &self.controls.pause,
+                &self.controls.step,
+                limit,
+                self.poll,
+            ) {
+                Proceed::Act => self.controls.log.record(Entry::preview_go()),
+                Proceed::Skip => return Proceed::Skip,
+                Proceed::Stop => {
+                    if !(self.stopped)() {
+                        self.controls.log.record(Entry::note(&format!(
+                            "no Go or Skip in {} s, stopped",
+                            limit.as_secs()
+                        )));
+                        self.controls.request_stop();
+                    }
+                    return Proceed::Stop;
+                }
+            }
+        }
         let go = show_then_wait(
             &|| (self.show)(preview.clone()),
             self.stopped,
@@ -304,7 +414,7 @@ impl Presenter for GuardedPresenter<'_> {
         if go {
             self.controls.dispatch.begin(Instant::now());
         }
-        go
+        go.into()
     }
 
     fn step_done(&mut self, clause: &str, report: &Report) {
@@ -670,15 +780,16 @@ mod tests {
             controls: &controls,
             dwell: DISPATCH_SETTLE + DWELL,
             poll: POLL,
+            preview: None,
         };
         let preview = Preview {
             text: "Opening Notepad".into(),
             bounds: None,
             approved: false,
         };
-        assert!(presenter.about_to_act(&preview));
+        assert_eq!(presenter.about_to_act(&preview), Proceed::Act);
         assert!(controls.dispatch.covers(Instant::now()));
-        assert!(presenter.about_to_act(&preview));
+        assert_eq!(presenter.about_to_act(&preview), Proceed::Act);
         assert!(
             !outline_ended_dispatching.get(),
             "the next outline closes the last dispatch"
@@ -770,6 +881,7 @@ mod tests {
             controls: &controls,
             dwell: DISPATCH_SETTLE + DWELL,
             poll: POLL,
+            preview: None,
         };
         let result = execute_command_in_window(
             &mut scope,
@@ -1033,6 +1145,7 @@ mod tests {
             controls,
             dwell: DWELL,
             poll: POLL,
+            preview: None,
         };
         let timeout = Duration::from_millis(50);
         let result = match approved {
@@ -1129,6 +1242,7 @@ mod tests {
             controls: &controls,
             dwell: DWELL,
             poll: POLL,
+            preview: None,
         };
         presenter.step_done_naming("Click control (other) in \"Order\"", &report, "control");
         let log = std::fs::read_to_string(&path).unwrap();
