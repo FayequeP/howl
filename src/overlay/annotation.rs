@@ -1,7 +1,7 @@
 //! Where a guide's annotations go: a numbered badge on each step's control and, for
 //! the current step, a highlight ring, an arrow from the label and a short note.
 
-use super::{contract::TargetRect, label::Metrics};
+use super::{contract::TargetRect, label::Metrics, layout::Companion};
 
 /// Where a step stands in the guide.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,14 +41,16 @@ pub(super) struct Annotations {
 }
 
 /// The annotations for a guide whose steps point at `targets`, the user on step
-/// `current`, with the label (the companion) at `label` and the current step's note
-/// `note` pixels in size. Everything stays in `work`. A step whose control is not on
-/// screen, or not on this work area, gets no badge. The note goes beside the current
+/// `current`, with the companion at `label` and the current step's note `note` pixels
+/// in size. Everything stays in `work`. The arrow starts at the pill's edge. A step
+/// whose control is not on screen, or not on this work area, gets no badge; the others
+/// go on the first corner of their ring that is clear of the arrowhead and of earlier
+/// badges, else just beside the arrowhead. The note goes beside the current
 /// control, clear of it, the label, the badges and the arrow when space allows, else
 /// clear of the control, else wherever it fits. `None` when nothing is on screen.
 pub(super) fn annotate(
     work: TargetRect,
-    label: TargetRect,
+    label: &Companion,
     targets: &[Option<TargetRect>],
     current: usize,
     note: (i32, i32),
@@ -64,42 +66,80 @@ pub(super) fn annotate(
             .map(|target| pulled_in(target, work, reach))
     };
     let ring = visible(current);
-    let side = metrics.badge;
-    let badges: Vec<Badge> = (0..targets.len())
-        .filter(|_| work.width() >= side && work.height() >= side)
-        .filter_map(|index| {
-            let corner = visible(index)?.grown(reach);
-            let left = (corner.left - side / 2)
-                .min(work.right - side)
-                .max(work.left);
-            let top = (corner.top - side / 2)
-                .min(work.bottom - side)
-                .max(work.top);
-            Some(Badge {
-                at: rect(left, top, left + side, top + side),
-                number: index + 1,
-                stage: match index.cmp(&current) {
-                    std::cmp::Ordering::Less => Stage::Earlier,
-                    std::cmp::Ordering::Equal => Stage::Current,
-                    std::cmp::Ordering::Greater => Stage::Later,
-                },
-            })
-        })
-        .collect();
+    let pill = label.pill;
     let arrow = ring.and_then(|ring| {
         let outer = ring.grown(reach);
-        if label.intersection(outer.grown(metrics.gap)).is_some() {
+        if pill.intersection(outer.grown(metrics.gap)).is_some() {
             return None;
         }
-        let from = nearest(label, centre(outer));
+        let from = nearest(pill, centre(outer));
         let to = nearest(outer, from);
         let length = f64::from(to.0 - from.0).hypot(f64::from(to.1 - from.1));
         (length >= f64::from(2 * metrics.arrow_head)).then_some(Arrow { from, to })
     });
+    let head = arrow.map(|arrow| {
+        let (x, y) = arrow.to;
+        rect(x, y, x + 1, y + 1).grown(metrics.arrow_head + metrics.halo + 1)
+    });
+    let side = metrics.badge;
+    let mut badges: Vec<Badge> = Vec::new();
+    for index in 0..targets.len() {
+        let Some(outer) = visible(index).map(|ring| ring.grown(reach)) else {
+            continue;
+        };
+        if work.width() < side || work.height() < side {
+            break;
+        }
+        let beside_head = head.map_or([None; 4], |head| {
+            let (x, y) = centre(head);
+            [
+                (head.left - side / 2, y),
+                (head.right + side / 2, y),
+                (x, head.top - side / 2),
+                (x, head.bottom + side / 2),
+            ]
+            .map(Some)
+        });
+        let spots: Vec<TargetRect> = [
+            (outer.left, outer.top),
+            (outer.right, outer.top),
+            (outer.left, outer.bottom),
+            (outer.right, outer.bottom),
+        ]
+        .into_iter()
+        .chain(beside_head.into_iter().flatten())
+        .map(|(x, y)| {
+            let (left, top) = (x - side / 2, y - side / 2);
+            clamped(rect(left, top, left + side, top + side), work)
+        })
+        .collect();
+        let off_head =
+            |spot: &&TargetRect| head.is_none_or(|head| spot.intersection(head).is_none());
+        let apart = |spot: &&TargetRect| {
+            off_head(spot)
+                && badges
+                    .iter()
+                    .all(|badge| spot.intersection(badge.at).is_none())
+        };
+        let at = *spots
+            .iter()
+            .find(apart)
+            .or_else(|| spots.iter().find(off_head))
+            .unwrap_or(&spots[0]);
+        badges.push(Badge {
+            at,
+            number: index + 1,
+            stage: match index.cmp(&current) {
+                std::cmp::Ordering::Less => Stage::Earlier,
+                std::cmp::Ordering::Equal => Stage::Current,
+                std::cmp::Ordering::Greater => Stage::Later,
+            },
+        });
+    }
     let note = ring.map(|ring| {
         let size = (note.0.min(work.width()), note.1.min(work.height()));
         let mut avoid: Vec<TargetRect> = badges.iter().map(|badge| badge.at).collect();
-        avoid.push(label);
+        avoid.push(label.bounds());
         place_note(work, ring.grown(reach + metrics.gap), size, &avoid, arrow)
     });
     let arrow_room = arrow.map(|arrow| {
@@ -241,10 +281,17 @@ mod tests {
     }
 
     /// The label where the overlay puts it for `target`.
-    fn label_for(work: TargetRect, target: TargetRect) -> TargetRect {
-        companion(work, Some(target), None, (180, 28), &metrics())
-            .unwrap()
-            .bounds()
+    fn label_for(work: TargetRect, target: TargetRect) -> Companion {
+        companion(work, Some(target), None, (180, 28), &metrics()).unwrap()
+    }
+
+    /// A label that is all pill, at `at`.
+    fn pill_at(at: TargetRect) -> Companion {
+        Companion {
+            pill: at,
+            shadow: at,
+            wolf: None,
+        }
     }
 
     fn inside(area: TargetRect, work: TargetRect) -> bool {
@@ -280,7 +327,7 @@ mod tests {
         let target = targets[current].unwrap();
         let shown = annotate(
             WORK,
-            label_for(WORK, target),
+            &label_for(WORK, target),
             targets,
             current,
             NOTE,
@@ -313,7 +360,7 @@ mod tests {
         assert_eq!(numbers, [1]);
         let shown = annotate(
             WORK,
-            rect(900, 8, 1100, 94),
+            &pill_at(rect(900, 8, 1100, 94)),
             &[None, Some(file)],
             1,
             NOTE,
@@ -371,7 +418,7 @@ mod tests {
     fn a_control_filling_the_work_area_still_gets_a_note_in_it() {
         let shown = annotate(
             WORK,
-            rect(900, 8, 1100, 94),
+            &pill_at(rect(900, 8, 1100, 94)),
             &[Some(WORK)],
             0,
             NOTE,
@@ -388,7 +435,7 @@ mod tests {
         let target = rect(10, 300, 50, 320);
         let shown = annotate(
             narrow,
-            rect(0, 0, 120, 86),
+            &pill_at(rect(0, 0, 120, 86)),
             &[Some(target)],
             0,
             (300, 46),
@@ -406,7 +453,7 @@ mod tests {
         let shown = show(&[Some(target)], 0);
         let arrow = shown.arrow.unwrap();
         assert_eq!(
-            nearest(label, arrow.from),
+            nearest(label.pill, arrow.from),
             arrow.from,
             "starts on the label"
         );
@@ -420,11 +467,11 @@ mod tests {
             for top in (0..1040).step_by(41) {
                 let target = rect(left, top, left + 120, top + 32);
                 let label = label_for(WORK, target);
-                let shown = annotate(WORK, label, &[Some(target)], 0, NOTE, &m).unwrap();
+                let shown = annotate(WORK, &label, &[Some(target)], 0, NOTE, &m).unwrap();
                 assert_kept(&shown, WORK);
                 let note = shown.note.unwrap();
                 assert_eq!(note.intersection(target), None, "{target:?}");
-                assert_eq!(note.intersection(label), None, "{target:?}");
+                assert_eq!(note.intersection(label.bounds()), None, "{target:?}");
                 if let Some(arrow) = shown.arrow {
                     assert!(!crosses(arrow, note), "{target:?}");
                 }
@@ -441,10 +488,8 @@ mod tests {
             rect(-60, 1000, 0, 1040),
             rect(-1000, -100, -900, 2000),
         ] {
-            let label = companion(work, Some(target), None, (270, 43), &m)
-                .unwrap()
-                .bounds();
-            let shown = annotate(work, label, &[Some(target)], 0, (240, 43), &m).unwrap();
+            let label = companion(work, Some(target), None, (270, 43), &m).unwrap();
+            let shown = annotate(work, &label, &[Some(target)], 0, (240, 43), &m).unwrap();
             assert!(inside(shown.window, work), "{target:?}");
             assert!(inside(shown.note.unwrap(), work), "{target:?}");
             assert!(inside(shown.badges[0].at, work), "{target:?}");
@@ -457,7 +502,7 @@ mod tests {
         assert_eq!(
             annotate(
                 WORK,
-                rect(900, 8, 1100, 94),
+                &pill_at(rect(900, 8, 1100, 94)),
                 &[Some(away), None],
                 0,
                 NOTE,
@@ -481,5 +526,96 @@ mod tests {
             assert!(measure(line) + 2 * m.note_padding <= width, "{line}");
         }
         assert_eq!(height, 2 * m.line_height + 2 * m.vertical_padding);
+    }
+
+    /// Whether the arrowhead, from its tip back one head length, runs under `badge`.
+    fn head_under(arrow: Arrow, badge: TargetRect, metrics: &Metrics) -> bool {
+        let (dx, dy) = (
+            f64::from(arrow.to.0 - arrow.from.0),
+            f64::from(arrow.to.1 - arrow.from.1),
+        );
+        let length = dx.hypot(dy);
+        let back = f64::from(metrics.arrow_head) / length;
+        let base = (
+            arrow.to.0 - (dx * back).round() as i32,
+            arrow.to.1 - (dy * back).round() as i32,
+        );
+        crosses(
+            Arrow {
+                from: base,
+                to: arrow.to,
+            },
+            badge,
+        )
+    }
+
+    #[test]
+    fn no_badge_ever_covers_the_arrowhead() {
+        let m = metrics();
+        let work = rect(0, 0, 1024, 720);
+        let mut checked = 0;
+        for left in (0..1024).step_by(23) {
+            for top in (0..720).step_by(19) {
+                let opener = rect(left, top, left + 46, top + 24);
+                let item = rect(left, top + 30, left + 176, top + 58);
+                for (targets, current) in
+                    [(vec![Some(opener)], 0), (vec![Some(opener), Some(item)], 1)]
+                {
+                    let current_target = targets[current].unwrap();
+                    let label = label_for(work, current_target);
+                    let shown = annotate(work, &label, &targets, current, NOTE, &m).unwrap();
+                    let Some(arrow) = shown.arrow else { continue };
+                    checked += 1;
+                    for badge in &shown.badges {
+                        assert!(
+                            !head_under(arrow, badge.at, &m),
+                            "badge {} covers the head of {arrow:?} for {targets:?}",
+                            badge.number
+                        );
+                    }
+                }
+            }
+        }
+        assert!(checked > 1000, "{checked}");
+    }
+
+    #[test]
+    fn adjacent_steps_at_the_work_area_edge_keep_separate_badges() {
+        let m = metrics();
+        let work = rect(0, 0, 1024, 720);
+        let pairs = [
+            (rect(0, 0, 40, 24), rect(0, 24, 180, 54)),
+            (rect(0, 0, 140, 16), rect(0, 16, 140, 32)),
+            (rect(984, 0, 1024, 24), rect(844, 24, 1024, 54)),
+            (rect(0, 680, 60, 720), rect(60, 680, 120, 720)),
+        ];
+        for (first, second) in pairs {
+            for current in [0, 1] {
+                let targets = [Some(first), Some(second)];
+                let label = label_for(work, targets[current].unwrap());
+                let shown = annotate(work, &label, &targets, current, NOTE, &m).unwrap();
+                let [one, two] = shown.badges[..] else {
+                    panic!("two badges: {shown:?}");
+                };
+                assert_eq!(one.at.intersection(two.at), None, "{first:?} {second:?}");
+                assert!(inside(one.at, work) && inside(two.at, work));
+            }
+        }
+    }
+
+    #[test]
+    fn the_arrow_starts_on_the_pill_not_beside_the_wolf() {
+        let m = metrics();
+        let work = rect(0, 0, 1024, 720);
+        for left in (0..1024).step_by(31) {
+            for top in (0..720).step_by(29) {
+                let target = rect(left, top, left + 46, top + 24);
+                let label = companion(work, Some(target), None, (310, 46), &m).unwrap();
+                let shown = annotate(work, &label, &[Some(target)], 0, (96, 28), &m).unwrap();
+                if let Some(arrow) = shown.arrow {
+                    assert_eq!(nearest(label.pill, arrow.from), arrow.from, "{target:?}");
+                }
+            }
+        }
     }
 }

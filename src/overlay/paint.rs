@@ -627,9 +627,7 @@ mod tests {
 
     fn guide(current: usize) -> (Annotations, Metrics) {
         let metrics = Metrics::at_dpi(96);
-        let label = companion(DESKTOP, Some(TARGET), None, (180, 28), &metrics)
-            .unwrap()
-            .bounds();
+        let label = companion(DESKTOP, Some(TARGET), None, (180, 28), &metrics).unwrap();
         let targets = [
             Some(TargetRect {
                 left: 40,
@@ -647,7 +645,7 @@ mod tests {
         ];
         let shown = super::super::annotation::annotate(
             DESKTOP,
-            label,
+            &label,
             &targets,
             current,
             metrics.note_size(120, 1),

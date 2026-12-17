@@ -159,7 +159,8 @@ fn answer(scope: &mut dyn Scope, command: &str, spoken: bool, request: GuideRequ
 }
 
 /// The steps after the menu `menu` at `menu_bounds` opened: its opener, done, then
-/// `item`, now pointed at in the open menu when it can be found there.
+/// `item`, pointed at among the controls now visible when it is there. The menu is
+/// open, so the item is never taken to be in a closed menu again.
 pub(crate) fn opened_menu_tour(
     scope: &mut dyn Scope,
     menu: &str,
@@ -167,7 +168,7 @@ pub(crate) fn opened_menu_tour(
     item: &str,
 ) -> Option<Tour> {
     let snapshot = scope.snapshot();
-    let item_bounds = match guide::locate(item, &snapshot, |element| scope.opens_menu(element)) {
+    let item_bounds = match guide::locate(item, &snapshot, |_| false) {
         Located::Here(element) => scope.bounds(element.reference),
         _ => None,
     };
@@ -961,5 +962,23 @@ mod tests {
         assert_eq!(clicked(&window), [SETTINGS]);
         assert_eq!(result.bounds, Some(place(SETTINGS)));
         assert_eq!(result.tour, None);
+    }
+
+    #[test]
+    fn open_it_points_at_a_menu_item_whose_name_carries_its_shortcut() {
+        for (wanted, item) in [
+            ("Close tab", "Close tab (Ctrl+W)"),
+            ("Save as", "Save as\tCtrl+Shift+S"),
+            ("Save as", "Save as (Ctrl+Shift+S)"),
+        ] {
+            let mut window = Window::default();
+            let first = run(&mut window, &format!("where is {wanted}"), None);
+            window.controls.push((7, Role::Other, item));
+            let opened = run(&mut window, "open it", first.clarification.as_ref());
+            assert_eq!(clicked(&window), [FILE], "{item}");
+            let tour = opened.tour.expect("the opened menu has steps");
+            assert_eq!(tour.current, 1, "{item}");
+            assert_eq!(tour.steps[1].bounds, Some(place(7)), "{item}");
+        }
     }
 }

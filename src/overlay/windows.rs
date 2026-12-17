@@ -818,7 +818,7 @@ unsafe fn present_annotations(windows: &Windows, scene: &Scene) -> Option<()> {
         let targets: Vec<_> = guide.steps.iter().map(|(target, _)| *target).collect();
         let Some(shown) = annotate(
             scene.work,
-            scene.companion.bounds(),
+            &scene.companion,
             &targets,
             guide.current,
             metrics.note_size(widest, lines.len()),
