@@ -200,6 +200,7 @@ fn follow_up(
     guide: Option<GuideFollowUp>,
 ) -> Option<PendingClarification> {
     guide.map(|guide| PendingClarification {
+        earlier: Default::default(),
         original_command: command.to_string(),
         spoken,
         remaining: String::new(),

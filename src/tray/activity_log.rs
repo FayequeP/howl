@@ -138,7 +138,7 @@ impl Entry {
             instruction,
             control,
             action,
-            result: if report.partly_ran {
+            result: if report.menu_opened {
                 "menu opened, then skipped by you in preview; nothing was chosen"
             } else {
                 outcome_text(report.outcome)
@@ -799,7 +799,7 @@ mod tests {
             approved,
             suggested: false,
             dialog: None,
-            partly_ran: false,
+            menu_opened: false,
         }
     }
 
@@ -857,6 +857,7 @@ mod tests {
         ))
         .unwrap();
         let detail = ConfirmationDetail {
+            earlier: Default::default(),
             impact: Impact::Send,
             target: "Message".into(),
             role: Role::Edit,
@@ -918,6 +919,7 @@ mod tests {
         log.append(&Entry::step("right-click the note", &clicked))
             .unwrap();
         let detail = ConfirmationDetail {
+            earlier: Default::default(),
             impact: Impact::Send,
             target: echoed.into(),
             role: Role::Edit,
@@ -983,6 +985,7 @@ mod tests {
             false,
         );
         let detail = ConfirmationDetail {
+            earlier: Default::default(),
             impact: Impact::Send,
             target: value.into(),
             role: Role::Other,
@@ -1042,6 +1045,7 @@ mod tests {
             false,
         );
         let detail = ConfirmationDetail {
+            earlier: Default::default(),
             impact: Impact::Pay,
             target: "Account 4417".into(),
             role: Role::Other,
@@ -1079,6 +1083,7 @@ mod tests {
             "Code [typed text hidden]"
         );
         let detail = ConfirmationDetail {
+            earlier: Default::default(),
             impact: Impact::Delete,
             target: "Delete draft".into(),
             role: Role::Button,
@@ -1097,6 +1102,7 @@ mod tests {
     #[test]
     fn a_live_question_closed_by_stop_is_logged_as_stopped() {
         let detail = ConfirmationDetail {
+            earlier: Default::default(),
             impact: Impact::Delete,
             target: "Delete draft".into(),
             role: Role::Button,

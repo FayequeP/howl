@@ -31,6 +31,8 @@ pub struct PendingClarification {
     pub remaining: String,
     /// Set when this follows a guide answer ("where is X"), whose reply is a guide reply.
     pub guide: Option<Box<GuideFollowUp>>,
+    /// What the instruction's clauses before the question did.
+    pub earlier: Progress,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,6 +47,8 @@ pub struct ConfirmationDetail {
     pub clarification: Option<PendingClarification>,
     /// Set when the question came from a right or double click, drag or menu choice.
     pub gesture: Option<GestureApproval>,
+    /// What the instruction's clauses before the question did.
+    pub earlier: Progress,
 }
 
 /// What a gesture's approval covers. The approved run resolves the words again and
@@ -101,33 +105,42 @@ impl StepResult {
 /// Ends a skipped step's result when nothing of the instruction ran.
 const NOTHING_RUN: &str = " Nothing was run.";
 
-/// What the earlier clauses of an instruction did.
-#[derive(Clone, Copy, Default)]
-struct Progress {
-    ran: bool,
+/// What the earlier clauses of an instruction did: how many ran, and whether any was
+/// skipped. A question to the user carries it, so the answered run goes on from it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    ran: usize,
     skipped: bool,
 }
 
 impl Progress {
     fn after(self, result: &StepResult) -> Self {
+        let ran = result.executed_any || matches!(result.outcome, StepOutcome::Completed(_));
         Self {
-            ran: self.ran
-                || result.executed_any
-                || matches!(result.outcome, StepOutcome::Completed(_)),
+            ran: self.ran + usize::from(ran),
             skipped: self.skipped || result.skipped_any,
         }
     }
 
     /// `last` as the whole instruction's result, so it says what ran and what was
-    /// skipped across all of its clauses.
+    /// skipped across all of its clauses, and a question in it carries them on.
     fn finish(self, mut last: StepResult) -> StepResult {
-        if self.ran
+        if self.ran > 0
             && let Some(head) = last.message.strip_suffix(NOTHING_RUN)
         {
-            last.message = format!("{head} The steps before it ran.");
+            last.message = match self.ran {
+                1 => format!("{head} 1 earlier step ran."),
+                ran => format!("{head} {ran} earlier steps ran."),
+            };
         }
-        last.executed_any |= self.ran;
+        last.executed_any |= self.ran > 0;
         last.skipped_any |= self.skipped;
+        if let Some(confirmation) = last.confirmation.as_mut() {
+            confirmation.earlier = self;
+        }
+        if let Some(clarification) = last.clarification.as_mut() {
+            clarification.earlier = self;
+        }
         last
     }
 }
@@ -272,6 +285,7 @@ pub fn execute_command_in_window(
                         trimmed,
                         &pending.remaining,
                         Some(PendingClarification {
+                            earlier: Progress::default(),
                             original_command: pending.original_command.clone(),
                             spoken: true,
                             remaining: String::new(),
@@ -302,7 +316,7 @@ pub fn execute_command_in_window(
                     None,
                     window_title,
                     timeout,
-                    Progress::default().after(&result),
+                    pending.earlier.after(&result),
                 );
                 rest.dialog = rest.dialog.or(result.dialog);
                 return rest;
@@ -310,7 +324,7 @@ pub fn execute_command_in_window(
             if matches!(result.outcome, StepOutcome::Completed(_)) {
                 result.executed_any = true;
             }
-            return result;
+            return pending.earlier.finish(result);
         }
     }
 
@@ -459,6 +473,7 @@ fn open_guided_menu(
     );
     let shown_item = brief(&item, NAME_LIMIT);
     let follow_up = PendingClarification {
+        earlier: Progress::default(),
         original_command: OPEN_IT.into(),
         spoken,
         remaining: String::new(),
@@ -497,6 +512,7 @@ pub fn execute_approved_in_window(
 ) -> StepResult {
     let mut step = if let Some(pending) = &confirmed.clarification {
         let single_pending = PendingClarification {
+            earlier: Progress::default(),
             original_command: pending.original_command.clone(),
             spoken: pending.spoken,
             remaining: String::new(),
@@ -534,7 +550,7 @@ pub fn execute_approved_in_window(
             None,
             window_title,
             timeout,
-            Progress::default().after(&step),
+            confirmed.earlier.after(&step),
         );
         rest.dialog = rest.dialog.or(step.dialog);
         return rest;
@@ -542,7 +558,7 @@ pub fn execute_approved_in_window(
     if matches!(step.outcome, StepOutcome::Completed(_)) {
         step.executed_any = true;
     }
-    step
+    confirmed.earlier.finish(step)
 }
 
 /// The speech resolver for the scope's current window: a dialog the last action opened
@@ -647,6 +663,7 @@ fn execute_clause(
                 .unwrap_or_else(|| "More than one target matched. Be more specific.".into());
             StepResult {
                 clarification: Some(PendingClarification {
+                    earlier: Progress::default(),
                     original_command: clause.to_string(),
                     spoken: true,
                     remaining: tail.trim().to_string(),
@@ -799,6 +816,15 @@ fn no_menu_item(report: &Report, gesture: &Gesture) -> StepResult {
     }
 }
 
+/// The name of the control `target` refers to in `snapshot`, or an empty name.
+fn control_name(snapshot: &Snapshot, target: ElementRef) -> String {
+    snapshot
+        .elements
+        .iter()
+        .find(|element| element.reference == target)
+        .map_or_else(String::new, |element| element.name.clone())
+}
+
 /// A gesture's result: its question names the gesture and carries every approval so
 /// far, so the approved run can complete a gesture with two risky controls.
 fn gesture_result(
@@ -949,8 +975,9 @@ fn action_result(
         },
         StepOutcome::Stopped => format!("Stopped before acting on \"{shown_name}\"."),
         StepOutcome::Skipped => match &report.gesture {
-            Some(Gesture::Choose { item, .. }) if report.partly_ran => format!(
-                "Opened \"{shown_name}\", then skipped \"{}\". Nothing was chosen.",
+            Some(Gesture::Choose { menu, item }) if report.menu_opened => format!(
+                "Opened \"{}\", then skipped \"{}\". Nothing was chosen.",
+                brief(&control_name(&report.before, menu.target()), NAME_LIMIT),
                 brief(item, NAME_LIMIT)
             ),
             _ => format!("Skipped \"{shown_name}\".{NOTHING_RUN}"),
@@ -970,6 +997,7 @@ fn action_result(
     };
     let confirmation = match report.outcome {
         StepOutcome::NeedsConfirmation(impact) => Some(ConfirmationDetail {
+            earlier: Progress::default(),
             impact,
             target: target.name,
             role: target.role,
@@ -986,7 +1014,7 @@ fn action_result(
         message,
         clarification: None,
         confirmation,
-        executed_any: matches!(report.outcome, StepOutcome::Completed(_)) || report.partly_ran,
+        executed_any: matches!(report.outcome, StepOutcome::Completed(_)) || report.menu_opened,
         skipped_any: report.outcome == StepOutcome::Skipped,
         bounds: report.bounds,
         dialog: report.dialog,
@@ -1015,7 +1043,7 @@ fn guide_report(result: &StepResult, pointed: Option<Element>) -> Report {
         approved: false,
         suggested: false,
         dialog: None,
-        partly_ran: false,
+        menu_opened: false,
     }
 }
 

@@ -1236,7 +1236,7 @@ mod tests {
             approved: false,
             suggested: false,
             dialog: None,
-            partly_ran: false,
+            menu_opened: false,
         };
         let mut presenter = GuardedPresenter {
             show: &|_| {},
@@ -1284,7 +1284,7 @@ mod tests {
         picks: Vec<bool>,
     ) -> (StepResult, Vec<Operation>, Vec<Vec<Operation>>) {
         let timeout = Duration::from_millis(50);
-        run_in_preview_with(controls, picks, |scope, presenter| match approved {
+        run_in_preview_with(controls, form(), picks, |scope, presenter| match approved {
             Some(confirmed) => {
                 execute_approved_in_window(scope, presenter, confirmed, None, timeout)
             }
@@ -1297,10 +1297,10 @@ mod tests {
     /// As [`run_in_preview`], with `run` choosing how the instruction is run.
     fn run_in_preview_with(
         controls: &Arc<TaskControls>,
+        snapshot: Snapshot,
         picks: Vec<bool>,
         run: impl FnOnce(&mut dyn Scope, &mut dyn Presenter) -> StepResult,
     ) -> (StepResult, Vec<Operation>, Vec<Vec<Operation>>) {
-        let snapshot = form();
         let dispatched = Dispatched::default();
         let stop = Arc::new(AtomicBool::new(false));
         let user = {
@@ -1420,7 +1420,7 @@ mod tests {
         let controls = Arc::new(controls);
         let command = "click save and click export";
         let (result, dispatched, seen) =
-            run_in_preview_with(&controls, vec![false, false], |scope, presenter| {
+            run_in_preview_with(&controls, form(), vec![false, false], |scope, presenter| {
                 crate::planner::run_in_grammar(
                     scope,
                     presenter,
@@ -1452,9 +1452,99 @@ mod tests {
         assert_eq!(dispatched, vec![Operation::Invoke]);
         assert_eq!(result.outcome, StepOutcome::Skipped);
         assert!(result.executed_any);
+        assert_eq!(result.message, "Skipped \"File name\". 1 earlier step ran.");
+    }
+
+    #[test]
+    fn a_skip_counts_only_the_earlier_steps_that_ran() {
+        let (controls, _) = controls("preview-mixed");
+        let controls = Arc::new(controls);
+        let (result, dispatched, _) = run_in_preview(
+            &controls,
+            "click save and click save and type report.txt into file name",
+            None,
+            vec![false, true, false],
+        );
+        assert_eq!(dispatched, vec![Operation::Invoke]);
+        assert_eq!(result.outcome, StepOutcome::Skipped);
+        assert!(result.executed_any);
+        assert_eq!(result.message, "Skipped \"File name\". 1 earlier step ran.");
+    }
+
+    #[test]
+    fn a_skip_after_a_safety_question_still_counts_the_step_that_ran_before_it() {
+        let (controls, _) = controls("preview-approved-progress");
+        let controls = Arc::new(controls);
+        let (asked, dispatched, _) = run_in_preview(
+            &controls,
+            "click save and click delete draft",
+            None,
+            vec![true],
+        );
+        assert_eq!(dispatched, vec![Operation::Invoke]);
+        assert_eq!(
+            asked.outcome,
+            StepOutcome::NeedsConfirmation(Impact::Delete)
+        );
+        let detail = asked.confirmation.expect("asks before deleting");
+        let (result, dispatched, _) = run_in_preview(&controls, "", Some(&detail), vec![false]);
+        assert!(dispatched.is_empty(), "{dispatched:?}");
+        assert_eq!(result.outcome, StepOutcome::Skipped);
+        assert!(result.executed_any);
         assert_eq!(
             result.message,
-            "Skipped \"File name\". The steps before it ran."
+            "Skipped \"Delete draft\". 1 earlier step ran."
+        );
+    }
+
+    #[test]
+    fn a_skip_after_a_clarifying_question_still_counts_the_step_that_ran_before_it() {
+        let (controls, _) = controls("preview-clarified-progress");
+        let controls = Arc::new(controls);
+        let mut window = form();
+        for (id, name) in [(4, "Search docs"), (5, "Search web")] {
+            window.elements.push(Element {
+                reference: ElementRef { snapshot: 1, id },
+                role: Role::Button,
+                name: name.into(),
+            });
+        }
+        let timeout = Duration::from_millis(50);
+        let (asked, dispatched, _) =
+            run_in_preview_with(&controls, window.clone(), vec![true], |scope, presenter| {
+                execute_command_in_window(
+                    scope,
+                    presenter,
+                    "click save and click search",
+                    false,
+                    None,
+                    None,
+                    None,
+                    timeout,
+                )
+            });
+        assert_eq!(dispatched, vec![Operation::Invoke]);
+        assert_eq!(asked.outcome, StepOutcome::Ambiguous, "{asked:?}");
+        let pending = asked.clarification.expect("asks which search");
+        let (result, dispatched, _) =
+            run_in_preview_with(&controls, window, vec![false], |scope, presenter| {
+                execute_command_in_window(
+                    scope,
+                    presenter,
+                    "web",
+                    true,
+                    Some(&pending),
+                    None,
+                    None,
+                    timeout,
+                )
+            });
+        assert!(dispatched.is_empty(), "{dispatched:?}");
+        assert_eq!(result.outcome, StepOutcome::Skipped, "{result:?}");
+        assert!(result.executed_any);
+        assert_eq!(
+            result.message,
+            "Skipped \"Search web\". 1 earlier step ran."
         );
     }
 

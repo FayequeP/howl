@@ -168,7 +168,7 @@ impl InstructionLoop<'_> {
             approved: false,
             suggested: false,
             dialog: None,
-            partly_ran: false,
+            menu_opened: false,
         };
         let (proposal, suggested) = match step.resolve(&report.before) {
             Resolved::Proposal(proposal) => (proposal, false),
@@ -363,10 +363,8 @@ struct GestureSide<'a, 'b> {
     /// Where the menu's opener is. A question about a menu item is answered after the
     /// menu closed, so it points at the opener rather than at where the item was.
     opener_bounds: Option<Bounds>,
-    /// The user chose Skip when a control of the gesture was shown.
-    skipped: bool,
-    /// The user chose Go on a control of the gesture.
-    acted: bool,
+    /// The control of the gesture the user chose Skip on when it was shown.
+    skipped: Option<ElementRef>,
 }
 
 impl GestureOperator for GestureSide<'_, '_> {
@@ -418,11 +416,10 @@ impl GestureOperator for GestureSide<'_, '_> {
         }) {
             Proceed::Act => {
                 self.operator.stage(Stage::Outlined);
-                self.acted = true;
                 true
             }
             Proceed::Skip => {
-                self.skipped = true;
+                self.skipped = Some(target.reference);
                 false
             }
             Proceed::Stop => false,
@@ -492,15 +489,14 @@ impl InstructionLoop<'_> {
             return report;
         };
         executor.allow_foreground(foreground);
-        let (result, skipped, acted) = {
+        let (result, skipped) = {
             let mut side = GestureSide {
                 operator: &mut **operator,
                 gesture: &gesture,
                 words: gesture.words(&snapshot),
                 report: &mut report,
                 opener_bounds,
-                skipped: false,
-                acted: false,
+                skipped: None,
             };
             let result = gesture::run(
                 executor,
@@ -512,7 +508,11 @@ impl InstructionLoop<'_> {
                     operator: &mut side,
                 },
             );
-            (result, side.skipped, side.acted)
+            (result, side.skipped)
+        };
+        let menu_opened = match (&gesture, skipped) {
+            (Gesture::Choose { menu, .. }, Some(at)) => at != menu.target(),
+            _ => false,
         };
         let target = report
             .target
@@ -541,8 +541,8 @@ impl InstructionLoop<'_> {
                     GestureStop::Declined(impact) => StepOutcome::NeedsConfirmation(impact),
                     GestureStop::NoSuchItem { .. } => StepOutcome::Unmatched,
                     GestureStop::AmbiguousItem => StepOutcome::Ambiguous,
-                    GestureStop::Failed(GestureError::Stopped) if skipped => {
-                        report.partly_ran = acted;
+                    GestureStop::Failed(GestureError::Stopped) if skipped.is_some() => {
+                        report.menu_opened = menu_opened;
                         StepOutcome::Skipped
                     }
                     GestureStop::Failed(GestureError::Stopped) => StepOutcome::Stopped,

@@ -2402,6 +2402,7 @@ mod tests {
             title: "Clean up".into(),
         };
         let question = PendingClarification {
+            earlier: Default::default(),
             original_command: "click Delete".into(),
             spoken: false,
             remaining: String::new(),
