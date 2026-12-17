@@ -1400,7 +1400,7 @@ fn an_unconfirmed_act_holds_the_named_acts_behind_it() {
 }
 
 #[test]
-fn guesses_behind_a_held_step_are_cancelled_but_steps_on_the_seen_screen_stay_held() {
+fn steps_planned_after_an_action_that_did_not_work_are_cancelled() {
     let reply = [
         r#"{"step":1,"goal":"The File menu is open"}"#,
         r#"{"act":1,"step":1,"do":"click","control":2}"#,
@@ -1413,11 +1413,12 @@ fn guesses_behind_a_held_step_are_cancelled_but_steps_on_the_seen_screen_stay_he
     rig.screen = notepad(&rig.trace).ignore(2);
     let mut task = task("open File, then type Hi and Save As");
     assert_eq!(rig.run(&mut task), Outcome::Asked("Stuck".into()));
-    assert_eq!(task.queue().act(2).unwrap().state, ActState::Queued);
+    assert_eq!(rig.executed(), ["exec act 1: click 2"]);
+    assert_eq!(task.queue().act(2).unwrap().state, ActState::Dropped);
     assert_eq!(task.queue().step(3).unwrap().state, StepState::Cancelled);
     assert!(
         rig.prompt(2)
-            .contains("step 2 queued (act 2 to play): Text is typed\nstep 3 cancelled")
+            .contains("step 2 cancelled: Text is typed\nstep 3 cancelled")
     );
 }
 

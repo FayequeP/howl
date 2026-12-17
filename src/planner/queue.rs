@@ -3,6 +3,7 @@ use super::{
     boundary::Snapshot,
     reply::Record,
 };
+use std::collections::HashSet;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StepState {
@@ -291,10 +292,10 @@ impl StepQueue {
         }
     }
 
-    /// Cancel the steps behind a step that holds the plan whose every action names its
-    /// control: they were planned for a screen that did not come. Steps with control ids
-    /// were planned on a screen the model saw, so they stay held.
-    pub fn cancel_guesses(&mut self) {
+    /// Cancel the steps behind a step that holds the plan whose every action is one of
+    /// `guesses`, the actions planned for a screen an earlier action would open: that
+    /// screen did not come. Other steps stay held.
+    pub fn cancel_guesses(&mut self, guesses: &HashSet<ActId>) {
         let Some(held) = self.steps.iter().position(|step| step.state.holds()) else {
             return;
         };
@@ -304,9 +305,10 @@ impl StepQueue {
                 step.state == StepState::Queued
                     && !step.acts.is_empty()
                     && step.acts.iter().all(|id| {
-                        self.act(*id).is_some_and(|act| {
-                            act.state == ActState::Queued && act.action.name.is_some()
-                        })
+                        guesses.contains(id)
+                            && self
+                                .act(*id)
+                                .is_some_and(|act| act.state == ActState::Queued)
                     })
             })
             .map(|step| step.id)

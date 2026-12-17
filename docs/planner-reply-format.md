@@ -126,10 +126,12 @@ Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
   that name the action fails without playing (`no control named "<name>" is
   on screen`, `<n> controls are named "<name>"; use the id of the one you
   mean`), so its step holds like any failed step. Safety, proof and holds
-  then apply to the control found, as for any action. Before the next turn,
-  Howl cancels the steps behind a held step whose every action gives a
-  `name`: they were planned for a screen that did not come. Steps that give
-  control ids stay held.
+  then apply to the control found, as for any action.
+- **Guesses.** An action written after an action of the same reply that can
+  change the screen (anything but `type`) is planned for a screen the model
+  has not seen. Before the next turn, Howl cancels each step behind a held
+  step whose every action is such a guess, since the screen it was planned
+  for did not come. Other steps behind a held step stay held.
 - **Done.** `done` is accepted only when every step is done or cancelled and
   nothing is queued. Otherwise Howl refuses it and tells the model which
   steps are open.

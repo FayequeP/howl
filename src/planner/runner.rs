@@ -14,7 +14,11 @@ use crate::{
     commands,
     uia::contract::{Element, ElementRef, Role, Snapshot as Screen, TreeQuality},
 };
-use std::{collections::HashMap, fmt, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+    time::Duration,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
@@ -149,6 +153,9 @@ pub struct Task {
     /// The window each key press without a control was planned in. A key press goes
     /// wherever the focus is, so it runs only in that window.
     planned_in: HashMap<ActId, (Option<u64>, String)>,
+    /// Actions planned after an action of the same reply that can change the screen,
+    /// for the screen it would open.
+    guesses: HashSet<ActId>,
 }
 
 impl Task {
@@ -170,6 +177,7 @@ impl Task {
             writing: false,
             shown: None,
             planned_in: HashMap::new(),
+            guesses: HashSet::new(),
         }
     }
 
@@ -248,7 +256,7 @@ impl Task {
             if let Some(text) = hands.inbox.poll() {
                 self.add_instruction(text);
             }
-            self.queue.cancel_guesses();
+            self.queue.cancel_guesses(&self.guesses);
             let table = hands.observer.snapshot();
             let plan = self.queue.summary();
             let ids: Vec<ControlId> = table.controls.iter().map(|control| control.id).collect();
@@ -304,6 +312,7 @@ impl Task {
             let mut error: Option<LineError> = None;
             let mut corrected = false;
             let mut acts = 0;
+            let mut moved = false;
             'reading: loop {
                 while let Some(item) = parser.next_record() {
                     let parsed = match item {
@@ -348,6 +357,12 @@ impl Task {
                             }
                             if new_step {
                                 self.new_steps += 1;
+                            }
+                            if let Record::Act(action) = &record {
+                                if moved {
+                                    self.guesses.insert(action.id);
+                                }
+                                moved |= !matches!(action.op, Op::Type { .. });
                             }
                             if let Record::Act(action) = &record
                                 && matches!(action.op, Op::Press { control: None, .. })
