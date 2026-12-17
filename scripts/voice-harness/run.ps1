@@ -1,6 +1,9 @@
 # There is no skip mode: this either captures audio through Howl's microphone or fails.
 # probe.ps1 reports whether a machine can do that.
-param([string]$ReportPath = "$PSScriptRoot/../../target/voice-harness.json")
+param(
+    [string]$ReportPath = "$PSScriptRoot/../../target/voice-harness.json",
+    [string]$SpeedPath = "$PSScriptRoot/../../target/voice-speed.csv"
+)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -8,7 +11,10 @@ $ProgressPreference = 'SilentlyContinue'
 $repo = (Resolve-Path -LiteralPath "$PSScriptRoot/../..").Path
 $cache = [IO.Directory]::CreateDirectory("$repo/target/voice-assets").FullName
 $report = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ReportPath)
-if (Test-Path -LiteralPath $report) { Remove-Item -LiteralPath $report }
+$speed = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($SpeedPath)
+foreach ($old in $report, $speed) {
+    if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old }
+}
 
 function Write-StatusReport([string]$Status, [string]$Reason) {
     @{ schema_version = 1; status = $Status; reason = $Reason } |
@@ -69,6 +75,7 @@ function New-NoisyWave([string]$Clean, [string]$Output) {
 $previousEnvironment = @{
     HOWLPC_VOICE_CASES = $env:HOWLPC_VOICE_CASES
     HOWLPC_VOICE_REPORT = $env:HOWLPC_VOICE_REPORT
+    HOWLPC_VOICE_SPEED = $env:HOWLPC_VOICE_SPEED
     VOSK_DLL = $env:VOSK_DLL
     VOSK_MODEL = $env:VOSK_MODEL
 }
@@ -132,6 +139,7 @@ try {
     $env:HOWLPC_VOICE_CASES = "$cache/cases.json"
     @($cases + $noisyCases) | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $env:HOWLPC_VOICE_CASES -Encoding Ascii
     $env:HOWLPC_VOICE_REPORT = $report
+    $env:HOWLPC_VOICE_SPEED = $speed
     $env:VOSK_DLL = "$cache/vosk/vosk-win64-0.3.45/libvosk.dll"
     $env:VOSK_MODEL = "$cache/model/vosk-model-small-en-us-0.15"
     $test = @('test', '--locked', '-j', '2', '--release', '--test', 'voice_harness')
