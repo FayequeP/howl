@@ -507,7 +507,7 @@ impl State<'_, '_> {
             StepOutcome::ActionFailed(error) => {
                 Execution::Failed(format!("the action on \"{name}\" failed ({error:?})"))
             }
-            StepOutcome::Unmatched | StepOutcome::Ambiguous => {
+            StepOutcome::Unmatched | StepOutcome::Ambiguous | StepOutcome::Shown => {
                 Execution::Failed("the control is no longer on screen".into())
             }
         }

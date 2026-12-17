@@ -31,6 +31,8 @@ pub const HIDDEN_INSTRUCTION: &str = "[instruction hidden: it may contain typed 
 /// Shown in place of an instruction Howl did not understand. Any text in it, a
 /// password or a search included, cannot be told apart from the rest, so none is kept.
 pub const NOT_UNDERSTOOD: &str = "[instruction not understood: not logged]";
+/// The instruction of a guide answer, which points at a control and runs nothing.
+pub const GUIDE_QUESTION: &str = "[where-is question]";
 /// Words that introduce text to type, or a sign-in that carries a secret. An instruction
 /// that resolved to a click or other action without typing is still hidden when it uses
 /// one, since the text in it cannot be told apart.
@@ -95,7 +97,10 @@ impl Entry {
             (StepOutcome::NeedsConfirmation(impact), _) => format!("asked first ({impact:?})"),
             _ => "not needed".to_string(),
         };
-        let instruction = instruction_text(clause, operation);
+        let instruction = match report.outcome {
+            StepOutcome::Shown => GUIDE_QUESTION.to_string(),
+            _ => instruction_text(clause, operation),
+        };
         let (control, action) = match &report.gesture {
             Some(gesture) => {
                 let touched = gesture.touched();
@@ -368,6 +373,7 @@ fn outcome_text(outcome: StepOutcome) -> &'static str {
         StepOutcome::Completed(Verification::Verified) => "done",
         StepOutcome::Completed(Verification::Unknown) => "sent, no change confirmed",
         StepOutcome::Stopped => "stopped before acting",
+        StepOutcome::Shown => "shown, nothing was run",
     }
 }
 
