@@ -11,7 +11,7 @@ use crate::{
 };
 use howlpc::{
     actions::{
-        contract::{Action as UiAction, ActionError, Operation, Route},
+        contract::{Action as UiAction, ActionError, Operation, Receipt, Route},
         desktop::Chord,
         gesture::Gesture,
     },
@@ -33,7 +33,9 @@ use howlpc::{
         contract::{Impact as ProductImpact, Proposal},
         secret_field, typing_into,
     },
-    uia::contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
+    uia::contract::{
+        Element, ElementRef, Role, Snapshot, TreeQuality, UiEvent, UiEvents, UiReader,
+    },
     verification::{EventVerifier, contract::Verification},
 };
 use std::{
@@ -44,6 +46,8 @@ use std::{
 
 /// Shown when no model is on, after what the grammar said.
 pub const NEEDS_MODEL: &str = "A multi-step task needs a model. Switch on a cloud model in model settings, or turn on the local model, then try again.";
+/// Shown when no app window is in front and no model is on to open one.
+const NO_WINDOW: &str = "No app window is in front. Open the app you want Howl to use, then try again, or switch on a model in model settings so Howl can open it for you.";
 const NOT_DOWNLOADED: &str = "A multi-step task needs a model. The local model is on but not downloaded yet: download it in model settings, or switch on a cloud model.";
 const STOPPED_BY_USER: &str = "the user stopped the task";
 /// Why a step the user chose Skip for, when it was shown in preview, did not run.
@@ -140,6 +144,8 @@ pub trait Desk {
     fn switch(&mut self, window: &str) -> Result<bool, String>;
     /// Titles of the open app windows, front first.
     fn windows(&mut self) -> Vec<String>;
+    /// Whether an app window is in front for the desk to act in.
+    fn window_in_front(&self) -> bool;
     /// Press `chord` in the scope's window, wherever its focus is; `true` when a change
     /// was seen. Immediately before sending, after bringing the window to the front,
     /// the desk must look again: it refuses when the keyboard focus is outside the
@@ -153,6 +159,38 @@ pub trait Desk {
     fn is_password(&mut self, element: ElementRef) -> Option<bool>;
     /// Whether the control with keyboard focus is a password field.
     fn focused_is_password(&mut self) -> Option<bool>;
+}
+
+/// The desk's scope while no app window is in front: it shows no controls and acts on
+/// nothing, so the model's first move is to open an app or ask which one.
+pub struct NoWindow;
+
+impl UiReader for NoWindow {
+    fn snapshot(&mut self) -> Snapshot {
+        Snapshot {
+            version: 0,
+            quality: TreeQuality::Usable,
+            elements: Vec::new(),
+        }
+    }
+}
+
+impl UiEvents for NoWindow {
+    fn discard_pending(&mut self) {}
+
+    fn next_event(&mut self, _timeout: Duration) -> Option<UiEvent> {
+        None
+    }
+}
+
+impl Scope for NoWindow {
+    fn execute(&mut self, _action: &UiAction, _route: Route) -> Result<Receipt, ActionError> {
+        Err(ActionError::Unavailable)
+    }
+
+    fn title(&mut self) -> Option<String> {
+        Some("No app window is in front.".into())
+    }
 }
 
 /// Why a key press did not complete.
@@ -637,6 +675,9 @@ impl State<'_, '_> {
                 let Ok(chord) = keys.parse::<Chord>() else {
                     return (Execution::Failed(format!("Howl cannot press {keys}")), None);
                 };
+                if !self.desk.window_in_front() {
+                    return failed("no app window is in front to press keys in; open an app first".into());
+                }
                 let focused = self.desk.focused_is_password();
                 if secret_field::check_chord_into_focus(&chord, focused).is_err() {
                     self.halt = Some(Halt::Password);
@@ -1163,6 +1204,36 @@ pub fn route_unreached(text: &str, pending: Option<&shell::PendingClarification>
         Handler::Unread
     } else {
         Handler::Grammar
+    }
+}
+
+/// What the tray reports for an instruction with no app window in front, when it does
+/// not go to the planner: a guide question only reads a window, as on every path with
+/// one, so with none to read it acts on nothing. `None` sends it to the planner.
+pub fn without_window(text: &str) -> Option<StepResult> {
+    guide::parse(text)?;
+    Some(StepResult {
+        outcome: StepOutcome::Unmatched,
+        message:
+            "No app window is in front, so there is nothing to look in. Open the app, then ask again."
+                .into(),
+        clarification: None,
+        confirmation: None,
+        executed_any: false,
+        skipped_any: false,
+        bounds: None,
+        dialog: None,
+        tour: None,
+    })
+}
+
+/// What the tray says when no model can run a task, given why. With no app window in
+/// front and no model on, it says what to open; any other reason stays as it is.
+pub fn no_model(window_in_front: bool, reason: String) -> String {
+    if !window_in_front && reason == NEEDS_MODEL {
+        NO_WINDOW.to_owned()
+    } else {
+        reason
     }
 }
 
@@ -1761,6 +1832,9 @@ mod tests {
         /// The first press of this key is delivered, then reported as failed, as a
         /// partly accepted SendInput is.
         fails_after_delivery: Option<&'static str>,
+        /// No app window is in front until an app is opened.
+        nothing_in_front: bool,
+        nowhere: NoWindow,
     }
 
     impl FakeDesk {
@@ -1771,6 +1845,9 @@ mod tests {
 
     impl Desk for FakeDesk {
         fn scope(&mut self) -> &mut dyn Scope {
+            if self.nothing_in_front {
+                return &mut self.nowhere;
+            }
             &mut self.windows[self.current]
         }
 
@@ -1782,6 +1859,7 @@ mod tests {
                 .position(|window| window.title.contains(app))
                 .ok_or_else(|| format!("{app} is not installed"))?;
             self.current = index;
+            self.nothing_in_front = false;
             Ok(true)
         }
 
@@ -1807,7 +1885,14 @@ mod tests {
                 .collect()
         }
 
+        fn window_in_front(&self) -> bool {
+            !self.nothing_in_front
+        }
+
         fn press(&mut self, chord: &Chord) -> Result<bool, PressRefused> {
+            if self.nothing_in_front {
+                return Err(PressRefused::Other("no app window is in front".into()));
+            }
             let outside = self
                 .focus_outside_for
                 .take_if(|key| key.parse::<Chord>().ok() == Some(*chord))
@@ -1837,7 +1922,7 @@ mod tests {
         }
 
         fn focused_is_password(&mut self) -> Option<bool> {
-            Some(self.focused_password.get())
+            (!self.nothing_in_front).then(|| self.focused_password.get())
         }
     }
 
@@ -1882,6 +1967,8 @@ mod tests {
                 focused_password: Rc::default(),
                 focus_outside_for: None,
                 fails_after_delivery: None,
+                nothing_in_front: false,
+                nowhere: NoWindow,
             };
             Self {
                 log,
@@ -3213,6 +3300,114 @@ mod tests {
         let ended = rig.run(&mut task("fill the form"), &mut model, true, usize::MAX);
         assert_eq!(model.model.prompts.len(), 2);
         assert_eq!(ended.result.message, "Done: Filled in your name.");
+    }
+
+    #[test]
+    fn with_no_app_window_in_front_the_model_is_told_so_and_opens_the_app_first() {
+        let replies: &[&[&str]] = &[
+            &[
+                r#"{"step":1,"goal":"Notepad is open"}"#,
+                r#"{"act":1,"step":1,"do":"open","app":"Notepad"}"#,
+            ],
+            &[
+                r#"{"step":2,"goal":"The line says buy milk"}"#,
+                r#"{"act":2,"step":2,"do":"type","control":1,"text":"buy milk"}"#,
+                r#"{"done":"Added the line."}"#,
+            ],
+        ];
+        let mut rig = Rig::new();
+        rig.desk.nothing_in_front = true;
+        let mut model = model(replies);
+        let ended = rig.run(
+            &mut task("add a line that says buy milk"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        let first = &model.prompts[0].user;
+        assert!(
+            first.contains(
+                "Window: No app window is in front.\nControls (id|role|name|value|enabled):\nPlan"
+            ),
+            "{first}"
+        );
+        assert_eq!(
+            rig.actions(),
+            ["open Notepad", "type \"buy milk\" into Text editor"]
+        );
+        assert_eq!(ended.result.message, "Done: Added the line.");
+    }
+
+    #[test]
+    fn with_no_app_window_in_front_a_typing_key_is_refused_and_the_model_can_open_an_app() {
+        for keys in ["a", "ctrl+v"] {
+            let first = format!(r#"{{"act":1,"step":1,"do":"press","keys":"{keys}"}}"#);
+            let replies: &[&[&str]] = &[
+                &[r#"{"step":1,"goal":"The text is typed"}"#, &first],
+                &[
+                    r#"{"step":1,"goal":"Notepad is open"}"#,
+                    r#"{"act":2,"step":1,"do":"open","app":"Notepad"}"#,
+                ],
+                &[r#"{"done":"Opened Notepad."}"#],
+            ];
+            let mut rig = Rig::new();
+            rig.desk.nothing_in_front = true;
+            let mut model = model(replies);
+            let ended = rig.run(&mut task("type hello"), &mut model, true, usize::MAX);
+            assert_eq!(
+                rig.actions(),
+                ["open Notepad"],
+                "{keys}: nothing was pressed"
+            );
+            let second = &model.prompts[1].user;
+            assert!(
+                second.contains("no app window is in front"),
+                "{keys}: {second}"
+            );
+            assert!(!second.contains("password"), "{keys}: {second}");
+            assert_eq!(ended.result.message, "Done: Opened Notepad.", "{keys}");
+        }
+    }
+
+    #[test]
+    fn with_no_app_window_in_front_a_guide_question_acts_on_nothing() {
+        let result = without_window("where is Word Wrap in Notepad").expect("answered here");
+        assert!(!result.executed_any);
+        assert!(
+            result.message.starts_with("No app window is in front"),
+            "{}",
+            result.message
+        );
+        assert!(
+            without_window("open notepad").is_none(),
+            "the planner gets it"
+        );
+        assert!(without_window("add a line that says buy milk").is_none());
+    }
+
+    #[test]
+    fn with_no_app_window_in_front_only_a_model_that_is_off_asks_to_open_an_app() {
+        let small = saved_local(None, Some(4 << 30));
+        let big = saved_local(None, Some(16 << 30));
+        let ready = |_: &ModelSpec| Ok(());
+        let missing = |spec: &ModelSpec| {
+            Err(LocalModelError::NotDownloaded {
+                item: spec.name.to_owned(),
+            })
+        };
+        let reason = |choice| match choice {
+            Choice::None(reason) => reason,
+            other => panic!("{other:?}"),
+        };
+        let off = reason(choose(Ok(ModelSettings::Off), small, ready));
+        let not_downloaded = reason(choose(Ok(ModelSettings::Off), big, missing));
+        let unreadable = reason(choose(Err(ModelFailure::InvalidSettings), small, ready));
+        assert_eq!(no_model(false, off.clone()), NO_WINDOW);
+        assert_eq!(no_model(false, not_downloaded.clone()), NOT_DOWNLOADED);
+        assert_eq!(no_model(false, unreadable.clone()), unreadable);
+        assert!(unreadable.contains(ModelFailure::InvalidSettings.message()));
+        assert_eq!(no_model(true, off), NEEDS_MODEL, "a window is in front");
+        assert_eq!(no_model(true, not_downloaded), NOT_DOWNLOADED);
     }
 
     #[test]
@@ -5044,23 +5239,27 @@ mod tray {
     }
 
     struct LiveDesk {
-        scope: WindowScope,
+        /// `None` while no app window is in front.
+        scope: Option<WindowScope>,
+        nowhere: NoWindow,
         desktop: NativeDesktop,
     }
 
     impl LiveDesk {
-        fn window(&self) -> TargetWindow {
-            TargetWindow {
-                hwnd: self.scope.window().0 as isize,
-                title: self.scope.window_title().to_owned(),
-            }
+        fn window(&self) -> Option<TargetWindow> {
+            self.scope.as_ref().map(|scope| TargetWindow {
+                hwnd: scope.window().0 as isize,
+                title: scope.window_title().to_owned(),
+            })
         }
 
         /// Act on `window` from now on.
         fn attach(&mut self, window: WindowInfo) -> Result<(), String> {
             let title = window.title.clone();
-            self.scope = WindowScope::attach(HWND(window.window.handle as *mut _), window.title)
-                .map_err(|_| format!("could not read the \"{title}\" window"))?;
+            self.scope = Some(
+                WindowScope::attach(HWND(window.window.handle as *mut _), window.title)
+                    .map_err(|_| format!("could not read the \"{title}\" window"))?,
+            );
             Ok(())
         }
     }
@@ -5114,7 +5313,10 @@ mod tray {
 
     impl Desk for LiveDesk {
         fn scope(&mut self) -> &mut dyn Scope {
-            &mut self.scope
+            match &mut self.scope {
+                Some(scope) => scope,
+                None => &mut self.nowhere,
+            }
         }
 
         fn open(&mut self, app: &str) -> Result<bool, String> {
@@ -5147,8 +5349,15 @@ mod tray {
                 .unwrap_or_default()
         }
 
+        fn window_in_front(&self) -> bool {
+            self.scope.is_some()
+        }
+
         fn press(&mut self, chord: &Chord) -> Result<bool, PressRefused> {
-            let window = self.scope.window();
+            let Some(scope) = &mut self.scope else {
+                return Err(PressRefused::Other("no app window is in front".into()));
+            };
+            let window = scope.window();
             let handle = window.0 as usize;
             let target = self
                 .desktop
@@ -5173,16 +5382,16 @@ mod tray {
                 }
             }
             // Look again now that the window is in front, right before sending.
-            press_check(chord, focus_in(window), self.scope.focused_is_password())?;
+            press_check(chord, focus_in(window), scope.focused_is_password())?;
             // A key such as Ctrl+A or Delete in an editor changes only the focused
             // control's selection or text, not the window.
-            let text = self.scope.focused_text_state();
+            let text = scope.focused_text_state();
             match self.desktop.execute(&DesktopAction::Press {
                 target: WindowSelector::Window(target),
                 chord: *chord,
             }) {
                 Ok(DesktopReport::Pressed(report)) => Ok(!report.changes.is_empty()
-                    || text.is_some_and(|before| self.scope.focused_text_state() != Some(before))),
+                    || text.is_some_and(|before| scope.focused_text_state() != Some(before))),
                 Ok(_) => Ok(false),
                 Err(error) => {
                     let problem = format!("could not press {chord}: {error}");
@@ -5196,15 +5405,15 @@ mod tray {
         }
 
         fn identity(&mut self, element: ElementRef) -> Option<Vec<i32>> {
-            self.scope.runtime_id(element)
+            self.scope.as_mut()?.runtime_id(element)
         }
 
         fn is_password(&mut self, element: ElementRef) -> Option<bool> {
-            self.scope.is_password(element)
+            self.scope.as_mut()?.is_password(element)
         }
 
         fn focused_is_password(&mut self) -> Option<bool> {
-            self.scope.focused_is_password()
+            self.scope.as_mut()?.focused_is_password()
         }
     }
 
@@ -5228,12 +5437,12 @@ mod tray {
     /// or the planner; an ambiguous name asks which one and opens nothing. Opening asks
     /// first when the planner's trusted safety would; switching launches nothing.
     fn quick_open(
-        target: &TargetWindow,
+        target: Option<&TargetWindow>,
         name: &str,
         switch_only: bool,
         ask: &mut dyn FnMut(&Question) -> Option<Answer>,
         log: &dyn Fn(Entry),
-    ) -> Option<(TargetWindow, StepResult, bool)> {
+    ) -> Option<(Option<TargetWindow>, StepResult, bool)> {
         let mut desktop = NativeDesktop::new();
         let opening = match switch_only {
             true => desktop
@@ -5242,7 +5451,7 @@ mod tray {
                 .map(Opening::Switch),
             false => desktop.opening(name),
         };
-        let stay = |message: &str| Some((target.clone(), said(message, None), false));
+        let stay = |message: &str| Some((target.cloned(), said(message, None), false));
         let opening = match opening {
             Ok(opening) => opening,
             Err(DesktopError::NoMatch | DesktopError::AppNotFound | DesktopError::InvalidApp) => {
@@ -5289,13 +5498,12 @@ mod tray {
             outcome,
             approved,
         ));
-        let window = window.map_or_else(
-            || target.clone(),
-            |window| TargetWindow {
+        let window = window
+            .map(|window| TargetWindow {
                 hwnd: window.window.handle as isize,
                 title: window.title,
-            },
-        );
+            })
+            .or_else(|| target.cloned());
         Some((window, said(&message, Some(outcome)), false))
     }
 
@@ -5321,12 +5529,14 @@ mod tray {
         /// planner takes over: `answer` continues the task whose
         /// question the user is answering in this window; otherwise a new task starts.
         /// `status` shows what Howl waits on, such as the local model loading.
+        /// With no app window in front (`target` is `None`) the planner gets the
+        /// instruction at once, starting from no window, so it can open an app first.
         /// Returns the window the request ended in, its result, and whether the model
         /// asked a question.
         #[allow(clippy::too_many_arguments)]
         pub fn run(
             &mut self,
-            target: &TargetWindow,
+            target: Option<&TargetWindow>,
             text: &str,
             spoken: bool,
             pending: Option<&PendingClarification>,
@@ -5336,17 +5546,21 @@ mod tray {
             log: &dyn Fn(Entry),
             stopped: &dyn Fn() -> bool,
             status: &dyn Fn(&str),
-        ) -> (TargetWindow, StepResult, bool) {
+        ) -> (Option<TargetWindow>, StepResult, bool) {
             self.planned = false;
             self.note = None;
-            let waiting = self.asked.take(target.hwnd, answer, Instant::now());
+            let waiting = self.asked.take(
+                target.map_or(0, |target| target.hwnd),
+                answer,
+                Instant::now(),
+            );
             let fresh = waiting.is_none() && pending.is_none() && !answer;
             let quick = quick::parse(text).filter(|_| fresh);
             match quick {
                 Some(Quick::Again) => {
                     let Some((last, spoken)) = self.last.clone() else {
                         return (
-                            target.clone(),
+                            target.cloned(),
                             said("There is nothing to do again yet.", None),
                             false,
                         );
@@ -5363,6 +5577,34 @@ mod tray {
             {
                 return done;
             }
+            let Some(target) = target else {
+                if let Some(Quick::Open(name)) = quick
+                    && let Some(done) = quick_open(None, name, false, ask, log)
+                {
+                    return done;
+                }
+                if let Some(result) = without_window(text) {
+                    return (None, result, false);
+                }
+                let task = match waiting {
+                    Some(mut task) => {
+                        task.instruct(text);
+                        task
+                    }
+                    None => task(text),
+                };
+                let people = People {
+                    presenter,
+                    ask,
+                    log,
+                    stopped,
+                    // `plan` asks the model it picks.
+                    model_on: &|| false,
+                };
+                let planned = self.plan(None, task, None, people, status);
+                self.planned = planned.1.executed_any;
+                return planned;
+            };
             if waiting.is_none() {
                 match live::route(target, text, pending) {
                     Handler::Planner => {
@@ -5374,20 +5616,20 @@ mod tray {
                             // `plan` asks the model it picks.
                             model_on: &|| false,
                         };
-                        return self.plan(target, task(text), None, people, status);
+                        return self.plan(Some(target), task(text), None, people, status);
                     }
-                    Handler::Unread => return (target.clone(), unread_window(), false),
+                    Handler::Unread => return (Some(target.clone()), unread_window(), false),
                     Handler::Grammar => {}
                 }
             }
             let (window, result) = live::run_on_window(target, text, spoken, pending, presenter);
             if !takes_over(text, &result, pending, stopped()) {
-                return (window, result, false);
+                return (Some(window), result, false);
             }
             // The grammar's "open" clicks a control of that name first; with none, the
             // app, folder, path, link or mail draft opens with no model.
             if let Some(Quick::Open(name)) = quick
-                && let Some(done) = quick_open(&window, name, false, ask, log)
+                && let Some(done) = quick_open(Some(&window), name, false, ask, log)
             {
                 return done;
             }
@@ -5406,7 +5648,7 @@ mod tray {
                 // `plan` asks the model it picks.
                 model_on: &|| false,
             };
-            let planned = self.plan(&window, task, grammar, people, status);
+            let planned = self.plan(Some(&window), task, grammar, people, status);
             self.planned = planned.1.executed_any;
             planned
         }
@@ -5424,12 +5666,12 @@ mod tray {
         #[allow(clippy::too_many_arguments)]
         fn plan(
             &mut self,
-            target: &TargetWindow,
+            target: Option<&TargetWindow>,
             mut task: PlanTask,
             grammar: Option<StepResult>,
             people: People<'_>,
             status: &dyn Fn(&str),
-        ) -> (TargetWindow, StepResult, bool) {
+        ) -> (Option<TargetWindow>, StepResult, bool) {
             let not_run = |message: String| {
                 let mut result = grammar.clone().unwrap_or_else(|| StepResult {
                     outcome: StepOutcome::Unmatched,
@@ -5443,8 +5685,9 @@ mod tray {
                     tour: None,
                 });
                 result.message = format!("{} {message}", result.message).trim().to_owned();
-                (target.clone(), result, false)
+                (target.cloned(), result, false)
             };
+            let needs_model = |reason: &str| not_run(no_model(target.is_some(), reason.to_owned()));
             let saved_cloud = || {
                 SettingsFile::default_location().map_or(Ok(ModelSettings::Off), |file| file.load())
             };
@@ -5465,14 +5708,14 @@ mod tray {
             };
             let mut cloud_model;
             let model: &mut dyn Model = match choice {
-                Choice::None(message) => return not_run(message),
+                Choice::None(message) => return needs_model(&message),
                 Choice::Cloud(settings) => {
                     match models::open(&settings, CredentialStore::default()) {
                         Ok(Some(model)) => {
                             cloud_model = model;
                             &mut cloud_model
                         }
-                        Ok(None) => return not_run(NEEDS_MODEL.into()),
+                        Ok(None) => return needs_model(NEEDS_MODEL),
                         Err(failure) => {
                             return not_run(format!("{} Nothing was run.", failure.message()));
                         }
@@ -5480,7 +5723,7 @@ mod tray {
                 }
                 Choice::Local(spec) => {
                     let Some(install) = install else {
-                        return not_run(NOT_DOWNLOADED.into());
+                        return needs_model(NOT_DOWNLOADED);
                     };
                     let config = LocalModelConfig::new(install, spec.clone());
                     if self
@@ -5497,12 +5740,20 @@ mod tray {
                     local
                 }
             };
-            let Ok(scope) = WindowScope::attach(HWND(target.hwnd as *mut _), target.title.clone())
-            else {
-                return not_run(format!("Could not connect to \"{}\".", target.title));
+            let scope = match target {
+                Some(target) => {
+                    match WindowScope::attach(HWND(target.hwnd as *mut _), target.title.clone()) {
+                        Ok(scope) => Some(scope),
+                        Err(_) => {
+                            return not_run(format!("Could not connect to \"{}\".", target.title));
+                        }
+                    }
+                }
+                None => None,
             };
             let mut desk = LiveDesk {
                 scope,
+                nowhere: NoWindow,
                 desktop: NativeDesktop::new(),
             };
             let ended = run(
@@ -5522,9 +5773,140 @@ mod tray {
             let window = desk.window();
             self.note = ended.note;
             if ended.asked {
-                self.asked.keep(window.hwnd, task, Instant::now());
+                self.asked.keep(
+                    window.as_ref().map_or(0, |window| window.hwnd),
+                    task,
+                    Instant::now(),
+                );
             }
             (window, ended.result, ended.asked)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::shell::NoPresenter;
+        use howlpc::planner::fakes::{ScriptedModel, trace};
+        use std::{process::Command, thread};
+        use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, ShowWindow};
+
+        /// Minimize every window, as Show desktop does, and wait until no app window is
+        /// left for Howl to target. A dialog Minimize all skips, such as a System
+        /// Properties box a runner left open, is minimized on its own.
+        fn show_desktop() {
+            Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "(New-Object -ComObject Shell.Application).MinimizeAll()",
+                ])
+                .status()
+                .expect("run Show desktop");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while let Some(window) = live::find_target_window(std::process::id()) {
+                assert!(
+                    Instant::now() < deadline,
+                    "an app window is still in front: {window:?}"
+                );
+                unsafe {
+                    let _ = ShowWindow(HWND(window.hwnd as *mut _), SW_MINIMIZE);
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+
+        #[test]
+        #[ignore = "requires an interactive Windows desktop"]
+        fn open_notepad_with_the_desktop_in_front_opens_it_and_ends_in_its_window() {
+            show_desktop();
+            let mut model = [
+                [
+                    r#"{"step":1,"goal":"Notepad is open"}"#,
+                    r#"{"act":1,"step":1,"do":"open","app":"Notepad"}"#,
+                ]
+                .as_slice(),
+                &[r#"{"done":"Opened Notepad."}"#],
+            ]
+            .iter()
+            .fold(ScriptedModel::new(&trace()), |model, lines| {
+                model.lines(lines)
+            });
+            let mut desk = LiveDesk {
+                scope: None,
+                nowhere: NoWindow,
+                desktop: NativeDesktop::new(),
+            };
+            let ended = run(
+                &mut task("open notepad"),
+                &mut model,
+                &mut desk,
+                People {
+                    presenter: &mut NoPresenter,
+                    ask: &mut |_| Some(Answer::Approved),
+                    log: &|_| {},
+                    stopped: &|| false,
+                    model_on: &|| true,
+                },
+                &SystemClock::default(),
+                VERIFY_TIMEOUT,
+            );
+            let window = desk.window();
+            if let Some(window) = &window {
+                let mut pid = 0;
+                unsafe { GetWindowThreadProcessId(HWND(window.hwnd as *mut _), Some(&mut pid)) };
+                let _ = Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/F"])
+                    .status();
+            }
+            assert!(
+                model.prompts[0]
+                    .user
+                    .contains("Window: No app window is in front."),
+                "{}",
+                model.prompts[0].user
+            );
+            assert_eq!(ended.result.message, "Done: Opened Notepad.");
+            let window = window.expect("the task ended in a window");
+            assert!(window.title.contains("Notepad"), "{window:?}");
+        }
+
+        #[test]
+        #[ignore = "requires Windows with no model switched on, as on CI"]
+        fn with_no_app_window_and_no_model_a_command_says_what_to_open_and_runs_nothing() {
+            let run = |text| {
+                Tasks::default().run(
+                    None,
+                    text,
+                    false,
+                    None,
+                    false,
+                    &mut NoPresenter,
+                    &mut |_| None,
+                    &|_| {},
+                    &|| false,
+                    &|_| {},
+                )
+            };
+            let (window, result, asked) = run("click Save");
+            assert_eq!(window, None);
+            assert!(!asked);
+            assert!(!result.executed_any);
+            // A runner with 8 GB or more has the local model on by default, not downloaded.
+            assert!(
+                [NO_WINDOW, NOT_DOWNLOADED].contains(&result.message.as_str()),
+                "{}",
+                result.message
+            );
+
+            let (window, result, asked) = run("where is Word Wrap in Notepad");
+            assert_eq!((window, asked, result.executed_any), (None, false, false));
+            assert!(
+                result.message.starts_with("No app window is in front"),
+                "{}",
+                result.message
+            );
         }
     }
 }
