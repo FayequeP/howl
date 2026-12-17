@@ -171,6 +171,7 @@ fn impact_name(impact: Impact) -> &'static str {
         Impact::Pay => "pay",
         Impact::Permissions => "permissions",
         Impact::Install => "install",
+        Impact::Move => "move",
         Impact::Unknown => "unknown",
         Impact::AdminOrUac => "admin",
     }
@@ -184,6 +185,7 @@ fn decode_impact(name: &str) -> Option<Impact> {
         "pay" => Impact::Pay,
         "permissions" => Impact::Permissions,
         "install" => Impact::Install,
+        "move" => Impact::Move,
         "unknown" => Impact::Unknown,
         "admin" => Impact::AdminOrUac,
         _ => return None,

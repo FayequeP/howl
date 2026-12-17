@@ -111,20 +111,27 @@ from the chord, the target window's title, class and process, and the app's stat
 | Left click | Invoke | left click | the window changed: title or text, a window of its process opened or closed, or the foreground moved |
 | Double click | Invoke on list, tree and data items (their default action) | two left clicks | as left click |
 | Right click | ShowContextMenu | right click | a menu of the process with an item is open |
-| Drag | none | press, glide, release under a 3 s lease | as left click |
+| Drag | none: UI Automation has no pattern that drops one element onto another (Drag and DropTarget only describe a drag) | press, glide, release under a 3 s lease | the dragged item, by its UI Automation runtime id, left its place: gone from its container, or moved so it now sits next to the drop target where it was not next to it, or not on that side, before, while every other item kept its order. Other items crossing it, or only the target moving, do not count. A drop that copies counts when the drop target now holds one more control named like the item. The window's title, its text, a clock or a window opening are not enough. Waits up to 3 s |
+| Drag a slider to a number | RangeValue | none: a value outside the slider's range, a read-only slider or one without RangeValue is refused | the slider reads back the value |
 | Open a menu | ExpandCollapse (menu bar items, menu buttons, combo boxes), ShowContextMenu for a context menu; nothing for a plain list, tree or grid, whose items are on screen | left or right click | the opener is expanded or a menu of the process with an item is open |
 | Choose an item | SelectionItem for combo and list items, Invoke for menu items | left click on the item (never in a plain list: an item without SelectionItem is refused) | the menu closed and the combo item is selected, or the window changed from how it was before the menu opened; for a plain list, the item is selected |
 
-Each check waits up to 1 s. The window is read for comparison after Howl brought it
-forward and just before it acts, so neither bringing it forward nor a menu closing
-again counts as the effect. A gesture that ran without its effect is reported, not
-retried: `GestureReport::verification` is then `Unknown` (not confirmed).
+Each check waits up to 1 s unless the table says otherwise. The window is read for
+comparison after Howl brought it forward and just before it acts, so neither bringing
+it forward nor a menu closing again counts as the effect. A gesture that ran without
+its effect is reported, not retried: `GestureReport::verification` is then `Unknown`
+(not confirmed). A drag or slide without its effect is a failure instead
+(`GestureError::NothingMoved`), never done.
 
 ### Rules `gesture::run` enforces
 
 - Every control a gesture touches is assessed exactly as a click on it: an
   `Operation::Invoke` proposal through `assess_resolved_target` and the safety gate.
-  A drag assesses both ends; a menu choice assesses the opener before opening and the
+  A drag assesses both ends, and a drop onto a recycle bin, trash or deleted-items
+  folder (`commands::drop_impact`) always asks as a delete too, whatever else the
+  folder's name asked about; when nothing else asked, it asks once as `Impact::Move`,
+  since a drop moves what is dragged, as a file into another folder.
+  A menu choice assesses the opener before opening and the
   item before choosing, as a button of the window: with the window's text and without
   the menu's other items. "Delete" in a context menu asks like a Delete button does,
   "Continue" in a menu of a window that says the card will be charged asks as Pay, and

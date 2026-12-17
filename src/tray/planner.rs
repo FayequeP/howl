@@ -13,6 +13,7 @@ use howlpc::{
     actions::{
         contract::{Action as UiAction, ActionError, Operation, Route},
         desktop::Chord,
+        gesture::Gesture,
     },
     brain::models::{ModelFailure, ModelSettings},
     commands::guide,
@@ -292,6 +293,7 @@ fn product_impact(impact: Impact) -> ProductImpact {
         Impact::Pay => ProductImpact::Pay,
         Impact::Install => ProductImpact::Install,
         Impact::Permissions => ProductImpact::Permissions,
+        Impact::Move => ProductImpact::Move,
         Impact::Unknown => ProductImpact::Unknown,
         Impact::Unrequested => ProductImpact::Routine,
     }
@@ -304,6 +306,7 @@ fn planner_impact(impact: ProductImpact) -> Impact {
         ProductImpact::Delete => Impact::Delete,
         ProductImpact::Pay => Impact::Pay,
         ProductImpact::Install => Impact::Install,
+        ProductImpact::Move => Impact::Move,
         ProductImpact::Permissions | ProductImpact::AdminOrUac => Impact::Permissions,
         ProductImpact::Unknown => Impact::Unknown,
     }
@@ -318,7 +321,7 @@ fn loop_operation(op: &Op) -> Option<Operation> {
         Op::Toggle { .. } => Some(Operation::Toggle),
         Op::Scroll { lines, .. } => Some(Operation::Scroll { lines: *lines }),
         Op::Select { .. } => Some(Operation::Select),
-        Op::Open { .. } | Op::Press { .. } => None,
+        Op::Open { .. } | Op::Press { .. } | Op::Drag { .. } => None,
     }
 }
 
@@ -444,19 +447,27 @@ impl State<'_, '_> {
         (instruction, control, action)
     }
 
-    /// The control `op` acts on in the latest read, named for the activity log as
-    /// [`activity_log::control_text`] names it against the user's own words.
+    /// The controls `op` acts on in the latest read, named for the activity log as
+    /// [`activity_log::control_text`] names them against the user's own words: one
+    /// control, or for a drag both, as "Report.txt onto Archive".
     fn control_name(&self, op: &Op) -> Option<String> {
-        self.element(op).map(|element| {
-            let operation = loop_operation(op);
-            activity_log::control_text(
-                &element.name,
-                element.role,
-                operation.as_ref(),
-                &self.typed,
-                &self.words,
-            )
-        })
+        let operation = loop_operation(op);
+        let names = op
+            .controls()
+            .into_iter()
+            .map(|control| {
+                self.element_of(control).map(|element| {
+                    activity_log::control_text(
+                        &element.name,
+                        element.role,
+                        operation.as_ref(),
+                        &self.typed,
+                        &self.words,
+                    )
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(names.join(" onto "))
     }
 
     /// Write the user's answer about `op` to the activity log.
@@ -661,18 +672,30 @@ impl State<'_, '_> {
                 ));
             }
         }
-        let Some(operation) = loop_operation(&action.op) else {
-            return Execution::Failed("not a control action".into());
-        };
-        if secret_field::check_secret_field(self.desk.is_password(target), &operation).is_err() {
-            self.halt = Some(Halt::Password);
-            return Execution::Failed(secret_field::PASSWORD_REFUSAL.into());
-        }
         let before = self.typed.clone();
-        self.typed.note(Some(&operation));
-        let proposal = Proposal {
-            action: UiAction { target, operation },
-            impact: product_impact(safety::classify(action, table)),
+        let resolved = match (&action.op, loop_operation(&action.op)) {
+            (Op::Drag { onto, .. }, _) => {
+                let Some(&to) = read.refs.get(onto) else {
+                    return Execution::Failed(format!("control {onto} is no longer on screen"));
+                };
+                // The gesture runner checks each end as a click, asks once as a move
+                // when neither end asks, and refuses a drop onto a password field.
+                Resolved::Gesture(Gesture::Drag { from: target, to })
+            }
+            (_, None) => return Execution::Failed("not a control action".into()),
+            (_, Some(operation)) => {
+                if secret_field::check_secret_field(self.desk.is_password(target), &operation)
+                    .is_err()
+                {
+                    self.halt = Some(Halt::Password);
+                    return Execution::Failed(secret_field::PASSWORD_REFUSAL.into());
+                }
+                self.typed.note(Some(&operation));
+                Resolved::Proposal(Proposal {
+                    action: UiAction { target, operation },
+                    impact: product_impact(safety::classify(action, table)),
+                })
+            }
         };
         let description = safety::describe(action, table);
         let (log_description, log_control, _) = self.log_words(&action.op);
@@ -693,6 +716,7 @@ impl State<'_, '_> {
             approved,
             description,
             log_description,
+            log_control: log_control.clone(),
             model_note: action.confirm.clone(),
             halt: None,
         };
@@ -710,7 +734,7 @@ impl State<'_, '_> {
         }
         .run_on(
             read.snapshot,
-            Step::new(move |_: &Snapshot| Resolved::Proposal(proposal.clone())),
+            Step::new(move |_: &Snapshot| resolved.clone()),
         );
         // A step that waited for an approval it did not get never ran: the answer's own
         // entry records it, or the stop's.
@@ -800,6 +824,8 @@ struct TaskOperator<'a, 'p> {
     /// `description` as the activity log writes it: without the text it types or the
     /// control's name where it may hold field contents.
     log_description: String,
+    /// How the activity log names the step's controls, as [`State::control_name`] does.
+    log_control: String,
     model_note: Option<String>,
     /// Why the task stops after the user did not say yes.
     halt: Option<Halt>,
@@ -821,16 +847,25 @@ impl Operator for TaskOperator<'_, '_> {
         });
         // Stop logs its own line where it closed the question.
         if let Some(answer) = answer.filter(|answer| *answer != Answer::Stopped) {
+            // A question about one control of a gesture is about the whole gesture, such
+            // as the drag of both its controls, never a click on that control.
+            let (control, action) = match planned.words {
+                Some(words) => (self.log_control.clone(), words.action.to_owned()),
+                None => (
+                    activity_log::control_text(
+                        &planned.target.name,
+                        planned.target.role,
+                        Some(planned.operation),
+                        self.typed,
+                        self.words,
+                    ),
+                    activity_log::action_text(planned.operation),
+                ),
+            };
             (self.people.log)(Entry::answered(
                 self.log_description.clone(),
-                activity_log::control_text(
-                    &planned.target.name,
-                    planned.target.role,
-                    Some(planned.operation),
-                    self.typed,
-                    self.words,
-                ),
-                activity_log::action_text(planned.operation),
+                control,
+                action,
                 answer,
                 CONFIRM_TIMEOUT.as_secs(),
             ));
@@ -850,11 +885,7 @@ impl Operator for TaskOperator<'_, '_> {
             return Proceed::Stop;
         }
         self.people.presenter.about_to_act(&Preview {
-            text: format!(
-                "{}: {}",
-                self.progress,
-                shell::preview_text(&planned.target.name, planned.operation)
-            ),
+            text: format!("{}: {}", self.progress, shell::planned_text(planned)),
             bounds: planned.bounds,
             approved: planned.approved,
         })
@@ -1403,7 +1434,13 @@ fn lowercase_first(text: &str) -> String {
 mod tests {
     use super::*;
     use howlpc::{
-        actions::contract::{ActionError, Receipt},
+        actions::{
+            contract::{ActionError, Receipt},
+            gesture::{
+                Click, Effect, Field, GestureError, GestureExecutor, GestureReport, MenuSource,
+                Method, OpenedMenu,
+            },
+        },
         brain::models::SettingsFile,
         planner::{
             SystemClock,
@@ -1581,6 +1618,81 @@ mod tests {
 
         fn title(&mut self) -> Option<String> {
             Some(self.title.clone())
+        }
+
+        fn gestures(&mut self) -> Option<&mut dyn GestureExecutor> {
+            Some(self)
+        }
+    }
+
+    /// A drag moves its source out of the window, unless the window is silent: then
+    /// nothing moves. Other gestures are not used here.
+    impl GestureExecutor for Window {
+        fn click(
+            &mut self,
+            _: ElementRef,
+            _: Click,
+            _: &dyn Fn() -> bool,
+        ) -> Result<GestureReport, GestureError> {
+            Err(GestureError::Unavailable)
+        }
+
+        fn drag(
+            &mut self,
+            from: ElementRef,
+            to: ElementRef,
+            _: &dyn Fn() -> bool,
+        ) -> Result<GestureReport, GestureError> {
+            let (source, onto) = match (self.at(from), self.at(to)) {
+                (Some(source), Some(onto)) => (source.clone(), onto.2.clone()),
+                _ => return Err(GestureError::StaleTarget),
+            };
+            self.log
+                .borrow_mut()
+                .push(format!("drag {} onto {onto}", source.2));
+            if !self.silent {
+                self.controls.retain(|control| control.0 != source.0);
+            }
+            Ok(GestureReport {
+                method: Method::Input,
+                expected: Effect::Dropped,
+                observed: !self.silent,
+            })
+        }
+
+        fn slide(&mut self, _: ElementRef, _: f64) -> Result<GestureReport, GestureError> {
+            Err(GestureError::Unavailable)
+        }
+
+        fn slides(&mut self, _: ElementRef) -> bool {
+            false
+        }
+
+        fn open_menu(
+            &mut self,
+            _: MenuSource,
+            _: &dyn Fn() -> bool,
+        ) -> Result<OpenedMenu, GestureError> {
+            Err(GestureError::Unavailable)
+        }
+
+        fn choose(
+            &mut self,
+            _: ElementRef,
+            _: &dyn Fn() -> bool,
+        ) -> Result<GestureReport, GestureError> {
+            Err(GestureError::Unavailable)
+        }
+
+        fn close_menu(&mut self) {}
+
+        fn is_password(&mut self, field: Field) -> Option<bool> {
+            match field {
+                Field::Control(element) => self
+                    .at(element)
+                    .map(|(_, _, name)| name.contains("Password")),
+                _ => Some(false),
+            }
         }
     }
 
@@ -3761,6 +3873,123 @@ mod tests {
             rig.actions(),
             ["click Paste"],
             "a plain field takes the paste"
+        );
+    }
+
+    const EXPLORER: &[(Role, &str)] = &[
+        (Role::Other, "Report.txt"),
+        (Role::Other, "Archive"),
+        (Role::Other, "Recycle Bin"),
+    ];
+
+    fn explorer_rig() -> Rig {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new("Documents - File Explorer", EXPLORER, &rig.log);
+        rig
+    }
+
+    fn drag_onto(onto: u32) -> ScriptedModel {
+        model(&[&[
+            r#"{"step":1,"goal":"The report is moved"}"#,
+            &format!(r#"{{"act":1,"step":1,"do":"drag","control":1,"onto":{onto}}}"#),
+            r#"{"done":"Moved the report."}"#,
+        ]])
+    }
+
+    #[test]
+    fn a_planner_drag_asks_once_as_a_move_runs_the_drag_and_logs_both_controls() {
+        let mut rig = explorer_rig();
+        let mut task = task("move Report.txt into Archive");
+        let ended = rig.run(&mut task, &mut drag_onto(2), true, usize::MAX);
+        assert_eq!(rig.actions(), ["drag Report.txt onto Archive"]);
+        assert_eq!(task.queue().steps()[0].state, StepState::Done);
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+        assert_eq!(rig.questions.len(), 1, "{:?}", rig.questions);
+        assert_eq!(rig.questions[0].reason, Impact::Move.reason());
+        assert_eq!(
+            rig.questions[0].description,
+            "Drag \"Report.txt\" (other) onto \"Archive\" (other) in \"Documents - File Explorer\""
+        );
+        let lines = rig.log_lines();
+        let step = lines.last().expect("the drag is logged");
+        assert!(
+            fields(step).contains(&"control: Report.txt onto Archive"),
+            "{step}"
+        );
+        assert!(fields(step).contains(&"action: drag"), "{step}");
+        assert!(
+            fields(step).contains(&"approval: approved by you"),
+            "{step}"
+        );
+    }
+
+    #[test]
+    fn a_planner_drag_onto_the_recycle_bin_asks_as_a_delete_and_a_no_drags_nothing() {
+        let mut rig = explorer_rig();
+        let mut task = task("throw away the report");
+        rig.run(&mut task, &mut drag_onto(3), false, usize::MAX);
+        assert_eq!(rig.questions.len(), 1, "{:?}", rig.questions);
+        assert_eq!(rig.questions[0].reason, Impact::Delete.reason());
+        assert!(rig.actions().is_empty(), "{:?}", rig.actions());
+        for line in rig.log_lines() {
+            assert!(
+                !line.contains("Report.txt"),
+                "the user never named it: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_answer_about_a_planner_drag_is_logged_as_the_drag_of_both_controls() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Downloads - File Explorer",
+            &[(Role::Other, "Setup.exe"), (Role::Other, "Recycle Bin")],
+            &rig.log,
+        );
+        let mut task = task("put Setup.exe in the Recycle Bin");
+        rig.run(&mut task, &mut drag_onto(2), true, usize::MAX);
+        let reasons: Vec<_> = rig.questions.iter().map(|q| q.reason).collect();
+        assert_eq!(
+            reasons,
+            [Impact::Delete.reason(), Impact::Install.reason()],
+            "the delete first, then the installer's own risk"
+        );
+        assert_eq!(rig.actions(), ["drag Setup.exe onto Recycle Bin"]);
+        let answers: Vec<String> = rig
+            .log_lines()
+            .into_iter()
+            .filter(|line| line.contains("will run"))
+            .collect();
+        assert_eq!(answers.len(), 2, "{answers:#?}");
+        for line in &answers {
+            let fields = fields(line);
+            assert!(
+                fields.contains(&"control: Setup.exe onto Recycle Bin"),
+                "{line}"
+            );
+            assert!(fields.contains(&"action: drag"), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_planner_drag_that_moved_nothing_fails_and_is_never_done() {
+        let mut rig = explorer_rig();
+        rig.desk.windows[0].silent = true;
+        let mut task = task("move Report.txt into Archive");
+        let ended = rig.run(&mut task, &mut drag_onto(2), true, usize::MAX);
+        assert_eq!(rig.actions(), ["drag Report.txt onto Archive"]);
+        assert!(
+            matches!(task.queue().steps()[0].state, StepState::Failed(_)),
+            "{:?}",
+            task.queue().steps()[0].state
+        );
+        assert_ne!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified)
         );
     }
 

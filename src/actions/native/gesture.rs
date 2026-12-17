@@ -36,6 +36,8 @@ use windows::{
 
 const DRAG_LEASE: Duration = Duration::from_secs(3);
 const EFFECT_TIMEOUT: Duration = Duration::from_millis(1_000);
+/// A dropped file or item can take longer to leave its list than a click takes to show.
+const DRAG_EFFECT_TIMEOUT: Duration = Duration::from_millis(3_000);
 const EFFECT_POLL: Duration = Duration::from_millis(50);
 /// How many passive parts may lie between the hit point and the element.
 const MAX_PART_DEPTH: usize = 3;
@@ -178,19 +180,27 @@ fn combo_shows(combo: &IUIAutomationElement, item: &str) -> bool {
         .is_some_and(|shown| same_name(&shown, item))
 }
 
-/// A part with no action of its own (text, an image, a pane drawing the item): a click
-/// on it is a click on what contains it.
+/// A part with no action of its own (text, an image, a pane drawing the item, or a
+/// read-only value such as a file's name or date cell in Explorer's details view): a
+/// click on it is a click on what contains it.
 fn is_passive_part(element: &IUIAutomationElement) -> bool {
     let has = |id| unsafe { element.GetCurrentPattern(id) }.is_ok();
-    ![
-        UIA_InvokePatternId,
-        UIA_TogglePatternId,
-        UIA_SelectionItemPatternId,
-        UIA_ExpandCollapsePatternId,
-        UIA_ValuePatternId,
-    ]
-    .into_iter()
-    .any(has)
+    let editable = match pattern::<IUIAutomationValuePattern>(element, UIA_ValuePatternId) {
+        Ok(None) => false,
+        Ok(Some(value)) => {
+            !unsafe { value.CurrentIsReadOnly() }.is_ok_and(|read_only| read_only.as_bool())
+        }
+        Err(_) => true,
+    };
+    !editable
+        && ![
+            UIA_InvokePatternId,
+            UIA_TogglePatternId,
+            UIA_SelectionItemPatternId,
+            UIA_ExpandCollapsePatternId,
+        ]
+        .into_iter()
+        .any(has)
 }
 
 /// A list, tree or grid shows its items without being opened, and a click on it would
@@ -497,7 +507,8 @@ impl GestureExecutor for NativeExecutor {
             return Err(GestureError::Unavailable);
         }
         let (source, target) = (self.live(from)?, self.live(to)?);
-        let (lease, before) = self.lease_and_observe(DRAG_LEASE)?;
+        let place = self.session.place_of(&source, &target);
+        let (lease, _) = self.lease_and_observe(DRAG_LEASE)?;
         let start = self.point(&source)?;
         self.hit(&source, start, false)?;
         let end = self.point(&target)?;
@@ -508,10 +519,48 @@ impl GestureExecutor for NativeExecutor {
             &input::drag_cancel((start.x, start.y)),
             stop,
         )?;
-        let observed = wait_for(EFFECT_TIMEOUT, stop, || {
-            before.changed_to(&self.session.observe())
+        let observed = wait_for(DRAG_EFFECT_TIMEOUT, stop, || {
+            place
+                .as_ref()
+                .is_some_and(|place| self.session.dropped(place))
         });
-        Ok(report(Method::Input, Effect::WindowChanged, observed))
+        Ok(report(Method::Input, Effect::Dropped, observed))
+    }
+
+    fn slides(&mut self, target: ElementRef) -> bool {
+        self.live(target)
+            .ok()
+            .and_then(|element| {
+                pattern::<IUIAutomationRangeValuePattern>(&element, UIA_RangeValuePatternId)
+                    .ok()
+                    .flatten()
+            })
+            .is_some_and(|range| {
+                unsafe { range.CurrentIsReadOnly() }.is_ok_and(|read_only| !read_only.as_bool())
+            })
+    }
+
+    fn slide(&mut self, target: ElementRef, value: f64) -> Result<GestureReport, GestureError> {
+        let element = self.live(target)?;
+        let range = pattern::<IUIAutomationRangeValuePattern>(&element, UIA_RangeValuePatternId)
+            .map_err(failed)?
+            .ok_or(GestureError::Unavailable)?;
+        let (read_only, minimum, maximum) = unsafe {
+            (
+                range.CurrentIsReadOnly().map_err(failed)?.as_bool(),
+                range.CurrentMinimum().map_err(failed)?,
+                range.CurrentMaximum().map_err(failed)?,
+            )
+        };
+        if read_only || !(minimum..=maximum).contains(&value) {
+            return Err(GestureError::Unavailable);
+        }
+        unsafe { range.SetValue(value) }.map_err(failed)?;
+        let tolerance = 1e-6 * value.abs().max(1.0);
+        let observed = wait_for(EFFECT_TIMEOUT, &|| false, || {
+            unsafe { range.CurrentValue() }.is_ok_and(|now| (now - value).abs() <= tolerance)
+        });
+        Ok(report(Method::RangeValue, Effect::ValueSet, observed))
     }
 
     fn open_menu(

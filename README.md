@@ -143,6 +143,9 @@ Explorer, Howl clicks one folder and the test creates the new folder. A saved
 task that types into Notepad is previewed, then stopped at its first Go, and
 the test saves to show the document is still empty; then it runs, and the
 saved file holds the typed text.
+In Explorer, Howl also drags a file onto another file, which must fail as
+moving nothing, and then into a folder whose row the test puts at the top
+screen edge, and the test checks on disk that the file moved.
 `windows_desktop` calls the window-level actions directly, with no grammar or
 safety gate: Howl opens Notepad and returns its window, saves with Ctrl+S
 (the test reads the file), opens and escapes Save As, closes a window with
@@ -168,6 +171,13 @@ while the shortcut is still held. Routine actions then run. Send, delete, pay,
 install and permission changes wait for you to approve or cancel them in the
 confirmation dialog first, then get the same outlined second. The result appears on the same control: **Done** when a
 change was observed, or that the command was sent but no change was confirmed.
+
+Say "drag Report to Archive" to drag one control onto another, such as a file
+onto a folder or a list item to a new place. Every drag asks first as a move, or
+as a delete onto the Recycle Bin or a trash folder, and is **Done** only when the
+dragged item left its place; a drag that moved nothing says it could not act.
+"drag Volume to 40" sets a slider through UI Automation, without the pointer.
+The planner's `drag` action takes the same path.
 
 ### Preview
 

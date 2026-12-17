@@ -168,6 +168,7 @@ fn impact_label(impact: Impact) -> &'static str {
         Impact::Pay => "paying",
         Impact::Permissions => "changing permissions",
         Impact::Install => "installing",
+        Impact::Move => "moving",
         Impact::Unknown => "this step",
         Impact::AdminOrUac => "an administrator action",
     }

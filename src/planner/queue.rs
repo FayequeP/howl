@@ -195,8 +195,11 @@ impl StepQueue {
                     }
                     Some(_) => {}
                 }
-                if let Some(control) = action.op.control()
-                    && table.control(control).is_none()
+                if let Some(control) = action
+                    .op
+                    .controls()
+                    .into_iter()
+                    .find(|&control| table.control(control).is_none())
                 {
                     return Err(format!("control {control} is not in the controls table"));
                 }
@@ -476,6 +479,10 @@ mod tests {
             ),
             (
                 r#"{"act":5,"step":1,"do":"click","control":9}"#,
+                "control 9 is not in the controls table",
+            ),
+            (
+                r#"{"act":5,"step":1,"do":"drag","control":1,"onto":9}"#,
                 "control 9 is not in the controls table",
             ),
             (r#"{"cancel":3}"#, "step 3 is not in the plan"),

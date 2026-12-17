@@ -3,7 +3,7 @@ use super::{
     boundary::{Control, Snapshot},
 };
 use crate::{
-    commands::{asks_to_save, named_impact, names_only_format, names_only_no},
+    commands::{asks_to_save, drop_impact, named_impact, names_only_format, names_only_no},
     safety::contract::Impact as ProductImpact,
 };
 
@@ -17,6 +17,8 @@ pub enum Impact {
     Pay,
     Install,
     Permissions,
+    /// Moves something somewhere else, such as a file dragged into another folder.
+    Move,
     /// The target could not be identified, so the action cannot be judged.
     Unknown,
     /// Typing text that is not in the user's words, which the model made up.
@@ -36,6 +38,7 @@ impl Impact {
             Impact::Pay => "This may spend money.",
             Impact::Install => "This may install or remove software.",
             Impact::Permissions => "This may change permissions or system settings.",
+            Impact::Move => "This may move something, such as a file into another folder.",
             Impact::Unknown => "Howl cannot tell what this control does.",
             Impact::Unrequested => "You did not give this text; the model chose it.",
         }
@@ -165,12 +168,17 @@ fn mentions(words: &[String], phrases: &[&str]) -> bool {
 /// The product's own trusted classifier (`commands::named_impact`), so the
 /// planner is never less strict than the rest of the product.
 fn by_product_words(text: &str) -> Impact {
-    match named_impact(text) {
+    by_product(named_impact(text))
+}
+
+fn by_product(impact: ProductImpact) -> Impact {
+    match impact {
         ProductImpact::Routine => Impact::Routine,
         ProductImpact::Send => Impact::Send,
         ProductImpact::Delete => Impact::Delete,
         ProductImpact::Pay => Impact::Pay,
         ProductImpact::Install => Impact::Install,
+        ProductImpact::Move => Impact::Move,
         ProductImpact::Permissions | ProductImpact::AdminOrUac => Impact::Permissions,
         ProductImpact::Unknown => Impact::Unknown,
     }
@@ -418,6 +426,26 @@ pub fn classify(action: &Action, snapshot: &Snapshot) -> Impact {
         Op::Type { .. } | Op::Scroll { .. } => Impact::Routine,
         Op::Press { keys, .. } => press_impact(keys, target, snapshot),
         Op::Open { app } => app_impact(app),
+        Op::Drag { onto, .. } => drag_impact(target, snapshot.control(*onto), snapshot),
+    }
+}
+
+/// A drag is a click on each end, and a drop onto a recycle bin or trash deletes what
+/// was dropped: that comes first whatever else the bin's name says, and the trusted
+/// gesture runner still asks about the ends' own risks too. A drop moves what is
+/// dragged, as a file into another folder, so a drag nothing else asks about asks as a
+/// move.
+fn drag_impact(source: Option<&Control>, onto: Option<&Control>, screen: &Snapshot) -> Impact {
+    let (Some(source), Some(onto)) = (source, onto) else {
+        return Impact::Unknown;
+    };
+    match first_sensitive([
+        by_product(drop_impact(&onto.name)),
+        activation(source, screen),
+        activation(onto, screen),
+    ]) {
+        Impact::Routine => Impact::Move,
+        impact => impact,
     }
 }
 
@@ -495,6 +523,9 @@ pub fn describe_with(op: &Op, snapshot: &Snapshot, show: &dyn Fn(Slot<'_>) -> St
         },
         Op::Scroll { control: id, lines } => format!("Scroll {} by {lines} lines", control(*id)),
         Op::Open { app } => return format!("Open {}", show(Slot::App(app))),
+        Op::Drag { control: id, onto } => {
+            format!("Drag {} onto {}", control(*id), control(*onto))
+        }
     };
     format!("{what} in {}", show(Slot::Window(&snapshot.window)))
 }
@@ -666,6 +697,55 @@ mod tests {
         assert_eq!(judge(&open("PowerShell"), None), Impact::Permissions);
         assert_eq!(judge(&open("zoom_setup.exe"), None), Impact::Install);
         assert_eq!(judge(&act(Op::Click { control: 7 }), None), Impact::Unknown);
+    }
+
+    #[test]
+    fn a_drag_asks_as_a_move_unless_an_end_asks_as_something_graver() {
+        let row = |id, role: &str, name: &str| Control {
+            id,
+            role: role.into(),
+            name: name.into(),
+            value: String::new(),
+            enabled: true,
+        };
+        let screen = |controls: Vec<Control>| Snapshot {
+            version: 1,
+            window: "Documents - File Explorer".into(),
+            window_id: None,
+            controls,
+            focus: None,
+        };
+        let drag = act(Op::Drag {
+            control: 1,
+            onto: 2,
+        });
+        for (source, destination, impact) in [
+            ("Report.txt", "Archive", Impact::Move),
+            ("Report.txt", "Recycle Bin", Impact::Delete),
+            ("Report.txt", "Trash", Impact::Delete),
+            ("Delete me.txt", "Archive", Impact::Delete),
+            ("Report.txt", "Send to Ravi", Impact::Send),
+            ("Report.txt", "Send to Recycle Bin", Impact::Delete),
+            ("Report.txt", "Trash - install and updates", Impact::Delete),
+            ("Install me.exe", "Recycle Bin", Impact::Delete),
+        ] {
+            let table = screen(vec![row(1, "other", source), row(2, "other", destination)]);
+            assert_eq!(
+                classify(&drag, &table),
+                impact,
+                "{source} onto {destination}"
+            );
+            let request = approval_for(&drag, &table, &[]).expect("every drag asks");
+            assert_eq!(request.impact, impact);
+            assert_eq!(
+                request.description,
+                format!(
+                    "Drag \"{source}\" (other) onto \"{destination}\" (other) in \"Documents - File Explorer\""
+                )
+            );
+        }
+        let gone = screen(vec![row(1, "other", "Report.txt")]);
+        assert_eq!(classify(&drag, &gone), Impact::Unknown);
     }
 
     #[test]

@@ -33,6 +33,11 @@ pub enum Op {
     Open {
         app: String,
     },
+    /// Drag `control` and drop it onto `onto`.
+    Drag {
+        control: ControlId,
+        onto: ControlId,
+    },
 }
 
 impl Op {
@@ -45,6 +50,7 @@ impl Op {
             Op::Press { .. } => "press",
             Op::Scroll { .. } => "scroll",
             Op::Open { .. } => "open",
+            Op::Drag { .. } => "drag",
         }
     }
 
@@ -54,9 +60,18 @@ impl Op {
             | Op::Type { control, .. }
             | Op::Toggle { control }
             | Op::Select { control, .. }
-            | Op::Scroll { control, .. } => Some(*control),
+            | Op::Scroll { control, .. }
+            | Op::Drag { control, .. } => Some(*control),
             Op::Press { control, .. } => *control,
             Op::Open { .. } => None,
+        }
+    }
+
+    /// Every control the action acts on: its control, and for a drag where it drops.
+    pub fn controls(&self) -> Vec<ControlId> {
+        match self {
+            Op::Drag { control, onto } => vec![*control, *onto],
+            _ => self.control().into_iter().collect(),
         }
     }
 
@@ -69,6 +84,7 @@ impl Op {
             Op::Press { control, keys } => format!("press {control:?} {keys}"),
             Op::Scroll { control, lines } => format!("scroll {control} {lines}"),
             Op::Open { app } => format!("open {app:?}"),
+            Op::Drag { control, onto } => format!("drag {control} {onto}"),
         }
     }
 }

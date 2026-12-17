@@ -1112,6 +1112,115 @@ fn drags_name_both_ends_and_carry_the_gravest_hint() {
 }
 
 #[test]
+fn a_drag_to_a_number_slides_the_control_to_that_value() {
+    let slide = |to: &str| Gesture::Slide {
+        target: reference(5),
+        to: to.into(),
+        onto: None,
+    };
+    assert_eq!(
+        gesture("drag Font size to 50"),
+        (slide("50"), Impact::Routine)
+    );
+    assert_eq!(
+        gesture("drag the Font size slider to 12.5"),
+        (slide("12.5"), Impact::Routine)
+    );
+    assert_eq!(
+        gesture("drag Font size to -3"),
+        (slide("-3"), Impact::Routine)
+    );
+    for command in [
+        "drag Font size to fifty",
+        "drag Font size to 1e9",
+        "drag Font size to NaN",
+    ] {
+        assert_eq!(
+            resolve_gesture(command, &editor()),
+            GestureResolution::Unmatched,
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn a_drag_to_a_number_slides_even_beside_a_control_named_like_it() {
+    let window = |names: &[&str]| Snapshot {
+        version: 7,
+        quality: TreeQuality::Usable,
+        elements: names
+            .iter()
+            .enumerate()
+            .map(|(id, name)| element(id as u64, Role::Other, name))
+            .collect(),
+    };
+    let slide = |id, to: &str| {
+        GestureResolution::Gesture(GestureProposal {
+            gesture: Gesture::Slide {
+                target: reference(id),
+                to: to.into(),
+                onto: None,
+            },
+            impact: Impact::Routine,
+        })
+    };
+    for other in ["Track 40", "40 percent"] {
+        assert_eq!(
+            resolve_gesture("drag Volume to 40", &window(&["Volume", other])),
+            slide(0, "40"),
+            "beside {other}"
+        );
+    }
+    assert_eq!(
+        resolve_gesture("drag Volume to 40", &window(&["Volume", "40"])),
+        GestureResolution::Gesture(GestureProposal {
+            gesture: Gesture::Slide {
+                target: reference(0),
+                to: "40".into(),
+                onto: Some(reference(1)),
+            },
+            impact: Impact::Routine,
+        }),
+        "a slider slides; anything else is dropped onto the control named 40"
+    );
+    assert_eq!(
+        resolve_gesture(
+            "drag Volume slider to 40",
+            &window(&["Volume slider", "Volume"])
+        ),
+        slide(0, "40"),
+        "the exact name wins over the name without \"slider\""
+    );
+    assert_eq!(
+        resolve_gesture("drag Gain slider to 7", &window(&["Gain", "Volume"])),
+        slide(0, "7"),
+        "\"slider\" is the user's word when no control is named with it"
+    );
+}
+
+#[test]
+fn a_drag_to_a_number_two_controls_are_named_stops_as_ambiguous() {
+    let window = Snapshot {
+        version: 7,
+        quality: TreeQuality::Usable,
+        elements: ["Report.txt", "2024", "2024", "Archive", "Archive"]
+            .iter()
+            .enumerate()
+            .map(|(id, name)| element(id as u64, Role::Other, name))
+            .collect(),
+    };
+    assert_eq!(
+        resolve_gesture("drag Report.txt to Archive", &window),
+        GestureResolution::Ambiguous(vec!["Archive".into()])
+    );
+    assert_eq!(
+        resolve_gesture("drag Report.txt to 2024", &window),
+        GestureResolution::Ambiguous(vec!["2024".into()]),
+        "a number is no surer a drop target than a name"
+    );
+}
+
+#[test]
 fn menus_open_by_name_and_context_menus_by_their_control() {
     assert_eq!(
         gesture("open the File menu"),

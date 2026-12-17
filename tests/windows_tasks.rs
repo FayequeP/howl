@@ -5,6 +5,9 @@ use howlpc::{
         NativeDesktop, NativeExecutor,
         contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route},
         desktop::{DesktopAction, DesktopError, DesktopExecutor, DesktopReport, WindowInfo},
+        gesture::{
+            self, GestureError, GestureExecutor, GestureOperator, GestureReport, GestureStop, Guard,
+        },
     },
     app::{cli::DEFAULT_TIMEOUT_MS, driver::window::WindowScope},
     browser::{
@@ -14,6 +17,7 @@ use howlpc::{
     commands::{
         Grammar,
         contract::{CommandResolver, Resolution},
+        gestures::{GestureResolution, resolve_gesture},
         same_name,
         speech::SpeechResolver,
     },
@@ -46,7 +50,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, WPARAM},
+    Foundation::{HWND, LPARAM, RECT, WPARAM},
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
@@ -744,6 +748,137 @@ fn explorer_navigates_and_creates_a_folder() {
     });
     keys(&window, &[], &[VK_RETURN]);
     println!("  verified Explorer created a folder inside the navigation target");
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn explorer_drags_a_file_into_a_folder_at_the_top_screen_edge() {
+    let workspace = Workspace::new();
+    let report = workspace.0.join("Howl report.txt");
+    let notes = workspace.0.join("Howl notes.txt");
+    let archive = workspace.0.join("Howl archive");
+    fs::write(&report, "report").expect("seed the file to drag");
+    fs::write(&notes, "notes").expect("seed a file that is no drop target");
+    fs::create_dir(&archive).expect("seed the destination folder");
+    let window = open_explorer(&workspace);
+    unsafe {
+        let _ = ShowWindow(window.0, SW_RESTORE);
+        MoveWindow(window.0, 0, 0, 720, 480, true).expect("move Explorer to the screen corner");
+    }
+    let mut adapters = native(&window);
+    for name in ["Howl report", "Howl notes", "Howl archive"] {
+        wait_for(
+            &mut adapters.0,
+            &format!("Explorer lists {name}"),
+            |element| element.name == name || element.name == format!("{name}.txt"),
+        );
+    }
+    adapters.2.allow_foreground(true);
+
+    let (result, asked) = drag(&mut adapters, "drag Howl report to Howl notes");
+    assert_eq!(
+        result,
+        Err(GestureStop::Failed(GestureError::NothingMoved)),
+        "a drop onto a plain file moves nothing and never reports done"
+    );
+    assert_eq!(asked, ["Move: move 'Howl report'".to_owned()]);
+    assert!(report.is_file() && notes.is_file(), "both files stay put");
+
+    let into_archive = "drag Howl report to Howl archive";
+    let row = destination(&mut adapters.0, into_archive);
+    unsafe {
+        let mut frame = RECT::default();
+        GetWindowRect(window.0, &mut frame).expect("read Explorer's frame");
+        MoveWindow(
+            window.0,
+            frame.left,
+            frame.top - row.top + EDGE,
+            frame.right - frame.left,
+            frame.bottom - frame.top,
+            true,
+        )
+        .expect("lift Explorer so the folder row meets the top screen edge");
+    }
+    let row = until("the folder row sits at the top screen edge", || {
+        let row = destination(&mut adapters.0, into_archive);
+        (0..=EDGE + 2).contains(&row.top).then_some(row)
+    });
+    println!(
+        "  the destination row is at {row:?}, {} px below the screen edge",
+        row.top
+    );
+
+    let (result, asked) = drag(&mut adapters, into_archive);
+    let report_moved = archive.join("Howl report.txt");
+    assert_eq!(
+        result.map(|done| done.verification()),
+        Ok(Verification::Verified),
+        "the file left the list"
+    );
+    assert_eq!(asked, ["Move: move 'Howl report'".to_owned()]);
+    until("the file is in the folder on disk", || {
+        (report_moved.is_file() && !report.exists()).then_some(())
+    });
+    println!("  verified Explorer moved the dragged file into the folder");
+}
+
+/// How far below the top screen edge the drop target's row is put.
+const EDGE: i32 = 2;
+
+/// Where the control `command` drops onto is on screen.
+fn destination(reader: &mut NativeUi, command: &str) -> Bounds {
+    let snapshot = reader.snapshot();
+    let GestureResolution::Gesture(proposal) = resolve_gesture(command, &snapshot) else {
+        panic!("{command} names no drag");
+    };
+    let to = *proposal
+        .gesture
+        .touched()
+        .last()
+        .expect("a drag has a destination");
+    reader.bounds(to).expect("the destination is on screen")
+}
+
+/// Resolve `command` in Explorer's window as the tray does, then run the drag through
+/// the trusted gesture runner with the real safety policy, approving the question.
+fn drag(
+    (reader, _, executor): &mut (NativeUi, NativeUiEvents, NativeExecutor),
+    command: &str,
+) -> (Result<GestureReport, GestureStop>, Vec<String>) {
+    struct Approve(Vec<String>);
+
+    impl GestureOperator for Approve {
+        fn confirm(&mut self, _: &Element, impact: Impact, what: &str, _: Option<Bounds>) -> bool {
+            self.0.push(format!("{impact:?}: {what}"));
+            true
+        }
+    }
+
+    let snapshot = reader.snapshot();
+    let GestureResolution::Gesture(proposal) = resolve_gesture(command, &snapshot) else {
+        let names: Vec<_> = snapshot
+            .elements
+            .iter()
+            .map(|e| (e.role, &e.name))
+            .collect();
+        panic!("{command} names no drag; accessible elements: {names:?}");
+    };
+    for end in proposal.gesture.touched() {
+        println!("  {command}: {end:?} at {:?}", reader.bounds(end));
+    }
+    let mut asker = Approve(Vec::new());
+    let result = gesture::run(
+        executor,
+        &snapshot,
+        &proposal.gesture,
+        Guard {
+            gate: &FixedPolicy,
+            require_confirmation: false,
+            operator: &mut asker,
+        },
+    );
+    println!("  {command}: {result:?} asked {:?}", asker.0);
+    (result, asker.0)
 }
 
 fn open_explorer(workspace: &Workspace) -> Window {
