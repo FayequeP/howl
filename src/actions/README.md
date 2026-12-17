@@ -6,7 +6,8 @@ Two executors carry out actions:
   append text, toggle, select, scroll. It uses the element's pattern first and real
   input only under a 250 ms foreground lease. An action with `Route::BackgroundOnly`
   never falls back to real input: when the element has no pattern for it, it fails
-  as `NeedsForeground`.
+  as `NeedsForeground`. It also turns off UI Automation's own focus move before a
+  pattern call (`AutoSetFocus`), so the user's focused window stays in front.
 - [`GestureExecutor`](gesture.rs) clicks (left, right, double), drags from one
   control to another, and opens menus to choose an item. Run gestures through
   `gesture::run`, never the executor directly: see [Gestures and menus](#gestures-and-menus).
