@@ -1491,6 +1491,8 @@ mod tests {
         /// Acting on the control with this name fails before anything is sent, as on a
         /// disabled button.
         refuses: Option<&'static str>,
+        /// A drag fails this way instead of running.
+        drag_fails: Option<GestureError>,
     }
 
     impl Window {
@@ -1515,6 +1517,7 @@ mod tests {
                 focus: None,
                 typing_fails_after_delivery: false,
                 refuses: None,
+                drag_fails: None,
             }
         }
 
@@ -1668,6 +1671,9 @@ mod tests {
                 (Some(source), Some(onto)) => (source.clone(), onto.2.clone()),
                 _ => return Err(GestureError::StaleTarget),
             };
+            if let Some(error) = self.drag_fails {
+                return Err(error);
+            }
             self.log
                 .borrow_mut()
                 .push(format!("drag {} onto {onto}", source.2));
@@ -2571,6 +2577,12 @@ mod tests {
         acts: &[(usize, &str)],
     ) -> Vec<String> {
         rig.desk.windows[0] = Window::new("Documents - File Explorer", controls, &rig.log);
+        run_steps(rig, acts)
+    }
+
+    /// Run each action in `acts`, with the plan step it belongs to, on the rig's window,
+    /// approving every question, and return the activity-log lines.
+    fn run_steps(rig: &mut Rig, acts: &[(usize, &str)]) -> Vec<String> {
         let turns: Vec<[String; 2]> = acts
             .iter()
             .enumerate()
@@ -2710,6 +2722,120 @@ mod tests {
         );
         for line in rig.log_lines() {
             assert!(!line.contains("441"), "{line}");
+        }
+    }
+
+    /// After a drag whose drop was not seen, the focus may still be where it was, so the
+    /// keys before and after it count both as one typed value and as two.
+    #[test]
+    fn keys_around_a_drag_whose_drop_was_not_seen_are_remembered_joined_and_apart() {
+        let mut rig = Rig::new();
+        let controls = &[
+            (Role::Other, "Report.txt"),
+            (Role::Other, "Archive"),
+            (Role::Button, "Submit 417"),
+        ];
+        rig.desk.windows[0] = Window::new("Documents - File Explorer", controls, &rig.log);
+        rig.desk.windows[0].silent = true;
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"4"}"#,
+                r#"{"act":1,"step":1,"do":"press","keys":"4"}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"Moved"}"#,
+                r#"{"act":2,"step":1,"do":"drag","control":1,"onto":2}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"1"}"#,
+                r#"{"act":3,"step":1,"do":"press","keys":"1"}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"7"}"#,
+                r#"{"act":4,"step":1,"do":"press","keys":"7"}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"Submitted"}"#,
+                r#"{"act":5,"step":1,"do":"click","control":3}"#,
+            ],
+            &[r#"{"done":"Done."}"#],
+        ]);
+        rig.run(
+            &mut task("enter the code, move the report and submit"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        assert_eq!(
+            rig.actions(),
+            [
+                "press 4",
+                "drag Report.txt onto Archive",
+                "press 1",
+                "press 7",
+                "click Submit 417"
+            ]
+        );
+        for line in rig.log_lines() {
+            assert!(!line.contains("417"), "{line}");
+        }
+    }
+
+    /// Press 4, 1 and 7 with a drag that fails with `error` after the first `before` of
+    /// them, then click "Submit 417"; the activity-log lines.
+    fn keys_around_a_failed_drag(error: GestureError, before: usize) -> Vec<String> {
+        let mut rig = Rig::new();
+        let controls = &[
+            (Role::Other, "Report.txt"),
+            (Role::Other, "Archive"),
+            (Role::Button, "Submit 417"),
+        ];
+        rig.desk.windows[0] = Window::new("Documents - File Explorer", controls, &rig.log);
+        rig.desk.windows[0].drag_fails = Some(error);
+        let mut acts: Vec<(usize, String)> = ["4", "1", "7"]
+            .into_iter()
+            .map(|key| (1, press_key(key)))
+            .collect();
+        acts.insert(
+            before,
+            (
+                1,
+                r#"{"act":ACT,"step":STEP,"do":"drag","control":1,"onto":2}"#.to_owned(),
+            ),
+        );
+        acts.push((
+            1,
+            r#"{"act":ACT,"step":STEP,"do":"click","control":3}"#.to_owned(),
+        ));
+        let acts: Vec<(usize, &str)> = acts
+            .iter()
+            .map(|(step, act)| (*step, act.as_str()))
+            .collect();
+        let lines = run_steps(&mut rig, &acts);
+        assert_eq!(
+            rig.actions(),
+            ["press 4", "press 1", "press 7", "click Submit 417"]
+        );
+        lines
+    }
+
+    /// A drag the system refused partway may have moved the focus, so the keys before it
+    /// are remembered on their own too.
+    #[test]
+    fn a_drag_refused_partway_is_remembered_as_a_step_that_may_have_acted() {
+        for line in keys_around_a_failed_drag(GestureError::Interrupted, 3) {
+            assert!(!line.contains("417"), "{line}");
+        }
+    }
+
+    /// A drag that timed out or found a key stuck before any input went out sent nothing,
+    /// so it does not split the keys around it.
+    #[test]
+    fn a_drag_that_ended_before_sending_does_not_split_the_keys_around_it() {
+        for error in [GestureError::TimedOut, GestureError::InputStuck] {
+            for line in keys_around_a_failed_drag(error, 1) {
+                assert!(!line.contains("417"), "{error:?}: {line}");
+            }
         }
     }
 

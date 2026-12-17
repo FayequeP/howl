@@ -315,11 +315,11 @@ impl Entry {
                 verification,
                 sent,
             } => {
-                if *sent {
-                    match operation {
-                        DesktopOperation::Press { chord, .. } => typed.note_key(chord),
-                        _ => typed.note(None),
-                    }
+                match operation {
+                    DesktopOperation::Press { chord, .. } if *sent => typed.note_key(chord),
+                    _ if verification.is_some() => typed.note(None),
+                    _ if *sent => typed.note_unsure_step(),
+                    _ => {}
                 }
                 Self {
                     instruction: step(*index),
@@ -464,14 +464,17 @@ fn gesture_controls(
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Typed {
     values: Vec<Vec<Glyph>>,
-    /// The last value is a run of key presses that the next character key extends.
-    keys: bool,
+    /// The values that are runs of key presses the next character key extends.
+    open: Vec<usize>,
+    /// A step that may have moved the focus came after the open runs: the next character
+    /// key extends copies of them, leaving them as they were, and starts a run of its own.
+    fork: bool,
 }
 
 impl Typed {
     /// Remember the text `operation` types, if any. Any action ends a run of keys.
     pub fn note(&mut self, operation: Option<&Operation>) {
-        self.keys = false;
+        self.end_runs();
         if let Some(value) = operation.and_then(typed_text).map(str::trim)
             && !value.is_empty()
         {
@@ -481,32 +484,65 @@ impl Typed {
 
     /// Remember the text `operation` may have typed in a step that ended with `outcome`:
     /// all of it when the step ran, and every start of it when Windows took only part of
-    /// it. A step that sent nothing is not remembered, so it ends no run of keys.
+    /// it. A step that sent nothing is not remembered, so it ends no run of keys. One
+    /// that typed nothing and may have sent its input may or may not have moved the
+    /// focus, so the keys around it are remembered both joined and apart.
     pub fn note_outcome(&mut self, outcome: &StepOutcome, operation: Option<&Operation>) {
         match outcome {
             StepOutcome::Completed(_) => self.note(operation),
             StepOutcome::ActionFailed(ActionError::Interrupted) => {
-                self.keys = false;
-                let value = known(operation.and_then(typed_text).unwrap_or_default().trim());
-                for end in 1..=value.len() {
-                    self.values.push(value[..end].to_vec());
+                match operation.and_then(typed_text).map(str::trim) {
+                    Some(text) if !text.is_empty() => {
+                        self.end_runs();
+                        let value = known(text);
+                        for end in 1..=value.len() {
+                            self.values.push(value[..end].to_vec());
+                        }
+                    }
+                    _ => self.note_unsure_step(),
                 }
             }
             _ => {}
         }
     }
 
-    /// Remember the character `keys` type, if they type one, as part of a run.
+    /// Remember that a step which typed nothing may have sent its input, so the focus
+    /// may or may not have moved: the keys around it count both joined and apart.
+    pub fn note_unsure_step(&mut self) {
+        self.fork = !self.open.is_empty();
+    }
+
+    fn end_runs(&mut self) {
+        self.open.clear();
+        self.fork = false;
+    }
+
+    /// Remember the character `keys` type, if they type one, as part of every open run,
+    /// or of a new run when none is open or the focus may have moved.
     pub fn note_key(&mut self, keys: &str) {
-        match keys.parse().ok().as_ref().and_then(typed_char) {
-            Some(typed) => match self.values.last_mut().filter(|_| self.keys) {
-                Some(run) => run.push(typed),
-                None => {
-                    self.values.push(vec![typed]);
-                    self.keys = true;
-                }
-            },
-            None => self.keys = false,
+        let Some(typed) = keys.parse().ok().as_ref().and_then(typed_char) else {
+            self.end_runs();
+            return;
+        };
+        if std::mem::take(&mut self.fork) {
+            let copies = self
+                .open
+                .iter()
+                .map(|&run| self.values[run].clone())
+                .collect::<Vec<_>>();
+            self.open.clear();
+            for copy in copies {
+                self.open.push(self.values.len());
+                self.values.push(copy);
+            }
+            self.open.push(self.values.len());
+            self.values.push(Vec::new());
+        } else if self.open.is_empty() {
+            self.open.push(self.values.len());
+            self.values.push(Vec::new());
+        }
+        for &run in &self.open {
+            self.values[run].push(typed);
         }
     }
 
@@ -1382,6 +1418,31 @@ mod tests {
         ] {
             assert_eq!(short.hide(text), hidden, "{text}");
         }
+    }
+
+    /// After a step that may have moved the focus, the keys around it are remembered
+    /// both joined and apart, across every such step.
+    #[test]
+    fn keys_around_a_step_that_may_have_moved_the_focus_are_remembered_joined_and_apart() {
+        let unsure = StepOutcome::ActionFailed(ActionError::Interrupted);
+        let mut typed = Typed::default();
+        typed.note_key("4");
+        typed.note_outcome(&unsure, Some(&Operation::Invoke));
+        typed.note_key("1");
+        typed.note_outcome(&unsure, None);
+        typed.note_key("7");
+        for text in [
+            "Submit 4",
+            "Submit 41",
+            "Submit 417",
+            "Submit 17",
+            "Submit 7",
+        ] {
+            assert_eq!(typed.hide(text), "Submit [typed text hidden]", "{text}");
+        }
+        typed.note_outcome(&StepOutcome::Completed(Verification::Verified), None);
+        typed.note_key("8");
+        assert_eq!(typed.hide("Submit 78"), "Submit 78");
     }
 
     /// A shifted key's character depends on the layout, so it matches any character.

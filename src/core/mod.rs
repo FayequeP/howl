@@ -550,15 +550,14 @@ impl InstructionLoop<'_> {
                         StepOutcome::ActionFailed(ActionError::StaleTarget)
                     }
                     GestureStop::PasswordField(_) => StepOutcome::PasswordField,
-                    GestureStop::Failed(GestureError::Unavailable) => {
-                        StepOutcome::ActionFailed(ActionError::Unavailable)
-                    }
-                    // The gesture's input went out before it failed, so it may have acted.
                     GestureStop::Failed(
-                        GestureError::TimedOut
-                        | GestureError::InputStuck
-                        | GestureError::NothingMoved,
-                    ) => StepOutcome::ActionFailed(ActionError::Interrupted),
+                        GestureError::Unavailable
+                        | GestureError::TimedOut
+                        | GestureError::InputStuck,
+                    ) => StepOutcome::ActionFailed(ActionError::Unavailable),
+                    GestureStop::Failed(GestureError::Interrupted | GestureError::NothingMoved) => {
+                        StepOutcome::ActionFailed(ActionError::Interrupted)
+                    }
                 }
             }
         };

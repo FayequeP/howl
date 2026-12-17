@@ -12,7 +12,7 @@
 
 use super::{
     contract::{Action, ActionError, Operation},
-    input::PlayError,
+    input::{PlayError, Unplayed},
 };
 use crate::{
     commands::{drop_impact, normalize_name},
@@ -310,21 +310,25 @@ pub enum GestureError {
     /// The drag ran, but no drop was seen to take effect, or a slider did not read back
     /// its new value.
     NothingMoved,
+    /// The system took some of the input before the gesture failed, so it may have acted.
+    Interrupted,
 }
 
 impl From<ActionError> for GestureError {
     fn from(error: ActionError) -> Self {
         match error {
             ActionError::StaleTarget => Self::StaleTarget,
-            ActionError::Unavailable | ActionError::Interrupted => Self::Unavailable,
+            ActionError::Unavailable => Self::Unavailable,
+            ActionError::Interrupted => Self::Interrupted,
         }
     }
 }
 
-impl From<PlayError> for GestureError {
-    fn from(error: PlayError) -> Self {
-        match error {
+impl From<Unplayed> for GestureError {
+    fn from(unplayed: Unplayed) -> Self {
+        match unplayed.error {
             PlayError::Stopped => Self::Stopped,
+            _ if unplayed.sent => Self::Interrupted,
             PlayError::TimedOut => Self::TimedOut,
             PlayError::Rejected => Self::Unavailable,
             PlayError::StillHeld => Self::InputStuck,
