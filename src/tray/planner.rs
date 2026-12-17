@@ -136,6 +136,8 @@ pub trait Desk {
     /// Open or switch to an app by name. On success the scope is its window; `true`
     /// when its window was seen.
     fn open(&mut self, app: &str) -> Result<bool, String>;
+    /// Whether an app window is in front for the desk to act in.
+    fn window_in_front(&self) -> bool;
     /// Press `chord` in the scope's window, wherever its focus is; `true` when a change
     /// was seen. Immediately before sending, after bringing the window to the front,
     /// the desk must look again: it refuses when the keyboard focus is outside the
@@ -650,6 +652,9 @@ impl State<'_, '_> {
                 let Ok(chord) = keys.parse::<Chord>() else {
                     return (Execution::Failed(format!("Howl cannot press {keys}")), None);
                 };
+                if !self.desk.window_in_front() {
+                    return failed("no app window is in front to press keys in; open an app first".into());
+                }
                 let focused = self.desk.focused_is_password();
                 if secret_field::check_chord_into_focus(&chord, focused).is_err() {
                     self.halt = Some(Halt::Password);
@@ -1172,6 +1177,36 @@ pub fn route_unreached(text: &str, pending: Option<&shell::PendingClarification>
         Handler::Unread
     } else {
         Handler::Grammar
+    }
+}
+
+/// What the tray reports for an instruction with no app window in front, when it does
+/// not go to the planner: a guide question only reads a window, as on every path with
+/// one, so with none to read it acts on nothing. `None` sends it to the planner.
+pub fn without_window(text: &str) -> Option<StepResult> {
+    guide::parse(text)?;
+    Some(StepResult {
+        outcome: StepOutcome::Unmatched,
+        message:
+            "No app window is in front, so there is nothing to look in. Open the app, then ask again."
+                .into(),
+        clarification: None,
+        confirmation: None,
+        executed_any: false,
+        skipped_any: false,
+        bounds: None,
+        dialog: None,
+        tour: None,
+    })
+}
+
+/// What the tray says when no model can run a task, given why. With no app window in
+/// front and no model on, it says what to open; any other reason stays as it is.
+pub fn no_model(window_in_front: bool, reason: String) -> String {
+    if !window_in_front && reason == NEEDS_MODEL {
+        NO_WINDOW.to_owned()
+    } else {
+        reason
     }
 }
 
@@ -1801,7 +1836,14 @@ mod tests {
             Ok(true)
         }
 
+        fn window_in_front(&self) -> bool {
+            !self.nothing_in_front
+        }
+
         fn press(&mut self, chord: &Chord) -> Result<bool, PressRefused> {
+            if self.nothing_in_front {
+                return Err(PressRefused::Other("no app window is in front".into()));
+            }
             let outside = self
                 .focus_outside_for
                 .take_if(|key| key.parse::<Chord>().ok() == Some(*chord))
@@ -1831,7 +1873,7 @@ mod tests {
         }
 
         fn focused_is_password(&mut self) -> Option<bool> {
-            Some(self.focused_password.get())
+            (!self.nothing_in_front).then(|| self.focused_password.get())
         }
     }
 
@@ -3245,6 +3287,78 @@ mod tests {
             ["open Notepad", "type \"buy milk\" into Text editor"]
         );
         assert_eq!(ended.result.message, "Done: Added the line.");
+    }
+
+    #[test]
+    fn with_no_app_window_in_front_a_typing_key_is_refused_and_the_model_can_open_an_app() {
+        for keys in ["a", "ctrl+v"] {
+            let first = format!(r#"{{"act":1,"step":1,"do":"press","keys":"{keys}"}}"#);
+            let replies: &[&[&str]] = &[
+                &[r#"{"step":1,"goal":"The text is typed"}"#, &first],
+                &[
+                    r#"{"step":1,"goal":"Notepad is open"}"#,
+                    r#"{"act":2,"step":1,"do":"open","app":"Notepad"}"#,
+                ],
+                &[r#"{"done":"Opened Notepad."}"#],
+            ];
+            let mut rig = Rig::new();
+            rig.desk.nothing_in_front = true;
+            let mut model = model(replies);
+            let ended = rig.run(&mut task("type hello"), &mut model, true, usize::MAX);
+            assert_eq!(
+                rig.actions(),
+                ["open Notepad"],
+                "{keys}: nothing was pressed"
+            );
+            let second = &model.prompts[1].user;
+            assert!(
+                second.contains("no app window is in front"),
+                "{keys}: {second}"
+            );
+            assert!(!second.contains("password"), "{keys}: {second}");
+            assert_eq!(ended.result.message, "Done: Opened Notepad.", "{keys}");
+        }
+    }
+
+    #[test]
+    fn with_no_app_window_in_front_a_guide_question_acts_on_nothing() {
+        let result = without_window("where is Word Wrap in Notepad").expect("answered here");
+        assert!(!result.executed_any);
+        assert!(
+            result.message.starts_with("No app window is in front"),
+            "{}",
+            result.message
+        );
+        assert!(
+            without_window("open notepad").is_none(),
+            "the planner gets it"
+        );
+        assert!(without_window("add a line that says buy milk").is_none());
+    }
+
+    #[test]
+    fn with_no_app_window_in_front_only_a_model_that_is_off_asks_to_open_an_app() {
+        let small = saved_local(None, Some(4 << 30));
+        let big = saved_local(None, Some(16 << 30));
+        let ready = |_: &ModelSpec| Ok(());
+        let missing = |spec: &ModelSpec| {
+            Err(LocalModelError::NotDownloaded {
+                item: spec.name.to_owned(),
+            })
+        };
+        let reason = |choice| match choice {
+            Choice::None(reason) => reason,
+            other => panic!("{other:?}"),
+        };
+        let off = reason(choose(Ok(ModelSettings::Off), small, ready));
+        let not_downloaded = reason(choose(Ok(ModelSettings::Off), big, missing));
+        let unreadable = reason(choose(Err(ModelFailure::InvalidSettings), small, ready));
+        assert_eq!(no_model(false, off.clone()), NO_WINDOW);
+        assert_eq!(no_model(false, not_downloaded.clone()), NOT_DOWNLOADED);
+        assert_eq!(no_model(false, unreadable.clone()), unreadable);
+        assert!(unreadable.contains(ModelFailure::InvalidSettings.message()));
+        assert_eq!(no_model(true, off), NEEDS_MODEL, "a window is in front");
+        assert_eq!(no_model(true, not_downloaded), NOT_DOWNLOADED);
     }
 
     #[test]
@@ -5080,6 +5194,10 @@ mod tray {
             Ok(true)
         }
 
+        fn window_in_front(&self) -> bool {
+            self.scope.is_some()
+        }
+
         fn press(&mut self, chord: &Chord) -> Result<bool, PressRefused> {
             let Some(scope) = &mut self.scope else {
                 return Err(PressRefused::Other("no app window is in front".into()));
@@ -5190,6 +5308,9 @@ mod tray {
                 Instant::now(),
             );
             let Some(target) = target else {
+                if let Some(result) = without_window(text) {
+                    return (None, result, false);
+                }
                 let task = match waiting {
                     Some(mut task) => {
                         task.instruct(text);
@@ -5284,13 +5405,7 @@ mod tray {
                 result.message = format!("{} {message}", result.message).trim().to_owned();
                 (target.cloned(), result, false)
             };
-            // With no window to act on and no model to open one, say what to open.
-            let needs_model = |message: &str| {
-                not_run(match target {
-                    Some(_) => message.to_owned(),
-                    None => NO_WINDOW.to_owned(),
-                })
-            };
+            let needs_model = |reason: &str| not_run(no_model(target.is_some(), reason.to_owned()));
             let saved_cloud = || {
                 SettingsFile::default_location().map_or(Ok(ModelSettings::Off), |file| file.load())
             };
@@ -5478,22 +5593,38 @@ mod tray {
         #[test]
         #[ignore = "requires Windows with no model switched on, as on CI"]
         fn with_no_app_window_and_no_model_a_command_says_what_to_open_and_runs_nothing() {
-            let (window, result, asked) = Tasks::default().run(
-                None,
-                "click Save",
-                false,
-                None,
-                false,
-                &mut NoPresenter,
-                &mut |_| None,
-                &|_| {},
-                &|| false,
-                &|_| {},
-            );
+            let run = |text| {
+                Tasks::default().run(
+                    None,
+                    text,
+                    false,
+                    None,
+                    false,
+                    &mut NoPresenter,
+                    &mut |_| None,
+                    &|_| {},
+                    &|| false,
+                    &|_| {},
+                )
+            };
+            let (window, result, asked) = run("click Save");
             assert_eq!(window, None);
             assert!(!asked);
             assert!(!result.executed_any);
-            assert_eq!(result.message, NO_WINDOW);
+            // A runner with 8 GB or more has the local model on by default, not downloaded.
+            assert!(
+                [NO_WINDOW, NOT_DOWNLOADED].contains(&result.message.as_str()),
+                "{}",
+                result.message
+            );
+
+            let (window, result, asked) = run("where is Word Wrap in Notepad");
+            assert_eq!((window, asked, result.executed_any), (None, false, false));
+            assert!(
+                result.message.starts_with("No app window is in front"),
+                "{}",
+                result.message
+            );
         }
     }
 }

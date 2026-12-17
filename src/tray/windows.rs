@@ -276,8 +276,8 @@ struct App {
     hide_hint_at: Option<Instant>,
     target: Option<TargetWindow>,
     pending_clarification: Option<(isize, PendingClarification)>,
-    /// The window where the planner's model asked a question, and when.
-    task_question: Option<(isize, Instant)>,
+    /// The planner's open question.
+    question: OpenQuestion,
     /// The request whose updates are shown. Updates from any other request are dropped.
     active_request: u64,
     last_request: u64,
@@ -574,7 +574,7 @@ impl App {
                 hide_hint_at: None,
                 target: None,
                 pending_clarification: None,
-                task_question: None,
+                question: OpenQuestion::default(),
                 active_request: 0,
                 last_request: 0,
                 shortcut_pressed_at: None,
@@ -726,7 +726,9 @@ impl App {
         let pending = target
             .as_ref()
             .and_then(|target| self.pending_for(target.hwnd));
-        let answer = planner_answer(self.task_question.take(), target.as_ref());
+        let answer = self
+            .question
+            .take_for(target.as_ref(), matches!(job, Job::Listen(_)));
         let follows_up = pending.is_some() || answer || matches!(job, Job::Approved(_));
         let preview = self.preview_first || (self.last_preview && follows_up);
         let timer = unsafe { SetTimer(Some(self.command), VOICE_TIMER, 15, None) } != 0;
@@ -806,6 +808,7 @@ impl App {
             return;
         }
         self.abandon_request();
+        self.question.listen_became_typing();
         self.clear_hint();
         let _ = unsafe { KillTimer(Some(self.command), VOICE_TIMER) };
         self.render_voice_status();
@@ -822,7 +825,7 @@ impl App {
     }
 
     fn close_typing(&mut self) {
-        self.task_question = None;
+        self.question.clear();
         if self.voice_status == Status::Typing && self.voice_status.update(Event::Dismissed) {
             self.render_voice_status();
         }
@@ -967,12 +970,8 @@ impl App {
         unsafe { set_text(self.result, &finished.detail) };
         self.hint_target = finished.bounds.map(target_rect);
         self.hint_tour = finished.tour;
-        self.task_question = finished.question.then(|| {
-            (
-                finished.target.as_ref().map_or(0, |window| window.hwnd),
-                Instant::now(),
-            )
-        });
+        self.question
+            .finished(finished.question, finished.target.as_ref());
         remember_finished(
             &mut self.target,
             &mut self.pending_clarification,
@@ -1074,7 +1073,7 @@ impl App {
     /// The stop key: cancel what is listening or running. A command that is already
     /// working reports back what it had done, so the result shown stays true.
     fn stop_command(&mut self) {
-        self.task_question = None;
+        self.question.clear();
         if self.voice_status.is_active() {
             self.safety.stopping();
             self.controls.log.record(Entry::note("stopped by you"));
@@ -2386,12 +2385,43 @@ fn remember_finished(
         .map(|(clarification, window)| (window.hwnd, clarification));
 }
 
-/// Whether a request to `target` answers the planner's open question. A question asked
-/// with no app window in front is answered by a request with none in front.
-fn planner_answer(question: Option<(isize, Instant)>, target: Option<&TargetWindow>) -> bool {
-    question.is_some_and(|(hwnd, at)| {
-        hwnd == target.map_or(0, |target| target.hwnd) && at.elapsed() < planner::ANSWER_WINDOW
-    })
+/// The planner's open question: the window it was asked in (0 with no app window in
+/// front) and when. A request takes it. A listen that turns into the typed box before it
+/// runs, as a tap of the shortcut does, gives it back, so the typed answer still answers it.
+#[derive(Default)]
+struct OpenQuestion {
+    asked: Option<(isize, Instant)>,
+    /// The question a listen that has not finished took.
+    listening: Option<(isize, Instant)>,
+}
+
+impl OpenQuestion {
+    /// A request ended, asking a question in `window` or not.
+    fn finished(&mut self, question: bool, window: Option<&TargetWindow>) {
+        self.listening = None;
+        self.asked = question.then(|| (window.map_or(0, |window| window.hwnd), Instant::now()));
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Whether a new request to `target` answers the question, which it takes. A question
+    /// asked with no app window in front is answered by a request with none in front.
+    fn take_for(&mut self, target: Option<&TargetWindow>, listen: bool) -> bool {
+        let question = self.asked.take();
+        self.listening = question.filter(|_| listen);
+        question.is_some_and(|(hwnd, at)| {
+            hwnd == target.map_or(0, |target| target.hwnd) && at.elapsed() < planner::ANSWER_WINDOW
+        })
+    }
+
+    /// The listen was dropped for the typed box before it ran.
+    fn listen_became_typing(&mut self) {
+        if let Some(question) = self.listening.take() {
+            self.asked = Some(question);
+        }
+    }
 }
 
 fn pending_for(
@@ -2406,6 +2436,43 @@ fn pending_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tap_that_becomes_the_typed_box_keeps_the_planners_question_for_the_typed_answer() {
+        let notepad = TargetWindow {
+            hwnd: 100,
+            title: "Untitled - Notepad".into(),
+        };
+        for window in [None, Some(&notepad)] {
+            let mut question = OpenQuestion::default();
+            // The planner asked "Which app?", with no window in front or in Notepad.
+            question.finished(true, window);
+            // A tap of Ctrl+Alt+Space starts listening, which takes the question...
+            assert!(question.take_for(window, true), "{window:?}");
+            // ...then the tap opens the typed box, and the listen is dropped unrun.
+            question.listen_became_typing();
+            // The typed answer still answers the question, so it inherits its preview.
+            assert!(question.take_for(window, false), "{window:?}");
+            // That answer took it: the next request starts afresh.
+            assert!(!question.take_for(window, false), "{window:?}");
+        }
+    }
+
+    #[test]
+    fn a_listen_that_runs_or_is_stopped_gives_the_question_back_to_no_one() {
+        let mut question = OpenQuestion::default();
+        question.finished(true, None);
+        assert!(question.take_for(None, true));
+        question.finished(false, None);
+        question.listen_became_typing();
+        assert!(!question.take_for(None, false), "the spoken answer ran");
+
+        question.finished(true, None);
+        assert!(question.take_for(None, true));
+        question.clear();
+        question.listen_became_typing();
+        assert!(!question.take_for(None, false), "the user stopped it");
+    }
 
     #[test]
     fn a_clarification_asked_inside_a_followed_dialog_is_answered_in_that_dialog() {
