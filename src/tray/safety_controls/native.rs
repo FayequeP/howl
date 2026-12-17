@@ -1,7 +1,7 @@
 //! The safety controls on a Windows desktop: a small Stop bar that takes clicks without
-//! taking focus, low-level input hooks that pause a command when the user touches the
-//! mouse or keyboard, release of any key or button Howl left held, and a
-//! confirmation box that cancels itself when nobody answers.
+//! taking focus, with Go and Skip for a step shown in preview, low-level input hooks that
+//! pause a command when the user touches the mouse or keyboard, release of any key or
+//! button Howl left held, and a confirmation box that cancels itself when nobody answers.
 //!
 //! The overlay's outline and label let clicks through to the app underneath, so they
 //! cannot hold a button. The Stop bar is its own topmost, non-activating tool window in
@@ -9,8 +9,8 @@
 //! one click, and clicking it never moves focus away from the app Howl is driving.
 
 use super::{
-    Held, HeldInputs, Input, InputWatch, MouseButton, PAUSED_TEXT, PauseLatch, StopCheck,
-    TaskControls, WORKING_TEXT, ask_timed, bar_origin, confirm_caption, confirm_note,
+    Held, HeldInputs, Input, InputWatch, MouseButton, PAUSED_TEXT, PREVIEW_TEXT, PauseLatch,
+    StopCheck, TaskControls, WORKING_TEXT, ask_timed, bar_origin, confirm_caption, confirm_note,
     from_pen_or_touch, howl_input, seconds_left,
 };
 use crate::activity_log::Answer;
@@ -54,10 +54,15 @@ use windows::{
 pub const PAUSE_EVENT: u32 = WM_APP + 9;
 /// Posted to the owner window when the user chose Continue on the Stop bar.
 pub const RESUME_EVENT: u32 = WM_APP + 10;
+/// Posted to the owner window when the user chose Go or Skip for a step in preview.
+const GO_EVENT: u32 = WM_APP + 11;
+const SKIP_EVENT: u32 = WM_APP + 12;
 
 const BAR_CLASS: PCWSTR = w!("HowlPCSafetyBar");
 const CONTINUE_ID: usize = 1;
 const STOP_ID: usize = 2;
+const GO_ID: usize = 3;
+const SKIP_ID: usize = 4;
 /// The bar's size and margin at 96 DPI.
 const BAR_SIZE: (i32, i32) = (440, 40);
 const BAR_MARGIN: i32 = 12;
@@ -81,6 +86,8 @@ static CONTROLS: Mutex<Option<Arc<TaskControls>>> = Mutex::new(None);
 static PENDING: AtomicU8 = AtomicU8::new(0);
 static BAR_LABEL: AtomicIsize = AtomicIsize::new(0);
 static BAR_RESUME: AtomicIsize = AtomicIsize::new(0);
+static BAR_GO: AtomicIsize = AtomicIsize::new(0);
+static BAR_SKIP: AtomicIsize = AtomicIsize::new(0);
 const PENDING_STOP: u8 = 1;
 const PENDING_PAUSE: u8 = 2;
 const PENDING_RESUME: u8 = 4;
@@ -138,6 +145,13 @@ pub fn handle_message(message: u32) -> bool {
             set_bar_paused(false);
             PENDING.fetch_or(PENDING_RESUME, Ordering::SeqCst);
         }
+    } else if message == GO_EVENT || message == SKIP_EVENT {
+        if controls.step.answer(message == GO_EVENT) {
+            // The hand that clicked settles before the step's outline can pause it.
+            *WATCH.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some(InputWatch::after_continue(now_ms(), cursor()));
+            set_bar_previewing(false);
+        }
     } else {
         return false;
     }
@@ -163,6 +177,45 @@ fn set_bar_paused(paused: bool) {
     }
 }
 
+/// Show or hide Go and Skip, and the label that goes with them.
+fn set_bar_previewing(previewing: bool) {
+    let [label, go, skip] =
+        [&BAR_LABEL, &BAR_GO, &BAR_SKIP].map(|handle| handle.load(Ordering::SeqCst));
+    if label == 0 || go == 0 || skip == 0 {
+        return;
+    }
+    unsafe {
+        let text: Vec<u16> = if previewing {
+            PREVIEW_TEXT
+        } else {
+            WORKING_TEXT
+        }
+        .encode_utf16()
+        .chain([0])
+        .collect();
+        let label = HWND(label as *mut _);
+        let _ = SetWindowTextW(label, PCWSTR(text.as_ptr()));
+        let dpi = GetDpiForSystem() as i32;
+        let width = if previewing {
+            LABEL_WIDTH_PREVIEWING
+        } else {
+            LABEL_WIDTH
+        };
+        let _ = SetWindowPos(
+            label,
+            None,
+            0,
+            0,
+            (width * dpi + 48) / 96,
+            (LABEL_HEIGHT * dpi + 48) / 96,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        let shown = if previewing { SW_SHOWNA } else { SW_HIDE };
+        let _ = ShowWindow(HWND(go as *mut _), shown);
+        let _ = ShowWindow(HWND(skip as *mut _), shown);
+    }
+}
+
 fn now_ms() -> u32 {
     CLOCK.get_or_init(Instant::now).elapsed().as_millis() as u32
 }
@@ -179,7 +232,8 @@ pub struct SafetyControls {
     owner: HWND,
     bar: Option<Bar>,
     hooks: Option<Hooks>,
-    shown: Option<bool>,
+    /// Whether the bar shows, and then whether it shows Continue and Go and Skip.
+    shown: Option<(bool, bool)>,
 }
 
 impl SafetyControls {
@@ -228,18 +282,21 @@ impl SafetyControls {
                 controls.dispatch.clear();
             }
         }
-        let wanted = active.then(|| pause.is_paused());
-        if wanted == self.shown {
+        let previewing = controls().is_some_and(|controls| controls.step.is_waiting());
+        let wanted = active.then(|| (pause.is_paused(), previewing));
+        // Each step shown in preview shows Go and Skip again, even after the last step's
+        // answer hid them.
+        if wanted == self.shown && !previewing {
             return;
         }
         self.shown = wanted;
         match wanted {
-            Some(paused) => {
+            Some((paused, previewing)) => {
                 if self.bar.is_none() {
                     self.bar = unsafe { Bar::create(self.owner) };
                 }
                 if let Some(bar) = &self.bar {
-                    unsafe { bar.show(paused) };
+                    unsafe { bar.show(paused, previewing) };
                 }
             }
             None => {
@@ -331,6 +388,11 @@ fn observe(
         return;
     };
     if ASKING.load(Ordering::SeqCst) && (to_howl || matches!(input, Input::MouseMove { .. })) {
+        return;
+    }
+    // A step shown in preview runs nothing until Go, so the user may look around and
+    // reach for Go meanwhile without pausing it.
+    if controls().is_some_and(|controls| controls.step.is_waiting()) {
         return;
     }
     let ours = to_howl
@@ -516,14 +578,20 @@ fn mouse_up(flags: MOUSE_EVENT_FLAGS) -> INPUT {
     }
 }
 
-/// The Stop bar: a line of text, Continue (only while paused) and Stop, which keeps its
-/// place so a pause that starts while the pointer travels to it cannot move it away.
+/// The Stop bar: a line of text, Continue (only while paused), Go and Skip (only while a
+/// step shown in preview waits) and Stop, which keeps its place so a pause that starts
+/// while the pointer travels to it cannot move it away.
 struct Bar {
     window: HWND,
     label: HWND,
     resume: HWND,
     font: HFONT,
 }
+
+/// The label's size at 96 DPI, narrower while Go and Skip show beside it.
+const LABEL_WIDTH: i32 = 284;
+const LABEL_WIDTH_PREVIEWING: i32 = 162;
+const LABEL_HEIGHT: i32 = 38;
 
 impl Bar {
     unsafe fn create(owner: HWND) -> Option<Self> {
@@ -601,8 +669,22 @@ impl Bar {
                 w!("STATIC"),
                 PCWSTR::null(),
                 SS_CENTERIMAGE | SS_ENDELLIPSIS,
-                [12, 0, 284, 38],
+                [12, 0, LABEL_WIDTH, LABEL_HEIGHT],
                 0,
+            )?;
+            let go = child(
+                w!("BUTTON"),
+                w!("&Go"),
+                BS_PUSHBUTTON as u32,
+                [180, 6, 56, 28],
+                GO_ID,
+            )?;
+            let skip = child(
+                w!("BUTTON"),
+                w!("S&kip"),
+                BS_PUSHBUTTON as u32,
+                [242, 6, 56, 28],
+                SKIP_ID,
             )?;
             let resume = child(
                 w!("BUTTON"),
@@ -643,6 +725,8 @@ impl Bar {
             BOLD.store(bold.0 as isize, Ordering::SeqCst);
             BAR_LABEL.store(label.0 as isize, Ordering::SeqCst);
             BAR_RESUME.store(resume.0 as isize, Ordering::SeqCst);
+            BAR_GO.store(go.0 as isize, Ordering::SeqCst);
+            BAR_SKIP.store(skip.0 as isize, Ordering::SeqCst);
             Some(Self {
                 window,
                 label,
@@ -652,13 +736,14 @@ impl Bar {
         }
     }
 
-    unsafe fn show(&self, paused: bool) {
+    /// Show the bar; Continue while `paused`, else Go and Skip while `previewing`.
+    unsafe fn show(&self, paused: bool, previewing: bool) {
         unsafe {
-            let text: Vec<u16> = if paused { PAUSED_TEXT } else { WORKING_TEXT }
-                .encode_utf16()
-                .chain([0])
-                .collect();
-            let _ = SetWindowTextW(self.label, PCWSTR(text.as_ptr()));
+            set_bar_previewing(previewing && !paused);
+            if paused {
+                let text: Vec<u16> = PAUSED_TEXT.encode_utf16().chain([0]).collect();
+                let _ = SetWindowTextW(self.label, PCWSTR(text.as_ptr()));
+            }
             let _ = ShowWindow(self.resume, if paused { SW_SHOWNA } else { SW_HIDE });
             let mut work = RECT::default();
             let _ = SystemParametersInfoW(
@@ -701,6 +786,8 @@ impl Drop for Bar {
         unsafe {
             BAR_LABEL.store(0, Ordering::SeqCst);
             BAR_RESUME.store(0, Ordering::SeqCst);
+            BAR_GO.store(0, Ordering::SeqCst);
+            BAR_SKIP.store(0, Ordering::SeqCst);
             let _ = DestroyWindow(self.window);
             let _ = DeleteObject(self.font.into());
             let bold = BOLD.swap(0, Ordering::SeqCst);
@@ -725,6 +812,8 @@ unsafe extern "system" fn bar_proc(
                 let posted = match wparam.0 & 0xffff {
                     STOP_ID => STOP_MESSAGE.load(Ordering::SeqCst),
                     CONTINUE_ID => RESUME_EVENT,
+                    GO_ID => GO_EVENT,
+                    SKIP_ID => SKIP_EVENT,
                     _ => 0,
                 };
                 let owner = OWNER.load(Ordering::SeqCst);

@@ -820,7 +820,9 @@ fn a_click_that_times_out_on_the_modal_dialog_it_opened_still_follows_it() {
 /// pause or Stop that came in meanwhile still holds the approved step.
 #[test]
 fn an_overwrite_approved_after_the_outline_waits_for_the_hold_again() {
-    use howlpc::core::contract::{InstructionLoop, Operator, Planned, Scope, Settings, Step};
+    use howlpc::core::contract::{
+        InstructionLoop, Operator, Planned, Proceed, Scope, Settings, Step,
+    };
     use std::{cell::RefCell, rc::Rc};
 
     type Calls = Rc<RefCell<Vec<String>>>;
@@ -884,13 +886,13 @@ fn an_overwrite_approved_after_the_outline_waits_for_the_hold_again() {
             true
         }
 
-        fn about_to_act(&mut self, planned: &Planned<'_>) -> bool {
+        fn about_to_act(&mut self, planned: &Planned<'_>) -> Proceed {
             self.calls
                 .borrow_mut()
                 .push(format!("hold approved={}", planned.approved));
             let first = !*self.filled.borrow();
             *self.filled.borrow_mut() = true;
-            first || self.release
+            (first || self.release).into()
         }
     }
 
@@ -937,7 +939,7 @@ fn an_overwrite_approved_after_the_outline_waits_for_the_hold_again() {
 
 mod paste_window {
     use super::*;
-    use howlpc::core::contract::{Operator, Planned, Scope};
+    use howlpc::core::contract::{Operator, Planned, Proceed, Scope};
     use std::{cell::Cell, rc::Rc};
 
     /// A window with a visible Paste button and a paste item in a list. The focused control
@@ -1011,12 +1013,12 @@ mod paste_window {
             true
         }
 
-        fn about_to_act(&mut self, _planned: &Planned<'_>) -> bool {
+        fn about_to_act(&mut self, _planned: &Planned<'_>) -> Proceed {
             self.outlined += 1;
             if let Some(focus) = &self.focus_moves {
                 focus.set(Some(true));
             }
-            true
+            Proceed::Act
         }
     }
 }
