@@ -6928,6 +6928,9 @@ mod tray {
                     TRANSPARENT,
                 },
                 System::LibraryLoader::GetModuleHandleW,
+                UI::Input::KeyboardAndMouse::{
+                    KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_MENU, keybd_event,
+                },
                 UI::WindowsAndMessaging::{
                     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
                     MSG, PostMessageW, PostQuitMessage, RegisterClassW, SetCursorPos,
@@ -7127,6 +7130,21 @@ mod tray {
                 }
             });
             let window = HWND(receiver.recv().unwrap() as *mut _);
+            // Windows lets a process take the foreground only after input, so tap Alt.
+            unsafe {
+                keybd_event(VK_MENU.0 as u8, 0, KEYBD_EVENT_FLAGS(0), 0);
+                keybd_event(VK_MENU.0 as u8, 0, KEYEVENTF_KEYUP, 0);
+                let _ = SetForegroundWindow(window);
+            }
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while unsafe { GetForegroundWindow() } != window && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(
+                unsafe { GetForegroundWindow() },
+                window,
+                "the fixture is in front"
+            );
             std::thread::sleep(Duration::from_millis(500));
             window
         }
@@ -7205,8 +7223,12 @@ mod tray {
             assert_eq!(
                 ended.result.outcome,
                 StepOutcome::Completed(Verification::Verified),
-                "{}",
-                ended.result.message
+                "{}: {}",
+                ended.result.message,
+                model
+                    .prompts
+                    .last()
+                    .map_or("", |prompt| prompt.user.as_str())
             );
             assert_eq!(rgb(&after, 390, 290), [0, 0, 255], "the square was dragged");
             assert_eq!(
@@ -7305,8 +7327,8 @@ mod tray {
             unsafe {
                 let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
-            assert!(tinted, "the pointer rested on the fixture");
             assert_eq!(confirmed, Ok(false), "only the tint changed");
+            assert!(tinted, "the pointer rested on the fixture");
         }
     }
 
