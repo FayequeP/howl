@@ -7,6 +7,7 @@
 
 use crate::{
     activity_log::{ActivityLog, Entry, Typed},
+    planner::{PlanTask, finish_replay},
     shell::{NAME_LIMIT, Presenter, Preview, brief, intent},
     skills_confirm::ask_through,
     voice::{Finished, UpdateKind},
@@ -19,9 +20,12 @@ use howlpc::{
     app::driver::window::WindowScope,
     core::contract::{Planned, Proceed, Report, Scope, StepOutcome},
     overlay::contract::WolfState,
-    safety::{FixedPolicy, secret_field::touches_value, windows::is_password_field},
+    safety::{
+        FixedPolicy, contract::Impact, secret_field::touches_value, windows::is_password_field,
+    },
     skills::{
         FileSkills, TaskStore,
+        record::Executed,
         replay::Confirmation,
         session::{
             self, FieldReading, Journal, REPLAY_TIMEOUT, ReplayDesktop, ReplayEvent, ReplayUi,
@@ -180,6 +184,23 @@ pub(super) fn finished(reply: SkillReply) -> Finished {
     }
 }
 
+/// What a saved-task command finished with.
+pub(super) struct Ran {
+    pub finished: Finished,
+    /// For a replay that stopped at a step it could no longer find, and sent nothing for
+    /// it: the task the planner finishes it with.
+    pub rest: Option<PlanTask>,
+}
+
+impl From<Finished> for Ran {
+    fn from(finished: Finished) -> Self {
+        Self {
+            finished,
+            rest: None,
+        }
+    }
+}
+
 /// Run `text` as a saved-task command when it is one. Runs on the worker thread.
 pub(super) fn handle(
     text: &str,
@@ -189,7 +210,7 @@ pub(super) fn handle(
     log: &ActivityLog,
     post: &dyn Fn(UpdateKind),
     stopped: &dyn Fn() -> bool,
-) -> Option<Finished> {
+) -> Option<Ran> {
     let mut store = match open_store() {
         Ok(store) => store,
         Err(message) => {
@@ -199,11 +220,12 @@ pub(super) fn handle(
                     wolf: WolfState::Error,
                     done: false,
                 })
+                .into()
             });
         }
     };
     let command = parse_command(text, |name| session::is_saved(&store, name))?;
-    Some(finished(match command {
+    Some(Ran::from(finished(match command {
         SkillCommand::Save(name) => session::save(&mut store, journal, &name),
         SkillCommand::List => session::list(&store),
         SkillCommand::Delete(name) => match store.task(&name) {
@@ -219,7 +241,7 @@ pub(super) fn handle(
                 &store, &name, preview, journal, presenter, log, post, stopped,
             ));
         }
-    }))
+    })))
 }
 
 /// Replay the saved task chosen in the tray menu. Runs on the worker thread.
@@ -231,7 +253,7 @@ pub(super) fn replay_by_name(
     log: &ActivityLog,
     post: &dyn Fn(UpdateKind),
     stopped: &dyn Fn() -> bool,
-) -> Finished {
+) -> Ran {
     match open_store() {
         Ok(store) => replay(
             &store, name, preview, journal, presenter, log, post, stopped,
@@ -240,12 +262,14 @@ pub(super) fn replay_by_name(
             message,
             wolf: WolfState::Error,
             done: false,
-        }),
+        })
+        .into(),
     }
 }
 
 /// Replay one saved task by name, after showing every step first when `preview` is
-/// set. Runs on the worker thread.
+/// set. Runs on the worker thread. A replay that stopped at a step it could no longer
+/// find comes back with the rest for the planner.
 #[allow(clippy::too_many_arguments)]
 fn replay(
     store: &dyn TaskStore,
@@ -256,13 +280,14 @@ fn replay(
     log: &ActivityLog,
     post: &dyn Fn(UpdateKind),
     stopped: &dyn Fn() -> bool,
-) -> Finished {
+) -> Ran {
     let Some(task) = store.task(name).cloned() else {
         return finished(SkillReply {
             message: format!("No saved task is called \"{name}\"."),
             wolf: WolfState::Error,
             done: false,
-        });
+        })
+        .into();
     };
     journal.clear();
     let mut desktop = NativeReplay(NativeDesktop::new());
@@ -277,11 +302,17 @@ fn replay(
     if preview {
         let previewed = session::preview(&task, &mut desktop, &mut ui);
         if previewed.ended {
-            return finished(previewed.reply);
+            return finished(previewed.reply).into();
         }
     }
     let result = session::replay(&task, &mut desktop, &mut ui, &FixedPolicy, REPLAY_TIMEOUT);
-    finished(result.reply)
+    let rest = result
+        .rest
+        .map(|rest| finish_replay(&rest, ui.typed, &result.reply.message));
+    Ran {
+        finished: finished(result.reply),
+        rest,
+    }
 }
 
 /// The live desktop: Win32 window actions and a UI Automation scope per window.
@@ -374,8 +405,11 @@ impl ReplayUi for TrayReplay<'_> {
 pub(super) struct Recorder<'a> {
     pub inner: &'a mut dyn Presenter,
     pub journal: &'a mut Journal,
-    /// The window in front when the step was outlined, and its handle.
+    /// The window the step ran in, and its handle: the one in front when it was
+    /// outlined, unless a planner task said which window it acts in.
     window: Option<(WindowView, usize)>,
+    /// The window a planner task said it acts in, which need not be in front.
+    acting_in: Option<(WindowView, usize)>,
 }
 
 impl<'a> Recorder<'a> {
@@ -384,6 +418,7 @@ impl<'a> Recorder<'a> {
             inner,
             journal,
             window: None,
+            acting_in: None,
         }
     }
 }
@@ -397,22 +432,13 @@ impl Presenter for Recorder<'_> {
         self.inner.paused()
     }
 
+    fn acting_in(&mut self, window: Option<(WindowView, usize)>) {
+        self.inner.acting_in(window.clone());
+        self.acting_in = window;
+    }
+
     fn about_to_act(&mut self, preview: &Preview) -> Proceed {
-        self.window = NativeDesktop::new()
-            .windows()
-            .ok()
-            .and_then(|windows| windows.into_iter().next())
-            .map(|front| {
-                let handle = front.window.handle;
-                (
-                    WindowView {
-                        title: front.title,
-                        class: front.class,
-                        process: front.process,
-                    },
-                    handle,
-                )
-            });
+        self.window = self.acting_in.clone().or_else(front_window);
         self.inner.about_to_act(preview)
     }
 
@@ -445,6 +471,32 @@ impl Presenter for Recorder<'_> {
         self.journal
             .note(window, report, after, is_password, Instant::now());
     }
+
+    fn desk_step(&mut self, step: &Executed, outcome: &StepOutcome, impact: Impact) {
+        self.inner.desk_step(step, outcome, impact);
+        let window = self.window.take().map(|(window, _)| window);
+        self.journal
+            .note_step(window, step.clone(), outcome, impact, Instant::now());
+    }
+}
+
+/// The window in front now, and its handle.
+fn front_window() -> Option<(WindowView, usize)> {
+    NativeDesktop::new()
+        .windows()
+        .ok()
+        .and_then(|windows| windows.into_iter().next())
+        .map(|front| {
+            let handle = front.window.handle;
+            (
+                WindowView {
+                    title: front.title,
+                    class: front.class,
+                    process: front.process,
+                },
+                handle,
+            )
+        })
 }
 
 /// Whether the control named `name` in `window` that text was typed into is a password
