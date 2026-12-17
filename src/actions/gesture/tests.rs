@@ -1229,6 +1229,31 @@ fn a_dragged_item_left_its_place_only_when_it_is_gone_or_moved_among_the_same_it
 }
 
 #[test]
+fn a_dragged_item_that_kept_its_place_while_others_swapped_across_it_did_not_move() {
+    let source = 2;
+    assert!(
+        !left_its_place(&[1, 2, 4, 3], &[4, 2, 1, 3], &source),
+        "two other items swapped across it"
+    );
+    let before = [3, 1, 2, 5, 4];
+    for now in [
+        [1, 5, 2, 4, 3],
+        [5, 4, 2, 3, 1],
+        [4, 3, 2, 1, 5],
+        [3, 1, 2, 5, 4],
+    ] {
+        assert!(
+            !left_its_place(&before, &now, &source),
+            "a live list re-sorted around it: {now:?}"
+        );
+    }
+    assert!(
+        left_its_place(&before, &[1, 5, 4, 2, 3], &source),
+        "it moved while the others re-sorted"
+    );
+}
+
+#[test]
 fn a_slide_sets_the_value_without_a_move_question_and_fails_when_it_does_not_read_back() {
     let window = snapshot(&[("Volume", Role::Other), ("Delete level", Role::Other)]);
     let volume = find(&window, "Volume");

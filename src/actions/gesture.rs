@@ -863,31 +863,24 @@ pub fn slide_value(to: &str) -> Option<f64> {
 
 /// Whether a dragged item left its place, from its container's items (by identity,
 /// such as UI Automation runtime ids) read before and after the drop: it is gone from
-/// the container, or another set of the items listed both times comes before it. Other
-/// items appearing, going or trading places with each other, and any text changing,
-/// are not the drag's effect. An item not listed before cannot be shown to move.
+/// the container, or its own index among the items listed both times changed. Other
+/// items appearing, going or trading places with each other, even across it, and any
+/// text changing, are not the drag's effect. An item not listed before cannot be shown
+/// to move.
 pub fn left_its_place<T: PartialEq>(before: &[T], after: &[T], source: &T) -> bool {
     if !before.contains(source) {
         return false;
     }
-    if !after.contains(source) {
-        return true;
-    }
-    let ahead = |reading: &[T]| -> Vec<usize> {
-        let mut ahead: Vec<usize> = reading
+    let index = |reading: &[T], other: &[T]| {
+        reading
             .iter()
-            .take_while(|item| *item != source)
-            .filter_map(|item| {
-                after
-                    .contains(item)
-                    .then(|| before.iter().position(|known| known == item))
-                    .flatten()
-            })
-            .collect();
-        ahead.sort_unstable();
-        ahead
+            .filter(|item| other.contains(item))
+            .position(|item| item == source)
     };
-    ahead(before) != ahead(after)
+    match index(after, before) {
+        None => true,
+        Some(now) => index(before, after) != Some(now),
+    }
 }
 
 /// What a [`FixtureGestures`] did, in order.

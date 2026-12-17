@@ -306,26 +306,31 @@ fn drag(targets: Targets, from: &str, to: &str) -> GestureResolution {
             (Found::None, Some(name)) => find(targets, name, CLICK_ROLES),
             (found, _) => found,
         };
-        return match found {
-            Found::One(slider) => proposal(
-                Gesture::Slide {
-                    target: slider.reference,
-                    to: to_value.to_owned(),
-                    onto: targets
-                        .snapshot
-                        .elements
-                        .iter()
-                        .find(|element| {
-                            element.reference != slider.reference
-                                && super::same_name(&element.name, to_value)
-                        })
-                        .map(|element| element.reference),
-                },
-                &[&slider.name],
-            ),
-            Found::Many(elements) => ambiguous(&elements),
-            Found::None => GestureResolution::Unmatched,
+        let Found::One(slider) = found else {
+            return match found {
+                Found::Many(elements) => ambiguous(&elements),
+                _ => GestureResolution::Unmatched,
+            };
         };
+        let onto: Vec<&Element> = targets
+            .snapshot
+            .elements
+            .iter()
+            .filter(|element| {
+                element.reference != slider.reference && super::same_name(&element.name, to_value)
+            })
+            .collect();
+        if onto.len() > 1 {
+            return ambiguous(&onto);
+        }
+        return proposal(
+            Gesture::Slide {
+                target: slider.reference,
+                to: to_value.to_owned(),
+                onto: onto.first().map(|element| element.reference),
+            },
+            &[&slider.name],
+        );
     }
     match (
         find(targets, from, CLICK_ROLES),

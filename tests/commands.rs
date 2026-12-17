@@ -1199,6 +1199,28 @@ fn a_drag_to_a_number_slides_even_beside_a_control_named_like_it() {
 }
 
 #[test]
+fn a_drag_to_a_number_two_controls_are_named_stops_as_ambiguous() {
+    let window = Snapshot {
+        version: 7,
+        quality: TreeQuality::Usable,
+        elements: ["Report.txt", "2024", "2024", "Archive", "Archive"]
+            .iter()
+            .enumerate()
+            .map(|(id, name)| element(id as u64, Role::Other, name))
+            .collect(),
+    };
+    assert_eq!(
+        resolve_gesture("drag Report.txt to Archive", &window),
+        GestureResolution::Ambiguous(vec!["Archive".into()])
+    );
+    assert_eq!(
+        resolve_gesture("drag Report.txt to 2024", &window),
+        GestureResolution::Ambiguous(vec!["2024".into()]),
+        "a number is no surer a drop target than a name"
+    );
+}
+
+#[test]
 fn menus_open_by_name_and_context_menus_by_their_control() {
     assert_eq!(
         gesture("open the File menu"),
