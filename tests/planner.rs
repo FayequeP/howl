@@ -1443,3 +1443,23 @@ fn a_reply_holds_at_most_eight_actions() {
         rig.prompt(2)
     );
 }
+
+#[test]
+fn typing_a_key_chord_sends_nothing_and_tells_the_model_to_press_it() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"All text is selected"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":17,"text":"ctrl+a"}"#,
+            ])
+            .lines(&[r#"{"ask":"Select it how?"}"#])
+    });
+    assert_eq!(
+        rig.run(&mut task("select all the text")),
+        Outcome::Asked("Select it how?".into())
+    );
+    assert!(rig.executed().is_empty());
+    assert!(rig.prompt(2).contains(
+        r#"Last reply: Line 2 was rejected: "ctrl+a" is a key, not text to type; use press for keys."#
+    ));
+}

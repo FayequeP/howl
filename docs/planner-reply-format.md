@@ -219,6 +219,7 @@ Problems, in the words Howl uses (`<...>` is filled in):
 | `"<do>" needs "<field>"` | e.g. `type` without `text` |
 | `"<do>" does not take "<field>"` | e.g. `click` with `text` |
 | `"<keys>" is not a key or chord like "enter" or "ctrl+s"` | Bad `keys` |
+| `"<text>" is a key, not text to type; use press for keys` | `type` whose whole text is a key name or chord, such as `ctrl+a` or `enter` (a single letter or digit is text) |
 | `nothing may follow "<ask or done>"` | A line after `ask` or `done` |
 | `step <n> is not in the plan; write its step line first` | act for an undeclared step |
 | `step <n> is not in the plan` | cancel for an undeclared step |
