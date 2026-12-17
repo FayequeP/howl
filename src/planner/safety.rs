@@ -461,46 +461,73 @@ pub fn quote(text: &str, max: usize) -> String {
     }
 }
 
+/// A part of an action's description that is not Howl's own wording: it comes from
+/// the model, the user or the app, so a caller can write each one its own way.
+#[derive(Clone, Copy, Debug)]
+pub enum Slot<'a> {
+    /// Text to type.
+    Text(&'a str),
+    /// Keys to press.
+    Keys(&'a str),
+    /// The name of the control acted on, or of the focused control.
+    Control(&'a Control),
+    /// A list option to choose.
+    Option(&'a str),
+    /// An app to open.
+    App(&'a str),
+    /// The window's title.
+    Window(&'a str),
+}
+
 /// Describe an action from Howl's own data, for the approval prompt.
 pub fn describe(action: &Action, snapshot: &Snapshot) -> String {
+    describe_with(&action.op, snapshot, &|slot| match slot {
+        Slot::Text(text) => quote(text, 80),
+        Slot::Keys(keys) => keys.to_owned(),
+        Slot::Control(row) => quote(&row.name, 60),
+        Slot::Option(text) | Slot::App(text) | Slot::Window(text) => quote(text, 60),
+    })
+}
+
+/// [`describe`]'s wording around each [`Slot`], written by `show`.
+pub fn describe_with(op: &Op, snapshot: &Snapshot, show: &dyn Fn(Slot<'_>) -> String) -> String {
+    let row = |row: &Control| format!("{} ({})", show(Slot::Control(row)), row.role);
     let control = |id| match snapshot.control(id) {
-        Some(row) => format!("{} ({})", quote(&row.name, 60), row.role),
+        Some(found) => row(found),
         None => format!("control {id}"),
     };
-    let what = match &action.op {
+    let what = match op {
         Op::Click { control: id } => format!("Click {}", control(*id)),
         Op::Toggle { control: id } => format!("Toggle {}", control(*id)),
         Op::Type { control: id, text } => {
-            format!("Type {} into {}", quote(text, 80), control(*id))
+            format!("Type {} into {}", show(Slot::Text(text)), control(*id))
         }
         Op::Select {
             control: id,
             option,
-        } => {
-            format!("Choose {} in {}", quote(option, 60), control(*id))
-        }
+        } => format!("Choose {} in {}", show(Slot::Option(option)), control(*id)),
         Op::Press {
             control: Some(id),
             keys,
-        } => format!("Press {keys} on {}", control(*id)),
+        } => format!("Press {} on {}", show(Slot::Keys(keys)), control(*id)),
         Op::Press {
             control: None,
             keys,
         } => match snapshot.focused() {
-            Some(row) => format!(
-                "Press {keys} on the focused {} ({})",
-                quote(&row.name, 60),
-                row.role
+            Some(focused) => format!(
+                "Press {} on the focused {}",
+                show(Slot::Keys(keys)),
+                row(focused)
             ),
-            None => format!("Press {keys} where the focus is"),
+            None => format!("Press {} where the focus is", show(Slot::Keys(keys))),
         },
         Op::Scroll { control: id, lines } => format!("Scroll {} by {lines} lines", control(*id)),
-        Op::Open { app } => return format!("Open {}", quote(app, 60)),
+        Op::Open { app } => return format!("Open {}", show(Slot::App(app))),
         Op::Drag { control: id, onto } => {
             format!("Drag {} onto {}", control(*id), control(*onto))
         }
     };
-    format!("{what} in {}", quote(&snapshot.window, 60))
+    format!("{what} in {}", show(Slot::Window(&snapshot.window)))
 }
 
 /// The approval to ask for before `action` plays, if any. Trusted

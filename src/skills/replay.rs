@@ -2,8 +2,8 @@ use super::{
     contract::Anchor,
     matching,
     task::{
-        AppRef, BindError, Place, Task, TaskOperation, TaskStep, Values, WindowMatch, WindowView,
-        parameter_key, process_stem,
+        AppRef, BindError, Description, Place, Task, TaskOperation, TaskStep, Values, WindowMatch,
+        WindowView, parameter_key, process_stem,
     },
 };
 use crate::{
@@ -46,7 +46,7 @@ pub enum DesktopOperation {
 pub struct Confirmation {
     /// Zero-based step index.
     pub step: usize,
-    pub description: String,
+    pub description: Description,
     pub impact: Impact,
     /// The text the step will type, after parameters are filled in.
     pub value: Option<String>,
@@ -226,7 +226,7 @@ struct Replay<'a> {
 
 impl Replay<'_> {
     fn step(&mut self, index: usize, step: &TaskStep) -> Result<(), StopReason> {
-        let description = step.to_string();
+        let description = step.description();
         let ask = |impact, value| Confirmation {
             step: index,
             description: description.clone(),
@@ -350,7 +350,7 @@ impl Replay<'_> {
     fn front_window(
         &mut self,
         index: usize,
-        description: &str,
+        description: &Description,
     ) -> Result<Option<WindowView>, StopReason> {
         match self.enter_context(index, description)? {
             Some(front) => Ok(Some(front)),
@@ -363,7 +363,7 @@ impl Replay<'_> {
     fn enter_context(
         &mut self,
         index: usize,
-        description: &str,
+        description: &Description,
     ) -> Result<Option<WindowView>, StopReason> {
         let Some(place) = self.context.clone() else {
             return Ok(None);
@@ -380,7 +380,11 @@ impl Replay<'_> {
             let impact = classify_open(app);
             self.approve(impact, || Confirmation {
                 step: index,
-                description: format!("open {} for {description}", app.label()),
+                description: Description::default()
+                    .words("open ")
+                    .given(app.label())
+                    .words(" for ")
+                    .then(description.clone()),
                 impact,
                 value: None,
             })?;

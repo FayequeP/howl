@@ -400,8 +400,8 @@ impl LocalModel {
 
     /// Send `prompt` with its grammar and stream the reply text. A start and
     /// the system prompt's warm-up can take seconds, so `may_send` is asked
-    /// after both, immediately before the request; a no sends nothing and
-    /// gives `None`.
+    /// immediately before the warm-up and again immediately before the
+    /// request; a no sends nothing more and gives `None`.
     pub fn complete(
         &mut self,
         prompt: &Prompt,
@@ -416,6 +416,9 @@ impl LocalModel {
             server.prompt_state = None;
         }
         if server.prompt_state.is_none() {
+            if !may_send() {
+                return Ok(None);
+            }
             server.load_prompt_state(&dir, &self.config.model, prompt);
         }
         if !may_send() {

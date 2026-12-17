@@ -553,9 +553,11 @@ impl InstructionLoop<'_> {
                     GestureStop::Failed(
                         GestureError::Unavailable
                         | GestureError::TimedOut
-                        | GestureError::InputStuck
-                        | GestureError::NothingMoved,
+                        | GestureError::InputStuck,
                     ) => StepOutcome::ActionFailed(ActionError::Unavailable),
+                    GestureStop::Failed(GestureError::Interrupted | GestureError::NothingMoved) => {
+                        StepOutcome::ActionFailed(ActionError::Interrupted)
+                    }
                 }
             }
         };

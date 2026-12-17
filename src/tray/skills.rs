@@ -6,7 +6,7 @@
 //! shows every step in turn with nothing run, then each step waits for Go, Skip or Stop.
 
 use crate::{
-    activity_log::{ActivityLog, Entry},
+    activity_log::{ActivityLog, Entry, Typed},
     shell::{NAME_LIMIT, Presenter, Preview, brief, intent},
     skills_confirm::ask_through,
     voice::{Finished, UpdateKind},
@@ -272,6 +272,7 @@ fn replay(
         log,
         post,
         stopped,
+        typed: Typed::default(),
     };
     if preview {
         let previewed = session::preview(&task, &mut desktop, &mut ui);
@@ -311,6 +312,8 @@ struct TrayReplay<'a> {
     log: &'a ActivityLog,
     post: &'a dyn Fn(UpdateKind),
     stopped: &'a dyn Fn() -> bool,
+    /// The text the replay has typed so far.
+    typed: Typed,
 }
 
 impl ReplayUi for TrayReplay<'_> {
@@ -355,13 +358,14 @@ impl ReplayUi for TrayReplay<'_> {
     }
 
     fn ask(&mut self, request: &Confirmation) -> bool {
-        ask_through(self.task, request, self.stopped, &|question| {
+        ask_through(self.task, request, &self.typed, self.stopped, &|question| {
             (self.post)(UpdateKind::Confirm(question));
         })
     }
 
     fn record(&mut self, event: ReplayEvent<'_>) {
-        self.log.record(Entry::replay(self.task, &event));
+        self.log
+            .record(Entry::replay(self.task, &event, &mut self.typed));
     }
 }
 
@@ -412,8 +416,8 @@ impl Presenter for Recorder<'_> {
         self.inner.about_to_act(preview)
     }
 
-    fn step_done(&mut self, clause: &str, report: &Report) {
-        self.inner.step_done(clause, report);
+    fn step_done(&mut self, clause: &str, report: &Report, typed: &Typed) {
+        self.inner.step_done(clause, report, typed);
     }
 
     fn step_done_naming(&mut self, clause: &str, report: &Report, control: &str) {

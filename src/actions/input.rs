@@ -59,6 +59,14 @@ pub enum PlayError {
     StillHeld,
 }
 
+/// How played input ended early, and whether any of it went out first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unplayed {
+    pub error: PlayError,
+    /// The system took at least one step, so the input may have acted.
+    pub sent: bool,
+}
+
 const PAUSE_SLICE: Duration = Duration::from_millis(10);
 const RELEASE_ATTEMPTS: usize = 5;
 const RELEASE_RETRY: Duration = Duration::from_millis(10);
@@ -106,7 +114,7 @@ pub fn play(
     stop: &dyn Fn() -> bool,
     deadline: Instant,
 ) -> Result<(), PlayError> {
-    play_cancellable(sink, steps, &[], &|| true, stop, deadline)
+    play_cancellable(sink, steps, &[], &|| true, stop, deadline).map_err(|unplayed| unplayed.error)
 }
 
 /// [`play`], with `cancel` sent before the releases when the steps end early while
@@ -125,25 +133,31 @@ pub fn play_cancellable(
     ready: &dyn Fn() -> bool,
     stop: &dyn Fn() -> bool,
     deadline: Instant,
-) -> Result<(), PlayError> {
+) -> Result<(), Unplayed> {
     let _playing = Playing::start();
+    let unsent = |error| Unplayed { error, sent: false };
     if !release_unreleased(sink) {
-        return Err(PlayError::StillHeld);
+        return Err(unsent(PlayError::StillHeld));
     }
     if !ready() {
-        return Err(PlayError::Rejected);
+        return Err(unsent(PlayError::Rejected));
     }
     let mut holding = Holding {
         sink,
         held: Vec::new(),
         cancel,
         finished: false,
+        sent: false,
     };
     let result = holding.run(steps, stop, deadline);
-    if !holding.finish(result.is_err()) {
-        return Err(PlayError::StillHeld);
-    }
-    result
+    let result = match holding.finish(result.is_err()) {
+        true => result,
+        false => Err(PlayError::StillHeld),
+    };
+    result.map_err(|error| Unplayed {
+        error,
+        sent: holding.sent,
+    })
 }
 
 /// Retry releases refused earlier. True when nothing is left held.
@@ -163,6 +177,8 @@ struct Holding<'a> {
     held: Vec<Held>,
     cancel: &'a [InputStep],
     finished: bool,
+    /// The system took at least one of the steps.
+    sent: bool,
 }
 
 impl Holding<'_> {
@@ -200,23 +216,23 @@ impl Holding<'_> {
                     if !self.held.contains(&input) {
                         self.held.push(input);
                     }
-                    if !self.sink.send(step) {
-                        return Err(PlayError::Rejected);
-                    }
+                    self.send(step)?;
                 }
                 InputStep::Release(input) => {
-                    if !self.sink.send(step) {
-                        return Err(PlayError::Rejected);
-                    }
+                    self.send(step)?;
                     self.held.retain(|&other| other != input);
                 }
-                InputStep::MoveTo { .. } => {
-                    if !self.sink.send(step) {
-                        return Err(PlayError::Rejected);
-                    }
-                }
+                InputStep::MoveTo { .. } => self.send(step)?,
             }
         }
+        Ok(())
+    }
+
+    fn send(&mut self, step: InputStep) -> Result<(), PlayError> {
+        if !self.sink.send(step) {
+            return Err(PlayError::Rejected);
+        }
+        self.sent = true;
         Ok(())
     }
 
@@ -470,6 +486,40 @@ mod tests {
         }
     }
 
+    /// Input that ended early says whether the system took any of it first.
+    #[test]
+    fn input_that_ended_early_says_whether_any_of_it_went_out() {
+        let steps = drag_steps((0, 0), (40, 40));
+        let played = |sink: &mut Recorder, deadline| {
+            play_cancellable(sink, &steps, &[], &|| true, &|| false, deadline)
+        };
+        let refused = |refuse_at| Recorder {
+            refuse_at: Some(refuse_at),
+            ..Recorder::default()
+        };
+        assert_eq!(
+            played(&mut refused(0), later()),
+            Err(Unplayed {
+                error: PlayError::Rejected,
+                sent: false
+            })
+        );
+        assert_eq!(
+            played(&mut refused(2), later()),
+            Err(Unplayed {
+                error: PlayError::Rejected,
+                sent: true
+            })
+        );
+        assert_eq!(
+            played(&mut Recorder::default(), Instant::now()),
+            Err(Unplayed {
+                error: PlayError::TimedOut,
+                sent: false
+            })
+        );
+    }
+
     #[test]
     fn a_refused_release_is_retried() {
         let mut sink = Recorder::default();
@@ -534,7 +584,13 @@ mod tests {
             &stop,
             later(),
         );
-        assert_eq!(result, Err(PlayError::Stopped));
+        assert_eq!(
+            result,
+            Err(Unplayed {
+                error: PlayError::Stopped,
+                sent: true
+            })
+        );
         let sent = sent.borrow();
         let escape = Held::Key(0x1B);
         assert_eq!(
@@ -636,7 +692,10 @@ mod tests {
         };
         assert_eq!(
             play_cancellable(&mut sink, &click, &[], &held_by_user, &|| false, later()),
-            Err(PlayError::StillHeld),
+            Err(Unplayed {
+                error: PlayError::StillHeld,
+                sent: false
+            }),
             "the button Howl left down is reported, not taken for the user's"
         );
         assert!(
@@ -648,7 +707,10 @@ mod tests {
         sink.sent.clear();
         assert_eq!(
             play_cancellable(&mut sink, &click, &[], &held_by_user, &|| false, later()),
-            Err(PlayError::Rejected)
+            Err(Unplayed {
+                error: PlayError::Rejected,
+                sent: false
+            })
         );
         assert!(asked.get());
         assert_eq!(
@@ -684,7 +746,13 @@ mod tests {
             },
             later(),
         );
-        assert_eq!(result, Err(PlayError::Stopped));
+        assert_eq!(
+            result,
+            Err(Unplayed {
+                error: PlayError::Stopped,
+                sent: true
+            })
+        );
         assert!(!sink.0.is_empty());
         assert!(
             sink.0.iter().all(|&owned| owned),
