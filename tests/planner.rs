@@ -117,7 +117,7 @@ fn a_multi_step_form_fill_runs_to_done() {
     );
     assert!(rig.prompt(1).contains("14|edit|First name\n"));
     assert!(
-        rig.prompt(2)
+        rig.prompt(1)
             .ends_with("Plan: empty\nNext ids: step 1, act 1")
     );
 }
