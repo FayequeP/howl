@@ -1064,4 +1064,19 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn open_it_finds_the_item_however_the_question_named_it() {
+        for target in [
+            "Save as",
+            "the Save as option",
+            "Save as option",
+            "the Save as button",
+            "Save as item",
+        ] {
+            let items = [(7, Role::Other, "Save as\tCtrl+Shift+S")];
+            let (pointed, message) = open_menu_showing(&mut Window::default(), target, &items);
+            assert_eq!(pointed, Some(place(7)), "{target}: {message}");
+        }
+    }
 }

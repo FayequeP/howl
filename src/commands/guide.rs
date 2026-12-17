@@ -231,9 +231,8 @@ pub fn locate<'s>(
     if catalog {
         return Located::Missing(suggestions(target, snapshot));
     }
-    let stripped = normalize_name(strip_target(target));
-    let stripped = strip_suffix_ci(&stripped, " option").unwrap_or(&stripped);
-    if let Some(found) = in_standard_menu(stripped, snapshot, &mut opens_menu) {
+    let stripped = bare_item(target);
+    if let Some(found) = in_standard_menu(&stripped, snapshot, &mut opens_menu) {
         return found;
     }
     Located::Missing(suggestions(target, snapshot))
@@ -322,18 +321,34 @@ pub fn not_visible_message(element: &Element) -> String {
 
 /// The item named `target` among `items`, the controls a menu showed when it opened:
 /// the one whose name, without a shortcut such as "\tCtrl+S" or " (Ctrl+W)", is the
-/// target. `None` when the menu lists no such item, or more than one.
+/// target as said, else the target as [`locate`] matched it to a menu ("the Save as
+/// option" is "Save as"). `None` when the menu lists no such item, or more than one.
 pub fn find_in_menu<'s>(target: &str, items: &[&'s Element]) -> Option<&'s Element> {
+    let named = |phrase: &str| -> Vec<&'s Element> {
+        items
+            .iter()
+            .copied()
+            .filter(|item| normalize_name(without_shortcut(&item.name)) == phrase)
+            .collect()
+    };
     let phrase = normalize_name(&wanted(target));
-    let named: Vec<_> = items
-        .iter()
-        .copied()
-        .filter(|item| normalize_name(without_shortcut(&item.name)) == phrase)
-        .collect();
-    match named.as_slice() {
+    let found = match named(&phrase).as_slice() {
+        [] => named(&bare_item(target)),
+        found => found.to_vec(),
+    };
+    match found.as_slice() {
         [one] => Some(one),
         _ => None,
     }
+}
+
+/// The item `target` names without a leading "the" or a trailing "option", "button",
+/// "item" or the like, as [`locate`] looks it up in a standard menu.
+fn bare_item(target: &str) -> String {
+    let stripped = normalize_name(strip_target(target));
+    strip_suffix_ci(&stripped, " option")
+        .unwrap_or(&stripped)
+        .to_string()
 }
 
 /// A menu item's name without the shortcut after a tab or in final brackets.
@@ -835,5 +850,7 @@ mod tests {
         assert_eq!(found("Print"), Some(15));
         assert_eq!(found("Save as PDF"), None);
         assert_eq!(found("Close"), None, "never a longer name");
+        assert_eq!(found("the Save as option"), Some(11));
+        assert_eq!(found("Save all item"), Some(12));
     }
 }
