@@ -320,6 +320,42 @@ pub fn not_visible_message(element: &Element) -> String {
     )
 }
 
+/// The item named `target` among `items`, the controls a menu showed when it opened:
+/// the one whose name, without a shortcut such as "\tCtrl+S" or " (Ctrl+W)", is the
+/// target. `None` when the menu lists no such item, or more than one.
+pub fn find_in_menu<'s>(target: &str, items: &[&'s Element]) -> Option<&'s Element> {
+    let phrase = normalize_name(&wanted(target));
+    let named: Vec<_> = items
+        .iter()
+        .copied()
+        .filter(|item| normalize_name(without_shortcut(&item.name)) == phrase)
+        .collect();
+    match named.as_slice() {
+        [one] => Some(one),
+        _ => None,
+    }
+}
+
+/// A menu item's name without the shortcut after a tab or in final brackets.
+fn without_shortcut(name: &str) -> &str {
+    let name = name.split('\t').next().unwrap_or(name).trim_end();
+    match name
+        .strip_suffix(')')
+        .and_then(|head| head.rsplit_once(" ("))
+    {
+        Some((label, keys)) if is_shortcut(keys) => label,
+        _ => name,
+    }
+}
+
+/// Whether `keys` names a key or chord, such as "Ctrl+Shift+S", "F5" or "Del".
+fn is_shortcut(keys: &str) -> bool {
+    let function_key = keys
+        .strip_prefix('F')
+        .is_some_and(|number| !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()));
+    keys.contains('+') || function_key || matches!(keys, "Del" | "Delete" | "Esc" | "Enter")
+}
+
 /// The click that opens `menu`, the opener a guide answer outlined. It goes through the
 /// instruction loop's safety check like any other click.
 pub fn open_menu_proposal(menu: &Element) -> Proposal {
@@ -777,5 +813,27 @@ mod tests {
         );
         let missing = locate("Frobnicate", &window, menu_bar);
         assert!(step_notes("Frobnicate", &missing).is_empty(), "{missing:?}");
+    }
+
+    #[test]
+    fn an_opened_menu_item_is_found_by_its_name_without_the_shortcut() {
+        let menu = snapshot(&[
+            (10, Role::Other, "Save\tCtrl+S"),
+            (11, Role::Other, "Save as\tCtrl+Shift+S"),
+            (12, Role::Other, "Save all"),
+            (13, Role::Other, "Close tab (Ctrl+W)"),
+            (14, Role::Other, "Find (F3)"),
+            (15, Role::Other, "Print..."),
+        ]);
+        let items: Vec<&Element> = menu.elements.iter().collect();
+        let found = |target| find_in_menu(target, &items).map(|item| item.reference.id);
+        assert_eq!(found("Save"), Some(10));
+        assert_eq!(found("Save as"), Some(11));
+        assert_eq!(found("Save all"), Some(12));
+        assert_eq!(found("close tab"), Some(13));
+        assert_eq!(found("Find"), Some(14));
+        assert_eq!(found("Print"), Some(15));
+        assert_eq!(found("Save as PDF"), None);
+        assert_eq!(found("Close"), None, "never a longer name");
     }
 }

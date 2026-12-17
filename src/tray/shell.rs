@@ -405,6 +405,7 @@ fn open_guided_menu(
         spoken,
     } = opening;
     let shown_menu = brief(menu.trim(), NAME_LIMIT).replace('&', "");
+    let before = snapshot.clone();
     let report = run_step(
         scope,
         presenter,
@@ -427,8 +428,13 @@ fn open_guided_menu(
     };
     let mut result = action_result(report, OPEN_IT, "", Some(follow_up));
     if result.outcome == StepOutcome::Completed(Verification::Verified) {
-        result.message = format!("Opened {shown_menu}. \"{shown_item}\" is in this menu.");
-        result.tour = guide::opened_menu_tour(scope, &menu, bounds, &item);
+        let item_bounds = guide::opened_item(scope, &before, &item);
+        result.message = if item_bounds.is_some() {
+            format!("Opened {shown_menu}. \"{shown_item}\" is in this menu.")
+        } else {
+            format!("Opened {shown_menu}. \"{shown_item}\" is usually here, but I can't see it.")
+        };
+        result.tour = guide::opened_menu_tour(&menu, bounds, &item, item_bounds);
     }
     result
 }

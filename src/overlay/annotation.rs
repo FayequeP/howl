@@ -45,9 +45,10 @@ pub(super) struct Annotations {
 /// in size. Everything stays in `work`. The arrow starts at the pill's edge. A step
 /// whose control is not on screen, or not on this work area, gets no badge; the others
 /// go on the first corner of their ring that is clear of the arrowhead and of earlier
-/// badges, else just beside the arrowhead. The note goes beside the current
-/// control, clear of it, the label, the badges and the arrow when space allows, else
-/// clear of the control, else wherever it fits. `None` when nothing is on screen.
+/// badges, else just beside the arrowhead, else the nearest clear spot around the
+/// ring's top-left corner. The note goes beside the current control, clear of it, the
+/// label, the badges and the arrow when space allows, else clear of the control, else
+/// wherever it fits. `None` when nothing is on screen.
 pub(super) fn annotate(
     work: TargetRect,
     label: &Companion,
@@ -90,29 +91,37 @@ pub(super) fn annotate(
         if work.width() < side || work.height() < side {
             break;
         }
+        let half = side / 2;
+        let corners = [
+            (outer.left - half, outer.top - half),
+            (outer.right - half, outer.top - half),
+            (outer.left - half, outer.bottom - half),
+            (outer.right - half, outer.bottom - half),
+        ];
         let beside_head = head.map_or([None; 4], |head| {
             let (x, y) = centre(head);
             [
-                (head.left - side / 2, y),
-                (head.right + side / 2, y),
-                (x, head.top - side / 2),
-                (x, head.bottom + side / 2),
+                (head.left - side, y - half),
+                (head.right, y - half),
+                (x - half, head.top - side),
+                (x - half, head.bottom),
             ]
             .map(Some)
         });
-        let spots: Vec<TargetRect> = [
-            (outer.left, outer.top),
-            (outer.right, outer.top),
-            (outer.left, outer.bottom),
-            (outer.right, outer.bottom),
-        ]
-        .into_iter()
-        .chain(beside_head.into_iter().flatten())
-        .map(|(x, y)| {
-            let (left, top) = (x - side / 2, y - side / 2);
-            clamped(rect(left, top, left + side, top + side), work)
-        })
-        .collect();
+        let (x, y) = corners[0];
+        let around = (1..=4).flat_map(|reach: i32| {
+            (-reach..=reach).flat_map(move |dx| {
+                (-reach..=reach)
+                    .filter(move |dy| dx.abs().max(dy.abs()) == reach)
+                    .map(move |dy| (x + dx * side, y + dy * side))
+            })
+        });
+        let spots: Vec<TargetRect> = corners
+            .into_iter()
+            .chain(beside_head.into_iter().flatten())
+            .chain(around)
+            .map(|(left, top)| clamped(rect(left, top, left + side, top + side), work))
+            .collect();
         let off_head =
             |spot: &&TargetRect| head.is_none_or(|head| spot.intersection(head).is_none());
         let apart = |spot: &&TargetRect| {
@@ -550,33 +559,48 @@ mod tests {
     }
 
     #[test]
-    fn no_badge_ever_covers_the_arrowhead() {
-        let m = metrics();
-        let work = rect(0, 0, 1024, 720);
+    fn no_badge_ever_covers_the_arrowhead_or_another_badge() {
         let mut checked = 0;
-        for left in (0..1024).step_by(23) {
-            for top in (0..720).step_by(19) {
-                let opener = rect(left, top, left + 46, top + 24);
-                let item = rect(left, top + 30, left + 176, top + 58);
-                for (targets, current) in
-                    [(vec![Some(opener)], 0), (vec![Some(opener), Some(item)], 1)]
-                {
-                    let current_target = targets[current].unwrap();
-                    let label = label_for(work, current_target);
-                    let shown = annotate(work, &label, &targets, current, NOTE, &m).unwrap();
-                    let Some(arrow) = shown.arrow else { continue };
-                    checked += 1;
-                    for badge in &shown.badges {
-                        assert!(
-                            !head_under(arrow, badge.at, &m),
-                            "badge {} covers the head of {arrow:?} for {targets:?}",
-                            badge.number
-                        );
+        for (dpi, work, pill, note) in [
+            (96, rect(0, 0, 1024, 720), (180, 28), NOTE),
+            (144, rect(0, 0, 1536, 1080), (444, 42), (227, 42)),
+        ] {
+            let m = Metrics::at_dpi(dpi);
+            let px = |logical: i32| logical * dpi as i32 / 96;
+            for left in (0..work.right).step_by(23) {
+                for top in (0..work.bottom).step_by(19) {
+                    let opener = rect(left, top, left + px(46), top + px(24));
+                    let item = rect(left, top + px(24), left + px(176), top + px(52));
+                    for (targets, current) in
+                        [(vec![Some(opener)], 0), (vec![Some(opener), Some(item)], 1)]
+                    {
+                        let Some(at) = targets[current].and_then(|t| t.intersection(work)) else {
+                            continue;
+                        };
+                        let label = companion(work, Some(at), None, pill, &m).unwrap();
+                        let shown = annotate(work, &label, &targets, current, note, &m).unwrap();
+                        checked += 1;
+                        for (index, badge) in shown.badges.iter().enumerate() {
+                            if let Some(arrow) = shown.arrow {
+                                assert!(
+                                    !head_under(arrow, badge.at, &m),
+                                    "{dpi} DPI: badge {} covers the head for {targets:?}",
+                                    badge.number
+                                );
+                            }
+                            for other in &shown.badges[index + 1..] {
+                                assert_eq!(
+                                    badge.at.intersection(other.at),
+                                    None,
+                                    "{dpi} DPI: badges overlap for {targets:?}"
+                                );
+                            }
+                        }
                     }
                 }
             }
         }
-        assert!(checked > 1000, "{checked}");
+        assert!(checked > 10_000, "{checked}");
     }
 
     #[test]
@@ -617,5 +641,85 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Every badge apart from the others and the arrowhead, for small controls in each
+    /// corner of the work area at 100% and 150%, one or two steps.
+    #[test]
+    fn badges_stay_apart_and_off_the_arrowhead_in_every_corner_at_150_percent() {
+        let mut checked = 0;
+        for (dpi, work, pill, note) in [
+            (96, rect(0, 0, 1024, 720), (296, 28), NOTE),
+            (144, rect(0, 0, 1536, 1080), (444, 42), (227, 42)),
+            (144, rect(0, 0, 1024, 720), (444, 42), (227, 42)),
+        ] {
+            let m = Metrics::at_dpi(dpi);
+            for size in [12, 24, 36, 48] {
+                for x in [work.left, work.right - size, work.right - 2 * size] {
+                    for y in [work.top, work.bottom - size, work.bottom - 2 * size] {
+                        let first = rect(x, y, x + size, y + size);
+                        let below = rect(x, y + size, x + size, y + 2 * size);
+                        let beside = rect(x + size, y, x + 2 * size, y + size);
+                        for (targets, current) in [
+                            (vec![Some(first)], 0),
+                            (vec![Some(first), Some(below)], 1),
+                            (vec![Some(first), Some(beside)], 1),
+                        ] {
+                            let Some(at) = targets[current].and_then(|t| t.intersection(work))
+                            else {
+                                continue;
+                            };
+                            let label = companion(work, Some(at), None, pill, &m).unwrap();
+                            let Some(shown) = annotate(work, &label, &targets, current, note, &m)
+                            else {
+                                continue;
+                            };
+                            checked += 1;
+                            for (index, badge) in shown.badges.iter().enumerate() {
+                                assert!(inside(badge.at, work), "{dpi} {targets:?}");
+                                if let Some(arrow) = shown.arrow {
+                                    assert!(
+                                        !head_under(arrow, badge.at, &m),
+                                        "{dpi} DPI: badge {} covers the head for {targets:?}",
+                                        badge.number
+                                    );
+                                }
+                                for other in &shown.badges[index + 1..] {
+                                    assert_eq!(
+                                        badge.at.intersection(other.at),
+                                        None,
+                                        "{dpi} DPI: badges overlap for {targets:?}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 200, "{checked}");
+    }
+
+    #[test]
+    fn the_reported_150_percent_corner_layouts_keep_head_and_badges_clear() {
+        let m = Metrics::at_dpi(144);
+        let work = rect(0, 0, 1536, 1080);
+        let corner = rect(1500, 1044, 1536, 1080);
+        let label = companion(work, Some(corner), None, (444, 42), &m).unwrap();
+        let shown = annotate(work, &label, &[Some(corner)], 0, (227, 42), &m).unwrap();
+        let arrow = shown.arrow.unwrap();
+        assert!(!head_under(arrow, shown.badges[0].at, &m), "{shown:?}");
+        let pair = [
+            Some(rect(1500, 1000, 1536, 1036)),
+            Some(rect(1500, 1036, 1536, 1072)),
+        ];
+        let label = companion(work, pair[1], None, (444, 42), &m).unwrap();
+        let shown = annotate(work, &label, &pair, 1, (227, 42), &m).unwrap();
+        assert_eq!(shown.badges[0].at.intersection(shown.badges[1].at), None);
+        let left = rect(0, 0, 1024, 720);
+        let pair = [Some(rect(0, 667, 32, 691)), Some(rect(0, 691, 32, 715))];
+        let label = companion(left, pair[1], None, (444, 42), &m).unwrap();
+        let shown = annotate(left, &label, &pair, 1, (227, 42), &m).unwrap();
+        assert_eq!(shown.badges[0].at.intersection(shown.badges[1].at), None);
     }
 }
