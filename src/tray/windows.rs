@@ -1038,7 +1038,7 @@ impl App {
         if answer == Answer::Stopped {
             self.controls.log.record(Entry::stopped_step_question());
         }
-        ask.answer(answer == Answer::Approved);
+        ask.answer(answer);
     }
 
     fn schedule_hide(&mut self, seconds: u64) {

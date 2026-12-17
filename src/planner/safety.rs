@@ -53,6 +53,8 @@ pub struct ApprovalRequest {
     pub description: String,
     /// The model's own question, shown as a note. Untrusted.
     pub model_note: Option<String>,
+    /// The action asked about, so a record of the answer can leave out text it types.
+    pub op: Op,
 }
 
 const INSTALL: &[&str] = &[
@@ -419,7 +421,8 @@ pub fn classify(action: &Action, snapshot: &Snapshot) -> Impact {
     }
 }
 
-fn quote(text: &str, max: usize) -> String {
+/// `text` in quotes as [`describe`] writes it, cut after `max` characters.
+pub fn quote(text: &str, max: usize) -> String {
     let flat: String = text
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -490,6 +493,7 @@ pub fn approval_for(
         control: action.op.control(),
         description: describe(action, snapshot),
         model_note: action.confirm.clone(),
+        op: action.op.clone(),
     })
 }
 

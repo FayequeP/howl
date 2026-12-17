@@ -231,6 +231,15 @@ impl Presenter for LivePresenter<'_> {
         self.guarded().step_done(clause, report);
     }
 
+    fn step_done_naming(
+        &mut self,
+        clause: &str,
+        report: &howlpc::core::contract::Report,
+        control: &str,
+    ) {
+        self.guarded().step_done_naming(clause, report, control);
+    }
+
     fn stopped(&self) -> bool {
         (self.stopped)()
     }
@@ -371,6 +380,7 @@ fn work(
         let mut ask = |question: &Question| {
             planner::ask_on_ui(&|ask| post(UpdateKind::Ask(ask)), &stopped, question)
         };
+        let log = |entry| controls.log.record(entry);
         let target = request.target;
         let post_skill = |kind| {
             let _ = post(kind);
@@ -398,6 +408,7 @@ fn work(
                                 request.answer,
                                 &mut Recorder::new(&mut presenter, &mut journal),
                                 &mut ask,
+                                &log,
                                 &stopped,
                                 &status,
                             );
@@ -491,6 +502,7 @@ fn work(
                                     request.answer,
                                     &mut Recorder::new(&mut presenter, &mut journal),
                                     &mut ask,
+                                    &log,
                                     &stopped,
                                     &status,
                                 );

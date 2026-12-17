@@ -311,6 +311,14 @@ impl Presenter for GuardedPresenter<'_> {
         self.controls.dispatch.end(Instant::now());
         self.controls.log.record(Entry::step(clause, report));
     }
+
+    fn step_done_naming(&mut self, clause: &str, report: &Report, control: &str) {
+        self.controls.dispatch.end(Instant::now());
+        self.controls.log.record(Entry {
+            control: control.to_owned(),
+            ..Entry::step(clause, report)
+        });
+    }
 }
 
 /// One input event the user's mouse or keyboard produced.
@@ -1093,6 +1101,41 @@ mod tests {
             "{log}"
         );
         assert!(!log.contains("report.txt"));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A step whose caller already named its control, as the planner does from the
+    /// user's own words, is logged with that name and no other.
+    #[test]
+    fn a_step_named_by_its_caller_is_logged_with_that_control_name() {
+        let (controls, path) = controls("naming");
+        let before = form();
+        let target = before.elements.first().cloned();
+        let report = howlpc::core::contract::Report {
+            outcome: StepOutcome::Completed(Verification::Verified),
+            before,
+            target,
+            operation: Some(Operation::Invoke),
+            gesture: None,
+            impact: None,
+            bounds: None,
+            approved: false,
+            suggested: false,
+            dialog: None,
+        };
+        let mut presenter = GuardedPresenter {
+            show: &|_| {},
+            stopped: &|| false,
+            controls: &controls,
+            dwell: DWELL,
+            poll: POLL,
+        };
+        presenter.step_done_naming("Click control (other) in \"Order\"", &report, "control");
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            log.contains("instruction: Click control (other) in \"Order\" | control: control | action: click | result: done"),
+            "{log}"
+        );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
