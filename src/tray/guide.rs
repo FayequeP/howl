@@ -220,6 +220,7 @@ fn shown(
             clarification,
             confirmation: None,
             executed_any: false,
+            skipped_any: false,
             bounds,
             dialog: None,
         }),

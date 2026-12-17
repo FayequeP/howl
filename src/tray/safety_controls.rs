@@ -581,14 +581,15 @@ pub fn bar_origin(work: [i32; 4], size: (i32, i32), margin: i32) -> (i32, i32) {
 mod tests {
     use super::*;
     use crate::shell::{
-        ConfirmationDetail, StepResult, execute_approved_in_window, execute_command_in_window,
+        ConfirmationDetail, Presenter, StepResult, execute_approved_in_window,
+        execute_command_in_window, stopped_at_question,
     };
     use howlpc::{
         actions::{
             FixtureExecutor,
             contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route},
         },
-        core::contract::{SplitScope, StepOutcome},
+        core::contract::{Scope, SplitScope, StepOutcome},
         safety::contract::Impact,
         uia::{
             FixtureUi,
@@ -1235,6 +1236,7 @@ mod tests {
             approved: false,
             suggested: false,
             dialog: None,
+            partly_ran: false,
         };
         let mut presenter = GuardedPresenter {
             show: &|_| {},
@@ -1281,6 +1283,23 @@ mod tests {
         approved: Option<&ConfirmationDetail>,
         picks: Vec<bool>,
     ) -> (StepResult, Vec<Operation>, Vec<Vec<Operation>>) {
+        let timeout = Duration::from_millis(50);
+        run_in_preview_with(controls, picks, |scope, presenter| match approved {
+            Some(confirmed) => {
+                execute_approved_in_window(scope, presenter, confirmed, None, timeout)
+            }
+            None => execute_command_in_window(
+                scope, presenter, command, false, None, None, None, timeout,
+            ),
+        })
+    }
+
+    /// As [`run_in_preview`], with `run` choosing how the instruction is run.
+    fn run_in_preview_with(
+        controls: &Arc<TaskControls>,
+        picks: Vec<bool>,
+        run: impl FnOnce(&mut dyn Scope, &mut dyn Presenter) -> StepResult,
+    ) -> (StepResult, Vec<Operation>, Vec<Vec<Operation>>) {
         let snapshot = form();
         let dispatched = Dispatched::default();
         let stop = Arc::new(AtomicBool::new(false));
@@ -1323,22 +1342,7 @@ mod tests {
             poll: POLL,
             preview: Some(Duration::from_secs(5)),
         };
-        let timeout = Duration::from_millis(50);
-        let result = match approved {
-            Some(confirmed) => {
-                execute_approved_in_window(&mut scope, &mut presenter, confirmed, None, timeout)
-            }
-            None => execute_command_in_window(
-                &mut scope,
-                &mut presenter,
-                command,
-                false,
-                None,
-                None,
-                None,
-                timeout,
-            ),
-        };
+        let result = run(&mut scope, &mut presenter);
         stop.store(true, Ordering::SeqCst);
         let seen = user.join().unwrap();
         let dispatched = dispatched.lock().unwrap().clone();
@@ -1408,6 +1412,89 @@ mod tests {
         );
         assert!(!log.contains("report.txt"), "{log}");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_skipped_clause_is_not_offered_again_or_handed_to_the_planner() {
+        let (controls, _) = controls("preview-skip-retry");
+        let controls = Arc::new(controls);
+        let command = "click save and click export";
+        let (result, dispatched, seen) =
+            run_in_preview_with(&controls, vec![false, false], |scope, presenter| {
+                crate::planner::run_in_grammar(
+                    scope,
+                    presenter,
+                    command,
+                    false,
+                    None,
+                    Duration::from_millis(50),
+                    &mut || {},
+                )
+            });
+        assert_eq!(seen, vec![Vec::<Operation>::new()], "Save was offered once");
+        assert!(dispatched.is_empty(), "{dispatched:?}");
+        assert!(
+            !crate::planner::takes_over(command, &result, None, false),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn a_skip_after_go_says_the_earlier_step_ran() {
+        let (controls, _) = controls("preview-go-skip");
+        let controls = Arc::new(controls);
+        let (result, dispatched, _) = run_in_preview(
+            &controls,
+            "click save and type report.txt into file name",
+            None,
+            vec![true, false],
+        );
+        assert_eq!(dispatched, vec![Operation::Invoke]);
+        assert_eq!(result.outcome, StepOutcome::Skipped);
+        assert!(result.executed_any);
+        assert_eq!(
+            result.message,
+            "Skipped \"File name\". The steps before it ran."
+        );
+    }
+
+    #[test]
+    fn a_skip_of_every_step_says_nothing_was_run() {
+        let (controls, _) = controls("preview-skip-all");
+        let controls = Arc::new(controls);
+        let (result, dispatched, _) = run_in_preview(
+            &controls,
+            "click save and type report.txt into file name",
+            None,
+            vec![false, false],
+        );
+        assert!(dispatched.is_empty());
+        assert!(!result.executed_any);
+        assert_eq!(result.message, "Skipped \"File name\". Nothing was run.");
+    }
+
+    #[test]
+    fn skipping_an_approved_step_does_not_count_it_as_run() {
+        let (controls, _) = controls("preview-approved-skip");
+        let controls = Arc::new(controls);
+        let (asked, _, _) = run_in_preview(
+            &controls,
+            "click delete draft and click delete draft",
+            None,
+            vec![],
+        );
+        let detail = asked.confirmation.expect("asks before deleting");
+        let (result, dispatched, _) = run_in_preview(&controls, "", Some(&detail), vec![false]);
+        assert!(dispatched.is_empty(), "{dispatched:?}");
+        assert_eq!(
+            result.outcome,
+            StepOutcome::NeedsConfirmation(Impact::Delete)
+        );
+        assert!(!result.executed_any);
+        assert_eq!(
+            stopped_at_question("Delete draft", result.executed_any),
+            "Stopped. Nothing was run."
+        );
     }
 
     #[test]

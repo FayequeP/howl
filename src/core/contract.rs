@@ -276,6 +276,9 @@ pub struct Report {
     pub suggested: bool,
     /// The title of a dialog the action opened, which is now the scope.
     pub dialog: Option<String>,
+    /// Part of a gesture ran before the user skipped the rest in preview: a menu opened
+    /// and closed again, and its item was not chosen.
+    pub partly_ran: bool,
 }
 
 /// The one instruction loop: resolve, check safety, outline, act, verify, follow a dialog

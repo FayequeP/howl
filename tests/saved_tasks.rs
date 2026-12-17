@@ -1617,10 +1617,11 @@ mod tray_skills {
             FileSkills, TaskStore,
             replay::{Confirmation, ReplayOutcome},
             session::{
-                FieldReading, Journal, REPLAY_TIMEOUT, ReplayDesktop, ReplayUi, SkillCommand,
-                delete, is_saved, list, parse_command, password_evidence, preview, replay, save,
+                FieldReading, Journal, REPLAY_TIMEOUT, ReplayDesktop, ReplayEvent, ReplayUi,
+                SkillCommand, delete, is_saved, list, parse_command, password_evidence, preview,
+                replay, save,
             },
-            task::{TaskOperation, TaskStep, WindowView},
+            task::{TaskOperation, TaskStep, WindowMatch, WindowView},
         },
         uia::contract::{
             Bounds, ChangeKind, Element, ElementRef, Role, Snapshot, TreeQuality, UiEvent,
@@ -1847,6 +1848,8 @@ mod tray_skills {
         picks: VecDeque<Proceed>,
         /// The steps a preview showed, with where it outlined them.
         shown: Vec<(String, Option<Bounds>)>,
+        /// Whether each step a preview showed was recorded as on screen now.
+        found: Vec<bool>,
     }
 
     impl ReplayUi for Person {
@@ -1883,6 +1886,12 @@ mod tray_skills {
                 self.stop.set(true);
             }
             self.answers.pop_front().unwrap_or(false)
+        }
+
+        fn record(&mut self, event: ReplayEvent<'_>) {
+            if let ReplayEvent::Shown { found, .. } = event {
+                self.found.push(found);
+            }
         }
     }
 
@@ -2071,6 +2080,44 @@ mod tray_skills {
         );
         assert!(person.outlined.is_empty() && person.asked.is_empty());
         assert!(!previewed.ended);
+        assert_eq!(
+            previewed.reply.message,
+            "Previewed \"weekly note\" (3 steps). Nothing was run. Not on screen now: step 3."
+        );
+    }
+
+    #[test]
+    fn a_preview_marks_a_wait_for_a_window_that_is_not_open_as_not_on_screen() {
+        let mut desk = desk(&[]);
+        let store = saved_store(
+            "tray-preview-wait",
+            &mut desk,
+            &[("Save", Operation::Invoke)],
+        );
+        let mut task = store.task("weekly note").unwrap().clone();
+        task.steps.push(TaskStep::WaitFor {
+            window: WindowMatch::process("notepad"),
+            timeout: TIMEOUT,
+        });
+        task.steps.push(TaskStep::WaitFor {
+            window: WindowMatch::process("absent"),
+            timeout: TIMEOUT,
+        });
+        desk.log.borrow_mut().clear();
+
+        let mut person = Person::default();
+        let previewed = preview(&task, &mut desk, &mut person);
+        let shown: Vec<&str> = person.shown.iter().map(|(text, _)| text.as_str()).collect();
+        assert_eq!(
+            shown,
+            [
+                "Step 1 of 3: press button \"Save\"",
+                "Step 2 of 3: wait for window notepad",
+                "Step 3 of 3: wait for window absent (not on screen now)",
+            ]
+        );
+        assert_eq!(person.found, [true, true, false], "the log marks it too");
+        assert!(desk.log.borrow().is_empty());
         assert_eq!(
             previewed.reply.message,
             "Previewed \"weekly note\" (3 steps). Nothing was run. Not on screen now: step 3."

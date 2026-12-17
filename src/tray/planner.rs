@@ -999,8 +999,8 @@ pub fn task(instruction: &str) -> PlanTask {
 }
 
 /// Whether the planner takes over after the fixed grammar ran `text`: only when the
-/// grammar found nothing to do, nothing ran, no reply was pending and the user did not
-/// stop. A guide question ("where is X") never goes to the planner, even when the
+/// grammar found nothing to do, nothing ran or was skipped, no reply was pending and the
+/// user did not stop. A guide question ("where is X") never goes to the planner, even when the
 /// guide found nothing: guide mode reads the window and never acts on it.
 pub fn takes_over(
     text: &str,
@@ -1010,6 +1010,7 @@ pub fn takes_over(
 ) -> bool {
     grammar.outcome == StepOutcome::Unmatched
         && !grammar.executed_any
+        && !grammar.skipped_any
         && pending.is_none()
         && !stopped
         && guide::parse(text).is_none()
@@ -1080,15 +1081,16 @@ pub fn unread_window() -> StepResult {
         clarification: None,
         confirmation: None,
         executed_any: false,
+        skipped_any: false,
         bounds: None,
         dialog: None,
     }
 }
 
-/// Run a new instruction in the grammar. When it finds nothing to do and nothing ran,
-/// the window's tree may not have been ready, as a browser builds its tree lazily on
-/// the first query: after `wait`, the instruction is routed again on the tree as it is
-/// now and runs once more only if it is still the grammar's. Otherwise it returns the
+/// Run a new instruction in the grammar. When it finds nothing to do and nothing ran or
+/// was skipped, the window's tree may not have been ready, as a browser builds its tree
+/// lazily on the first query: after `wait`, the instruction is routed again on the tree
+/// as it is now and runs once more only if it is still the grammar's. Otherwise it returns the
 /// first miss for the planner to take over, or [`unread_window`].
 pub fn run_in_grammar(
     scope: &mut dyn Scope,
@@ -1105,7 +1107,7 @@ pub fn run_in_grammar(
         )
     };
     let result = run(scope);
-    if result.outcome != StepOutcome::Unmatched || result.executed_any {
+    if result.outcome != StepOutcome::Unmatched || result.executed_any || result.skipped_any {
         return result;
     }
     wait();
@@ -1344,6 +1346,7 @@ fn ended(
             clarification: None,
             confirmation: None,
             executed_any,
+            skipped_any: false,
             bounds: None,
             dialog: None,
         },
@@ -3933,6 +3936,7 @@ mod tray {
                     clarification: None,
                     confirmation: None,
                     executed_any: false,
+                    skipped_any: false,
                     bounds: None,
                     dialog: None,
                 });

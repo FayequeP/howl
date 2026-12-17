@@ -675,11 +675,11 @@ pub fn preview(task: &Task, desktop: &mut dyn ReplayDesktop, ui: &mut dyn Replay
                 let anchor = Anchor { role: *role, name };
                 target_now(desktop, window.as_ref(), &anchor)
             }),
-            TaskStep::SwitchTo(target) => {
+            TaskStep::SwitchTo(target) | TaskStep::WaitFor { window: target, .. } => {
                 window_now(desktop, target.fill(&values).ok().as_ref()).map(|_| None)
             }
             TaskStep::Press { .. } => window_now(desktop, window.as_ref()).map(|_| None),
-            TaskStep::Open { .. } | TaskStep::WaitFor { .. } => Some(None),
+            TaskStep::Open { .. } => Some(None),
         };
         match step {
             TaskStep::Open { app, window, .. } => {

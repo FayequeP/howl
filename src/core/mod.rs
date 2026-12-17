@@ -168,6 +168,7 @@ impl InstructionLoop<'_> {
             approved: false,
             suggested: false,
             dialog: None,
+            partly_ran: false,
         };
         let (proposal, suggested) = match step.resolve(&report.before) {
             Resolved::Proposal(proposal) => (proposal, false),
@@ -364,6 +365,8 @@ struct GestureSide<'a, 'b> {
     opener_bounds: Option<Bounds>,
     /// The user chose Skip when a control of the gesture was shown.
     skipped: bool,
+    /// The user chose Go on a control of the gesture.
+    acted: bool,
 }
 
 impl GestureOperator for GestureSide<'_, '_> {
@@ -415,6 +418,7 @@ impl GestureOperator for GestureSide<'_, '_> {
         }) {
             Proceed::Act => {
                 self.operator.stage(Stage::Outlined);
+                self.acted = true;
                 true
             }
             Proceed::Skip => {
@@ -488,7 +492,7 @@ impl InstructionLoop<'_> {
             return report;
         };
         executor.allow_foreground(foreground);
-        let (result, skipped) = {
+        let (result, skipped, acted) = {
             let mut side = GestureSide {
                 operator: &mut **operator,
                 gesture: &gesture,
@@ -496,6 +500,7 @@ impl InstructionLoop<'_> {
                 report: &mut report,
                 opener_bounds,
                 skipped: false,
+                acted: false,
             };
             let result = gesture::run(
                 executor,
@@ -507,7 +512,7 @@ impl InstructionLoop<'_> {
                     operator: &mut side,
                 },
             );
-            (result, side.skipped)
+            (result, side.skipped, side.acted)
         };
         let target = report
             .target
@@ -536,7 +541,10 @@ impl InstructionLoop<'_> {
                     GestureStop::Declined(impact) => StepOutcome::NeedsConfirmation(impact),
                     GestureStop::NoSuchItem { .. } => StepOutcome::Unmatched,
                     GestureStop::AmbiguousItem => StepOutcome::Ambiguous,
-                    GestureStop::Failed(GestureError::Stopped) if skipped => StepOutcome::Skipped,
+                    GestureStop::Failed(GestureError::Stopped) if skipped => {
+                        report.partly_ran = acted;
+                        StepOutcome::Skipped
+                    }
                     GestureStop::Failed(GestureError::Stopped) => StepOutcome::Stopped,
                     GestureStop::Failed(GestureError::StaleTarget) => {
                         StepOutcome::ActionFailed(ActionError::StaleTarget)

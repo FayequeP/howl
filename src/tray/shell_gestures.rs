@@ -618,3 +618,109 @@ fn an_approval_is_for_that_control_not_another_with_the_same_name_and_role() {
     );
     assert_eq!(moved.chose(), ["Delete"]);
 }
+
+/// Run `command` on the window in preview. A second thread plays the user and answers
+/// each step shown with the next pick (`true` is Go, `false` Skip), then presses Stop.
+/// Returns the result, what the gestures did, and the activity log.
+fn run_gesture_in_preview(
+    command: &str,
+    picks: Vec<bool>,
+) -> (StepResult, Vec<FixtureStep>, String) {
+    use crate::{
+        activity_log::ActivityLog,
+        safety_controls::{GuardedPresenter, TaskControls},
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let path = std::env::temp_dir()
+        .join(format!(
+            "howlpc-gesture-preview-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_nanos())
+        ))
+        .join("activity.log");
+    let controls = Arc::new(TaskControls::new(ActivityLog::new(Some(path.clone()))));
+    let done = Arc::new(AtomicBool::new(false));
+    let user = {
+        let (controls, done) = (controls.clone(), done.clone());
+        std::thread::spawn(move || {
+            let mut picks = picks.into_iter();
+            while !done.load(Ordering::SeqCst) {
+                if controls.step.is_waiting() {
+                    match picks.next() {
+                        Some(go) => assert!(controls.step.answer(go)),
+                        None => done.store(true, Ordering::SeqCst),
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        })
+    };
+    let mut window = Window::new();
+    let stopped = || done.load(Ordering::SeqCst);
+    let mut presenter = GuardedPresenter {
+        show: &|_| {},
+        stopped: &stopped,
+        controls: &controls,
+        dwell: Duration::from_millis(5),
+        poll: Duration::from_millis(2),
+        preview: Some(Duration::from_secs(5)),
+    };
+    let result = execute_command_in_window(
+        &mut window,
+        &mut presenter,
+        command,
+        false,
+        None,
+        None,
+        None,
+        Duration::from_millis(50),
+    );
+    done.store(true, Ordering::SeqCst);
+    user.join().unwrap();
+    let log = std::fs::read_to_string(&path).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    (result, window.gestures.log.clone(), log)
+}
+
+#[test]
+fn a_menu_item_skipped_after_its_menu_opened_says_the_menu_opened() {
+    let (result, steps, log) =
+        run_gesture_in_preview("choose Save as from the File menu", vec![true, false]);
+    assert_eq!(
+        steps,
+        [
+            FixtureStep::Opened(MenuSource::Opener(reference(0))),
+            FixtureStep::Closed
+        ]
+    );
+    assert_eq!(result.outcome, StepOutcome::Skipped);
+    assert!(result.executed_any);
+    assert_eq!(
+        result.message,
+        "Opened \"File\", then skipped \"Save as\". Nothing was chosen."
+    );
+    assert!(
+        log.contains("result: menu opened, then skipped by you in preview; nothing was chosen"),
+        "{log}"
+    );
+    assert!(!log.contains("nothing was run"), "{log}");
+}
+
+#[test]
+fn a_menu_skipped_at_its_opener_says_nothing_was_run() {
+    let (result, steps, log) =
+        run_gesture_in_preview("choose Save as from the File menu", vec![false]);
+    assert!(steps.is_empty(), "{steps:?}");
+    assert_eq!(result.outcome, StepOutcome::Skipped);
+    assert!(!result.executed_any);
+    assert_eq!(result.message, "Skipped \"File\". Nothing was run.");
+    assert!(
+        log.contains("result: skipped by you in preview, nothing was run"),
+        "{log}"
+    );
+}

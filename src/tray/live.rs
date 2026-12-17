@@ -202,6 +202,7 @@ fn unreachable_window(target: &TargetWindow) -> StepResult {
         clarification: None,
         confirmation: None,
         executed_any: false,
+        skipped_any: false,
         bounds: None,
         dialog: None,
     }

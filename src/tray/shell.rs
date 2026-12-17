@@ -74,6 +74,9 @@ pub struct StepResult {
     pub clarification: Option<PendingClarification>,
     pub confirmation: Option<ConfirmationDetail>,
     pub executed_any: bool,
+    /// The user skipped a step of this instruction in preview. A skip is kept: the
+    /// instruction is not run again, nor handed to the planner.
+    pub skipped_any: bool,
     /// Where the control this result is about is on screen, when it is still visible.
     pub bounds: Option<Bounds>,
     /// The title of a dialog an action opened, which the instruction followed.
@@ -88,9 +91,44 @@ impl StepResult {
             clarification: None,
             confirmation: None,
             executed_any: false,
+            skipped_any: false,
             bounds: None,
             dialog: None,
         }
+    }
+}
+
+/// Ends a skipped step's result when nothing of the instruction ran.
+const NOTHING_RUN: &str = " Nothing was run.";
+
+/// What the earlier clauses of an instruction did.
+#[derive(Clone, Copy, Default)]
+struct Progress {
+    ran: bool,
+    skipped: bool,
+}
+
+impl Progress {
+    fn after(self, result: &StepResult) -> Self {
+        Self {
+            ran: self.ran
+                || result.executed_any
+                || matches!(result.outcome, StepOutcome::Completed(_)),
+            skipped: self.skipped || result.skipped_any,
+        }
+    }
+
+    /// `last` as the whole instruction's result, so it says what ran and what was
+    /// skipped across all of its clauses.
+    fn finish(self, mut last: StepResult) -> StepResult {
+        if self.ran
+            && let Some(head) = last.message.strip_suffix(NOTHING_RUN)
+        {
+            last.message = format!("{head} The steps before it ran.");
+        }
+        last.executed_any |= self.ran;
+        last.skipped_any |= self.skipped;
+        last
     }
 }
 
@@ -264,8 +302,8 @@ pub fn execute_command_in_window(
                     None,
                     window_title,
                     timeout,
+                    Progress::default().after(&result),
                 );
-                rest.executed_any = true;
                 rest.dialog = rest.dialog.or(result.dialog);
                 return rest;
             }
@@ -276,7 +314,15 @@ pub fn execute_command_in_window(
         }
     }
 
-    execute_spoken(scope, presenter, trimmed, approved, window_title, timeout)
+    execute_spoken(
+        scope,
+        presenter,
+        trimmed,
+        approved,
+        window_title,
+        timeout,
+        Progress::default(),
+    )
 }
 
 /// Whether `command` chains clauses that the fixed grammar cannot all carry out, judged
@@ -488,8 +534,8 @@ pub fn execute_approved_in_window(
             None,
             window_title,
             timeout,
+            Progress::default().after(&step),
         );
-        rest.executed_any = true;
         rest.dialog = rest.dialog.or(step.dialog);
         return rest;
     }
@@ -521,6 +567,7 @@ fn goes_on(outcome: StepOutcome) -> bool {
     )
 }
 
+/// Run each clause of `transcript` in turn, after earlier clauses that did `progress`.
 fn execute_spoken(
     scope: &mut dyn Scope,
     presenter: &mut dyn Presenter,
@@ -528,9 +575,9 @@ fn execute_spoken(
     mut approved: Option<&ConfirmationDetail>,
     window_title: Option<&str>,
     timeout: Duration,
+    mut progress: Progress,
 ) -> StepResult {
     let mut remaining = transcript.trim();
-    let mut executed_any = false;
     let mut dialog = None;
     let mut last = StepResult::simple(StepOutcome::Unmatched, "No speech captured.");
     while !remaining.is_empty() {
@@ -548,18 +595,17 @@ fn execute_spoken(
             clause_approval,
             timeout,
         );
-        if last.executed_any || matches!(last.outcome, StepOutcome::Completed(_)) {
-            executed_any = true;
-        }
-        last.executed_any = executed_any;
         dialog = last.dialog.take().or(dialog);
         if !goes_on(last.outcome) {
             break;
         }
         remaining = tail;
+        if !remaining.is_empty() {
+            progress = progress.after(&last);
+        }
     }
     last.dialog = dialog;
-    last
+    progress.finish(last)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -902,7 +948,13 @@ fn action_result(
             None => format!("Confirm \"{shown_name}\" to run."),
         },
         StepOutcome::Stopped => format!("Stopped before acting on \"{shown_name}\"."),
-        StepOutcome::Skipped => format!("Skipped \"{shown_name}\". Nothing was run."),
+        StepOutcome::Skipped => match &report.gesture {
+            Some(Gesture::Choose { item, .. }) if report.partly_ran => format!(
+                "Opened \"{shown_name}\", then skipped \"{}\". Nothing was chosen.",
+                brief(item, NAME_LIMIT)
+            ),
+            _ => format!("Skipped \"{shown_name}\".{NOTHING_RUN}"),
+        },
         StepOutcome::Shown => format!("Here is \"{shown_name}\"."),
         StepOutcome::ActionFailed(_) => format!("Could not act on \"{shown_name}\"."),
         StepOutcome::Completed(Verification::Verified) => match &report.gesture {
@@ -934,7 +986,8 @@ fn action_result(
         message,
         clarification: None,
         confirmation,
-        executed_any: matches!(report.outcome, StepOutcome::Completed(_)),
+        executed_any: matches!(report.outcome, StepOutcome::Completed(_)) || report.partly_ran,
+        skipped_any: report.outcome == StepOutcome::Skipped,
         bounds: report.bounds,
         dialog: report.dialog,
     }
@@ -962,6 +1015,7 @@ fn guide_report(result: &StepResult, pointed: Option<Element>) -> Report {
         approved: false,
         suggested: false,
         dialog: None,
+        partly_ran: false,
     }
 }
 

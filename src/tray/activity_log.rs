@@ -138,7 +138,12 @@ impl Entry {
             instruction,
             control,
             action,
-            result: outcome_text(report.outcome).to_string(),
+            result: if report.partly_ran {
+                "menu opened, then skipped by you in preview; nothing was chosen"
+            } else {
+                outcome_text(report.outcome)
+            }
+            .to_string(),
             approval,
         }
     }
@@ -794,6 +799,7 @@ mod tests {
             approved,
             suggested: false,
             dialog: None,
+            partly_ran: false,
         }
     }
 

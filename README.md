@@ -178,8 +178,11 @@ step's control, labels what it would do, and waits on the Stop bar until you
 pick **Go**, **Skip** or **Stop**. Nothing is clicked, typed, pressed or opened
 before Go. After Go the step gets the usual outlined second, then runs. Skip
 leaves that step out and moves on; Stop, Esc twice, or no answer within 30
-seconds ends the request. While a step waits, moving the mouse or using the
-keyboard does not pause it.
+seconds ends the request. A skip is kept: the request is not tried again or
+handed to the model. The result says what ran and what you skipped; a menu
+whose item you skip after Go opened it is reported as opened, with nothing
+chosen. While a step waits, moving the mouse or using the keyboard does not
+pause it.
 
 Safety questions are unchanged: a send, delete, pay, install or permission
 step asks in its confirmation dialog first, as it does without preview, and
