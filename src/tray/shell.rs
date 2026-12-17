@@ -1461,6 +1461,63 @@ mod tests {
         assert_eq!(*log.borrow(), [], "the restored draft is not replaced");
     }
 
+    /// Text typed in a step skipped in preview was never typed, so the steps after it
+    /// see the text typed before it, not the skipped text.
+    #[test]
+    fn a_step_skipped_in_preview_is_not_remembered_as_typed() {
+        struct SkipsFirst {
+            shown: usize,
+            typed: Vec<Typed>,
+        }
+        impl Presenter for SkipsFirst {
+            fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
+                self.shown += 1;
+                if self.shown == 1 {
+                    Proceed::Skip
+                } else {
+                    Proceed::Act
+                }
+            }
+            fn stopped(&self) -> bool {
+                false
+            }
+            fn paused(&self) -> bool {
+                false
+            }
+            fn step_done(&mut self, _clause: &str, _report: &Report, typed: &Typed) {
+                self.typed.push(typed.clone());
+            }
+        }
+        let snapshot = form();
+        let log = Log::default();
+        let mut reader = PlacedUi(FixtureUi::new(snapshot.clone(), []));
+        let mut events = FixtureUi::new(snapshot.clone(), []);
+        let mut actions = LiveLike {
+            inner: FixtureExecutor::new(snapshot, events.event_sink()),
+            log: log.clone(),
+        };
+        let mut presenter = SkipsFirst {
+            shown: 0,
+            typed: Vec::new(),
+        };
+        execute_command_in_window(
+            &mut SplitScope {
+                reader: &mut reader,
+                events: &mut events,
+                actions: &mut actions,
+            },
+            &mut presenter,
+            "type code4417 into Subject, then click Save",
+            false,
+            None,
+            None,
+            None,
+            Duration::from_millis(200),
+        );
+        assert_eq!(presenter.typed.len(), 2, "{:?}", log.borrow());
+        assert_eq!(presenter.typed[1], Typed::default(), "{:?}", log.borrow());
+    }
+
     #[test]
     fn only_a_save_dialogs_file_name_box_is_typed_over_without_asking() {
         struct Held {
