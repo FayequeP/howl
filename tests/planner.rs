@@ -513,7 +513,7 @@ fn a_malformed_reply_gets_one_specific_error_and_the_next_reply_recovers() {
     assert!(rig.position("model 1: cancelled") < rig.position("model 2: chunk 1"));
     let second = rig.prompt(2);
     assert!(second.contains(
-        r#"Last reply: Line 2 was rejected: "do" must be one of click, type, toggle, select, press, scroll, open. Lines before it were kept; nothing after it was read. Reply again from that line."#
+        r#"Last reply: Line 2 was rejected: "do" must be one of click, type, toggle, select, press, scroll, open, drag. Lines before it were kept; nothing after it was read. Reply again from that line."#
     ));
     assert!(second.contains("step 1 queued, no actions yet: First name is Priya"));
 }

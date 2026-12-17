@@ -252,10 +252,10 @@ fn parse_fields(fields: &Map<String, Value>) -> Result<Record, String> {
     Err("it must start with \"step\", \"act\", \"cancel\", \"ask\" or \"done\"".into())
 }
 
-const ACT_KEYS: [&str; 10] = [
-    "act", "step", "do", "control", "text", "option", "keys", "lines", "app", "confirm",
+const ACT_KEYS: [&str; 11] = [
+    "act", "step", "do", "control", "onto", "text", "option", "keys", "lines", "app", "confirm",
 ];
-const VERBS: &str = "click, type, toggle, select, press, scroll, open";
+const VERBS: &str = "click, type, toggle, select, press, scroll, open, drag";
 
 struct Line<'a> {
     fields: &'a Map<String, Value>,
@@ -310,9 +310,10 @@ impl Line<'_> {
             "press" => (&["keys"], &["control"]),
             "scroll" => (&["control", "lines"], &[]),
             "open" => (&["app"], &[]),
+            "drag" => (&["control", "onto"], &[]),
             _ => return Err(format!("\"do\" must be one of {VERBS}")),
         };
-        for field in &ACT_KEYS[3..9] {
+        for field in &ACT_KEYS[3..10] {
             let present = self.fields.contains_key(*field);
             if needs.contains(field) && !present {
                 return Err(format!("\"{verb}\" needs \"{field}\""));
@@ -363,6 +364,10 @@ impl Line<'_> {
                         return Err("\"lines\" must be a whole number from -99 to 99, not 0".into());
                     }
                 },
+            },
+            "drag" => Op::Drag {
+                control: control(self)?,
+                onto: self.id("onto")?,
             },
             _ => Op::Open {
                 app: self.text("app", MAX_NAME)?,
@@ -422,6 +427,46 @@ mod tests {
     }
 
     #[test]
+    fn a_drag_names_the_control_and_where_it_goes() {
+        assert_eq!(
+            parse_line(r#"{"act":4,"step":3,"do":"drag","control":12,"onto":15}"#),
+            Ok(Record::Act(Action {
+                id: 4,
+                step: 3,
+                op: Op::Drag {
+                    control: 12,
+                    onto: 15
+                },
+                confirm: None,
+            }))
+        );
+        for (line, expected) in [
+            (
+                r#"{"act":4,"step":3,"do":"drag","control":12}"#,
+                "\"drag\" needs \"onto\"",
+            ),
+            (
+                r#"{"act":4,"step":3,"do":"drag","onto":15}"#,
+                "\"drag\" needs \"control\"",
+            ),
+            (
+                r#"{"act":4,"step":3,"do":"click","control":12,"onto":15}"#,
+                "\"click\" does not take \"onto\"",
+            ),
+            (
+                r#"{"act":4,"step":3,"do":"drag","onto":15,"control":12}"#,
+                "keys must come in this order: \"act\", \"step\", \"do\", \"control\", \"onto\"",
+            ),
+            (
+                r#"{"act":4,"step":3,"do":"drag","control":12,"onto":0}"#,
+                "\"onto\" must be a whole number from 1 to 9999",
+            ),
+        ] {
+            assert_eq!(problem(line), expected, "{line}");
+        }
+    }
+
+    #[test]
     fn problems_name_the_field_and_the_fix() {
         let cases = [
             ("not json", "it is not one JSON object"),
@@ -447,7 +492,7 @@ mod tests {
             (r#"{"step":1,"goal":"  "}"#, r#""goal" must not be empty"#),
             (
                 r#"{"act":1,"step":1,"do":"tap","control":3}"#,
-                r#""do" must be one of click, type, toggle, select, press, scroll, open"#,
+                r#""do" must be one of click, type, toggle, select, press, scroll, open, drag"#,
             ),
             (
                 r#"{"act":1,"step":1,"do":"type","control":3}"#,
