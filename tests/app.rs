@@ -1738,7 +1738,7 @@ fn the_cli_describes_gestures_and_a_menu_without_the_item_in_their_own_words() {
         Route::BackgroundOnly,
         Duration::from_millis(1),
     );
-    let mut io = ScriptedIo::new(Vec::<&str>::new(), []);
+    let mut io = ScriptedIo::new(Vec::<&str>::new(), [true, true]);
 
     let report = session.run_command("drag Report to Archive", &mut io);
     assert!(matches!(report, StepReport::Gesture { .. }), "{report:?}");

@@ -3,7 +3,7 @@
 //!
 //! - `right-click|right click <name>`, `double-click|double click <name>`,
 //!   `left-click|left click <name>`
-//! - `drag [and drop] <name> to|onto|into|on <name>`
+//! - `drag [and drop] <name> to|onto|into|on <name>`, and `drag <slider> to <number>`
 //! - `open the <name> menu|list|drop-down|dropdown`, and
 //!   `open the context menu of|for|on <name>`
 //! - `choose|select|pick|click <item> from|in|on the <name> menu|list|drop-down|box`,
@@ -18,7 +18,7 @@
 
 use super::{MatchMode, Targets, find_matches, named_impact, splits, strip_prefix_ci, unquote};
 use crate::{
-    actions::gesture::{Click, Gesture, MenuSource},
+    actions::gesture::{Click, Gesture, MenuSource, slide_value},
     safety::contract::Impact,
     uia::contract::{Element, Role, Snapshot, TreeQuality},
 };
@@ -291,6 +291,47 @@ fn click(targets: Targets, name: &str, click: Click) -> GestureResolution {
 }
 
 fn drag(targets: Targets, from: &str, to: &str) -> GestureResolution {
+    // A number is a value: a slider is set through RangeValue, and only a control
+    // without it is dropped onto the control named exactly that number. "slider" is the
+    // user's word only when no control has the name with it.
+    let to_value = to.trim();
+    if slide_value(to_value).is_some() {
+        let named = from.trim();
+        let without_slider = named
+            .len()
+            .checked_sub(" slider".len())
+            .filter(|&at| named.is_char_boundary(at) && named[at..].eq_ignore_ascii_case(" slider"))
+            .map(|at| &named[..at]);
+        let found = match (find(targets, named, CLICK_ROLES), without_slider) {
+            (Found::None, Some(name)) => find(targets, name, CLICK_ROLES),
+            (found, _) => found,
+        };
+        let Found::One(slider) = found else {
+            return match found {
+                Found::Many(elements) => ambiguous(&elements),
+                _ => GestureResolution::Unmatched,
+            };
+        };
+        let onto: Vec<&Element> = targets
+            .snapshot
+            .elements
+            .iter()
+            .filter(|element| {
+                element.reference != slider.reference && super::same_name(&element.name, to_value)
+            })
+            .collect();
+        if onto.len() > 1 {
+            return ambiguous(&onto);
+        }
+        return proposal(
+            Gesture::Slide {
+                target: slider.reference,
+                to: to_value.to_owned(),
+                onto: onto.first().map(|element| element.reference),
+            },
+            &[&slider.name],
+        );
+    }
     match (
         find(targets, from, CLICK_ROLES),
         find(targets, to, CLICK_ROLES),

@@ -178,7 +178,7 @@ mod trial {
                     }
                     Ok(None)
                 }
-                Op::Select { .. } | Op::Toggle { .. } | Op::Scroll { .. } => {
+                Op::Select { .. } | Op::Toggle { .. } | Op::Scroll { .. } | Op::Drag { .. } => {
                     Err("that control does not support it".into())
                 }
                 Op::Open { app } => Err(format!("{app} is not installed")),

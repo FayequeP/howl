@@ -8,6 +8,8 @@ pub enum Impact {
     Pay,
     Permissions,
     Install,
+    /// Moves something somewhere else, such as a file dragged into another folder.
+    Move,
     Unknown,
     AdminOrUac,
 }
