@@ -906,6 +906,7 @@ impl Observation {
 pub(crate) struct Place {
     container: IUIAutomationElement,
     item: RuntimeId,
+    target: RuntimeId,
     items: Vec<RuntimeId>,
     destination: IUIAutomationElement,
     name: windows::core::BSTR,
@@ -926,6 +927,7 @@ impl Session {
         let name = unsafe { item.CurrentName() }.ok()?;
         Some(Place {
             item: current_runtime_id(item)?,
+            target: current_runtime_id(destination)?,
             items,
             copies: self.named_within(destination, &name),
             container,
@@ -934,14 +936,14 @@ impl Session {
         })
     }
 
-    /// Whether the drop took effect on the dragged item itself: it left its place in its
-    /// container (see [`left_its_place`]), or, for a drop that copies, the drop target
-    /// now holds one more control named like it. Nothing else in the window counts: not
-    /// its title, its text, a clock, or a window opening.
+    /// Whether the drop took effect on the dragged item itself: it left its container or
+    /// moved next to the drop target (see [`left_its_place`]), or, for a drop that
+    /// copies, the drop target now holds one more control named like it. Nothing else in
+    /// the window counts: not its title, its text, a clock, or a window opening.
     pub(crate) fn dropped(&self, place: &Place) -> bool {
         let moved = self
             .item_ids(&place.container)
-            .is_some_and(|now| left_its_place(&place.items, &now, &place.item));
+            .is_some_and(|now| left_its_place(&place.items, &now, &place.item, &place.target));
         let copied = matches!(
             (place.copies, self.named_within(&place.destination, &place.name)),
             (Some(before), Some(now)) if now > before

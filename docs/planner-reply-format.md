@@ -143,8 +143,9 @@ Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
   risk of either control judged as a click, such as an installer. A drag that
   nothing else asks about asks as a move, since a drop moves what is dragged,
   such as a file into another folder. It counts only when Howl sees the dragged
-  item itself leave its place (gone from its container, or among other items
-  there), or a drop that copies put an item named like it into the drop target;
+  item itself leave its place (gone from its container, or moved next to the
+  drop target), or a drop that copies put an item named like it into the drop
+  target;
   otherwise it failed.
 - **Key presses.** A `press` is judged by the control its keys reach: the
   one it names, else the focused control the observer reports. Enter, Delete,

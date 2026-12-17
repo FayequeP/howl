@@ -862,25 +862,36 @@ pub fn slide_value(to: &str) -> Option<f64> {
 }
 
 /// Whether a dragged item left its place, from its container's items (by identity,
-/// such as UI Automation runtime ids) read before and after the drop: it is gone from
-/// the container, or its own index among the items listed both times changed. Other
-/// items appearing, going or trading places with each other, even across it, and any
-/// text changing, are not the drag's effect. An item not listed before cannot be shown
-/// to move.
-pub fn left_its_place<T: PartialEq>(before: &[T], after: &[T], source: &T) -> bool {
+/// such as UI Automation runtime ids) read before and after it was dropped onto
+/// `target`: it is gone from the container, or, among the items listed both times, it
+/// moved and now sits next to the target where it was not next to it, or not on that
+/// side, before. Other items appearing, going or trading places, even across it, and
+/// any text changing, are not the drag's effect. An item not listed before cannot be
+/// shown to move, and one still listed moved only onto a target in the same container.
+pub fn left_its_place<T: PartialEq>(before: &[T], after: &[T], source: &T, target: &T) -> bool {
     if !before.contains(source) {
         return false;
     }
-    let index = |reading: &[T], other: &[T]| {
+    if !after.contains(source) {
+        return true;
+    }
+    let index = |reading: &[T], other: &[T], item: &T| {
         reading
             .iter()
-            .filter(|item| other.contains(item))
-            .position(|item| item == source)
+            .filter(|known| other.contains(known))
+            .position(|known| known == item)
+            .and_then(|at| isize::try_from(at).ok())
     };
-    match index(after, before) {
-        None => true,
-        Some(now) => index(before, after) != Some(now),
-    }
+    let (Some(was), Some(is), Some(target_was), Some(target_is)) = (
+        index(before, after, source),
+        index(after, before, source),
+        index(before, after, target),
+        index(after, before, target),
+    ) else {
+        return false;
+    };
+    let (from, to) = (was - target_was, is - target_is);
+    was != is && to.abs() == 1 && (from.abs() != 1 || from.signum() != to.signum())
 }
 
 /// What a [`FixtureGestures`] did, in order.

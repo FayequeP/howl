@@ -1196,43 +1196,49 @@ fn a_left_or_double_click_on_paste_is_refused_while_the_focus_is_or_may_be_a_pas
 }
 
 #[test]
-fn a_dragged_item_left_its_place_only_when_it_is_gone_or_moved_among_the_same_items() {
-    let source = 2;
+fn a_dragged_item_left_its_place_only_when_it_is_gone_or_moved_onto_the_target() {
+    let (source, outside) = (2, 9);
     let before = [1, 2, 3, 4];
-    assert!(left_its_place(&before, &[1, 3, 4], &source), "moved out");
     assert!(
-        left_its_place(&before, &[2, 1, 3, 4], &source),
-        "moved first"
+        left_its_place(&before, &[1, 3, 4], &source, &outside),
+        "moved out"
     );
     assert!(
-        left_its_place(&before, &[1, 3, 2, 4], &source),
-        "moved down"
+        left_its_place(&before, &[2, 1, 3, 4], &source, &1),
+        "moved first, onto 1"
+    );
+    assert!(
+        left_its_place(&before, &[1, 3, 2, 4], &source, &3),
+        "moved down, onto 3"
     );
 
-    assert!(!left_its_place(&before, &before, &source), "nothing moved");
     assert!(
-        !left_its_place(&before, &[9, 1, 2, 3, 4], &source),
+        !left_its_place(&before, &before, &source, &3),
+        "nothing moved"
+    );
+    assert!(
+        !left_its_place(&before, &[9, 1, 2, 3, 4], &source, &3),
         "an unrelated item appeared before it"
     );
     assert!(
-        !left_its_place(&before, &[2, 3, 4], &source),
+        !left_its_place(&before, &[2, 3, 4], &source, &3),
         "the item before it went away"
     );
     assert!(
-        !left_its_place(&before, &[1, 2, 4, 3], &source),
+        !left_its_place(&before, &[1, 2, 4, 3], &source, &outside),
         "two other items swapped"
     );
     assert!(
-        !left_its_place(&[1, 3], &[1, 3], &source),
+        !left_its_place(&[1, 3], &[1, 3], &source, &3),
         "an item never listed cannot be shown to move"
     );
 }
 
 #[test]
 fn a_dragged_item_that_kept_its_place_while_others_swapped_across_it_did_not_move() {
-    let source = 2;
+    let (source, outside) = (2, 9);
     assert!(
-        !left_its_place(&[1, 2, 4, 3], &[4, 2, 1, 3], &source),
+        !left_its_place(&[1, 2, 4, 3], &[4, 2, 1, 3], &source, &outside),
         "two other items swapped across it"
     );
     let before = [3, 1, 2, 5, 4];
@@ -1243,13 +1249,41 @@ fn a_dragged_item_that_kept_its_place_while_others_swapped_across_it_did_not_mov
         [3, 1, 2, 5, 4],
     ] {
         assert!(
-            !left_its_place(&before, &now, &source),
+            !left_its_place(&before, &now, &source, &outside),
             "a live list re-sorted around it: {now:?}"
         );
     }
     assert!(
-        left_its_place(&before, &[1, 5, 4, 2, 3], &source),
-        "it moved while the others re-sorted"
+        left_its_place(&before, &[1, 5, 4, 2, 3], &source, &4),
+        "it moved onto 4 while the others re-sorted"
+    );
+}
+
+#[test]
+fn another_item_crossing_a_dragged_item_that_stayed_put_is_no_drop() {
+    let (source, outside) = (2, 9);
+    for (before, now) in [([1, 2, 3, 4], [2, 1, 3, 4]), ([1, 2, 3, 4], [1, 4, 2, 3])] {
+        assert!(
+            !left_its_place(&before, &now, &source, &outside),
+            "{before:?} -> {now:?} onto a target outside the list"
+        );
+    }
+    assert!(
+        !left_its_place(&[3, 1, 2, 5, 4], &[5, 4, 3, 2, 1], &source, &outside),
+        "a re-sort that crossed it, onto a target outside the list"
+    );
+    assert!(
+        !left_its_place(&[1, 2, 3, 4], &[1, 2, 4, 3], &source, &4),
+        "the target came next to it; the dragged item did not move"
+    );
+
+    assert!(
+        left_its_place(&[1, 2, 3, 4], &[1, 3, 4, 2], &source, &4),
+        "a real reorder onto 4"
+    );
+    assert!(
+        left_its_place(&[1, 2, 3, 4, 5], &[1, 3, 4, 2, 5], &source, &4),
+        "a real reorder to just before 4"
     );
 }
 
