@@ -23,7 +23,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 
 use crate::{
-    activity_log::Entry,
+    activity_log::{Answer, Entry},
     guide::Tour,
     live::{self, TargetWindow},
     planner::{self, Question},
@@ -419,7 +419,15 @@ fn work(
                     &post_skill,
                     &stopped,
                 ) {
-                    Some(finished) => finished,
+                    Some(ran) => finish_replay(
+                        ran,
+                        &mut tasks,
+                        &mut presenter,
+                        &mut ask,
+                        &log,
+                        &stopped,
+                        &status,
+                    ),
                     None => match target {
                         Some(target) => {
                             journal.begin(Instant::now());
@@ -435,9 +443,6 @@ fn work(
                                 &stopped,
                                 &status,
                             );
-                            if tasks.planned() {
-                                journal.note_planned(Instant::now());
-                            }
                             if let Some(note) = tasks.take_note() {
                                 controls.log.record(Entry::note(&note));
                             }
@@ -458,15 +463,26 @@ fn work(
                 }
                 None => Finished::without_action(None, NO_TARGET),
             },
-            Job::Replay(name) => skills::replay_by_name(
-                &name,
-                presenter.preview,
-                &mut journal,
-                &mut presenter,
-                &controls.log,
-                &post_skill,
-                &stopped,
-            ),
+            Job::Replay(name) => {
+                let ran = skills::replay_by_name(
+                    &name,
+                    presenter.preview,
+                    &mut journal,
+                    &mut presenter,
+                    &controls.log,
+                    &post_skill,
+                    &stopped,
+                );
+                finish_replay(
+                    ran,
+                    &mut tasks,
+                    &mut presenter,
+                    &mut ask,
+                    &log,
+                    &stopped,
+                    &status,
+                )
+            }
             Job::Listen(hold_mode) => {
                 let loaded = voice.get_or_load(Instant::now(), || {
                     status(LOADING_VOICE);
@@ -517,7 +533,15 @@ fn work(
                             &post_skill,
                             &stopped,
                         ) {
-                            Some(finished) => finished,
+                            Some(ran) => finish_replay(
+                                ran,
+                                &mut tasks,
+                                &mut presenter,
+                                &mut ask,
+                                &log,
+                                &stopped,
+                                &status,
+                            ),
                             None => match target {
                                 Some(target) => {
                                     journal.begin(Instant::now());
@@ -533,9 +557,6 @@ fn work(
                                         &stopped,
                                         &status,
                                     );
-                                    if tasks.planned() {
-                                        journal.note_planned(Instant::now());
-                                    }
                                     if let Some(note) = tasks.take_note() {
                                         controls.log.record(Entry::note(&note));
                                     }
@@ -563,6 +584,37 @@ fn work(
         if !post(UpdateKind::Finished(Box::new(finished))) {
             break;
         }
+    }
+}
+
+/// A saved-task command's result. A replay that stopped at a step it could no longer
+/// find is finished by the planner in the window in front now, as a fresh task that
+/// asks again at every risky step. Its steps are not journaled, since saving them alone
+/// would save half the task; without a model the replay's result says why it stopped.
+#[allow(clippy::too_many_arguments)]
+fn finish_replay(
+    ran: skills::Ran,
+    tasks: &mut planner::Tasks,
+    presenter: &mut LivePresenter<'_>,
+    ask: &mut dyn FnMut(&Question) -> Option<Answer>,
+    log: &dyn Fn(Entry),
+    stopped: &dyn Fn() -> bool,
+    status: &dyn Fn(&str),
+) -> Finished {
+    let (Some(rest), Some(target)) = (ran.rest, live::find_target_window(std::process::id()))
+    else {
+        return ran.finished;
+    };
+    let replayed = StepResult::simple(StepOutcome::Stopped, ran.finished.detail.clone());
+    let (target, result, question) = tasks.finish_replay(
+        &target, &rest, replayed, presenter, ask, log, stopped, status,
+    );
+    if let Some(note) = tasks.take_note() {
+        log(Entry::note(&note));
+    }
+    Finished {
+        wolf: ran.finished.wolf.filter(|_| !result.executed_any),
+        ..Finished::from_task(target, result, question)
     }
 }
 

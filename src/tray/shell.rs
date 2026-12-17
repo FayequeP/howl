@@ -97,7 +97,7 @@ pub struct StepResult {
 }
 
 impl StepResult {
-    fn simple(outcome: StepOutcome, message: impl Into<String>) -> Self {
+    pub fn simple(outcome: StepOutcome, message: impl Into<String>) -> Self {
         Self {
             outcome,
             message: message.into(),
@@ -182,6 +182,10 @@ pub trait Presenter {
 
     /// What the instruction loop reported for one step, with the scope it ran in.
     fn reported(&mut self, _scope: &mut dyn Scope, _report: &Report) {}
+
+    /// A task pressed `keys` in its window, outside the instruction loop. `impact` is the
+    /// class trusted code gave the press before it was sent, and `outcome` how it ended.
+    fn pressed(&mut self, _keys: &str, _outcome: &StepOutcome, _impact: Impact) {}
 
     /// The user pressed the stop key. A drag checks this while it holds the button.
     /// Required, so a presenter that wraps another one cannot silently drop it.

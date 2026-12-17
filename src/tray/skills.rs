@@ -19,7 +19,9 @@ use howlpc::{
     app::driver::window::WindowScope,
     core::contract::{Planned, Proceed, Report, Scope, StepOutcome},
     overlay::contract::WolfState,
-    safety::{FixedPolicy, secret_field::touches_value, windows::is_password_field},
+    safety::{
+        FixedPolicy, contract::Impact, secret_field::touches_value, windows::is_password_field,
+    },
     skills::{
         FileSkills, TaskStore,
         replay::Confirmation,
@@ -180,6 +182,23 @@ pub(super) fn finished(reply: SkillReply) -> Finished {
     }
 }
 
+/// What a saved-task command finished with.
+pub(super) struct Ran {
+    pub finished: Finished,
+    /// For a replay that stopped at a step it could no longer find, and sent nothing for
+    /// it: the instruction the planner finishes the task with.
+    pub rest: Option<String>,
+}
+
+impl From<Finished> for Ran {
+    fn from(finished: Finished) -> Self {
+        Self {
+            finished,
+            rest: None,
+        }
+    }
+}
+
 /// Run `text` as a saved-task command when it is one. Runs on the worker thread.
 pub(super) fn handle(
     text: &str,
@@ -189,7 +208,7 @@ pub(super) fn handle(
     log: &ActivityLog,
     post: &dyn Fn(UpdateKind),
     stopped: &dyn Fn() -> bool,
-) -> Option<Finished> {
+) -> Option<Ran> {
     let mut store = match open_store() {
         Ok(store) => store,
         Err(message) => {
@@ -199,11 +218,12 @@ pub(super) fn handle(
                     wolf: WolfState::Error,
                     done: false,
                 })
+                .into()
             });
         }
     };
     let command = parse_command(text, |name| session::is_saved(&store, name))?;
-    Some(finished(match command {
+    Some(Ran::from(finished(match command {
         SkillCommand::Save(name) => session::save(&mut store, journal, &name),
         SkillCommand::List => session::list(&store),
         SkillCommand::Delete(name) => match store.task(&name) {
@@ -219,7 +239,7 @@ pub(super) fn handle(
                 &store, &name, preview, journal, presenter, log, post, stopped,
             ));
         }
-    }))
+    })))
 }
 
 /// Replay the saved task chosen in the tray menu. Runs on the worker thread.
@@ -231,7 +251,7 @@ pub(super) fn replay_by_name(
     log: &ActivityLog,
     post: &dyn Fn(UpdateKind),
     stopped: &dyn Fn() -> bool,
-) -> Finished {
+) -> Ran {
     match open_store() {
         Ok(store) => replay(
             &store, name, preview, journal, presenter, log, post, stopped,
@@ -240,12 +260,14 @@ pub(super) fn replay_by_name(
             message,
             wolf: WolfState::Error,
             done: false,
-        }),
+        })
+        .into(),
     }
 }
 
 /// Replay one saved task by name, after showing every step first when `preview` is
-/// set. Runs on the worker thread.
+/// set. Runs on the worker thread. A replay that stopped at a step it could no longer
+/// find comes back with the rest for the planner.
 #[allow(clippy::too_many_arguments)]
 fn replay(
     store: &dyn TaskStore,
@@ -256,13 +278,14 @@ fn replay(
     log: &ActivityLog,
     post: &dyn Fn(UpdateKind),
     stopped: &dyn Fn() -> bool,
-) -> Finished {
+) -> Ran {
     let Some(task) = store.task(name).cloned() else {
         return finished(SkillReply {
             message: format!("No saved task is called \"{name}\"."),
             wolf: WolfState::Error,
             done: false,
-        });
+        })
+        .into();
     };
     journal.clear();
     let mut desktop = NativeReplay(NativeDesktop::new());
@@ -277,11 +300,14 @@ fn replay(
     if preview {
         let previewed = session::preview(&task, &mut desktop, &mut ui);
         if previewed.ended {
-            return finished(previewed.reply);
+            return finished(previewed.reply).into();
         }
     }
     let result = session::replay(&task, &mut desktop, &mut ui, &FixedPolicy, REPLAY_TIMEOUT);
-    finished(result.reply)
+    Ran {
+        finished: finished(result.reply),
+        rest: result.rest,
+    }
 }
 
 /// The live desktop: Win32 window actions and a UI Automation scope per window.
@@ -444,6 +470,14 @@ impl Presenter for Recorder<'_> {
         };
         self.journal
             .note(window, report, after, is_password, Instant::now());
+    }
+
+    fn pressed(&mut self, keys: &str, outcome: &StepOutcome, impact: Impact) {
+        self.inner.pressed(keys, outcome, impact);
+        if let Some((window, _)) = self.window.take() {
+            self.journal
+                .note_press(window, keys, outcome, impact, Instant::now());
+        }
     }
 }
 

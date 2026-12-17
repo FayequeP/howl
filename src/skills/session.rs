@@ -8,7 +8,7 @@ use super::{
     StoreError, TaskStore,
     contract::Anchor,
     matching,
-    record::{Executed, JournalEntry, Outcome, RecordError, record_task},
+    record::{Executed, JournalEntry, Outcome, record_task},
     replay::{
         CONTROLS_UNREADABLE, Confirmation, DesktopOperation, ReplayHost, ReplayOutcome, SKIPPED,
         StopReason, replay_task,
@@ -180,8 +180,6 @@ pub struct Journal {
     entries: Vec<JournalEntry>,
     /// Typing steps left out because the field may be a password field, to tell.
     withheld: Vec<String>,
-    /// A multi-step planner task ran steps since the journal last cleared.
-    planned: bool,
     last: Option<Instant>,
 }
 
@@ -212,11 +210,8 @@ impl Journal {
         is_password: Option<bool>,
         now: Instant,
     ) {
-        let outcome = match report.outcome {
-            StepOutcome::Completed(Verification::Verified) => Outcome::Verified,
-            StepOutcome::Completed(Verification::Unknown) => Outcome::Unconfirmed,
-            StepOutcome::ActionFailed(_) => Outcome::Failed,
-            _ => return,
+        let Some(outcome) = journal_outcome(&report.outcome) else {
+            return;
         };
         let (Some(target), Some(operation)) = (&report.target, &report.operation) else {
             return;
@@ -237,10 +232,7 @@ impl Journal {
             self.last = Some(now);
             return;
         }
-        if self.entries.len() == Self::LIMIT {
-            self.entries.remove(0);
-        }
-        self.entries.push(JournalEntry {
+        self.push(JournalEntry {
             window,
             step: Executed::Control {
                 action: Action {
@@ -256,11 +248,34 @@ impl Journal {
         self.last = Some(now);
     }
 
-    /// A multi-step planner task ran steps at `now`. Its steps are not kept: saving says
-    /// they were left out.
-    pub fn note_planned(&mut self, now: Instant) {
-        self.planned = true;
+    /// Note keys a task pressed in `window`, outside the instruction loop, as
+    /// [`Journal::note`] notes a control step. `impact` is the class trusted code gave
+    /// the press before it was sent.
+    pub fn note_press(
+        &mut self,
+        window: WindowView,
+        chord: &str,
+        outcome: &StepOutcome,
+        impact: Impact,
+        now: Instant,
+    ) {
+        let Some(outcome) = journal_outcome(outcome) else {
+            return;
+        };
+        self.push(JournalEntry {
+            window,
+            step: Executed::Press(chord.to_owned()),
+            outcome,
+            impact,
+        });
         self.last = Some(now);
+    }
+
+    fn push(&mut self, entry: JournalEntry) {
+        if self.entries.len() == Self::LIMIT {
+            self.entries.remove(0);
+        }
+        self.entries.push(entry);
     }
 
     pub fn entries(&self) -> &[JournalEntry] {
@@ -270,8 +285,17 @@ impl Journal {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.withheld.clear();
-        self.planned = false;
         self.last = None;
+    }
+}
+
+/// How a step that ran ended, for the journal; `None` for a step that never ran.
+fn journal_outcome(outcome: &StepOutcome) -> Option<Outcome> {
+    match outcome {
+        StepOutcome::Completed(Verification::Verified) => Some(Outcome::Verified),
+        StepOutcome::Completed(Verification::Unknown) => Some(Outcome::Unconfirmed),
+        StepOutcome::ActionFailed(_) => Some(Outcome::Failed),
+        _ => None,
     }
 }
 
@@ -346,22 +370,6 @@ fn steps(count: usize) -> String {
     }
 }
 
-/// The most characters of a task's name the reply after a planner task shows, so the
-/// whole reply stays in the tray's one-line label.
-const PLANNED_NAME_LIMIT: usize = 20;
-
-/// `text`, cut to `limit` characters with an ellipsis when longer.
-fn shortened(text: &str, limit: usize) -> String {
-    if text.chars().count() <= limit {
-        return text.to_owned();
-    }
-    let head: String = text.chars().take(limit - 1).collect();
-    format!("{}…", head.trim_end())
-}
-
-/// Why the steps a multi-step planner task ran are not saved.
-const PLANNER_NOT_SAVED: &str = "planner tasks can't be saved yet";
-
 /// Save the journal's steps as `name`, replacing a saved task with the same name. The
 /// journal is cleared once the task is saved.
 pub fn save(store: &mut dyn TaskStore, journal: &mut Journal, name: &str) -> SkillReply {
@@ -373,12 +381,7 @@ pub fn save(store: &mut dyn TaskStore, journal: &mut Journal, name: &str) -> Ski
     let recording = match record_task(&name, &journal.entries, &[]) {
         Ok(recording) => recording,
         Err(error) => {
-            let mut message = match error {
-                RecordError::NothingToSave if journal.planned => {
-                    format!("Nothing saved: {PLANNER_NOT_SAVED}.")
-                }
-                error => format!("Nothing saved: {error}."),
-            };
+            let mut message = format!("Nothing saved: {error}.");
             if !withheld.is_empty() {
                 let _ = write!(message, " Left out {}.", withheld.join("; "));
             }
@@ -391,21 +394,12 @@ pub fn save(store: &mut dyn TaskStore, journal: &mut Journal, name: &str) -> Ski
     if let Err(error) = store.save_task(task) {
         return SkillReply::error(format!("Nothing saved: {error}."));
     }
-    let planned = journal.planned;
     journal.clear();
     let saved = if replaced { "Replaced" } else { "Saved" };
-    let mut message = if planned {
-        format!(
-            "Planner steps were left out. {saved} \"{}\" ({}).",
-            shortened(&name, PLANNED_NAME_LIMIT),
-            steps(count)
-        )
-    } else {
-        format!(
-            "{saved} \"{name}\" ({}). Say \"run {name}\" to do it again.",
-            steps(count)
-        )
-    };
+    let mut message = format!(
+        "{saved} \"{name}\" ({}). Say \"run {name}\" to do it again.",
+        steps(count)
+    );
     let skipped: Vec<String> = withheld.into_iter().chain(recording.skipped).collect();
     if !skipped.is_empty() {
         let _ = write!(
@@ -584,6 +578,9 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct ReplayReply {
     pub outcome: ReplayOutcome,
     pub reply: SkillReply,
+    /// The instruction for the planner to finish the task with, when the replay stopped
+    /// at a control step it could no longer find and so sent nothing for it.
+    pub rest: Option<String>,
 }
 
 /// Replay `task`: control steps run through the shared instruction loop with `safety`,
@@ -641,7 +638,41 @@ pub fn replay(
             done: false,
         },
     };
-    ReplayReply { outcome, reply }
+    let rest = rest_for_planner(task, &outcome);
+    ReplayReply {
+        outcome,
+        reply,
+        rest,
+    }
+}
+
+/// What the planner is asked to do when a replay stopped at a control step whose
+/// control is gone or no longer unique, such as a button that moved or was renamed.
+/// Nothing was sent for that step: its control was never resolved. Any other stop, such
+/// as a no, a stop or an unconfirmed effect, is not routed around.
+fn rest_for_planner(task: &Task, outcome: &ReplayOutcome) -> Option<String> {
+    let ReplayOutcome::Stopped(stop) = outcome else {
+        return None;
+    };
+    if !matches!(stop.reason, StopReason::NotFound | StopReason::Ambiguous)
+        || !matches!(task.steps.get(stop.step), Some(TaskStep::Control { .. }))
+    {
+        return None;
+    }
+    let listed: Vec<String> = task
+        .steps
+        .iter()
+        .enumerate()
+        .map(|(index, step)| format!("{}. {step}", index + 1))
+        .collect();
+    Some(format!(
+        "Finish the saved task \"{}\". Its steps: {}. {} of {} steps done; do not repeat them. Step {} no longer matches the screen.",
+        task.name,
+        listed.join("; "),
+        stop.step,
+        task.steps.len(),
+        stop.step + 1
+    ))
 }
 
 /// What a preview of a saved task showed.

@@ -543,6 +543,10 @@ impl State<'_, '_> {
         match &action.op {
             Op::Open { .. } | Op::Press { .. } => {
                 let (execution, ran) = self.run_on_desk(&action.op);
+                if let (Op::Press { keys, .. }, Some(outcome)) = (&action.op, &ran) {
+                    let impact = product_impact(safety::classify(action, table));
+                    self.people.presenter.pressed(keys, outcome, impact);
+                }
                 if let Some(outcome) = ran {
                     let (instruction, control, words) = self.log_words(&action.op);
                     (self.people.log)(Entry::window_step(
@@ -753,6 +757,7 @@ impl State<'_, '_> {
                 &report,
                 &log_control,
             );
+            operator.people.presenter.reported(desk.scope(), &report);
         }
         if let Some(halt) = operator.halt {
             self.halt = Some(halt);
@@ -1044,6 +1049,10 @@ pub struct PlanTask {
     task: Task,
     ids: Ids,
     typed: Typed,
+    /// How many of the task's first instructions Howl wrote itself, such as a saved
+    /// task's steps. They can hold text a step typed, so the activity log never takes
+    /// them for the user's own words.
+    howls: usize,
 }
 
 impl PlanTask {
@@ -1064,6 +1073,17 @@ pub fn task(instruction: &str) -> PlanTask {
         task: Task::new(instruction, Limits::default()),
         ids: Ids::default(),
         typed: Typed::default(),
+        howls: 0,
+    }
+}
+
+/// A task that finishes a saved task whose replay stopped, from the instruction the
+/// replay wrote (see `session::ReplayReply::rest`). It is a fresh task: no approval
+/// given during the replay carries over.
+pub fn finish_replay(instruction: &str) -> PlanTask {
+    PlanTask {
+        howls: 1,
+        ..task(instruction)
     }
 }
 
@@ -1208,7 +1228,7 @@ pub fn run(
         seen: None,
         halt: None,
         timeout,
-        words: planned.task.instructions().join("\n"),
+        words: planned.task.instructions()[planned.howls..].join("\n"),
         typed: std::mem::take(&mut planned.typed),
     });
     let task = &mut planned.task;
@@ -3352,6 +3372,160 @@ mod tests {
         line.split(" | ").skip(1).collect()
     }
 
+    /// Notes each step a task ran in a saved-task journal, as the tray's recorder does.
+    struct Journaling {
+        journal: howlpc::skills::session::Journal,
+    }
+
+    impl Journaling {
+        fn window() -> howlpc::skills::task::WindowView {
+            howlpc::skills::task::WindowView {
+                title: "Contact us - Example Shop".into(),
+                class: "Chrome_WidgetWin_1".into(),
+                process: "msedge.exe".into(),
+            }
+        }
+    }
+
+    impl Presenter for Journaling {
+        fn stopped(&self) -> bool {
+            false
+        }
+
+        fn paused(&self) -> bool {
+            false
+        }
+
+        fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
+            Proceed::Act
+        }
+
+        fn reported(&mut self, scope: &mut dyn Scope, report: &Report) {
+            let after = scope.snapshot();
+            self.journal
+                .note(Self::window(), report, after, Some(false), Instant::now());
+        }
+
+        fn pressed(&mut self, keys: &str, outcome: &StepOutcome, impact: ProductImpact) {
+            self.journal
+                .note_press(Self::window(), keys, outcome, impact, Instant::now());
+        }
+    }
+
+    #[test]
+    fn a_planner_task_is_saved_like_a_recorded_one_with_its_risky_step_still_risky() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0].remove_first_after_action = false;
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"The form is filled in and sent"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":1,"text":"Ada"}"#,
+            ],
+            &[
+                r#"{"step":2,"goal":"The form is sent"}"#,
+                r#"{"act":2,"step":2,"do":"click","control":3}"#,
+            ],
+            &[
+                r#"{"step":3,"goal":"The page is saved"}"#,
+                r#"{"act":3,"step":3,"do":"press","keys":"ctrl+s"}"#,
+            ],
+            &[r#"{"done":"Sent the form."}"#],
+        ]);
+        let mut presenter = Journaling {
+            journal: Default::default(),
+        };
+        run(
+            &mut task("send the contact form as Ada"),
+            &mut model,
+            &mut rig.desk,
+            People {
+                presenter: &mut presenter,
+                ask: &mut |_: &Question| Some(Answer::Approved),
+                log: &|_| {},
+                stopped: &|| false,
+                model_on: &|| true,
+            },
+            &SystemClock::default(),
+            Duration::from_millis(50),
+        );
+        assert_eq!(
+            rig.actions(),
+            [
+                "type \"Ada\" into Name",
+                "click Send message",
+                "press Ctrl+S"
+            ]
+        );
+
+        let dir = std::env::temp_dir().join(format!("howl-planner-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("skills.txt");
+        let mut store = howlpc::skills::FileSkills::open(&path).unwrap();
+        let saved =
+            howlpc::skills::session::save(&mut store, &mut presenter.journal, "contact form");
+        assert!(saved.done, "{}", saved.message);
+        assert!(
+            saved
+                .message
+                .contains("Left out 1 step: press ctrl+s: its effect was not confirmed"),
+            "{}",
+            saved.message
+        );
+        let task = howlpc::skills::TaskStore::task(&store, "contact form")
+            .unwrap()
+            .clone();
+        let steps: Vec<String> = task.steps.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            steps,
+            [
+                "type \"Ada\" into field \"Name\"",
+                "press button \"Send message\""
+            ]
+        );
+        assert!(matches!(
+            task.steps[1],
+            howlpc::skills::task::TaskStep::Control {
+                impact: ProductImpact::Send,
+                ..
+            }
+        ));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_task_finishing_a_replay_asks_afresh_and_never_logs_the_saved_steps_as_your_words() {
+        let saved = "Ada Lovelace";
+        let instruction = format!(
+            "Finish the saved task \"contact form\". Its steps: 1. press \"{saved}\"; 2. press button \"Send message\". 1 of 2 steps done; do not repeat them. Step 2 no longer matches the screen."
+        );
+        let replies: &[&str] = &[
+            r#"{"step":1,"goal":"The message is sent"}"#,
+            r#"{"act":1,"step":1,"do":"click","control":1}"#,
+            r#"{"act":2,"step":1,"do":"click","control":2}"#,
+            r#"{"done":"Sent."}"#,
+        ];
+        let mut logged = Vec::new();
+        for planned in [task(&instruction), finish_replay(&instruction)] {
+            let mut rig = Rig::new();
+            rig.desk.windows[0] = Window::new(
+                "Contact us - Example Shop",
+                &[(Role::Other, saved), (Role::Button, "Send")],
+                &rig.log,
+            );
+            let ended = rig.run(&mut { planned }, &mut model(&[replies]), true, usize::MAX);
+            assert_eq!(
+                ended.result.outcome,
+                StepOutcome::Completed(Verification::Verified),
+                "{}",
+                ended.result.message
+            );
+            assert_eq!(rig.questions.len(), 1, "the send asks: {:?}", rig.questions);
+            logged.push(rig.log_lines().join("\n"));
+        }
+        assert!(logged[0].contains(saved), "the user's own words name it");
+        assert!(!logged[1].contains("Ada"), "{}", logged[1]);
+    }
+
     #[test]
     fn each_planner_step_is_logged_like_a_single_command_without_the_typed_text() {
         let secret = "Hunter2-Correct-Horse";
@@ -5059,8 +5233,6 @@ mod tray {
         asked: Asked,
         /// The local model stays loaded between tasks.
         local: Option<LocalModel>,
-        /// The last request went to the planner and ran at least one step.
-        planned: bool,
         /// See [`Ended::note`].
         note: Option<String>,
     }
@@ -5089,7 +5261,6 @@ mod tray {
             stopped: &dyn Fn() -> bool,
             status: &dyn Fn(&str),
         ) -> (TargetWindow, StepResult, bool) {
-            self.planned = false;
             self.note = None;
             let waiting = self.asked.take(target.hwnd, answer, Instant::now());
             if waiting.is_none() {
@@ -5128,14 +5299,40 @@ mod tray {
                 // `plan` asks the model it picks.
                 model_on: &|| false,
             };
-            let planned = self.plan(&window, task, grammar, people, status);
-            self.planned = planned.1.executed_any;
-            planned
+            self.plan(&window, task, grammar, people, status)
         }
 
-        /// Whether the last request went to the planner and ran at least one step.
-        pub fn planned(&self) -> bool {
-            self.planned
+        /// Finish a saved task whose replay stopped at a step it could no longer find,
+        /// in `target`, with `instruction` from the replay. Without a model, `stopped`,
+        /// the replay's own result, is returned with why the planner could not go on.
+        #[allow(clippy::too_many_arguments)]
+        pub fn finish_replay(
+            &mut self,
+            target: &TargetWindow,
+            instruction: &str,
+            stopped: StepResult,
+            presenter: &mut dyn Presenter,
+            ask: &mut dyn FnMut(&Question) -> Option<Answer>,
+            log: &dyn Fn(Entry),
+            stopped_by_user: &dyn Fn() -> bool,
+            status: &dyn Fn(&str),
+        ) -> (TargetWindow, StepResult, bool) {
+            self.note = None;
+            let people = People {
+                presenter,
+                ask,
+                log,
+                stopped: stopped_by_user,
+                // `plan` asks the model it picks.
+                model_on: &|| false,
+            };
+            self.plan(
+                target,
+                super::finish_replay(instruction),
+                Some(stopped),
+                people,
+                status,
+            )
         }
 
         /// Why the last task stopped on its own, for the activity log (see [`Ended::note`]).
