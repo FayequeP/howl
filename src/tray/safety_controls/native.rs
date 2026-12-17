@@ -9,9 +9,9 @@
 //! one click, and clicking it never moves focus away from the app Howl is driving.
 
 use super::{
-    Held, HeldInputs, Input, InputWatch, MouseButton, PAUSED_TEXT, PauseLatch, TaskControls,
-    WORKING_TEXT, bar_origin, confirm_caption, confirm_note, from_pen_or_touch, howl_input,
-    seconds_left, timed_answer,
+    Held, HeldInputs, Input, InputWatch, MouseButton, PAUSED_TEXT, PauseLatch, StopCheck,
+    TaskControls, WORKING_TEXT, ask_timed, bar_origin, confirm_caption, confirm_note,
+    from_pen_or_touch, howl_input, seconds_left,
 };
 use crate::activity_log::Answer;
 use howlpc::actions::{SYNTHETIC_INPUT_TAG, is_synthetic_input};
@@ -206,9 +206,11 @@ impl SafetyControls {
         question: &str,
         limit: Duration,
         pause: &PauseLatch,
+        stop: &StopCheck,
+        settle: impl FnOnce(),
     ) -> Answer {
         self.sync(true, true, pause);
-        unsafe { confirm_timed(self.owner, question, limit) }
+        unsafe { confirm_timed(self.owner, question, limit, stop, settle) }
     }
 
     /// Match the controls to the command: the bar shows while a command listens or runs,
@@ -743,12 +745,21 @@ struct Confirming {
     started: Instant,
     limit: Duration,
     timer: usize,
+    stop: StopCheck,
 }
 
 /// Ask with OK and Cancel, Cancel the default. The caption counts down; when `limit`
-/// passes with no answer the box presses Cancel itself. Only OK clicked in time approves.
-pub unsafe fn confirm_timed(owner: HWND, question: &str, limit: Duration) -> Answer {
-    unsafe {
+/// passes with no answer, or the request `stop` follows is stopped, the box presses
+/// Cancel itself. Only OK clicked in time, before any Stop, approves; a stopped request
+/// opens no box. `settle` runs after a close without OK, as in [`ask_timed`].
+pub unsafe fn confirm_timed(
+    owner: HWND,
+    question: &str,
+    limit: Duration,
+    stop: &StopCheck,
+    settle: impl FnOnce(),
+) -> Answer {
+    let show = || unsafe {
         let text: Vec<u16> = format!("{question}\r\n\r\n{}", confirm_note(limit))
             .encode_utf16()
             .chain([0])
@@ -765,6 +776,7 @@ pub unsafe fn confirm_timed(owner: HWND, question: &str, limit: Duration) -> Ans
             started,
             limit,
             timer,
+            stop: stop.clone(),
         });
         let result = MessageBoxW(
             Some(owner),
@@ -781,8 +793,9 @@ pub unsafe fn confirm_timed(owner: HWND, question: &str, limit: Duration) -> Ans
             let _ = KillTimer(None, timer);
         }
         end_asking();
-        timed_answer(result == IDOK, waited, limit)
-    }
+        (result == IDOK, waited)
+    };
+    ask_timed(stop, limit, show, settle)
 }
 
 /// The box closed: pointer travel to and from it is not a touch, so measure the next
@@ -800,7 +813,7 @@ fn end_asking() {
 
 unsafe extern "system" fn confirm_tick(_: HWND, _: u32, _: usize, _: u32) {
     unsafe {
-        let (owner, left, timer) = {
+        let (owner, left, timer, stopped) = {
             let confirming = CONFIRMING.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(confirming) = confirming.as_ref() else {
                 return;
@@ -809,12 +822,13 @@ unsafe extern "system" fn confirm_tick(_: HWND, _: u32, _: usize, _: u32) {
                 confirming.owner,
                 seconds_left(confirming.started.elapsed(), confirming.limit),
                 confirming.timer,
+                confirming.stop.stopped(),
             )
         };
         let Some(dialog) = find_box(owner) else {
             return;
         };
-        if left == 0 {
+        if left == 0 || stopped {
             let _ = KillTimer(None, timer);
             let _ = PostMessageW(
                 Some(dialog),
@@ -1111,6 +1125,8 @@ mod tests {
                 "Press delete?",
                 Duration::from_secs(5),
                 &controls.pause,
+                &controls.stop_check(4),
+                || {},
             );
             let _ = KillTimer(None, timer);
             assert_eq!(answer, Answer::Declined, "the box was open and answered");
@@ -1142,7 +1158,13 @@ mod tests {
                 Some(InputWatch::new(now_ms().wrapping_sub(60_000), Some((0, 0))));
             let timer = SetTimer(None, 0, 60, Some(answer_tick));
             assert_ne!(timer, 0);
-            confirm_timed(window, "Press delete?", Duration::from_secs(5));
+            confirm_timed(
+                window,
+                "Press delete?",
+                Duration::from_secs(5),
+                &controls.stop_check(3),
+                || {},
+            );
             let _ = KillTimer(None, timer);
             assert!(ASK_STEP.load(Ordering::SeqCst) >= 3, "the box was open");
             assert!(
@@ -1205,6 +1227,49 @@ mod tests {
             drop(safety);
             let _ = DestroyWindow(click_through);
             let _ = DestroyWindow(own);
+        }
+    }
+
+    #[test]
+    fn stop_closes_an_open_step_question_as_stopped() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        unsafe {
+            let window = test_window(WINDOW_EX_STYLE(0));
+            let controls = Arc::new(TaskControls::new(ActivityLog::new(None)));
+            controls.active.store(5, Ordering::SeqCst);
+            let stop = controls.stop_check(5);
+            let stopper = {
+                let controls = controls.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(400));
+                    let at = Instant::now();
+                    controls.request_stop();
+                    at
+                })
+            };
+            let started = Instant::now();
+            let answer = confirm_timed(
+                window,
+                "Closes on Stop.",
+                crate::safety_controls::CONFIRM_TIMEOUT,
+                &stop,
+                || {},
+            );
+            let closed = Instant::now();
+            let stopped_at = stopper.join().unwrap();
+            assert_eq!(answer, Answer::Stopped);
+            assert!(closed >= stopped_at, "the box stayed open until the Stop");
+            let after_stop = closed - stopped_at;
+            // One tick to see the Stop, plus slack for a busy runner.
+            assert!(
+                after_stop < Duration::from_millis(u64::from(CONFIRM_TICK_MS) + 250),
+                "the box closed {after_stop:?} after the Stop"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "not the 30 s timeout"
+            );
+            let _ = DestroyWindow(window);
         }
     }
 
