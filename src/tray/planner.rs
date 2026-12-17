@@ -418,6 +418,8 @@ struct Read {
     version: u64,
     snapshot: Snapshot,
     refs: HashMap<u32, ElementRef>,
+    /// The window's title, as the table gave it.
+    window: String,
 }
 
 struct State<'d, 'p> {
@@ -462,8 +464,25 @@ impl State<'_, '_> {
             || instruction.clone(),
             |element| log_description(&instruction, element, op, &self.words, &self.typed),
         );
+        let instruction = self.log_title(instruction, op);
         let control = self.control_name(op).unwrap_or_else(|| "-".to_owned());
         (instruction, control, action)
+    }
+
+    /// `instruction` with the window's title, which [`safety::describe`] quotes last,
+    /// written without the text the task typed, this step's included, as titles often
+    /// repeat a search or a file name.
+    fn log_title(&self, instruction: String, op: &Op) -> String {
+        let Some(read) = &self.last else {
+            return instruction;
+        };
+        let title = format!(" in {}", safety::quote(&read.window, 60));
+        let Some(rest) = instruction.strip_suffix(&title) else {
+            return instruction;
+        };
+        let mut typed = self.typed.clone();
+        typed.note(loop_operation(op).as_ref());
+        format!("{rest} in {}", safety::quote(&typed.hide(&read.window), 60))
     }
 
     /// The control `op` acts on in the latest read, named for the activity log as
@@ -512,6 +531,7 @@ impl State<'_, '_> {
             version: self.version,
             snapshot,
             refs,
+            window: window.clone(),
         });
         Table {
             version: self.version,
@@ -1190,18 +1210,26 @@ pub fn run(
             .find(|element| element.reference == *reference)
             .map(|element| log_target(element, op, &words, typed))
     };
-    ended(&planned.task, outcome, state.halt, stopped, &target_of)
+    ended(
+        &planned.task,
+        outcome,
+        state.halt,
+        stopped,
+        typed,
+        &target_of,
+    )
 }
 
 /// What the activity log keeps of why a task stopped on its own. It is written by Howl
 /// alone: model output and the text of a typing action may hold text Howl typed, so
 /// neither appears. An action is named by its kind, step and control, which is named as
-/// [`log_target`] names it.
+/// [`log_target`] names it, and a blocked control's name is written without `typed`.
 fn stop_note(
     task: &Task,
     outcome: &Outcome,
     halt: Option<&Halt>,
     stopped: bool,
+    typed: &Typed,
     target_of: &dyn Fn(&Op) -> Option<String>,
 ) -> Option<String> {
     let action = |act: Option<howlpc::planner::ActId>| {
@@ -1231,7 +1259,7 @@ fn stop_note(
     Some(match (outcome, halt) {
         (_, Some(Halt::Blocked(name))) => format!(
             "Howl never runs administrator actions (\"{}\").",
-            shell::brief(name, 60)
+            shell::brief(&typed.hide(name), 60)
         ),
         (_, Some(Halt::Password)) => secret_field::PASSWORD_REFUSAL.to_owned(),
         // Stop closes an open step question as a no; the user stopped, not declined.
@@ -1293,6 +1321,7 @@ fn ended(
     outcome: Outcome,
     halt: Option<Halt>,
     stopped: bool,
+    typed: &Typed,
     target_of: &dyn Fn(&Op) -> Option<String>,
 ) -> Ended {
     let queue = task.queue();
@@ -1309,7 +1338,7 @@ fn ended(
         1 => "1 step done.".to_owned(),
         done => format!("{done} steps done."),
     };
-    let note = stop_note(task, &outcome, halt.as_ref(), stopped, target_of)
+    let note = stop_note(task, &outcome, halt.as_ref(), stopped, typed, target_of)
         .map(|reason| format!("planner stopped: {reason} {progress}"));
     let stop = |message: String| (StepOutcome::Stopped, message, false);
     let (outcome, message, asked) = match (outcome, halt) {
@@ -2670,6 +2699,44 @@ mod tests {
                 "{lines:#?}"
             );
         }
+    }
+
+    /// Typed text the window's title or a blocked button repeats is hidden there too,
+    /// in the stop note as well as on each step's line.
+    #[test]
+    fn a_planner_log_line_hides_typed_text_a_title_or_blocked_button_repeats() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "4417 - Search",
+            &[
+                (Role::Edit, "Search"),
+                (Role::Button, "Run as administrator 4417"),
+            ],
+            &rig.log,
+        );
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"The search is typed"}"#,
+            r#"{"act":1,"step":1,"do":"type","control":1,"text":"4417"}"#,
+            r#"{"step":2,"goal":"The search runs"}"#,
+            r#"{"act":2,"step":2,"do":"click","control":2}"#,
+            r#"{"done":"Searched."}"#,
+        ]]);
+        let ended = rig.run(
+            &mut task("type 4417 into the search box and run it"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        let mut lines = rig.log_lines();
+        lines.extend(ended.note);
+        assert!(lines.len() >= 2, "{lines:#?}");
+        for line in &lines {
+            assert!(!line.contains("4417"), "the typed text leaked into {line}");
+        }
+        assert!(
+            lines[0].contains("in \"[typed text hidden] - Search\""),
+            "{lines:#?}"
+        );
     }
 
     #[test]

@@ -346,7 +346,7 @@ fn instruction_text(clause: &str, operation: Option<&Operation>) -> String {
     let clause = clause.trim();
     match operation.and_then(typed_text) {
         Some(value) if !value.trim().is_empty() => {
-            hide(clause, &[value.trim()]).unwrap_or_else(|| HIDDEN_INSTRUCTION.to_string())
+            hide(clause, &[value.trim()], &[]).unwrap_or_else(|| HIDDEN_INSTRUCTION.to_string())
         }
         Some(_) => clause.to_string(),
         None if operation.is_none() => NOT_UNDERSTOOD.to_string(),
@@ -359,10 +359,10 @@ fn instruction_text(clause: &str, operation: Option<&Operation>) -> String {
 /// down. A text field (an edit box, document or editable combo box) is named by its
 /// kind, since its name can be what it holds. Any other control can be a read-only combo
 /// box, slider or spinner whose name is its value, so its name is kept only when the
-/// instruction, as the log line writes it, already says it as a whole word or phrase; a button's or checkbox's
-/// name is a label. The
-/// value Howl typed in this step, and any in `typed` before it, is replaced in every
-/// name that is kept.
+/// instruction, as the log line writes it, already says it as a whole word or phrase;
+/// a button's or checkbox's name is a label. The value Howl typed in this step, and as
+/// a whole word or phrase any in `typed` before it, is replaced in every name that is
+/// kept.
 pub fn control_text(
     name: &str,
     role: Role,
@@ -370,9 +370,12 @@ pub fn control_text(
     typed: &Typed,
     instruction: &str,
 ) -> String {
-    let mut values: Vec<&str> = typed.0.iter().map(String::as_str).collect();
-    values.extend(operation.and_then(typed_text));
-    let label = typed_hidden(name, &values);
+    let current: Vec<&str> = operation
+        .and_then(typed_text)
+        .map(str::trim)
+        .into_iter()
+        .collect();
+    let label = typed.hide_also(name, &current);
     match role {
         Role::Edit => "edit box".into(),
         Role::Document => "document".into(),
@@ -424,21 +427,17 @@ impl Typed {
         }
     }
 
-    /// `text` with every value typed so far replaced.
+    /// `text` with every value typed so far replaced where it stands as a whole word or
+    /// phrase, so short text never garbles the words around it.
     pub fn hide(&self, text: &str) -> String {
-        let values: Vec<&str> = self.0.iter().map(String::as_str).collect();
-        typed_hidden(text, &values)
+        self.hide_also(text, &[])
     }
-}
 
-/// `text` with every non-blank value in `values` replaced.
-fn typed_hidden(text: &str, values: &[&str]) -> String {
-    let values: Vec<&str> = values
-        .iter()
-        .map(|value| value.trim())
-        .filter(|value| !value.is_empty())
-        .collect();
-    hide(text, &values).unwrap_or_else(|| text.to_string())
+    /// [`Typed::hide`], and every occurrence of `parts` replaced too.
+    fn hide_also(&self, text: &str, parts: &[&str]) -> String {
+        let words: Vec<&str> = self.0.iter().map(String::as_str).collect();
+        hide(text, parts, &words).unwrap_or_else(|| text.to_string())
+    }
 }
 
 fn typed_text(operation: &Operation) -> Option<&str> {
@@ -468,44 +467,65 @@ fn mentions_typing(clause: &str) -> bool {
     words.iter().any(typing) || words.windows(2).any(signs_in)
 }
 
-/// Whether `words` hold `name`, ignoring case, as a whole word or phrase: not joined to
-/// a letter or digit on a side where `name` itself ends in one.
+/// Marks that join the letters or digits on either side into one word or number, as
+/// in 12,000, 12-3 or 12.5.
+const JOINERS: &str = ",.-/:_'";
+
+/// Whether `words` hold `name`, ignoring case, as a whole word or phrase.
 fn says(words: &str, name: &str) -> bool {
-    let joins = |edge: Option<char>, beside: Option<char>| {
-        edge.is_some_and(char::is_alphanumeric) && beside.is_some_and(char::is_alphanumeric)
-    };
-    words.char_indices().any(|(at, _)| {
-        prefix_match(&words[at..], name).is_some_and(|length| {
-            !joins(name.chars().next(), words[..at].chars().next_back())
-                && !joins(
-                    name.chars().next_back(),
-                    words[at + length..].chars().next(),
-                )
-        })
-    })
+    words
+        .char_indices()
+        .any(|(at, _)| whole_match(words, at, name).is_some())
 }
 
-/// Replace every case-insensitive occurrence of any of `values` in `clause`, the
-/// longest first where they overlap, in one pass, so a replacement is never searched
-/// again; `None` when none occurs, so the caller hides the whole instruction.
-fn hide(clause: &str, values: &[&str]) -> Option<String> {
+/// The byte length of `name` at byte `at` of `text`, ignoring case, when it stands
+/// there as a whole word or phrase: on a side where `name` ends in a letter or digit,
+/// `text` has none beside it, directly or across one of the [`JOINERS`].
+fn whole_match(text: &str, at: usize, name: &str) -> Option<usize> {
+    let length = prefix_match(&text[at..], name)?;
+    let before = joined(name.chars().next(), text[..at].chars().rev());
+    let after = joined(name.chars().next_back(), text[at + length..].chars());
+    (!before && !after).then_some(length)
+}
+
+/// Whether `edge`, a letter or digit, joins the characters `beside` it into one word.
+fn joined(edge: Option<char>, mut beside: impl Iterator<Item = char>) -> bool {
+    edge.is_some_and(char::is_alphanumeric)
+        && match beside.next() {
+            Some(c) if c.is_alphanumeric() => true,
+            Some(c) => JOINERS.contains(c) && beside.next().is_some_and(char::is_alphanumeric),
+            None => false,
+        }
+}
+
+/// Replace in `clause` every case-insensitive occurrence of any of `parts`, and of any
+/// of `words` where it stands as a whole word or phrase, the longest first where they
+/// overlap, in one pass, so a replacement is never searched again; `None` when none
+/// occurs, so the caller can hide the whole instruction.
+fn hide(clause: &str, parts: &[&str], words: &[&str]) -> Option<String> {
     let mut hidden = String::with_capacity(clause.len());
     let mut found = false;
-    let mut rest = clause;
-    while !rest.is_empty() {
-        if let Some(length) = values
+    let mut at = 0;
+    while at < clause.len() {
+        let longest = parts
             .iter()
-            .filter_map(|value| prefix_match(rest, value))
-            .max()
-        {
+            .filter_map(|part| prefix_match(&clause[at..], part))
+            .chain(
+                words
+                    .iter()
+                    .filter_map(|word| whole_match(clause, at, word)),
+            )
+            .filter(|length| *length > 0)
+            .max();
+        if let Some(length) = longest {
             hidden.push_str(HIDDEN_TEXT);
-            rest = &rest[length..];
+            at += length;
             found = true;
             continue;
         }
-        let next = rest.chars().next().map_or(1, char::len_utf8);
-        hidden.push_str(&rest[..next]);
-        rest = &rest[next..];
+        let next = clause[at..].chars().next().map_or(1, char::len_utf8);
+        hidden.push_str(&clause[at..at + next]);
+        at += next;
     }
     found.then_some(hidden)
 }
@@ -1111,6 +1131,8 @@ mod tests {
             ("click order 120", "12", "control"),
             ("click order 12", "12", "12"),
             ("click order 12.", "12", "12"),
+            ("click order 12,000", "12", "control"),
+            ("click order 12-3", "12", "control"),
             ("open the font size list", "Font size", "Font size"),
             ("open the fontsize list", "Font size", "control"),
             ("open the font sizes list", "Font size", "control"),

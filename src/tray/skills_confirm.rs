@@ -170,6 +170,34 @@ mod tests {
         );
     }
 
+    /// Text the replay typed before is hidden where the question repeats it as a whole
+    /// word or phrase; Howl's own words around it stay whole.
+    #[test]
+    fn a_replay_question_hides_earlier_typed_text_and_keeps_howls_words() {
+        let mut typed = Typed::default();
+        for value in ["e", "code 4417"] {
+            typed.note(Some(&howlpc::actions::contract::Operation::SetValue(
+                value.into(),
+            )));
+        }
+        let question = SavedStepQuestion {
+            task: "weekly note".into(),
+            request: Confirmation {
+                step: 2,
+                description: "press button \"Delete code 4417\"".into(),
+                impact: Impact::Delete,
+                value: None,
+            },
+            typed,
+            reply: mpsc::channel().0,
+        };
+        let line = question.entry(Answer::Declined, 30).line();
+        assert!(
+            line.contains("step 3: press button \"Delete [typed text hidden]\" |"),
+            "{line}"
+        );
+    }
+
     #[test]
     fn only_ok_in_time_approves_a_replay_step_and_each_answer_is_logged() {
         let (approved, line) = answer_with(Some(Answer::Approved), &request(None));
