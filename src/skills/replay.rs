@@ -90,7 +90,14 @@ pub enum StopReason {
     Declined(Impact),
     Blocked(Impact),
     Failed(String),
+    /// The person chose Skip when the step's action was shown. Replay goes on with the
+    /// next step, so a replay never ends with it.
+    Skipped,
 }
+
+/// What a host's `act` or `desktop` returns when the person chose Skip for that action:
+/// it did not run, and replay goes on with the next step.
+pub const SKIPPED: &str = "you skipped this step";
 
 pub(crate) const CONTROLS_UNREADABLE: &str = "the window's controls could not be read";
 
@@ -115,6 +122,7 @@ impl fmt::Display for StopReason {
                 write!(f, "{} is never automated", impact_label(*impact))
             }
             StopReason::Failed(error) => write!(f, "{error}"),
+            StopReason::Skipped => f.write_str(SKIPPED),
         }
     }
 }
@@ -167,7 +175,8 @@ fn impact_label(impact: Impact) -> &'static str {
 
 /// Replay a saved task. Routine steps run without asking; a step whose recorded or live
 /// class is not routine asks every time; administrator prompts are refused. A step whose
-/// window or control cannot be found, or whose effect is not observed, stops the replay.
+/// window or control cannot be found, or whose effect is not observed, stops the replay;
+/// a step whose action the host reports as [`SKIPPED`] is left out and replay goes on.
 pub fn replay_task(
     task: &Task,
     supplied: &[(&str, &str)],
@@ -191,14 +200,17 @@ pub fn replay_task(
     };
     for (index, step) in task.steps.iter().enumerate() {
         replay.host.begin_step(index);
-        if let Err(reason) = replay.step(index, step) {
-            return ReplayOutcome::Stopped(ReplayStop {
-                step: index,
-                description: step.to_string(),
-                reason,
-            });
+        match replay.step(index, step) {
+            Ok(()) => replay.host.end_step(step),
+            Err(StopReason::Skipped) => {}
+            Err(reason) => {
+                return ReplayOutcome::Stopped(ReplayStop {
+                    step: index,
+                    description: step.to_string(),
+                    reason,
+                });
+            }
         }
-        replay.host.end_step(step);
     }
     ReplayOutcome::Completed
 }
@@ -450,6 +462,7 @@ fn confirmed(result: Result<Verification, String>) -> Result<(), StopReason> {
     match result {
         Ok(Verification::Verified) => Ok(()),
         Ok(Verification::Unknown) => Err(StopReason::NotConfirmed),
+        Err(error) if error == SKIPPED => Err(StopReason::Skipped),
         Err(error) => Err(StopReason::Failed(error)),
     }
 }

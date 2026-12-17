@@ -18,8 +18,8 @@ use crate::{
         speech::{SpeechResolver, next_desktop_clause},
     },
     core::contract::{
-        InstructionLoop, Operator, Planned, Report, Resolved, Scope, Settings, SkillOutcome,
-        SkillStop, Step, StepOutcome,
+        InstructionLoop, Operator, Planned, Proceed, Report, Resolved, Scope, Settings,
+        SkillOutcome, SkillStop, Step, StepOutcome,
     },
     ocr::contract::{OcrReader, Region},
     overlay::contract::{Hint, HintKind, Overlay, WolfState},
@@ -950,6 +950,7 @@ impl AppSession {
                 return StepReport::ActionFailed(error);
             }
             StepOutcome::Stopped
+            | StepOutcome::Skipped
             | StepOutcome::Unmatched
             | StepOutcome::Ambiguous
             | StepOutcome::Shown => {
@@ -1203,13 +1204,13 @@ impl Operator for CliOperator<'_> {
             .unwrap_or(false)
     }
 
-    fn about_to_act(&mut self, planned: &Planned<'_>) -> bool {
+    fn about_to_act(&mut self, planned: &Planned<'_>) -> Proceed {
         let op_desc = describe_planned(planned);
         self.overlay.show(Hint {
             kind: HintKind::Progress,
             text: &format!("Running: {op_desc}"),
         });
-        true
+        Proceed::Act
     }
 }
 

@@ -6,13 +6,16 @@
 
 use super::{
     StoreError, TaskStore,
+    contract::Anchor,
+    matching,
     record::{Executed, JournalEntry, Outcome, RecordError, record_task},
     replay::{
-        CONTROLS_UNREADABLE, Confirmation, DesktopOperation, ReplayHost, ReplayOutcome, StopReason,
-        replay_task,
+        CONTROLS_UNREADABLE, Confirmation, DesktopOperation, ReplayHost, ReplayOutcome, SKIPPED,
+        StopReason, replay_task,
     },
     task::{
-        AppRef, Description, Task, TaskStep, TitleMatch, WindowMatch, WindowView, parameter_key,
+        AppRef, Description, Place, Task, TaskStep, TitleMatch, WindowMatch, WindowView,
+        parameter_key,
     },
 };
 use crate::{
@@ -26,14 +29,15 @@ use crate::{
     app::cli::DEFAULT_TIMEOUT_MS,
     commands::reads_as_instruction,
     core::contract::{
-        InstructionLoop, Operator, Planned, Report, Resolved, Scope, Settings, Step, StepOutcome,
+        InstructionLoop, Operator, Planned, Proceed, Report, Resolved, Scope, Settings, Step,
+        StepOutcome,
     },
     overlay::contract::WolfState,
     safety::{
         contract::{Impact, Proposal, SafetyGate},
         secret_field::{PASSWORD_REFUSAL, check_secret_field},
     },
-    uia::contract::{Snapshot, TreeQuality},
+    uia::contract::{Bounds, Snapshot, TreeQuality},
     verification::{EventVerifier, contract::Verification},
 };
 use std::{
@@ -461,11 +465,15 @@ pub trait ReplayUi {
     fn stopped(&self) -> bool;
     /// Say what the replay is doing, with the wolf working.
     fn progress(&mut self, text: &str);
-    /// Outline a control action for a second before it runs. `false` stops the replay.
-    fn outline(&mut self, planned: &Planned<'_>) -> bool;
+    /// Outline a control action for a second before it runs. `Skip` leaves the step out;
+    /// `Stop` stops the replay.
+    fn outline(&mut self, planned: &Planned<'_>) -> Proceed;
     /// Show a key press, app launch or window switch for a second before it runs, waiting
-    /// while the task is paused. `false` stops.
-    fn announce_action(&mut self, text: &str) -> bool;
+    /// while the task is paused. `Skip` leaves the step out; `Stop` stops the replay.
+    fn announce_action(&mut self, text: &str) -> Proceed;
+    /// Show one step of a preview, with its target outlined when `bounds` is known.
+    /// Nothing runs. `false` when the person stopped the preview.
+    fn show_step(&mut self, text: &str, bounds: Option<Bounds>) -> bool;
     /// Ask about one risky step; `true` only on an explicit yes. Never remembered.
     fn ask(&mut self, request: &Confirmation) -> bool;
     /// Note what the replay did, such as for an activity log.
@@ -496,6 +504,17 @@ pub enum ReplayEvent<'a> {
     Passed {
         step: usize,
         task_step: &'a TaskStep,
+    },
+    /// The person chose Skip when a window action of the zero-based `step` was shown, so
+    /// it did not run. A skipped control action is reported as `Acted`.
+    Skipped {
+        step: usize,
+    },
+    /// A preview showed the zero-based `step` and ran nothing. `found` is false when the
+    /// step's window or control is not on screen now.
+    Shown {
+        step: usize,
+        found: bool,
     },
     Ended(&'a ReplayOutcome),
 }
@@ -582,8 +601,10 @@ pub fn replay(
         stopped: false,
         step: 0,
         logged: false,
+        skipped: 0,
     };
     let mut outcome = replay_task(task, &[], &mut host, timeout.max(Duration::from_secs(2)));
+    let skipped = host.skipped;
     if let ReplayOutcome::Stopped(stop) = &mut outcome
         && host.stopped
         && matches!(stop.reason, StopReason::Declined(_))
@@ -593,6 +614,10 @@ pub fn replay(
     ui.record(ReplayEvent::Ended(&outcome));
     let name = &task.name;
     let reply = match &outcome {
+        ReplayOutcome::Completed if skipped > 0 => SkillReply::done(format!(
+            "Replayed \"{name}\" ({}, {skipped} skipped).",
+            steps(task.steps.len())
+        )),
         ReplayOutcome::Completed => SkillReply::done(format!(
             "Replayed \"{name}\" ({}).",
             steps(task.steps.len())
@@ -612,6 +637,139 @@ pub fn replay(
     ReplayReply { outcome, reply }
 }
 
+/// What a preview of a saved task showed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Previewed {
+    pub reply: SkillReply,
+    /// The preview did not reach the end: the person stopped it, or a value is missing.
+    pub ended: bool,
+}
+
+/// Show every step of `task` in turn and run nothing: no window is opened, switched to or
+/// pressed, and no control is acted on. A step's control is looked for in the window the
+/// step expects, as it is now, and outlined when found; a step whose window or control is
+/// not on screen now is marked, since an earlier step may be what brings it up.
+pub fn preview(task: &Task, desktop: &mut dyn ReplayDesktop, ui: &mut dyn ReplayUi) -> Previewed {
+    let values = match task.bind(&[]) {
+        Ok(values) => values,
+        Err(error) => {
+            return Previewed {
+                reply: SkillReply::error(
+                    ReplayOutcome::NotStarted {
+                        task: task.name.clone(),
+                        error,
+                    }
+                    .to_string(),
+                ),
+                ended: true,
+            };
+        }
+    };
+    let total = task.steps.len();
+    let mut context = task.home.clone();
+    let mut missing = Vec::new();
+    for (index, step) in task.steps.iter().enumerate() {
+        let window = context
+            .as_ref()
+            .and_then(|place| place.window.fill(&values).ok());
+        let found = match step {
+            TaskStep::Control { anchor, .. } => target_now(desktop, window.as_ref(), anchor),
+            TaskStep::Check { role, name } => name.fill(&values).ok().and_then(|name| {
+                let anchor = Anchor { role: *role, name };
+                target_now(desktop, window.as_ref(), &anchor)
+            }),
+            TaskStep::SwitchTo(target) | TaskStep::WaitFor { window: target, .. } => {
+                window_now(desktop, target.fill(&values).ok().as_ref()).map(|_| None)
+            }
+            TaskStep::Press { .. } => window_now(desktop, window.as_ref()).map(|_| None),
+            TaskStep::Open { .. } => Some(None),
+        };
+        match step {
+            TaskStep::Open { app, window, .. } => {
+                context = Some(Place {
+                    app: Some(app.clone()),
+                    window: window.clone(),
+                });
+            }
+            TaskStep::SwitchTo(window) => {
+                context = Some(Place {
+                    app: window.process.clone().map(AppRef::Name),
+                    window: window.clone(),
+                });
+            }
+            _ => {}
+        }
+        let mut text = format!("Step {} of {total}: {step}", index + 1);
+        if found.is_none() {
+            text.push_str(" (not on screen now)");
+            missing.push(index + 1);
+        }
+        let shown = !ui.stopped() && {
+            ui.record(ReplayEvent::Shown {
+                step: index,
+                found: found.is_some(),
+            });
+            ui.show_step(&text, found.flatten())
+        };
+        if !shown {
+            return Previewed {
+                reply: SkillReply {
+                    message: format!("Preview of \"{}\" stopped. Nothing was run.", task.name),
+                    wolf: WolfState::Stopped,
+                    done: false,
+                },
+                ended: true,
+            };
+        }
+    }
+    let mut message = format!(
+        "Previewed \"{}\" ({}). Nothing was run.",
+        task.name,
+        steps(total)
+    );
+    if !missing.is_empty() {
+        let numbers: Vec<String> = missing.iter().map(usize::to_string).collect();
+        let _ = write!(message, " Not on screen now: step {}.", numbers.join(", "));
+    }
+    Previewed {
+        reply: SkillReply::done(message),
+        ended: false,
+    }
+}
+
+/// The open window a preview step expects, as it is now: one matching `window`, or the
+/// window in front when the step expects none.
+fn window_now(
+    desktop: &mut dyn ReplayDesktop,
+    window: Option<&WindowMatch<String>>,
+) -> Option<WindowInfo> {
+    let windows = desktop.windows();
+    match window {
+        Some(window) => windows
+            .into_iter()
+            .find(|open| window.matches(&view_of(open))),
+        None => windows.into_iter().next(),
+    }
+}
+
+/// Where the one control matching `anchor` is in the window a preview step expects.
+/// `None` when that window, or exactly one such control, is not on screen now;
+/// `Some(None)` when the control is there but its place cannot be read.
+fn target_now(
+    desktop: &mut dyn ReplayDesktop,
+    window: Option<&WindowMatch<String>>,
+    anchor: &Anchor,
+) -> Option<Option<Bounds>> {
+    let open = window_now(desktop, window)?;
+    let mut scope = desktop.attach(&open)?;
+    let snapshot = scope.snapshot();
+    let mut targets = matching(anchor, &snapshot);
+    match (targets.next(), targets.next()) {
+        (Some(target), None) => Some(scope.bounds(target.reference)),
+        _ => None,
+    }
+}
+
 struct LoopHost<'a> {
     desktop: &'a mut dyn ReplayDesktop,
     ui: &'a mut dyn ReplayUi,
@@ -628,6 +786,8 @@ struct LoopHost<'a> {
     step: usize,
     /// Whether that step has written an action line.
     logged: bool,
+    /// How many steps the person skipped.
+    skipped: usize,
 }
 
 impl LoopHost<'_> {
@@ -636,6 +796,20 @@ impl LoopHost<'_> {
             Err(STOPPED.into())
         } else {
             Ok(())
+        }
+    }
+
+    /// Show a window action before it runs; `Err` when the person skipped or stopped it.
+    fn shown(&mut self, text: &str) -> Result<(), String> {
+        match self.ui.announce_action(text) {
+            Proceed::Act => Ok(()),
+            Proceed::Skip => {
+                self.skipped += 1;
+                self.logged = true;
+                self.ui.record(ReplayEvent::Skipped { step: self.step });
+                Err(SKIPPED.into())
+            }
+            Proceed::Stop => Err(STOPPED.into()),
         }
     }
 
@@ -737,6 +911,10 @@ impl ReplayHost for LoopHost<'_> {
         match report.outcome {
             StepOutcome::Completed(verification) => Ok(verification),
             StepOutcome::Stopped => Err(STOPPED.into()),
+            StepOutcome::Skipped => {
+                self.skipped += 1;
+                Err(SKIPPED.into())
+            }
             StepOutcome::NeedsConfirmation(_) if self.ui.stopped() => Err(STOPPED.into()),
             StepOutcome::NeedsConfirmation(_) => Err(NOT_APPROVED.into()),
             StepOutcome::Blocked => Err(NO_ADMIN.into()),
@@ -753,9 +931,7 @@ impl ReplayHost for LoopHost<'_> {
         self.check_stop()?;
         let action = match operation {
             DesktopOperation::Open(app) => {
-                if !self.ui.announce_action(&format!("Opening {}", app.label())) {
-                    return Err(STOPPED.into());
-                }
+                self.shown(&format!("Opening {}", app.label()))?;
                 DesktopAction::Open {
                     app: match app {
                         AppRef::Name(name) => AppSpec::Name(name.clone()),
@@ -766,12 +942,7 @@ impl ReplayHost for LoopHost<'_> {
             }
             DesktopOperation::SwitchTo(view) => {
                 let target = self.find_window(view)?;
-                if !self
-                    .ui
-                    .announce_action(&format!("Switching to {}", window_name(view)))
-                {
-                    return Err(STOPPED.into());
-                }
+                self.shown(&format!("Switching to {}", window_name(view)))?;
                 DesktopAction::SwitchTo(WindowSelector::Window(target))
             }
             DesktopOperation::Press { window, chord } => {
@@ -779,9 +950,7 @@ impl ReplayHost for LoopHost<'_> {
                     format!("\"{chord}\" is not a key Howl can press ({error})")
                 })?;
                 let target = self.find_window(window)?;
-                if !self.ui.announce_action(&format!("Pressing {chord}")) {
-                    return Err(STOPPED.into());
-                }
+                self.shown(&format!("Pressing {chord}"))?;
                 DesktopAction::Press {
                     target: WindowSelector::Window(target),
                     chord: parsed,
@@ -904,8 +1073,14 @@ impl Operator for ReplayOperator<'_> {
         }
     }
 
-    fn about_to_act(&mut self, planned: &Planned<'_>) -> bool {
-        !self.ui.stopped() && self.ui.outline(planned) && !self.ui.stopped()
+    fn about_to_act(&mut self, planned: &Planned<'_>) -> Proceed {
+        if self.ui.stopped() {
+            return Proceed::Stop;
+        }
+        match self.ui.outline(planned) {
+            Proceed::Act if self.ui.stopped() => Proceed::Stop,
+            shown => shown,
+        }
     }
 }
 

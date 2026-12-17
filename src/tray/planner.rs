@@ -17,7 +17,8 @@ use howlpc::{
     brain::models::{ModelFailure, ModelSettings},
     commands::guide,
     core::contract::{
-        InstructionLoop, Operator, Planned, Report, Resolved, Scope, Settings, Step, StepOutcome,
+        InstructionLoop, Operator, Planned, Proceed, Report, Resolved, Scope, Settings, Step,
+        StepOutcome,
     },
     llm::{LocalModelError, LocalSettings, LocalSettingsFile, ModelSpec},
     planner::{
@@ -44,6 +45,8 @@ use std::{
 pub const NEEDS_MODEL: &str = "A multi-step task needs a model. Switch on a cloud model in model settings, or turn on the local model, then try again.";
 const NOT_DOWNLOADED: &str = "A multi-step task needs a model. The local model is on but not downloaded yet: download it in model settings, or switch on a cloud model.";
 const STOPPED_BY_USER: &str = "the user stopped the task";
+/// Why a step the user chose Skip for, when it was shown in preview, did not run.
+const SKIPPED_BY_USER: &str = "the user chose Skip in preview, so this step did not run";
 /// Shown when the cloud model a task uses was switched off while the task ran.
 const MODEL_OFF: &str =
     "The cloud model was switched off, so the task stopped. Nothing more was sent.";
@@ -499,15 +502,18 @@ impl State<'_, '_> {
         table
     }
 
-    /// Show a window-level action for the outline's second; `false` when stopped.
-    fn show(&mut self, text: String) -> bool {
+    /// Show a window-level action for the outline's second, or until the user picks Go
+    /// or Skip in preview.
+    fn show(&mut self, text: String) -> Proceed {
         let text = format!("{}: {text}", self.progress);
-        !self.stopped()
-            && self.people.presenter.about_to_act(&Preview {
-                text,
-                bounds: None,
-                approved: false,
-            })
+        if self.stopped() {
+            return Proceed::Stop;
+        }
+        self.people.presenter.about_to_act(&Preview {
+            text,
+            bounds: None,
+            approved: false,
+        })
     }
 
     fn execute(&mut self, action: &Action, table: &Table) -> Execution {
@@ -547,11 +553,16 @@ impl State<'_, '_> {
     /// action ended once it was shown, for the activity log; `None` when it was refused
     /// before then.
     fn run_on_desk(&mut self, op: &Op) -> (Execution, Option<StepOutcome>) {
-        let stopped = || {
-            (
+        let held_back = |shown| match shown {
+            Proceed::Skip => Some((
+                Execution::Failed(SKIPPED_BY_USER.into()),
+                Some(StepOutcome::Skipped),
+            )),
+            Proceed::Stop => Some((
                 Execution::Failed(STOPPED_BY_USER.into()),
                 Some(StepOutcome::Stopped),
-            )
+            )),
+            Proceed::Act => None,
         };
         let seen = |seen: bool| {
             StepOutcome::Completed(if seen {
@@ -568,8 +579,9 @@ impl State<'_, '_> {
         };
         match op {
             Op::Open { app } => {
-                if !self.show(format!("Opening \"{}\"", shell::brief(app, 28))) {
-                    return stopped();
+                let shown = self.show(format!("Opening \"{}\"", shell::brief(app, 28)));
+                if let Some(held_back) = held_back(shown) {
+                    return held_back;
                 }
                 match self.desk.open(app) {
                     Ok(opened) => {
@@ -596,8 +608,8 @@ impl State<'_, '_> {
                     self.halt = Some(Halt::Password);
                     return (Execution::Failed(secret_field::PASSWORD_REFUSAL.into()), None);
                 }
-                if !self.show(format!("Pressing {keys}")) {
-                    return stopped();
+                if let Some(held_back) = held_back(self.show(format!("Pressing {keys}"))) {
+                    return held_back;
                 }
                 match self.desk.press(&chord) {
                     Ok(changed) => {
@@ -756,6 +768,7 @@ impl State<'_, '_> {
                 Execution::Failed("Howl never runs administrator actions".into())
             }
             StepOutcome::Stopped => Execution::Failed(STOPPED_BY_USER.into()),
+            StepOutcome::Skipped => Execution::Failed(SKIPPED_BY_USER.into()),
             StepOutcome::ActionFailed(error) => {
                 Execution::Failed(format!("the action on \"{name}\" failed ({error:?})"))
             }
@@ -826,9 +839,9 @@ impl Operator for TaskOperator<'_, '_> {
         answer == Some(Answer::Approved)
     }
 
-    fn about_to_act(&mut self, planned: &Planned<'_>) -> bool {
+    fn about_to_act(&mut self, planned: &Planned<'_>) -> Proceed {
         if (self.people.stopped)() {
-            return false;
+            return Proceed::Stop;
         }
         self.people.presenter.about_to_act(&Preview {
             text: format!(
@@ -1014,8 +1027,8 @@ pub fn task(instruction: &str) -> PlanTask {
 }
 
 /// Whether the planner takes over after the fixed grammar ran `text`: only when the
-/// grammar found nothing to do, nothing ran, no reply was pending and the user did not
-/// stop. A guide question ("where is X") never goes to the planner, even when the
+/// grammar found nothing to do, nothing ran or was skipped, no reply was pending and the
+/// user did not stop. A guide question ("where is X") never goes to the planner, even when the
 /// guide found nothing: guide mode reads the window and never acts on it.
 pub fn takes_over(
     text: &str,
@@ -1025,6 +1038,7 @@ pub fn takes_over(
 ) -> bool {
     grammar.outcome == StepOutcome::Unmatched
         && !grammar.executed_any
+        && !grammar.skipped_any
         && pending.is_none()
         && !stopped
         && guide::parse(text).is_none()
@@ -1095,15 +1109,16 @@ pub fn unread_window() -> StepResult {
         clarification: None,
         confirmation: None,
         executed_any: false,
+        skipped_any: false,
         bounds: None,
         dialog: None,
     }
 }
 
-/// Run a new instruction in the grammar. When it finds nothing to do and nothing ran,
-/// the window's tree may not have been ready, as a browser builds its tree lazily on
-/// the first query: after `wait`, the instruction is routed again on the tree as it is
-/// now and runs once more only if it is still the grammar's. Otherwise it returns the
+/// Run a new instruction in the grammar. When it finds nothing to do and nothing ran or
+/// was skipped, the window's tree may not have been ready, as a browser builds its tree
+/// lazily on the first query: after `wait`, the instruction is routed again on the tree
+/// as it is now and runs once more only if it is still the grammar's. Otherwise it returns the
 /// first miss for the planner to take over, or [`unread_window`].
 pub fn run_in_grammar(
     scope: &mut dyn Scope,
@@ -1120,7 +1135,7 @@ pub fn run_in_grammar(
         )
     };
     let result = run(scope);
-    if result.outcome != StepOutcome::Unmatched || result.executed_any {
+    if result.outcome != StepOutcome::Unmatched || result.executed_any || result.skipped_any {
         return result;
     }
     wait();
@@ -1361,6 +1376,7 @@ fn ended(
             clarification: None,
             confirmation: None,
             executed_any,
+            skipped_any: false,
             bounds: None,
             dialog: None,
         },
@@ -1756,13 +1772,13 @@ mod tests {
             false
         }
 
-        fn about_to_act(&mut self, preview: &Preview) -> bool {
+        fn about_to_act(&mut self, preview: &Preview) -> Proceed {
             if let Some(focus) = &self.focus {
                 focus.set(true);
             }
             self.previews.push(preview.text.clone());
             self.shown.set(self.shown.get() + 1);
-            self.shown.get() < self.stop_after
+            (self.shown.get() < self.stop_after).into()
         }
 
         fn step_done(&mut self, clause: &str, report: &Report, typed: &Typed) {
@@ -2185,6 +2201,93 @@ mod tests {
         assert_eq!(model.prompts.len(), 1, "no further model reply");
         assert_eq!(ended.result.outcome, StepOutcome::Stopped);
         assert_eq!(ended.result.message, "Stopped. 0 steps done.");
+    }
+
+    #[test]
+    fn in_preview_a_planner_step_runs_only_after_go_and_a_skip_reaches_the_model() {
+        use crate::{
+            activity_log::ActivityLog,
+            safety_controls::{GuardedPresenter, TaskControls},
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let mut rig = Rig::new();
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Name is Asha"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":1,"text":"Asha"}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"Email is set"}"#,
+                r#"{"act":2,"step":1,"do":"type","control":2,"text":"a@example.com"}"#,
+                r#"{"done":"Done."}"#,
+            ],
+        ]);
+        let controls = Arc::new(TaskControls::new(ActivityLog::new(None)));
+        let finished = Arc::new(AtomicBool::new(false));
+        let user = {
+            let (controls, finished) = (controls.clone(), finished.clone());
+            std::thread::spawn(move || {
+                let mut picks = [false, true].into_iter();
+                while !finished.load(Ordering::SeqCst) {
+                    if controls.step.is_waiting()
+                        && let Some(go) = picks.next()
+                    {
+                        assert!(controls.step.answer(go));
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            })
+        };
+        let dispatched_when_waiting = RefCell::new(Vec::new());
+        let show = |_: Preview| {
+            if controls.step.is_waiting() {
+                dispatched_when_waiting
+                    .borrow_mut()
+                    .push(rig.log.borrow().clone());
+            }
+        };
+        let mut presenter = GuardedPresenter {
+            show: &show,
+            stopped: &|| false,
+            controls: &controls,
+            dwell: Duration::from_millis(5),
+            poll: Duration::from_millis(2),
+            preview: Some(Duration::from_secs(5)),
+        };
+        let ended = run(
+            &mut task("fill the form"),
+            &mut model,
+            &mut rig.desk,
+            People {
+                presenter: &mut presenter,
+                ask: &mut |_| Some(Answer::Approved),
+                log: &|_| {},
+                stopped: &|| false,
+                model_on: &|| true,
+            },
+            &SystemClock::default(),
+            Duration::from_millis(50),
+        );
+        finished.store(true, Ordering::SeqCst);
+        user.join().unwrap();
+        assert_eq!(
+            *dispatched_when_waiting.borrow(),
+            [Vec::<String>::new(), Vec::new()],
+            "each step waited with nothing dispatched"
+        );
+        assert_eq!(rig.actions(), ["type \"a@example.com\" into Email"]);
+        assert!(
+            model.prompts[1].user.contains(SKIPPED_BY_USER),
+            "the model is told the step was skipped"
+        );
+        assert_eq!(model.prompts.len(), 2);
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
     }
 
     /// Switches the cloud model off in `file` while its first reply streams, as the user
@@ -4235,6 +4338,7 @@ mod tray {
                     clarification: None,
                     confirmation: None,
                     executed_any: false,
+                    skipped_any: false,
                     bounds: None,
                     dialog: None,
                 });

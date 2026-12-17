@@ -2,7 +2,8 @@
 //! "run <name>", "forget <name>", and the tray menu's Saved tasks list. Saved tasks live
 //! per user in %LOCALAPPDATA%\HowlPC\skills.txt. Replay runs each step through the
 //! shared instruction loop with the one-second outline and the double-Esc stop, and a
-//! risky step asks every time; no approval is ever stored.
+//! risky step asks every time; no approval is ever stored. In preview, a replay first
+//! shows every step in turn with nothing run, then each step waits for Go, Skip or Stop.
 
 use crate::{
     activity_log::{ActivityLog, Entry, Typed},
@@ -16,7 +17,7 @@ use howlpc::{
         desktop::{DesktopAction, DesktopError, DesktopExecutor, DesktopReport, WindowInfo},
     },
     app::driver::window::WindowScope,
-    core::contract::{Planned, Report, Scope, StepOutcome},
+    core::contract::{Planned, Proceed, Report, Scope, StepOutcome},
     overlay::contract::WolfState,
     safety::{FixedPolicy, secret_field::touches_value, windows::is_password_field},
     skills::{
@@ -28,9 +29,15 @@ use howlpc::{
         },
         task::WindowView,
     },
+    uia::contract::Bounds,
     verification::contract::Verification,
 };
-use std::{env, fs, path::PathBuf, time::Instant};
+use std::{
+    env, fs,
+    path::PathBuf,
+    thread,
+    time::{Duration, Instant},
+};
 use windows::{
     Win32::{
         Foundation::HWND,
@@ -48,6 +55,10 @@ use windows::{
     },
     core::{PCWSTR, w},
 };
+
+/// How long a preview shows each step of a saved task before the next.
+const STEP_SHOWN: Duration = Duration::from_secs(2);
+const STOP_POLL: Duration = Duration::from_millis(15);
 
 /// The first menu id of the Saved tasks submenu: each task takes two ids, Run and Delete.
 pub(super) const MENU_FIRST: usize = 0x4000;
@@ -164,12 +175,14 @@ pub(super) fn finished(reply: SkillReply) -> Finished {
         wolf: Some(reply.wolf),
         question: false,
         executed_any: false,
+        preview: false,
     }
 }
 
 /// Run `text` as a saved-task command when it is one. Runs on the worker thread.
 pub(super) fn handle(
     text: &str,
+    preview: bool,
     journal: &mut Journal,
     presenter: &mut dyn Presenter,
     log: &ActivityLog,
@@ -202,7 +215,7 @@ pub(super) fn handle(
         },
         SkillCommand::Replay(name) => {
             return Some(replay(
-                &store, &name, journal, presenter, log, post, stopped,
+                &store, &name, preview, journal, presenter, log, post, stopped,
             ));
         }
     }))
@@ -211,6 +224,7 @@ pub(super) fn handle(
 /// Replay the saved task chosen in the tray menu. Runs on the worker thread.
 pub(super) fn replay_by_name(
     name: &str,
+    preview: bool,
     journal: &mut Journal,
     presenter: &mut dyn Presenter,
     log: &ActivityLog,
@@ -218,7 +232,9 @@ pub(super) fn replay_by_name(
     stopped: &dyn Fn() -> bool,
 ) -> Finished {
     match open_store() {
-        Ok(store) => replay(&store, name, journal, presenter, log, post, stopped),
+        Ok(store) => replay(
+            &store, name, preview, journal, presenter, log, post, stopped,
+        ),
         Err(message) => finished(SkillReply {
             message,
             wolf: WolfState::Error,
@@ -227,10 +243,13 @@ pub(super) fn replay_by_name(
     }
 }
 
-/// Replay one saved task by name. Runs on the worker thread.
+/// Replay one saved task by name, after showing every step first when `preview` is
+/// set. Runs on the worker thread.
+#[allow(clippy::too_many_arguments)]
 fn replay(
     store: &dyn TaskStore,
     name: &str,
+    preview: bool,
     journal: &mut Journal,
     presenter: &mut dyn Presenter,
     log: &ActivityLog,
@@ -254,6 +273,12 @@ fn replay(
         stopped,
         typed: Typed::default(),
     };
+    if preview {
+        let previewed = session::preview(&task, &mut desktop, &mut ui);
+        if previewed.ended {
+            return finished(previewed.reply);
+        }
+    }
     let result = session::replay(&task, &mut desktop, &mut ui, &FixedPolicy, REPLAY_TIMEOUT);
     finished(result.reply)
 }
@@ -299,7 +324,7 @@ impl ReplayUi for TrayReplay<'_> {
         (self.post)(UpdateKind::Wolf(WolfState::Working, text.to_owned()));
     }
 
-    fn outline(&mut self, planned: &Planned<'_>) -> bool {
+    fn outline(&mut self, planned: &Planned<'_>) -> Proceed {
         self.presenter.about_to_act(&Preview {
             text: intent(&brief(&planned.target.name, NAME_LIMIT), planned.operation),
             bounds: planned.bounds,
@@ -307,12 +332,28 @@ impl ReplayUi for TrayReplay<'_> {
         })
     }
 
-    fn announce_action(&mut self, text: &str) -> bool {
+    fn announce_action(&mut self, text: &str) -> Proceed {
         self.presenter.about_to_act(&Preview {
             text: text.to_owned(),
             bounds: None,
             approved: false,
         })
+    }
+
+    fn show_step(&mut self, text: &str, bounds: Option<Bounds>) -> bool {
+        (self.post)(UpdateKind::Preview(Preview {
+            text: text.to_owned(),
+            bounds,
+            approved: false,
+        }));
+        let shown = Instant::now();
+        while shown.elapsed() < STEP_SHOWN {
+            if (self.stopped)() {
+                return false;
+            }
+            thread::sleep(STOP_POLL);
+        }
+        !(self.stopped)()
     }
 
     fn ask(&mut self, request: &Confirmation) -> bool {
@@ -355,7 +396,7 @@ impl Presenter for Recorder<'_> {
         self.inner.paused()
     }
 
-    fn about_to_act(&mut self, preview: &Preview) -> bool {
+    fn about_to_act(&mut self, preview: &Preview) -> Proceed {
         self.window = NativeDesktop::new()
             .windows()
             .ok()
@@ -543,9 +584,9 @@ mod tests {
     }
 
     impl Presenter for Controls {
-        fn about_to_act(&mut self, _preview: &Preview) -> bool {
+        fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
             self.outlines.set(self.outlines.get() + 1);
-            true
+            Proceed::Act
         }
 
         fn stopped(&self) -> bool {

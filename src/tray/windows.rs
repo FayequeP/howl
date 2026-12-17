@@ -113,6 +113,7 @@ const RUN: usize = 110;
 const STOP: usize = 111;
 const ACTIVITY_LOG: usize = 112;
 const CLEAR_LOG: usize = 113;
+const PREVIEW_FIRST: usize = 114;
 const WIZ_PRIMARY: usize = 201;
 const WIZ_SECONDARY: usize = 202;
 const WIZ_SETTINGS: usize = 203;
@@ -295,6 +296,11 @@ struct App {
     wolf: Option<WolfState>,
     /// The saved task names in the tray menu that is open.
     menu_tasks: Vec<String>,
+    /// "Preview first" in the tray menu: every request runs in preview, each step
+    /// waiting for Go, Skip or Stop.
+    preview_first: bool,
+    /// The last request ran in preview, so its approval or answer runs in preview too.
+    last_preview: bool,
     _fonts: Fonts,
 }
 
@@ -576,6 +582,8 @@ impl App {
                 controls,
                 wolf: None,
                 menu_tasks: Vec::new(),
+                preview_first: false,
+                last_preview: false,
                 _fonts: fonts,
                 first_run_marker,
                 voice_root,
@@ -715,6 +723,8 @@ impl App {
             .as_ref()
             .and_then(|target| self.pending_for(target.hwnd));
         let answer = planner_answer(self.task_question.take(), target.as_ref());
+        let follows_up = pending.is_some() || answer || matches!(job, Job::Approved(_));
+        let preview = self.preview_first || (self.last_preview && follows_up);
         let timer = unsafe { SetTimer(Some(self.command), VOICE_TIMER, 15, None) } != 0;
         timer
             && self.voice.as_ref().is_some_and(|worker| {
@@ -723,6 +733,7 @@ impl App {
                     target,
                     pending,
                     answer,
+                    preview,
                     job,
                 })
             })
@@ -905,7 +916,8 @@ impl App {
                 }
                 UpdateKind::Preview(preview) => {
                     if self.voice_status == Status::Working {
-                        self.wolf = None;
+                        // A step shown in preview waits for the user's answer.
+                        self.wolf = self.controls.step.is_waiting().then_some(WolfState::Asking);
                         unsafe { set_text(self.result, &preview.text) };
                         self.voice_hint_detail = Some(preview.text);
                         self.hint_target = preview.bounds.map(target_rect);
@@ -947,6 +959,7 @@ impl App {
         if !self.voice_status.update(Event::Finished(finished.outcome)) {
             return;
         }
+        self.last_preview = finished.preview;
         self.ended_wolf = finished
             .wolf
             .unwrap_or_else(|| wolf::finished(finished.outcome));
@@ -1336,6 +1349,12 @@ impl App {
                 AppendMenuW(menu, MF_STRING, TALK, w!("Push to talk"))?;
                 AppendMenuW(menu, MF_STRING, SETUP, w!("Setup guide && voice..."))?;
                 AppendMenuW(menu, MF_STRING, SETTINGS, w!("Models..."))?;
+                let preview_state = if self.preview_first {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING
+                };
+                AppendMenuW(menu, preview_state, PREVIEW_FIRST, w!("Preview first"))?;
                 AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
                 let stop_state = if self.voice_status.is_active() {
                     MF_STRING
@@ -1384,6 +1403,7 @@ impl App {
                 RUN => self.submit_typed(),
                 STOP => self.stop_command(),
                 ACTIVITY_LOG => self.open_activity_log(),
+                PREVIEW_FIRST => self.preview_first = !self.preview_first,
                 CLEAR_LOG => self.clear_activity_log(),
                 OPEN => self.open_command(),
                 SETTINGS => self.open_settings(),
@@ -2382,6 +2402,7 @@ mod tests {
             title: "Clean up".into(),
         };
         let question = PendingClarification {
+            earlier: Default::default(),
             original_command: "click Delete".into(),
             spoken: false,
             remaining: String::new(),

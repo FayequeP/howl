@@ -14,7 +14,8 @@ use howlpc::{
         speech::{SpeechResolver, next_clause},
     },
     core::contract::{
-        InstructionLoop, Operator, Planned, Report, Resolved, Scope, Settings, Step, StepOutcome,
+        InstructionLoop, Operator, Planned, Proceed, Report, Resolved, Scope, Settings, Step,
+        StepOutcome,
     },
     safety::{
         FixedPolicy,
@@ -35,6 +36,8 @@ pub struct PendingClarification {
     pub guide: Option<Box<GuideFollowUp>>,
     /// The text the command typed before the question, kept out of the log.
     pub typed: Typed,
+    /// What the instruction's clauses before the question did.
+    pub earlier: Progress,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,6 +54,8 @@ pub struct ConfirmationDetail {
     pub gesture: Option<GestureApproval>,
     /// The text the command typed before and in this step, kept out of the log.
     pub typed: Typed,
+    /// What the instruction's clauses before the question did.
+    pub earlier: Progress,
 }
 
 /// What a gesture's approval covers. The approved run resolves the words again and
@@ -80,6 +85,9 @@ pub struct StepResult {
     pub clarification: Option<PendingClarification>,
     pub confirmation: Option<ConfirmationDetail>,
     pub executed_any: bool,
+    /// The user skipped a step of this instruction in preview. A skip is kept: the
+    /// instruction is not run again, nor handed to the planner.
+    pub skipped_any: bool,
     /// Where the control this result is about is on screen, when it is still visible.
     pub bounds: Option<Bounds>,
     /// The title of a dialog an action opened, which the instruction followed.
@@ -94,9 +102,53 @@ impl StepResult {
             clarification: None,
             confirmation: None,
             executed_any: false,
+            skipped_any: false,
             bounds: None,
             dialog: None,
         }
+    }
+}
+
+/// Ends a skipped step's result when nothing of the instruction ran.
+const NOTHING_RUN: &str = " Nothing was run.";
+
+/// What the earlier clauses of an instruction did: how many ran, and whether any was
+/// skipped. A question to the user carries it, so the answered run goes on from it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    ran: usize,
+    skipped: bool,
+}
+
+impl Progress {
+    fn after(self, result: &StepResult) -> Self {
+        let ran = result.executed_any || matches!(result.outcome, StepOutcome::Completed(_));
+        Self {
+            ran: self.ran + usize::from(ran),
+            skipped: self.skipped || result.skipped_any,
+        }
+    }
+
+    /// `last` as the whole instruction's result, so it says what ran and what was
+    /// skipped across all of its clauses, and a question in it carries them on.
+    fn finish(self, mut last: StepResult) -> StepResult {
+        if self.ran > 0
+            && let Some(head) = last.message.strip_suffix(NOTHING_RUN)
+        {
+            last.message = match self.ran {
+                1 => format!("{head} 1 earlier step ran."),
+                ran => format!("{head} {ran} earlier steps ran."),
+            };
+        }
+        last.executed_any |= self.ran > 0;
+        last.skipped_any |= self.skipped;
+        if let Some(confirmation) = last.confirmation.as_mut() {
+            confirmation.earlier = self;
+        }
+        if let Some(clarification) = last.clarification.as_mut() {
+            clarification.earlier = self;
+        }
+        last
     }
 }
 
@@ -110,8 +162,9 @@ pub struct Preview {
 }
 
 pub trait Presenter {
-    /// Show the action that is about to run. Return `false` to stop before it does.
-    fn about_to_act(&mut self, preview: &Preview) -> bool;
+    /// Show the action that is about to run. Anything but `Act` keeps it from running:
+    /// `Skip` goes on with the next step, `Stop` ends the instruction.
+    fn about_to_act(&mut self, preview: &Preview) -> Proceed;
 
     /// A step of the instruction ended, run or not. `clause` is the words it came from,
     /// and `typed` the text the instruction typed before it.
@@ -148,8 +201,8 @@ impl Presenter for NoPresenter {
         false
     }
 
-    fn about_to_act(&mut self, _preview: &Preview) -> bool {
-        true
+    fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
+        Proceed::Act
     }
 }
 
@@ -246,6 +299,7 @@ pub fn execute_command_in_window(
                         &typed,
                         &pending.remaining,
                         Some(PendingClarification {
+                            earlier: Progress::default(),
                             original_command: pending.original_command.clone(),
                             spoken: true,
                             remaining: String::new(),
@@ -269,9 +323,7 @@ pub fn execute_command_in_window(
                     "No matching control found in the active window.",
                 ),
             };
-            if result.outcome == StepOutcome::Completed(Verification::Verified)
-                && !pending.remaining.trim().is_empty()
-            {
+            if goes_on(result.outcome) && !pending.remaining.trim().is_empty() {
                 let mut rest = execute_spoken(
                     scope,
                     presenter,
@@ -280,15 +332,15 @@ pub fn execute_command_in_window(
                     typed,
                     window_title,
                     timeout,
+                    pending.earlier.after(&result),
                 );
-                rest.executed_any = true;
                 rest.dialog = rest.dialog.or(result.dialog);
                 return rest;
             }
             if matches!(result.outcome, StepOutcome::Completed(_)) {
                 result.executed_any = true;
             }
-            return result;
+            return pending.earlier.finish(result);
         }
     }
 
@@ -300,6 +352,7 @@ pub fn execute_command_in_window(
         typed_before(approved),
         window_title,
         timeout,
+        Progress::default(),
     )
 }
 
@@ -439,6 +492,7 @@ fn open_guided_menu(
     );
     let shown_item = brief(&item, NAME_LIMIT);
     let follow_up = PendingClarification {
+        earlier: Progress::default(),
         original_command: OPEN_IT.into(),
         spoken,
         remaining: String::new(),
@@ -479,6 +533,7 @@ pub fn execute_approved_in_window(
     let mut typed = typed_before(Some(confirmed));
     let mut step = if let Some(pending) = &confirmed.clarification {
         let single_pending = PendingClarification {
+            earlier: Progress::default(),
             original_command: pending.original_command.clone(),
             spoken: pending.spoken,
             remaining: String::new(),
@@ -510,9 +565,7 @@ pub fn execute_approved_in_window(
             timeout,
         )
     };
-    if step.outcome == StepOutcome::Completed(Verification::Verified)
-        && !confirmed.remaining.trim().is_empty()
-    {
+    if goes_on(step.outcome) && !confirmed.remaining.trim().is_empty() {
         let mut rest = execute_spoken(
             scope,
             presenter,
@@ -521,15 +574,15 @@ pub fn execute_approved_in_window(
             typed,
             window_title,
             timeout,
+            confirmed.earlier.after(&step),
         );
-        rest.executed_any = true;
         rest.dialog = rest.dialog.or(step.dialog);
         return rest;
     }
     if matches!(step.outcome, StepOutcome::Completed(_)) {
         step.executed_any = true;
     }
-    step
+    confirmed.earlier.finish(step)
 }
 
 /// The speech resolver for the scope's current window: a dialog the last action opened
@@ -545,7 +598,18 @@ fn resolver(title: Option<&str>) -> SpeechResolver<'_> {
     }
 }
 
-/// `typed` is the text the instruction typed before `transcript`.
+/// Whether an instruction goes on with its next clause after a step ended this way: the
+/// step's change was seen, or the user skipped it.
+fn goes_on(outcome: StepOutcome) -> bool {
+    matches!(
+        outcome,
+        StepOutcome::Completed(Verification::Verified) | StepOutcome::Skipped
+    )
+}
+
+/// Run each clause of `transcript` in turn, after earlier clauses that did `progress`
+/// and typed `typed`.
+#[allow(clippy::too_many_arguments)]
 fn execute_spoken(
     scope: &mut dyn Scope,
     presenter: &mut dyn Presenter,
@@ -554,9 +618,9 @@ fn execute_spoken(
     mut typed: Typed,
     window_title: Option<&str>,
     timeout: Duration,
+    mut progress: Progress,
 ) -> StepResult {
     let mut remaining = transcript.trim();
-    let mut executed_any = false;
     let mut dialog = None;
     let mut last = StepResult::simple(StepOutcome::Unmatched, "No speech captured.");
     while !remaining.is_empty() {
@@ -575,18 +639,17 @@ fn execute_spoken(
             &mut typed,
             timeout,
         );
-        if last.executed_any || matches!(last.outcome, StepOutcome::Completed(_)) {
-            executed_any = true;
-        }
-        last.executed_any = executed_any;
         dialog = last.dialog.take().or(dialog);
-        if last.outcome != StepOutcome::Completed(Verification::Verified) {
+        if !goes_on(last.outcome) {
             break;
         }
         remaining = tail;
+        if !remaining.is_empty() {
+            progress = progress.after(&last);
+        }
     }
     last.dialog = dialog;
-    last
+    progress.finish(last)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -631,6 +694,7 @@ fn execute_clause(
                 .unwrap_or_else(|| "More than one target matched. Be more specific.".into());
             StepResult {
                 clarification: Some(PendingClarification {
+                    earlier: Progress::default(),
                     original_command: clause.to_string(),
                     spoken: true,
                     remaining: tail.trim().to_string(),
@@ -784,6 +848,15 @@ fn no_menu_item(report: &Report, gesture: &Gesture) -> StepResult {
     }
 }
 
+/// The name of the control `target` refers to in `snapshot`, or an empty name.
+fn control_name(snapshot: &Snapshot, target: ElementRef) -> String {
+    snapshot
+        .elements
+        .iter()
+        .find(|element| element.reference == target)
+        .map_or_else(String::new, |element| element.name.clone())
+}
+
 /// A gesture's result: its question names the gesture and carries every approval so
 /// far, so the approved run can complete a gesture with two risky controls.
 fn gesture_result(
@@ -844,7 +917,7 @@ impl Operator for TrayOperator<'_> {
         }
     }
 
-    fn about_to_act(&mut self, planned: &Planned<'_>) -> bool {
+    fn about_to_act(&mut self, planned: &Planned<'_>) -> Proceed {
         self.presenter.about_to_act(&Preview {
             text: match planned.gesture {
                 Some(gesture) => gesture.doing(&brief(&planned.target.name, NAME_LIMIT)),
@@ -944,6 +1017,14 @@ fn action_result(
             None => format!("Confirm \"{shown_name}\" to run."),
         },
         StepOutcome::Stopped => format!("Stopped before acting on \"{shown_name}\"."),
+        StepOutcome::Skipped => match &report.gesture {
+            Some(Gesture::Choose { menu, item }) if report.menu_opened => format!(
+                "Opened \"{}\", then skipped \"{}\". Nothing was chosen.",
+                brief(&control_name(&report.before, menu.target()), NAME_LIMIT),
+                brief(item, NAME_LIMIT)
+            ),
+            _ => format!("Skipped \"{shown_name}\".{NOTHING_RUN}"),
+        },
         StepOutcome::Shown => format!("Here is \"{shown_name}\"."),
         StepOutcome::ActionFailed(_) => format!("Could not act on \"{shown_name}\"."),
         StepOutcome::Completed(Verification::Verified) => match &report.gesture {
@@ -959,6 +1040,7 @@ fn action_result(
     };
     let confirmation = match report.outcome {
         StepOutcome::NeedsConfirmation(impact) => Some(ConfirmationDetail {
+            earlier: Progress::default(),
             impact,
             target: target.name,
             role: target.role,
@@ -976,7 +1058,8 @@ fn action_result(
         message,
         clarification: None,
         confirmation,
-        executed_any: matches!(report.outcome, StepOutcome::Completed(_)),
+        executed_any: matches!(report.outcome, StepOutcome::Completed(_)) || report.menu_opened,
+        skipped_any: report.outcome == StepOutcome::Skipped,
         bounds: report.bounds,
         dialog: report.dialog,
     }
@@ -1004,6 +1087,7 @@ fn guide_report(result: &StepResult, pointed: Option<Element>) -> Report {
         approved: false,
         suggested: false,
         dialog: None,
+        menu_opened: false,
     }
 }
 
@@ -1152,11 +1236,11 @@ mod tests {
             false
         }
 
-        fn about_to_act(&mut self, preview: &Preview) -> bool {
+        fn about_to_act(&mut self, preview: &Preview) -> Proceed {
             self.log.borrow_mut().push(Seen::Preview(preview.clone()));
             let go = self.allow > 0;
             self.allow = self.allow.saturating_sub(1);
-            go
+            go.into()
         }
     }
 
@@ -1334,9 +1418,9 @@ mod tests {
         }
         struct LoadsDraft(Shared);
         impl Presenter for LoadsDraft {
-            fn about_to_act(&mut self, _preview: &Preview) -> bool {
+            fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
                 *self.0.borrow_mut() = "Draft the app restored".into();
-                true
+                Proceed::Act
             }
             fn stopped(&self) -> bool {
                 false
@@ -1471,8 +1555,8 @@ mod tests {
             false
         }
 
-        fn about_to_act(&mut self, _preview: &Preview) -> bool {
-            true
+        fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
+            Proceed::Act
         }
 
         fn reported(&mut self, _scope: &mut dyn Scope, report: &Report) {
