@@ -2539,6 +2539,129 @@ mod tray_skills {
     }
 
     #[test]
+    fn a_name_the_resolvers_read_as_an_instruction_is_refused_and_says_why() {
+        let mut desk = desk(&[]);
+        let mut store = FileSkills::open(temp_file("tray-resolver-names")).unwrap();
+        let mut save_as = |name: &str| {
+            let mut journal = Journal::default();
+            run_instructions(&mut desk, &mut journal, &[("Save", Operation::Invoke)]);
+            save(&mut store, &mut journal, name)
+        };
+        for name in [
+            "please click Save",
+            "can you click Save",
+            "hey Howl, press Save",
+            "invoke Save",
+            "input hello into Notes",
+            "where is Save",
+            "point to Save",
+            "where can I find Save",
+            "right-click Notes",
+            "double-click Notes",
+            "drag Notes to Save",
+            "start Notepad",
+            "launch Notepad",
+            "google weather",
+            "look up weather",
+            "saved tasks",
+            "please click +",
+            "right-click +",
+            "drag \"+\" to Save",
+            "drag '+' to Save",
+        ] {
+            let reply = save_as(name);
+            assert!(!reply.done, "{name}: {}", reply.message);
+            assert_eq!(
+                reply.message,
+                format!(
+                    "Nothing saved: use two or more words that are not an instruction, as \"{name}\" is one."
+                )
+            );
+        }
+        for name in ["morning report", "weekly expenses"] {
+            let reply = save_as(name);
+            assert!(reply.done, "{name}: {}", reply.message);
+        }
+        let saved = |name: &str| is_saved(&store, name);
+        for name in ["morning report", "Weekly Expenses"] {
+            assert_eq!(
+                parse_command(name, saved),
+                Some(SkillCommand::Replay(name.into()))
+            );
+        }
+        std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
+    }
+
+    /// The guard asks the resolvers rather than keeping their words: every phrase that
+    /// the guide parser, the gesture parser or the grammar (typed or spoken) acts on in
+    /// a window is refused as a name, whatever its words.
+    #[test]
+    fn no_phrase_the_resolvers_act_on_can_be_a_saved_name() {
+        use howlpc::commands::{
+            Grammar, contract::CommandResolver, gestures, guide, speech::SpeechResolver, vocabulary,
+        };
+        use howlpc::skills::session::name_problem;
+
+        let controls = ["Save", "Notes", "File menu", "Notepad"];
+        let window = Snapshot {
+            version: 1,
+            quality: TreeQuality::Usable,
+            elements: [
+                (Role::Button, "Save"),
+                (Role::Edit, "Notes"),
+                (Role::Button, "File menu"),
+                (Role::Other, "Notepad"),
+                (Role::Edit, "Search"),
+            ]
+            .into_iter()
+            .zip(1..)
+            .map(|((role, name), id)| Element {
+                reference: ElementRef { snapshot: 1, id },
+                role,
+                name: name.into(),
+            })
+            .collect(),
+        };
+        let acts = |phrase: &str| {
+            guide::parse(phrase).is_some()
+                || gestures::resolve_gesture(phrase, &window)
+                    != gestures::GestureResolution::Unmatched
+                || Grammar.resolve(phrase, &window)
+                    != howlpc::commands::contract::Resolution::Unmatched
+                || SpeechResolver::default().resolve(phrase, &window)
+                    != howlpc::commands::contract::Resolution::Unmatched
+        };
+        let words = vocabulary(&window);
+        let mut phrases = Vec::new();
+        for first in &words {
+            for control in controls {
+                phrases.push(format!("{first} {control}"));
+                for second in &words {
+                    phrases.push(format!("{first} {second} {control}"));
+                }
+            }
+        }
+        for first in ["drag", "move", "please drag"] {
+            for (from, to) in [("Notes", "Save"), ("Save", "Notepad")] {
+                for between in ["to", "onto", "over"] {
+                    phrases.push(format!("{first} {from} {between} {to}"));
+                }
+            }
+        }
+        let mut acted = 0;
+        for phrase in &phrases {
+            if acts(phrase) {
+                acted += 1;
+                assert!(
+                    name_problem(phrase).is_some(),
+                    "\"{phrase}\" could be saved"
+                );
+            }
+        }
+        assert!(acted > 1000, "only {acted} phrases acted");
+    }
+
+    #[test]
     fn a_refused_name_says_what_to_do_before_why() {
         let mut store = FileSkills::open(temp_file("tray-refusal")).unwrap();
         let mut refusal = |name: &str| {

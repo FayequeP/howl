@@ -181,7 +181,10 @@ pub fn execute_command_in_window(
     }
 
     match guide::intercept(scope, trimmed, spoken, pending) {
-        Some(Guided::Shown(result)) => return *result,
+        Some(Guided::Shown(result, pointed)) => {
+            presenter.step_done(trimmed, &guide_report(&result, pointed));
+            return *result;
+        }
         Some(Guided::OpenMenu {
             snapshot,
             proposal,
@@ -885,6 +888,7 @@ fn action_result(
             None => format!("Confirm \"{shown_name}\" to run."),
         },
         StepOutcome::Stopped => format!("Stopped before acting on \"{shown_name}\"."),
+        StepOutcome::Shown => format!("Here is \"{shown_name}\"."),
         StepOutcome::ActionFailed(_) => format!("Could not act on \"{shown_name}\"."),
         StepOutcome::Completed(Verification::Verified) => match &report.gesture {
             Some(gesture) => gesture.done(&shown_name),
@@ -925,6 +929,26 @@ const PREVIEW_TEXT_LIMIT: usize = 28;
 /// A control's name is cut to this many characters in a hint, so the words after it,
 /// which say what happened, always fit in the label.
 pub(crate) const NAME_LIMIT: usize = 32;
+
+/// A guide answer as a step that ran nothing, so it is logged as shown, never done.
+fn guide_report(result: &StepResult, pointed: Option<Element>) -> Report {
+    Report {
+        outcome: result.outcome,
+        before: Snapshot {
+            version: 0,
+            quality: TreeQuality::Usable,
+            elements: Vec::new(),
+        },
+        target: pointed,
+        operation: None,
+        gesture: None,
+        impact: None,
+        bounds: result.bounds,
+        approved: false,
+        suggested: false,
+        dialog: None,
+    }
+}
 
 /// What the overlay says while `operation` on `target` is about to run.
 pub(crate) fn preview_text(target: &str, operation: &Operation) -> String {
