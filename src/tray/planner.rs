@@ -315,21 +315,28 @@ fn log_words(description: &str, op: &Op) -> (String, String) {
     }
 }
 
-/// `description` with `element`'s quoted name replaced by the label the activity log
-/// gives that control, as Windows can fill an edit's name from what it holds.
-fn log_description(description: &str, element: &Element, op: &Op) -> String {
+/// `element` named for the activity log as [`activity_log::control_text`] names it,
+/// judged against `words`, the user's own instructions: Howl's description always
+/// quotes the name, so it cannot show whether the user said it. A name it keeps is
+/// quoted as [`safety::describe`] quotes it.
+fn log_target(element: &Element, op: &Op, words: &str) -> String {
     let operation = loop_operation(op);
-    let instruction = activity_log::instruction_text(description, operation.as_ref());
-    let label = activity_log::control_text(
-        &element.name,
-        element.role,
-        operation.as_ref(),
-        &instruction,
-    );
-    if label == element.name {
+    let label = activity_log::control_text(&element.name, element.role, operation.as_ref(), words);
+    match label.as_str() {
+        "edit box" | "document" | "control" => label,
+        _ => safety::quote(&label, 60),
+    }
+}
+
+/// `description` with `element`'s quoted name replaced by [`log_target`], as Windows
+/// can fill a control's name from what it holds.
+fn log_description(description: &str, element: &Element, op: &Op, words: &str) -> String {
+    let quoted = safety::quote(&element.name, 60);
+    let target = log_target(element, op, words);
+    if target == quoted {
         return description.to_owned();
     }
-    description.replacen(&safety::quote(&element.name, 60), &label, 1)
+    description.replacen(&quoted, &target, 1)
 }
 
 /// Whether pressing `keys` types a character, so a run of presses could spell out text.
@@ -372,6 +379,8 @@ struct State<'d, 'p> {
     seen: Option<String>,
     halt: Option<Halt>,
     timeout: Duration,
+    /// The user's own instructions, which alone show whether they named a control.
+    words: String,
 }
 
 impl State<'_, '_> {
@@ -394,16 +403,16 @@ impl State<'_, '_> {
     fn log_words(&self, description: &str, op: &Op) -> (String, String, String) {
         let description = self.element(op).map_or_else(
             || description.to_owned(),
-            |element| log_description(description, element, op),
+            |element| log_description(description, element, op, &self.words),
         );
         let (instruction, action) = log_words(&description, op);
-        let control = self.control_name(op, &instruction);
+        let control = self.control_name(op);
         (instruction, control, action)
     }
 
     /// The control `op` acts on in the latest read, named for the activity log as
-    /// [`activity_log::control_text`] names it, or "-".
-    fn control_name(&self, op: &Op, instruction: &str) -> String {
+    /// [`activity_log::control_text`] names it against the user's own words, or "-".
+    fn control_name(&self, op: &Op) -> String {
         self.element(op).map_or_else(
             || "-".to_owned(),
             |element| {
@@ -412,7 +421,7 @@ impl State<'_, '_> {
                     &element.name,
                     element.role,
                     operation.as_ref(),
-                    instruction,
+                    &self.words,
                 )
             },
         )
@@ -618,18 +627,20 @@ impl State<'_, '_> {
         let description = safety::describe(action, table);
         let log_description = self.element(&action.op).map_or_else(
             || description.clone(),
-            |element| log_description(&description, element, &action.op),
+            |element| log_description(&description, element, &action.op, &self.words),
         );
         let State {
             desk,
             people,
             progress,
             timeout,
+            words,
             ..
         } = self;
         let mut operator = TaskOperator {
             people,
             progress,
+            words,
             approved,
             description,
             log_description,
@@ -712,6 +723,8 @@ impl State<'_, '_> {
 struct TaskOperator<'a, 'p> {
     people: &'a mut People<'p>,
     progress: &'a str,
+    /// The user's own instructions, as [`State`] keeps them.
+    words: &'a str,
     approved: Option<Impact>,
     description: String,
     /// `description` for the activity log, without the control's name where it may hold
@@ -738,17 +751,14 @@ impl Operator for TaskOperator<'_, '_> {
         });
         // Stop logs its own line where it closed the question.
         if let Some(answer) = answer.filter(|answer| *answer != Answer::Stopped) {
-            let instruction =
-                activity_log::instruction_text(&self.log_description, Some(planned.operation));
-            let control = activity_log::control_text(
-                &planned.target.name,
-                planned.target.role,
-                Some(planned.operation),
-                &instruction,
-            );
             (self.people.log)(Entry::answered(
-                instruction,
-                control,
+                activity_log::instruction_text(&self.log_description, Some(planned.operation)),
+                activity_log::control_text(
+                    &planned.target.name,
+                    planned.target.role,
+                    Some(planned.operation),
+                    self.words,
+                ),
                 activity_log::action_text(planned.operation),
                 answer,
                 CONFIRM_TIMEOUT.as_secs(),
@@ -1058,6 +1068,7 @@ pub fn run(
         seen: None,
         halt: None,
         timeout,
+        words: planned.task.instructions().join("\n"),
     });
     let task = &mut planned.task;
     let outcome = task.run(&mut Boundaries {
@@ -1072,35 +1083,34 @@ pub fn run(
     let stopped = (state.people.stopped)();
     planned.ids = state.ids;
     let last = state.last;
-    let name_of = |id: u32| {
+    let words = state.words;
+    let target_of = |op: &Op| {
         let read = last.as_ref()?;
-        let reference = read.refs.get(&id)?;
+        let reference = read.refs.get(&op.control()?)?;
         read.snapshot
             .elements
             .iter()
             .find(|element| element.reference == *reference)
-            .map(|element| element.name.clone())
+            .map(|element| log_target(element, op, &words))
     };
-    ended(&planned.task, outcome, state.halt, stopped, &name_of)
+    ended(&planned.task, outcome, state.halt, stopped, &target_of)
 }
 
 /// What the activity log keeps of why a task stopped on its own. It is written by Howl
 /// alone: model output and the text of a typing action may hold text Howl typed, so
-/// neither appears. An action is named by its kind, step and control name.
+/// neither appears. An action is named by its kind, step and control, which is named as
+/// [`log_target`] names it.
 fn stop_note(
     task: &Task,
     outcome: &Outcome,
     halt: Option<&Halt>,
     stopped: bool,
-    name_of: &dyn Fn(u32) -> Option<String>,
+    target_of: &dyn Fn(&Op) -> Option<String>,
 ) -> Option<String> {
     let action = |act: Option<howlpc::planner::ActId>| {
         let action = &task.queue().act(act?)?.action;
-        let target = action
-            .op
-            .control()
-            .and_then(name_of)
-            .map(|name| format!(" on \"{}\"", shell::brief(&name, 60)))
+        let target = target_of(&action.op)
+            .map(|target| format!(" on {target}"))
             .unwrap_or_default();
         Some(format!(
             "{}{target} in step {}",
@@ -1186,7 +1196,7 @@ fn ended(
     outcome: Outcome,
     halt: Option<Halt>,
     stopped: bool,
-    name_of: &dyn Fn(u32) -> Option<String>,
+    target_of: &dyn Fn(&Op) -> Option<String>,
 ) -> Ended {
     let queue = task.queue();
     let done = queue
@@ -1202,7 +1212,7 @@ fn ended(
         1 => "1 step done.".to_owned(),
         done => format!("{done} steps done."),
     };
-    let note = stop_note(task, &outcome, halt.as_ref(), stopped, name_of)
+    let note = stop_note(task, &outcome, halt.as_ref(), stopped, target_of)
         .map(|reason| format!("planner stopped: {reason} {progress}"));
     let stop = |message: String| (StepOutcome::Stopped, message, false);
     let (outcome, message, asked) = match (outcome, halt) {
@@ -2142,9 +2152,7 @@ mod tests {
         );
         assert_eq!(
             ended.note.as_deref(),
-            Some(
-                "planner stopped: You declined to type on \"Text editor\" in step 2. 1 step done."
-            )
+            Some("planner stopped: You declined to type on document in step 2. 1 step done.")
         );
     }
 
@@ -2334,6 +2342,80 @@ mod tests {
             let lower = line.to_lowercase();
             for leak in ["hunter", "horse", "correct"] {
                 assert!(!lower.contains(leak), "{leak} leaked into {line}");
+            }
+        }
+    }
+
+    /// The log names a value control only when the user's own words do: Howl's step
+    /// description always quotes the name, so it proves nothing.
+    #[test]
+    fn a_planner_log_line_names_a_value_control_only_when_the_user_did() {
+        for (instruction, control, kept) in [
+            ("open the quantity list", "control: control", false),
+            (
+                "open the private-quantity-418 list",
+                "control: private-quantity-418",
+                true,
+            ),
+        ] {
+            let mut rig = Rig::new();
+            rig.desk.windows[0] = Window::new(
+                "Order - Example Shop",
+                &[(Role::Other, "private-quantity-418")],
+                &rig.log,
+            );
+            let mut model = model(&[&[
+                r#"{"step":1,"goal":"The list is open"}"#,
+                r#"{"act":1,"step":1,"do":"click","control":1}"#,
+                r#"{"done":"Opened."}"#,
+            ]]);
+            rig.run(&mut task(instruction), &mut model, true, usize::MAX);
+            let lines = rig.log_lines();
+            assert!(!lines.is_empty(), "{instruction}");
+            for line in &lines {
+                assert_eq!(fields(line)[1], control, "{line}");
+                if !kept {
+                    assert!(!line.contains("418"), "the value leaked into {line}");
+                }
+            }
+        }
+    }
+
+    /// A stop note names the control as the log lines do, for every way a step
+    /// question ends without a yes.
+    #[test]
+    fn a_planner_stop_note_never_holds_a_field_name_that_echoes_its_contents() {
+        for (answer, note) in [
+            (
+                Answer::TimedOut,
+                "planner stopped: No answer in 30 s, so Howl did not type on edit box \
+                 in step 1. 0 steps done.",
+            ),
+            (
+                Answer::Declined,
+                "planner stopped: You declined to type on edit box in step 1. 0 steps done.",
+            ),
+        ] {
+            let mut rig = Rig::new();
+            rig.desk.windows[0] = Window::new(
+                "Contact us - Example Shop",
+                &[(Role::Edit, "sample-field-931")],
+                &rig.log,
+            );
+            let mut model = model(&[&[
+                r#"{"step":1,"goal":"The box is filled in"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":1,"text":"Asha"}"#,
+                r#"{"done":"Filled in."}"#,
+            ]]);
+            let ended =
+                rig.run_answering(&mut task("fill in the box"), &mut model, answer, usize::MAX);
+            assert!(rig.actions().is_empty(), "{:?}", rig.actions());
+            assert_eq!(ended.note.as_deref(), Some(note), "{answer:?}");
+            let lines = rig.log_lines();
+            assert!(!lines.is_empty(), "{answer:?}");
+            for line in &lines {
+                assert_eq!(fields(line)[1], "control: edit box", "{line}");
+                assert!(!line.contains("931"), "the name leaked into {line}");
             }
         }
     }
@@ -2791,7 +2873,7 @@ mod tests {
         let note = ended.note.expect("a repeated action stops the task");
         assert_eq!(
             note,
-            "planner stopped: The same action keeps changing nothing: type on \"Name\" in step 1. 0 steps done."
+            "planner stopped: The same action keeps changing nothing: type on edit box in step 1. 0 steps done."
         );
 
         let mut finishing = model(&[&[r#"{"done":"Nothing to do."}"#]]);
