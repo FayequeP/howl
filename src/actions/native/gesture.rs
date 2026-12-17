@@ -4,8 +4,8 @@
 //! releases it on every path.
 
 use super::{
-    ForegroundLease, LEASE_DURATION, NativeExecutor, absolute_point, action_error, key, mouse,
-    pattern, user_input_held,
+    ForegroundLease, LEASE_DURATION, NativeExecutor, absolute_point, action_error, dispatch_failed,
+    key, mouse, pattern, user_input_held,
 };
 use crate::{
     actions::{
@@ -64,6 +64,11 @@ fn report(method: Method, expected: Effect, observed: bool) -> GestureReport {
 
 fn failed(error: windows::core::Error) -> GestureError {
     action_error(error).into()
+}
+
+/// A pattern call that acts, failed or timed out: the app may have acted on it first.
+fn dispatched(error: windows::core::Error) -> GestureError {
+    dispatch_failed(error).into()
 }
 
 /// Poll until `seen` holds, the check times out, or the user stops.
@@ -484,7 +489,7 @@ impl GestureExecutor for NativeExecutor {
             .filter(|_| click == Click::Left || invoke_is_activation(&element));
         let (method, before) = if let Some(invoke) = invoke {
             let before = self.session.observe_before();
-            unsafe { invoke.Invoke() }.map_err(failed)?;
+            unsafe { invoke.Invoke() }.map_err(dispatched)?;
             (Method::Invoke, before)
         } else {
             let clicks = if click == Click::Double { 2 } else { 1 };
@@ -555,7 +560,7 @@ impl GestureExecutor for NativeExecutor {
         if read_only || !(minimum..=maximum).contains(&value) {
             return Err(GestureError::Unavailable);
         }
-        unsafe { range.SetValue(value) }.map_err(failed)?;
+        unsafe { range.SetValue(value) }.map_err(dispatched)?;
         let tolerance = 1e-6 * value.abs().max(1.0);
         let observed = wait_for(EFFECT_TIMEOUT, &|| false, || {
             unsafe { range.CurrentValue() }.is_ok_and(|now| (now - value).abs() <= tolerance)
@@ -585,7 +590,7 @@ impl GestureExecutor for NativeExecutor {
                     .map_err(failed)?
             {
                 let before = self.session.observe_before();
-                unsafe { expand.Expand() }.map_err(failed)?;
+                unsafe { expand.Expand() }.map_err(dispatched)?;
                 (Method::ExpandCollapse, before)
             } else {
                 let before = self.input_click(&opener, Button::Left, 1, false, stop)?;
@@ -641,7 +646,7 @@ impl GestureExecutor for NativeExecutor {
         if list {
             // A plain list: select the named item itself, never a click on the list.
             let select = select.ok_or(GestureError::Unavailable)?;
-            unsafe { select.Select() }.map_err(failed)?;
+            unsafe { select.Select() }.map_err(dispatched)?;
             let observed = wait_for(EFFECT_TIMEOUT, stop, || {
                 unsafe { select.CurrentIsSelected() }.is_ok_and(|selected| selected.as_bool())
             });
@@ -674,7 +679,7 @@ impl GestureExecutor for NativeExecutor {
                         Method::Input
                     }
                     Err(GestureError::Unavailable) => {
-                        unsafe { select.Select() }.map_err(failed)?;
+                        unsafe { select.Select() }.map_err(dispatched)?;
                         if let Ok(Some(expand)) = pattern::<IUIAutomationExpandCollapsePattern>(
                             &opener,
                             UIA_ExpandCollapsePatternId,
@@ -688,15 +693,15 @@ impl GestureExecutor for NativeExecutor {
                 }
             }
             (_, Some(select)) if list_item => {
-                unsafe { select.Select() }.map_err(failed)?;
+                unsafe { select.Select() }.map_err(dispatched)?;
                 Method::SelectionItem
             }
             (Some(invoke), _) => {
-                unsafe { invoke.Invoke() }.map_err(failed)?;
+                unsafe { invoke.Invoke() }.map_err(dispatched)?;
                 Method::Invoke
             }
             (None, Some(select)) => {
-                unsafe { select.Select() }.map_err(failed)?;
+                unsafe { select.Select() }.map_err(dispatched)?;
                 Method::SelectionItem
             }
             (None, None) => {
@@ -756,5 +761,18 @@ impl GestureExecutor for NativeExecutor {
 
     fn allow_foreground(&mut self, allowed: bool) {
         self.gesture_foreground = allowed;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A failed gesture pattern call may have acted; a failed check before it sent nothing.
+    #[test]
+    fn a_failed_pattern_call_may_have_acted_and_a_failed_check_sent_nothing() {
+        let timed_out = || windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL);
+        assert_eq!(dispatched(timed_out()), GestureError::Interrupted);
+        assert_eq!(failed(timed_out()), GestureError::Unavailable);
     }
 }
