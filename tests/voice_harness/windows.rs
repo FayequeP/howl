@@ -68,6 +68,9 @@ struct Sample {
     task_success: bool,
     outcome: String,
     dispatched: Option<String>,
+    /// Each change of the words so far, in ms after speech started (negative
+    /// before), so the settle time for early steps can be checked.
+    partials: Vec<(i128, String)>,
 }
 
 #[derive(Serialize)]
@@ -111,6 +114,9 @@ fn default_microphone_voice_tasks() -> TestResult<()> {
         speeds.push(speed);
     }
     print!("{}", speed_table(&speeds));
+    for sample in &samples {
+        println!("partials {}: {:?}", sample.case.id, sample.partials);
+    }
     fs::write(env_path("HOWLPC_VOICE_SPEED")?, speed_csv(&speeds))?;
     let reference_words = samples.iter().map(|sample| sample.reference_words).sum();
     let word_errors = samples.iter().map(|sample| sample.word_errors).sum();
@@ -312,7 +318,7 @@ fn measure(
         return Err("missing reference transcript".into());
     }
     let wav = root.join(&case.wav).canonicalize()?;
-    let (listening, played, released) = capture(voice, &wav)?;
+    let (listening, played, released, partials) = capture(voice, &wav)?;
     let handled = handle(voice, &case.target, clock, &|| {})?;
     let heard = Heard {
         listening: clock.at(listening),
@@ -335,25 +341,46 @@ fn measure(
         outcome: handled.outcome,
         dispatched: handled.dispatched,
         transcript: handled.transcript,
+        partials: partials
+            .into_iter()
+            .map(|(at, words)| {
+                let ms = |a: Instant, b: Instant| b.duration_since(a).as_millis() as i128;
+                let since = if at >= played.0 {
+                    ms(played.0, at)
+                } else {
+                    -ms(at, played.0)
+                };
+                (since, words)
+            })
+            .collect(),
     };
     Ok((sample, speed))
 }
 
+type Partials = Vec<(Instant, String)>;
+
 fn capture(
     voice: &mut PushToTalk<Microphone, Vosk>,
     wav: &Path,
-) -> TestResult<(Instant, (Instant, Instant), Instant)> {
+) -> TestResult<(Instant, (Instant, Instant), Instant, Partials)> {
+    let mut partials = Vec::new();
+    let mut poll = |voice: &mut PushToTalk<Microphone, Vosk>| -> TestResult<()> {
+        if let Some(words) = voice.poll_partial()? {
+            partials.push((Instant::now(), words));
+        }
+        Ok(())
+    };
     let listening = Instant::now();
     voice.press_to_talk()?;
     let lead_in = Instant::now() + PAD;
     while Instant::now() < lead_in {
-        voice.poll_partial()?;
+        poll(voice)?;
         thread::sleep(POLL);
     }
     let receiver = play(wav);
     let deadline = Instant::now() + PLAYBACK_TIMEOUT;
     let (start, end) = loop {
-        voice.poll_partial()?;
+        poll(voice)?;
         match receiver.try_recv() {
             Ok((true, start, end)) => break (start, end),
             Ok((false, _, _)) => return Err("Windows could not play the fixture WAV".into()),
@@ -365,10 +392,10 @@ fn capture(
         }
     };
     while Instant::now() < end + PAD {
-        voice.poll_partial()?;
+        poll(voice)?;
         thread::sleep(POLL);
     }
-    Ok((listening, (start, end), Instant::now()))
+    Ok((listening, (start, end), Instant::now(), partials))
 }
 
 fn peak_working_set() -> windows::core::Result<usize> {
