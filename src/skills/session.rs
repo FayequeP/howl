@@ -11,7 +11,9 @@ use super::{
         CONTROLS_UNREADABLE, Confirmation, DesktopOperation, ReplayHost, ReplayOutcome, StopReason,
         replay_task,
     },
-    task::{AppRef, Task, TaskStep, TitleMatch, WindowMatch, WindowView, parameter_key},
+    task::{
+        AppRef, Description, Task, TaskStep, TitleMatch, WindowMatch, WindowView, parameter_key,
+    },
 };
 use crate::{
     actions::{
@@ -882,7 +884,13 @@ impl Operator for ReplayOperator<'_> {
             Some(approved) if approved.impact == planned.impact => true,
             approved => {
                 let (step, description, value) = approved.map_or_else(
-                    || (0, format!("act on \"{}\"", planned.target.name), None),
+                    || {
+                        let description = Description::default()
+                            .words("act on \"")
+                            .given(planned.target.name.clone())
+                            .words("\"");
+                        (0, description, None)
+                    },
                     |approved| (approved.step, approved.description, approved.value),
                 );
                 !self.ui.stopped()

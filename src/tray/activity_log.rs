@@ -569,15 +569,16 @@ fn says(instruction: &str, name: &str) -> bool {
         None => wording.len(),
     };
     wording.char_indices().any(|(at, _)| {
-        whole_match(&wording, at, name, JOINERS).is_some_and(|length| at + length <= kept)
+        whole_match(&wording, at, name, JOINERS, false).is_some_and(|length| at + length <= kept)
     })
 }
 
 /// The byte length of `name` at byte `at` of `text`, ignoring case, when it stands
 /// there whole: on a side where `name` ends in a letter or digit, `text` has none
-/// beside it, directly or across one of `joiners`.
-fn whole_match(text: &str, at: usize, name: &str, joiners: &str) -> Option<usize> {
-    let length = prefix_match(&text[at..], name)?;
+/// beside it, directly or across one of `joiners`. `typed` is as [`prefix_match`] takes
+/// it.
+fn whole_match(text: &str, at: usize, name: &str, joiners: &str, typed: bool) -> Option<usize> {
+    let length = prefix_match(&text[at..], name, typed)?;
     let before = joined(name.chars().next(), text[..at].chars().rev(), joiners);
     let after = joined(
         name.chars().next_back(),
@@ -609,11 +610,11 @@ fn hide(clause: &str, parts: &[&str], words: &[&str]) -> Option<String> {
     while at < clause.len() {
         let longest = parts
             .iter()
-            .filter_map(|part| prefix_match(&clause[at..], part))
+            .filter_map(|part| prefix_match(&clause[at..], part, true))
             .chain(
                 words
                     .iter()
-                    .filter_map(|word| whole_match(clause, at, word, "")),
+                    .filter_map(|word| whole_match(clause, at, word, "", true)),
             )
             .filter(|length| *length > 0)
             .max();
@@ -630,9 +631,10 @@ fn hide(clause: &str, parts: &[&str], words: &[&str]) -> Option<String> {
     found.then_some(hidden)
 }
 
-/// The byte length of the start of `haystack` that equals `needle`, ignoring case;
-/// [`ANY_CHARACTER`] in `needle` matches any one character.
-fn prefix_match(haystack: &str, needle: &str) -> Option<usize> {
+/// The byte length of the start of `haystack` that equals `needle`, ignoring case.
+/// When `needle` is `typed` text, [`ANY_CHARACTER`] in it matches any one character;
+/// in a name it is only itself.
+fn prefix_match(haystack: &str, needle: &str, typed: bool) -> Option<usize> {
     let mut wanted = needle.chars().flat_map(char::to_lowercase).peekable();
     let mut length = 0;
     for character in haystack.chars() {
@@ -640,7 +642,7 @@ fn prefix_match(haystack: &str, needle: &str) -> Option<usize> {
             break;
         }
         length += character.len_utf8();
-        if wanted.next_if_eq(&ANY_CHARACTER).is_some() {
+        if typed && wanted.next_if_eq(&ANY_CHARACTER).is_some() {
             continue;
         }
         for lower in character.to_lowercase() {
@@ -1244,6 +1246,7 @@ mod tests {
             ("click order 12.", "12", "12"),
             ("click order 12,000", "12", "control"),
             ("click order 12-3", "12", "control"),
+            ("click order 12", "1\u{FFFD}", "control"),
             ("open the font size list", "Font size", "Font size"),
             ("open the fontsize list", "Font size", "control"),
             ("open the font sizes list", "Font size", "control"),
@@ -1760,7 +1763,7 @@ mod tests {
             fn ask(&mut self, request: &Confirmation) -> bool {
                 if self
                     .stop_at
-                    .is_some_and(|name| request.description.contains(name))
+                    .is_some_and(|name| request.description.to_string().contains(name))
                 {
                     self.stopped.set(true);
                 }

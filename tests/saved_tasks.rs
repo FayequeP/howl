@@ -540,7 +540,10 @@ fn routine_steps_do_not_ask_and_sensitive_steps_ask_every_time_whatever_the_file
         assert_eq!(desktop.asked.len(), 1, "replay {replay}");
         assert_eq!(desktop.asked[0].impact, Impact::Send);
         assert_eq!(desktop.asked[0].step, 1);
-        assert_eq!(desktop.asked[0].description, "press button \"Send\"");
+        assert_eq!(
+            desktop.asked[0].description.to_string(),
+            "press button \"Send\""
+        );
         assert_eq!(desktop.acted.len(), 2);
     }
 

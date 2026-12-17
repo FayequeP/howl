@@ -9,7 +9,10 @@ use crate::{
     },
     shell::brief,
 };
-use howlpc::{safety::contract::Impact, skills::replay::Confirmation};
+use howlpc::{
+    safety::contract::Impact,
+    skills::{replay::Confirmation, task::Part},
+};
 use std::{sync::mpsc, time::SystemTime};
 
 /// One replay step waiting for the person's answer.
@@ -47,18 +50,11 @@ impl SavedStepQuestion {
     /// The activity log's record of the answer. Text the step would type, or the replay
     /// typed before it, is never in it.
     pub fn entry(&self, answer: Answer, limit_seconds: u64) -> Entry {
-        let description = &self.request.description;
-        let description = match self.request.value.as_deref() {
-            Some(value) if quoted_holds(description, value) => {
-                hide_quoted(description, &self.typed, Some(value))
-            }
-            Some(_) => HIDDEN_INSTRUCTION.to_owned(),
-            None if presses_a_character(description) => CHARACTER_KEY.to_owned(),
-            None => match opens_first(description) {
-                Some(app) => format!("open {app} first"),
-                None => hide_quoted(description, &self.typed, None),
-            },
-        };
+        let description = logged(
+            self.request.description.parts(),
+            &self.typed,
+            self.request.value.as_deref(),
+        );
         Entry {
             at: SystemTime::now(),
             instruction: format!(
@@ -85,41 +81,36 @@ impl SavedStepQuestion {
     }
 }
 
-/// `description` with the text in `typed`, and `value` this step types, hidden in its
-/// quoted parts, where a step's description holds names, values and titles. Howl's own
-/// words between them are never searched.
-fn hide_quoted(description: &str, typed: &Typed, value: Option<&str>) -> String {
-    description
-        .split('"')
-        .enumerate()
-        .map(|(index, part)| match index % 2 {
-            1 => typed.hide_with(part, value),
-            _ => part.to_owned(),
+/// A step's description as the log writes it, built one part at a time: Howl's own
+/// words as they are, and each part the person or an app gave without the text in
+/// `typed` or `value`, which the step types. A question about opening an app first keeps
+/// only the app, since the step after it can hold the text it types; a character key is
+/// never named; and a step whose value is in none of its parts is hidden whole.
+fn logged(parts: &[Part], typed: &Typed, value: Option<&str>) -> String {
+    if let [Part::Words(open), Part::Given(app), Part::Words(then), ..] = parts
+        && open == "open "
+        && then == " for "
+    {
+        return format!("open {} first", typed.hide(app));
+    }
+    let keys = |part: &Part| matches!(part, Part::Keys(keys) if types_a_character(keys));
+    if parts.iter().any(keys) {
+        return CHARACTER_KEY.to_owned();
+    }
+    let holds = |part: &Part| match (part, value) {
+        (Part::Given(text), Some(value)) => Typed::default().hide_with(text, Some(value)) != *text,
+        _ => false,
+    };
+    if value.is_some() && !parts.iter().any(holds) {
+        return HIDDEN_INSTRUCTION.to_owned();
+    }
+    parts
+        .iter()
+        .map(|part| match part {
+            Part::Given(text) => typed.hide_with(text, value),
+            Part::Words(text) | Part::Keys(text) => text.clone(),
         })
-        .collect::<Vec<_>>()
-        .join("\"")
-}
-
-/// Whether a quoted part of `description` holds `value` as [`hide_quoted`] hides it.
-fn quoted_holds(description: &str, value: &str) -> bool {
-    !value.trim().is_empty()
-        && hide_quoted(description, &Typed::default(), Some(value)) != description
-}
-
-/// Whether `description` is a key press step, "press <keys>", that types a character.
-fn presses_a_character(description: &str) -> bool {
-    description
-        .strip_prefix("press ")
-        .is_some_and(types_a_character)
-}
-
-/// The app in a question about opening it before a step, "open <app> for <step>". The
-/// step's own description can hold the text it types, so only the app is kept.
-fn opens_first(description: &str) -> Option<&str> {
-    description
-        .strip_prefix("open ")?
-        .split_once(" for ")
-        .map(|(app, _)| app)
+        .collect()
 }
 
 /// Hand the question to the window thread through `post` and wait for the answer. Only
@@ -150,13 +141,22 @@ pub fn ask_through(
 mod tests {
     use super::*;
     use crate::safety_controls::CONFIRM_TIMEOUT;
+    use howlpc::skills::task::{Description, TaskOperation, TaskStep, Template};
 
     fn request(value: Option<&str>) -> Confirmation {
         Confirmation {
             step: 1,
             description: match value {
-                Some(value) => format!("type \"{value}\" into field \"Message\""),
-                None => "press button \"Delete draft\"".into(),
+                Some(value) => TaskStep::Control {
+                    anchor: howlpc::skills::contract::Anchor {
+                        role: howlpc::uia::contract::Role::Edit,
+                        name: "Message".into(),
+                    },
+                    operation: TaskOperation::Set(Template::literal(value)),
+                    impact: Impact::Send,
+                }
+                .description(),
+                None => press("Delete draft").description(),
             },
             impact: if value.is_some() {
                 Impact::Send
@@ -165,6 +165,94 @@ mod tests {
             },
             value: value.map(str::to_owned),
         }
+    }
+
+    /// The log line of a declined question about `step`, after the replay typed `typed`.
+    fn logged_question(step: &TaskStep, typed: &[&str]) -> String {
+        question_line(
+            Confirmation {
+                step: 2,
+                description: step.description(),
+                impact: Impact::Delete,
+                value: None,
+            },
+            typed,
+        )
+    }
+
+    /// The log line of a declined question about opening `app` before `step`.
+    fn logged_open_first(app: &str, step: &TaskStep, typed: &[&str]) -> String {
+        question_line(
+            Confirmation {
+                step: 2,
+                description: open_first(app, step),
+                impact: Impact::Unknown,
+                value: None,
+            },
+            typed,
+        )
+    }
+
+    fn question_line(request: Confirmation, values: &[&str]) -> String {
+        let mut typed = Typed::default();
+        for value in values {
+            typed.note(Some(&howlpc::actions::contract::Operation::SetValue(
+                (*value).into(),
+            )));
+        }
+        SavedStepQuestion {
+            task: "weekly note".into(),
+            request,
+            typed,
+            reply: mpsc::channel().0,
+        }
+        .entry(Answer::Declined, 30)
+        .line()
+    }
+
+    fn open_first(app: &str, step: &TaskStep) -> Description {
+        Description::default()
+            .words("open ")
+            .given(app)
+            .words(" for ")
+            .then(step.description())
+    }
+
+    fn press(name: &str) -> TaskStep {
+        TaskStep::Control {
+            anchor: howlpc::skills::contract::Anchor {
+                role: howlpc::uia::contract::Role::Button,
+                name: name.into(),
+            },
+            operation: TaskOperation::Invoke,
+            impact: Impact::Delete,
+        }
+    }
+
+    /// A saved name that holds quotes is still one slot.
+    #[test]
+    fn a_replay_question_hides_typed_text_in_a_name_that_holds_quotes() {
+        let line = logged_question(&press("Search for \"4417\""), &["4417"]);
+        assert!(!line.contains("4417"), "{line}");
+        assert!(
+            line.contains("step 3: press button \"Search for \"[typed text hidden]\"\""),
+            "{line}"
+        );
+    }
+
+    /// The app a question would open first is its own slot, hidden from typed text too.
+    #[test]
+    fn a_replay_question_hides_typed_text_in_the_app_it_opens_first() {
+        let line = logged_open_first(
+            "C:\\Users\\me\\budget\\report.exe",
+            &press("Save"),
+            &["budget"],
+        );
+        assert!(!line.contains("budget"), "{line}");
+        assert!(
+            line.contains("step 3: open C:\\Users\\me\\[typed text hidden]\\report.exe first |"),
+            "{line}"
+        );
     }
 
     /// The window thread: answers each question with `answer`, keeping the log line.
@@ -214,7 +302,7 @@ mod tests {
             task: "weekly note".into(),
             request: Confirmation {
                 step: 2,
-                description: "press button \"Delete code 4417\"".into(),
+                description: press("Delete code 4417").description(),
                 impact: Impact::Delete,
                 value: None,
             },
@@ -256,7 +344,11 @@ mod tests {
             task: "weekly note".into(),
             request: Confirmation {
                 step: 1,
-                description: "press 7".into(),
+                description: TaskStep::Press {
+                    chord: "7".into(),
+                    impact: Impact::Unknown,
+                }
+                .description(),
                 impact: Impact::Unknown,
                 value: None,
             },
@@ -336,9 +428,17 @@ mod tests {
     fn a_question_to_open_an_app_first_never_logs_the_step_text() {
         let open_first = Confirmation {
             step: 0,
-            description:
-                "open powershell for type \"meet me at 5, code 4417\" into field \"Text editor\""
-                    .into(),
+            description: open_first(
+                "powershell",
+                &TaskStep::Control {
+                    anchor: howlpc::skills::contract::Anchor {
+                        role: howlpc::uia::contract::Role::Edit,
+                        name: "Text editor".into(),
+                    },
+                    operation: TaskOperation::Set(Template::literal("meet me at 5, code 4417")),
+                    impact: Impact::Routine,
+                },
+            ),
             impact: Impact::Unknown,
             value: None,
         };
