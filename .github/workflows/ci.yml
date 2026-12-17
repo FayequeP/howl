@@ -151,6 +151,12 @@ jobs:
           name: windows-voice-report
           path: target/voice-harness.json
           if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-voice-speed
+          path: target/voice-speed.csv
+          if-no-files-found: warn
 
   windows-installer:
     runs-on: windows-latest

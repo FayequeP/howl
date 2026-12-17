@@ -9,18 +9,7 @@ use std::{
 };
 
 use howlpc::{
-    actions::{
-        FixtureExecutor,
-        contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route},
-    },
-    commands::Grammar,
-    core::contract::{Engine, StepOutcome},
-    safety::FixedPolicy,
-    uia::{
-        FixtureUi,
-        contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
-    },
-    verification::{EventVerifier, contract::Verification},
+    planner::Clock,
     voice::{
         PcmCapture, PushToTalk, SAMPLE_RATE,
         contract::VoiceInput,
@@ -40,12 +29,11 @@ use windows::{
     core::PCWSTR,
 };
 
-use super::{word_errors, words};
+use super::{Heard, Speed, handle, speed_csv, speed_table, word_errors, words};
 
 const PAD: Duration = Duration::from_millis(180);
 const POLL: Duration = Duration::from_millis(10);
 const PLAYBACK_TIMEOUT: Duration = Duration::from_secs(12);
-const TARGET: ElementRef = ElementRef { snapshot: 1, id: 1 };
 const PROBE_TONE_MS: u32 = 600;
 const PROBE_TONE_PEAK: f32 = 12_000.0;
 const PROBE_AUDIBLE_PEAK: u16 = 1_000;
@@ -112,14 +100,18 @@ fn default_microphone_voice_tasks() -> TestResult<()> {
     }
     let decoder = Vosk::load(&env_path("VOSK_DLL")?, &env_path("VOSK_MODEL")?)?;
     let mut voice = PushToTalk::new(Microphone::new()?, decoder);
+    let clock = Monotonic(Instant::now());
     let mut samples = Vec::new();
+    let mut speeds = Vec::new();
     for case in cases {
         let id = case.id.clone();
-        samples.push(
-            measure(case, root, &mut voice)
-                .map_err(|err| io::Error::other(format!("{id}: {err}")))?,
-        );
+        let (sample, speed) = measure(case, root, &mut voice, &clock)
+            .map_err(|err| io::Error::other(format!("{id}: {err}")))?;
+        samples.push(sample);
+        speeds.push(speed);
     }
+    print!("{}", speed_table(&speeds));
+    fs::write(env_path("HOWLPC_VOICE_SPEED")?, speed_csv(&speeds))?;
     let reference_words = samples.iter().map(|sample| sample.reference_words).sum();
     let word_errors = samples.iter().map(|sample| sample.word_errors).sum();
     let smoke_passed = samples
@@ -293,43 +285,65 @@ fn env_path(name: &str) -> TestResult<PathBuf> {
         .ok_or_else(|| format!("set {name} via scripts/voice-harness/run.ps1").into())
 }
 
+/// The harness clock: `Instant`, read as time since the run began, so playback
+/// times from another thread and engine times share one monotonic clock.
+struct Monotonic(Instant);
+
+impl Monotonic {
+    fn at(&self, instant: Instant) -> Duration {
+        instant.duration_since(self.0)
+    }
+}
+
+impl Clock for Monotonic {
+    fn now(&self) -> Duration {
+        self.0.elapsed()
+    }
+}
+
 fn measure(
     case: Case,
     root: &Path,
     voice: &mut PushToTalk<Microphone, Vosk>,
-) -> TestResult<Sample> {
+    clock: &Monotonic,
+) -> TestResult<(Sample, Speed)> {
     let reference = words(&case.reference);
     if reference.is_empty() {
         return Err("missing reference transcript".into());
     }
     let wav = root.join(&case.wav).canonicalize()?;
-    let (played, released) = capture(voice, &wav)?;
-    let transcript = voice.release_and_transcribe()?.unwrap_or_default();
-    let final_at = Instant::now();
-    let (task_success, outcome, dispatched) = run_task(&transcript, &case.target);
-    let verified_at = Instant::now();
-    let errors = word_errors(&reference, &words(&transcript));
-    Ok(Sample {
+    let (listening, played, released) = capture(voice, &wav)?;
+    let handled = handle(voice, &case.target, clock, &|| {})?;
+    let heard = Heard {
+        listening: clock.at(listening),
+        speech_start: clock.at(played.0),
+        speech_end: clock.at(played.1),
+    };
+    let speed = Speed::new(&case.id, heard, &handled);
+    let since = |from: Instant, to: Duration| to.saturating_sub(clock.at(from)).as_millis();
+    let errors = word_errors(&reference, &words(&handled.transcript));
+    let sample = Sample {
         case,
-        transcript,
         reference_words: reference.len(),
         word_errors: errors,
         word_error_rate: errors as f64 / reference.len() as f64,
         playback_ms: played.1.duration_since(played.0).as_millis(),
-        playback_end_to_final_ms: final_at.duration_since(played.1).as_millis(),
-        release_to_final_ms: final_at.duration_since(released).as_millis(),
-        playback_end_to_verified_ms: task_success
-            .then(|| verified_at.duration_since(played.1).as_millis()),
-        task_success,
-        outcome,
-        dispatched,
-    })
+        playback_end_to_final_ms: since(played.1, handled.transcribed),
+        release_to_final_ms: since(released, handled.transcribed),
+        playback_end_to_verified_ms: handled.success.then(|| since(played.1, handled.finished)),
+        task_success: handled.success,
+        outcome: handled.outcome,
+        dispatched: handled.dispatched,
+        transcript: handled.transcript,
+    };
+    Ok((sample, speed))
 }
 
 fn capture(
     voice: &mut PushToTalk<Microphone, Vosk>,
     wav: &Path,
-) -> TestResult<((Instant, Instant), Instant)> {
+) -> TestResult<(Instant, (Instant, Instant), Instant)> {
+    let listening = Instant::now();
     voice.press_to_talk()?;
     let lead_in = Instant::now() + PAD;
     while Instant::now() < lead_in {
@@ -354,71 +368,7 @@ fn capture(
         voice.poll_partial()?;
         thread::sleep(POLL);
     }
-    Ok(((start, end), Instant::now()))
-}
-
-struct RecordedExecutor {
-    fixture: FixtureExecutor,
-    action: Option<Action>,
-}
-
-impl ActionExecutor for RecordedExecutor {
-    fn is_simulated(&self) -> bool {
-        self.fixture.is_simulated()
-    }
-
-    fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError> {
-        self.action = Some(action.clone());
-        self.fixture.execute(action, route)
-    }
-}
-
-fn run_task(transcript: &str, target: &str) -> (bool, String, Option<String>) {
-    let decoy = if target.eq_ignore_ascii_case("Cancel") {
-        "Save"
-    } else {
-        "Cancel"
-    };
-    let snapshot = Snapshot {
-        version: TARGET.snapshot,
-        quality: TreeQuality::Usable,
-        elements: [target, decoy]
-            .into_iter()
-            .enumerate()
-            .map(|(index, name)| Element {
-                reference: ElementRef {
-                    id: TARGET.id + index as u64,
-                    ..TARGET
-                },
-                role: Role::Button,
-                name: name.into(),
-            })
-            .collect(),
-    };
-    let mut events = FixtureUi::default();
-    let mut actions = RecordedExecutor {
-        fixture: FixtureExecutor::new(snapshot.clone(), events.event_sink()),
-        action: None,
-    };
-    let outcome = Engine {
-        reader: &mut FixtureUi::new(snapshot, []),
-        events: &mut events,
-        commands: &Grammar,
-        safety: &FixedPolicy,
-        actions: &mut actions,
-        verifier: &mut EventVerifier,
-    }
-    .run_step(transcript, Duration::from_millis(200));
-    let expected = Action {
-        target: TARGET,
-        operation: Operation::Invoke,
-    };
-    (
-        actions.action.as_ref() == Some(&expected)
-            && outcome == StepOutcome::Completed(Verification::Verified),
-        format!("{outcome:?}"),
-        actions.action.map(|action| format!("{action:?}")),
-    )
+    Ok((listening, (start, end), Instant::now()))
 }
 
 fn peak_working_set() -> windows::core::Result<usize> {
@@ -429,14 +379,4 @@ fn peak_working_set() -> windows::core::Result<usize> {
     };
     unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size)? };
     Ok(counters.PeakWorkingSetSize)
-}
-
-#[test]
-fn task_requires_the_intended_action_even_when_the_decoy_was_verified() {
-    assert!(run_task("click save", "Save").0);
-    let (success, outcome, dispatched) = run_task("click cancel", "Save");
-    assert!(!success);
-    assert_eq!(outcome, "Completed(Verified)");
-    assert!(dispatched.is_some());
-    assert!(!run_task("", "Save").0);
 }

@@ -2,6 +2,27 @@
 #[path = "voice_harness/windows.rs"]
 mod windows;
 
+use std::time::Duration;
+
+use howlpc::{
+    actions::{
+        FixtureExecutor,
+        contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route},
+    },
+    commands::Grammar,
+    core::contract::{Engine, StepOutcome},
+    planner::Clock,
+    safety::FixedPolicy,
+    uia::{
+        FixtureUi,
+        contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
+    },
+    verification::{EventVerifier, contract::Verification},
+    voice::contract::{VoiceInput, VoiceUnavailable},
+};
+
+const TARGET: ElementRef = ElementRef { snapshot: 1, id: 1 };
+
 fn words(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’')
         .map(|word| word.replace(['\'', '’'], "").to_lowercase())
@@ -21,6 +42,439 @@ fn word_errors(reference: &[String], hypothesis: &[String]) -> usize {
         }
     }
     row[hypothesis.len()]
+}
+
+/// Readings of one monotonic clock taken while one recording plays.
+#[derive(Clone, Copy)]
+struct Heard {
+    listening: Duration,
+    speech_start: Duration,
+    speech_end: Duration,
+}
+
+/// The final transcript of one recording, run as a task, with the clock readings
+/// that time it.
+struct Handled {
+    transcript: String,
+    success: bool,
+    outcome: String,
+    dispatched: Option<String>,
+    transcribed: Duration,
+    first_action: Option<Duration>,
+    finished: Duration,
+}
+
+/// Releases push-to-talk, runs the final transcript as a task and reads `clock`
+/// when the transcript is ready, when the first action is dispatched and when
+/// the task has finished or failed. `dispatch` runs inside each dispatch, so a
+/// test can make it take time.
+fn handle(
+    voice: &mut impl VoiceInput,
+    target: &str,
+    clock: &dyn Clock,
+    dispatch: &dyn Fn(),
+) -> Result<Handled, VoiceUnavailable> {
+    let transcript = voice.release_and_transcribe()?.unwrap_or_default();
+    let transcribed = clock.now();
+    let run = run_task(&transcript, target, clock, dispatch);
+    Ok(Handled {
+        transcript,
+        success: run.success,
+        outcome: run.outcome,
+        dispatched: run.dispatched,
+        transcribed,
+        first_action: run.first_action,
+        finished: clock.now(),
+    })
+}
+
+/// One recording's speed, keyed by its id. Holds no audio and no transcript.
+#[derive(Debug, PartialEq, Eq)]
+struct Speed {
+    recording: String,
+    done: bool,
+    /// Milliseconds from when the harness began listening to when speech started.
+    speech_start_ms: u128,
+    /// The rest are milliseconds from when speech started.
+    speech_end_ms: u128,
+    first_action_ms: Option<u128>,
+    finished_ms: u128,
+}
+
+impl Speed {
+    fn new(recording: &str, heard: Heard, handled: &Handled) -> Self {
+        let since_speech = |at: Duration| at.saturating_sub(heard.speech_start).as_millis();
+        Self {
+            recording: recording.into(),
+            done: handled.success,
+            speech_start_ms: heard
+                .speech_start
+                .saturating_sub(heard.listening)
+                .as_millis(),
+            speech_end_ms: since_speech(heard.speech_end),
+            first_action_ms: handled.first_action.map(since_speech),
+            finished_ms: since_speech(handled.finished),
+        }
+    }
+
+    fn outcome(&self) -> &'static str {
+        if self.done { "done" } else { "failed" }
+    }
+}
+
+const SPEED_COLUMNS: [&str; 4] = [
+    "speech start",
+    "speech end",
+    "first action",
+    "done or failed",
+];
+
+fn speed_cells(speed: &Speed) -> [Option<u128>; 4] {
+    [
+        Some(speed.speech_start_ms),
+        Some(speed.speech_end_ms),
+        speed.first_action_ms,
+        Some(speed.finished_ms),
+    ]
+}
+
+/// The median of the recordings that have a value, or `None` when none has.
+fn median(mut values: Vec<u128>) -> Option<f64> {
+    values.sort_unstable();
+    let middle = values.len() / 2;
+    match values.len() {
+        0 => None,
+        len if len % 2 == 1 => Some(values[middle] as f64),
+        _ => Some((values[middle - 1] + values[middle]) as f64 / 2.0),
+    }
+}
+
+fn speed_table(speeds: &[Speed]) -> String {
+    let cell = |value: Option<String>| value.unwrap_or_else(|| "-".into());
+    let mut rows = vec![
+        ["recording", "outcome"]
+            .into_iter()
+            .chain(SPEED_COLUMNS)
+            .map(String::from)
+            .collect::<Vec<_>>(),
+    ];
+    for speed in speeds {
+        rows.push(
+            [speed.recording.clone(), speed.outcome().into()]
+                .into_iter()
+                .chain(speed_cells(speed).map(|ms| cell(ms.map(|ms| ms.to_string()))))
+                .collect(),
+        );
+    }
+    rows.push(
+        ["median".to_string(), String::new()]
+            .into_iter()
+            .chain((0..SPEED_COLUMNS.len()).map(|column| {
+                let values = speeds.iter().filter_map(|s| speed_cells(s)[column]);
+                cell(median(values.collect()).map(|ms| ms.to_string()))
+            }))
+            .collect(),
+    );
+    let widths: Vec<_> = (0..rows[0].len())
+        .map(|column| rows.iter().map(|row| row[column].len()).max().unwrap_or(0))
+        .collect();
+    let mut table = String::from(
+        "Times in ms: speech start after listening began, the rest after speech start.\n",
+    );
+    for row in rows {
+        let line: Vec<_> = row
+            .iter()
+            .zip(&widths)
+            .enumerate()
+            .map(|(column, (text, &width))| match column {
+                0 | 1 => format!("{text:<width$}"),
+                _ => format!("{text:>width$}"),
+            })
+            .collect();
+        table.push_str(line.join("  ").trim_end());
+        table.push('\n');
+    }
+    table
+}
+
+fn speed_csv(speeds: &[Speed]) -> String {
+    let mut csv = String::from(
+        "recording,outcome,speech_start_ms,speech_end_ms,first_action_ms,finished_ms\n",
+    );
+    for speed in speeds {
+        let id = if speed.recording.contains([',', '"', '\r', '\n']) {
+            format!("\"{}\"", speed.recording.replace('"', "\"\""))
+        } else {
+            speed.recording.clone()
+        };
+        let times: Vec<_> = speed_cells(speed)
+            .map(|ms| ms.map(|ms| ms.to_string()).unwrap_or_default())
+            .into();
+        csv.push_str(&format!("{id},{},{}\n", speed.outcome(), times.join(",")));
+    }
+    csv
+}
+
+struct TaskRun {
+    success: bool,
+    outcome: String,
+    dispatched: Option<String>,
+    first_action: Option<Duration>,
+}
+
+struct RecordedExecutor<'a> {
+    fixture: FixtureExecutor,
+    action: Option<Action>,
+    clock: &'a dyn Clock,
+    first_action: Option<Duration>,
+    dispatch: &'a dyn Fn(),
+}
+
+impl ActionExecutor for RecordedExecutor<'_> {
+    fn is_simulated(&self) -> bool {
+        self.fixture.is_simulated()
+    }
+
+    fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError> {
+        self.first_action.get_or_insert(self.clock.now());
+        self.action = Some(action.clone());
+        (self.dispatch)();
+        self.fixture.execute(action, route)
+    }
+}
+
+fn run_task(transcript: &str, target: &str, clock: &dyn Clock, dispatch: &dyn Fn()) -> TaskRun {
+    let decoy = if target.eq_ignore_ascii_case("Cancel") {
+        "Save"
+    } else {
+        "Cancel"
+    };
+    let snapshot = Snapshot {
+        version: TARGET.snapshot,
+        quality: TreeQuality::Usable,
+        elements: [target, decoy]
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| Element {
+                reference: ElementRef {
+                    id: TARGET.id + index as u64,
+                    ..TARGET
+                },
+                role: Role::Button,
+                name: name.into(),
+            })
+            .collect(),
+    };
+    let mut events = FixtureUi::default();
+    let mut actions = RecordedExecutor {
+        fixture: FixtureExecutor::new(snapshot.clone(), events.event_sink()),
+        action: None,
+        clock,
+        first_action: None,
+        dispatch,
+    };
+    let outcome = Engine {
+        reader: &mut FixtureUi::new(snapshot, []),
+        events: &mut events,
+        commands: &Grammar,
+        safety: &FixedPolicy,
+        actions: &mut actions,
+        verifier: &mut EventVerifier,
+    }
+    .run_step(transcript, Duration::from_millis(200));
+    let expected = Action {
+        target: TARGET,
+        operation: Operation::Invoke,
+    };
+    TaskRun {
+        success: actions.action.as_ref() == Some(&expected)
+            && outcome == StepOutcome::Completed(Verification::Verified),
+        outcome: format!("{outcome:?}"),
+        dispatched: actions.action.map(|action| format!("{action:?}")),
+        first_action: actions.first_action,
+    }
+}
+
+#[cfg(test)]
+mod speed_tests {
+    use std::collections::VecDeque;
+
+    use howlpc::planner::fakes::FakeClock;
+
+    use super::*;
+
+    const fn ms(value: u64) -> Duration {
+        Duration::from_millis(value)
+    }
+
+    /// Push-to-talk that replays scripted partial transcripts, each after a
+    /// fixed time on the fake clock, then the final transcript after decoding.
+    struct ScriptedVoice {
+        clock: FakeClock,
+        partials: VecDeque<(Duration, &'static str)>,
+        decode: Duration,
+        transcript: &'static str,
+    }
+
+    impl VoiceInput for ScriptedVoice {
+        fn press_to_talk(&mut self) -> Result<(), VoiceUnavailable> {
+            Ok(())
+        }
+
+        fn poll_partial(&mut self) -> Result<Option<String>, VoiceUnavailable> {
+            Ok(self.partials.pop_front().map(|(after, text)| {
+                self.clock.advance(after);
+                text.into()
+            }))
+        }
+
+        fn release_and_transcribe(&mut self) -> Result<Option<String>, VoiceUnavailable> {
+            self.clock.advance(self.decode);
+            Ok(Some(self.transcript.into()))
+        }
+    }
+
+    /// Plays one scripted recording the way the live harness does: listen, lead
+    /// in, speak (the partials), trail off, release.
+    fn time(id: &str, transcript: &'static str, target: &str) -> (Speed, Handled) {
+        let clock = FakeClock::default();
+        clock.advance(ms(1_000));
+        let mut voice = ScriptedVoice {
+            clock: clock.clone(),
+            partials: [
+                (ms(250), "click"),
+                (ms(300), "click s"),
+                (ms(200), transcript),
+            ]
+            .into(),
+            decode: ms(40),
+            transcript,
+        };
+        voice.press_to_talk().unwrap();
+        let listening = clock.now();
+        clock.advance(ms(180));
+        let speech_start = clock.now();
+        while voice.poll_partial().unwrap().is_some() {}
+        let speech_end = clock.now();
+        clock.advance(ms(180));
+        let handled = handle(&mut voice, target, &clock, &|| clock.advance(ms(15))).unwrap();
+        let heard = Heard {
+            listening,
+            speech_start,
+            speech_end,
+        };
+        (Speed::new(id, heard, &handled), handled)
+    }
+
+    #[test]
+    fn times_each_outcome_from_speech_start_on_one_clock() {
+        // Speech runs 750 ms, the post-speech window 180 ms and decoding 40 ms,
+        // so the transcript is ready 970 ms after speech starts; each dispatch
+        // takes 15 ms.
+        let cases = [
+            ("done", "click save", "Save", true, Some(970), 985),
+            ("decoy", "click cancel", "Save", false, Some(970), 985),
+            ("silent", "", "Save", false, None, 970),
+        ];
+        for (id, transcript, target, done, first_action_ms, finished_ms) in cases {
+            let (speed, handled) = time(id, transcript, target);
+            assert_eq!(
+                speed,
+                Speed {
+                    recording: id.into(),
+                    done,
+                    speech_start_ms: 180,
+                    speech_end_ms: 750,
+                    first_action_ms,
+                    finished_ms,
+                },
+                "{id}"
+            );
+            assert_eq!(handled.transcript, transcript, "{id}");
+            assert_eq!(
+                handled.dispatched.is_some(),
+                first_action_ms.is_some(),
+                "{id}"
+            );
+            assert_eq!(
+                handled.outcome == "Completed(Verified)",
+                first_action_ms.is_some(),
+                "{id}"
+            );
+            assert_eq!(handled.transcribed, ms(1_000 + 180 + 970), "{id}");
+        }
+    }
+
+    fn speed(id: &str, done: bool, times: [u128; 3], first_action_ms: Option<u128>) -> Speed {
+        Speed {
+            recording: id.into(),
+            done,
+            speech_start_ms: times[0],
+            speech_end_ms: times[1],
+            first_action_ms,
+            finished_ms: times[2],
+        }
+    }
+
+    #[test]
+    fn medians_skip_missing_values_and_average_the_middle_pair() {
+        assert_eq!(median(vec![]), None);
+        assert_eq!(median(vec![7]), Some(7.0));
+        assert_eq!(median(vec![30, 10, 20]), Some(20.0));
+        assert_eq!(median(vec![40, 10, 30, 20]), Some(25.0));
+        assert_eq!(median(vec![1, 2]), Some(1.5));
+    }
+
+    #[test]
+    fn table_prints_every_column_and_its_median() {
+        let speeds = [
+            speed("tts-save", true, [190, 800, 1_010], Some(990)),
+            speed("us-terminal", false, [200, 1_400, 1_620], None),
+        ];
+        assert_eq!(
+            speed_table(&speeds),
+            "Times in ms: speech start after listening began, the rest after speech start.\n\
+             recording    outcome  speech start  speech end  first action  done or failed\n\
+             tts-save     done              190         800           990            1010\n\
+             us-terminal  failed            200        1400             -            1620\n\
+             median                         195        1100           990            1315\n"
+        );
+        let empty = speed_table(&[]);
+        let last = empty.lines().last().unwrap();
+        assert_eq!(
+            last.split_whitespace().collect::<Vec<_>>(),
+            ["median", "-", "-", "-", "-"]
+        );
+    }
+
+    #[test]
+    fn csv_holds_only_ids_outcomes_and_times() {
+        let speeds = [
+            speed("tts-save", true, [190, 800, 1_010], Some(990)),
+            speed("odd, \"id\"", false, [200, 1_400, 1_620], None),
+        ];
+        assert_eq!(
+            speed_csv(&speeds),
+            "recording,outcome,speech_start_ms,speech_end_ms,first_action_ms,finished_ms\n\
+             tts-save,done,190,800,990,1010\n\
+             \"odd, \"\"id\"\"\",failed,200,1400,,1620\n"
+        );
+        let (timed, handled) = time("tts-save", "click save", "Save");
+        let csv = speed_csv(&[timed]);
+        assert!(!csv.contains(&handled.transcript), "{csv}");
+        assert!(!csv.to_lowercase().contains("click"), "{csv}");
+    }
+
+    #[test]
+    fn task_requires_the_intended_action_even_when_the_decoy_was_verified() {
+        let clock = FakeClock::default();
+        assert!(run_task("click save", "Save", &clock, &|| {}).success);
+        let run = run_task("click cancel", "Save", &clock, &|| {});
+        assert!(!run.success);
+        assert_eq!(run.outcome, "Completed(Verified)");
+        assert!(run.dispatched.is_some());
+        assert!(!run_task("", "Save", &clock, &|| {}).success);
+    }
 }
 
 #[test]
