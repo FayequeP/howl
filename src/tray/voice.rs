@@ -94,6 +94,8 @@ pub(super) struct Finished {
     pub wolf: Option<WolfState>,
     /// The planner's model asked the user a question in `target`.
     pub question: bool,
+    /// A step of the command already acted before it finished.
+    pub executed_any: bool,
 }
 
 impl Finished {
@@ -108,11 +110,13 @@ impl Finished {
             voice_unavailable: false,
             wolf: None,
             question: false,
+            executed_any: false,
         }
     }
 
     fn from_step(target: TargetWindow, result: StepResult) -> Self {
         Self {
+            executed_any: result.executed_any,
             outcome: Some(result.outcome),
             detail: result.message,
             clarification: result.clarification,
@@ -374,7 +378,14 @@ fn work(
         let status = |text: &str| post_skill(UpdateKind::Wolf(WolfState::Working, text.to_owned()));
         let finished = match request.job {
             Job::Typed(text) => {
-                match skills::handle(&text, &mut journal, &mut presenter, &post_skill, &stopped) {
+                match skills::handle(
+                    &text,
+                    &mut journal,
+                    &mut presenter,
+                    &controls.log,
+                    &post_skill,
+                    &stopped,
+                ) {
                     Some(finished) => finished,
                     None => match target {
                         Some(target) => {
@@ -413,9 +424,14 @@ fn work(
                 }
                 None => Finished::without_action(None, NO_TARGET),
             },
-            Job::Replay(name) => {
-                skills::replay_by_name(&name, &mut journal, &mut presenter, &post_skill, &stopped)
-            }
+            Job::Replay(name) => skills::replay_by_name(
+                &name,
+                &mut journal,
+                &mut presenter,
+                &controls.log,
+                &post_skill,
+                &stopped,
+            ),
             Job::Listen(hold_mode) => {
                 let loaded = voice.get_or_load(Instant::now(), || {
                     status(LOADING_VOICE);
@@ -459,6 +475,7 @@ fn work(
                         &text,
                         &mut journal,
                         &mut presenter,
+                        &controls.log,
                         &post_skill,
                         &stopped,
                     ) {

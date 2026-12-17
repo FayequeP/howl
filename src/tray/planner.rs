@@ -950,9 +950,10 @@ fn stop_note(
             shell::brief(name, 60)
         ),
         (_, Some(Halt::Password)) => secret_field::PASSWORD_REFUSAL.to_owned(),
+        // Stop closes an open step question as a no; the user stopped, not declined.
+        _ if stopped => return None,
         (_, Some(Halt::Declined(_))) => declined(latest()),
         (Outcome::Declined(request), None) => declined(Some(request.act)),
-        _ if stopped => return None,
         (Outcome::Stuck(Stuck::InvalidReplies(problem)), None) => format!(
             "The model's reply could not be used twice in a row: {}.",
             reply_problem(problem)
@@ -1037,13 +1038,14 @@ fn ended(
             false,
         ),
         (_, Some(Halt::ModelOff)) => stop(format!("{MODEL_OFF} {progress}")),
+        // Stop closes an open step question as a no; the user stopped, not declined.
+        _ if stopped => stop(format!("Stopped. {progress}")),
         (_, Some(Halt::Declined(description)))
         | (Outcome::Declined(ApprovalRequest { description, .. }), None) => stop(format!(
             "Stopped: you declined to {}. {progress}",
             shell::brief(&lowercase_first(&description), SUMMARY_LIMIT)
         )),
         (Outcome::Stopped, None) => stop(format!("Stopped. {progress}")),
-        _ if stopped => stop(format!("Stopped. {progress}")),
         (Outcome::Done(summary), None) => (
             StepOutcome::Completed(Verification::Verified),
             format!("Done: {}", shell::brief(summary.trim(), SUMMARY_LIMIT)),
@@ -1344,6 +1346,8 @@ mod tests {
         model_on: Box<dyn Fn() -> bool>,
         /// The user pressed Stop.
         stop: Rc<Cell<bool>>,
+        /// The user presses Stop while a step question is open.
+        stop_while_asked: bool,
     }
 
     impl Rig {
@@ -1370,6 +1374,7 @@ mod tests {
                 focus_moves_to_password: false,
                 model_on: Box::new(|| true),
                 stop: Rc::default(),
+                stop_while_asked: false,
             }
         }
 
@@ -1384,7 +1389,8 @@ mod tests {
         ) -> Ended {
             let shown = Cell::new(0);
             let stop = self.stop.clone();
-            let stopped = || shown.get() >= stop_after || stop.get();
+            let stopped_while_asked = Cell::new(false);
+            let stopped = || shown.get() >= stop_after || stop.get() || stopped_while_asked.get();
             let mut presenter = Recorder {
                 previews: &mut self.previews,
                 shown: &shown,
@@ -1394,8 +1400,10 @@ mod tests {
                     .then(|| self.desk.focused_password.clone()),
             };
             let questions = &mut self.questions;
+            let stop_while_asked = self.stop_while_asked;
             let mut ask = |question: &Question| {
                 questions.push(question.clone());
+                stopped_while_asked.set(stop_while_asked);
                 answer
             };
             run(
@@ -1788,6 +1796,31 @@ mod tests {
             ended.result.outcome,
             StepOutcome::Completed(Verification::Verified)
         );
+    }
+
+    #[test]
+    fn stop_while_a_step_question_is_open_counts_its_ok_as_no() {
+        let replies: &[&[&str]] = &[&[
+            r#"{"step":1,"goal":"The message is sent"}"#,
+            r#"{"act":1,"step":1,"do":"click","control":3}"#,
+            r#"{"done":"Sent."}"#,
+        ]];
+        // Stop closes the box as a no; an OK that still arrives is no as well.
+        for answer in [false, true] {
+            let mut rig = Rig::new();
+            rig.stop_while_asked = true;
+            let ended = rig.run(
+                &mut task("send it"),
+                &mut model(replies),
+                answer,
+                usize::MAX,
+            );
+            assert_eq!(rig.questions.len(), 1);
+            assert!(rig.actions().is_empty(), "the step never runs after Stop");
+            assert_eq!(ended.result.outcome, StepOutcome::Stopped);
+            assert_eq!(ended.result.message, "Stopped. 0 steps done.");
+            assert_eq!(ended.note, None, "the log keeps no \"you declined\" note");
+        }
     }
 
     #[test]

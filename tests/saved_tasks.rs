@@ -1785,6 +1785,8 @@ mod tray_skills {
         progress: Vec<String>,
         stop_at: Option<usize>,
         stop: Rc<Cell<bool>>,
+        /// The person presses the stop key while a step question is open.
+        stop_when_asked: bool,
     }
 
     impl ReplayUi for Person {
@@ -1812,6 +1814,9 @@ mod tray_skills {
 
         fn ask(&mut self, request: &Confirmation) -> bool {
             self.asked.push(request.clone());
+            if self.stop_when_asked {
+                self.stop.set(true);
+            }
             self.answers.pop_front().unwrap_or(false)
         }
     }
@@ -2656,6 +2661,38 @@ mod tray_skills {
             "\"weekly note\": Stopped at step 2 (press button \"Delete draft\"): you stopped the replay."
         );
         assert_eq!(*desk.log.borrow(), ["Invoke Save"]);
+        std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn the_stop_key_while_a_step_question_is_open_ends_the_replay_as_stopped() {
+        let mut desk = desk(&[]);
+        let store = saved_store(
+            "tray-stop-asked",
+            &mut desk,
+            &[
+                ("Save", Operation::Invoke),
+                ("Delete draft", Operation::Invoke),
+            ],
+        );
+        let task = store.task("weekly note").unwrap().clone();
+        // Stop closes the box as a no; an OK that still gets through is no as well.
+        for answer in [false, true] {
+            desk.log.borrow_mut().clear();
+            let mut person = Person {
+                answers: VecDeque::from([answer]),
+                stop_when_asked: true,
+                ..Person::default()
+            };
+            let result = replay(&task, &mut desk, &mut person, &FixedPolicy, TIMEOUT);
+            assert_eq!(person.asked.len(), 1);
+            assert_eq!(result.reply.wolf, WolfState::Stopped);
+            assert_eq!(
+                result.reply.message,
+                "\"weekly note\": Stopped at step 2 (press button \"Delete draft\"): you stopped the replay."
+            );
+            assert_eq!(*desk.log.borrow(), ["Invoke Save"], "the step never ran");
+        }
         std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
     }
 

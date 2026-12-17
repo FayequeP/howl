@@ -5,6 +5,7 @@
 //! risky step asks every time; no approval is ever stored.
 
 use crate::{
+    activity_log::{ActivityLog, Entry},
     shell::{NAME_LIMIT, Presenter, Preview, brief, intent},
     skills_confirm::ask_through,
     voice::{Finished, UpdateKind},
@@ -22,8 +23,8 @@ use howlpc::{
         FileSkills, TaskStore,
         replay::Confirmation,
         session::{
-            self, FieldReading, Journal, REPLAY_TIMEOUT, ReplayDesktop, ReplayUi, SkillCommand,
-            SkillReply, parse_command, password_evidence,
+            self, FieldReading, Journal, REPLAY_TIMEOUT, ReplayDesktop, ReplayEvent, ReplayUi,
+            SkillCommand, SkillReply, parse_command, password_evidence,
         },
         task::WindowView,
     },
@@ -162,6 +163,7 @@ pub(super) fn finished(reply: SkillReply) -> Finished {
         voice_unavailable: false,
         wolf: Some(reply.wolf),
         question: false,
+        executed_any: false,
     }
 }
 
@@ -170,6 +172,7 @@ pub(super) fn handle(
     text: &str,
     journal: &mut Journal,
     presenter: &mut dyn Presenter,
+    log: &ActivityLog,
     post: &dyn Fn(UpdateKind),
     stopped: &dyn Fn() -> bool,
 ) -> Option<Finished> {
@@ -198,7 +201,9 @@ pub(super) fn handle(
             },
         },
         SkillCommand::Replay(name) => {
-            return Some(replay(&store, &name, journal, presenter, post, stopped));
+            return Some(replay(
+                &store, &name, journal, presenter, log, post, stopped,
+            ));
         }
     }))
 }
@@ -208,11 +213,12 @@ pub(super) fn replay_by_name(
     name: &str,
     journal: &mut Journal,
     presenter: &mut dyn Presenter,
+    log: &ActivityLog,
     post: &dyn Fn(UpdateKind),
     stopped: &dyn Fn() -> bool,
 ) -> Finished {
     match open_store() {
-        Ok(store) => replay(&store, name, journal, presenter, post, stopped),
+        Ok(store) => replay(&store, name, journal, presenter, log, post, stopped),
         Err(message) => finished(SkillReply {
             message,
             wolf: WolfState::Error,
@@ -227,6 +233,7 @@ fn replay(
     name: &str,
     journal: &mut Journal,
     presenter: &mut dyn Presenter,
+    log: &ActivityLog,
     post: &dyn Fn(UpdateKind),
     stopped: &dyn Fn() -> bool,
 ) -> Finished {
@@ -242,6 +249,7 @@ fn replay(
     let mut ui = TrayReplay {
         task: &task.name,
         presenter,
+        log,
         post,
         stopped,
     };
@@ -269,10 +277,12 @@ impl ReplayDesktop for NativeReplay {
 }
 
 /// The tray's side of a replay: the wolf shows progress, each action is outlined for a
-/// second with the stop key live, and a risky step asks in a Yes/No box, No by default.
+/// second with the stop key live, a risky step asks in a Yes/No box, No by default, and
+/// the replay's start, actions and end go to the activity log.
 struct TrayReplay<'a> {
     task: &'a str,
     presenter: &'a mut dyn Presenter,
+    log: &'a ActivityLog,
     post: &'a dyn Fn(UpdateKind),
     stopped: &'a dyn Fn() -> bool,
 }
@@ -303,9 +313,13 @@ impl ReplayUi for TrayReplay<'_> {
     }
 
     fn ask(&mut self, request: &Confirmation) -> bool {
-        ask_through(self.task, request, &|question| {
+        ask_through(self.task, request, self.stopped, &|question| {
             (self.post)(UpdateKind::Confirm(question));
         })
+    }
+
+    fn record(&mut self, event: ReplayEvent<'_>) {
+        self.log.record(Entry::replay(self.task, &event));
     }
 }
 

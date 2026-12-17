@@ -4,7 +4,7 @@
 //! for that answer.
 
 use crate::{
-    activity_log::{Answer, Entry, HIDDEN_INSTRUCTION, HIDDEN_TEXT},
+    activity_log::{Answer, Entry, HIDDEN_INSTRUCTION, HIDDEN_TEXT, STOPPED_ANSWER},
     shell::brief,
 };
 use howlpc::{safety::contract::Impact, skills::replay::Confirmation};
@@ -64,13 +64,16 @@ impl SavedStepQuestion {
             action: format!("{:?} step", self.request.impact),
             result: match answer {
                 Answer::Approved => "will run",
-                Answer::Declined | Answer::TimedOut => "canceled, nothing was run",
+                Answer::Declined | Answer::TimedOut | Answer::Stopped => {
+                    "canceled, nothing was run"
+                }
             }
             .into(),
             approval: match answer {
                 Answer::Approved => "approved by you".into(),
                 Answer::Declined => "declined by you".into(),
                 Answer::TimedOut => format!("no answer in {limit_seconds} s, counted as no"),
+                Answer::Stopped => STOPPED_ANSWER.into(),
             },
         }
     }
@@ -86,19 +89,24 @@ fn opens_first(description: &str) -> Option<&str> {
 }
 
 /// Hand the question to the window thread through `post` and wait for the answer. Only
-/// OK clicked in time approves; a question the window thread drops counts as no.
+/// OK clicked in time approves; a question the window thread drops counts as no. A
+/// stopped replay asks nothing, and a yes that arrives once it is stopped is no.
 pub fn ask_through(
     task: &str,
     request: &Confirmation,
+    stopped: &dyn Fn() -> bool,
     post: &dyn Fn(Box<SavedStepQuestion>),
 ) -> bool {
+    if stopped() {
+        return false;
+    }
     let (reply, answer) = mpsc::channel();
     post(Box::new(SavedStepQuestion {
         task: task.to_owned(),
         request: request.clone(),
         reply,
     }));
-    answer.recv() == Ok(Answer::Approved)
+    answer.recv() == Ok(Answer::Approved) && !stopped()
 }
 
 #[cfg(test)]
@@ -125,7 +133,7 @@ mod tests {
     /// The window thread: answers each question with `answer`, keeping the log line.
     fn answer_with(answer: Option<Answer>, request: &Confirmation) -> (bool, Option<String>) {
         let logged = std::sync::Mutex::new(None);
-        let approved = ask_through("weekly note", request, &|question| {
+        let approved = ask_through("weekly note", request, &|| false, &|question| {
             let Some(answer) = answer else {
                 return;
             };
@@ -160,6 +168,40 @@ mod tests {
         let (approved, line) = answer_with(None, &request(None));
         assert!(!approved, "a question nobody showed is no");
         assert!(line.is_none());
+    }
+
+    #[test]
+    fn a_stopped_replay_asks_nothing_and_an_ok_after_stop_is_no() {
+        let posted = std::cell::Cell::new(false);
+        let approved = ask_through("weekly note", &request(None), &|| true, &|_| {
+            posted.set(true);
+        });
+        assert!(!approved);
+        assert!(!posted.get(), "a stopped replay opens no question");
+
+        let stopped = std::cell::Cell::new(false);
+        let approved = ask_through(
+            "weekly note",
+            &request(None),
+            &|| stopped.get(),
+            &|question| {
+                stopped.set(true);
+                question.reply.send(Answer::Approved).unwrap();
+            },
+        );
+        assert!(!approved, "OK that arrives after Stop runs nothing");
+    }
+
+    #[test]
+    fn a_replay_question_closed_by_stop_is_logged_as_stopped() {
+        let (approved, line) = answer_with(Some(Answer::Stopped), &request(None));
+        assert!(!approved);
+        let line = line.unwrap();
+        assert!(line.contains(STOPPED_ANSWER), "{line}");
+        assert!(line.contains("canceled, nothing was run"), "{line}");
+        for wrong in ["approved", "declined", "no answer in"] {
+            assert!(!line.contains(wrong), "{line}");
+        }
     }
 
     #[test]

@@ -7,12 +7,15 @@
 use super::{
     StoreError, TaskStore,
     record::{Executed, JournalEntry, Outcome, RecordError, record_task},
-    replay::{Confirmation, DesktopOperation, ReplayHost, ReplayOutcome, StopReason, replay_task},
-    task::{AppRef, Task, TitleMatch, WindowMatch, WindowView, parameter_key},
+    replay::{
+        CONTROLS_UNREADABLE, Confirmation, DesktopOperation, ReplayHost, ReplayOutcome, StopReason,
+        replay_task,
+    },
+    task::{AppRef, Task, TaskStep, TitleMatch, WindowMatch, WindowView, parameter_key},
 };
 use crate::{
     actions::{
-        contract::{Action, ExplorerCommand, Route},
+        contract::{Action, ActionError, ExplorerCommand, Route},
         desktop::{
             AppSpec, Chord, DesktopAction, DesktopError, DesktopReport, MAX_WAIT, WaitCondition,
             WindowInfo, WindowQuery, WindowRef, WindowSelector,
@@ -463,9 +466,86 @@ pub trait ReplayUi {
     fn announce_action(&mut self, text: &str) -> bool;
     /// Ask about one risky step; `true` only on an explicit yes. Never remembered.
     fn ask(&mut self, request: &Confirmation) -> bool;
+    /// Note what the replay did, such as for an activity log.
+    fn record(&mut self, _event: ReplayEvent<'_>) {}
+}
+
+/// What a replay did, in order: it started, ran actions, and ended.
+#[derive(Debug)]
+pub enum ReplayEvent<'a> {
+    Started,
+    /// The instruction loop ran, or tried to run, a control action for the zero-based
+    /// `step`. A step that stopped at its question is not reported: the answer is.
+    Acted {
+        step: usize,
+        report: &'a Report,
+    },
+    /// A window action ran for the zero-based `step`, including opening an app or
+    /// switching to a window before a step. `verification` is `None` when the action
+    /// could not be carried out.
+    Desktop {
+        step: usize,
+        operation: &'a DesktopOperation,
+        approved: bool,
+        verification: Option<Verification>,
+    },
+    /// The zero-based `step` finished without an action of its own: a check, or a switch
+    /// to a window that was already in front.
+    Passed {
+        step: usize,
+        task_step: &'a TaskStep,
+    },
+    Ended(&'a ReplayOutcome),
 }
 
 const STOPPED: &str = "you stopped the replay";
+const NOT_APPROVED: &str = "it was not approved";
+const NO_ADMIN: &str = "Howl never runs administrator actions";
+const CONTROL_CHANGED: &str = "the control changed before it could run";
+
+/// Whether the replay stopped because the person pressed the stop key.
+pub fn stopped_by_user(reason: &StopReason) -> bool {
+    matches!(reason, StopReason::Failed(reason) if reason == STOPPED)
+}
+
+/// Whether a failed replay's reason is one of Howl's fixed texts, so it holds no window
+/// title, typed text or launch error and can be shown as is.
+pub fn fixed_reason(reason: &str) -> bool {
+    [
+        NOT_APPROVED,
+        NO_ADMIN,
+        CONTROL_CHANGED,
+        CONTROLS_UNREADABLE,
+        PASSWORD_REFUSAL,
+    ]
+    .contains(&reason)
+        || [ActionError::StaleTarget, ActionError::Unavailable]
+            .into_iter()
+            .any(|error| action_failed(error) == reason)
+        || [
+            DesktopError::EmptyQuery,
+            DesktopError::NoMatch,
+            DesktopError::StaleWindow,
+            DesktopError::NotAppWindow,
+            DesktopError::InvalidApp,
+            DesktopError::AppNotFound,
+            DesktopError::TimeoutTooLong,
+            DesktopError::Minimized,
+            DesktopError::Disabled,
+            DesktopError::UserInputActive,
+            DesktopError::FocusRefused,
+            DesktopError::FocusLost,
+            DesktopError::InputRejected,
+            DesktopError::Unavailable,
+        ]
+        .iter()
+        .any(|error| error.to_string() == reason)
+}
+
+fn action_failed(error: ActionError) -> String {
+    format!("the action failed ({error:?})")
+}
+
 /// How long replay waits for each step's effect: the same as a live instruction, so a
 /// step that verified when it was recorded also verifies when it replays.
 pub const REPLAY_TIMEOUT: Duration = Duration::from_millis(DEFAULT_TIMEOUT_MS);
@@ -488,6 +568,7 @@ pub fn replay(
     timeout: Duration,
 ) -> ReplayReply {
     ui.progress(&format!("Replaying \"{}\"", task.name));
+    ui.record(ReplayEvent::Started);
     let mut host = LoopHost {
         desktop,
         ui,
@@ -497,6 +578,8 @@ pub fn replay(
         snapshot: None,
         approved: None,
         stopped: false,
+        step: 0,
+        logged: false,
     };
     let mut outcome = replay_task(task, &[], &mut host, timeout.max(Duration::from_secs(2)));
     if let ReplayOutcome::Stopped(stop) = &mut outcome
@@ -505,6 +588,7 @@ pub fn replay(
     {
         stop.reason = StopReason::Failed(STOPPED.into());
     }
+    ui.record(ReplayEvent::Ended(&outcome));
     let name = &task.name;
     let reply = match &outcome {
         ReplayOutcome::Completed => SkillReply::done(format!(
@@ -515,7 +599,7 @@ pub fn replay(
         ReplayOutcome::Stopped(stop) => SkillReply {
             message: format!("\"{name}\": {stop}."),
             wolf: match &stop.reason {
-                StopReason::Failed(reason) if reason == STOPPED => WolfState::Stopped,
+                reason if stopped_by_user(reason) => WolfState::Stopped,
                 StopReason::Blocked(_) => WolfState::Stopped,
                 StopReason::Declined(_) => WolfState::NotConfirmed,
                 _ => WolfState::Error,
@@ -538,6 +622,10 @@ struct LoopHost<'a> {
     approved: Option<Confirmation>,
     /// A question was not asked because the person had pressed the stop key.
     stopped: bool,
+    /// The zero-based step being replayed.
+    step: usize,
+    /// Whether that step has written an action line.
+    logged: bool,
 }
 
 impl LoopHost<'_> {
@@ -637,22 +725,29 @@ impl ReplayHost for LoopHost<'_> {
             snapshot,
             Step::new(move |_: &Snapshot| Resolved::Proposal(proposal.clone())),
         );
+        if !matches!(report.outcome, StepOutcome::NeedsConfirmation(_)) {
+            self.logged = true;
+            self.ui.record(ReplayEvent::Acted {
+                step: self.step,
+                report: &report,
+            });
+        }
         match report.outcome {
             StepOutcome::Completed(verification) => Ok(verification),
             StepOutcome::Stopped => Err(STOPPED.into()),
             StepOutcome::NeedsConfirmation(_) if self.ui.stopped() => Err(STOPPED.into()),
-            StepOutcome::NeedsConfirmation(_) => Err("it was not approved".into()),
-            StepOutcome::Blocked => Err("Howl never runs administrator actions".into()),
+            StepOutcome::NeedsConfirmation(_) => Err(NOT_APPROVED.into()),
+            StepOutcome::Blocked => Err(NO_ADMIN.into()),
             StepOutcome::PasswordField => Err(PASSWORD_REFUSAL.into()),
-            StepOutcome::ActionFailed(error) => Err(format!("the action failed ({error:?})")),
+            StepOutcome::ActionFailed(error) => Err(action_failed(error)),
             StepOutcome::Unmatched | StepOutcome::Ambiguous | StepOutcome::Shown => {
-                Err("the control changed before it could run".into())
+                Err(CONTROL_CHANGED.into())
             }
         }
     }
 
     fn desktop(&mut self, operation: &DesktopOperation) -> Result<Verification, String> {
-        self.approved = None;
+        let approved = self.approved.take().is_some();
         self.check_stop()?;
         let action = match operation {
             DesktopOperation::Open(app) => {
@@ -697,10 +792,19 @@ impl ReplayHost for LoopHost<'_> {
         };
         self.scope = None;
         self.snapshot = None;
-        self.desktop
+        let result = self
+            .desktop
             .execute(&action)
             .map(|report| report.verification())
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string());
+        self.logged = true;
+        self.ui.record(ReplayEvent::Desktop {
+            step: self.step,
+            operation,
+            approved,
+            verification: result.as_ref().ok().copied(),
+        });
+        result
     }
 
     fn replaces_existing(&mut self, _command: &ExplorerCommand) -> Result<bool, String> {
@@ -713,7 +817,13 @@ impl ReplayHost for LoopHost<'_> {
             self.stopped = true;
             return false;
         }
-        if !self.ui.ask(request) {
+        let approved = self.ui.ask(request);
+        // Stop closes an open question as a no, and the replay ends as stopped, not declined.
+        if self.ui.stopped() {
+            self.stopped = true;
+            return false;
+        }
+        if !approved {
             return false;
         }
         self.approved = Some(request.clone());
@@ -722,6 +832,20 @@ impl ReplayHost for LoopHost<'_> {
 
     fn announce(&mut self, message: &str) {
         self.ui.progress(message);
+    }
+
+    fn begin_step(&mut self, step: usize) {
+        self.step = step;
+        self.logged = false;
+    }
+
+    fn end_step(&mut self, task_step: &TaskStep) {
+        if !self.logged {
+            self.ui.record(ReplayEvent::Passed {
+                step: self.step,
+                task_step,
+            });
+        }
     }
 }
 
