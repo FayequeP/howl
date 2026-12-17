@@ -5,7 +5,7 @@ use howlpc::planner::{
     grammar::GRAMMAR,
     reply::parse_line,
 };
-use std::time::Duration;
+use std::{cell::Cell, rc::Rc, time::Duration};
 
 const FORM: &str = "Contact us - Example Shop";
 
@@ -263,6 +263,76 @@ fn a_sensitive_step_asks_although_the_model_did_not() {
     assert_eq!((request.act, request.impact), (2, Impact::Send));
     assert_eq!(declined.executed().len(), 1);
     assert_eq!(task.queue().step(2).unwrap().state, StepState::Declined);
+}
+
+#[test]
+fn the_planner_asks_before_clicking_no_in_a_save_prompt_and_a_no_answer_leaves_it_unclicked() {
+    let prompt = |trace: &Trace, question: &str| {
+        FakeScreen::new(
+            trace,
+            "Notepad",
+            &[
+                (30, "other", question),
+                (31, "button", "Yes"),
+                (32, "button", "No"),
+                (33, "button", "Cancel"),
+            ],
+        )
+    };
+    let click = |control: u32| {
+        [
+            r#"{"step":1,"goal":"The prompt is answered"}"#.to_string(),
+            format!(r#"{{"act":1,"step":1,"do":"click","control":{control}}}"#),
+            r#"{"done":"Answered."}"#.to_string(),
+        ]
+    };
+    let rig = |question: &str, control: u32, answers: &[Approval]| {
+        let lines = click(control);
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let mut rig = Rig::new(|model| model.lines(&lines));
+        rig.screen = prompt(&rig.trace, question);
+        rig.approver = ScriptedApprover::new(&rig.trace, answers);
+        rig
+    };
+    let save = "Do you want to save changes to Untitled?";
+
+    let mut declined = rig(save, 32, &[Approval::Declined]);
+    let Outcome::Declined(request) = declined.run(&mut task("Close it without saving")) else {
+        panic!("expected a decline");
+    };
+    assert_eq!(request.impact, Impact::Delete);
+    assert!(
+        declined.executed().is_empty(),
+        "a no answer leaves No unclicked"
+    );
+
+    let mut approved = rig(save, 32, &[Approval::Approved]);
+    assert_eq!(
+        approved.run(&mut task("Close it without saving")),
+        Outcome::Done("Answered.".into())
+    );
+    assert_eq!(approved.approver.requests[0].impact, Impact::Delete);
+    assert_eq!(approved.executed().len(), 1);
+
+    let mut saved = rig(save, 31, &[]);
+    assert_eq!(
+        saved.run(&mut task("Save it")),
+        Outcome::Done("Answered.".into())
+    );
+    assert!(
+        saved.approver.requests.is_empty(),
+        "Yes saves, so it stays routine"
+    );
+
+    let mut other = rig("Do you want to continue?", 32, &[]);
+    assert_eq!(
+        other.run(&mut task("Say no")),
+        Outcome::Done("Answered.".into())
+    );
+    assert!(
+        other.approver.requests.is_empty(),
+        "No elsewhere stays routine"
+    );
 }
 
 #[test]
@@ -1132,4 +1202,59 @@ fn a_key_press_planned_for_a_dialog_does_not_run_after_the_dialog_closed() {
         task.queue().act(1).map(|act| &act.state),
         Some(ActState::Failed(problem)) if problem.contains("not the one this key press was planned for")
     ));
+}
+
+/// Reads the screen through `screen` and marks the read, as a big window does
+/// while the user presses Stop.
+struct MarksRead {
+    screen: FakeScreen,
+    read: Rc<Cell<bool>>,
+}
+
+impl Observer for MarksRead {
+    fn snapshot(&mut self) -> Snapshot {
+        let snapshot = self.screen.snapshot();
+        self.read.set(true);
+        snapshot
+    }
+
+    fn evidence(&mut self, action: &Action, before: &Snapshot) -> Evidence {
+        self.screen.evidence(action, before)
+    }
+}
+
+/// Reports Stop once the screen has been read.
+struct StopOnceRead(Rc<Cell<bool>>);
+
+impl Inbox for StopOnceRead {
+    fn poll(&mut self) -> Option<String> {
+        None
+    }
+
+    fn stopped(&mut self) -> bool {
+        self.0.get()
+    }
+}
+
+#[test]
+fn a_stop_during_the_screen_read_sends_no_request() {
+    let mut rig = Rig::new(|model| model.lines(&FILL));
+    let read = Rc::new(Cell::new(false));
+    let mut executor = rig.screen.clone();
+    let mut observer = MarksRead {
+        screen: rig.screen.clone(),
+        read: read.clone(),
+    };
+    let outcome = task("Fill this form").run(&mut Boundaries {
+        model: &mut rig.model,
+        executor: &mut executor,
+        observer: &mut observer,
+        approver: &mut rig.approver,
+        inbox: &mut StopOnceRead(read.clone()),
+        clock: &rig.clock,
+    });
+    assert!(read.get(), "the screen was read");
+    assert_eq!(outcome, Outcome::Stopped);
+    assert!(rig.model.prompts.is_empty(), "the model got no request");
+    assert!(rig.executed().is_empty());
 }

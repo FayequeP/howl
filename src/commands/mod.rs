@@ -650,6 +650,79 @@ pub(crate) fn text_impact(text: &str) -> Impact {
     }
 }
 
+/// A button named just "No". In a save prompt it closes without saving.
+pub(crate) fn names_only_no(name: &str) -> bool {
+    normalize_name(name)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .eq(["no"])
+}
+
+/// Text that asks whether to save changes, as a save prompt does: "Do you want to save
+/// changes to Untitled?", "Want to save your changes to 'Book1.xlsx'?", "You have
+/// unsaved changes. Save them before closing?" or Notepad++'s "Save file \"new 1\" ?".
+/// The prompt's No button leaves the unsaved work behind, so it asks like a Delete.
+pub(crate) fn asks_to_save(text: &str) -> bool {
+    const ASKING: &[&[&str]] = &[
+        &["save", "changes"],
+        &["save", "the", "changes"],
+        &["save", "your", "changes"],
+        &["save", "all", "changes"],
+        &["want", "to", "save"],
+        &["unsaved", "changes"],
+        &["not", "been", "saved"],
+    ];
+    // "Save ... before closing?" may name the document in between, as in "Save the
+    // document before closing?" or "Save Untitled before closing?".
+    const BEFORE_WITHIN: usize = 6;
+    let asks = save_question(&text.to_lowercase());
+    let text = normalize_name(text);
+    let words: Vec<&str> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let near_before = words.iter().enumerate().any(|(at, word)| {
+        *word == "save"
+            && words[at + 1..]
+                .iter()
+                .take(BEFORE_WITHIN)
+                .any(|word| *word == "before")
+    });
+    asks || near_before
+        || ASKING
+            .iter()
+            .any(|phrase| words.windows(phrase.len()).any(|window| window == *phrase))
+}
+
+/// A sentence with "save" that ends in a question mark, or "save ... before" in one
+/// sentence, however long the name in between, as in "Save \"Q3 budget review final
+/// v2.xlsx\" before closing?" or "Would you like to save Untitled?". Only a question mark
+/// ends a sentence: a full stop or "!" may belong to a name, as in "Dr. Smith.docx" or
+/// "Wow! notes.docx", and Windows file names cannot hold a question mark. Text that mentions
+/// saving and asks something else, as in "Save failed. Try again?", asks too, since an
+/// extra question is the safe side.
+fn save_question(text: &str) -> bool {
+    let mut saving = false;
+    for token in text.split_whitespace() {
+        for word in token
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+        {
+            if saving && word == "before" {
+                return true;
+            }
+            saving |= word == "save";
+        }
+        if token.ends_with('?') {
+            if saving {
+                return true;
+            }
+            saving = false;
+        }
+    }
+    false
+}
+
 /// Formatting a disk, drive, partition, volume or card erases it, and so does a name
 /// with a drive letter such as "E:". "Format" on its own opens the Format menu and
 /// formats text with a text word, as in "Format Painter" or "Format Cells...".

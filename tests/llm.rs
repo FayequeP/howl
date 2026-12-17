@@ -8,7 +8,7 @@ use howlpc::{
         server::{API_KEY_ENV, Endpoint, llama_command},
     },
     planner::{
-        Boundaries, Clock, Limits, Model, Outcome, Prompt, Stuck, Task,
+        Boundaries, Clock, Limits, Model, ModelError, Outcome, Prompt, Stuck, Task,
         fakes::{FakeClock, FakeScreen, ScriptedApprover, trace},
     },
 };
@@ -354,6 +354,28 @@ fn after_an_idle_unload_the_model_reports_loading_and_gets_its_state_back() {
         "the reply after the unload restores the system prompt's state"
     );
     assert_eq!(rig.ports().len(), 1, "the same server woke up");
+}
+
+#[test]
+fn a_no_after_a_cold_start_and_the_warm_up_sends_nothing() {
+    let rig = Rig::new("cold-no").installed();
+    let mut model = rig.model("loading");
+    let mut when_asked = Vec::new();
+
+    let reply: Vec<_> = model
+        .reply_if(&prompt(), &mut || {
+            when_asked.push((rig.ports().len(), rig.lines("slots.txt")));
+            false
+        })
+        .collect();
+
+    assert_eq!(reply, [Err(ModelError::not_sent())]);
+    assert_eq!(when_asked.len(), 1, "asked once");
+    let (servers, warm_up) = &when_asked[0];
+    assert_eq!(*servers, 1, "asked after the server started");
+    assert_eq!(warm_up[0], "prime", "asked after the warm-up: {warm_up:?}");
+    assert!(model.is_running());
+    assert!(rig.requests().is_empty(), "the server got no request");
 }
 
 #[test]

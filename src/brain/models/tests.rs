@@ -699,6 +699,57 @@ fn chatgpt_streams_with_the_plan_token_and_reports_each_failure() {
 }
 
 #[test]
+fn the_send_check_comes_after_the_sign_in_renewal_and_a_no_sends_nothing() {
+    let _serial = crate::brain::test_serial();
+    let credentials = CredentialStore::default();
+    let store = ChatGptSignIn::new(credentials.clone());
+    let reply = || {
+        sse(&[
+            delta("{\"done\":\"Done.\"}"),
+            json!({"type":"response.completed","response":{}}),
+        ])
+    };
+    let renewed = || {
+        http(
+            "200 OK",
+            "application/json",
+            &json!({"access_token":"access-renewed","token_type":"Bearer","expires_in":3600})
+                .to_string(),
+        )
+    };
+    for allowed in [false, true] {
+        let stale = siwc::save_test_session(&store, "renewing", now() - 10).unwrap();
+        let token = FakeServer::new(vec![renewed()]);
+        let resource = FakeServer::new(vec![reply()]);
+        let mut model = chatgpt(
+            &credentials,
+            &token.url,
+            &resource.url,
+            stale.registration_id(),
+        );
+        let mut renewals_when_asked = Vec::new();
+        let mut may_send = || {
+            renewals_when_asked.push(token.seen().len());
+            allowed
+        };
+        let items: Vec<_> = model.reply_if(&prompt(), &mut may_send).collect();
+
+        assert_eq!(renewals_when_asked, [1], "asked once, after the renewal");
+        if allowed {
+            assert_eq!(items, [Ok("{\"done\":\"Done.\"}".to_owned())]);
+            assert_eq!(
+                resource.seen()[0].header("authorization"),
+                Some("Bearer access-renewed")
+            );
+        } else {
+            assert_eq!(items, [Err(ModelError::not_sent())]);
+            assert!(resource.seen().is_empty(), "the prompt never left");
+            assert_eq!(model.last_failure(), None);
+        }
+    }
+}
+
+#[test]
 fn settings_validate_addresses_and_keep_local_on_this_pc() {
     let ok = |s: ModelSettings| assert_eq!(s.validate(), Ok(()), "{s:?}");
     let bad =
