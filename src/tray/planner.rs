@@ -30,7 +30,7 @@ use howlpc::{
         contract::{Impact as ProductImpact, Proposal},
         secret_field, typing_into,
     },
-    uia::contract::{ElementRef, Role, Snapshot, TreeQuality},
+    uia::contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
     verification::{EventVerifier, contract::Verification},
 };
 use std::{
@@ -315,6 +315,23 @@ fn log_words(description: &str, op: &Op) -> (String, String) {
     }
 }
 
+/// `description` with `element`'s quoted name replaced by the label the activity log
+/// gives that control, as Windows can fill an edit's name from what it holds.
+fn log_description(description: &str, element: &Element, op: &Op) -> String {
+    let operation = loop_operation(op);
+    let instruction = activity_log::instruction_text(description, operation.as_ref());
+    let label = activity_log::control_text(
+        &element.name,
+        element.role,
+        operation.as_ref(),
+        &instruction,
+    );
+    if label == element.name {
+        return description.to_owned();
+    }
+    description.replacen(&safety::quote(&element.name, 60), &label, 1)
+}
+
 /// Whether pressing `keys` types a character, so a run of presses could spell out text.
 /// Ctrl+Alt counts too, as AltGr types characters on many layouts.
 fn types_a_character(keys: &str) -> bool {
@@ -362,36 +379,48 @@ impl State<'_, '_> {
         (self.people.stopped)()
     }
 
+    /// The control `op` acts on in the latest read.
+    fn element(&self, op: &Op) -> Option<&Element> {
+        let read = self.last.as_ref()?;
+        let reference = read.refs.get(&op.control()?)?;
+        read.snapshot
+            .elements
+            .iter()
+            .find(|element| element.reference == *reference)
+    }
+
+    /// The activity log's instruction, control and action for `op`, described by Howl
+    /// as `description`, with no typed text and no field contents.
+    fn log_words(&self, description: &str, op: &Op) -> (String, String, String) {
+        let description = self.element(op).map_or_else(
+            || description.to_owned(),
+            |element| log_description(description, element, op),
+        );
+        let (instruction, action) = log_words(&description, op);
+        let control = self.control_name(op, &instruction);
+        (instruction, control, action)
+    }
+
     /// The control `op` acts on in the latest read, named for the activity log as
     /// [`activity_log::control_text`] names it, or "-".
     fn control_name(&self, op: &Op, instruction: &str) -> String {
-        op.control()
-            .zip(self.last.as_ref())
-            .and_then(|(id, read)| {
-                let reference = read.refs.get(&id)?;
-                read.snapshot
-                    .elements
-                    .iter()
-                    .find(|element| element.reference == *reference)
-            })
-            .map_or_else(
-                || "-".to_owned(),
-                |element| {
-                    let operation = loop_operation(op);
-                    activity_log::control_text(
-                        &element.name,
-                        element.role,
-                        operation.as_ref(),
-                        instruction,
-                    )
-                },
-            )
+        self.element(op).map_or_else(
+            || "-".to_owned(),
+            |element| {
+                let operation = loop_operation(op);
+                activity_log::control_text(
+                    &element.name,
+                    element.role,
+                    operation.as_ref(),
+                    instruction,
+                )
+            },
+        )
     }
 
     /// Write the user's answer about `op` to the activity log.
     fn log_answer(&self, description: &str, op: &Op, answer: Answer) {
-        let (instruction, action) = log_words(description, op);
-        let control = self.control_name(op, &instruction);
+        let (instruction, control, action) = self.log_words(description, op);
         (self.people.log)(Entry::answered(
             instruction,
             control,
@@ -455,9 +484,8 @@ impl State<'_, '_> {
             Op::Open { .. } | Op::Press { .. } => {
                 let (execution, ran) = self.run_on_desk(&action.op);
                 if let Some(outcome) = ran {
-                    let (instruction, words) =
-                        log_words(&safety::describe(action, table), &action.op);
-                    let control = self.control_name(&action.op, &instruction);
+                    let (instruction, control, words) =
+                        self.log_words(&safety::describe(action, table), &action.op);
                     (self.people.log)(Entry::window_step(
                         instruction,
                         control,
@@ -587,6 +615,11 @@ impl State<'_, '_> {
             action: UiAction { target, operation },
             impact: product_impact(safety::classify(action, table)),
         };
+        let description = safety::describe(action, table);
+        let log_description = self.element(&action.op).map_or_else(
+            || description.clone(),
+            |element| log_description(&description, element, &action.op),
+        );
         let State {
             desk,
             people,
@@ -598,7 +631,8 @@ impl State<'_, '_> {
             people,
             progress,
             approved,
-            description: safety::describe(action, table),
+            description,
+            log_description,
             model_note: action.confirm.clone(),
             halt: None,
         };
@@ -627,7 +661,7 @@ impl State<'_, '_> {
             operator
                 .people
                 .presenter
-                .step_done(&operator.description, &report);
+                .step_done(&operator.log_description, &report);
         }
         if let Some(halt) = operator.halt {
             self.halt = Some(halt);
@@ -680,6 +714,9 @@ struct TaskOperator<'a, 'p> {
     progress: &'a str,
     approved: Option<Impact>,
     description: String,
+    /// `description` for the activity log, without the control's name where it may hold
+    /// field contents.
+    log_description: String,
     model_note: Option<String>,
     /// Why the task stops after the user did not say yes.
     halt: Option<Halt>,
@@ -701,7 +738,7 @@ impl Operator for TaskOperator<'_, '_> {
         });
         if let Some(answer) = answer {
             let instruction =
-                activity_log::instruction_text(&self.description, Some(planned.operation));
+                activity_log::instruction_text(&self.log_description, Some(planned.operation));
             let control = activity_log::control_text(
                 &planned.target.name,
                 planned.target.role,
@@ -2210,7 +2247,7 @@ mod tests {
         assert_eq!(
             fields(&lines[0]),
             [
-                "instruction: Click \"Name\" (edit) in \"Contact us - Example Shop\"",
+                "instruction: Click edit box (edit) in \"Contact us - Example Shop\"",
                 "control: edit box",
                 "action: click",
                 "result: done",
@@ -2220,7 +2257,7 @@ mod tests {
         assert_eq!(
             fields(&lines[1]),
             [
-                "instruction: Type \"[typed text hidden]\" into \"Email\" (edit) in \"Contact us - Example Shop\"",
+                "instruction: Type \"[typed text hidden]\" into edit box (edit) in \"Contact us - Example Shop\"",
                 "control: edit box",
                 "action: type 21 characters (text not logged)",
                 "result: done",
@@ -2236,7 +2273,7 @@ mod tests {
     }
 
     #[test]
-    fn a_planner_answer_names_its_control_like_every_other_log_line() {
+    fn a_planner_log_line_never_holds_a_field_name_that_echoes_its_contents() {
         let mut rig = Rig::new();
         rig.desk.windows[0] = Window::new(
             "Contact us - Example Shop",
@@ -2250,9 +2287,17 @@ mod tests {
         ]]);
         rig.run(&mut task("fill in the box"), &mut model, true, usize::MAX);
         let lines = rig.log_lines();
-        assert!(!lines.is_empty(), "the invented text is asked about first");
+        assert_eq!(
+            lines.len(),
+            2,
+            "the question about invented text, then the step: {lines:#?}"
+        );
         for line in &lines {
             assert_eq!(fields(line)[1], "control: edit box", "{line}");
+            let lower = line.to_lowercase();
+            for leak in ["hunter", "horse", "correct"] {
+                assert!(!lower.contains(leak), "{leak} leaked into {line}");
+            }
         }
     }
 

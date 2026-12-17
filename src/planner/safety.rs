@@ -400,7 +400,8 @@ pub fn classify(action: &Action, snapshot: &Snapshot) -> Impact {
     }
 }
 
-fn quote(text: &str, max: usize) -> String {
+/// `text` in quotes as [`describe`] writes it, cut after `max` characters.
+pub fn quote(text: &str, max: usize) -> String {
     let flat: String = text
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
