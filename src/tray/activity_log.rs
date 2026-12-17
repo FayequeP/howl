@@ -342,7 +342,7 @@ impl Entry {
 
 /// The instruction as it may be written down: any value Howl was asked to type is
 /// replaced, and an instruction whose typed text cannot be picked out is hidden whole.
-pub fn instruction_text(clause: &str, operation: Option<&Operation>) -> String {
+fn instruction_text(clause: &str, operation: Option<&Operation>) -> String {
     let clause = clause.trim();
     match operation.and_then(typed_text) {
         Some(value) if !value.trim().is_empty() => {

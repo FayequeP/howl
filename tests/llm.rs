@@ -370,7 +370,11 @@ fn a_no_after_a_cold_start_and_the_warm_up_sends_nothing() {
         .collect();
 
     assert_eq!(reply, [Err(ModelError::not_sent())]);
-    assert_eq!(when_asked.len(), 2, "asked before the warm-up and the reply");
+    assert_eq!(
+        when_asked.len(),
+        2,
+        "asked before the warm-up and the reply"
+    );
     let (servers, warm_up) = &when_asked[1];
     assert_eq!(*servers, 1, "asked after the server started");
     assert_eq!(warm_up[0], "prime", "asked after the warm-up: {warm_up:?}");
