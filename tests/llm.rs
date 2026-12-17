@@ -365,16 +365,32 @@ fn a_no_after_a_cold_start_and_the_warm_up_sends_nothing() {
     let reply: Vec<_> = model
         .reply_if(&prompt(), &mut || {
             when_asked.push((rig.ports().len(), rig.lines("slots.txt")));
-            false
+            when_asked.len() == 1
         })
         .collect();
 
     assert_eq!(reply, [Err(ModelError::not_sent())]);
-    assert_eq!(when_asked.len(), 1, "asked once");
-    let (servers, warm_up) = &when_asked[0];
+    assert_eq!(when_asked.len(), 2, "asked before the warm-up and the reply");
+    let (servers, warm_up) = &when_asked[1];
     assert_eq!(*servers, 1, "asked after the server started");
     assert_eq!(warm_up[0], "prime", "asked after the warm-up: {warm_up:?}");
     assert!(model.is_running());
+    assert!(rig.requests().is_empty(), "the server got no request");
+}
+
+#[test]
+fn a_stop_before_the_model_is_asked_sends_no_warm_up() {
+    let rig = Rig::new("stop-early").installed();
+    let mut model = rig.model("loading");
+
+    let reply: Vec<_> = model.reply_if(&prompt(), &mut || false).collect();
+
+    assert_eq!(reply, [Err(ModelError::not_sent())]);
+    assert!(
+        rig.lines("slots.txt").is_empty(),
+        "no warm-up was sent: {:?}",
+        rig.lines("slots.txt")
+    );
     assert!(rig.requests().is_empty(), "the server got no request");
 }
 
