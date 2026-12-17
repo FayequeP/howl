@@ -268,6 +268,7 @@ fn follow_up(
     guide: Option<GuideFollowUp>,
 ) -> Option<PendingClarification> {
     guide.map(|guide| PendingClarification {
+        earlier: Default::default(),
         original_command: command.to_string(),
         spoken,
         remaining: String::new(),
@@ -288,6 +289,7 @@ fn shown(
             clarification,
             confirmation: None,
             executed_any: false,
+            skipped_any: false,
             bounds,
             dialog: None,
             tour: None,
@@ -320,7 +322,7 @@ mod tests {
     };
     use howlpc::{
         actions::contract::{Action, ActionError, Operation, Receipt, Route},
-        core::contract::{Report, Scope, StepOutcome},
+        core::contract::{Proceed, Report, Scope, StepOutcome},
         overlay::contract::WolfState,
         uia::contract::{
             Bounds, ChangeKind, Element, ElementRef, Role, Snapshot, TreeQuality, UiEvent,
@@ -458,9 +460,9 @@ mod tests {
             false
         }
 
-        fn about_to_act(&mut self, preview: &Preview) -> bool {
+        fn about_to_act(&mut self, preview: &Preview) -> Proceed {
             self.0.push(preview.clone());
-            true
+            Proceed::Act
         }
 
         fn step_done(&mut self, clause: &str, report: &Report) {

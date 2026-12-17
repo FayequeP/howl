@@ -2,6 +2,7 @@ pub mod contract;
 pub mod explorer;
 pub mod gestures;
 pub mod guide;
+pub mod preview;
 pub mod speech;
 
 use crate::{
@@ -368,6 +369,7 @@ pub fn vocabulary(snapshot: &Snapshot) -> Vec<String> {
         GRAMMAR_WORDS,
         guide::GUIDE_WORDS,
         gestures::GESTURE_WORDS,
+        preview::PREVIEW_WORDS,
     ]
     .concat()
     .into_iter()

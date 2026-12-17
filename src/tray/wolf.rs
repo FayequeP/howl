@@ -33,6 +33,7 @@ pub fn finished(outcome: Option<StepOutcome>) -> WolfState {
         Some(StepOutcome::Shown) => WolfState::Targeting,
         Some(
             StepOutcome::Completed(Verification::Unknown)
+            | StepOutcome::Skipped
             | StepOutcome::NeedsConfirmation(_)
             | StepOutcome::Unmatched
             | StepOutcome::Ambiguous,
