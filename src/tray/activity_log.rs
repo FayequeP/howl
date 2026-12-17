@@ -1350,7 +1350,7 @@ mod tests {
             skills::{
                 contract::Anchor,
                 replay::Confirmation,
-                session::{ReplayDesktop, ReplayUi, replay},
+                session::{ReplayDesktop, ReplayUi, preview, replay},
                 task::{AppRef, Task, TaskOperation, TaskStep, Template, WindowMatch},
             },
             uia::contract::{
@@ -1443,6 +1443,8 @@ mod tests {
             answer: Answer,
             stop_at: Option<&'a str>,
             stopped: Cell<bool>,
+            /// The person picks Skip when this control is shown in preview.
+            skip_at: Option<&'a str>,
         }
 
         impl ReplayUi for Person<'_> {
@@ -1455,6 +1457,9 @@ mod tests {
             fn outline(&mut self, planned: &Planned<'_>) -> Proceed {
                 if self.stop_at == Some(planned.target.name.as_str()) {
                     self.stopped.set(true);
+                }
+                if self.skip_at == Some(planned.target.name.as_str()) {
+                    return Proceed::Skip;
                 }
                 (!self.stopped.get()).into()
             }
@@ -1529,8 +1534,24 @@ mod tests {
             name: &str,
             task: &Task,
             answer: Answer,
-            stop_at: Option<&str>,
+            stop_at: Option<&'static str>,
         ) -> Vec<String> {
+            logged(name, |desk, person| {
+                person.answer = answer;
+                person.stop_at = stop_at;
+                replay(
+                    task,
+                    desk,
+                    person,
+                    &FixedPolicy,
+                    Duration::from_millis(50),
+                );
+            })
+        }
+
+        /// Run `run` on Notepad's desk with a person who declines, and return the log's
+        /// entries, one per line, checking that no typed text reached them.
+        fn logged(name: &str, run: impl FnOnce(&mut Desk, &mut Person<'_>)) -> Vec<String> {
             let (log, path) = temp_log(name);
             let mut desk = Desk(FixtureDesktop::new([(
                 "notepad.exe".to_owned(),
@@ -1538,17 +1559,12 @@ mod tests {
             )]));
             let mut person = Person {
                 log: &log,
-                answer,
-                stop_at,
+                answer: Answer::Declined,
+                stop_at: None,
                 stopped: Cell::new(false),
+                skip_at: None,
             };
-            replay(
-                task,
-                &mut desk,
-                &mut person,
-                &FixedPolicy,
-                Duration::from_millis(50),
-            );
+            run(&mut desk, &mut person);
             let text = fs::read_to_string(&path).unwrap();
             let _ = fs::remove_dir_all(path.parent().unwrap());
             for leak in [SECRET, "4417", "meet me"] {
@@ -1578,6 +1594,36 @@ mod tests {
                     "instruction: replay \"weekly note\" | control: - | action: - | result: completed | approval: -",
                 ]
             );
+        }
+
+        #[test]
+        fn a_preview_logs_each_step_as_shown_and_a_skip_as_skipped_without_the_typed_text() {
+            let lines = logged("replay-preview", |desk, person| {
+                preview(&task("Save"), desk, person);
+            });
+            assert_eq!(
+                columns(&lines),
+                [
+                    "instruction: replay \"weekly note\", step 1 | control: - | action: - | result: shown in preview, nothing was run | approval: -",
+                    "instruction: replay \"weekly note\", step 2 | control: - | action: - | result: shown in preview, not on screen now, nothing was run | approval: -",
+                    "instruction: replay \"weekly note\", step 3 | control: - | action: - | result: shown in preview, not on screen now, nothing was run | approval: -",
+                ]
+            );
+            let lines = logged("replay-skip", |desk, person| {
+                person.skip_at = Some("Text editor");
+                replay(
+                    &task("Save"),
+                    desk,
+                    person,
+                    &FixedPolicy,
+                    Duration::from_millis(50),
+                );
+            });
+            assert!(
+                lines[2].contains("step 2 | control: edit box | action: type 23 characters (text not logged) | result: skipped by you in preview, nothing was run"),
+                "{lines:#?}"
+            );
+            assert!(lines[3].contains("step 3 | control: Save | action: click | result: done"), "{lines:#?}");
         }
 
         #[test]

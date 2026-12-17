@@ -1618,9 +1618,9 @@ mod tray_skills {
             replay::{Confirmation, ReplayOutcome},
             session::{
                 FieldReading, Journal, REPLAY_TIMEOUT, ReplayDesktop, ReplayUi, SkillCommand,
-                delete, is_saved, list, parse_command, password_evidence, replay, save,
+                delete, is_saved, list, parse_command, password_evidence, preview, replay, save,
             },
-            task::WindowView,
+            task::{TaskOperation, TaskStep, WindowView},
         },
         uia::contract::{
             Bounds, ChangeKind, Element, ElementRef, Role, Snapshot, TreeQuality, UiEvent,
@@ -2033,6 +2033,125 @@ mod tray_skills {
             *desk.log.borrow(),
             ["SetValue(\"Monday notes\") Text editor"]
         );
+    }
+
+    #[test]
+    fn a_preview_shows_every_step_in_turn_marks_the_missing_one_and_runs_nothing() {
+        let mut desk = desk(&[]);
+        let store = saved_store(
+            "tray-preview",
+            &mut desk,
+            &[
+                ("Text editor", typed("Monday notes")),
+                ("Save", Operation::Invoke),
+            ],
+        );
+        let mut task = store.task("weekly note").unwrap().clone();
+        task.steps.push(TaskStep::Control {
+            anchor: howlpc::skills::contract::Anchor {
+                role: Role::Button,
+                name: "Publish".into(),
+            },
+            operation: TaskOperation::Invoke,
+            impact: Impact::Routine,
+        });
+        desk.log.borrow_mut().clear();
+
+        let mut person = Person::default();
+        let previewed = preview(&task, &mut desk, &mut person);
+        assert!(desk.log.borrow().is_empty(), "{:?}", desk.log.borrow());
+        let shown: Vec<&str> = person.shown.iter().map(|(text, _)| text.as_str()).collect();
+        assert_eq!(
+            shown,
+            [
+                "Step 1 of 3: type \"Monday notes\" into field \"Text editor\"",
+                "Step 2 of 3: press button \"Save\"",
+                "Step 3 of 3: press button \"Publish\" (not on screen now)",
+            ]
+        );
+        assert!(person.outlined.is_empty() && person.asked.is_empty());
+        assert!(!previewed.ended);
+        assert_eq!(
+            previewed.reply.message,
+            "Previewed \"weekly note\" (3 steps). Nothing was run. Not on screen now: step 3."
+        );
+    }
+
+    #[test]
+    fn a_stopped_preview_shows_no_more_steps_and_runs_nothing() {
+        let mut desk = desk(&[]);
+        let store = saved_store(
+            "tray-preview-stop",
+            &mut desk,
+            &[
+                ("Text editor", typed("Monday notes")),
+                ("Save", Operation::Invoke),
+            ],
+        );
+        let task = store.task("weekly note").unwrap().clone();
+        desk.log.borrow_mut().clear();
+        let mut person = Person::default();
+        person.stop.set(true);
+        let previewed = preview(&task, &mut desk, &mut person);
+        assert!(previewed.ended);
+        assert_eq!(previewed.reply.wolf, WolfState::Stopped);
+        assert!(person.shown.len() <= 1);
+        assert!(desk.log.borrow().is_empty());
+    }
+
+    #[test]
+    fn skip_in_a_replay_leaves_that_step_out_and_runs_the_rest() {
+        let mut desk = desk(&[]);
+        let store = saved_store(
+            "tray-skip",
+            &mut desk,
+            &[
+                ("Text editor", typed("Monday notes")),
+                ("Save", Operation::Invoke),
+            ],
+        );
+        let task = store.task("weekly note").unwrap().clone();
+        desk.log.borrow_mut().clear();
+        let mut person = Person {
+            picks: VecDeque::from([Proceed::Skip]),
+            ..Person::default()
+        };
+        let result = replay(&task, &mut desk, &mut person, &FixedPolicy, TIMEOUT);
+        assert_eq!(
+            result.outcome,
+            ReplayOutcome::Completed,
+            "{}",
+            result.reply.message
+        );
+        assert_eq!(*desk.log.borrow(), ["Invoke Save"], "the skipped step never ran");
+        assert_eq!(person.outlined, ["Text editor", "Save"]);
+        assert_eq!(
+            result.reply.message,
+            "Replayed \"weekly note\" (2 steps, 1 skipped)."
+        );
+    }
+
+    #[test]
+    fn stop_on_a_replay_step_shown_in_preview_runs_nothing() {
+        let mut desk = desk(&[]);
+        let store = saved_store(
+            "tray-preview-replay-stop",
+            &mut desk,
+            &[
+                ("Text editor", typed("Monday notes")),
+                ("Save", Operation::Invoke),
+            ],
+        );
+        let task = store.task("weekly note").unwrap().clone();
+        desk.log.borrow_mut().clear();
+        let mut person = Person {
+            picks: VecDeque::from([Proceed::Stop]),
+            ..Person::default()
+        };
+        let result = replay(&task, &mut desk, &mut person, &FixedPolicy, TIMEOUT);
+        assert_ne!(result.outcome, ReplayOutcome::Completed);
+        assert!(desk.log.borrow().is_empty(), "{:?}", desk.log.borrow());
+        assert_eq!(person.outlined, ["Text editor"]);
     }
 
     #[test]
