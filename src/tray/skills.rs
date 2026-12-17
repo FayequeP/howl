@@ -448,7 +448,7 @@ mod tests {
         assert_eq!(menu_choice(MENU_FIRST - 1, &names), None);
     }
 
-    use crate::shell::execute_command_in_window;
+    use crate::shell::{NoPresenter, execute_approved_in_window, execute_command_in_window};
     use howlpc::{
         actions::{
             contract::{Action, ActionError, Receipt, Route},
@@ -591,7 +591,26 @@ mod tests {
             stop_after: None,
             paused: true,
         };
-        let outcome = through_recorder(&mut desk, &mut controls, "drag Report to Archive");
+        let asked = execute_command_in_window(
+            &mut desk,
+            &mut NoPresenter,
+            "drag Report to Archive",
+            false,
+            None,
+            None,
+            None,
+            Duration::from_millis(50),
+        );
+        let confirmation = asked.confirmation.expect("a drag asks as a move");
+        let mut journal = Journal::default();
+        let outcome = execute_approved_in_window(
+            &mut desk,
+            &mut Recorder::new(&mut controls, &mut journal),
+            &confirmation,
+            None,
+            Duration::from_millis(50),
+        )
+        .outcome;
         assert_eq!(outcome, StepOutcome::Stopped);
         assert!(
             !desk

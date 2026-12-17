@@ -610,21 +610,33 @@ $colors.AccessibleName = 'Colors'
 $colors.Location = New-Object Drawing.Point(300, 40)
 $colors.Size = New-Object Drawing.Size(160, 80)
 $colors.Add_SelectedIndexChanged({ $form.Text = 'Howl color ' + $colors.SelectedItem })
-$level = New-Object Windows.Forms.TrackBar
-$level.AccessibleName = 'Level'
-$level.Minimum = 0
-$level.Maximum = 10
-$level.Location = New-Object Drawing.Point(300, 250)
-$level.Size = New-Object Drawing.Size(160, 45)
-$level.Add_ValueChanged({ $form.Text = 'Howl level ' + $level.Value })
 $secret = New-Object Windows.Forms.TextBox
 $secret.UseSystemPasswordChar = $true
 $secret.AccessibleName = 'Secret'
 $secret.Location = New-Object Drawing.Point(20, 260)
 $secret.Width = 200
-$form.Controls.AddRange(@($size, $double, $notes, $source, $target, $colors, $level, $secret))
+$form.Controls.AddRange(@($size, $double, $notes, $source, $target, $colors, $secret))
 $form.Add_Shown({ $form.Activate() })
 [Windows.Forms.Application]::Run($form)
+"#;
+
+/// A WPF window with one slider, which UI Automation exposes with RangeValue.
+const SLIDER_FIXTURE: &str = r#"
+Add-Type -AssemblyName PresentationFramework
+$window = New-Object Windows.Window
+$window.Title = 'Howl slider fixture'
+$window.Width = 360
+$window.Height = 160
+$window.Topmost = $true
+$window.WindowStartupLocation = 'CenterScreen'
+$level = New-Object Windows.Controls.Slider
+$level.Minimum = 0
+$level.Maximum = 10
+$level.Margin = '20'
+[Windows.Automation.AutomationProperties]::SetName($level, 'Level')
+$level.Add_ValueChanged({ $window.Title = 'Howl level ' + $level.Value })
+$window.Content = $level
+[void]$window.ShowDialog()
 "#;
 
 struct GestureFixture {
@@ -635,17 +647,16 @@ struct GestureFixture {
 
 impl GestureFixture {
     fn launch() -> Self {
+        Self::launch_script(GESTURE_FIXTURE, "Drop target")
+    }
+
+    /// Start `script` in PowerShell and wait until its window lists `ready`.
+    fn launch_script(script: &str, ready: &str) -> Self {
         let process = Launched(
             Command::new("powershell.exe")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-STA",
-                    "-Command",
-                    GESTURE_FIXTURE,
-                ])
+                .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
                 .spawn()
-                .expect("launch the Windows Forms gesture fixture"),
+                .expect("launch the gesture fixture"),
         );
         let pid = process.0.id();
         let (reader, _events, executor) = until("the gesture fixture window", || {
@@ -662,7 +673,7 @@ impl GestureFixture {
                 .snapshot()
                 .elements
                 .iter()
-                .any(|element| element.name == "Drop target")
+                .any(|element| element.name == ready)
                 .then_some(())
         });
         fixture
@@ -901,7 +912,7 @@ fn double_click_and_drag_take_effect_and_hold_nothing() {
 #[test]
 #[ignore = "requires an interactive Windows desktop"]
 fn a_slider_drag_sets_its_value_through_range_value_without_the_pointer() {
-    let mut fixture = GestureFixture::launch();
+    let mut fixture = GestureFixture::launch_script(SLIDER_FIXTURE, "Level");
     let (result, asked) = fixture.run(
         |s| Gesture::Slide {
             target: named(s, "Level"),
