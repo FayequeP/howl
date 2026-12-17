@@ -698,8 +698,8 @@ impl State<'_, '_> {
 
     /// Play a point action at the pixels of the screenshot the model was sent. Howl reads
     /// what is at each point first: a control of the table there gets every rule a click
-    /// on it gets, and a drag may not start or end on one, since dragging controls by
-    /// their ids has its own checks. The desk looks again right before sending. The
+    /// on it gets, and a drag between two elements where one is such a control asks as a
+    /// move, as a drag by ids does. The desk looks again right before sending. The
     /// action counts as seen only when the window's pixels changed.
     fn run_pointer(
         &mut self,
@@ -745,13 +745,14 @@ impl State<'_, '_> {
             .filter_map(|spot| spot.found.as_ref())
             .map(|found| self.row_at(found, table))
             .collect();
+        // A drag from one element to another where either is a control of the table
+        // moves something between controls, as a drag by ids does, so it asks as a move
+        // unless something graver applies. A drag within one surface, such as a canvas,
+        // moves nothing between controls.
+        let between_controls = matches!(pointer, Pointer::Drag(_))
+            && rows.iter().any(|(_, in_table)| *in_table)
+            && spots[0].found != spots[1].found;
         if matches!(pointer, Pointer::Drag(_)) {
-            if let Some((row, _)) = rows.iter().find(|(_, in_table)| *in_table) {
-                return Execution::Failed(format!(
-                    "the drag starts or ends on control {}; drag controls by their ids",
-                    row.id
-                ));
-            }
             if spots
                 .iter()
                 .any(|spot| spot.found.as_ref().and_then(|found| found.password) == Some(true))
@@ -761,7 +762,10 @@ impl State<'_, '_> {
             }
         }
         let hits: Vec<&Control> = rows.iter().map(|(row, _)| row).collect();
-        let impact = safety::point_impact(pointer, what, &hits, table);
+        let impact = match safety::point_impact(pointer, what, &hits, table) {
+            Impact::Routine if between_controls => Impact::Move,
+            impact => impact,
+        };
         let asked = approved;
         let mut approved = asked.is_some();
         if impact.needs_approval() && asked != Some(impact) {
@@ -2077,6 +2081,8 @@ mod tests {
     struct Canvas {
         frame: Frame,
         found: Option<Found>,
+        /// Found instead in the right half of the window, when set.
+        found_right: Option<Found>,
         still: bool,
     }
 
@@ -2089,6 +2095,7 @@ mod tests {
                     bgra: vec![255; width as usize * height as usize * 4],
                 },
                 found: None,
+                found_right: None,
                 still: false,
             }
         }
@@ -2165,7 +2172,11 @@ mod tests {
             }
             Ok(Spot {
                 screen: (at.x as i32 + 100, at.y as i32 + 50),
-                found: canvas.found.clone(),
+                found: canvas
+                    .found_right
+                    .clone()
+                    .filter(|_| at.x >= canvas.frame.width / 2)
+                    .or_else(|| canvas.found.clone()),
             })
         }
 
@@ -2594,40 +2605,77 @@ mod tests {
     }
 
     #[test]
-    fn a_drag_may_not_start_on_a_control_of_the_table() {
+    fn a_drag_within_one_surface_runs_and_a_drag_between_two_controls_asks_as_a_move() {
+        let found = |name: &str, role, identity: i32| Found {
+            name: name.into(),
+            role,
+            identity: Some(vec![identity]),
+            password: Some(false),
+        };
+        let drag = |at: &str| {
+            model(&[
+                &[
+                    r#"{"step":1,"goal":"I can see the window"}"#,
+                    r#"{"act":1,"step":1,"do":"inspect"}"#,
+                ],
+                &[
+                    r#"{"step":2,"goal":"It is moved"}"#,
+                    &format!(r#"{{"act":2,"step":2,"do":"drag",{at},"what":"it"}}"#),
+                ],
+                &[r#"{"ask":"Anything else?"}"#],
+            ])
+            .seeing()
+        };
+
         let mut rig = notepad_rig();
         let editor = rig.desk.window().controls[0].0;
         rig.desk.canvas = Some(Canvas {
-            found: Some(Found {
-                name: "Text Editor".into(),
-                role: Role::Edit,
-                identity: Some(vec![editor]),
-                password: Some(false),
-            }),
+            found: Some(found("Text Editor", Role::Edit, editor)),
             ..Canvas::blank(800, 600)
         });
-        let mut model = model(&[
-            &[
-                r#"{"step":1,"goal":"I can see the window"}"#,
-                r#"{"act":1,"step":1,"do":"inspect"}"#,
-            ],
-            &[
-                r#"{"step":2,"goal":"The text is moved"}"#,
-                r#"{"act":2,"step":2,"do":"drag","at":[10,10],"to":[50,50],"what":"text"}"#,
-            ],
-            &[r#"{"ask":"How else?"}"#],
-        ])
-        .seeing();
-        rig.run(&mut task("move the text"), &mut model, true, usize::MAX);
+        rig.run(
+            &mut task("move it"),
+            &mut drag(r#""at":[10,10],"to":[50,50]"#),
+            false,
+            usize::MAX,
+        );
+        assert!(
+            rig.questions.is_empty(),
+            "one surface, nothing moves between controls"
+        );
+        assert!(
+            rig.actions()
+                .iter()
+                .any(|action| action.starts_with("point Drag"))
+        );
+
+        let mut rig = notepad_rig();
+        let (editor, file) = (
+            rig.desk.window().controls[0].0,
+            rig.desk.window().controls[1].0,
+        );
+        rig.desk.canvas = Some(Canvas {
+            found: Some(found("Text Editor", Role::Edit, editor)),
+            found_right: Some(found("File", Role::Other, file)),
+            ..Canvas::blank(800, 600)
+        });
+        rig.run(
+            &mut task("move it"),
+            &mut drag(r#""at":[10,10],"to":[500,50]"#),
+            false,
+            usize::MAX,
+        );
+        assert_eq!(
+            rig.questions.len(),
+            1,
+            "as a drag of one control onto another"
+        );
+        assert_eq!(rig.questions[0].reason, Impact::Move.reason());
         assert!(
             !rig.actions()
                 .iter()
-                .any(|action| action.starts_with("point"))
-        );
-        assert!(
-            model.prompts[2].user.contains("drag controls by their ids"),
-            "{}",
-            model.prompts[2].user
+                .any(|action| action.starts_with("point")),
+            "declined"
         );
     }
 

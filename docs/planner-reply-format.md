@@ -99,8 +99,9 @@ sent is listed in the activity log by window and size; no pixels are written.
 Before a point action plays, Howl reads what UI Automation finds at each point.
 A click on a control of the table gets every rule a click on that control
 gets, and so does the model's `what`: either one naming send, delete, pay or
-install asks. A drag may not start or end on a control of the table (drag it
-by id instead) or on a password field. Right before sending, Howl brings the
+install asks. A drag from one element to another where either is a control of
+the table asks as a move, as a drag by ids does; a drag within one surface,
+such as a canvas, does not. A drag may not start or end on a password field. Right before sending, Howl brings the
 window forward and refuses if the window changed size, another window covers a
 point, or what is at a point changed. The action counts only when the window's
 pixels change and settle within 1.5 s; otherwise it is "sent, no change
