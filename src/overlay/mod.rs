@@ -1,4 +1,7 @@
 #[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod annotation;
+#[cfg(any(windows, test))]
 mod companion;
 pub mod contract;
 #[cfg(any(windows, test))]

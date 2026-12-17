@@ -70,6 +70,18 @@ jobs:
           name: windows-tasks-log
           path: windows-tasks.log
           if-no-files-found: error
+      - name: Check guide annotations stay click-through and leave focus put
+        run: cargo test --locked --lib "overlay::windows::" -- --ignored --test-threads=1 --nocapture
+      # Screenshots for a reviewer. Nobody has looked at them on a real desktop.
+      - name: Capture the overlay example's annotated guide states
+        shell: powershell
+        run: ./scripts/overlay-screenshots.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: overlay-guide-screenshots
+          path: target/overlay-screenshots/*.png
+          if-no-files-found: warn
 
   # Reports whether this runner can loop audio into Howl's microphone.
   # A green probe is not a voice result: read its summary.

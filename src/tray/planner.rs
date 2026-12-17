@@ -1154,6 +1154,7 @@ pub fn unread_window() -> StepResult {
         skipped_any: false,
         bounds: None,
         dialog: None,
+        tour: None,
     }
 }
 
@@ -1421,6 +1422,7 @@ fn ended(
             skipped_any: false,
             bounds: None,
             dialog: None,
+            tour: None,
         },
         asked,
         note,
@@ -4907,6 +4909,7 @@ mod tray {
                     skipped_any: false,
                     bounds: None,
                     dialog: None,
+                    tour: None,
                 });
                 result.message = format!("{} {message}", result.message).trim().to_owned();
                 (target.clone(), result, false)
