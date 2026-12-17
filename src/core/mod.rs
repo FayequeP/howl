@@ -93,9 +93,7 @@ impl Engine<'_> {
                 StepOutcome::Blocked
                 | StepOutcome::Stopped
                 | StepOutcome::Skipped
-                | StepOutcome::PasswordField => {
-                    SkillStop::Blocked
-                }
+                | StepOutcome::PasswordField => SkillStop::Blocked,
                 StepOutcome::ActionFailed(error) => SkillStop::ActionFailed(error),
                 StepOutcome::Unmatched | StepOutcome::Ambiguous | StepOutcome::Shown => {
                     SkillStop::Unresolved
@@ -236,9 +234,9 @@ impl InstructionLoop<'_> {
         }
 
         let bounds = self.scope.bounds(target);
-        let shown = self
-            .operator
-            .about_to_act(&planned(&element, &proposal, bounds, report.approved));
+        let shown =
+            self.operator
+                .about_to_act(&planned(&element, &proposal, bounds, report.approved));
         if let Some(outcome) = held_back(shown) {
             report.bounds = bounds;
             report.outcome = outcome;

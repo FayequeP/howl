@@ -8,11 +8,11 @@ use super::{
     StoreError, TaskStore,
     contract::Anchor,
     matching,
+    record::{Executed, JournalEntry, Outcome, RecordError, record_task},
     replay::{
         CONTROLS_UNREADABLE, Confirmation, DesktopOperation, ReplayHost, ReplayOutcome, SKIPPED,
         StopReason, replay_task,
     },
-    record::{Executed, JournalEntry, Outcome, RecordError, record_task},
     task::{AppRef, Place, Task, TaskStep, TitleMatch, WindowMatch, WindowView, parameter_key},
 };
 use crate::{
@@ -504,10 +504,15 @@ pub enum ReplayEvent<'a> {
     },
     /// The person chose Skip when a window action of the zero-based `step` was shown, so
     /// it did not run. A skipped control action is reported as `Acted`.
-    Skipped { step: usize },
+    Skipped {
+        step: usize,
+    },
     /// A preview showed the zero-based `step` and ran nothing. `found` is false when the
     /// step's window or control is not on screen now.
-    Shown { step: usize, found: bool },
+    Shown {
+        step: usize,
+        found: bool,
+    },
     Ended(&'a ReplayOutcome),
 }
 
@@ -728,10 +733,15 @@ pub fn preview(task: &Task, desktop: &mut dyn ReplayDesktop, ui: &mut dyn Replay
 
 /// The open window a preview step expects, as it is now: one matching `window`, or the
 /// window in front when the step expects none.
-fn window_now(desktop: &mut dyn ReplayDesktop, window: Option<&WindowMatch<String>>) -> Option<WindowInfo> {
+fn window_now(
+    desktop: &mut dyn ReplayDesktop,
+    window: Option<&WindowMatch<String>>,
+) -> Option<WindowInfo> {
     let windows = desktop.windows();
     match window {
-        Some(window) => windows.into_iter().find(|open| window.matches(&view_of(open))),
+        Some(window) => windows
+            .into_iter()
+            .find(|open| window.matches(&view_of(open))),
         None => windows.into_iter().next(),
     }
 }

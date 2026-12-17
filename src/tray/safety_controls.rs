@@ -44,7 +44,7 @@ pub const PAUSED_TEXT: &str = "Paused: you used the mouse or keyboard.";
 pub const PAUSED_HINT: &str = "Paused. Continue or Stop?";
 pub const WORKING_TEXT: &str = "Working. Esc twice also stops.";
 /// The Stop bar's text while a step shown in preview waits for Go, Skip or Stop.
-pub const PREVIEW_TEXT: &str = "Preview: nothing runs until you pick Go.";
+pub const PREVIEW_TEXT: &str = "Nothing runs until Go.";
 /// How long a step shown in preview waits for Go or Skip. No answer counts as Stop.
 pub const PREVIEW_LIMIT: Duration = CONFIRM_TIMEOUT;
 
@@ -1264,7 +1264,10 @@ mod tests {
 
     impl ActionExecutor for Counted {
         fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError> {
-            self.dispatched.lock().unwrap().push(action.operation.clone());
+            self.dispatched
+                .lock()
+                .unwrap()
+                .push(action.operation.clone());
             self.inner.execute(action, route)
         }
     }
@@ -1366,8 +1369,14 @@ mod tests {
             vec![Operation::Invoke, Operation::SetValue("report.txt".into())]
         );
         let log = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(log.matches("action: preview | result: Go by you").count(), 2, "{log}");
-        assert!(log.contains("instruction: click save | control: Save | action: click | result: done"));
+        assert_eq!(
+            log.matches("action: preview | result: Go by you").count(),
+            2,
+            "{log}"
+        );
+        assert!(
+            log.contains("instruction: click save | control: Save | action: click | result: done")
+        );
         assert!(!log.contains("report.txt"), "{log}");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
@@ -1393,7 +1402,10 @@ mod tests {
             log.contains("instruction: click save | control: Save | action: click | result: skipped by you in preview, nothing was run"),
             "{log}"
         );
-        assert!(log.contains("type [typed text hidden] into file name"), "{log}");
+        assert!(
+            log.contains("type [typed text hidden] into file name"),
+            "{log}"
+        );
         assert!(!log.contains("report.txt"), "{log}");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
@@ -1432,7 +1444,11 @@ mod tests {
             approved.outcome,
             StepOutcome::Completed(Verification::Verified)
         );
-        assert_eq!(seen, vec![Vec::<Operation>::new()], "the approved step waited for Go");
+        assert_eq!(
+            seen,
+            vec![Vec::<Operation>::new()],
+            "the approved step waited for Go"
+        );
         assert_eq!(dispatched, vec![Operation::Invoke]);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
@@ -1452,7 +1468,10 @@ mod tests {
         );
         assert_eq!(answer, Proceed::Stop);
         assert!(shown.load(Ordering::SeqCst));
-        assert!(!gate.answer(true), "a Go after the step stopped answers nothing");
+        assert!(
+            !gate.answer(true),
+            "a Go after the step stopped answers nothing"
+        );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

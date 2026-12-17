@@ -2123,7 +2123,11 @@ mod tray_skills {
             "{}",
             result.reply.message
         );
-        assert_eq!(*desk.log.borrow(), ["Invoke Save"], "the skipped step never ran");
+        assert_eq!(
+            *desk.log.borrow(),
+            ["Invoke Save"],
+            "the skipped step never ran"
+        );
         assert_eq!(person.outlined, ["Text editor", "Save"]);
         assert_eq!(
             result.reply.message,

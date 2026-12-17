@@ -312,10 +312,7 @@ impl Entry {
                 result: outcome_text(StepOutcome::Skipped).into(),
                 ..Self::note_for(step(*index))
             },
-            ReplayEvent::Shown {
-                step: index,
-                found,
-            } => Self {
+            ReplayEvent::Shown { step: index, found } => Self {
                 result: if *found {
                     "shown in preview, nothing was run"
                 } else {
@@ -1539,13 +1536,7 @@ mod tests {
             logged(name, |desk, person| {
                 person.answer = answer;
                 person.stop_at = stop_at;
-                replay(
-                    task,
-                    desk,
-                    person,
-                    &FixedPolicy,
-                    Duration::from_millis(50),
-                );
+                replay(task, desk, person, &FixedPolicy, Duration::from_millis(50));
             })
         }
 
@@ -1623,7 +1614,10 @@ mod tests {
                 lines[2].contains("step 2 | control: edit box | action: type 23 characters (text not logged) | result: skipped by you in preview, nothing was run"),
                 "{lines:#?}"
             );
-            assert!(lines[3].contains("step 3 | control: Save | action: click | result: done"), "{lines:#?}");
+            assert!(
+                lines[3].contains("step 3 | control: Save | action: click | result: done"),
+                "{lines:#?}"
+            );
         }
 
         #[test]
