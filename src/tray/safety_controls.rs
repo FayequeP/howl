@@ -1253,6 +1253,209 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
+    // Preview: every action waits for the user's Go or Skip before anything is dispatched.
+
+    type Dispatched = Arc<std::sync::Mutex<Vec<Operation>>>;
+
+    struct Counted {
+        inner: FixtureExecutor,
+        dispatched: Dispatched,
+    }
+
+    impl ActionExecutor for Counted {
+        fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError> {
+            self.dispatched.lock().unwrap().push(action.operation.clone());
+            self.inner.execute(action, route)
+        }
+    }
+
+    /// Run `command` in preview on the form. A second thread plays the user: at each step
+    /// that waits for an answer it notes what was dispatched so far, then gives the next
+    /// pick (`true` is Go, `false` Skip); with no pick left it presses Stop.
+    fn run_in_preview(
+        controls: &Arc<TaskControls>,
+        command: &str,
+        approved: Option<&ConfirmationDetail>,
+        picks: Vec<bool>,
+    ) -> (StepResult, Vec<Operation>, Vec<Vec<Operation>>) {
+        let snapshot = form();
+        let dispatched = Dispatched::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let user = {
+            let (controls, dispatched, stop) = (controls.clone(), dispatched.clone(), stop.clone());
+            thread::spawn(move || {
+                let mut seen = Vec::new();
+                let mut picks = picks.into_iter();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline && !stop.load(Ordering::SeqCst) {
+                    if controls.step.is_waiting() {
+                        seen.push(dispatched.lock().unwrap().clone());
+                        match picks.next() {
+                            Some(go) => assert!(controls.step.answer(go)),
+                            None => stop.store(true, Ordering::SeqCst),
+                        }
+                    }
+                    thread::sleep(POLL);
+                }
+                seen
+            })
+        };
+        let mut reader = FixtureUi::new(snapshot.clone(), []);
+        let mut events = FixtureUi::new(snapshot.clone(), []);
+        let mut actions = Counted {
+            inner: FixtureExecutor::new(snapshot, events.event_sink()),
+            dispatched: dispatched.clone(),
+        };
+        let mut scope = SplitScope {
+            reader: &mut reader,
+            events: &mut events,
+            actions: &mut actions,
+        };
+        let stopped = || stop.load(Ordering::SeqCst);
+        let mut presenter = GuardedPresenter {
+            show: &|_| {},
+            stopped: &stopped,
+            controls,
+            dwell: DWELL,
+            poll: POLL,
+            preview: Some(Duration::from_secs(5)),
+        };
+        let timeout = Duration::from_millis(50);
+        let result = match approved {
+            Some(confirmed) => {
+                execute_approved_in_window(&mut scope, &mut presenter, confirmed, None, timeout)
+            }
+            None => execute_command_in_window(
+                &mut scope,
+                &mut presenter,
+                command,
+                false,
+                None,
+                None,
+                None,
+                timeout,
+            ),
+        };
+        stop.store(true, Ordering::SeqCst);
+        let seen = user.join().unwrap();
+        let dispatched = dispatched.lock().unwrap().clone();
+        (result, dispatched, seen)
+    }
+
+    #[test]
+    fn in_preview_nothing_is_dispatched_until_go() {
+        let (controls, path) = controls("preview-go");
+        let controls = Arc::new(controls);
+        let (result, dispatched, seen) = run_in_preview(
+            &controls,
+            "click save and type report.txt into file name",
+            None,
+            vec![true, true],
+        );
+        assert_eq!(
+            result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+        assert_eq!(
+            seen,
+            vec![vec![], vec![Operation::Invoke]],
+            "each step waited with nothing of it dispatched"
+        );
+        assert_eq!(
+            dispatched,
+            vec![Operation::Invoke, Operation::SetValue("report.txt".into())]
+        );
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(log.matches("action: preview | result: Go by you").count(), 2, "{log}");
+        assert!(log.contains("instruction: click save | control: Save | action: click | result: done"));
+        assert!(!log.contains("report.txt"), "{log}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn skip_in_preview_leaves_the_step_out_and_goes_on_with_the_next() {
+        let (controls, path) = controls("preview-skip");
+        let controls = Arc::new(controls);
+        let (result, dispatched, seen) = run_in_preview(
+            &controls,
+            "click save and type report.txt into file name",
+            None,
+            vec![false, true],
+        );
+        assert_eq!(
+            result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+        assert_eq!(seen, vec![vec![], vec![]]);
+        assert_eq!(dispatched, vec![Operation::SetValue("report.txt".into())]);
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            log.contains("instruction: click save | control: Save | action: click | result: skipped by you in preview, nothing was run"),
+            "{log}"
+        );
+        assert!(log.contains("type [typed text hidden] into file name"), "{log}");
+        assert!(!log.contains("report.txt"), "{log}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn stop_in_preview_runs_nothing() {
+        let (controls, path) = controls("preview-stop");
+        let controls = Arc::new(controls);
+        let (result, dispatched, seen) = run_in_preview(
+            &controls,
+            "click save and type report.txt into file name",
+            None,
+            vec![],
+        );
+        assert_eq!(result.outcome, StepOutcome::Stopped);
+        assert_eq!(seen, vec![Vec::<Operation>::new()]);
+        assert!(dispatched.is_empty(), "{dispatched:?}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_risky_step_in_preview_still_asks_first_and_runs_only_after_go() {
+        let (controls, path) = controls("preview-risky");
+        let controls = Arc::new(controls);
+        let (asked, dispatched, seen) =
+            run_in_preview(&controls, "click delete draft", None, vec![]);
+        assert_eq!(
+            asked.outcome,
+            StepOutcome::NeedsConfirmation(Impact::Delete),
+            "the safety question comes as before"
+        );
+        assert!(seen.is_empty() && dispatched.is_empty());
+        let detail = asked.confirmation.expect("asks before deleting");
+        let (approved, dispatched, seen) = run_in_preview(&controls, "", Some(&detail), vec![true]);
+        assert_eq!(
+            approved.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+        assert_eq!(seen, vec![Vec::<Operation>::new()], "the approved step waited for Go");
+        assert_eq!(dispatched, vec![Operation::Invoke]);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_step_shown_in_preview_with_no_answer_stops_the_request() {
+        let (controls, path) = controls("preview-silence");
+        let gate = StepGate::default();
+        let shown = AtomicBool::new(false);
+        let answer = wait_for_go(
+            &|| shown.store(true, Ordering::SeqCst),
+            &|| false,
+            &controls.pause,
+            &gate,
+            DWELL,
+            POLL,
+        );
+        assert_eq!(answer, Proceed::Stop);
+        assert!(shown.load(Ordering::SeqCst));
+        assert!(!gate.answer(true), "a Go after the step stopped answers nothing");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
     #[test]
     fn a_sensitive_step_is_logged_as_asked_and_its_approval_as_approved() {
         let (controls, path) = controls("approval");
