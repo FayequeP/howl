@@ -9,6 +9,11 @@ use howlpc::{
     actions::{contract::Operation, gesture::Gesture},
     commands::speech::is_dictation,
     core::contract::{Report, StepOutcome},
+    skills::{
+        replay::{DesktopOperation, ReplayOutcome, StopReason},
+        session::{ReplayEvent, fixed_reason, stopped_by_user},
+        task::{TaskStep, process_stem},
+    },
     uia::contract::{Element, Role, Snapshot, TreeQuality},
     verification::contract::Verification,
 };
@@ -195,6 +200,63 @@ impl Entry {
         }
     }
 
+    /// One thing a saved-task replay did. A step is named by its number, never by its
+    /// saved description, which can hold the text it types; a window is named by its
+    /// program, never by its title, which can hold a filled-in parameter.
+    pub fn replay(task: &str, event: &ReplayEvent<'_>) -> Self {
+        let replay = format!("replay \"{task}\"");
+        let step = |index: usize| format!("{replay}, step {}", index + 1);
+        match event {
+            ReplayEvent::Started => Self {
+                result: "started".into(),
+                ..Self::note_for(replay)
+            },
+            ReplayEvent::Acted {
+                step: index,
+                report,
+            } => Self {
+                instruction: step(*index),
+                ..Self::step("", report)
+            },
+            ReplayEvent::Desktop {
+                step: index,
+                operation,
+                approved,
+                verification,
+            } => Self {
+                instruction: step(*index),
+                action: desktop_action(operation),
+                result: match verification {
+                    Some(verification) => outcome_text(StepOutcome::Completed(*verification)),
+                    None => "could not act",
+                }
+                .into(),
+                approval: if *approved {
+                    "approved by you"
+                } else {
+                    "not needed"
+                }
+                .into(),
+                ..Self::note_for(step(*index))
+            },
+            ReplayEvent::Passed {
+                step: index,
+                task_step,
+            } => passed(task_step, step(*index)),
+            ReplayEvent::Ended(outcome) => Self {
+                result: ended_text(outcome),
+                ..Self::note_for(replay)
+            },
+        }
+    }
+
+    fn note_for(instruction: String) -> Self {
+        Self {
+            instruction,
+            ..Self::note("-")
+        }
+    }
+
     pub fn line(&self) -> String {
         format!(
             "{} | instruction: {} | control: {} | action: {} | result: {} | approval: {}",
@@ -352,6 +414,72 @@ pub fn action_text(operation: &Operation) -> String {
         Operation::Select => "select".into(),
         Operation::Scroll { .. } => "scroll".into(),
         Operation::Explorer(_) => "change folder".into(),
+    }
+}
+
+/// A replayed window action, by program and key, never with a window title.
+fn desktop_action(operation: &DesktopOperation) -> String {
+    match operation {
+        DesktopOperation::Open(app) => format!("open {}", app.label()),
+        DesktopOperation::SwitchTo(view) => {
+            format!("switch to {}", window_label(Some(&view.process)))
+        }
+        DesktopOperation::Press { chord, .. } => format!("press {chord}"),
+        DesktopOperation::WaitFor { window: wanted, .. } => {
+            format!("wait for {}", window_label(wanted.process.as_deref()))
+        }
+    }
+}
+
+/// A window by its program, never by its title.
+fn window_label(process: Option<&str>) -> String {
+    match process_stem(process.unwrap_or("")) {
+        stem if stem.is_empty() => "a window".to_string(),
+        stem => format!("the {stem} window"),
+    }
+}
+
+/// A replayed step that finished without an action: a check, never with its saved control
+/// name (it can be text the person typed while recording), or a switch to a window already
+/// in front.
+fn passed(task_step: &TaskStep, instruction: String) -> Entry {
+    let (control, action, result) = match task_step {
+        TaskStep::Check { .. } => ("-".into(), "check a control appears".into(), "done"),
+        TaskStep::SwitchTo(window) => (
+            "-".into(),
+            format!("switch to {}", window_label(window.process.as_deref())),
+            "already in front",
+        ),
+        _ => ("-".into(), "-".into(), "done"),
+    };
+    Entry {
+        control,
+        action,
+        result: result.into(),
+        ..Entry::note_for(instruction)
+    }
+}
+
+/// How a replay ended. Neither a window title nor free engine error text is written: either
+/// can hold a filled-in parameter or text the replay typed. Howl's fixed reasons are.
+fn ended_text(outcome: &ReplayOutcome) -> String {
+    let stop = match outcome {
+        ReplayOutcome::Completed => return "completed".into(),
+        ReplayOutcome::NotStarted { error, .. } => return format!("not started: it {error}"),
+        ReplayOutcome::Stopped(stop) => stop,
+    };
+    let at = stop.step + 1;
+    match &stop.reason {
+        reason if stopped_by_user(reason) => format!("stopped by you at step {at}"),
+        StopReason::Declined(_) => format!("declined at step {at}: {}", stop.reason),
+        StopReason::Blocked(_) => format!("blocked at step {at}: {}", stop.reason),
+        StopReason::WindowNotFound(_) => {
+            format!("failed at step {at}: the window it needs is not open")
+        }
+        StopReason::Failed(reason) if !fixed_reason(reason) => {
+            format!("failed at step {at}: it could not be carried out")
+        }
+        reason => format!("failed at step {at}: {reason}"),
     }
 }
 
@@ -1087,6 +1215,462 @@ mod tests {
         assert!(log.append(&Entry::note("x")).is_err());
         assert!(log.clear().is_err());
         log.record(Entry::note("ignored"));
+    }
+
+    /// Saved-task replays through the real replay engine, on a fake desktop whose one
+    /// program opens a window with a text box and two buttons.
+    mod replay {
+        use super::{super::*, temp_log};
+        use crate::skills_confirm::SavedStepQuestion;
+        use howlpc::{
+            actions::{
+                contract::{Action, ActionError, Receipt, Route},
+                desktop::{
+                    DesktopAction, DesktopError, DesktopExecutor, DesktopReport, FixtureDesktop,
+                    WindowInfo,
+                },
+            },
+            core::contract::{Planned, Scope},
+            safety::{FixedPolicy, contract::Impact},
+            skills::{
+                contract::Anchor,
+                replay::Confirmation,
+                session::{ReplayDesktop, ReplayUi, replay},
+                task::{AppRef, Task, TaskOperation, TaskStep, Template, WindowMatch},
+            },
+            uia::contract::{
+                ChangeKind, Element, ElementRef, Role, Snapshot, TreeQuality, UiEvent, UiEvents,
+                UiReader,
+            },
+        };
+        use std::{cell::Cell, collections::VecDeque, sync::mpsc, time::Duration};
+
+        const TASK: &str = "weekly note";
+        const SECRET: &str = "meet me at 5, code 4417";
+        const CONTROLS: [(Role, &str); 3] = [
+            (Role::Edit, "Text editor"),
+            (Role::Button, "Save"),
+            (Role::Button, "Delete draft"),
+        ];
+
+        /// The opened window's controls; every action shows its effect at once.
+        #[derive(Default)]
+        struct Window(VecDeque<UiEvent>);
+
+        impl UiReader for Window {
+            fn snapshot(&mut self) -> Snapshot {
+                Snapshot {
+                    version: 1,
+                    quality: TreeQuality::Usable,
+                    elements: CONTROLS
+                        .iter()
+                        .zip(1..)
+                        .map(|((role, name), id)| Element {
+                            reference: ElementRef { snapshot: 1, id },
+                            role: *role,
+                            name: (*name).into(),
+                        })
+                        .collect(),
+                }
+            }
+
+            fn value(&mut self, _element: ElementRef) -> Option<String> {
+                Some(String::new())
+            }
+        }
+
+        impl UiEvents for Window {
+            fn discard_pending(&mut self) {
+                self.0.clear();
+            }
+
+            fn next_event(&mut self, _timeout: Duration) -> Option<UiEvent> {
+                self.0.pop_front()
+            }
+        }
+
+        impl Scope for Window {
+            fn execute(&mut self, action: &Action, _route: Route) -> Result<Receipt, ActionError> {
+                let kind = match action.operation {
+                    Operation::SetValue(_) => ChangeKind::ValueChanged,
+                    _ => ChangeKind::Invoked,
+                };
+                let expected = UiEvent {
+                    source: action.target,
+                    kind,
+                };
+                self.0.push_back(expected);
+                Ok(Receipt { expected })
+            }
+        }
+
+        struct Desk(FixtureDesktop);
+
+        impl ReplayDesktop for Desk {
+            fn windows(&mut self) -> Vec<WindowInfo> {
+                self.0.windows.clone()
+            }
+
+            fn execute(&mut self, action: &DesktopAction) -> Result<DesktopReport, DesktopError> {
+                self.0.execute(action)
+            }
+
+            fn attach(&mut self, _window: &WindowInfo) -> Option<Box<dyn Scope>> {
+                Some(Box::new(Window::default()))
+            }
+        }
+
+        /// The person and the tray's window thread: answers each question with `answer`
+        /// and logs it as the tray does, and presses the stop key while the control named
+        /// `stop_at` is outlined or asked about.
+        struct Person<'a> {
+            log: &'a ActivityLog,
+            answer: Answer,
+            stop_at: Option<&'a str>,
+            stopped: Cell<bool>,
+        }
+
+        impl ReplayUi for Person<'_> {
+            fn stopped(&self) -> bool {
+                self.stopped.get()
+            }
+
+            fn progress(&mut self, _text: &str) {}
+
+            fn outline(&mut self, planned: &Planned<'_>) -> bool {
+                if self.stop_at == Some(planned.target.name.as_str()) {
+                    self.stopped.set(true);
+                }
+                !self.stopped.get()
+            }
+
+            fn announce_action(&mut self, _text: &str) -> bool {
+                true
+            }
+
+            fn ask(&mut self, request: &Confirmation) -> bool {
+                if self
+                    .stop_at
+                    .is_some_and(|name| request.description.contains(name))
+                {
+                    self.stopped.set(true);
+                }
+                let question = SavedStepQuestion {
+                    task: TASK.into(),
+                    request: request.clone(),
+                    reply: mpsc::channel().0,
+                };
+                self.log.record(question.entry(self.answer, 30));
+                self.answer == Answer::Approved
+            }
+
+            fn record(&mut self, event: ReplayEvent<'_>) {
+                self.log.record(Entry::replay(TASK, &event));
+            }
+        }
+
+        fn control(role: Role, name: &str, operation: TaskOperation) -> TaskStep {
+            TaskStep::Control {
+                anchor: Anchor {
+                    role,
+                    name: name.into(),
+                },
+                operation,
+                impact: Impact::Routine,
+            }
+        }
+
+        fn open(app: &str) -> TaskStep {
+            TaskStep::Open {
+                app: AppRef::Name(app.into()),
+                window: WindowMatch::process(app),
+                impact: Impact::Routine,
+            }
+        }
+
+        /// Open Notepad, type the secret into its text box, then press `button`.
+        fn task(button: &str) -> Task {
+            Task {
+                name: TASK.into(),
+                home: None,
+                steps: vec![
+                    open("notepad"),
+                    control(
+                        Role::Edit,
+                        "Text editor",
+                        TaskOperation::Set(Template::literal(SECRET)),
+                    ),
+                    control(Role::Button, button, TaskOperation::Invoke),
+                ],
+            }
+        }
+
+        /// Replay `task` and return the log's entries, one per line.
+        fn replay_logged(
+            name: &str,
+            task: &Task,
+            answer: Answer,
+            stop_at: Option<&str>,
+        ) -> Vec<String> {
+            let (log, path) = temp_log(name);
+            let mut desk = Desk(FixtureDesktop::new([(
+                "notepad.exe".to_owned(),
+                "Untitled - Notepad".to_owned(),
+            )]));
+            let mut person = Person {
+                log: &log,
+                answer,
+                stop_at,
+                stopped: Cell::new(false),
+            };
+            replay(
+                task,
+                &mut desk,
+                &mut person,
+                &FixedPolicy,
+                Duration::from_millis(50),
+            );
+            let text = fs::read_to_string(&path).unwrap();
+            let _ = fs::remove_dir_all(path.parent().unwrap());
+            for leak in [SECRET, "4417", "meet me"] {
+                assert!(!text.contains(leak), "{leak} leaked into:\n{text}");
+            }
+            text.lines().skip(1).map(str::to_owned).collect()
+        }
+
+        /// Each line from its instruction on, without the time.
+        fn columns(lines: &[String]) -> Vec<&str> {
+            lines
+                .iter()
+                .map(|line| line.split_once(" | ").unwrap().1)
+                .collect()
+        }
+
+        #[test]
+        fn a_replay_logs_its_start_every_step_and_its_end_without_the_typed_text() {
+            let lines = replay_logged("replay-done", &task("Save"), Answer::Declined, None);
+            assert_eq!(
+                columns(&lines),
+                [
+                    "instruction: replay \"weekly note\" | control: - | action: - | result: started | approval: -",
+                    "instruction: replay \"weekly note\", step 1 | control: - | action: open notepad | result: done | approval: not needed",
+                    "instruction: replay \"weekly note\", step 2 | control: edit box | action: type 23 characters (text not logged) | result: done | approval: not needed",
+                    "instruction: replay \"weekly note\", step 3 | control: Save | action: click | result: done | approval: not needed",
+                    "instruction: replay \"weekly note\" | control: - | action: - | result: completed | approval: -",
+                ]
+            );
+        }
+
+        #[test]
+        fn a_stopped_or_failed_replay_ends_with_a_line_that_says_so() {
+            let lines = replay_logged("replay-stop", &task("Save"), Answer::Declined, Some("Save"));
+            assert!(
+                lines[3].contains(
+                    "step 3 | control: Save | action: click | result: stopped before acting"
+                ),
+                "{lines:#?}"
+            );
+            assert!(
+                lines[4].contains("result: stopped by you at step 3 |"),
+                "{lines:#?}"
+            );
+            assert_eq!(lines.len(), 5, "{lines:#?}");
+
+            let mut missing = task("Save");
+            missing.steps[0] = open("wordpad");
+            let lines = replay_logged("replay-fail", &missing, Answer::Declined, None);
+            assert!(
+                lines[1]
+                    .contains("step 1 | control: - | action: open wordpad | result: could not act"),
+                "{lines:#?}"
+            );
+            assert!(
+                lines[2].contains("result: failed at step 1: AppNotFound |"),
+                "{lines:#?}"
+            );
+            assert_eq!(lines.len(), 3, "{lines:#?}");
+        }
+
+        #[test]
+        fn a_risky_step_question_is_logged_once_beside_its_step_or_the_decline() {
+            let question = "replay \"weekly note\", step 3: press button \"Delete draft\"";
+            let lines = replay_logged(
+                "replay-asked",
+                &task("Delete draft"),
+                Answer::Approved,
+                None,
+            );
+            assert_eq!(
+                lines.iter().filter(|line| line.contains(question)).count(),
+                1,
+                "{lines:#?}"
+            );
+            assert!(
+                lines[4].contains("step 3 | control: Delete draft | action: click | result: done | approval: approved by you"),
+                "{lines:#?}"
+            );
+            assert!(lines[5].contains("result: completed"), "{lines:#?}");
+            assert_eq!(lines.len(), 6, "{lines:#?}");
+
+            let lines = replay_logged(
+                "replay-declined",
+                &task("Delete draft"),
+                Answer::Declined,
+                None,
+            );
+            assert_eq!(
+                lines.iter().filter(|line| line.contains(question)).count(),
+                1,
+                "{lines:#?}"
+            );
+            assert!(lines[3].contains("declined by you"), "{lines:#?}");
+            assert!(
+                lines[4].contains("result: declined at step 3: deleting was not approved"),
+                "{lines:#?}"
+            );
+            assert_eq!(lines.len(), 5, "{lines:#?}");
+            assert!(
+                !lines
+                    .iter()
+                    .any(|line| line.contains("waiting for your approval"))
+            );
+        }
+
+        #[test]
+        fn window_lines_name_the_program_never_a_title_that_holds_a_parameter() {
+            let filled = "invoice 4417";
+            let wait = DesktopOperation::WaitFor {
+                window: WindowMatch {
+                    process: Some("C:\\Windows\\notepad.EXE".into()),
+                    title: Some(howlpc::skills::task::TitleMatch::Contains(filled.into())),
+                },
+                timeout: Duration::from_secs(1),
+            };
+            let entry = Entry::replay(
+                TASK,
+                &ReplayEvent::Desktop {
+                    step: 0,
+                    operation: &wait,
+                    approved: false,
+                    verification: None,
+                },
+            );
+            assert_eq!(entry.action, "wait for the notepad window");
+            let ended = ReplayOutcome::Stopped(howlpc::skills::replay::ReplayStop {
+                step: 1,
+                description: format!("type \"{filled}\" into field \"Name\""),
+                reason: StopReason::WindowNotFound(format!("\"{filled}\"")),
+            });
+            let line = Entry::replay(TASK, &ReplayEvent::Ended(&ended)).line();
+            assert!(!line.contains("4417"), "{line}");
+            assert!(
+                line.contains("failed at step 2: the window it needs is not open"),
+                "{line}"
+            );
+
+            let closed = ReplayOutcome::Stopped(howlpc::skills::replay::ReplayStop {
+                step: 2,
+                description: "press Ctrl+S".into(),
+                reason: StopReason::Failed(format!("the window \"{filled} - Notepad\" closed")),
+            });
+            let line = Entry::replay(TASK, &ReplayEvent::Ended(&closed)).line();
+            assert!(!line.contains("4417"), "{line}");
+            assert!(
+                line.contains("failed at step 3: it could not be carried out"),
+                "{line}"
+            );
+
+            let blocked = ReplayOutcome::Stopped(howlpc::skills::replay::ReplayStop {
+                step: 0,
+                description: "press button \"Install\"".into(),
+                reason: StopReason::Failed("Howl never runs administrator actions".into()),
+            });
+            let line = Entry::replay(TASK, &ReplayEvent::Ended(&blocked)).line();
+            assert!(
+                line.contains("failed at step 1: Howl never runs administrator actions"),
+                "{line}"
+            );
+
+            for reason in [
+                "the action failed (StaleTarget)",
+                "the action failed (Unavailable)",
+                "Unavailable",
+                howlpc::safety::secret_field::PASSWORD_REFUSAL,
+            ] {
+                let failed = ReplayOutcome::Stopped(howlpc::skills::replay::ReplayStop {
+                    step: 0,
+                    description: "press button \"Save\"".into(),
+                    reason: StopReason::Failed(reason.into()),
+                });
+                let line = Entry::replay(TASK, &ReplayEvent::Ended(&failed)).line();
+                assert!(
+                    line.contains(&format!("failed at step 1: {reason} |")),
+                    "{line}"
+                );
+            }
+
+            let check = TaskStep::Check {
+                role: Role::Edit,
+                name: Template::literal(SECRET),
+            };
+            let line = Entry::replay(
+                TASK,
+                &ReplayEvent::Passed {
+                    step: 0,
+                    task_step: &check,
+                },
+            )
+            .line();
+            assert!(!line.contains("4417"), "{line}");
+            assert!(
+                line.contains("control: - | action: check a control appears"),
+                "{line}"
+            );
+        }
+
+        #[test]
+        fn a_check_or_a_switch_to_the_window_in_front_still_logs_its_step() {
+            let mut steps = task("Save").steps;
+            steps.insert(
+                2,
+                TaskStep::Check {
+                    role: Role::Button,
+                    name: Template::literal("Save"),
+                },
+            );
+            steps.insert(3, TaskStep::SwitchTo(WindowMatch::process("notepad")));
+            let task = Task {
+                name: TASK.into(),
+                home: None,
+                steps,
+            };
+            let lines = replay_logged("replay-passed", &task, Answer::Declined, None);
+            assert_eq!(
+                columns(&lines[3..5]),
+                [
+                    "instruction: replay \"weekly note\", step 3 | control: - | action: check a control appears | result: done | approval: -",
+                    "instruction: replay \"weekly note\", step 4 | control: - | action: switch to the notepad window | result: already in front | approval: -",
+                ]
+            );
+            assert!(lines[5].contains("step 5 | control: Save"), "{lines:#?}");
+            assert!(lines[6].contains("result: completed"), "{lines:#?}");
+            assert_eq!(lines.len(), 7, "{lines:#?}");
+        }
+
+        #[test]
+        fn stopping_while_a_question_is_open_is_logged_as_a_stop() {
+            let lines = replay_logged(
+                "replay-stop-asked",
+                &task("Delete draft"),
+                Answer::Declined,
+                Some("Delete draft"),
+            );
+            assert!(
+                lines[4].contains("result: stopped by you at step 3 |"),
+                "{lines:#?}"
+            );
+            assert_eq!(lines.len(), 5, "{lines:#?}");
+        }
     }
 
     #[test]
