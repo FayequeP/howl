@@ -539,9 +539,11 @@ impl State<'_, '_> {
                         approved.is_some(),
                     ));
                 }
-                match &action.op {
-                    Op::Press { keys, .. } => self.typed.note_key(keys),
-                    _ => self.typed.note(None),
+                if ran.as_ref().is_some_and(activity_log::ran) {
+                    match &action.op {
+                        Op::Press { keys, .. } => self.typed.note_key(keys),
+                        _ => self.typed.note(None),
+                    }
                 }
                 execution
             }
@@ -666,6 +668,7 @@ impl State<'_, '_> {
             self.halt = Some(Halt::Password);
             return Execution::Failed(secret_field::PASSWORD_REFUSAL.into());
         }
+        let before = self.typed.clone();
         self.typed.note(Some(&operation));
         let proposal = Proposal {
             action: UiAction { target, operation },
@@ -725,6 +728,9 @@ impl State<'_, '_> {
         }
         if let Some(halt) = operator.halt {
             self.halt = Some(halt);
+        }
+        if !activity_log::ran(&report.outcome) {
+            self.typed = before;
         }
         self.outcome(report)
     }
@@ -2288,6 +2294,120 @@ mod tests {
             ended.result.outcome,
             StepOutcome::Completed(Verification::Verified)
         );
+    }
+
+    /// Picks Skip for the `n`th step shown in preview and Go for every other.
+    struct SkipNth<'a> {
+        logged: &'a RefCell<Vec<Entry>>,
+        n: usize,
+        shown: usize,
+    }
+
+    impl Presenter for SkipNth<'_> {
+        fn stopped(&self) -> bool {
+            false
+        }
+
+        fn paused(&self) -> bool {
+            false
+        }
+
+        fn about_to_act(&mut self, _: &Preview) -> Proceed {
+            self.shown += 1;
+            if self.shown == self.n {
+                Proceed::Skip
+            } else {
+                Proceed::Act
+            }
+        }
+
+        fn step_done(&mut self, clause: &str, report: &Report, typed: &Typed) {
+            self.logged
+                .borrow_mut()
+                .push(Entry::step_after(clause, report, typed));
+        }
+
+        fn step_done_naming(&mut self, clause: &str, report: &Report, control: &str) {
+            self.logged.borrow_mut().push(Entry {
+                instruction: clause.to_owned(),
+                control: control.to_owned(),
+                ..Entry::step(clause, report)
+            });
+        }
+    }
+
+    /// A key press or typed text skipped in preview typed nothing, so the keys pressed
+    /// around it still count as one typed value and stay out of a later label.
+    #[test]
+    fn a_step_skipped_in_preview_does_not_split_the_typed_keys_around_it() {
+        for skipped in [
+            r#"{"act":2,"step":1,"do":"press","keys":"8"}"#,
+            r#"{"act":2,"step":1,"do":"type","control":1,"text":"8"}"#,
+        ] {
+            let mut rig = Rig::new();
+            rig.desk.windows[0] = Window::new(
+                "Form",
+                &[(Role::Edit, "Code"), (Role::Button, "Submit 417")],
+                &rig.log,
+            );
+            let mut model = model(&[
+                &[
+                    r#"{"step":1,"goal":"4"}"#,
+                    r#"{"act":1,"step":1,"do":"press","keys":"4"}"#,
+                ],
+                &[r#"{"step":1,"goal":"8"}"#, skipped],
+                &[
+                    r#"{"step":1,"goal":"1"}"#,
+                    r#"{"act":3,"step":1,"do":"press","keys":"1"}"#,
+                ],
+                &[
+                    r#"{"step":1,"goal":"7"}"#,
+                    r#"{"act":4,"step":1,"do":"press","keys":"7"}"#,
+                ],
+                &[
+                    r#"{"step":1,"goal":"Submitted"}"#,
+                    r#"{"act":5,"step":1,"do":"click","control":2}"#,
+                ],
+                &[r#"{"done":"Entered."}"#],
+            ]);
+            let logged = RefCell::new(Vec::new());
+            let mut presenter = SkipNth {
+                logged: &logged,
+                n: 2,
+                shown: 0,
+            };
+            run(
+                &mut task("enter the code and submit"),
+                &mut model,
+                &mut rig.desk,
+                People {
+                    presenter: &mut presenter,
+                    ask: &mut |_| Some(Answer::Approved),
+                    log: &|entry| logged.borrow_mut().push(entry),
+                    stopped: &|| false,
+                    model_on: &|| true,
+                },
+                &SystemClock::default(),
+                Duration::from_millis(50),
+            );
+            assert!(
+                rig.actions()
+                    .iter()
+                    .any(|action| action.contains("Submit 417")),
+                "{:?}",
+                rig.actions()
+            );
+            let lines: Vec<String> = logged.borrow().iter().map(Entry::line).collect();
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("Submit [typed text hidden]")),
+                "{skipped}: {lines:#?}"
+            );
+            for line in &lines {
+                assert!(!line.contains("417"), "{skipped}: {line}");
+            }
+        }
     }
 
     /// Switches the cloud model off in `file` while its first reply streams, as the user

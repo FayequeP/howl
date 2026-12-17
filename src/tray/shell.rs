@@ -1,5 +1,5 @@
 use crate::{
-    activity_log::Typed,
+    activity_log::{self, Typed},
     guide::{self, GuideFollowUp, Guided},
 };
 use howlpc::{
@@ -968,7 +968,9 @@ fn run_step(
     }
     .run_on(snapshot, step);
     presenter.step_done(clause, &report, typed);
-    typed.note(report.operation.as_ref());
+    if activity_log::ran(&report.outcome) {
+        typed.note(report.operation.as_ref());
+    }
     presenter.reported(scope, &report);
     report
 }

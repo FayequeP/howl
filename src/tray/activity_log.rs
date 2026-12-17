@@ -37,9 +37,6 @@ const ZIPLINE_HEADER: &str = "Zipline activity log. Text only: no screenshots, a
 pub const HIDDEN_TEXT: &str = "[typed text hidden]";
 /// The action of a key press that types a character, which could spell out text.
 pub const CHARACTER_KEY: &str = "press 1 character key (key not logged)";
-/// A character in a typed value that stands for any one character: what a shifted
-/// key typed depends on the keyboard layout.
-const ANY_CHARACTER: char = char::REPLACEMENT_CHARACTER;
 /// Shown in place of an instruction that may hold typed text Howl could not pick out.
 pub const HIDDEN_INSTRUCTION: &str = "[instruction hidden: it may contain typed text]";
 /// Shown in place of an instruction Howl did not understand. Any text in it, a
@@ -308,7 +305,9 @@ impl Entry {
                     instruction: step(*index),
                     ..Self::step_after("", report, typed)
                 };
-                typed.note(report.operation.as_ref());
+                if ran(&report.outcome) {
+                    typed.note(report.operation.as_ref());
+                }
                 entry
             }
             ReplayEvent::Desktop {
@@ -323,7 +322,7 @@ impl Entry {
                 }
                 Self {
                     instruction: step(*index),
-                    action: desktop_action(operation),
+                    action: desktop_action(operation, typed),
                     result: match verification {
                         Some(verification) => outcome_text(StepOutcome::Completed(*verification)),
                         None => "could not act",
@@ -341,7 +340,7 @@ impl Entry {
             ReplayEvent::Passed {
                 step: index,
                 task_step,
-            } => passed(task_step, step(*index)),
+            } => passed(task_step, step(*index), typed),
             ReplayEvent::Skipped { step: index } => Self {
                 result: outcome_text(StepOutcome::Skipped).into(),
                 ..Self::note_for(step(*index))
@@ -397,9 +396,9 @@ fn instruction_after(clause: &str, operation: Option<&Operation>, typed: &Typed)
     let (parts, words) = typed.split(None);
     let earlier = || hide(clause, &parts, &words).unwrap_or_else(|| clause.to_string());
     match operation.and_then(typed_text).map(str::trim) {
-        Some(value) if !value.is_empty() => match hide(clause, &[value], &[]) {
+        Some(value) if !value.is_empty() => match hide(clause, &[known(value)], &[]) {
             Some(_) => {
-                let parts: Vec<&str> = parts.iter().copied().chain([value]).collect();
+                let parts: Vec<Vec<Glyph>> = parts.iter().cloned().chain([known(value)]).collect();
                 hide(clause, &parts, &words).unwrap_or_else(|| HIDDEN_INSTRUCTION.to_string())
             }
             None => HIDDEN_INSTRUCTION.to_string(),
@@ -463,7 +462,7 @@ fn gesture_controls(
 /// key presses counts as one typed value.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Typed {
-    values: Vec<String>,
+    values: Vec<Vec<Glyph>>,
     /// The last value is a run of key presses that the next character key extends.
     keys: bool,
 }
@@ -475,7 +474,7 @@ impl Typed {
         if let Some(value) = operation.and_then(typed_text).map(str::trim)
             && !value.is_empty()
         {
-            self.values.push(value.to_owned());
+            self.values.push(known(value));
         }
     }
 
@@ -485,7 +484,7 @@ impl Typed {
             Some(typed) => match self.values.last_mut().filter(|_| self.keys) {
                 Some(run) => run.push(typed),
                 None => {
-                    self.values.push(typed.to_string());
+                    self.values.push(vec![typed]);
                     self.keys = true;
                 }
             },
@@ -509,30 +508,43 @@ impl Typed {
     /// The values typed so far and `current`, split into those [`Typed::hide`] hides
     /// wherever they occur and those it hides only as whole words. A value with no
     /// known character, such as one shifted key, would match any text and is left out.
-    fn split<'a>(&'a self, current: Option<&'a str>) -> (Vec<&'a str>, Vec<&'a str>) {
+    fn split(&self, current: Option<&str>) -> (Vec<Vec<Glyph>>, Vec<Vec<Glyph>>) {
         self.values
             .iter()
-            .map(String::as_str)
-            .chain(current.map(str::trim))
+            .cloned()
+            .chain(current.map(|value| known(value.trim())))
             .filter(|value| {
                 value
-                    .chars()
-                    .any(|typed| typed != ANY_CHARACTER && typed != ' ')
+                    .iter()
+                    .any(|typed| matches!(typed, Glyph::Known(c) if *c != ' '))
             })
-            .partition(|value| value.chars().count() >= 3)
+            .partition(|value| value.len() >= 3)
     }
+}
+
+/// One character of typed text, or one typed by a key whose character depends on the
+/// keyboard layout and so matches any character. Text typed as a value is all known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Glyph {
+    Known(char),
+    Unknown,
+}
+
+/// `text`, every character of it known.
+fn known(text: &str) -> Vec<Glyph> {
+    text.chars().map(Glyph::Known).collect()
 }
 
 /// The character a key chord types, if it types one. Ctrl+Alt counts, as AltGr types
 /// characters on many layouts. What AltGr makes of any key, or Shift of a key other
-/// than a letter, depends on the layout, so it is [`ANY_CHARACTER`].
-pub fn typed_char(chord: &Chord) -> Option<char> {
+/// than a letter, depends on the layout, so it is [`Glyph::Unknown`].
+pub fn typed_char(chord: &Chord) -> Option<Glyph> {
     let Modifiers { ctrl, alt, shift } = chord.modifiers;
     if ctrl != alt {
         return None;
     }
     let typed = match chord.key {
-        Key::Letter(letter) if !alt => return Some(letter),
+        Key::Letter(letter) if !alt => return Some(Glyph::Known(letter)),
         Key::Letter(letter) => letter,
         Key::Digit(digit) => char::from_digit(u32::from(digit), 10)?,
         Key::Space => ' ',
@@ -542,13 +554,26 @@ pub fn typed_char(chord: &Chord) -> Option<char> {
         Key::Period => '.',
         _ => return None,
     };
-    Some(if shift || alt { ANY_CHARACTER } else { typed })
+    Some(if shift || alt {
+        Glyph::Unknown
+    } else {
+        Glyph::Known(typed)
+    })
 }
 
 /// Whether `keys` name a chord that types a character.
 pub fn types_a_character(keys: &str) -> bool {
     keys.parse::<Chord>()
         .is_ok_and(|chord| typed_char(&chord).is_some())
+}
+
+/// Whether a step that ended with `outcome` may have typed: one skipped or stopped in
+/// preview, or never approved, ran nothing.
+pub fn ran(outcome: &StepOutcome) -> bool {
+    !matches!(
+        outcome,
+        StepOutcome::Skipped | StepOutcome::Stopped | StepOutcome::NeedsConfirmation(_)
+    )
 }
 
 fn typed_text(operation: &Operation) -> Option<&str> {
@@ -595,52 +620,49 @@ fn says(instruction: &str, name: &str) -> bool {
         None => wording.len(),
     };
     wording.char_indices().any(|(at, _)| {
-        whole_match(&wording, at, name, JOINERS, false).is_some_and(|length| at + length <= kept)
+        whole_match(&wording, at, &known(name), JOINERS).is_some_and(|length| at + length <= kept)
     })
 }
 
 /// The byte length of `name` at byte `at` of `text`, ignoring case, when it stands
 /// there whole: on a side where `name` ends in a letter or digit, `text` has none
-/// beside it, directly or across one of `joiners`. `typed` is as [`prefix_match`] takes
-/// it.
-fn whole_match(text: &str, at: usize, name: &str, joiners: &str, typed: bool) -> Option<usize> {
-    let length = prefix_match(&text[at..], name, typed)?;
-    let before = joined(name.chars().next(), text[..at].chars().rev(), joiners);
-    let after = joined(
-        name.chars().next_back(),
-        text[at + length..].chars(),
-        joiners,
-    );
+/// beside it, directly or across one of `joiners`.
+fn whole_match(text: &str, at: usize, name: &[Glyph], joiners: &str) -> Option<usize> {
+    let length = prefix_match(&text[at..], name)?;
+    let before = joined(name.first(), text[..at].chars().rev(), joiners);
+    let after = joined(name.last(), text[at + length..].chars(), joiners);
     (!before && !after).then_some(length)
 }
 
 /// Whether `edge`, a letter or digit or a character only known to be typed, joins the
 /// characters `beside` it into one word.
-fn joined(edge: Option<char>, mut beside: impl Iterator<Item = char>, joiners: &str) -> bool {
-    edge.is_some_and(|edge| edge.is_alphanumeric() || edge == ANY_CHARACTER)
-        && match beside.next() {
-            Some(c) if c.is_alphanumeric() => true,
-            Some(c) => joiners.contains(c) && beside.next().is_some_and(char::is_alphanumeric),
-            None => false,
-        }
+fn joined(edge: Option<&Glyph>, mut beside: impl Iterator<Item = char>, joiners: &str) -> bool {
+    edge.is_some_and(|edge| match edge {
+        Glyph::Known(edge) => edge.is_alphanumeric(),
+        Glyph::Unknown => true,
+    }) && match beside.next() {
+        Some(c) if c.is_alphanumeric() => true,
+        Some(c) => joiners.contains(c) && beside.next().is_some_and(char::is_alphanumeric),
+        None => false,
+    }
 }
 
 /// Replace in `clause` every case-insensitive occurrence of any of `parts`, and of any
 /// of `words` where no letter or digit is joined to it, the longest first where they
 /// overlap, in one pass, so a replacement is never searched again; `None` when none
 /// occurs, so the caller can hide the whole instruction.
-fn hide(clause: &str, parts: &[&str], words: &[&str]) -> Option<String> {
+fn hide(clause: &str, parts: &[Vec<Glyph>], words: &[Vec<Glyph>]) -> Option<String> {
     let mut hidden = String::with_capacity(clause.len());
     let mut found = false;
     let mut at = 0;
     while at < clause.len() {
         let longest = parts
             .iter()
-            .filter_map(|part| prefix_match(&clause[at..], part, true))
+            .filter_map(|part| prefix_match(&clause[at..], part))
             .chain(
                 words
                     .iter()
-                    .filter_map(|word| whole_match(clause, at, word, "", true)),
+                    .filter_map(|word| whole_match(clause, at, word, "")),
             )
             .filter(|length| *length > 0)
             .max();
@@ -658,21 +680,26 @@ fn hide(clause: &str, parts: &[&str], words: &[&str]) -> Option<String> {
 }
 
 /// The byte length of the start of `haystack` that equals `needle`, ignoring case.
-/// When `needle` is `typed` text, [`ANY_CHARACTER`] in it matches any one character;
-/// in a name it is only itself.
-fn prefix_match(haystack: &str, needle: &str, typed: bool) -> Option<usize> {
-    let mut wanted = needle.chars().flat_map(char::to_lowercase).peekable();
+/// A [`Glyph::Unknown`] in `needle` matches any one character.
+fn prefix_match(haystack: &str, needle: &[Glyph]) -> Option<usize> {
+    let mut wanted = needle
+        .iter()
+        .flat_map(|glyph| match glyph {
+            Glyph::Known(c) => c.to_lowercase().map(Glyph::Known).collect::<Vec<_>>(),
+            Glyph::Unknown => vec![Glyph::Unknown],
+        })
+        .peekable();
     let mut length = 0;
     for character in haystack.chars() {
         if wanted.peek().is_none() {
             break;
         }
         length += character.len_utf8();
-        if typed && wanted.next_if_eq(&ANY_CHARACTER).is_some() {
+        if wanted.next_if_eq(&Glyph::Unknown).is_some() {
             continue;
         }
         for lower in character.to_lowercase() {
-            if wanted.next() != Some(lower) {
+            if wanted.next() != Some(Glyph::Known(lower)) {
                 return None;
             }
         }
@@ -696,40 +723,47 @@ pub fn action_text(operation: &Operation) -> String {
     }
 }
 
-/// A replayed window action, by program and key, never with a window title.
-fn desktop_action(operation: &DesktopOperation) -> String {
+/// A replayed window action, by program and key, never with a window title, and
+/// without the text in `typed`.
+fn desktop_action(operation: &DesktopOperation, typed: &Typed) -> String {
     match operation {
-        DesktopOperation::Open(app) => format!("open {}", app.label()),
+        DesktopOperation::Open(app) => format!("open {}", typed.hide(&app.label())),
         DesktopOperation::SwitchTo(view) => {
-            format!("switch to {}", window_label(Some(&view.process)))
+            format!("switch to {}", window_label(Some(&view.process), typed))
         }
         DesktopOperation::Press { chord, .. } if types_a_character(chord) => {
             CHARACTER_KEY.to_string()
         }
         DesktopOperation::Press { chord, .. } => format!("press {chord}"),
         DesktopOperation::WaitFor { window: wanted, .. } => {
-            format!("wait for {}", window_label(wanted.process.as_deref()))
+            format!(
+                "wait for {}",
+                window_label(wanted.process.as_deref(), typed)
+            )
         }
     }
 }
 
-/// A window by its program, never by its title.
-fn window_label(process: Option<&str>) -> String {
+/// A window by its program, never by its title, and without the text in `typed`.
+fn window_label(process: Option<&str>, typed: &Typed) -> String {
     match process_stem(process.unwrap_or("")) {
         stem if stem.is_empty() => "a window".to_string(),
-        stem => format!("the {stem} window"),
+        stem => format!("the {} window", typed.hide(&stem)),
     }
 }
 
 /// A replayed step that finished without an action: a check, never with its saved control
 /// name (it can be text the person typed while recording), or a switch to a window already
 /// in front.
-fn passed(task_step: &TaskStep, instruction: String) -> Entry {
+fn passed(task_step: &TaskStep, instruction: String, typed: &Typed) -> Entry {
     let (control, action, result) = match task_step {
         TaskStep::Check { .. } => ("-".into(), "check a control appears".into(), "done"),
         TaskStep::SwitchTo(window) => (
             "-".into(),
-            format!("switch to {}", window_label(window.process.as_deref())),
+            format!(
+                "switch to {}",
+                window_label(window.process.as_deref(), typed)
+            ),
             "already in front",
         ),
         _ => ("-".into(), "-".into(), "done"),
@@ -1361,6 +1395,90 @@ mod tests {
             unknown.note_key(keys);
         }
         assert_eq!(unknown.hide("Save draft"), "Save draft");
+    }
+
+    /// A typed U+FFFD is a character like any other, never a key of unknown character.
+    #[test]
+    fn a_typed_replacement_character_is_hidden_as_itself() {
+        let typed_text = Operation::SetValue("\u{FFFD}".into());
+        let mut typed = Typed::default();
+        typed.note(Some(&typed_text));
+        assert_eq!(typed.hide("Submit \u{FFFD}"), "Submit [typed text hidden]");
+        assert_eq!(typed.hide("Submit 7"), "Submit 7");
+        assert_eq!(
+            instruction_text("type \u{FFFD} into Search box", Some(&typed_text)),
+            "type [typed text hidden] into Search box"
+        );
+    }
+
+    /// A replayed open names its app or path without the text the replay typed before.
+    #[test]
+    fn a_replayed_open_logs_its_path_without_the_typed_text() {
+        let mut typed = Typed::default();
+        typed.note(Some(&Operation::SetValue("4417".into())));
+        let open = DesktopOperation::Open(howlpc::skills::task::AppRef::Path(
+            "C:\\Clients\\4417\\viewer.exe".into(),
+        ));
+        let entry = Entry::replay(
+            "t",
+            &ReplayEvent::Desktop {
+                step: 1,
+                operation: &open,
+                approved: true,
+                verification: Some(Verification::Verified),
+            },
+            &mut typed,
+        );
+        assert_eq!(
+            entry.action,
+            "open C:\\Clients\\[typed text hidden]\\viewer.exe"
+        );
+    }
+
+    /// A replay step skipped in preview typed nothing, so it never splits a run of keys.
+    #[test]
+    fn a_replay_step_skipped_in_preview_is_not_remembered_as_typed() {
+        let window = howlpc::skills::task::WindowView {
+            title: "Form".into(),
+            class: String::new(),
+            process: "notepad.exe".into(),
+        };
+        let mut typed = Typed::default();
+        let press = |key: &str, typed: &mut Typed| {
+            let press = DesktopOperation::Press {
+                window: window.clone(),
+                chord: key.into(),
+            };
+            Entry::replay(
+                "t",
+                &ReplayEvent::Desktop {
+                    step: 0,
+                    operation: &press,
+                    approved: false,
+                    verification: Some(Verification::Verified),
+                },
+                typed,
+            );
+        };
+        press("4", &mut typed);
+        let skipped = report(
+            StepOutcome::Skipped,
+            Role::Edit,
+            "Code",
+            Operation::SetValue("8".into()),
+            false,
+        );
+        Entry::replay(
+            "t",
+            &ReplayEvent::Acted {
+                step: 1,
+                report: &skipped,
+            },
+            &mut typed,
+        );
+        press("1", &mut typed);
+        press("7", &mut typed);
+        assert_eq!(typed.hide("Submit 417"), "Submit [typed text hidden]");
     }
 
     #[test]

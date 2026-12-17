@@ -5,13 +5,16 @@
 
 use crate::{
     activity_log::{
-        Answer, CHARACTER_KEY, Entry, HIDDEN_INSTRUCTION, STOPPED_ANSWER, Typed, types_a_character,
+        Answer, CHARACTER_KEY, Entry, HIDDEN_INSTRUCTION, STOPPED_ANSWER, Typed, control_text,
+        types_a_character,
     },
     shell::brief,
 };
 use howlpc::{
+    actions::contract::Operation,
     safety::contract::Impact,
     skills::{replay::Confirmation, task::Part},
+    uia::contract::Role,
 };
 use std::{sync::mpsc, time::SystemTime};
 
@@ -82,10 +85,11 @@ impl SavedStepQuestion {
 }
 
 /// A step's description as the log writes it, built one part at a time: Howl's own
-/// words as they are, and each part the person or an app gave without the text in
-/// `typed` or `value`, which the step types. A question about opening an app first keeps
-/// only the app, since the step after it can hold the text it types; a character key is
-/// never named; and a step whose value is in none of its parts is hidden whole.
+/// words as they are, each part the person or an app gave without the text in `typed`
+/// or `value`, which the step types, and a control named as a step line names it. A
+/// question about opening an app first keeps only the app, since the step after it can
+/// hold the text it types; a character key is never named; and a step whose value is in
+/// none of its given parts is hidden whole.
 fn logged(parts: &[Part], typed: &Typed, value: Option<&str>) -> String {
     if let [Part::Words(open), Part::Given(app), Part::Words(then), ..] = parts
         && open == "open "
@@ -104,11 +108,20 @@ fn logged(parts: &[Part], typed: &Typed, value: Option<&str>) -> String {
     if value.is_some() && !parts.iter().any(holds) {
         return HIDDEN_INSTRUCTION.to_owned();
     }
+    let typing = value.map(|value| Operation::SetValue(value.to_owned()));
     parts
         .iter()
         .map(|part| match part {
             Part::Given(text) => typed.hide_with(text, value),
             Part::Words(text) | Part::Keys(text) => text.clone(),
+            Part::Control { role, name } => {
+                let label = control_text(name, *role, typing.as_ref(), typed, "");
+                match role {
+                    Role::Button => format!("button \"{label}\""),
+                    Role::Checkbox => format!("checkbox \"{label}\""),
+                    Role::Edit | Role::Document | Role::Other => label,
+                }
+            }
         })
         .collect()
 }
@@ -177,6 +190,19 @@ mod tests {
                 value: None,
             },
             typed,
+        )
+    }
+
+    /// The log line of a declined question described by `description`.
+    fn logged_question_about(description: Description) -> String {
+        question_line(
+            Confirmation {
+                step: 2,
+                description,
+                impact: Impact::Delete,
+                value: None,
+            },
+            &[],
         )
     }
 
@@ -253,6 +279,39 @@ mod tests {
             line.contains("step 3: open C:\\Users\\me\\[typed text hidden]\\report.exe first |"),
             "{line}"
         );
+    }
+
+    /// An edit is named by its kind, as a step line names it, since its saved name can be
+    /// what it held.
+    #[test]
+    fn a_replay_question_names_an_edit_by_its_kind() {
+        let client = howlpc::skills::contract::Anchor {
+            role: howlpc::uia::contract::Role::Edit,
+            name: "Client 5973".into(),
+        };
+        let typing = TaskStep::Control {
+            anchor: client.clone(),
+            operation: TaskOperation::Set(Template::literal("x1y2")),
+            impact: Impact::Send,
+        };
+        let typing = question_line(
+            Confirmation {
+                step: 2,
+                description: typing.description(),
+                impact: Impact::Send,
+                value: Some("x1y2".into()),
+            },
+            &[],
+        );
+        let acting = logged_question_about(Description::acting_on(client.role, &client.name));
+        for line in [&typing, &acting] {
+            assert!(!line.contains("5973"), "{line}");
+        }
+        assert!(
+            typing.contains("step 3: type \"[typed text hidden]\" into edit box |"),
+            "{typing}"
+        );
+        assert!(acting.contains("step 3: act on edit box |"), "{acting}");
     }
 
     /// The window thread: answers each question with `answer`, keeping the log line.

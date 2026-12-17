@@ -543,17 +543,7 @@ impl fmt::Display for TaskStep {
 
 /// A control by its kind and its quoted name.
 fn anchor_label(role: Role, name: &str) -> Description {
-    let role = match role {
-        Role::Button => "button",
-        Role::Edit => "field",
-        Role::Checkbox => "checkbox",
-        Role::Document => "document",
-        Role::Other => "item",
-    };
-    Description::default()
-        .words(format!("{role} \""))
-        .given(name)
-        .words("\"")
+    Description::default().control(role, name)
 }
 
 /// A description in parts: Howl's own words, and the text the person or an app gave or
@@ -570,15 +560,29 @@ pub enum Part {
     Given(String),
     /// Keys a step presses.
     Keys(String),
+    /// A control by its kind and its quoted name, which an app or the recording gave.
+    Control { role: Role, name: String },
 }
 
 impl Description {
+    /// Acting on the control `name`, of kind `role`, that a step was not saved with.
+    pub fn acting_on(role: Role, name: &str) -> Self {
+        Description::default().words("act on ").control(role, name)
+    }
+
     pub fn words(self, words: impl Into<String>) -> Self {
         self.push(Part::Words(words.into()))
     }
 
     pub fn given(self, text: impl Into<String>) -> Self {
         self.push(Part::Given(text.into()))
+    }
+
+    pub fn control(self, role: Role, name: impl Into<String>) -> Self {
+        self.push(Part::Control {
+            role,
+            name: name.into(),
+        })
     }
 
     pub fn keys(self, keys: impl Into<String>) -> Self {
@@ -604,6 +608,16 @@ impl fmt::Display for Description {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.iter().try_for_each(|part| match part {
             Part::Words(text) | Part::Given(text) | Part::Keys(text) => f.write_str(text),
+            Part::Control { role, name } => {
+                let kind = match role {
+                    Role::Button => "button",
+                    Role::Edit => "field",
+                    Role::Checkbox => "checkbox",
+                    Role::Document => "document",
+                    Role::Other => "item",
+                };
+                write!(f, "{kind} \"{name}\"")
+            }
         })
     }
 }

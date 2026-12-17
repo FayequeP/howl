@@ -1054,10 +1054,8 @@ impl Operator for ReplayOperator<'_> {
             approved => {
                 let (step, description, value) = approved.map_or_else(
                     || {
-                        let description = Description::default()
-                            .words("act on \"")
-                            .given(planned.target.name.clone())
-                            .words("\"");
+                        let description =
+                            Description::acting_on(planned.target.role, &planned.target.name);
                         (0, description, None)
                     },
                     |approved| (approved.step, approved.description, approved.value),
