@@ -5392,9 +5392,11 @@ mod tray {
         use crate::shell::NoPresenter;
         use howlpc::planner::fakes::{ScriptedModel, trace};
         use std::{process::Command, thread};
+        use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, ShowWindow};
 
         /// Minimize every window, as Show desktop does, and wait until no app window is
-        /// left for Howl to target.
+        /// left for Howl to target. A dialog Minimize all skips, such as a System
+        /// Properties box a runner left open, is minimized on its own.
         fn show_desktop() {
             Command::new("powershell.exe")
                 .args([
@@ -5411,6 +5413,9 @@ mod tray {
                     Instant::now() < deadline,
                     "an app window is still in front: {window:?}"
                 );
+                unsafe {
+                    let _ = ShowWindow(HWND(window.hwnd as *mut _), SW_MINIMIZE);
+                }
                 thread::sleep(Duration::from_millis(100));
             }
         }
