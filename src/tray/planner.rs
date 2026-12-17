@@ -680,6 +680,7 @@ impl State<'_, '_> {
                 };
                 // The gesture runner checks each end as a click, asks once as a move
                 // when neither end asks, and refuses a drop onto a password field.
+                self.typed.note(None);
                 Resolved::Gesture(Gesture::Drag { from: target, to })
             }
             (_, None) => return Execution::Failed("not a control action".into()),
@@ -1702,6 +1703,8 @@ mod tests {
         log: Log,
         /// Shared, so a test can move the focus while an action is outlined.
         focused_password: Rc<Cell<bool>>,
+        /// The keyboard focus is outside the window the first time this key is pressed.
+        focus_outside_for: Option<&'static str>,
     }
 
     impl FakeDesk {
@@ -1727,7 +1730,11 @@ mod tests {
         }
 
         fn press(&mut self, chord: &Chord) -> Result<bool, PressRefused> {
-            press_check(chord, true, Some(self.focused_password.get()))?;
+            let outside = self
+                .focus_outside_for
+                .take_if(|key| key.parse::<Chord>().ok() == Some(*chord))
+                .is_some();
+            press_check(chord, !outside, Some(self.focused_password.get()))?;
             self.log.borrow_mut().push(format!("press {chord}"));
             Ok(false)
         }
@@ -1786,6 +1793,7 @@ mod tests {
                 current: 0,
                 log: log.clone(),
                 focused_password: Rc::default(),
+                focus_outside_for: None,
             };
             Self {
                 log,
@@ -2518,6 +2526,123 @@ mod tests {
             );
             for line in &lines {
                 assert!(!line.contains("417"), "{skipped}: {line}");
+            }
+        }
+    }
+
+    /// Run each action in `acts`, with the plan step it belongs to, on a window of
+    /// `controls`, approving every question, and return the activity-log lines.
+    fn logged_steps(
+        rig: &mut Rig,
+        controls: &[(Role, &'static str)],
+        acts: &[(usize, &str)],
+    ) -> Vec<String> {
+        rig.desk.windows[0] = Window::new("Documents - File Explorer", controls, &rig.log);
+        let turns: Vec<[String; 2]> = acts
+            .iter()
+            .enumerate()
+            .map(|(index, (step, act))| {
+                let number = index + 1;
+                [
+                    format!(r#"{{"step":{step},"goal":"action {number}"}}"#),
+                    act.replace("ACT", &number.to_string())
+                        .replace("STEP", &step.to_string()),
+                ]
+            })
+            .collect();
+        let mut replies: Vec<Vec<&str>> = turns
+            .iter()
+            .map(|turn| turn.iter().map(String::as_str).collect())
+            .collect();
+        replies.push(vec![r#"{"done":"Done."}"#]);
+        let replies: Vec<&[&str]> = replies.iter().map(Vec::as_slice).collect();
+        rig.run(
+            &mut task("enter the code and submit"),
+            &mut model(&replies),
+            true,
+            usize::MAX,
+        );
+        rig.log_lines()
+    }
+
+    fn press_key(key: &str) -> String {
+        format!(r#"{{"act":ACT,"step":STEP,"do":"press","keys":"{key}"}}"#)
+    }
+
+    /// A key press refused before it was sent typed nothing, so the keys sent around it
+    /// still count as one typed value.
+    #[test]
+    fn a_key_press_refused_before_it_was_sent_is_not_remembered_as_typed() {
+        let mut rig = Rig::new();
+        rig.desk.focus_outside_for = Some("8");
+        let lines = logged_steps(
+            &mut rig,
+            &[(Role::Edit, "Code"), (Role::Button, "Submit 4817")],
+            &[
+                (1, &press_key("4")),
+                (1, &press_key("8")),
+                (1, &press_key("8")),
+                (1, &press_key("1")),
+                (1, &press_key("7")),
+                (1, r#"{"act":ACT,"step":STEP,"do":"click","control":2}"#),
+            ],
+        );
+        assert_eq!(
+            rig.actions(),
+            [
+                "press 4",
+                "press 8",
+                "press 1",
+                "press 7",
+                "click Submit 4817"
+            ]
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("Submit [typed text hidden]")),
+            "{lines:#?}"
+        );
+        for line in &lines {
+            assert!(!line.contains("4817"), "{line}");
+        }
+    }
+
+    /// A drag ends a run of typed keys, as a click does, so the keys before it and the
+    /// keys after it are two typed values.
+    #[test]
+    fn a_drag_ends_a_run_of_typed_keys() {
+        for middle in [
+            r#"{"act":ACT,"step":STEP,"do":"drag","control":1,"onto":2}"#,
+            r#"{"act":ACT,"step":STEP,"do":"click","control":4}"#,
+        ] {
+            let mut rig = Rig::new();
+            let lines = logged_steps(
+                &mut rig,
+                &[
+                    (Role::Other, "Report.txt"),
+                    (Role::Other, "Archive"),
+                    (Role::Button, "Submit 417"),
+                    (Role::Button, "Other"),
+                ],
+                &[
+                    (1, &press_key("4")),
+                    (1, &press_key("1")),
+                    (1, &press_key("7")),
+                    (1, middle),
+                    (2, &press_key("8")),
+                    (2, r#"{"act":ACT,"step":STEP,"do":"click","control":3}"#),
+                ],
+            );
+            assert!(
+                rig.actions()
+                    .iter()
+                    .any(|action| action == "click Submit 417"),
+                "{middle}: {:?}",
+                rig.actions()
+            );
+            for line in &lines {
+                assert!(!line.contains("417"), "{middle}: {line}");
             }
         }
     }

@@ -316,9 +316,11 @@ impl Entry {
                 approved,
                 verification,
             } => {
-                match operation {
-                    DesktopOperation::Press { chord, .. } => typed.note_key(chord),
-                    _ => typed.note(None),
+                if verification.is_some() {
+                    match operation {
+                        DesktopOperation::Press { chord, .. } => typed.note_key(chord),
+                        _ => typed.note(None),
+                    }
                 }
                 Self {
                     instruction: step(*index),
@@ -567,13 +569,11 @@ pub fn types_a_character(keys: &str) -> bool {
         .is_ok_and(|chord| typed_char(&chord).is_some())
 }
 
-/// Whether a step that ended with `outcome` may have typed: one skipped or stopped in
-/// preview, or never approved, ran nothing.
+/// Whether a step that ended with `outcome` was sent, so it may have typed. A step
+/// skipped or stopped in preview, never approved, or refused or failed before it was
+/// sent ran nothing.
 pub fn ran(outcome: &StepOutcome) -> bool {
-    !matches!(
-        outcome,
-        StepOutcome::Skipped | StepOutcome::Stopped | StepOutcome::NeedsConfirmation(_)
-    )
+    matches!(outcome, StepOutcome::Completed(_))
 }
 
 fn typed_text(operation: &Operation) -> Option<&str> {
@@ -1433,6 +1433,40 @@ mod tests {
             entry.action,
             "open C:\\Clients\\[typed text hidden]\\viewer.exe"
         );
+    }
+
+    /// A replayed key press that could not act sent nothing, so it never joins a run of
+    /// keys.
+    #[test]
+    fn a_replayed_key_that_could_not_be_pressed_is_not_remembered_as_typed() {
+        let window = howlpc::skills::task::WindowView {
+            title: "Form".into(),
+            class: String::new(),
+            process: "notepad.exe".into(),
+        };
+        let mut typed = Typed::default();
+        for (key, verification) in [
+            ("4", Some(Verification::Verified)),
+            ("8", None),
+            ("1", Some(Verification::Verified)),
+            ("7", Some(Verification::Verified)),
+        ] {
+            let press = DesktopOperation::Press {
+                window: window.clone(),
+                chord: key.into(),
+            };
+            Entry::replay(
+                "t",
+                &ReplayEvent::Desktop {
+                    step: 0,
+                    operation: &press,
+                    approved: false,
+                    verification,
+                },
+                &mut typed,
+            );
+        }
+        assert_eq!(typed.hide("Submit 417"), "Submit [typed text hidden]");
     }
 
     /// A replay step skipped in preview typed nothing, so it never splits a run of keys.
