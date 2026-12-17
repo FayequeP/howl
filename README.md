@@ -326,6 +326,9 @@ title, and each control's id, role, name, current value and whether it is
 enabled), the plan so far and the last error. Screenshots, files and other
 windows are not sent. `models::privacy_notice` returns this text for the
 chosen provider so the settings surface can show it before switching on.
+Immediately before each request the tray checks again that the task was not
+stopped and that its cloud model is still the one switched on; if not, the
+task ends and nothing more is sent.
 
 **Keys and sign-ins** are stored in the current user's Windows Credential
 Manager (encrypted with DPAPI), never in the settings file or a log. A key is

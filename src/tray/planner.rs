@@ -18,8 +18,8 @@ use howlpc::{
     llm::{LocalModelError, LocalSettings, LocalSettingsFile, ModelSpec},
     planner::{
         ActState, Action, Approval, ApprovalRequest, Approver, Boundaries, Clock, Control,
-        Evidence, Execution, Executor, Impact, Inbox, Limits, Model, Observer, Op, Outcome,
-        Snapshot as Table, StepState, Stuck, Task, safety,
+        Evidence, Execution, Executor, Impact, Inbox, Limits, Model, ModelError, Observer, Op,
+        Outcome, Prompt, Snapshot as Table, StepState, Stuck, Task, safety,
     },
     safety::{
         FixedPolicy,
@@ -39,6 +39,9 @@ use std::{
 pub const NEEDS_MODEL: &str = "A multi-step task needs a model. Switch on a cloud model in model settings, or turn on the local model, then try again.";
 const NOT_DOWNLOADED: &str = "A multi-step task needs a model. The local model is on but not downloaded yet: download it in model settings, or switch on a cloud model.";
 const STOPPED_BY_USER: &str = "the user stopped the task";
+/// Shown when the cloud model a task uses was switched off while the task ran.
+const MODEL_OFF: &str =
+    "The cloud model was switched off, so the task stopped. Nothing more was sent.";
 const SUMMARY_LIMIT: usize = 120;
 
 /// Which model a task uses: the cloud model the user switched on, else the local model
@@ -50,6 +53,21 @@ pub enum Choice {
     Cloud(ModelSettings),
     Local(&'static ModelSpec),
     None(String),
+}
+
+impl Choice {
+    /// Whether a task that chose this model may still send it a request, given the cloud
+    /// choice saved now. A cloud model must still be the saved choice: only a model the
+    /// user switched on after accepting its privacy notice is saved, so a model switched
+    /// off, replaced or unreadable is no. The local model does not depend on the cloud
+    /// choice.
+    pub fn still_on(&self, saved: Result<ModelSettings, ModelFailure>) -> bool {
+        match self {
+            Choice::Cloud(settings) => saved.is_ok_and(|saved| saved == *settings),
+            Choice::Local(_) => true,
+            Choice::None(_) => false,
+        }
+    }
 }
 
 /// The local model a task may use: the one chosen in the Models window when the local
@@ -177,6 +195,9 @@ pub struct People<'a> {
     /// Ask a yes/no question; `true` only when the user said yes.
     pub ask: &'a mut dyn FnMut(&Question) -> bool,
     pub stopped: &'a dyn Fn() -> bool,
+    /// Whether the model the task uses is still switched on. Asked immediately before
+    /// each model request.
+    pub model_on: &'a dyn Fn() -> bool,
 }
 
 /// Why a task stopped although the planner did not ask it to.
@@ -185,6 +206,7 @@ enum Halt {
     Declined(String),
     Blocked(String),
     Password,
+    ModelOff,
 }
 
 /// Control ids for the whole task. An id is bound to the control's identity (UI
@@ -629,6 +651,34 @@ impl Inbox for Bridge<'_, '_, '_> {
     }
 }
 
+/// The task's model, sent a request only while the task is not stopped and the user
+/// keeps its model switched on. Both are checked immediately before the request
+/// leaves, after any sign-in renewal; otherwise nothing is sent and the task stops.
+struct Gate<'m, 's, 'd, 'p> {
+    model: &'m mut dyn Model,
+    state: &'s RefCell<State<'d, 'p>>,
+}
+
+impl Model for Gate<'_, '_, '_, '_> {
+    fn reply<'a>(
+        &'a mut self,
+        prompt: &Prompt,
+    ) -> Box<dyn Iterator<Item = Result<String, ModelError>> + 'a> {
+        let state = self.state;
+        self.model.reply_if(prompt, &mut || {
+            let mut state = state.borrow_mut();
+            if state.stopped() {
+                return false;
+            }
+            if !(state.people.model_on)() {
+                state.halt = Some(Halt::ModelOff);
+                return false;
+            }
+            true
+        })
+    }
+}
+
 /// How long a model's question waits for its answer.
 pub const ANSWER_WINDOW: Duration = Duration::from_secs(300);
 
@@ -831,7 +881,10 @@ pub fn run(
     });
     let task = &mut planned.task;
     let outcome = task.run(&mut Boundaries {
-        model,
+        model: &mut Gate {
+            model,
+            state: &state,
+        },
         executor: &mut Bridge(&state),
         observer: &mut Bridge(&state),
         approver: &mut Bridge(&state),
@@ -984,6 +1037,7 @@ fn ended(
             format!("{} {progress}", secret_field::PASSWORD_REFUSAL),
             false,
         ),
+        (_, Some(Halt::ModelOff)) => stop(format!("{MODEL_OFF} {progress}")),
         // Stop closes an open step question as a no; the user stopped, not declined.
         _ if stopped => stop(format!("Stopped. {progress}")),
         (_, Some(Halt::Declined(description)))
@@ -1043,8 +1097,9 @@ mod tests {
     use super::*;
     use howlpc::{
         actions::contract::{ActionError, Receipt},
+        brain::models::SettingsFile,
         planner::{
-            ModelError, Prompt, SystemClock,
+            SystemClock,
             fakes::{ScriptedModel, trace},
         },
         uia::contract::{ChangeKind, Element, UiEvent, UiEvents, UiReader},
@@ -1287,6 +1342,10 @@ mod tests {
         questions: Vec<Question>,
         /// The focus moves to a password field while an action is outlined.
         focus_moves_to_password: bool,
+        /// Whether the task's model is still switched on, asked before each request.
+        model_on: Box<dyn Fn() -> bool>,
+        /// The user pressed Stop.
+        stop: Rc<Cell<bool>>,
         /// The user presses Stop while a step question is open.
         stop_while_asked: bool,
     }
@@ -1313,6 +1372,8 @@ mod tests {
                 previews: Vec::new(),
                 questions: Vec::new(),
                 focus_moves_to_password: false,
+                model_on: Box::new(|| true),
+                stop: Rc::default(),
                 stop_while_asked: false,
             }
         }
@@ -1327,8 +1388,9 @@ mod tests {
             stop_after: usize,
         ) -> Ended {
             let shown = Cell::new(0);
+            let stop = self.stop.clone();
             let stopped_while_asked = Cell::new(false);
-            let stopped = || shown.get() >= stop_after || stopped_while_asked.get();
+            let stopped = || shown.get() >= stop_after || stop.get() || stopped_while_asked.get();
             let mut presenter = Recorder {
                 previews: &mut self.previews,
                 shown: &shown,
@@ -1352,6 +1414,7 @@ mod tests {
                     presenter: &mut presenter,
                     ask: &mut ask,
                     stopped: &stopped,
+                    model_on: &*self.model_on,
                 },
                 &SystemClock::default(),
                 Duration::from_millis(50),
@@ -1794,6 +1857,183 @@ mod tests {
         assert_eq!(model.prompts.len(), 1, "no further model reply");
         assert_eq!(ended.result.outcome, StepOutcome::Stopped);
         assert_eq!(ended.result.message, "Stopped. 0 steps done.");
+    }
+
+    /// Switches the cloud model off in `file` while its first reply streams, as the user
+    /// would in the Models window.
+    struct SwitchedOffDuringFirstReply {
+        model: ScriptedModel,
+        file: SettingsFile,
+    }
+
+    impl Model for SwitchedOffDuringFirstReply {
+        fn reply<'a>(
+            &'a mut self,
+            prompt: &Prompt,
+        ) -> Box<dyn Iterator<Item = Result<String, ModelError>> + 'a> {
+            if self.model.prompts.is_empty() {
+                self.file.save(&ModelSettings::Off).expect("switched off");
+            }
+            self.model.reply(prompt)
+        }
+    }
+
+    fn settings_file(name: &str) -> SettingsFile {
+        let dir = std::env::temp_dir().join(format!(
+            "howlpc-planner-cloud-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        SettingsFile::at(dir.join("models.json"))
+    }
+
+    #[test]
+    fn a_cloud_model_switched_off_mid_task_gets_no_further_request() {
+        let cloud = ModelSettings::Anthropic {
+            model: "claude-x".into(),
+        };
+        let file = settings_file("switched-off");
+        file.save(&cloud).expect("switched on");
+        let choice = choose(file.load(), None, |_| Ok(()));
+        assert_eq!(choice, Choice::Cloud(cloud));
+        let mut rig = Rig::new();
+        rig.model_on = Box::new({
+            let file = file.clone();
+            move || choice.still_on(file.load())
+        });
+        let mut model = SwitchedOffDuringFirstReply {
+            model: model(&[
+                &[
+                    r#"{"step":1,"goal":"Name is Asha"}"#,
+                    r#"{"act":1,"step":1,"do":"type","control":1,"text":"Asha"}"#,
+                ],
+                &[r#"{"done":"Done."}"#],
+            ]),
+            file,
+        };
+        let ended = rig.run(&mut task("fill the form"), &mut model, true, usize::MAX);
+        assert_eq!(rig.actions(), ["type \"Asha\" into Name"]);
+        assert_eq!(model.model.prompts.len(), 1, "the second turn sent nothing");
+        assert_eq!(ended.result.outcome, StepOutcome::Stopped);
+        assert_eq!(ended.result.message, format!("{MODEL_OFF} 1 step done."));
+    }
+
+    /// Renews its sign-in before sending, and while it renews the user does `meanwhile`.
+    struct RenewsFirst<F: FnMut()> {
+        meanwhile: F,
+        sent: usize,
+    }
+
+    impl<F: FnMut()> Model for RenewsFirst<F> {
+        fn reply<'a>(
+            &'a mut self,
+            _prompt: &Prompt,
+        ) -> Box<dyn Iterator<Item = Result<String, ModelError>> + 'a> {
+            self.sent += 1;
+            Box::new(std::iter::once(Ok(r#"{"done":"Done."}"#.to_owned() + "\n")))
+        }
+
+        fn reply_if<'a>(
+            &'a mut self,
+            prompt: &Prompt,
+            may_send: &mut dyn FnMut() -> bool,
+        ) -> Box<dyn Iterator<Item = Result<String, ModelError>> + 'a> {
+            (self.meanwhile)();
+            if !may_send() {
+                return Box::new(std::iter::once(Err(ModelError::not_sent())));
+            }
+            self.reply(prompt)
+        }
+    }
+
+    #[test]
+    fn a_stop_or_switch_off_during_the_sign_in_renewal_sends_nothing() {
+        let file = settings_file("renewal");
+        let cloud = ModelSettings::Anthropic {
+            model: "claude-x".into(),
+        };
+        let choice = Choice::Cloud(cloud.clone());
+
+        file.save(&cloud).expect("switched on");
+        let mut rig = Rig::new();
+        rig.model_on = Box::new({
+            let file = file.clone();
+            move || choice.still_on(file.load())
+        });
+        let mut model = RenewsFirst {
+            meanwhile: || file.save(&ModelSettings::Off).expect("switched off"),
+            sent: 0,
+        };
+        let ended = rig.run(&mut task("fill the form"), &mut model, true, usize::MAX);
+        assert_eq!(model.sent, 0, "switched off: nothing sent");
+        assert_eq!(ended.result.message, format!("{MODEL_OFF} 0 steps done."));
+
+        file.save(&cloud).expect("switched on");
+        let mut rig = Rig::new();
+        let stop = rig.stop.clone();
+        let mut model = RenewsFirst {
+            meanwhile: || stop.set(true),
+            sent: 0,
+        };
+        let ended = rig.run(&mut task("fill the form"), &mut model, true, usize::MAX);
+        assert_eq!(model.sent, 0, "stopped: nothing sent");
+        assert_eq!(ended.result.outcome, StepOutcome::Stopped);
+        assert_eq!(ended.result.message, "Stopped. 0 steps done.");
+    }
+
+    #[test]
+    fn only_the_cloud_model_the_task_chose_still_counts_as_on() {
+        let cloud = ModelSettings::Anthropic {
+            model: "claude-x".into(),
+        };
+        let other = ModelSettings::Anthropic {
+            model: "claude-y".into(),
+        };
+        let chosen = Choice::Cloud(cloud.clone());
+        assert!(chosen.still_on(Ok(cloud.clone())));
+        assert!(!chosen.still_on(Ok(ModelSettings::Off)), "switched off");
+        assert!(!chosen.still_on(Ok(other.clone())), "replaced");
+        assert!(
+            !chosen.still_on(Err(ModelFailure::InvalidSettings)),
+            "unreadable"
+        );
+
+        let local = Choice::Local(ModelSpec::by_name("Qwen3.5-2B").unwrap());
+        for saved in [
+            Ok(ModelSettings::Off),
+            Ok(other),
+            Err(ModelFailure::InvalidSettings),
+        ] {
+            assert!(
+                local.still_on(saved),
+                "the local model ignores the cloud choice"
+            );
+        }
+        assert!(!Choice::None(NEEDS_MODEL.into()).still_on(Ok(cloud)));
+    }
+
+    #[test]
+    fn a_local_models_turns_ignore_the_cloud_setting() {
+        let local = Choice::Local(ModelSpec::by_name("Qwen3.5-2B").unwrap());
+        let file = settings_file("local");
+        let mut rig = Rig::new();
+        rig.model_on = Box::new({
+            let file = file.clone();
+            move || local.still_on(file.load())
+        });
+        let mut model = SwitchedOffDuringFirstReply {
+            model: model(&[
+                &[
+                    r#"{"step":1,"goal":"Name is Asha"}"#,
+                    r#"{"act":1,"step":1,"do":"type","control":1,"text":"Asha"}"#,
+                ],
+                &[r#"{"done":"Filled in your name."}"#],
+            ]),
+            file,
+        };
+        let ended = rig.run(&mut task("fill the form"), &mut model, true, usize::MAX);
+        assert_eq!(model.model.prompts.len(), 2);
+        assert_eq!(ended.result.message, "Done: Filled in your name.");
     }
 
     #[test]
@@ -2814,17 +3054,24 @@ mod tray {
                 result.message = format!("{} {message}", result.message).trim().to_owned();
                 (target.clone(), result, false)
             };
-            let cloud =
-                SettingsFile::default_location().map_or(Ok(ModelSettings::Off), |file| file.load());
+            let saved_cloud = || {
+                SettingsFile::default_location().map_or(Ok(ModelSettings::Off), |file| file.load())
+            };
             let install = LocalInstall::default_root().map(LocalInstall::new);
             let total = system_memory().map(|memory| memory.total);
             let local = saved_local(LocalSettingsFile::default_location().as_ref(), total);
-            let choice = choose(cloud, local, |spec| match &install {
+            let choice = choose(saved_cloud(), local, |spec| match &install {
                 Some(install) => install.check(spec).map(drop),
                 None => Err(LocalModelError::NotDownloaded {
                     item: spec.name.to_owned(),
                 }),
             });
+            // The settings are read again before each request, so switching the cloud
+            // model off in the Models window stops a running task.
+            let model_on = {
+                let choice = choice.clone();
+                move || choice.still_on(saved_cloud())
+            };
             let mut cloud_model;
             let model: &mut dyn Model = match choice {
                 Choice::None(message) => return not_run(message),
@@ -2875,6 +3122,7 @@ mod tray {
                     presenter,
                     ask,
                     stopped,
+                    model_on: &model_on,
                 },
                 &SystemClock::default(),
                 VERIFY_TIMEOUT,
