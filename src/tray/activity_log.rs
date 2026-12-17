@@ -35,6 +35,11 @@ pub const HEADER: &str =
 const ZIPLINE_HEADER: &str = "Zipline activity log. Text only: no screenshots, and text Zipline types is never written here.";
 /// Shown in place of a typed value inside an instruction.
 pub const HIDDEN_TEXT: &str = "[typed text hidden]";
+/// The action of a key press that types a character, which could spell out text.
+pub const CHARACTER_KEY: &str = "press 1 character key (key not logged)";
+/// A character in a typed value that stands for any one character: what a shifted
+/// key typed depends on the keyboard layout.
+const ANY_CHARACTER: char = char::REPLACEMENT_CHARACTER;
 /// Shown in place of an instruction that may hold typed text Howl could not pick out.
 pub const HIDDEN_INSTRUCTION: &str = "[instruction hidden: it may contain typed text]";
 /// Shown in place of an instruction Howl did not understand. Any text in it, a
@@ -119,7 +124,7 @@ impl Entry {
         };
         let instruction = match report.outcome {
             StepOutcome::Shown => GUIDE_QUESTION.to_string(),
-            _ => instruction_text(clause, operation),
+            _ => instruction_after(clause, operation, typed),
         };
         let (control, action) = match &report.gesture {
             Some(gesture) => {
@@ -157,7 +162,7 @@ impl Entry {
 
     /// The user's answer to a confirmation box.
     pub fn answer(detail: &ConfirmationDetail, answer: Answer, limit_seconds: u64) -> Self {
-        let instruction = instruction_text(&detail.clause, Some(&detail.operation));
+        let instruction = instruction_after(&detail.clause, Some(&detail.operation), &detail.typed);
         let target = control_text(
             &detail.target,
             detail.role,
@@ -354,15 +359,27 @@ impl Entry {
 /// The instruction as it may be written down: any value Howl was asked to type is
 /// replaced, and an instruction whose typed text cannot be picked out is hidden whole.
 fn instruction_text(clause: &str, operation: Option<&Operation>) -> String {
+    instruction_after(clause, operation, &Typed::default())
+}
+
+/// [`instruction_text`] for a clause of a request that typed `typed` before it: the
+/// user's words lose that text too, as [`Typed::hide`] hides it.
+fn instruction_after(clause: &str, operation: Option<&Operation>, typed: &Typed) -> String {
     let clause = clause.trim();
-    match operation.and_then(typed_text) {
-        Some(value) if !value.trim().is_empty() => {
-            hide(clause, &[value.trim()], &[]).unwrap_or_else(|| HIDDEN_INSTRUCTION.to_string())
-        }
-        Some(_) => clause.to_string(),
+    let (parts, words) = typed.split(None);
+    let earlier = || hide(clause, &parts, &words).unwrap_or_else(|| clause.to_string());
+    match operation.and_then(typed_text).map(str::trim) {
+        Some(value) if !value.is_empty() => match hide(clause, &[value], &[]) {
+            Some(_) => {
+                let parts: Vec<&str> = parts.iter().copied().chain([value]).collect();
+                hide(clause, &parts, &words).unwrap_or_else(|| HIDDEN_INSTRUCTION.to_string())
+            }
+            None => HIDDEN_INSTRUCTION.to_string(),
+        },
+        Some(_) => earlier(),
         None if operation.is_none() => NOT_UNDERSTOOD.to_string(),
         None if is_dictation(clause) || mentions_typing(clause) => HIDDEN_INSTRUCTION.to_string(),
-        None => clause.to_string(),
+        None => earlier(),
     }
 }
 
@@ -381,7 +398,7 @@ pub fn control_text(
     typed: &Typed,
     instruction: &str,
 ) -> String {
-    let label = typed.hide_also(name, operation.and_then(typed_text));
+    let label = typed.hide_with(name, operation.and_then(typed_text));
     match role {
         Role::Edit => "edit box".into(),
         Role::Document => "document".into(),
@@ -452,40 +469,52 @@ impl Typed {
     /// or more characters wherever it occurs, a shorter one where it stands as a whole
     /// word, so a single letter never garbles the words around it.
     pub fn hide(&self, text: &str) -> String {
-        self.hide_also(text, None)
+        self.hide_with(text, None)
     }
 
     /// [`Typed::hide`], with `current` typed too.
-    fn hide_also(&self, text: &str, current: Option<&str>) -> String {
-        let values = self
-            .values
+    pub fn hide_with(&self, text: &str, current: Option<&str>) -> String {
+        let (parts, words) = self.split(current);
+        hide(text, &parts, &words).unwrap_or_else(|| text.to_string())
+    }
+
+    /// The values typed so far and `current`, split into those [`Typed::hide`] hides
+    /// wherever they occur and those it hides only as whole words.
+    fn split<'a>(&'a self, current: Option<&'a str>) -> (Vec<&'a str>, Vec<&'a str>) {
+        self.values
             .iter()
             .map(String::as_str)
             .chain(current.map(str::trim))
-            .filter(|value| !value.is_empty());
-        let (parts, words): (Vec<&str>, Vec<&str>) =
-            values.partition(|value| value.chars().count() >= 3);
-        hide(text, &parts, &words).unwrap_or_else(|| text.to_string())
+            .filter(|value| !value.is_empty())
+            .partition(|value| value.chars().count() >= 3)
     }
 }
 
 /// The character a key chord types, if it types one. Ctrl+Alt counts, as AltGr types
-/// characters on many layouts.
+/// characters on many layouts. What Shift or AltGr makes of a key other than a letter
+/// depends on the layout, so it is [`ANY_CHARACTER`].
 pub fn typed_char(chord: &Chord) -> Option<char> {
-    let Modifiers { ctrl, alt, .. } = chord.modifiers;
+    let Modifiers { ctrl, alt, shift } = chord.modifiers;
     if ctrl != alt {
         return None;
     }
-    match chord.key {
-        Key::Letter(letter) => Some(letter),
-        Key::Digit(digit) => char::from_digit(u32::from(digit), 10),
-        Key::Space => Some(' '),
-        Key::Plus => Some('+'),
-        Key::Minus => Some('-'),
-        Key::Comma => Some(','),
-        Key::Period => Some('.'),
-        _ => None,
-    }
+    let typed = match chord.key {
+        Key::Letter(letter) => return Some(letter),
+        Key::Digit(digit) => char::from_digit(u32::from(digit), 10)?,
+        Key::Space => ' ',
+        Key::Plus => '+',
+        Key::Minus => '-',
+        Key::Comma => ',',
+        Key::Period => '.',
+        _ => return None,
+    };
+    Some(if shift || alt { ANY_CHARACTER } else { typed })
+}
+
+/// Whether `keys` name a chord that types a character.
+pub fn types_a_character(keys: &str) -> bool {
+    keys.parse::<Chord>()
+        .is_ok_and(|chord| typed_char(&chord).is_some())
 }
 
 fn typed_text(operation: &Operation) -> Option<&str> {
@@ -592,7 +621,8 @@ fn hide(clause: &str, parts: &[&str], words: &[&str]) -> Option<String> {
     found.then_some(hidden)
 }
 
-/// The byte length of the start of `haystack` that equals `needle`, ignoring case.
+/// The byte length of the start of `haystack` that equals `needle`, ignoring case;
+/// [`ANY_CHARACTER`] in `needle` matches any one character.
 fn prefix_match(haystack: &str, needle: &str) -> Option<usize> {
     let mut wanted = needle.chars().flat_map(char::to_lowercase).peekable();
     let mut length = 0;
@@ -600,12 +630,15 @@ fn prefix_match(haystack: &str, needle: &str) -> Option<usize> {
         if wanted.peek().is_none() {
             break;
         }
+        length += character.len_utf8();
+        if wanted.next_if_eq(&ANY_CHARACTER).is_some() {
+            continue;
+        }
         for lower in character.to_lowercase() {
             if wanted.next() != Some(lower) {
                 return None;
             }
         }
-        length += character.len_utf8();
     }
     wanted.peek().is_none().then_some(length)
 }
@@ -632,6 +665,9 @@ fn desktop_action(operation: &DesktopOperation) -> String {
         DesktopOperation::Open(app) => format!("open {}", app.label()),
         DesktopOperation::SwitchTo(view) => {
             format!("switch to {}", window_label(Some(&view.process)))
+        }
+        DesktopOperation::Press { chord, .. } if types_a_character(chord) => {
+            CHARACTER_KEY.to_string()
         }
         DesktopOperation::Press { chord, .. } => format!("press {chord}"),
         DesktopOperation::WaitFor { window: wanted, .. } => {
@@ -1261,6 +1297,16 @@ mod tests {
         }
     }
 
+    /// A shifted key's character depends on the layout, so it matches any character.
+    #[test]
+    fn a_shifted_key_in_a_typed_run_matches_whatever_it_typed() {
+        let mut typed = Typed::default();
+        for keys in ["4", "4", "Shift+1", "7"] {
+            typed.note_key(keys);
+        }
+        assert_eq!(typed.hide("Submit 44!7"), "Submit [typed text hidden]");
+    }
+
     #[test]
     fn labels_stay_readable_and_lose_only_the_typed_value() {
         let click = Some(&Operation::Invoke);
@@ -1860,6 +1906,30 @@ mod tests {
                 &mut typed,
             );
             assert_eq!(entry.control, "Submit [typed text hidden]");
+        }
+
+        /// A replayed character key is logged as one, never by the character it types.
+        #[test]
+        fn a_replayed_character_key_is_logged_without_the_key() {
+            let press = DesktopOperation::Press {
+                window: howlpc::skills::task::WindowView {
+                    title: "Form".into(),
+                    class: String::new(),
+                    process: "notepad.exe".into(),
+                },
+                chord: "7".into(),
+            };
+            let entry = Entry::replay(
+                TASK,
+                &ReplayEvent::Desktop {
+                    step: 0,
+                    operation: &press,
+                    approved: false,
+                    verification: Some(Verification::Verified),
+                },
+                &mut Typed::default(),
+            );
+            assert_eq!(entry.action, "press 1 character key (key not logged)");
         }
 
         #[test]

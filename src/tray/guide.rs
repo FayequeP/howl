@@ -2,7 +2,10 @@
 //! It reads the window and never acts on it. Only "open it", after an answer that
 //! outlined a menu, opens that same menu, through the normal instruction loop.
 
-use crate::shell::{PendingClarification, StepResult};
+use crate::{
+    activity_log::Typed,
+    shell::{PendingClarification, StepResult},
+};
 use howlpc::{
     commands::guide::{self, GuideRequest, Located},
     core::contract::{Scope, StepOutcome},
@@ -204,6 +207,7 @@ fn follow_up(
         spoken,
         remaining: String::new(),
         guide: Some(Box::new(guide)),
+        typed: Typed::default(),
     })
 }
 

@@ -33,6 +33,8 @@ pub struct PendingClarification {
     pub remaining: String,
     /// Set when this follows a guide answer ("where is X"), whose reply is a guide reply.
     pub guide: Option<Box<GuideFollowUp>>,
+    /// The text the command typed before the question, kept out of the log.
+    pub typed: Typed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -222,7 +224,10 @@ pub fn execute_command_in_window(
         if let Some(resolution) =
             resolve_clarification(&pending.original_command, trimmed, &snapshot, true)
         {
-            let mut typed = typed_before(approved);
+            let mut typed = approved.map_or_else(
+                || pending.typed.clone(),
+                |confirmed| confirmed.typed.clone(),
+            );
             let mut result = match resolution {
                 Resolution::Action(proposal) => {
                     let report = run_step(
@@ -245,6 +250,7 @@ pub fn execute_command_in_window(
                             spoken: true,
                             remaining: String::new(),
                             guide: None,
+                            typed: typed.clone(),
                         }),
                     )
                 }
@@ -437,6 +443,7 @@ fn open_guided_menu(
         spoken,
         remaining: String::new(),
         guide: Some(Box::new(GuideFollowUp::OpenMenu { menu, item, bounds })),
+        typed: typed.clone(),
     };
     let mut result = action_result(report, OPEN_IT, &typed, "", Some(follow_up));
     if result.outcome == StepOutcome::Completed(Verification::Verified) {
@@ -476,6 +483,7 @@ pub fn execute_approved_in_window(
             spoken: pending.spoken,
             remaining: String::new(),
             guide: pending.guide.clone(),
+            typed: pending.typed.clone(),
         };
         execute_command_in_window(
             scope,
@@ -627,6 +635,7 @@ fn execute_clause(
                     spoken: true,
                     remaining: tail.trim().to_string(),
                     guide: None,
+                    typed: typed.clone(),
                 }),
                 ..StepResult::simple(StepOutcome::Ambiguous, message)
             }

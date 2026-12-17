@@ -2386,6 +2386,7 @@ mod tests {
             spoken: false,
             remaining: String::new(),
             guide: None,
+            typed: crate::activity_log::Typed::default(),
         };
         let mut target = Some(parent.clone());
         let mut pending = None;

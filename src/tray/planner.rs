@@ -343,12 +343,6 @@ fn log_label(label: String) -> String {
     }
 }
 
-/// Whether pressing `keys` types a character, so a run of presses could spell out text.
-fn types_a_character(keys: &str) -> bool {
-    keys.parse::<Chord>()
-        .is_ok_and(|chord| activity_log::typed_char(&chord).is_some())
-}
-
 /// The latest table the planner was given and the loop's snapshot it was read from.
 #[derive(Clone)]
 struct Read {
@@ -417,7 +411,9 @@ impl State<'_, '_> {
             None => activity_log::HIDDEN_INSTRUCTION.to_owned(),
             Some(read) => safety::describe_with(op, &read.table, &|slot| match slot {
                 Slot::Text(_) => safety::quote(activity_log::HIDDEN_TEXT, 80),
-                Slot::Keys(keys) if types_a_character(keys) => activity_log::HIDDEN_TEXT.to_owned(),
+                Slot::Keys(keys) if activity_log::types_a_character(keys) => {
+                    activity_log::HIDDEN_TEXT.to_owned()
+                }
                 Slot::Keys(keys) => keys.to_owned(),
                 Slot::Control(row) => target(row.id),
                 Slot::Option(option)
@@ -434,8 +430,8 @@ impl State<'_, '_> {
         };
         let action = match (op, loop_operation(op)) {
             (_, Some(operation)) => activity_log::action_text(&operation),
-            (Op::Press { keys, .. }, None) if types_a_character(keys) => {
-                "press 1 character key (key not logged)".to_owned()
+            (Op::Press { keys, .. }, None) if activity_log::types_a_character(keys) => {
+                activity_log::CHARACTER_KEY.to_owned()
             }
             (Op::Press { keys, .. }, None) => format!("press {keys}"),
             (Op::Open { app }, None) => format!("open {}", typed.hide(app)),
@@ -2773,6 +2769,88 @@ mod tests {
             "{lines:#?}"
         );
         assert_hidden(&lines, "417");
+    }
+
+    /// Run `text` through the command grammar, answering an earlier question with
+    /// `pending`, and log its steps as the tray does.
+    fn in_grammar(
+        rig: &mut Rig,
+        text: &str,
+        pending: Option<&shell::PendingClarification>,
+    ) -> StepResult {
+        let shown = Cell::new(0);
+        let mut presenter = Recorder {
+            previews: &mut rig.previews,
+            logged: &rig.logged,
+            shown: &shown,
+            stop_after: usize::MAX,
+            focus: None,
+        };
+        run_in_grammar(
+            rig.desk.scope(),
+            &mut presenter,
+            text,
+            false,
+            pending,
+            Duration::from_millis(50),
+            &mut || {},
+        )
+    }
+
+    fn grammar_rig() -> Rig {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Form",
+            &[
+                (Role::Edit, "Search box"),
+                (Role::Button, "Source Wikipedia"),
+                (Role::Button, "Source docs"),
+                (Role::Button, "Code 4417"),
+            ],
+            &rig.log,
+        );
+        rig
+    }
+
+    /// A later clause that repeats text an earlier clause typed is logged without it, in
+    /// its instruction as in its control.
+    #[test]
+    fn a_later_clause_that_repeats_typed_text_is_logged_without_it() {
+        let mut rig = grammar_rig();
+        in_grammar(
+            &mut rig,
+            "type 4417 into Search box, then click Code 4417",
+            None,
+        );
+        let lines = rig.log_lines();
+        assert_eq!(lines.len(), 2, "{lines:#?}");
+        assert!(
+            lines[1].contains("instruction: click Code [typed text hidden] |"),
+            "{lines:#?}"
+        );
+        assert_hidden(&lines, "4417");
+    }
+
+    /// The clauses that resume after a clarifying question keep the command's record of
+    /// what it typed.
+    #[test]
+    fn clauses_resumed_after_a_clarifying_question_hide_earlier_typed_text() {
+        let mut rig = grammar_rig();
+        let asked = in_grammar(
+            &mut rig,
+            "type 4417 into Search box, then click Source, then click Code",
+            None,
+        );
+        let pending = asked.clarification.expect("asks which Source");
+        in_grammar(&mut rig, "Wikipedia", Some(&pending));
+        let lines = rig.log_lines();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("instruction: click Code")),
+            "{lines:#?}"
+        );
+        assert_hidden(&lines, "4417");
     }
 
     /// The stop note names a blocked control as its step line does: a text field by

@@ -4,7 +4,9 @@
 //! for that answer.
 
 use crate::{
-    activity_log::{Answer, Entry, HIDDEN_INSTRUCTION, HIDDEN_TEXT, STOPPED_ANSWER, Typed},
+    activity_log::{
+        Answer, CHARACTER_KEY, Entry, HIDDEN_INSTRUCTION, STOPPED_ANSWER, Typed, types_a_character,
+    },
     shell::brief,
 };
 use howlpc::{safety::contract::Impact, skills::replay::Confirmation};
@@ -47,16 +49,16 @@ impl SavedStepQuestion {
     pub fn entry(&self, answer: Answer, limit_seconds: u64) -> Entry {
         let description = &self.request.description;
         let description = match self.request.value.as_deref() {
-            Some(value) if !value.is_empty() && description.contains(value) => {
-                description.replace(value, HIDDEN_TEXT)
+            Some(value) if quoted_holds(description, value) => {
+                hide_quoted(description, &self.typed, Some(value))
             }
             Some(_) => HIDDEN_INSTRUCTION.to_owned(),
+            None if presses_a_character(description) => CHARACTER_KEY.to_owned(),
             None => match opens_first(description) {
                 Some(app) => format!("open {app} first"),
-                None => description.clone(),
+                None => hide_quoted(description, &self.typed, None),
             },
         };
-        let description = self.typed.hide(&description);
         Entry {
             at: SystemTime::now(),
             instruction: format!(
@@ -81,6 +83,34 @@ impl SavedStepQuestion {
             },
         }
     }
+}
+
+/// `description` with the text in `typed`, and `value` this step types, hidden in its
+/// quoted parts, where a step's description holds names, values and titles. Howl's own
+/// words between them are never searched.
+fn hide_quoted(description: &str, typed: &Typed, value: Option<&str>) -> String {
+    description
+        .split('"')
+        .enumerate()
+        .map(|(index, part)| match index % 2 {
+            1 => typed.hide_with(part, value),
+            _ => part.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join("\"")
+}
+
+/// Whether a quoted part of `description` holds `value` as [`hide_quoted`] hides it.
+fn quoted_holds(description: &str, value: &str) -> bool {
+    !value.trim().is_empty()
+        && hide_quoted(description, &Typed::default(), Some(value)) != description
+}
+
+/// Whether `description` is a key press step, "press <keys>", that types a character.
+fn presses_a_character(description: &str) -> bool {
+    description
+        .strip_prefix("press ")
+        .is_some_and(types_a_character)
 }
 
 /// The app in a question about opening it before a step, "open <app> for <step>". The
@@ -198,6 +228,48 @@ mod tests {
         );
     }
 
+    /// Text typed earlier is hidden only in the question's quoted parts, never in
+    /// Howl's own words around them.
+    #[test]
+    fn a_replay_question_keeps_howls_words_whole_after_short_typed_text() {
+        let mut typed = Typed::default();
+        typed.note(Some(&howlpc::actions::contract::Operation::SetValue(
+            "pre".into(),
+        )));
+        let question = SavedStepQuestion {
+            task: "weekly note".into(),
+            request: request(None),
+            typed,
+            reply: mpsc::channel().0,
+        };
+        let line = question.entry(Answer::Declined, 30).line();
+        assert!(
+            line.contains("step 2: press button \"Delete draft\" |"),
+            "{line}"
+        );
+    }
+
+    /// A replay question about a character key never names the key.
+    #[test]
+    fn a_replay_question_about_a_character_key_leaves_the_key_out() {
+        let question = SavedStepQuestion {
+            task: "weekly note".into(),
+            request: Confirmation {
+                step: 1,
+                description: "press 7".into(),
+                impact: Impact::Unknown,
+                value: None,
+            },
+            typed: Typed::default(),
+            reply: mpsc::channel().0,
+        };
+        let line = question.entry(Answer::Declined, 30).line();
+        assert!(
+            line.contains("step 2: press 1 character key (key not logged) |"),
+            "{line}"
+        );
+    }
+
     #[test]
     fn only_ok_in_time_approves_a_replay_step_and_each_answer_is_logged() {
         let (approved, line) = answer_with(Some(Answer::Approved), &request(None));
@@ -257,7 +329,7 @@ mod tests {
         let (_, line) = answer_with(Some(Answer::Declined), &request(Some("hunter2-secret")));
         let line = line.unwrap();
         assert!(!line.contains("hunter2-secret"), "{line}");
-        assert!(line.contains(HIDDEN_TEXT), "{line}");
+        assert!(line.contains(crate::activity_log::HIDDEN_TEXT), "{line}");
     }
 
     #[test]
