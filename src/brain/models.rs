@@ -359,8 +359,8 @@ fn sees_images(settings: &ModelSettings) -> bool {
 }
 
 /// A Claude model of a family known to read images: Claude 3 Opus, Sonnet and Haiku,
-/// 3.5 and 3.7 Sonnet, and Opus, Sonnet or Haiku 4 and later. Any other name is text
-/// only.
+/// 3.5 and 3.7 Sonnet, and Opus, Sonnet, Haiku or Fable 4 and later. Any other name is
+/// text only.
 fn claude_sees(model: &str) -> bool {
     let model = model.to_ascii_lowercase();
     let Some(name) = model.strip_prefix("claude-") else {
@@ -373,7 +373,7 @@ fn claude_sees(model: &str) -> bool {
     {
         return true;
     }
-    ["opus-", "sonnet-", "haiku-"].iter().any(|tier| {
+    ["opus-", "sonnet-", "haiku-", "fable-"].iter().any(|tier| {
         name.strip_prefix(tier)
             .and_then(|rest| rest.split(['-', '.']).next())
             .and_then(|major| major.parse::<u32>().ok())

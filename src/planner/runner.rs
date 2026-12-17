@@ -151,8 +151,11 @@ pub struct Task {
     /// The window each key press without a control was planned in. A key press goes
     /// wherever the focus is, so it runs only in that window.
     planned_in: HashMap<ActId, (Option<u64>, String)>,
-    /// The turn each act that points into a screenshot was chosen on: it plays only in
-    /// that turn, before another screenshot replaces the one it points into.
+    /// How many times the window was looked at for a prompt, whether or not it was
+    /// shown: each look replaces the screenshot of the one before.
+    looks: u32,
+    /// The look each act that points into a screenshot was chosen on: it plays only
+    /// before the next look, a model question's answer included.
     pointed_in: HashMap<ActId, u32>,
 }
 
@@ -178,6 +181,7 @@ impl Task {
             shown: None,
             planned_in: HashMap::new(),
             pointed_in: HashMap::new(),
+            looks: 0,
         }
     }
 
@@ -279,6 +283,23 @@ impl Task {
             let table = hands.observer.snapshot();
             let vision = model.sees_images();
             let image = if vision { hands.observer.look() } else { None };
+            self.looks += 1;
+            if image.is_some() {
+                let inspected: Vec<ActId> = self
+                    .queue
+                    .acts()
+                    .iter()
+                    .filter(|act| {
+                        act.state == ActState::Unverified
+                            && matches!(act.action.op, Op::Inspect { .. })
+                    })
+                    .map(|act| act.action.id)
+                    .collect();
+                for act in inspected {
+                    self.queue.confirm(act, "the screenshot was shown".into());
+                }
+                self.queue.seal_all();
+            }
             let plan = self.queue.summary();
             let ids: Vec<ControlId> = table.controls.iter().map(|control| control.id).collect();
             let new_controls: Vec<ControlId> = match &self.shown {
@@ -376,7 +397,7 @@ impl Task {
                             if let Record::Act(action) = &record
                                 && points_into_screenshot(&action.op)
                             {
-                                self.pointed_in.insert(action.id, self.turns);
+                                self.pointed_in.insert(action.id, self.looks);
                             }
                             if let Record::Act(action) = &record
                                 && matches!(action.op, Op::Press { control: None, .. })
@@ -519,7 +540,7 @@ impl Task {
         if self
             .pointed_in
             .get(&act)
-            .is_some_and(|turn| *turn != self.turns)
+            .is_some_and(|look| *look != self.looks)
         {
             self.queue.record(
                 act,

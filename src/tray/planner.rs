@@ -67,6 +67,9 @@ const SUMMARY_LIMIT: usize = 120;
 /// A table with fewer controls than this shows the model too little of the window, so a
 /// model that sees gets a screenshot too.
 const THIN_TABLE: usize = 4;
+/// The client-area pixels around a point that must look as in the screenshot when a
+/// point action is sent.
+const NEAR_POINT: (u32, u32) = (240, 120);
 /// Half the side of the outline shown around a point before a point action.
 const POINT_OUTLINE: i32 = 12;
 
@@ -191,15 +194,17 @@ pub trait Desk {
 
     /// Play `pointer` at client-area pixel `at`; a drag's end is a client-area pixel
     /// too. Immediately before sending, after bringing the window to the front, the
-    /// desk looks again and refuses when what is at each point is no longer as in
-    /// `spots`. Every button it presses is released on every path, `stop` included.
-    /// `true` when the window's pixels were seen to change afterwards.
+    /// desk looks again and refuses when the window around a point no longer looks as
+    /// in `chosen`, the capture the point was chosen on, or what is at each point is no
+    /// longer as in `spots`. Every button it presses is released on every path, `stop`
+    /// included. `true` when the window's pixels were seen to change afterwards.
     fn point(
         &mut self,
         _at: Point,
         _pointer: Pointer,
         _size: (u32, u32),
         _spots: &[Spot],
+        _chosen: &Frame,
         _stop: &dyn Fn() -> bool,
     ) -> Result<bool, String> {
         Err("Howl cannot point in this window".into())
@@ -712,7 +717,8 @@ impl State<'_, '_> {
     }
 
     /// Show the model the window next turn, or that part of this turn's screenshot.
-    /// Refused when Howl cannot capture the window now.
+    /// Refused when Howl cannot capture the window now; it counts once the screenshot is
+    /// shown.
     fn inspect(&mut self, area: Option<Area>, table: &Table) -> Execution {
         let zoom = match area {
             None => None,
@@ -731,11 +737,8 @@ impl State<'_, '_> {
         if let Err(problem) = self.desk.capture() {
             return Execution::Failed(format!("Howl cannot show the window: {problem}"));
         }
+        // Confirmed only once the next turn shows the screenshot to the model.
         self.seeing.asked = Some((table.window_id, zoom));
-        self.seen = Some(match zoom {
-            None => "the next turn shows the window".into(),
-            Some(_) => "the next turn shows that part enlarged".into(),
-        });
         Execution::Performed
     }
 
@@ -838,28 +841,40 @@ impl State<'_, '_> {
             return Execution::Failed(secret_field::PASSWORD_REFUSAL.into());
         }
         let activates = !matches!(pointer, Pointer::Hover | Pointer::Scroll(_));
-        let mut read = Vec::new();
+        let control = |name: String, role: &str| Control {
+            id: 0,
+            role: role.into(),
+            name,
+            value: String::new(),
+            enabled: true,
+        };
+        // What Howl reads at each end: the element's own name, unless it is a surface
+        // named only as its window is, and for a surface, or where UI Automation finds
+        // nothing named, the text OCR reads around the point too.
+        let mut read: Vec<Vec<Control>> = Vec::new();
+        let mut unread = false;
         for (end, spot) in ends.iter().zip(&spots) {
             if !activates {
                 break;
             }
-            let named = spot.found.as_ref().filter(|found| {
+            let found = spot.found.as_ref();
+            let surface = found.is_none_or(|found| found.surface);
+            let named = found.filter(|found| {
                 let name = found.name.trim();
-                !name.is_empty() && name != table.window.trim()
+                !name.is_empty() && !(found.surface && name == table.window.trim())
             });
-            let name_role = match named {
-                Some(found) => Some((found.name.clone(), role_name(found.role))),
-                None => self.desk.text_at(*end).map(|text| (text, "text")),
-            };
-            read.push(name_role.map(|(name, role)| Control {
-                id: 0,
-                role: role.into(),
-                name,
-                value: String::new(),
-                enabled: true,
-            }));
+            let mut here: Vec<Control> = named
+                .map(|found| control(found.name.clone(), role_name(found.role)))
+                .into_iter()
+                .collect();
+            if surface || named.is_none() {
+                match self.desk.text_at(*end) {
+                    Some(text) => here.push(control(text, "text")),
+                    None => unread = true,
+                }
+            }
+            read.push(here);
         }
-        let unread = read.iter().any(Option::is_none);
         let hits: Vec<Control> = read.iter().flatten().cloned().collect();
         if let Some(name) = safety::point_blocked(what, &hits) {
             let name = name.to_owned();
@@ -874,7 +889,7 @@ impl State<'_, '_> {
             return Execution::Failed("Howl never runs administrator actions".into());
         }
         let between = matches!(pointer, Pointer::Drag(_)) && !same_element(&spots[0], &spots[1]);
-        let onto = read.get(1).and_then(Option::as_ref);
+        let onto = read.get(1).map_or(&[][..], Vec::as_slice);
         let mut impacts = safety::point_impacts(pointer, what, &hits, onto, between, table);
         if unread && !impacts.contains(&Impact::Unknown) {
             impacts.push(Impact::Unknown);
@@ -933,7 +948,12 @@ impl State<'_, '_> {
             }
         }
         let stopped = self.people.stopped;
-        let played = self.desk.point(from, pointer, view.window, &spots, stopped);
+        let Some(shot) = self.seeing.sent.as_ref() else {
+            return Execution::Failed("the screenshot is gone".into());
+        };
+        let played = self
+            .desk
+            .point(from, pointer, view.window, &spots, &shot.frame, stopped);
         if pointer != Pointer::Hover {
             self.typed.note(None);
         }
@@ -1900,12 +1920,20 @@ fn ended(
         .acts()
         .iter()
         .any(|act| matches!(act.state, ActState::Verified(_) | ActState::Unverified));
-    // An action sent with no change seen stays unconfirmed, even if its step was
-    // cancelled afterwards.
-    let unconfirmed = queue
+    // A point action sent with no change seen stays unconfirmed, even if its step was
+    // cancelled afterwards, unless its step was done in the end.
+    let unconfirmed: Vec<String> = queue
         .acts()
         .iter()
-        .any(|act| act.state == ActState::Unverified);
+        .filter(|act| {
+            act.state == ActState::Unverified
+                && matches!(act.action.op, Op::Point { .. })
+                && queue
+                    .step(act.action.step)
+                    .is_some_and(|step| step.state != StepState::Done)
+        })
+        .map(|act| format!("the {} in step {}", act.action.op.verb(), act.action.step))
+        .collect();
     let progress = match done {
         1 => "1 step done.".to_owned(),
         done => format!("{done} steps done."),
@@ -1941,13 +1969,18 @@ fn ended(
             shell::brief(&lowercase_first(&description), SUMMARY_LIMIT)
         )),
         (Outcome::Stopped, None) => stop(format!("Stopped. {progress}")),
-        (Outcome::Done(summary), None) => (
-            StepOutcome::Completed(if unconfirmed {
-                Verification::Unknown
-            } else {
-                Verification::Verified
-            }),
+        (Outcome::Done(summary), None) if unconfirmed.is_empty() => (
+            StepOutcome::Completed(Verification::Verified),
             format!("Done: {}", shell::brief(summary.trim(), SUMMARY_LIMIT)),
+            false,
+        ),
+        (Outcome::Done(summary), None) => (
+            StepOutcome::Completed(Verification::Unknown),
+            format!(
+                "Not confirmed: Howl saw no change after {}. The model says: {}",
+                unconfirmed.join(" and "),
+                shell::brief(summary.trim(), SUMMARY_LIMIT)
+            ),
             false,
         ),
         (Outcome::Asked(question), None) => (
@@ -2307,6 +2340,8 @@ mod tests {
         found_right: Option<Found>,
         /// What OCR reads around any point; `None` when it cannot read.
         text: Option<String>,
+        /// The window paints near a point while OCR reads there.
+        repaints_when_read: bool,
         still: bool,
     }
 
@@ -2323,9 +2358,11 @@ mod tests {
                     role: Role::Other,
                     identity: Some(vec![-1]),
                     password: Some(false),
+                    surface: true,
                 }),
                 found_right: None,
                 text: Some(String::new()),
+                repaints_when_read: false,
                 still: false,
             }
         }
@@ -2437,8 +2474,17 @@ mod tests {
             })
         }
 
-        fn text_at(&mut self, _at: Point) -> Option<String> {
-            self.canvas.as_ref()?.text.clone()
+        fn text_at(&mut self, at: Point) -> Option<String> {
+            let canvas = self.canvas.as_mut()?;
+            if canvas.repaints_when_read {
+                let width = canvas.frame.width as usize;
+                for y in at.y as usize..at.y as usize + 10 {
+                    for x in at.x as usize..at.x as usize + 10 {
+                        canvas.frame.bgra[(y * width + x) * 4..][..3].copy_from_slice(&[0, 0, 0]);
+                    }
+                }
+            }
+            canvas.text.clone()
         }
 
         fn point(
@@ -2447,12 +2493,16 @@ mod tests {
             pointer: Pointer,
             _size: (u32, u32),
             _spots: &[Spot],
+            chosen: &Frame,
             _stop: &dyn Fn() -> bool,
         ) -> Result<bool, String> {
+            let canvas = self.canvas.as_mut().ok_or("no pixels")?;
+            if vision::changed_near(chosen, &canvas.frame, &[(at.x, at.y)], NEAR_POINT) {
+                return Err("the window changed near the point since the screenshot".into());
+            }
             self.log
                 .borrow_mut()
                 .push(format!("point {pointer:?} at {},{}", at.x, at.y));
-            let canvas = self.canvas.as_mut().ok_or("no pixels")?;
             if canvas.still {
                 return Ok(false);
             }
@@ -2810,6 +2860,7 @@ mod tests {
             role: Role::Button,
             identity: None,
             password: Some(false),
+            surface: false,
         });
         let mut model = model(&[&[
             r#"{"step":1,"goal":"The square is red"}"#,
@@ -2874,6 +2925,7 @@ mod tests {
             role,
             identity: Some(vec![identity]),
             password: Some(false),
+            surface: false,
         };
         let drag = |at: &str| {
             model(&[
@@ -2948,6 +3000,7 @@ mod tests {
             role,
             identity: Some(vec![identity]),
             password: Some(false),
+            surface: false,
         }
     }
 
@@ -3133,9 +3186,13 @@ mod tests {
         );
         assert_eq!(
             reasons(&rig),
-            [Impact::Send.reason(), Impact::Delete.reason()]
+            [
+                Impact::Send.reason(),
+                Impact::Delete.reason(),
+                Impact::Move.reason()
+            ]
         );
-        assert!(pointed(&rig), "approved both");
+        assert!(pointed(&rig), "approved all three");
     }
 
     #[test]
@@ -3310,6 +3367,162 @@ mod tests {
             "{}",
             ended.result.message
         );
+        assert_eq!(
+            ended.result.message,
+            "Not confirmed: Howl saw no change after the click in step 1. The model says: \
+             Painted the square red."
+        );
+    }
+
+    #[test]
+    fn a_text_only_task_whose_retried_step_was_done_ends_verified() {
+        let mut rig = Rig::new();
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Focus the Name field"}"#,
+                r#"{"act":1,"step":1,"do":"press","keys":"tab"}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"Focus the Name field"}"#,
+                r#"{"act":2,"step":1,"do":"click","control":1}"#,
+            ],
+            &[r#"{"done":"Selected Name."}"#],
+        ]);
+        let ended = rig.run(
+            &mut task("select the Name field"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        assert_eq!(rig.actions(), ["press Tab", "click Name"]);
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+        assert_eq!(ended.result.message, "Done: Selected Name.");
+    }
+
+    #[test]
+    fn ocr_also_reads_a_named_surface_and_a_real_control_keeps_a_name_like_its_window() {
+        let mut rig = canvas_rig();
+        let canvas = rig.desk.canvas.as_mut().unwrap();
+        canvas.found = Some(Found {
+            surface: true,
+            ..found("Drawing surface", Role::Other, 21)
+        });
+        canvas.text = Some("SEND".into());
+        rig.run(
+            &mut task("click the blue button"),
+            &mut one_point(CLICK_AT),
+            false,
+            usize::MAX,
+        );
+        assert_eq!(
+            reasons(&rig),
+            [Impact::Send.reason()],
+            "painted text on a named surface"
+        );
+        assert!(!pointed(&rig));
+
+        let mut rig = canvas_rig();
+        rig.desk.windows[0] = Window::new("Delete", &[(Role::Button, "Delete")], &rig.log);
+        let id = rig.desk.window().controls[0].0;
+        rig.desk.canvas.as_mut().unwrap().found = Some(found("Delete", Role::Button, id));
+        rig.run(
+            &mut task("click it"),
+            &mut one_point(CLICK_AT),
+            false,
+            usize::MAX,
+        );
+        assert_eq!(
+            reasons(&rig),
+            [Impact::Delete.reason()],
+            "a button named as its window"
+        );
+        assert!(!pointed(&rig));
+    }
+
+    #[test]
+    fn a_label_never_takes_the_place_of_the_move_a_drag_between_elements_asks() {
+        let mut rig = split_rig(
+            Some(found("Draft.txt", Role::Other, 100)),
+            Some(found("Archive", Role::Other, 200)),
+        );
+        rig.run(
+            &mut task("move the draft"),
+            &mut one_point(&DRAG_ACROSS.replace("item", "Send")),
+            true,
+            usize::MAX,
+        );
+        assert_eq!(
+            reasons(&rig),
+            [Impact::Send.reason(), Impact::Move.reason()]
+        );
+    }
+
+    #[test]
+    fn a_point_is_held_when_the_window_changes_near_it_after_it_was_chosen() {
+        let mut rig = canvas_rig();
+        rig.desk.canvas.as_mut().unwrap().repaints_when_read = true;
+        let ended = rig.run(
+            &mut task("click it"),
+            &mut one_point(CLICK_AT),
+            true,
+            usize::MAX,
+        );
+        assert!(!pointed(&rig), "{:?}", rig.actions());
+        assert_ne!(ended.result.message, "Done: Did it.");
+    }
+
+    #[test]
+    fn an_inspect_counts_only_once_its_screenshot_is_shown_never_in_the_same_reply() {
+        let mut rig = notepad_rig();
+        rig.desk.canvas = Some(Canvas::blank(800, 600));
+        let mut script = model(&[&[
+            r#"{"step":1,"goal":"Look at the logo"}"#,
+            r#"{"act":1,"step":1,"do":"inspect"}"#,
+            r#"{"done":"Looked at the logo."}"#,
+        ]])
+        .seeing();
+        let ended = rig.run(&mut task("inspect the logo"), &mut script, true, usize::MAX);
+        assert!(script.prompts[0].image.is_none());
+        assert_ne!(ended.result.message, "Done: Looked at the logo.");
+
+        let mut rig = notepad_rig();
+        rig.desk.canvas = Some(Canvas::blank(800, 600));
+        let mut script = model(&[
+            &[
+                r#"{"step":1,"goal":"Look at the logo"}"#,
+                r#"{"act":1,"step":1,"do":"inspect"}"#,
+            ],
+            &[r#"{"done":"Looked at the logo."}"#][..],
+        ])
+        .seeing();
+        let ended = rig.run(&mut task("inspect the logo"), &mut script, true, usize::MAX);
+        assert!(script.prompts[1].image.is_some());
+        assert_eq!(ended.result.message, "Done: Looked at the logo.");
+    }
+
+    #[test]
+    fn a_point_chosen_before_a_question_is_never_played_after_the_answer() {
+        let mut rig = canvas_rig();
+        let mut plan = task("mark the square");
+        let mut asking = model(&[&[
+            r#"{"step":1,"goal":"Select the canvas"}"#,
+            r#"{"act":1,"step":1,"do":"press","keys":"ctrl+a"}"#,
+            r#"{"step":2,"goal":"Mark the square"}"#,
+            r#"{"act":2,"step":2,"do":"click","at":[90,90],"what":"square"}"#,
+            r#"{"ask":"Do you want to skip selecting the canvas?"}"#,
+        ]])
+        .seeing();
+        let asked = rig.run(&mut plan, &mut asking, true, usize::MAX);
+        assert_eq!(asked.result.outcome, StepOutcome::Ambiguous);
+        assert!(!pointed(&rig), "the point is still held");
+        plan.instruct("Yes, skip selecting.");
+        let mut answered =
+            model(&[&[r#"{"cancel":1}"#, r#"{"done":"Marked the square."}"#]]).seeing();
+        rig.run(&mut plan, &mut answered, true, usize::MAX);
+        assert!(!pointed(&rig), "{:?}", rig.actions());
     }
 
     #[test]
@@ -7113,6 +7326,7 @@ mod tray {
             pointer: Pointer,
             size: (u32, u32),
             spots: &[Spot],
+            chosen: &Frame,
             stop: &dyn Fn() -> bool,
         ) -> Result<bool, String> {
             let _physical = PhysicalPixels::new();
@@ -7124,11 +7338,17 @@ mod tray {
                 Pointer::Drag(to) => vec![at, to],
                 _ => vec![at],
             };
+            let near: Vec<(u32, u32)> = ends.iter().map(|end| (end.x, end.y)).collect();
+            let now = settled(window, stop)?;
+            if vision::changed_near(chosen, &now, &near, NEAR_POINT) {
+                return Err("the window changed near the point since the screenshot".into());
+            }
             let screen: Vec<(i32, i32)> = spots.iter().map(|spot| spot.screen).collect();
             let start = screen[0];
             // Rest the pointer on the start first, so that what resting there changes, such
             // as a hover tint, and the window's own focus drawing are in the baseline:
-            // only what the action itself changes counts.
+            // only what the action itself changes counts. Resting there is all a hover
+            // does, so its baseline is the window before the pointer moved.
             self.scoped()?
                 .gestures()
                 .ok_or("Howl cannot use the pointer in this window")?
@@ -7142,7 +7362,10 @@ mod tray {
                     stop,
                 )
                 .map_err(|error| format!("the pointer could not move ({error:?})"))?;
-            let before = settled(window, stop)?;
+            let before = match pointer {
+                Pointer::Hover => now,
+                _ => settled(window, stop)?,
+            };
             for (end, spot) in ends.iter().zip(spots) {
                 if self.spot(*end, size)? != *spot {
                     return Err("what is at the point changed since Howl checked it".into());
@@ -7844,7 +8067,7 @@ mod tray {
 
         #[test]
         #[ignore = "requires an interactive Windows desktop"]
-        fn a_hover_tint_alone_does_not_confirm_a_click() {
+        fn a_hover_tint_confirms_a_hover_but_not_a_click() {
             TINT_ON_HOVER.store(true, Ordering::SeqCst);
             let window = open();
             unsafe {
@@ -7861,14 +8084,26 @@ mod tray {
             };
             let at = Point { x: 300, y: 100 };
             let spot = desk.spot(at, size).expect("the point is on the fixture");
-            let confirmed = desk.point(at, Pointer::Click, size, &[spot], &|| false);
+            let clicked = desk.point(at, Pointer::Click, size, &[spot], &frame, &|| false);
             let tinted = TINTED.load(Ordering::SeqCst);
+
+            unsafe {
+                let _ = SetCursorPos(0, 0);
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            TINTED.store(false, Ordering::SeqCst);
+            let _ = unsafe { InvalidateRect(Some(window), None, false) };
+            std::thread::sleep(Duration::from_millis(200));
+            let frame = capture(window);
+            let spot = desk.spot(at, size).expect("the point is on the fixture");
+            let hovered = desk.point(at, Pointer::Hover, size, &[spot], &frame, &|| false);
             TINT_ON_HOVER.store(false, Ordering::SeqCst);
             unsafe {
                 let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
-            assert_eq!(confirmed, Ok(false), "only the tint changed");
+            assert_eq!(clicked, Ok(false), "only the tint changed");
             assert!(tinted, "the pointer rested on the fixture");
+            assert_eq!(hovered, Ok(true), "a hover's own tint confirms the hover");
         }
     }
 

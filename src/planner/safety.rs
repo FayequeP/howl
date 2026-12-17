@@ -427,12 +427,10 @@ pub fn classify(action: &Action, snapshot: &Snapshot) -> Impact {
         Op::Press { keys, .. } => press_impact(keys, target, snapshot),
         Op::Open { app } => app_impact(app),
         Op::Drag { onto, .. } => drag_impact(target, snapshot.control(*onto), snapshot),
-        Op::Point { pointer, what, .. } => {
-            point_impacts(*pointer, what, &[], None, false, snapshot)
-                .first()
-                .copied()
-                .unwrap_or(Impact::Routine)
-        }
+        Op::Point { pointer, what, .. } => point_impacts(*pointer, what, &[], &[], false, snapshot)
+            .first()
+            .copied()
+            .unwrap_or(Impact::Routine),
         Op::Inspect { .. } => Impact::Routine,
     }
 }
@@ -441,14 +439,15 @@ pub fn classify(action: &Action, snapshot: &Snapshot) -> Impact {
 /// something (a click, a double click, or a drag, which presses and releases) gets
 /// every rule a click on a control gets, by the model's own name for what is there,
 /// which can only add a question, and by each control Howl itself finds at the points,
-/// as in `hits`. A drop onto a recycle bin or trash, `onto`, deletes what is dropped,
-/// and a drag between two distinct elements, `between`, moves something, so it asks
-/// as a move when nothing else asks. Hovering and scrolling activate nothing.
+/// as in `hits`. A drop onto a recycle bin or trash, as Howl reads the destination in
+/// `onto`, deletes what is dropped,
+/// and any other drag between two distinct elements, `between`, moves something, so
+/// it asks as a move whatever else asks. Hovering and scrolling activate nothing.
 pub fn point_impacts(
     pointer: Pointer,
     what: &str,
     hits: &[Control],
-    onto: Option<&Control>,
+    onto: &[Control],
     between: bool,
     screen: &Snapshot,
 ) -> Vec<Impact> {
@@ -461,18 +460,18 @@ pub fn point_impacts(
             impacts.push(impact);
         }
     };
-    add(activation(&named(what), screen));
     for row in hits {
         add(activation(row, screen));
     }
-    if let Some(onto) = onto
-        && by_product(drop_impact(&onto.name)) == Impact::Delete
-    {
+    let deletes = onto
+        .iter()
+        .any(|onto| by_product(drop_impact(&onto.name)) == Impact::Delete);
+    if deletes {
         add(Impact::Delete);
+    } else if between {
+        add(Impact::Move);
     }
-    if between && impacts.is_empty() {
-        impacts.push(Impact::Move);
-    }
+    add(activation(&named(what), screen));
     impacts
 }
 
@@ -1283,7 +1282,7 @@ mod tests {
             controls: Vec::new(),
             focus: None,
         };
-        let impacts = |pointer, what: &str, hits: &[Control], onto: Option<&Control>, between| {
+        let impacts = |pointer, what: &str, hits: &[Control], onto: &[Control], between| {
             point_impacts(pointer, what, hits, onto, between, &canvas)
         };
         let (send, delete, bin, folder) = (
@@ -1297,10 +1296,10 @@ mod tests {
                 Pointer::Click,
                 "Send",
                 std::slice::from_ref(&delete),
-                None,
+                &[],
                 false
             ),
-            [Impact::Send, Impact::Delete],
+            [Impact::Delete, Impact::Send],
             "a label adds a question and never replaces what Howl found"
         );
         assert_eq!(
@@ -1308,18 +1307,18 @@ mod tests {
                 Pointer::Drag(at),
                 "item",
                 &[send.clone(), delete.clone()],
-                Some(&delete),
+                std::slice::from_ref(&delete),
                 true
             ),
-            [Impact::Send, Impact::Delete],
-            "a risky source does not hide a risky destination"
+            [Impact::Send, Impact::Delete, Impact::Move],
+            "a risky source does not hide a risky destination, nor the move"
         );
         assert_eq!(
             impacts(
                 Pointer::Drag(at),
                 "Report.txt",
                 &[control("Report.txt"), bin.clone()],
-                Some(&bin),
+                std::slice::from_ref(&bin),
                 true
             ),
             [Impact::Delete]
@@ -1329,17 +1328,28 @@ mod tests {
                 Pointer::Drag(at),
                 "Report.txt",
                 &[control("Report.txt"), folder.clone()],
-                Some(&folder),
+                std::slice::from_ref(&folder),
                 true
             ),
             [Impact::Move]
         );
         assert_eq!(
-            impacts(Pointer::Drag(at), "stroke", &[], None, false),
+            impacts(
+                Pointer::Drag(at),
+                "Send",
+                &[control("Report.txt"), folder.clone()],
+                std::slice::from_ref(&folder),
+                true
+            ),
+            [Impact::Move, Impact::Send],
+            "a label adds to the move and never takes its place"
+        );
+        assert_eq!(
+            impacts(Pointer::Drag(at), "stroke", &[], &[], false),
             [],
             "a drag within one surface moves nothing between elements"
         );
-        assert_eq!(impacts(Pointer::Hover, "Send", &[send], None, false), []);
+        assert_eq!(impacts(Pointer::Hover, "Send", &[send], &[], false), []);
 
         let admin = [control("Run as administrator")];
         assert_eq!(
@@ -1393,7 +1403,7 @@ mod tests {
                 Pointer::Click,
                 "blue square",
                 std::slice::from_ref(&send),
-                None,
+                &[],
                 false,
                 &canvas
             ),
@@ -1406,7 +1416,7 @@ mod tests {
             ..canvas.clone()
         };
         assert_eq!(
-            point_impacts(Pointer::Click, "button", &[ok], None, false, &dialog),
+            point_impacts(Pointer::Click, "button", &[ok], &[], false, &dialog),
             [Impact::Delete]
         );
         assert_eq!(

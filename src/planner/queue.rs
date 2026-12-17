@@ -290,6 +290,25 @@ impl StepQueue {
         }
     }
 
+    /// Confirm an action Howl could see only later, such as an inspect once its
+    /// screenshot was shown: its step continues as if it had been confirmed at once.
+    pub fn confirm(&mut self, id: ActId, seen: String) {
+        let Some(act) = self.act_mut(id) else {
+            return;
+        };
+        if act.state != ActState::Unverified {
+            return;
+        }
+        act.state = ActState::Verified(seen);
+        let step = act.action.step;
+        if let Some(step) = self.step_mut(step)
+            && step.state == StepState::Unverified
+            && step.acts.contains(&id)
+        {
+            step.state = StepState::Queued;
+        }
+    }
+
     /// Record what happened to an action that was tried.
     pub fn record(&mut self, id: ActId, state: ActState) {
         let Some(act) = self.act_mut(id) else {

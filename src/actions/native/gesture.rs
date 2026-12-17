@@ -473,6 +473,22 @@ fn in_window(window: HWND, (x, y): (i32, i32)) -> bool {
     unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) == window }
 }
 
+/// See [`Found::surface`].
+#[allow(non_upper_case_globals)]
+fn is_surface(element: &IUIAutomationElement) -> bool {
+    matches!(
+        control_type(element),
+        Some(
+            UIA_PaneControlTypeId
+                | UIA_DocumentControlTypeId
+                | UIA_CustomControlTypeId
+                | UIA_GroupControlTypeId
+                | UIA_ImageControlTypeId
+                | UIA_WindowControlTypeId
+        )
+    )
+}
+
 #[allow(non_upper_case_globals)]
 fn found_role(element: &IUIAutomationElement) -> Role {
     match control_type(element) {
@@ -503,6 +519,7 @@ impl GestureExecutor for NativeExecutor {
             role: found_role(&element),
             identity: current_runtime_id(&element),
             password: is_password_field(&element),
+            surface: is_surface(&element),
         })
     }
 

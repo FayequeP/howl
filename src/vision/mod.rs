@@ -259,6 +259,40 @@ pub fn changed(before: &Frame, after: &Frame) -> bool {
         >= MIN_CHANGED_PIXELS
 }
 
+/// Whether the window looks different in the area of `size` centred on any of `points`:
+/// a different window size, or a change there beyond noise.
+pub fn changed_near(
+    before: &Frame,
+    after: &Frame,
+    points: &[(u32, u32)],
+    size: (u32, u32),
+) -> bool {
+    if (before.width, before.height) != (after.width, after.height) {
+        return true;
+    }
+    points.iter().any(|&(x, y)| {
+        let around = |at: u32, side: u32, length: u32| {
+            let first = at.saturating_sub(side / 2).min(length);
+            (first, (first + side).min(length) - first)
+        };
+        let (left, width) = around(x, size.0, before.width);
+        let (top, height) = around(y, size.1, before.height);
+        let crop = |frame: &Frame| Frame {
+            width,
+            height,
+            bgra: (top..top + height)
+                .flat_map(|row| {
+                    let start = ((row * frame.width + left) * 4) as usize;
+                    frame.bgra[start..start + (width * 4) as usize]
+                        .iter()
+                        .copied()
+                })
+                .collect(),
+        };
+        changed(&crop(before), &crop(after))
+    })
+}
+
 /// Wait up to `timeout` for the window to change from `before` and settle, capturing it
 /// every `poll`: true once two captures in a row agree and still differ from `before`.
 /// A change that returns to `before`, or never settles in time, is no confirmation. A
@@ -461,6 +495,30 @@ mod tests {
             changed(&blank, &frame(401, 300, |_, _| [255; 3])),
             "resized"
         );
+    }
+
+    #[test]
+    fn only_a_change_near_the_points_counts_as_near() {
+        let before = frame(400, 300, |_, _| [255; 3]);
+        let far = frame(
+            400,
+            300,
+            |x, y| if x > 300 && y > 200 { [0; 3] } else { [255; 3] },
+        );
+        let near = frame(
+            400,
+            300,
+            |x, y| if x < 40 && y < 40 { [0; 3] } else { [255; 3] },
+        );
+        let at = [(20, 20)];
+        assert!(!changed_near(&before, &far, &at, (120, 60)));
+        assert!(changed_near(&before, &near, &at, (120, 60)));
+        assert!(changed_near(
+            &before,
+            &frame(401, 300, |_, _| [255; 3]),
+            &at,
+            (120, 60)
+        ));
     }
 
     #[test]

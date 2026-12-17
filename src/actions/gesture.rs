@@ -427,6 +427,10 @@ pub struct Found {
     pub identity: Option<Vec<i32>>,
     /// `IsPassword`, when it can be read.
     pub password: Option<bool>,
+    /// A generic container or drawing surface rather than a control: a pane, document,
+    /// custom element, group, image or window, whose name says nothing of what is
+    /// painted on it.
+    pub surface: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -250,6 +250,7 @@ fn image_capability_is_decided_per_model_and_an_unknown_model_is_text_only() {
         (claude("claude-sonnet-4-5"), true),
         (claude("claude-opus-4-1-20250805"), true),
         (claude("claude-3-5-sonnet-latest"), true),
+        (claude("claude-fable-5-2"), true),
         (claude("claude-3-5-haiku-latest"), false),
         (claude("claude-2.1"), false),
         (claude("claude-instant-1.2"), false),

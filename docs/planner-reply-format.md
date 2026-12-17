@@ -92,30 +92,33 @@ A turn carries a screenshot only for a model that sees, only while the cloud
 model is switched on, and only when the controls table is thin (fewer than four
 controls, or UI Automation cannot read the window fully), or on the turn after
 the model wrote `inspect` in that same window, enlarged once for a box. An
-`inspect` Howl cannot capture for fails instead. The screenshot shows the
+`inspect` counts only once that screenshot is shown, never in the reply that
+wrote it; one Howl cannot capture for fails instead. The screenshot shows the
 window's client area alone, at most 1280 pixels on its long side, and is never
 taken while a password field has, or may have, the keyboard focus, or for a
 window that asks not to be captured. Each screenshot sent is listed in the
 activity log by window and size; no pixels are written. Whether a model sees
 is decided per model: only known image-reading Claude and OpenAI families do.
 
-A point action plays only in the turn it was written, into the screenshot it
-was written for, and only while the window still shows what that screenshot
-showed; otherwise it fails and the model points again. Before it plays, Howl
+A point action plays only into the screenshot it was written for, before the
+next look at the window (a question's answer included), and only while the
+window, around each point, still shows what that screenshot showed, checked
+again right before sending; otherwise it fails and the model points again. Before it plays, Howl
 reads what UI Automation finds at each point now and judges by that: a named
-element gets every rule a click on it gets, and an unnamed area, such as a
-canvas, by the text Windows' own OCR reads around the point on this PC, or asks
-when OCR cannot read there. The model's `what` gets the same rules and can only
+element gets every rule a click on it gets, and an unnamed area or a surface,
+such as a canvas, a pane or the window itself, is also judged by the text
+Windows' own OCR reads around the point on this PC, or asks when OCR cannot
+read there. The model's `what` gets the same rules and can only
 add a question; every distinct risk asks once. A drag between two distinct
-elements asks as a move, a drop onto a recycle bin as a delete; a drag within
+elements always asks as a move, a drop onto a recycle bin as a delete; a drag within
 one surface does not ask. A drop needs a destination known not to be a password
 field, and an administrator action is never run. Right before sending, Howl
 brings the window forward, rests the pointer on the start and takes its
-baseline, and refuses if the window changed size, another window covers a
+baseline (for a hover, before the pointer moves), and refuses if the window changed size, another window covers a
 point, or what is at a point changed. The action counts only when the window's
 pixels change and the change is still there when they settle within 1.5 s;
-otherwise it is "sent, no change confirmed", and a task that sent one never ends
-as verified.
+otherwise it is "sent, no change confirmed", and a task whose step with one was
+never done ends as "Not confirmed", not "Done".
 
 Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
 `space`, `backspace`, `delete`, `insert`, `home`, `end`, `pageup`,
