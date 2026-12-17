@@ -43,7 +43,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, WPARAM},
+    Foundation::{HWND, LPARAM, RECT, WPARAM},
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
@@ -587,7 +587,7 @@ fn explorer_navigates_and_creates_a_folder() {
 
 #[test]
 #[ignore = "requires an interactive Windows desktop"]
-fn explorer_drags_a_file_into_a_folder_at_the_screen_corner() {
+fn explorer_drags_a_file_into_a_folder_at_the_top_screen_edge() {
     let workspace = Workspace::new();
     let report = workspace.0.join("Howl report.txt");
     let notes = workspace.0.join("Howl notes.txt");
@@ -619,7 +619,31 @@ fn explorer_drags_a_file_into_a_folder_at_the_screen_corner() {
     assert_eq!(asked, ["Move: move 'Howl report'".to_owned()]);
     assert!(report.is_file() && notes.is_file(), "both files stay put");
 
-    let (result, asked) = drag(&mut adapters, "drag Howl report to Howl archive");
+    let into_archive = "drag Howl report to Howl archive";
+    let row = destination(&mut adapters.0, into_archive);
+    unsafe {
+        let mut frame = RECT::default();
+        GetWindowRect(window.0, &mut frame).expect("read Explorer's frame");
+        MoveWindow(
+            window.0,
+            frame.left,
+            frame.top - row.top + EDGE,
+            frame.right - frame.left,
+            frame.bottom - frame.top,
+            true,
+        )
+        .expect("lift Explorer so the folder row meets the top screen edge");
+    }
+    let row = until("the folder row sits at the top screen edge", || {
+        let row = destination(&mut adapters.0, into_archive);
+        (0..=EDGE + 2).contains(&row.top).then_some(row)
+    });
+    println!(
+        "  the destination row is at {row:?}, {} px below the screen edge",
+        row.top
+    );
+
+    let (result, asked) = drag(&mut adapters, into_archive);
     let report_moved = archive.join("Howl report.txt");
     assert_eq!(
         result.map(|done| done.verification()),
@@ -631,6 +655,23 @@ fn explorer_drags_a_file_into_a_folder_at_the_screen_corner() {
         (report_moved.is_file() && !report.exists()).then_some(())
     });
     println!("  verified Explorer moved the dragged file into the folder");
+}
+
+/// How far below the top screen edge the drop target's row is put.
+const EDGE: i32 = 2;
+
+/// Where the control `command` drops onto is on screen.
+fn destination(reader: &mut NativeUi, command: &str) -> Bounds {
+    let snapshot = reader.snapshot();
+    let GestureResolution::Gesture(proposal) = resolve_gesture(command, &snapshot) else {
+        panic!("{command} names no drag");
+    };
+    let to = *proposal
+        .gesture
+        .touched()
+        .last()
+        .expect("a drag has a destination");
+    reader.bounds(to).expect("the destination is on screen")
 }
 
 /// Resolve `command` in Explorer's window as the tray does, then run the drag through

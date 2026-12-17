@@ -111,7 +111,7 @@ from the chord, the target window's title, class and process, and the app's stat
 | Left click | Invoke | left click | the window changed: title or text, a window of its process opened or closed, or the foreground moved |
 | Double click | Invoke on list, tree and data items (their default action) | two left clicks | as left click |
 | Right click | ShowContextMenu | right click | a menu of the process with an item is open |
-| Drag | none: UI Automation has no pattern that drops one element onto another (Drag and DropTarget only describe a drag) | press, glide, release under a 3 s lease | the dragged control left its place (gone from the window, or a different control just before it), or the window's title changed or a window of its process opened or closed; a selection or status line changing is not enough. Waits up to 3 s |
+| Drag | none: UI Automation has no pattern that drops one element onto another (Drag and DropTarget only describe a drag) | press, glide, release under a 3 s lease | the dragged item, by its UI Automation runtime id, left its place: gone from its container, or a different set of that container's items comes before it. A drop that copies counts when the drop target now holds one more control named like the item. The window's title, its text, a clock or a window opening are not enough. Waits up to 3 s |
 | Drag a slider to a number | RangeValue | none: a value outside the slider's range, a read-only slider or one without RangeValue is refused | the slider reads back the value |
 | Open a menu | ExpandCollapse (menu bar items, menu buttons, combo boxes), ShowContextMenu for a context menu; nothing for a plain list, tree or grid, whose items are on screen | left or right click | the opener is expanded or a menu of the process with an item is open |
 | Choose an item | SelectionItem for combo and list items, Invoke for menu items | left click on the item (never in a plain list: an item without SelectionItem is refused) | the menu closed and the combo item is selected, or the window changed from how it was before the menu opened; for a plain list, the item is selected |
@@ -127,9 +127,10 @@ its effect is reported, not retried: `GestureReport::verification` is then `Unkn
 
 - Every control a gesture touches is assessed exactly as a click on it: an
   `Operation::Invoke` proposal through `assess_resolved_target` and the safety gate.
-  A drag assesses both ends, a drop onto a recycle bin, trash or deleted-items folder
-  as a delete (`commands::drop_impact`); when neither end asks, it asks once as
-  `Impact::Move`, since a drop moves what is dragged, as a file into another folder.
+  A drag assesses both ends, and a drop onto a recycle bin, trash or deleted-items
+  folder (`commands::drop_impact`) always asks as a delete too, whatever else the
+  folder's name asked about; when nothing else asked, it asks once as `Impact::Move`,
+  since a drop moves what is dragged, as a file into another folder.
   A menu choice assesses the opener before opening and the
   item before choosing, as a button of the window: with the window's text and without
   the menu's other items. "Delete" in a context menu asks like a Delete button does,

@@ -507,8 +507,8 @@ impl GestureExecutor for NativeExecutor {
             return Err(GestureError::Unavailable);
         }
         let (source, target) = (self.live(from)?, self.live(to)?);
-        let name = unsafe { source.CurrentName() }.map_err(failed)?;
-        let (lease, before) = self.lease_and_observe(DRAG_LEASE)?;
+        let place = self.session.place_of(&source, &target);
+        let (lease, _) = self.lease_and_observe(DRAG_LEASE)?;
         let start = self.point(&source)?;
         self.hit(&source, start, false)?;
         let end = self.point(&target)?;
@@ -520,9 +520,24 @@ impl GestureExecutor for NativeExecutor {
             stop,
         )?;
         let observed = wait_for(DRAG_EFFECT_TIMEOUT, stop, || {
-            before.dropped_to(&self.session.observe(), &name)
+            place
+                .as_ref()
+                .is_some_and(|place| self.session.dropped(place))
         });
         Ok(report(Method::Input, Effect::Dropped, observed))
+    }
+
+    fn slides(&mut self, target: ElementRef) -> bool {
+        self.live(target)
+            .ok()
+            .and_then(|element| {
+                pattern::<IUIAutomationRangeValuePattern>(&element, UIA_RangeValuePatternId)
+                    .ok()
+                    .flatten()
+            })
+            .is_some_and(|range| {
+                unsafe { range.CurrentIsReadOnly() }.is_ok_and(|read_only| !read_only.as_bool())
+            })
     }
 
     fn slide(&mut self, target: ElementRef, value: f64) -> Result<GestureReport, GestureError> {

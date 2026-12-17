@@ -431,16 +431,18 @@ pub fn classify(action: &Action, snapshot: &Snapshot) -> Impact {
 }
 
 /// A drag is a click on each end, and a drop onto a recycle bin or trash deletes what
-/// was dropped. A drop moves what is dragged, as a file into another folder, so a drag
-/// neither end asks about asks as a move.
+/// was dropped: that comes first whatever else the bin's name says, and the trusted
+/// gesture runner still asks about the ends' own risks too. A drop moves what is
+/// dragged, as a file into another folder, so a drag nothing else asks about asks as a
+/// move.
 fn drag_impact(source: Option<&Control>, onto: Option<&Control>, screen: &Snapshot) -> Impact {
     let (Some(source), Some(onto)) = (source, onto) else {
         return Impact::Unknown;
     };
     match first_sensitive([
+        by_product(drop_impact(&onto.name)),
         activation(source, screen),
         activation(onto, screen),
-        by_product(drop_impact(&onto.name)),
     ]) {
         Impact::Routine => Impact::Move,
         impact => impact,
@@ -696,6 +698,9 @@ mod tests {
             ("Report.txt", "Trash", Impact::Delete),
             ("Delete me.txt", "Archive", Impact::Delete),
             ("Report.txt", "Send to Ravi", Impact::Send),
+            ("Report.txt", "Send to Recycle Bin", Impact::Delete),
+            ("Report.txt", "Trash - install and updates", Impact::Delete),
+            ("Install me.exe", "Recycle Bin", Impact::Delete),
         ] {
             let table = screen(vec![row(1, "other", source), row(2, "other", destination)]);
             assert_eq!(

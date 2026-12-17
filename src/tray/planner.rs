@@ -697,6 +697,7 @@ impl State<'_, '_> {
             approved,
             description,
             log_description,
+            log_control: log_control.clone(),
             model_note: action.confirm.clone(),
             halt: None,
         };
@@ -788,6 +789,8 @@ struct TaskOperator<'a, 'p> {
     /// `description` for the activity log, without the control's name where it may hold
     /// field contents.
     log_description: String,
+    /// How the activity log names the step's controls, as [`State::control_name`] does.
+    log_control: Option<String>,
     model_note: Option<String>,
     /// Why the task stops after the user did not say yes.
     halt: Option<Halt>,
@@ -809,15 +812,24 @@ impl Operator for TaskOperator<'_, '_> {
         });
         // Stop logs its own line where it closed the question.
         if let Some(answer) = answer.filter(|answer| *answer != Answer::Stopped) {
+            // A question about one control of a gesture is about the whole gesture, such
+            // as the drag of both its controls, never a click on that control.
+            let (control, action) = match (planned.words, &self.log_control) {
+                (Some(words), Some(control)) => (control.clone(), words.action.to_owned()),
+                _ => (
+                    activity_log::control_text(
+                        &planned.target.name,
+                        planned.target.role,
+                        Some(planned.operation),
+                        self.words,
+                    ),
+                    activity_log::action_text(planned.operation),
+                ),
+            };
             (self.people.log)(Entry::answered(
                 activity_log::instruction_text(&self.log_description, Some(planned.operation)),
-                activity_log::control_text(
-                    &planned.target.name,
-                    planned.target.role,
-                    Some(planned.operation),
-                    self.words,
-                ),
-                activity_log::action_text(planned.operation),
+                control,
+                action,
                 answer,
                 CONFIRM_TIMEOUT.as_secs(),
             ));
@@ -1606,6 +1618,10 @@ mod tests {
 
         fn slide(&mut self, _: ElementRef, _: f64) -> Result<GestureReport, GestureError> {
             Err(GestureError::Unavailable)
+        }
+
+        fn slides(&mut self, _: ElementRef) -> bool {
+            false
         }
 
         fn open_menu(
@@ -3306,6 +3322,39 @@ mod tests {
                 !line.contains("Report.txt"),
                 "the user never named it: {line}"
             );
+        }
+    }
+
+    #[test]
+    fn every_answer_about_a_planner_drag_is_logged_as_the_drag_of_both_controls() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Downloads - File Explorer",
+            &[(Role::Other, "Setup.exe"), (Role::Other, "Recycle Bin")],
+            &rig.log,
+        );
+        let mut task = task("put Setup.exe in the Recycle Bin");
+        rig.run(&mut task, &mut drag_onto(2), true, usize::MAX);
+        let reasons: Vec<_> = rig.questions.iter().map(|q| q.reason).collect();
+        assert_eq!(
+            reasons,
+            [Impact::Delete.reason(), Impact::Install.reason()],
+            "the delete first, then the installer's own risk"
+        );
+        assert_eq!(rig.actions(), ["drag Setup.exe onto Recycle Bin"]);
+        let answers: Vec<String> = rig
+            .log_lines()
+            .into_iter()
+            .filter(|line| line.contains("will run"))
+            .collect();
+        assert_eq!(answers.len(), 2, "{answers:#?}");
+        for line in &answers {
+            let fields = fields(line);
+            assert!(
+                fields.contains(&"control: Setup.exe onto Recycle Bin"),
+                "{line}"
+            );
+            assert!(fields.contains(&"action: drag"), "{line}");
         }
     }
 

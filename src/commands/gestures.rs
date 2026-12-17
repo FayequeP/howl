@@ -291,19 +291,35 @@ fn click(targets: Targets, name: &str, click: Click) -> GestureResolution {
 }
 
 fn drag(targets: Targets, from: &str, to: &str) -> GestureResolution {
+    // A number is a value: a slider is set through RangeValue, and only a control
+    // without it is dropped onto the control named exactly that number. "slider" is the
+    // user's word only when no control has the name with it.
     let to_value = to.trim();
-    if slide_value(to_value).is_some() && matches!(find(targets, to, CLICK_ROLES), Found::None) {
+    if slide_value(to_value).is_some() {
         let named = from.trim();
-        let slider = named
+        let without_slider = named
             .len()
             .checked_sub(" slider".len())
             .filter(|&at| named.is_char_boundary(at) && named[at..].eq_ignore_ascii_case(" slider"))
-            .map_or(named, |at| &named[..at]);
-        return match find(targets, slider, CLICK_ROLES) {
+            .map(|at| &named[..at]);
+        let found = match (find(targets, named, CLICK_ROLES), without_slider) {
+            (Found::None, Some(name)) => find(targets, name, CLICK_ROLES),
+            (found, _) => found,
+        };
+        return match found {
             Found::One(slider) => proposal(
                 Gesture::Slide {
                     target: slider.reference,
                     to: to_value.to_owned(),
+                    onto: targets
+                        .snapshot
+                        .elements
+                        .iter()
+                        .find(|element| {
+                            element.reference != slider.reference
+                                && super::same_name(&element.name, to_value)
+                        })
+                        .map(|element| element.reference),
                 },
                 &[&slider.name],
             ),

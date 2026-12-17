@@ -138,12 +138,14 @@ Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
   an installer (a name containing setup or install, msiexec, winget, choco)
   or a shell or system tool (cmd, PowerShell, Windows Terminal, regedit and
   the like) asks.
-- **Drags.** A `drag` is judged as a click on each of its controls, and a drop
-  onto a recycle bin, trash or deleted-items folder as a delete. A drag that
-  neither judges as risky asks as a move, since a drop moves what is dragged,
+- **Drags.** A drop onto a recycle bin, trash or deleted-items folder asks as a
+  delete, whatever else the folder's name says; Howl then also asks about any
+  risk of either control judged as a click, such as an installer. A drag that
+  nothing else asks about asks as a move, since a drop moves what is dragged,
   such as a file into another folder. It counts only when Howl sees the dragged
-  control leave its place (gone from the window, or between other controls), or
-  a drop that copies change the window's title or windows; otherwise it failed.
+  item itself leave its place (gone from its container, or among other items
+  there), or a drop that copies put an item named like it into the drop target;
+  otherwise it failed.
 - **Key presses.** A `press` is judged by the control its keys reach: the
   one it names, else the focused control the observer reports. Enter, Delete,
   Ctrl+D and Alt+S ask wherever they go. Navigation keys (Tab, arrows, Home,

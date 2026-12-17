@@ -1116,6 +1116,7 @@ fn a_drag_to_a_number_slides_the_control_to_that_value() {
     let slide = |to: &str| Gesture::Slide {
         target: reference(5),
         to: to.into(),
+        onto: None,
     };
     assert_eq!(
         gesture("drag Font size to 50"),
@@ -1140,6 +1141,61 @@ fn a_drag_to_a_number_slides_the_control_to_that_value() {
             "{command}"
         );
     }
+}
+
+#[test]
+fn a_drag_to_a_number_slides_even_beside_a_control_named_like_it() {
+    let window = |names: &[&str]| Snapshot {
+        version: 7,
+        quality: TreeQuality::Usable,
+        elements: names
+            .iter()
+            .enumerate()
+            .map(|(id, name)| element(id as u64, Role::Other, name))
+            .collect(),
+    };
+    let slide = |id, to: &str| {
+        GestureResolution::Gesture(GestureProposal {
+            gesture: Gesture::Slide {
+                target: reference(id),
+                to: to.into(),
+                onto: None,
+            },
+            impact: Impact::Routine,
+        })
+    };
+    for other in ["Track 40", "40 percent"] {
+        assert_eq!(
+            resolve_gesture("drag Volume to 40", &window(&["Volume", other])),
+            slide(0, "40"),
+            "beside {other}"
+        );
+    }
+    assert_eq!(
+        resolve_gesture("drag Volume to 40", &window(&["Volume", "40"])),
+        GestureResolution::Gesture(GestureProposal {
+            gesture: Gesture::Slide {
+                target: reference(0),
+                to: "40".into(),
+                onto: Some(reference(1)),
+            },
+            impact: Impact::Routine,
+        }),
+        "a slider slides; anything else is dropped onto the control named 40"
+    );
+    assert_eq!(
+        resolve_gesture(
+            "drag Volume slider to 40",
+            &window(&["Volume slider", "Volume"])
+        ),
+        slide(0, "40"),
+        "the exact name wins over the name without \"slider\""
+    );
+    assert_eq!(
+        resolve_gesture("drag Gain slider to 7", &window(&["Gain", "Volume"])),
+        slide(0, "7"),
+        "\"slider\" is the user's word when no control is named with it"
+    );
 }
 
 #[test]

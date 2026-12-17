@@ -138,8 +138,8 @@ Chrome, Howl fills and submits a local form. In Calculator on the hosted
 runner, the test types the sum and Howl only reads the display. In
 Explorer, Howl clicks one folder and the test creates the new folder.
 In Explorer, Howl also drags a file onto another file, which must fail as
-moving nothing, and then into a folder at the screen's top-left corner, and the
-test checks on disk that the file moved.
+moving nothing, and then into a folder whose row the test puts at the top
+screen edge, and the test checks on disk that the file moved.
 `windows_desktop` calls the window-level actions directly, with no grammar or
 safety gate: Howl opens Notepad and returns its window, saves with Ctrl+S
 (the test reads the file), opens and escapes Save As, closes a window with
