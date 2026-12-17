@@ -6547,9 +6547,6 @@ mod tray {
             }
             let lines = logged.into_inner();
             println!("{}: {lines:#?}", ended.result.message);
-            for prompt in &model.prompts {
-                println!("{}", prompt.user);
-            }
             let image = model.prompts[0]
                 .image
                 .as_ref()
