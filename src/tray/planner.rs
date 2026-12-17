@@ -350,15 +350,22 @@ fn log_target(element: &Element, op: &Op, words: &str) -> String {
     }
 }
 
-/// `description` with `element`'s quoted name replaced by [`log_target`], as Windows
-/// can fill a control's name from what it holds.
+/// `description` with every quoted copy of `element`'s name replaced by
+/// [`log_target`], as Windows can fill a control's name from what it holds. A Select
+/// quotes it twice, as the option chosen and as the control.
 fn log_description(description: &str, element: &Element, op: &Op, words: &str) -> String {
     let quoted = safety::quote(&element.name, 60);
     let target = log_target(element, op, words);
     if target == quoted {
         return description.to_owned();
     }
-    description.replacen(&quoted, &target, 1)
+    let masked = description.replace(&quoted, &target);
+    match op {
+        Op::Select { option, .. } if option.trim().eq_ignore_ascii_case(element.name.trim()) => {
+            masked.replace(&safety::quote(option, 60), &target)
+        }
+        _ => masked,
+    }
 }
 
 /// Whether pressing `keys` types a character, so a run of presses could spell out text.
@@ -428,25 +435,17 @@ impl State<'_, '_> {
             |element| log_description(description, element, op, &self.words),
         );
         let (instruction, action) = log_words(&description, op);
-        let control = self.control_name(op);
+        let control = self.control_name(op).unwrap_or_else(|| "-".to_owned());
         (instruction, control, action)
     }
 
     /// The control `op` acts on in the latest read, named for the activity log as
-    /// [`activity_log::control_text`] names it against the user's own words, or "-".
-    fn control_name(&self, op: &Op) -> String {
-        self.element(op).map_or_else(
-            || "-".to_owned(),
-            |element| {
-                let operation = loop_operation(op);
-                activity_log::control_text(
-                    &element.name,
-                    element.role,
-                    operation.as_ref(),
-                    &self.words,
-                )
-            },
-        )
+    /// [`activity_log::control_text`] names it against the user's own words.
+    fn control_name(&self, op: &Op) -> Option<String> {
+        self.element(op).map(|element| {
+            let operation = loop_operation(op);
+            activity_log::control_text(&element.name, element.role, operation.as_ref(), &self.words)
+        })
     }
 
     /// Write the user's answer about `op` to the activity log.
@@ -651,6 +650,7 @@ impl State<'_, '_> {
             || description.clone(),
             |element| log_description(&description, element, &action.op, &self.words),
         );
+        let log_control = self.control_name(&action.op);
         let State {
             desk,
             people,
@@ -691,10 +691,18 @@ impl State<'_, '_> {
             // A yes the user gave through the planner, such as to a question the model
             // added to a routine step, is the step's approval too.
             report.approved |= approved_by_you;
+            // The step hook names the control from Howl's words, which quote its name;
+            // the log names it as the answer did, from the user's. A button's name
+            // reaches the log unchanged.
+            let mut logged = report.clone();
+            if let (Some(target), Some(control)) = (logged.target.as_mut(), log_control) {
+                target.name = control;
+                target.role = Role::Button;
+            }
             operator
                 .people
                 .presenter
-                .step_done(&operator.log_description, &report);
+                .step_done(&operator.log_description, &logged);
         }
         if let Some(halt) = operator.halt {
             self.halt = Some(halt);
@@ -2618,6 +2626,81 @@ mod tests {
                     assert!(!line.contains("418"), "the value leaked into {line}");
                 }
             }
+        }
+    }
+
+    /// The answer line and the step line name a value control alike, from the user's
+    /// own words: a Select's option, a scroll's line count, the window's title or a
+    /// long name cut short in Howl's description never changes the decision.
+    #[test]
+    fn a_planner_step_line_names_its_control_as_its_answer_line_did() {
+        let long = "Number of boxes in this order, counted per carton at the depot for delivery";
+        let long_instruction = format!("open the {long} list");
+        let long_control = format!("control: {long}");
+        let cases: [(&str, &str, &str, &str, &str, &str); 4] = [
+            (
+                "Order - Example Shop",
+                "private-choice-418",
+                "choose the currently listed entry",
+                r#"{"act":1,"step":1,"do":"select","control":1,"option":"private-choice-418","confirm":"Check first"}"#,
+                "instruction: Choose control in control (other) in \"Order - Example Shop\"",
+                "control: control",
+            ),
+            (
+                "Order - Example Shop",
+                "12",
+                "scroll the quantity list",
+                r#"{"act":1,"step":1,"do":"scroll","control":1,"lines":12,"confirm":"Check first"}"#,
+                "instruction: Scroll control (other) by 12 lines in \"Order - Example Shop\"",
+                "control: control",
+            ),
+            (
+                "Order 418",
+                "418",
+                "open the quantity list",
+                r#"{"act":1,"step":1,"do":"click","control":1,"confirm":"Check first"}"#,
+                "instruction: Click control (other) in \"Order 418\"",
+                "control: control",
+            ),
+            (
+                "Order - Example Shop",
+                long,
+                &long_instruction,
+                r#"{"act":1,"step":1,"do":"click","control":1,"confirm":"Check first"}"#,
+                "instruction: Click \"Number of boxes in this order, counted per carton at the dep…\" \
+                 (other) in \"Order - Example Shop\"",
+                &long_control,
+            ),
+        ];
+        for (window, name, instruction, act, logged, control) in cases {
+            let mut rig = Rig::new();
+            rig.desk.windows[0] = Window::new(window, &[(Role::Other, name)], &rig.log);
+            let mut model = model(&[&[
+                r#"{"step":1,"goal":"The list is set"}"#,
+                act,
+                r#"{"done":"Done."}"#,
+            ]]);
+            rig.run(&mut task(instruction), &mut model, true, usize::MAX);
+            let lines = rig.log_lines();
+            let action = act
+                .split(r#""do":""#)
+                .nth(1)
+                .and_then(|rest| rest.split('"').next());
+            let action = format!("action: {}", action.expect("an act names its kind"));
+            for (line, result) in lines.iter().zip(["result: will run", "result: done"]) {
+                assert_eq!(
+                    fields(line),
+                    [
+                        logged,
+                        control,
+                        &action,
+                        result,
+                        "approval: approved by you"
+                    ],
+                    "{instruction}"
+                );
+            }
+            assert_eq!(lines.len(), 2, "the answer, then the step: {lines:#?}");
         }
     }
 
