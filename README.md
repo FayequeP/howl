@@ -30,6 +30,9 @@ voice CLI can also replay a saved multi-step skill.
   not stop anything.
 - The result is **Done** only when a change was observed; otherwise the tray
   says the command was sent but no change was confirmed.
+- **Preview first** in the tray menu, or "show me what you would do" before a
+  command, shows each step on its control and runs nothing until you pick Go,
+  Skip or Stop on the Stop bar. See [Preview](#preview).
 
 **What does not exist**
 
@@ -136,7 +139,10 @@ event arrived, and sends its own keystrokes for what the grammar cannot express.
 Notepad, Howl types the text and the test sends the save shortcuts. In
 Chrome, Howl fills and submits a local form. In Calculator on the hosted
 runner, the test types the sum and Howl only reads the display. In
-Explorer, Howl clicks one folder and the test creates the new folder.
+Explorer, Howl clicks one folder and the test creates the new folder. A saved
+task that types into Notepad is previewed, then stopped at its first Go, and
+the test saves to show the document is still empty; then it runs, and the
+saved file holds the typed text.
 In Explorer, Howl also drags a file onto another file, which must fail as
 moving nothing, and then into a folder whose row the test puts at the top
 screen edge, and the test checks on disk that the file moved.
@@ -172,6 +178,35 @@ as a delete onto the Recycle Bin or a trash folder, and is **Done** only when th
 dragged item left its place; a drag that moved nothing says it could not act.
 "drag Volume to 40" sets a slider through UI Automation, without the pointer.
 The planner's `drag` action takes the same path.
+
+### Preview
+
+Turn on **Preview first** in the tray menu, or start a request with "show me
+what you would do" (typed, "show me what you'd do" works too), "show me
+first" or "preview first", to see each step before it runs. Howl outlines the
+step's control, labels what it would do, and waits on the Stop bar until you
+pick **Go**, **Skip** or **Stop**. Nothing is clicked, typed, pressed or opened
+before Go. After Go the step gets the usual outlined second, then runs. Skip
+leaves that step out and moves on; Stop, Esc twice, or no answer within 30
+seconds ends the request. A skip is kept: the request is not tried again or
+handed to the model. The result says what ran and what you skipped; a menu
+whose item you skip after Go opened it is reported as opened, with nothing
+chosen. While a step waits, moving the mouse or using the keyboard does not
+pause it.
+
+Safety questions are unchanged: a send, delete, pay, install or permission
+step asks in its confirmation dialog first, as it does without preview, and
+then still waits for Go.
+
+A multi-step task the model plans is shown one step at a time: the model
+picks each step after seeing the screen the last one left, so there is no full
+plan to show in advance. A skipped step is reported to the model as not run.
+A saved task in preview first shows every step in turn with nothing run,
+outlining each control it can find now and marking steps whose window or
+control is not on screen now (an earlier step may be what brings it up); then
+each step waits for Go, Skip or Stop. The activity log records each step as
+shown, skipped, or run after Go, with the same masking as other entries.
+**Preview first** resets when Howl restarts.
 
 Say "append next steps to Body" to add text without replacing what is there.
 Typing into a field or document that already holds text replaces that text, so
@@ -283,7 +318,7 @@ different features: `core::Engine` (tests and benchmarks only),
 | Brain | `src/brain/` | Model settings, keys in Windows Credential Manager, ChatGPT sign-in and the cloud model for tray tasks via `brain::models`, which the Models window and the tray planner use. `Brain` gives the voice CLI's `--brain` one suggested action for an unmatched step; providers never dispatch actions. |
 | Voice | `src/voice/` | CPU-only push-to-talk transcription with Vosk via `VoiceInput`. |
 | Overlay | `src/overlay/` | Click-through target outline and cursor, and the wolf companion with its status pill at the top of the screen (draggable by the head), for progress, confirmation, and result hints via `Overlay`. |
-| Tray | `src/tray/` | Native Windows notification icon, global shortcut (hold to talk, tap to type), stop keys and Stop bar, pause when the user touches the mouse or keyboard, outline before acting, voice setup, confirmation dialog that counts no answer in 30 s, or a Stop, as no, a local text-only activity log (`%LOCALAPPDATA%\HowlPC\activity.log`, never typed text), and the Models window that chooses the model for multi-step tasks. |
+| Tray | `src/tray/` | Native Windows notification icon, global shortcut (hold to talk, tap to type), stop keys and Stop bar, pause when the user touches the mouse or keyboard, outline before acting (in preview, waiting for Go, Skip or Stop), voice setup, confirmation dialog that counts no answer in 30 s, or a Stop, as no, a local text-only activity log (`%LOCALAPPDATA%\HowlPC\activity.log`, never typed text), and the Models window that chooses the model for multi-step tasks. |
 | Safety | `src/safety/` | Classify send, delete, pay, permissions and installer actions from English words in the control's name (or, for a click, toggle or select on a plain OK, Yes or Continue, in its window's text; a plain No in a prompt that asks about saving counts as a delete), require confirmation, veto admin/UAC, and audit decisions via `SafetyGate`. |
 | Benchmarks | `src/bench/`, `benchmarks/` | Time in-memory task fixtures and run the Windows spoken latency and memory gates. |
 | Distribution | `packaging/` | Build and test the unsigned Windows installer; no runtime interface. |

@@ -9,8 +9,8 @@ use howlpc::{
     },
     commands::Grammar,
     core::contract::{
-        InstructionLoop, NoOperator, Operator, Planned, Report, Scope, Settings, SplitScope, Stage,
-        Step, StepOutcome,
+        InstructionLoop, NoOperator, Operator, Planned, Proceed, Report, Scope, Settings,
+        SplitScope, Stage, Step, StepOutcome,
     },
     safety::{FixedPolicy, contract::Impact},
     uia::{
@@ -140,9 +140,9 @@ impl Operator for Person {
         self.approve
     }
 
-    fn about_to_act(&mut self, planned: &Planned<'_>) -> bool {
+    fn about_to_act(&mut self, planned: &Planned<'_>) -> Proceed {
         self.outlined.push(planned.target.name.clone());
-        true
+        Proceed::Act
     }
 
     fn stage(&mut self, stage: Stage) {

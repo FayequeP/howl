@@ -2,13 +2,14 @@
 
 use howlpc::{
     actions::{
-        NativeExecutor,
+        NativeDesktop, NativeExecutor,
         contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route},
+        desktop::{DesktopAction, DesktopError, DesktopExecutor, DesktopReport, WindowInfo},
         gesture::{
             self, GestureError, GestureExecutor, GestureOperator, GestureReport, GestureStop, Guard,
         },
     },
-    app::cli::DEFAULT_TIMEOUT_MS,
+    app::{cli::DEFAULT_TIMEOUT_MS, driver::window::WindowScope},
     browser::{
         CdpBrowser, CdpConfig,
         contract::{Browser, BrowserDriver},
@@ -20,10 +21,16 @@ use howlpc::{
         same_name,
         speech::SpeechResolver,
     },
-    core::contract::{Engine, StepOutcome},
+    core::contract::{Engine, Planned, Proceed, Scope, StepOutcome},
     safety::{
         FixedPolicy,
         contract::{Decision, Impact, Proposal, SafetyGate},
+    },
+    skills::{
+        contract::Anchor,
+        replay::{Confirmation, ReplayOutcome, ReplayStop, StopReason},
+        session::{REPLAY_TIMEOUT, ReplayDesktop, ReplayUi, preview, replay},
+        task::{Task, TaskOperation, TaskStep, Template},
     },
     uia::{
         NativeUi, NativeUiEvents,
@@ -506,6 +513,164 @@ fn verify_extensionless_copies(window: &Window, workspace: &Workspace, expected_
             "{name}: {names:?}"
         );
     }
+}
+
+/// The replay side of a saved task on the live desktop, bound to one window so nothing
+/// else on the runner is read or acted on.
+struct OneWindow(HWND);
+
+impl ReplayDesktop for OneWindow {
+    fn windows(&mut self) -> Vec<WindowInfo> {
+        NativeDesktop::new()
+            .windows()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|info| info.window.handle == self.0.0 as usize)
+            .collect()
+    }
+
+    fn execute(&mut self, action: &DesktopAction) -> Result<DesktopReport, DesktopError> {
+        NativeDesktop::new().execute(action)
+    }
+
+    fn attach(&mut self, window: &WindowInfo) -> Option<Box<dyn Scope>> {
+        WindowScope::attach(HWND(window.window.handle as *mut _), window.title.clone())
+            .ok()
+            .map(|scope| Box::new(scope) as Box<dyn Scope>)
+    }
+}
+
+/// The user in preview: notes each step a preview shows, and picks `pick` for every
+/// action shown before it runs.
+struct Previewer {
+    pick: Proceed,
+    shown: Vec<(String, Option<Bounds>)>,
+    outlined: usize,
+}
+
+impl ReplayUi for Previewer {
+    fn stopped(&self) -> bool {
+        false
+    }
+
+    fn progress(&mut self, _text: &str) {}
+
+    fn outline(&mut self, _planned: &Planned<'_>) -> Proceed {
+        self.outlined += 1;
+        self.pick
+    }
+
+    fn announce_action(&mut self, _text: &str) -> Proceed {
+        self.pick
+    }
+
+    fn show_step(&mut self, text: &str, bounds: Option<Bounds>) -> bool {
+        self.shown.push((text.to_owned(), bounds));
+        true
+    }
+
+    fn ask(&mut self, _request: &Confirmation) -> bool {
+        false
+    }
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn a_previewed_task_changes_nothing_until_it_runs() {
+    let workspace = Workspace::new();
+    let name = format!("{}.txt", workspace.0.file_name().unwrap().to_string_lossy());
+    let document = workspace.0.join(&name);
+    fs::write(&document, "").expect("seed the empty document");
+    let notepad = Launched(
+        system_app("System32/notepad.exe")
+            .arg(&document)
+            .spawn()
+            .expect("launch Notepad"),
+    );
+    let mut window = window("Notepad opens the test document", || {
+        windows_with(
+            |title| title.contains(name.trim_end_matches(".txt")),
+            &["Notepad"],
+        )
+    });
+    let mut owner = 0;
+    unsafe { GetWindowThreadProcessId(window.0, Some(&mut owner)) };
+    window.1 = owner == notepad.0.id();
+    let mut adapters = native(&window);
+    wait_for(&mut adapters.0, "Notepad editor", |e| e.role == Role::Edit);
+    let editor = adapters
+        .0
+        .snapshot()
+        .elements
+        .into_iter()
+        .find(|element| element.role == Role::Edit)
+        .expect("Notepad editor");
+    let text = "Howl ran this after the preview";
+    let task = Task {
+        name: "preview note".into(),
+        home: None,
+        steps: vec![TaskStep::Control {
+            anchor: Anchor {
+                role: editor.role,
+                name: editor.name.clone(),
+            },
+            operation: TaskOperation::Set(Template::literal(text)),
+            impact: Impact::Routine,
+        }],
+    };
+    let saved = || {
+        fs::read_to_string(&document)
+            .unwrap_or_default()
+            .trim_start_matches('\u{feff}')
+            .to_owned()
+    };
+
+    let mut desk = OneWindow(window.0);
+    let mut user = Previewer {
+        pick: Proceed::Stop,
+        shown: Vec::new(),
+        outlined: 0,
+    };
+    let previewed = preview(&task, &mut desk, &mut user);
+    println!("  preview: {}", previewed.reply.message);
+    assert!(!previewed.ended, "{}", previewed.reply.message);
+    assert_eq!(user.shown.len(), 1);
+    assert!(
+        user.shown[0].1.is_some(),
+        "the editor is outlined: {:?}",
+        user.shown
+    );
+    let stopped = replay(&task, &mut desk, &mut user, &FixedPolicy, REPLAY_TIMEOUT);
+    println!("  stopped at the first Go: {}", stopped.reply.message);
+    assert_ne!(stopped.outcome, ReplayOutcome::Completed);
+    assert_eq!(user.outlined, 1, "the step was shown before it could run");
+    // Saving writes whatever the editor holds; a step that ran would show here.
+    keys(&window, &[VK_CONTROL], &[VK_S]);
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(saved(), "", "nothing changed in preview");
+
+    user.pick = Proceed::Act;
+    let ran = replay(&task, &mut desk, &mut user, &FixedPolicy, REPLAY_TIMEOUT);
+    println!("  after Go: {}", ran.reply.message);
+    assert!(
+        matches!(
+            &ran.outcome,
+            ReplayOutcome::Completed
+                | ReplayOutcome::Stopped(ReplayStop {
+                    reason: StopReason::NotConfirmed,
+                    ..
+                })
+        ),
+        "{}",
+        ran.reply.message
+    );
+    keys(&window, &[VK_CONTROL], &[VK_S]);
+    assert_eq!(
+        until("Notepad saves the text the task typed", || {
+            Some(saved()).filter(|value| !value.is_empty())
+        }),
+        text
+    );
 }
 
 #[test]

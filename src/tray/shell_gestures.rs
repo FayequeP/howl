@@ -93,9 +93,9 @@ impl Presenter for Shown {
         false
     }
 
-    fn about_to_act(&mut self, preview: &Preview) -> bool {
+    fn about_to_act(&mut self, preview: &Preview) -> Proceed {
         self.previews.push(preview.text.clone());
-        true
+        Proceed::Act
     }
 
     fn stopped(&self) -> bool {
@@ -472,8 +472,8 @@ fn the_log_names_every_control_a_gesture_touches() {
             false
         }
 
-        fn about_to_act(&mut self, _preview: &Preview) -> bool {
-            true
+        fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
+            Proceed::Act
         }
         fn step_done(&mut self, clause: &str, report: &Report) {
             let entry = Entry::step(clause, report);
@@ -513,8 +513,8 @@ fn a_pause_cancels_a_drag_in_progress() {
             false
         }
 
-        fn about_to_act(&mut self, _preview: &Preview) -> bool {
-            true
+        fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
+            Proceed::Act
         }
         fn paused(&self) -> bool {
             true
@@ -682,4 +682,179 @@ fn an_approval_is_for_that_control_not_another_with_the_same_name_and_role() {
         "the same control, moved, keeps its approval"
     );
     assert_eq!(moved.chose(), ["Delete"]);
+}
+
+/// Run `command` in `scope` in preview, or the step `approved` names when given. A
+/// second thread plays the user and answers each step shown with the next pick (`true`
+/// is Go, `false` Skip), then presses Stop. Returns the result and the activity log.
+fn run_gesture_in_preview(
+    scope: &mut dyn Scope,
+    command: &str,
+    approved: Option<&ConfirmationDetail>,
+    picks: Vec<bool>,
+) -> (StepResult, String) {
+    use crate::{
+        activity_log::ActivityLog,
+        safety_controls::{GuardedPresenter, TaskControls},
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let path = std::env::temp_dir()
+        .join(format!(
+            "howlpc-gesture-preview-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_nanos())
+        ))
+        .join("activity.log");
+    let controls = Arc::new(TaskControls::new(ActivityLog::new(Some(path.clone()))));
+    let done = Arc::new(AtomicBool::new(false));
+    let user = {
+        let (controls, done) = (controls.clone(), done.clone());
+        std::thread::spawn(move || {
+            let mut picks = picks.into_iter();
+            while !done.load(Ordering::SeqCst) {
+                if controls.step.is_waiting() {
+                    match picks.next() {
+                        Some(go) => assert!(controls.step.answer(go)),
+                        None => done.store(true, Ordering::SeqCst),
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        })
+    };
+    let stopped = || done.load(Ordering::SeqCst);
+    let mut presenter = GuardedPresenter {
+        show: &|_| {},
+        stopped: &stopped,
+        controls: &controls,
+        dwell: Duration::from_millis(5),
+        poll: Duration::from_millis(2),
+        preview: Some(Duration::from_secs(5)),
+    };
+    let timeout = Duration::from_millis(50);
+    let result = match approved {
+        Some(confirmed) => {
+            execute_approved_in_window(scope, &mut presenter, confirmed, None, timeout)
+        }
+        None => execute_command_in_window(
+            scope,
+            &mut presenter,
+            command,
+            false,
+            None,
+            None,
+            None,
+            timeout,
+        ),
+    };
+    done.store(true, Ordering::SeqCst);
+    user.join().unwrap();
+    let log = std::fs::read_to_string(&path).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    (result, log)
+}
+
+#[test]
+fn a_menu_item_skipped_after_its_menu_opened_says_the_menu_opened() {
+    let mut window = Window::new();
+    let (result, log) = run_gesture_in_preview(
+        &mut window,
+        "choose Save as from the File menu",
+        None,
+        vec![true, false],
+    );
+    let steps = window.gestures.log.clone();
+    assert_eq!(
+        steps,
+        [
+            FixtureStep::Opened(MenuSource::Opener(reference(0))),
+            FixtureStep::Closed
+        ]
+    );
+    assert_eq!(result.outcome, StepOutcome::Skipped);
+    assert!(result.executed_any);
+    assert_eq!(
+        result.message,
+        "Opened \"File\", then skipped \"Save as\". Nothing was chosen."
+    );
+    assert!(
+        log.contains("result: menu opened, then skipped by you in preview; nothing was chosen"),
+        "{log}"
+    );
+    assert!(!log.contains("nothing was run"), "{log}");
+}
+
+#[test]
+fn a_menu_skipped_at_its_opener_says_nothing_was_run() {
+    let mut window = Window::new();
+    let (result, log) = run_gesture_in_preview(
+        &mut window,
+        "choose Save as from the File menu",
+        None,
+        vec![false],
+    );
+    let steps = window.gestures.log.clone();
+    assert!(steps.is_empty(), "{steps:?}");
+    assert_eq!(result.outcome, StepOutcome::Skipped);
+    assert!(!result.executed_any);
+    assert_eq!(result.message, "Skipped \"File\". Nothing was run.");
+    assert!(
+        log.contains("result: skipped by you in preview, nothing was run"),
+        "{log}"
+    );
+}
+
+#[test]
+fn a_drag_skipped_at_its_destination_after_go_on_its_source_ran_nothing() {
+    let mut desk = Desk::new(&[("Report", Role::Other), ("Archive", Role::Other)], vec![]);
+    let (asked, _) = run_gesture_in_preview(&mut desk, "drag Report to Archive", None, vec![]);
+    let detail = asked
+        .confirmation
+        .expect("a drag asks as a move before any Go");
+    assert_eq!(detail.impact, Impact::Move);
+    assert!(desk.gestures.log.is_empty(), "{:?}", desk.gestures.log);
+    let (result, log) = run_gesture_in_preview(&mut desk, "", Some(&detail), vec![true, false]);
+    assert!(desk.gestures.log.is_empty(), "{:?}", desk.gestures.log);
+    assert_eq!(result.outcome, StepOutcome::Skipped);
+    assert!(!result.executed_any);
+    assert!(
+        result.message.ends_with("Nothing was run."),
+        "{}",
+        result.message
+    );
+    assert!(
+        log.contains("result: skipped by you in preview, nothing was run"),
+        "{log}"
+    );
+    assert!(!log.contains("menu opened"), "{log}");
+}
+
+#[test]
+fn an_approved_menu_item_skipped_after_its_menu_opened_names_the_menu() {
+    let mut window = Window::new();
+    let (asked, _) = run_gesture_in_preview(
+        &mut window,
+        "choose Delete from the File menu",
+        None,
+        vec![true],
+    );
+    let detail = asked.confirmation.expect("the tray asks about Delete");
+    let (result, _) = run_gesture_in_preview(&mut window, "", Some(&detail), vec![true, false]);
+    assert!(
+        !window
+            .gestures
+            .log
+            .iter()
+            .any(|step| matches!(step, FixtureStep::Chose(_)))
+    );
+    assert_eq!(result.outcome, StepOutcome::Skipped);
+    assert_eq!(
+        result.message,
+        "Opened \"File\", then skipped \"Delete\". Nothing was chosen."
+    );
 }

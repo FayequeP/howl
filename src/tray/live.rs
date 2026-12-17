@@ -202,6 +202,7 @@ fn unreachable_window(target: &TargetWindow) -> StepResult {
         clarification: None,
         confirmation: None,
         executed_any: false,
+        skipped_any: false,
         bounds: None,
         dialog: None,
     }
@@ -212,7 +213,8 @@ mod tests {
     use super::*;
     use crate::shell::Preview;
     use howlpc::{
-        safety::contract::Impact, uia::contract::Bounds, verification::contract::Verification,
+        core::contract::Proceed, safety::contract::Impact, uia::contract::Bounds,
+        verification::contract::Verification,
     };
     use std::{
         process::{Child, Command, Stdio},
@@ -426,9 +428,9 @@ $form.Add_Shown($report)
             false
         }
 
-        fn about_to_act(&mut self, preview: &Preview) -> bool {
+        fn about_to_act(&mut self, preview: &Preview) -> Proceed {
             self.shown.push((preview.clone(), self.form.title()));
-            !self.stop
+            (!self.stop).into()
         }
     }
 
