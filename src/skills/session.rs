@@ -248,13 +248,13 @@ impl Journal {
         self.last = Some(now);
     }
 
-    /// Note keys a task pressed in `window`, outside the instruction loop, as
-    /// [`Journal::note`] notes a control step. `impact` is the class trusted code gave
-    /// the press before it was sent.
-    pub fn note_press(
+    /// Note a step a task ran in `window` outside the instruction loop, such as a key
+    /// press or opening an app, as [`Journal::note`] notes a control step. `impact` is
+    /// the class trusted code gave it before it ran.
+    pub fn note_step(
         &mut self,
         window: WindowView,
-        chord: &str,
+        step: Executed,
         outcome: &StepOutcome,
         impact: Impact,
         now: Instant,
@@ -264,7 +264,7 @@ impl Journal {
         };
         self.push(JournalEntry {
             window,
-            step: Executed::Press(chord.to_owned()),
+            step,
             outcome,
             impact,
         });
@@ -578,9 +578,21 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct ReplayReply {
     pub outcome: ReplayOutcome,
     pub reply: SkillReply,
-    /// The instruction for the planner to finish the task with, when the replay stopped
-    /// at a control step it could no longer find and so sent nothing for it.
-    pub rest: Option<String>,
+    /// What the planner finishes the task with, when the replay stopped at a control
+    /// step it could no longer find and so sent nothing for it.
+    pub rest: Option<Rest>,
+}
+
+/// The part of a saved task the planner is asked to finish.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rest {
+    /// The task's steps and how many are done, in Howl's words.
+    pub instruction: String,
+    /// The class every action of the planner asks at least as: the recorded class of the
+    /// steps left when they all share one, unknown when they differ, and routine when
+    /// none of them asks. No step of the planner's is known to be any one saved step, so
+    /// each asks as the steps left would on a replay.
+    pub floor: Impact,
 }
 
 /// Replay `task`: control steps run through the shared instruction loop with `safety`,
@@ -650,7 +662,7 @@ pub fn replay(
 /// control is gone or no longer unique, such as a button that moved or was renamed.
 /// Nothing was sent for that step: its control was never resolved. Any other stop, such
 /// as a no, a stop or an unconfirmed effect, is not routed around.
-fn rest_for_planner(task: &Task, outcome: &ReplayOutcome) -> Option<String> {
+fn rest_for_planner(task: &Task, outcome: &ReplayOutcome) -> Option<Rest> {
     let ReplayOutcome::Stopped(stop) = outcome else {
         return None;
     };
@@ -665,14 +677,26 @@ fn rest_for_planner(task: &Task, outcome: &ReplayOutcome) -> Option<String> {
         .enumerate()
         .map(|(index, step)| format!("{}. {step}", index + 1))
         .collect();
-    Some(format!(
-        "Finish the saved task \"{}\". Its steps: {}. {} of {} steps done; do not repeat them. Step {} no longer matches the screen.",
-        task.name,
-        listed.join("; "),
-        stop.step,
-        task.steps.len(),
-        stop.step + 1
-    ))
+    let mut risky = task.steps[stop.step..]
+        .iter()
+        .map(TaskStep::recorded_impact)
+        .filter(|impact| *impact != Impact::Routine);
+    let floor = match risky.next() {
+        None => Impact::Routine,
+        Some(first) if risky.all(|impact| impact == first) => first,
+        Some(_) => Impact::Unknown,
+    };
+    Some(Rest {
+        instruction: format!(
+            "Finish the saved task \"{}\". Its steps: {}. {} of {} steps done; do not repeat them. Step {} no longer matches the screen.",
+            task.name,
+            listed.join("; "),
+            stop.step,
+            task.steps.len(),
+            stop.step + 1
+        ),
+        floor,
+    })
 }
 
 /// What a preview of a saved task showed.

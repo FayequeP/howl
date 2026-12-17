@@ -7,6 +7,7 @@
 
 use crate::{
     activity_log::{ActivityLog, Entry, Typed},
+    planner::{PlanTask, finish_replay},
     shell::{NAME_LIMIT, Presenter, Preview, brief, intent},
     skills_confirm::ask_through,
     voice::{Finished, UpdateKind},
@@ -24,6 +25,7 @@ use howlpc::{
     },
     skills::{
         FileSkills, TaskStore,
+        record::Executed,
         replay::Confirmation,
         session::{
             self, FieldReading, Journal, REPLAY_TIMEOUT, ReplayDesktop, ReplayEvent, ReplayUi,
@@ -186,8 +188,8 @@ pub(super) fn finished(reply: SkillReply) -> Finished {
 pub(super) struct Ran {
     pub finished: Finished,
     /// For a replay that stopped at a step it could no longer find, and sent nothing for
-    /// it: the instruction the planner finishes the task with.
-    pub rest: Option<String>,
+    /// it: the task the planner finishes it with.
+    pub rest: Option<PlanTask>,
 }
 
 impl From<Finished> for Ran {
@@ -304,9 +306,12 @@ fn replay(
         }
     }
     let result = session::replay(&task, &mut desktop, &mut ui, &FixedPolicy, REPLAY_TIMEOUT);
+    let rest = result
+        .rest
+        .map(|rest| finish_replay(&rest, ui.typed, &result.reply.message));
     Ran {
         finished: finished(result.reply),
-        rest: result.rest,
+        rest,
     }
 }
 
@@ -424,21 +429,7 @@ impl Presenter for Recorder<'_> {
     }
 
     fn about_to_act(&mut self, preview: &Preview) -> Proceed {
-        self.window = NativeDesktop::new()
-            .windows()
-            .ok()
-            .and_then(|windows| windows.into_iter().next())
-            .map(|front| {
-                let handle = front.window.handle;
-                (
-                    WindowView {
-                        title: front.title,
-                        class: front.class,
-                        process: front.process,
-                    },
-                    handle,
-                )
-            });
+        self.window = front_window();
         self.inner.about_to_act(preview)
     }
 
@@ -472,13 +463,40 @@ impl Presenter for Recorder<'_> {
             .note(window, report, after, is_password, Instant::now());
     }
 
-    fn pressed(&mut self, keys: &str, outcome: &StepOutcome, impact: Impact) {
-        self.inner.pressed(keys, outcome, impact);
-        if let Some((window, _)) = self.window.take() {
-            self.journal
-                .note_press(window, keys, outcome, impact, Instant::now());
-        }
+    fn desk_step(&mut self, step: &Executed, outcome: &StepOutcome, impact: Impact) {
+        self.inner.desk_step(step, outcome, impact);
+        let Some((window, _)) = self.window.take() else {
+            return;
+        };
+        let step = match step {
+            Executed::Open { app, window: None } => Executed::Open {
+                app: app.clone(),
+                window: front_window().map(|(front, _)| front),
+            },
+            step => step.clone(),
+        };
+        self.journal
+            .note_step(window, step, outcome, impact, Instant::now());
     }
+}
+
+/// The window in front now, and its handle.
+fn front_window() -> Option<(WindowView, usize)> {
+    NativeDesktop::new()
+        .windows()
+        .ok()
+        .and_then(|windows| windows.into_iter().next())
+        .map(|front| {
+            let handle = front.window.handle;
+            (
+                WindowView {
+                    title: front.title,
+                    class: front.class,
+                    process: front.process,
+                },
+                handle,
+            )
+        })
 }
 
 /// Whether the control named `name` in `window` that text was typed into is a password

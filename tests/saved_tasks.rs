@@ -1619,6 +1619,7 @@ mod tray_skills {
         },
         skills::{
             FileSkills, TaskStore,
+            record::Executed,
             replay::{Confirmation, ReplayOutcome},
             session::{
                 FieldReading, Journal, REPLAY_TIMEOUT, ReplayDesktop, ReplayEvent, ReplayUi,
@@ -2281,23 +2282,23 @@ mod tray_skills {
         let mut store = FileSkills::open(temp_file("tray-pressed")).unwrap();
         let mut journal = Journal::default();
         run_instructions(&mut desk, &mut journal, &[("Text editor", typed("x"))]);
-        journal.note_press(
+        journal.note_step(
             notepad_view(),
-            "Ctrl+S",
+            Executed::Press("Ctrl+S".into()),
             &StepOutcome::Completed(Verification::Verified),
             Impact::Routine,
             Instant::now(),
         );
-        journal.note_press(
+        journal.note_step(
             notepad_view(),
-            "Ctrl+P",
+            Executed::Press("Ctrl+P".into()),
             &StepOutcome::Completed(Verification::Unknown),
             Impact::Routine,
             Instant::now(),
         );
-        journal.note_press(
+        journal.note_step(
             notepad_view(),
-            "Ctrl+Q",
+            Executed::Press("Ctrl+Q".into()),
             &StepOutcome::Skipped,
             Impact::Routine,
             Instant::now(),
@@ -2371,8 +2372,14 @@ mod tray_skills {
                 ["SetValue(\"Monday notes\") Text editor", "Invoke Save"],
                 "{moved}: nothing was sent for the step"
             );
+            let rest = result.rest.expect(moved);
             assert_eq!(
-                result.rest.as_deref(),
+                rest.floor,
+                Impact::Routine,
+                "{moved}: nothing risky is left"
+            );
+            assert_eq!(
+                Some(rest.instruction.as_str()),
                 Some(
                     "Finish the saved task \"weekly note\". Its steps: 1. type \"Monday notes\" into field \"Text editor\"; 2. press button \"Save\"; 3. press button \"Export\". 2 of 3 steps done; do not repeat them. Step 3 no longer matches the screen."
                 ),
@@ -2380,6 +2387,38 @@ mod tray_skills {
             );
             std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
         }
+    }
+
+    #[test]
+    fn a_risky_step_left_to_the_planner_carries_its_recorded_class() {
+        let mut desk = desk(&[]);
+        let store = saved_store(
+            "tray-handoff-risky",
+            &mut desk,
+            &[
+                ("Save", Operation::Invoke),
+                ("Delete draft", Operation::Invoke),
+                ("Export", Operation::Invoke),
+            ],
+        );
+        let task = store.task("weekly note").unwrap().clone();
+        desk.windows
+            .borrow_mut()
+            .get_mut(&NOTEPAD)
+            .unwrap()
+            .elements
+            .iter_mut()
+            .filter(|(_, name)| name == "Delete draft")
+            .for_each(|(_, name)| *name = "Go".into());
+        let result = replay(
+            &task,
+            &mut desk,
+            &mut Person::default(),
+            &FixedPolicy,
+            TIMEOUT,
+        );
+        assert_eq!(result.rest.expect("handed over").floor, Impact::Delete);
+        std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
     }
 
     #[test]

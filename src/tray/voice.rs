@@ -589,8 +589,8 @@ fn work(
 
 /// A saved-task command's result. A replay that stopped at a step it could no longer
 /// find is finished by the planner in the window in front now, as a fresh task that
-/// asks again at every risky step. Its steps are not journaled, since saving them alone
-/// would save half the task; without a model the replay's result says why it stopped.
+/// asks again at every risky step, at least as the saved steps left would. Its steps
+/// are not journaled, since saving them alone would save half the task.
 #[allow(clippy::too_many_arguments)]
 fn finish_replay(
     ran: skills::Ran,
@@ -605,10 +605,8 @@ fn finish_replay(
     else {
         return ran.finished;
     };
-    let replayed = StepResult::simple(StepOutcome::Stopped, ran.finished.detail.clone());
-    let (target, result, question) = tasks.finish_replay(
-        &target, &rest, replayed, presenter, ask, log, stopped, status,
-    );
+    let (target, result, question) =
+        tasks.finish_replay(&target, rest, presenter, ask, log, stopped, status);
     if let Some(note) = tasks.take_note() {
         log(Entry::note(&note));
     }

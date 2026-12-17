@@ -33,6 +33,7 @@ use howlpc::{
         contract::{Impact as ProductImpact, Proposal},
         secret_field, typing_into,
     },
+    skills::{record::Executed, session::Rest, task::AppRef},
     uia::contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
     verification::{EventVerifier, contract::Verification},
 };
@@ -46,6 +47,8 @@ use std::{
 pub const NEEDS_MODEL: &str = "A multi-step task needs a model. Switch on a cloud model in model settings, or turn on the local model, then try again.";
 const NOT_DOWNLOADED: &str = "A multi-step task needs a model. The local model is on but not downloaded yet: download it in model settings, or switch on a cloud model.";
 const STOPPED_BY_USER: &str = "the user stopped the task";
+/// Said after why a task could not start.
+const NOTHING_RUN: &str = "Nothing was run.";
 /// Why a step the user chose Skip for, when it was shown in preview, did not run.
 const SKIPPED_BY_USER: &str = "the user chose Skip in preview, so this step did not run";
 /// Shown when the cloud model a task uses was switched off while the task ran.
@@ -103,7 +106,7 @@ pub fn choose(
     match cloud {
         Ok(ModelSettings::Off) => {}
         Ok(settings) => return Choice::Cloud(settings),
-        Err(failure) => return Choice::None(format!("{} Nothing was run.", failure.message())),
+        Err(failure) => return Choice::None(format!("{} {NOTHING_RUN}", failure.message())),
     }
     match local.map(|spec| (spec, local_ready(spec))) {
         Some((spec, Ok(()))) => Choice::Local(spec),
@@ -543,9 +546,17 @@ impl State<'_, '_> {
         match &action.op {
             Op::Open { .. } | Op::Press { .. } => {
                 let (execution, ran) = self.run_on_desk(&action.op);
-                if let (Op::Press { keys, .. }, Some(outcome)) = (&action.op, &ran) {
+                let step = match &action.op {
+                    Op::Press { keys, .. } => Some(Executed::Press(keys.clone())),
+                    Op::Open { app } => Some(Executed::Open {
+                        app: AppRef::Name(app.clone()),
+                        window: None,
+                    }),
+                    _ => None,
+                };
+                if let (Some(step), Some(outcome)) = (step, &ran) {
                     let impact = product_impact(safety::classify(action, table));
-                    self.people.presenter.pressed(keys, outcome, impact);
+                    self.people.presenter.desk_step(&step, outcome, impact);
                 }
                 if let Some(outcome) = ran {
                     let (instruction, control, words) = self.log_words(&action.op);
@@ -1049,10 +1060,9 @@ pub struct PlanTask {
     task: Task,
     ids: Ids,
     typed: Typed,
-    /// How many of the task's first instructions Howl wrote itself, such as a saved
-    /// task's steps. They can hold text a step typed, so the activity log never takes
-    /// them for the user's own words.
-    howls: usize,
+    /// For a task that finishes a saved task's replay: why the replay stopped, said
+    /// first when the task itself runs nothing.
+    replayed: Option<String>,
 }
 
 impl PlanTask {
@@ -1073,17 +1083,40 @@ pub fn task(instruction: &str) -> PlanTask {
         task: Task::new(instruction, Limits::default()),
         ids: Ids::default(),
         typed: Typed::default(),
-        howls: 0,
+        replayed: None,
     }
 }
 
-/// A task that finishes a saved task whose replay stopped, from the instruction the
-/// replay wrote (see `session::ReplayReply::rest`). It is a fresh task: no approval
-/// given during the replay carries over.
-pub fn finish_replay(instruction: &str) -> PlanTask {
+/// A task that finishes a saved task whose replay stopped at a step it could no longer
+/// find: `rest` is what the replay left (see `session::ReplayReply::rest`), `typed` the
+/// text the replay typed, and `replayed` why it stopped. It is a fresh task, so no
+/// approval given during the replay carries over, and every action asks at least as the
+/// saved steps left would. The saved steps are Howl's words, never the user's.
+pub fn finish_replay(rest: &Rest, typed: Typed, replayed: &str) -> PlanTask {
     PlanTask {
-        howls: 1,
-        ..task(instruction)
+        task: Task::resume(
+            rest.instruction.as_str(),
+            planner_impact(rest.floor),
+            Limits::default(),
+        ),
+        ids: Ids::default(),
+        typed,
+        replayed: Some(replayed.to_owned()),
+    }
+}
+
+/// `message` from a task that ran nothing, after why the replay it finishes stopped
+/// when there is one. Steps the replay ran may have acted, so it never says nothing was
+/// run.
+fn after_replay(replayed: Option<&str>, message: String) -> String {
+    match replayed {
+        Some(replayed) => format!(
+            "{replayed} {}",
+            message.trim().trim_end_matches(NOTHING_RUN).trim_end()
+        )
+        .trim_end()
+        .to_owned(),
+        None => message,
     }
 }
 
@@ -1228,7 +1261,7 @@ pub fn run(
         seen: None,
         halt: None,
         timeout,
-        words: planned.task.instructions()[planned.howls..].join("\n"),
+        words: planned.task.user_instructions().join("\n"),
         typed: std::mem::take(&mut planned.typed),
     });
     let task = &mut planned.task;
@@ -1259,7 +1292,11 @@ pub fn run(
             .find(|element| element.reference == *reference)
             .map(|element| log_target(element, op, &words, typed))
     };
-    ended(&planned.task, outcome, state.halt, stopped, &target_of)
+    let mut ended = ended(&planned.task, outcome, state.halt, stopped, &target_of);
+    if !ended.result.executed_any {
+        ended.result.message = after_replay(planned.replayed.as_deref(), ended.result.message);
+    }
+    ended
 }
 
 /// What the activity log keeps of why a task stopped on its own. It is written by Howl
@@ -1423,7 +1460,7 @@ fn ended(
         ),
         (Outcome::Stuck(Stuck::Model(error)), None) if !executed_any => (
             StepOutcome::Unmatched,
-            format!("{} Nothing was run.", sentence(&error)),
+            format!("{} {NOTHING_RUN}", sentence(&error)),
             false,
         ),
         (Outcome::Stuck(Stuck::Model(error)), None) => {
@@ -3406,9 +3443,14 @@ mod tests {
                 .note(Self::window(), report, after, Some(false), Instant::now());
         }
 
-        fn pressed(&mut self, keys: &str, outcome: &StepOutcome, impact: ProductImpact) {
-            self.journal
-                .note_press(Self::window(), keys, outcome, impact, Instant::now());
+        fn desk_step(&mut self, step: &Executed, outcome: &StepOutcome, impact: ProductImpact) {
+            self.journal.note_step(
+                Self::window(),
+                step.clone(),
+                outcome,
+                impact,
+                Instant::now(),
+            );
         }
     }
 
@@ -3505,7 +3547,10 @@ mod tests {
             r#"{"done":"Sent."}"#,
         ];
         let mut logged = Vec::new();
-        for planned in [task(&instruction), finish_replay(&instruction)] {
+        for planned in [
+            task(&instruction),
+            handed(&instruction, ProductImpact::Routine),
+        ] {
             let mut rig = Rig::new();
             rig.desk.windows[0] = Window::new(
                 "Contact us - Example Shop",
@@ -3524,6 +3569,192 @@ mod tests {
         }
         assert!(logged[0].contains(saved), "the user's own words name it");
         assert!(!logged[1].contains("Ada"), "{}", logged[1]);
+    }
+
+    /// Why the replay a fallback finishes stopped, as the replay said it.
+    const REPLAYED: &str = "\"contact form\": Stopped at step 2 (press button \"Send message\"): that control is not on screen.";
+
+    /// A task finishing a replay of "contact form" whose step 2 no longer resolves.
+    fn handed(instruction: &str, floor: ProductImpact) -> PlanTask {
+        finish_replay(
+            &howlpc::skills::session::Rest {
+                instruction: instruction.into(),
+                floor,
+            },
+            Typed::default(),
+            REPLAYED,
+        )
+    }
+
+    const HANDED: &str = "Finish the saved task \"contact form\". Its steps: 1. type \"Ada\" into field \"Name\"; 2. press button \"Send message\". 1 of 2 steps done; do not repeat them. Step 2 no longer matches the screen.";
+
+    #[test]
+    fn a_saved_risky_step_left_to_the_planner_asks_whatever_its_control_is_now_called() {
+        let replies: &[&str] = &[
+            r#"{"step":1,"goal":"The message is sent"}"#,
+            r#"{"act":1,"step":1,"do":"click","control":1}"#,
+            r#"{"done":"Sent."}"#,
+        ];
+        for name in ["Go", "Continue", "OK", "\u{27a4}", ""] {
+            let mut rig = Rig::new();
+            rig.desk.windows[0] = Window::new(
+                "Contact us - Example Shop",
+                &[(Role::Button, name)],
+                &rig.log,
+            );
+            rig.run(
+                &mut handed(HANDED, ProductImpact::Send),
+                &mut model(&[replies]),
+                false,
+                usize::MAX,
+            );
+            assert_eq!(rig.questions.len(), 1, "{name:?}: {:?}", rig.questions);
+            assert_eq!(rig.questions[0].reason, Impact::Send.reason(), "{name:?}");
+            assert!(rig.actions().is_empty(), "{name:?}: a no runs nothing");
+        }
+
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Contact us - Example Shop",
+            &[(Role::Button, "Go")],
+            &rig.log,
+        );
+        rig.run(
+            &mut handed(HANDED, ProductImpact::Routine),
+            &mut model(&[replies]),
+            false,
+            usize::MAX,
+        );
+        assert!(rig.questions.is_empty(), "nothing risky was left");
+        assert_eq!(rig.actions(), ["click Go"]);
+    }
+
+    #[test]
+    fn text_the_replay_typed_stays_out_of_the_fallbacks_log() {
+        let typed = "Ada Lovelace";
+        let replies: &[&str] = &[
+            r#"{"step":1,"goal":"The form moves on"}"#,
+            r#"{"act":1,"step":1,"do":"click","control":1}"#,
+            r#"{"done":"Done."}"#,
+        ];
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Contact us - Example Shop",
+            &[(Role::Button, "Continue as Ada Lovelace")],
+            &rig.log,
+        );
+        let mut replayed = Typed::default();
+        replayed.note(Some(&Operation::SetValue(typed.into())));
+        let mut planned = finish_replay(
+            &howlpc::skills::session::Rest {
+                instruction: HANDED.into(),
+                floor: ProductImpact::Routine,
+            },
+            replayed,
+            REPLAYED,
+        );
+        rig.run(&mut planned, &mut model(&[replies]), true, usize::MAX);
+        assert_eq!(rig.actions(), [format!("click Continue as {typed}")]);
+        let log = rig.log_lines().join("\n");
+        assert!(!log.contains(typed), "{log}");
+    }
+
+    #[test]
+    fn a_saved_label_in_the_handed_over_steps_is_not_text_you_gave() {
+        let label = "Weekly reports";
+        let instruction = format!(
+            "Finish the saved task \"contact form\". Its steps: 1. press button \"{label}\"; 2. press button \"Send message\". 1 of 2 steps done; do not repeat them. Step 2 no longer matches the screen."
+        );
+        let replies: &[&str] = &[
+            r#"{"step":1,"goal":"The name is filled in"}"#,
+            r#"{"act":1,"step":1,"do":"type","control":1,"text":"Weekly reports"}"#,
+            r#"{"done":"Done."}"#,
+        ];
+        let mut rig = Rig::new();
+        rig.run(
+            &mut handed(&instruction, ProductImpact::Routine),
+            &mut model(&[replies]),
+            false,
+            usize::MAX,
+        );
+        assert_eq!(rig.questions.len(), 1, "{:?}", rig.questions);
+        assert_eq!(rig.questions[0].reason, Impact::Unrequested.reason());
+        assert!(rig.actions().is_empty());
+    }
+
+    #[test]
+    fn a_model_failure_after_replayed_steps_keeps_where_the_replay_stopped() {
+        let mut rig = Rig::new();
+        let ended = rig.run(
+            &mut handed(HANDED, ProductImpact::Send),
+            &mut Failing(ModelFailure::MissingKey),
+            true,
+            usize::MAX,
+        );
+        assert!(rig.actions().is_empty());
+        assert!(
+            ended.result.message.starts_with(REPLAYED),
+            "{}",
+            ended.result.message
+        );
+        assert!(
+            ended
+                .result
+                .message
+                .contains("No API key is saved for this model"),
+            "{}",
+            ended.result.message
+        );
+        assert!(
+            !ended.result.message.contains("Nothing was run"),
+            "{}",
+            ended.result.message
+        );
+    }
+
+    #[test]
+    fn a_planner_task_that_opened_an_app_saves_the_open() {
+        let mut rig = Rig::new();
+        let mut presenter = Journaling {
+            journal: Default::default(),
+        };
+        run(
+            &mut task("open Notepad"),
+            &mut model(&[
+                &[
+                    r#"{"step":1,"goal":"Notepad is open"}"#,
+                    r#"{"act":1,"step":1,"do":"open","app":"Notepad"}"#,
+                ],
+                &[r#"{"done":"Opened Notepad."}"#],
+            ]),
+            &mut rig.desk,
+            People {
+                presenter: &mut presenter,
+                ask: &mut |_: &Question| Some(Answer::Approved),
+                log: &|_| {},
+                stopped: &|| false,
+                model_on: &|| true,
+            },
+            &SystemClock::default(),
+            Duration::from_millis(50),
+        );
+        assert_eq!(rig.actions(), ["open Notepad"]);
+        let dir = std::env::temp_dir().join(format!("howl-planner-open-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("skills.txt");
+        let mut store = howlpc::skills::FileSkills::open(&path).unwrap();
+        let saved =
+            howlpc::skills::session::save(&mut store, &mut presenter.journal, "notepad please");
+        assert!(saved.done, "{}", saved.message);
+        let steps: Vec<String> = howlpc::skills::TaskStore::task(&store, "notepad please")
+            .unwrap()
+            .steps
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        assert!(steps[0].to_lowercase().contains("notepad"), "{steps:?}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -5302,15 +5533,14 @@ mod tray {
             self.plan(&window, task, grammar, people, status)
         }
 
-        /// Finish a saved task whose replay stopped at a step it could no longer find,
-        /// in `target`, with `instruction` from the replay. Without a model, `stopped`,
-        /// the replay's own result, is returned with why the planner could not go on.
+        /// Run `planned`, a task that finishes a saved task's replay (see
+        /// [`super::finish_replay`]), in `target`. When it runs nothing, such as without
+        /// a model, the result says first why the replay stopped.
         #[allow(clippy::too_many_arguments)]
         pub fn finish_replay(
             &mut self,
             target: &TargetWindow,
-            instruction: &str,
-            stopped: StepResult,
+            planned: PlanTask,
             presenter: &mut dyn Presenter,
             ask: &mut dyn FnMut(&Question) -> Option<Answer>,
             log: &dyn Fn(Entry),
@@ -5326,13 +5556,7 @@ mod tray {
                 // `plan` asks the model it picks.
                 model_on: &|| false,
             };
-            self.plan(
-                target,
-                super::finish_replay(instruction),
-                Some(stopped),
-                people,
-                status,
-            )
+            self.plan(target, planned, None, people, status)
         }
 
         /// Why the last task stopped on its own, for the activity log (see [`Ended::note`]).
@@ -5349,6 +5573,7 @@ mod tray {
             people: People<'_>,
             status: &dyn Fn(&str),
         ) -> (TargetWindow, StepResult, bool) {
+            let replayed = task.replayed.clone();
             let not_run = |message: String| {
                 let mut result = grammar.clone().unwrap_or_else(|| StepResult {
                     outcome: StepOutcome::Unmatched,
@@ -5362,6 +5587,7 @@ mod tray {
                     tour: None,
                 });
                 result.message = format!("{} {message}", result.message).trim().to_owned();
+                result.message = after_replay(replayed.as_deref(), result.message);
                 (target.clone(), result, false)
             };
             let saved_cloud = || {
@@ -5393,7 +5619,7 @@ mod tray {
                         }
                         Ok(None) => return not_run(NEEDS_MODEL.into()),
                         Err(failure) => {
-                            return not_run(format!("{} Nothing was run.", failure.message()));
+                            return not_run(format!("{} {NOTHING_RUN}", failure.message()));
                         }
                     }
                 }
