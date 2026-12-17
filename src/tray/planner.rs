@@ -33,7 +33,11 @@ use howlpc::{
         contract::{Impact as ProductImpact, Proposal},
         secret_field, typing_into,
     },
-    skills::{record::Executed, session::Rest, task::AppRef},
+    skills::{
+        record::Executed,
+        session::Rest,
+        task::{AppRef, WindowView},
+    },
     uia::contract::{
         Element, ElementRef, Role, Snapshot, TreeQuality, UiEvent, UiEvents, UiReader,
     },
@@ -136,9 +140,9 @@ fn sentence(text: &str) -> String {
 /// loop does not cover.
 pub trait Desk {
     fn scope(&mut self) -> &mut dyn Scope;
-    /// Open or switch to an app by name. On success the scope is its window; `true`
-    /// when its window was seen.
-    fn open(&mut self, app: &str) -> Result<bool, String>;
+    /// Open or switch to an app by name. On success the scope is its window, which is
+    /// returned.
+    fn open(&mut self, app: &str) -> Result<WindowView, String>;
     /// Whether an app window is in front for the desk to act in.
     fn window_in_front(&self) -> bool;
     /// Press `chord` in the scope's window, wherever its focus is; `true` when a change
@@ -414,6 +418,8 @@ struct State<'d, 'p> {
     progress: String,
     /// What was seen to change after the last action.
     seen: Option<String>,
+    /// The window the latest app launch produced, for the step hook.
+    launched: Option<WindowView>,
     halt: Option<Halt>,
     timeout: Duration,
     /// The user's own instructions, which alone show whether they named a control.
@@ -588,7 +594,7 @@ impl State<'_, '_> {
                     Op::Press { keys, .. } => Some(Executed::Press(keys.clone())),
                     Op::Open { app } => Some(Executed::Open {
                         app: AppRef::Name(app.clone()),
-                        window: None,
+                        window: self.launched.take(),
                     }),
                     _ => None,
                 };
@@ -647,10 +653,11 @@ impl State<'_, '_> {
                     return held_back;
                 }
                 match self.desk.open(app) {
-                    Ok(opened) => {
+                    Ok(window) => {
                         self.typed.note(None);
-                        self.seen = opened.then(|| format!("{app} is open"));
-                        (Execution::Performed, Some(seen(opened)))
+                        self.seen = Some(format!("{app} is open"));
+                        self.launched = Some(window);
+                        (Execution::Performed, Some(seen(true)))
                     }
                     Err(problem) => failed(problem),
                 }
@@ -1330,6 +1337,7 @@ pub fn run(
         approved: None,
         progress: "Step 1".into(),
         seen: None,
+        launched: None,
         halt: None,
         timeout,
         words: planned.task.user_instructions().join("\n"),
@@ -1881,7 +1889,7 @@ mod tests {
             &mut self.windows[self.current]
         }
 
-        fn open(&mut self, app: &str) -> Result<bool, String> {
+        fn open(&mut self, app: &str) -> Result<WindowView, String> {
             self.log.borrow_mut().push(format!("open {app}"));
             let index = self
                 .windows
@@ -1890,7 +1898,11 @@ mod tests {
                 .ok_or_else(|| format!("{app} is not installed"))?;
             self.current = index;
             self.nothing_in_front = false;
-            Ok(true)
+            Ok(WindowView {
+                title: self.windows[index].title.clone(),
+                class: String::new(),
+                process: format!("{}.exe", app.to_lowercase()),
+            })
         }
 
         fn window_in_front(&self) -> bool {
@@ -3934,6 +3946,19 @@ mod tests {
             Duration::from_millis(50),
         );
         assert_eq!(rig.actions(), ["open Notepad"]);
+        let launched = howlpc::skills::task::WindowView {
+            title: "Untitled - Notepad".into(),
+            class: String::new(),
+            process: "notepad.exe".into(),
+        };
+        assert_eq!(
+            presenter.journal.entries()[0].step,
+            Executed::Open {
+                app: AppRef::Name("Notepad".into()),
+                window: Some(launched),
+            },
+            "the window the launch produced, not the one that was in front"
+        );
         let dir = std::env::temp_dir().join(format!("howl-planner-open-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("skills.txt");
@@ -5578,7 +5603,7 @@ mod tray {
             }
         }
 
-        fn open(&mut self, app: &str) -> Result<bool, String> {
+        fn open(&mut self, app: &str) -> Result<WindowView, String> {
             let report = self
                 .desktop
                 .execute(&DesktopAction::Open {
@@ -5592,11 +5617,16 @@ mod tray {
             let Some((window, _)) = report.window else {
                 return Err(format!("{app} started, but its window was not found"));
             };
+            let launched = WindowView {
+                title: window.title.clone(),
+                class: window.class,
+                process: window.process,
+            };
             self.scope = Some(
                 WindowScope::attach(HWND(window.window.handle as *mut _), window.title)
                     .map_err(|_| format!("could not read the {app} window"))?,
             );
-            Ok(true)
+            Ok(launched)
         }
 
         fn window_in_front(&self) -> bool {

@@ -466,15 +466,8 @@ impl Presenter for Recorder<'_> {
     fn desk_step(&mut self, step: &Executed, outcome: &StepOutcome, impact: Impact) {
         self.inner.desk_step(step, outcome, impact);
         let window = self.window.take().map(|(window, _)| window);
-        let step = match step {
-            Executed::Open { app, window: None } => Executed::Open {
-                app: app.clone(),
-                window: front_window().map(|(front, _)| front),
-            },
-            step => step.clone(),
-        };
         self.journal
-            .note_step(window, step, outcome, impact, Instant::now());
+            .note_step(window, step.clone(), outcome, impact, Instant::now());
     }
 }
 
