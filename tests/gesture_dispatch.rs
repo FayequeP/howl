@@ -9,8 +9,8 @@ use howlpc::{
     },
     commands::Grammar,
     core::contract::{
-        InstructionLoop, NoOperator, Operator, Planned, Report, Scope, Settings, SplitScope, Stage,
-        Step, StepOutcome,
+        InstructionLoop, NoOperator, Operator, Planned, Proceed, Report, Scope, Settings,
+        SplitScope, Stage, Step, StepOutcome,
     },
     safety::{FixedPolicy, contract::Impact},
     uia::{
@@ -140,9 +140,9 @@ impl Operator for Person {
         self.approve
     }
 
-    fn about_to_act(&mut self, planned: &Planned<'_>) -> bool {
+    fn about_to_act(&mut self, planned: &Planned<'_>) -> Proceed {
         self.outlined.push(planned.target.name.clone());
-        true
+        Proceed::Act
     }
 
     fn stage(&mut self, stage: Stage) {
@@ -278,7 +278,10 @@ fn a_menu_item_named_delete_asks_and_a_no_closes_the_menu() {
 #[test]
 fn a_drag_is_outlined_end_to_end_and_a_stop_runs_nothing() {
     let mut window = GestureWindow::new();
-    let mut person = Person::default();
+    let mut person = Person {
+        approve: true,
+        ..Person::default()
+    };
     let report = run(&mut window, &mut person, "drag Report.txt to Archive");
     assert_eq!(
         report.outcome,
@@ -287,7 +290,10 @@ fn a_drag_is_outlined_end_to_end_and_a_stop_runs_nothing() {
     assert_eq!(person.outlined, ["Report.txt", "Archive"]);
 
     window.gestures.log.clear();
-    let person = Person::default();
+    let person = Person {
+        approve: true,
+        ..Person::default()
+    };
     person.stop.set(true);
     let mut person = person;
     let report = run(&mut window, &mut person, "drag Report.txt to Archive");
@@ -307,6 +313,22 @@ fn an_unconfirmed_effect_is_reported_as_unknown() {
     assert_eq!(
         report.outcome,
         StepOutcome::Completed(Verification::Unknown)
+    );
+}
+
+#[test]
+fn a_drag_that_moved_nothing_fails_and_is_never_done() {
+    let mut window = GestureWindow::new();
+    window.gestures.effective = false;
+    let mut person = Person {
+        approve: true,
+        ..Person::default()
+    };
+    let report = run(&mut window, &mut person, "drag Report.txt to Archive");
+    assert_eq!(person.asked, [("Report.txt".to_string(), Impact::Move)]);
+    assert_eq!(
+        report.outcome,
+        StepOutcome::ActionFailed(ActionError::Unavailable)
     );
 }
 

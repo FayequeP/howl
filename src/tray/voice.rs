@@ -1,6 +1,7 @@
 use howlpc::{
+    actions::desktop::LaunchGate,
     commands,
-    core::contract::StepOutcome,
+    core::contract::{Proceed, StepOutcome},
     llm::server::IDLE_UNLOAD,
     overlay::contract::WolfState,
     planner::{
@@ -15,7 +16,7 @@ use std::{
     env,
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
     },
@@ -28,10 +29,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 
 use crate::{
     activity_log::Entry,
+    guide::Tour,
     live::{self, TargetWindow},
     planner::{self, Question},
     push_to_talk::IdleVoice,
-    safety_controls::{GuardedPresenter, PREVIEW_DWELL, TaskControls},
+    safety_controls::{GuardedPresenter, PREVIEW_DWELL, PREVIEW_LIMIT, TaskControls},
     shell::{ConfirmationDetail, PendingClarification, Presenter, Preview, StepResult},
     skills::{self, Recorder},
     skills_confirm::SavedStepQuestion,
@@ -63,6 +65,9 @@ pub(super) struct Request {
     pub pending: Option<PendingClarification>,
     /// The instruction answers the planner's open question in this window.
     pub answer: bool,
+    /// Run in preview: each step waits for the user's Go, Skip or Stop. Saying "show me
+    /// what you'd do" before an instruction also asks for it.
+    pub preview: bool,
     pub job: Job,
 }
 
@@ -100,6 +105,10 @@ pub(super) struct Finished {
     pub question: bool,
     /// A step of the command already acted before it finished.
     pub executed_any: bool,
+    /// A guide answer's steps, for the overlay to annotate.
+    pub tour: Option<Tour>,
+    /// The request ran in preview, so an approval or answer that follows it does too.
+    pub preview: bool,
 }
 
 impl Finished {
@@ -115,6 +124,8 @@ impl Finished {
             wolf: None,
             question: false,
             executed_any: false,
+            tour: None,
+            preview: false,
         }
     }
 
@@ -130,6 +141,8 @@ impl Finished {
             voice_unavailable: false,
             wolf: None,
             question: false,
+            tour: result.tour,
+            preview: false,
         }
     }
 
@@ -154,6 +167,37 @@ pub(super) struct Worker {
     stopping: Arc<AtomicBool>,
     release_button: Arc<AtomicBool>,
     stopped_through: Arc<AtomicU64>,
+    started_early: Arc<StartedEarly>,
+}
+
+/// The app an early start opened for the spoken request with this id, so Stop on the
+/// tray's thread can call the launch off and say truly whether the app had opened.
+#[derive(Default)]
+struct StartedEarly(Mutex<Option<(u64, String, Arc<LaunchGate>)>>);
+
+impl StartedEarly {
+    fn set(&self, id: u64, app: &str, gate: Arc<LaunchGate>) {
+        if let Ok(mut started) = self.0.lock() {
+            *started = Some((id, app.to_owned(), gate));
+        }
+    }
+
+    fn clear(&self, id: u64) {
+        if let Ok(mut started) = self.0.lock() {
+            started.take_if(|(started, _, _)| *started == id);
+        }
+    }
+
+    /// Calls off the early launch of request `id`, or an earlier one. Returns the app
+    /// when its program had already started.
+    fn call_off(&self, id: u64) -> Option<String> {
+        let (_, app, gate) = self
+            .0
+            .lock()
+            .ok()?
+            .take_if(|(started, _, _)| *started <= id)?;
+        gate.call_off().then_some(app)
+    }
 }
 
 impl Worker {
@@ -163,18 +207,25 @@ impl Worker {
         let stopping = Arc::new(AtomicBool::new(false));
         let release_button = Arc::new(AtomicBool::new(false));
         let stopped_through = controls.stopped_through.clone();
+        let started_early = Arc::new(StartedEarly::default());
         let stop = stopping.clone();
         let release = release_button.clone();
         let stopped = stopped_through.clone();
+        let early = started_early.clone();
         thread::Builder::new()
             .name("howl-tray-voice".into())
-            .spawn(move || work(requests, sender, &stop, &release, &stopped, &controls))?;
+            .spawn(move || {
+                work(
+                    requests, sender, &stop, &release, &stopped, &early, &controls,
+                )
+            })?;
         Ok(Self {
             start,
             updates,
             stopping,
             release_button,
             stopped_through,
+            started_early,
         })
     }
 
@@ -187,6 +238,12 @@ impl Worker {
 
     pub fn release_button(&self) {
         self.release_button.store(true, Ordering::Relaxed);
+    }
+
+    /// Call off an app that the spoken request with this id, or an earlier one, started
+    /// opening early. Returns the app when it had already opened.
+    pub fn call_off_early(&self, id: u64) -> Option<String> {
+        self.started_early.call_off(id)
     }
 
     /// Stop the request with this id, and any earlier one, before its next action.
@@ -224,10 +281,12 @@ struct LivePresenter<'a> {
     show: &'a dyn Fn(Preview),
     stopped: &'a dyn Fn() -> bool,
     controls: &'a TaskControls,
+    /// Each action waits for the user's Go or Skip first.
+    preview: bool,
 }
 
 impl Presenter for LivePresenter<'_> {
-    fn about_to_act(&mut self, preview: &Preview) -> bool {
+    fn about_to_act(&mut self, preview: &Preview) -> Proceed {
         self.guarded().about_to_act(preview)
     }
 
@@ -261,6 +320,7 @@ impl LivePresenter<'_> {
             controls: self.controls,
             dwell: PREVIEW_DWELL,
             poll: STOP_POLL,
+            preview: self.preview.then_some(PREVIEW_LIMIT),
         }
     }
 }
@@ -341,6 +401,7 @@ fn work(
     stopping: &AtomicBool,
     release_button: &AtomicBool,
     stopped_through: &AtomicU64,
+    started_early: &StartedEarly,
     controls: &TaskControls,
 ) {
     let mut voice = IdleVoice::new(IDLE_UNLOAD);
@@ -381,6 +442,7 @@ fn work(
             show: &show,
             stopped: &stopped,
             controls,
+            preview: request.preview,
         };
         let mut ask = |question: &Question| {
             planner::ask_on_ui(&|ask| post(UpdateKind::Ask(ask)), &stopped, question)
@@ -392,9 +454,11 @@ fn work(
         };
         let status = |text: &str| post_skill(UpdateKind::Wolf(WolfState::Working, text.to_owned()));
         let finished = match request.job {
-            Job::Typed(text) => {
+            Job::Typed(typed) => {
+                let text = previewed(&typed, &mut presenter);
                 match skills::handle(
-                    &text,
+                    text,
+                    presenter.preview,
                     &mut journal,
                     &mut presenter,
                     &controls.log,
@@ -407,7 +471,7 @@ fn work(
                             journal.begin(Instant::now());
                             let (target, result, question) = tasks.run(
                                 &target,
-                                &text,
+                                text,
                                 false,
                                 request.pending.as_ref(),
                                 request.answer,
@@ -442,6 +506,7 @@ fn work(
             },
             Job::Replay(name) => skills::replay_by_name(
                 &name,
+                presenter.preview,
                 &mut journal,
                 &mut presenter,
                 &controls.log,
@@ -472,15 +537,18 @@ fn work(
                             HoldMode::Button => !release_button.load(Ordering::Relaxed),
                         }
                 };
-                // Only a new instruction may start early: words that answer a
-                // question wait for the final transcript, as does everything when
-                // no model can plan the instruction.
-                let mut early = (request.pending.is_none()
-                    && !request.answer
-                    && target.is_some()
-                    && planner::model_ready())
-                .then(|| EarlyStart::new(early::SETTLE));
-                let mut opened = None;
+                // Only a new instruction may start early: an answer to a question and
+                // anything in preview wait for the final words, as does everything
+                // when no model can plan the instruction.
+                let mut early = EarlyStart::for_request(
+                    early::Request {
+                        answers_a_question: request.pending.is_some() || request.answer,
+                        preview: request.preview,
+                    },
+                    early::SETTLE,
+                )
+                .filter(|_| target.is_some() && planner::model_ready());
+                let mut opened: Option<planner::EarlyOpen> = None;
                 let heard = listener.listen_while_held(
                     held,
                     || {
@@ -493,7 +561,9 @@ fn work(
                         if let Some(app) = early.hear(words, clock.now())
                             && !stopped()
                         {
-                            opened = Some(planner::open_early(app));
+                            let open = planner::open_early(app);
+                            started_early.set(id, open.app(), open.gate());
+                            opened = Some(open);
                         }
                     },
                     || {
@@ -501,55 +571,63 @@ fn work(
                     },
                 );
                 voice.listened(Instant::now());
-                let opened = match (&heard, early, opened) {
-                    (Ok(Some(text)), Some(early), Some(opened)) if !stopped() => {
-                        matches!(early.finish(text), Early::Kept(_)).then_some(opened)
-                    }
-                    _ => None,
-                };
                 match heard {
-                    _ if stopped() => Finished {
-                        outcome: Some(StepOutcome::Stopped),
-                        ..Finished::without_action(target, "Stopped. Nothing was run.")
-                    },
-                    Ok(Some(text)) => match skills::handle(
-                        &text,
-                        &mut journal,
-                        &mut presenter,
-                        &controls.log,
-                        &post_skill,
-                        &stopped,
-                    ) {
-                        Some(finished) => finished,
-                        None => match target {
-                            Some(target) => {
-                                journal.begin(Instant::now());
-                                if let Some(opened) = opened {
-                                    tasks.opened_early(opened);
+                    _ if stopped() => {
+                        let had_opened = opened.as_ref().and_then(planner::EarlyOpen::called_off);
+                        Finished {
+                            outcome: Some(StepOutcome::Stopped),
+                            executed_any: had_opened.is_some(),
+                            ..Finished::without_action(target, early::stopped(had_opened))
+                        }
+                    }
+                    Ok(Some(heard)) => {
+                        // The whole final words decide, preview phrasing included; an
+                        // early open they drop is called off as it goes out of scope.
+                        let kept = early
+                            .is_some_and(|early| matches!(early.finish(&heard), Early::Kept(_)))
+                            .then_some(opened)
+                            .flatten();
+                        let text = previewed(&heard, &mut presenter);
+                        match skills::handle(
+                            text,
+                            presenter.preview,
+                            &mut journal,
+                            &mut presenter,
+                            &controls.log,
+                            &post_skill,
+                            &stopped,
+                        ) {
+                            Some(finished) => finished,
+                            None => match target {
+                                Some(target) => {
+                                    journal.begin(Instant::now());
+                                    if let Some(kept) = kept {
+                                        tasks.opened_early(kept);
+                                    }
+                                    let (target, result, question) = tasks.run(
+                                        &target,
+                                        text,
+                                        true,
+                                        request.pending.as_ref(),
+                                        request.answer,
+                                        &mut Recorder::new(&mut presenter, &mut journal),
+                                        &mut ask,
+                                        &log,
+                                        &stopped,
+                                        &status,
+                                    );
+                                    if tasks.planned() {
+                                        journal.note_planned(Instant::now());
+                                    }
+                                    if let Some(note) = tasks.take_note() {
+                                        controls.log.record(Entry::note(&note));
+                                    }
+                                    Finished::from_task(target, result, question)
                                 }
-                                let (target, result, question) = tasks.run(
-                                    &target,
-                                    &text,
-                                    true,
-                                    request.pending.as_ref(),
-                                    request.answer,
-                                    &mut Recorder::new(&mut presenter, &mut journal),
-                                    &mut ask,
-                                    &log,
-                                    &stopped,
-                                    &status,
-                                );
-                                if tasks.planned() {
-                                    journal.note_planned(Instant::now());
-                                }
-                                if let Some(note) = tasks.take_note() {
-                                    controls.log.record(Entry::note(&note));
-                                }
-                                Finished::from_task(target, result, question)
-                            }
-                            None => Finished::without_action(None, NO_TARGET),
-                        },
-                    },
+                                None => Finished::without_action(None, NO_TARGET),
+                            },
+                        }
+                    }
                     Ok(None) => Finished::without_action(
                         target,
                         "No speech captured. Hold Ctrl+Alt+Space until you finish speaking.",
@@ -561,9 +639,26 @@ fn work(
                 }
             }
         };
-        if !post(UpdateKind::Finished(Box::new(finished))) {
+        let finished = Finished {
+            preview: presenter.preview,
+            ..finished
+        };
+        let posted = post(UpdateKind::Finished(Box::new(finished)));
+        started_early.clear(id);
+        if !posted {
             break;
         }
+    }
+}
+
+/// `text` without any preview phrasing it starts with, which puts `presenter` in preview.
+fn previewed<'t>(text: &'t str, presenter: &mut LivePresenter<'_>) -> &'t str {
+    match commands::preview::requested(text) {
+        Some(instruction) => {
+            presenter.preview = true;
+            instruction
+        }
+        None => text,
     }
 }
 
@@ -614,8 +709,9 @@ mod tests {
             show: &show,
             stopped: &never,
             controls: &controls,
+            preview: false,
         };
-        assert!(presenter.about_to_act(&preview));
+        assert_eq!(presenter.about_to_act(&preview), Proceed::Act);
         assert!(started.elapsed() >= PREVIEW_DWELL);
 
         let started = Instant::now();
@@ -624,7 +720,8 @@ mod tests {
             show: &show,
             stopped: &after_a_moment,
             controls: &controls,
+            preview: false,
         };
-        assert!(!presenter.about_to_act(&preview));
+        assert_eq!(presenter.about_to_act(&preview), Proceed::Stop);
     }
 }

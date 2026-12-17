@@ -1605,7 +1605,9 @@ mod tray_skills {
                 WindowInfo, WindowRef,
             },
         },
-        core::contract::{InstructionLoop, Operator, Planned, Resolved, Scope, Settings, Step},
+        core::contract::{
+            InstructionLoop, Operator, Planned, Proceed, Resolved, Scope, Settings, Step,
+        },
         overlay::contract::WolfState,
         safety::{
             FixedPolicy,
@@ -1615,14 +1617,15 @@ mod tray_skills {
             FileSkills, TaskStore,
             replay::{Confirmation, ReplayOutcome},
             session::{
-                FieldReading, Journal, REPLAY_TIMEOUT, ReplayDesktop, ReplayUi, SkillCommand,
-                delete, is_saved, list, parse_command, password_evidence, replay, save,
+                FieldReading, Journal, REPLAY_TIMEOUT, ReplayDesktop, ReplayEvent, ReplayUi,
+                SkillCommand, delete, is_saved, list, parse_command, password_evidence, preview,
+                replay, save,
             },
-            task::WindowView,
+            task::{TaskOperation, TaskStep, WindowMatch, WindowView},
         },
         uia::contract::{
-            ChangeKind, Element, ElementRef, Role, Snapshot, TreeQuality, UiEvent, UiEvents,
-            UiReader,
+            Bounds, ChangeKind, Element, ElementRef, Role, Snapshot, TreeQuality, UiEvent,
+            UiEvents, UiReader,
         },
         verification::EventVerifier,
     };
@@ -1841,6 +1844,12 @@ mod tray_skills {
         stop: Rc<Cell<bool>>,
         /// The person presses the stop key while a step question is open.
         stop_when_asked: bool,
+        /// What the person picks for each action shown, in order; then each one acts.
+        picks: VecDeque<Proceed>,
+        /// The steps a preview showed, with where it outlined them.
+        shown: Vec<(String, Option<Bounds>)>,
+        /// Whether each step a preview showed was recorded as on screen now.
+        found: Vec<bool>,
     }
 
     impl ReplayUi for Person {
@@ -1852,18 +1861,23 @@ mod tray_skills {
             self.progress.push(text.into());
         }
 
-        fn outline(&mut self, planned: &Planned<'_>) -> bool {
+        fn outline(&mut self, planned: &Planned<'_>) -> Proceed {
             self.outlined.push(planned.target.name.clone());
             if self.stop_at == Some(self.outlined.len()) {
                 self.stop.set(true);
-                return false;
+                return Proceed::Stop;
             }
-            true
+            self.picks.pop_front().unwrap_or(Proceed::Act)
         }
 
-        fn announce_action(&mut self, text: &str) -> bool {
+        fn announce_action(&mut self, text: &str) -> Proceed {
             self.outlined.push(text.into());
-            true
+            self.picks.pop_front().unwrap_or(Proceed::Act)
+        }
+
+        fn show_step(&mut self, text: &str, bounds: Option<Bounds>) -> bool {
+            self.shown.push((text.into(), bounds));
+            !self.stop.get()
         }
 
         fn ask(&mut self, request: &Confirmation) -> bool {
@@ -1872,6 +1886,12 @@ mod tray_skills {
                 self.stop.set(true);
             }
             self.answers.pop_front().unwrap_or(false)
+        }
+
+        fn record(&mut self, event: ReplayEvent<'_>) {
+            if let ReplayEvent::Shown { found, .. } = event {
+                self.found.push(found);
+            }
         }
     }
 
@@ -2022,6 +2042,167 @@ mod tray_skills {
             *desk.log.borrow(),
             ["SetValue(\"Monday notes\") Text editor"]
         );
+    }
+
+    #[test]
+    fn a_preview_shows_every_step_in_turn_marks_the_missing_one_and_runs_nothing() {
+        let mut desk = desk(&[]);
+        let store = saved_store(
+            "tray-preview",
+            &mut desk,
+            &[
+                ("Text editor", typed("Monday notes")),
+                ("Save", Operation::Invoke),
+            ],
+        );
+        let mut task = store.task("weekly note").unwrap().clone();
+        task.steps.push(TaskStep::Control {
+            anchor: howlpc::skills::contract::Anchor {
+                role: Role::Button,
+                name: "Publish".into(),
+            },
+            operation: TaskOperation::Invoke,
+            impact: Impact::Routine,
+        });
+        desk.log.borrow_mut().clear();
+
+        let mut person = Person::default();
+        let previewed = preview(&task, &mut desk, &mut person);
+        assert!(desk.log.borrow().is_empty(), "{:?}", desk.log.borrow());
+        let shown: Vec<&str> = person.shown.iter().map(|(text, _)| text.as_str()).collect();
+        assert_eq!(
+            shown,
+            [
+                "Step 1 of 3: type \"Monday notes\" into field \"Text editor\"",
+                "Step 2 of 3: press button \"Save\"",
+                "Step 3 of 3: press button \"Publish\" (not on screen now)",
+            ]
+        );
+        assert!(person.outlined.is_empty() && person.asked.is_empty());
+        assert!(!previewed.ended);
+        assert_eq!(
+            previewed.reply.message,
+            "Previewed \"weekly note\" (3 steps). Nothing was run. Not on screen now: step 3."
+        );
+    }
+
+    #[test]
+    fn a_preview_marks_a_wait_for_a_window_that_is_not_open_as_not_on_screen() {
+        let mut desk = desk(&[]);
+        let store = saved_store(
+            "tray-preview-wait",
+            &mut desk,
+            &[("Save", Operation::Invoke)],
+        );
+        let mut task = store.task("weekly note").unwrap().clone();
+        task.steps.push(TaskStep::WaitFor {
+            window: WindowMatch::process("notepad"),
+            timeout: TIMEOUT,
+        });
+        task.steps.push(TaskStep::WaitFor {
+            window: WindowMatch::process("absent"),
+            timeout: TIMEOUT,
+        });
+        desk.log.borrow_mut().clear();
+
+        let mut person = Person::default();
+        let previewed = preview(&task, &mut desk, &mut person);
+        let shown: Vec<&str> = person.shown.iter().map(|(text, _)| text.as_str()).collect();
+        assert_eq!(
+            shown,
+            [
+                "Step 1 of 3: press button \"Save\"",
+                "Step 2 of 3: wait for window notepad",
+                "Step 3 of 3: wait for window absent (not on screen now)",
+            ]
+        );
+        assert_eq!(person.found, [true, true, false], "the log marks it too");
+        assert!(desk.log.borrow().is_empty());
+        assert_eq!(
+            previewed.reply.message,
+            "Previewed \"weekly note\" (3 steps). Nothing was run. Not on screen now: step 3."
+        );
+    }
+
+    #[test]
+    fn a_stopped_preview_shows_no_more_steps_and_runs_nothing() {
+        let mut desk = desk(&[]);
+        let store = saved_store(
+            "tray-preview-stop",
+            &mut desk,
+            &[
+                ("Text editor", typed("Monday notes")),
+                ("Save", Operation::Invoke),
+            ],
+        );
+        let task = store.task("weekly note").unwrap().clone();
+        desk.log.borrow_mut().clear();
+        let mut person = Person::default();
+        person.stop.set(true);
+        let previewed = preview(&task, &mut desk, &mut person);
+        assert!(previewed.ended);
+        assert_eq!(previewed.reply.wolf, WolfState::Stopped);
+        assert!(person.shown.len() <= 1);
+        assert!(desk.log.borrow().is_empty());
+    }
+
+    #[test]
+    fn skip_in_a_replay_leaves_that_step_out_and_runs_the_rest() {
+        let mut desk = desk(&[]);
+        let store = saved_store(
+            "tray-skip",
+            &mut desk,
+            &[
+                ("Text editor", typed("Monday notes")),
+                ("Save", Operation::Invoke),
+            ],
+        );
+        let task = store.task("weekly note").unwrap().clone();
+        desk.log.borrow_mut().clear();
+        let mut person = Person {
+            picks: VecDeque::from([Proceed::Skip]),
+            ..Person::default()
+        };
+        let result = replay(&task, &mut desk, &mut person, &FixedPolicy, TIMEOUT);
+        assert_eq!(
+            result.outcome,
+            ReplayOutcome::Completed,
+            "{}",
+            result.reply.message
+        );
+        assert_eq!(
+            *desk.log.borrow(),
+            ["Invoke Save"],
+            "the skipped step never ran"
+        );
+        assert_eq!(person.outlined, ["Text editor", "Save"]);
+        assert_eq!(
+            result.reply.message,
+            "Replayed \"weekly note\" (2 steps, 1 skipped)."
+        );
+    }
+
+    #[test]
+    fn stop_on_a_replay_step_shown_in_preview_runs_nothing() {
+        let mut desk = desk(&[]);
+        let store = saved_store(
+            "tray-preview-replay-stop",
+            &mut desk,
+            &[
+                ("Text editor", typed("Monday notes")),
+                ("Save", Operation::Invoke),
+            ],
+        );
+        let task = store.task("weekly note").unwrap().clone();
+        desk.log.borrow_mut().clear();
+        let mut person = Person {
+            picks: VecDeque::from([Proceed::Stop]),
+            ..Person::default()
+        };
+        let result = replay(&task, &mut desk, &mut person, &FixedPolicy, TIMEOUT);
+        assert_ne!(result.outcome, ReplayOutcome::Completed);
+        assert!(desk.log.borrow().is_empty(), "{:?}", desk.log.borrow());
+        assert_eq!(person.outlined, ["Text editor"]);
     }
 
     #[test]
@@ -2364,13 +2545,17 @@ mod tray_skills {
 
         fn progress(&mut self, _text: &str) {}
 
-        fn outline(&mut self, _planned: &Planned<'_>) -> bool {
-            true
+        fn outline(&mut self, _planned: &Planned<'_>) -> Proceed {
+            Proceed::Act
         }
 
-        fn announce_action(&mut self, text: &str) -> bool {
+        fn announce_action(&mut self, text: &str) -> Proceed {
             self.previews.push((text.into(), self.log.borrow().clone()));
-            !self.refuse
+            (!self.refuse).into()
+        }
+
+        fn show_step(&mut self, _text: &str, _bounds: Option<Bounds>) -> bool {
+            true
         }
 
         fn ask(&mut self, _request: &Confirmation) -> bool {

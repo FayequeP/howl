@@ -2,18 +2,19 @@
 #[path = "voice_harness/windows.rs"]
 mod windows;
 
-use std::time::Duration;
+use std::{cell::RefCell, time::Duration};
 
 use howlpc::{
     actions::{
         FixtureExecutor,
         contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route},
+        desktop::{DesktopAction, DesktopError, DesktopExecutor, DesktopReport, FixtureDesktop},
     },
     commands::Grammar,
     core::contract::{Engine, StepOutcome},
     planner::{
         Clock,
-        early::{Early, EarlyStart},
+        early::{self, Early, EarlyStart},
     },
     safety::FixedPolicy,
     uia::{
@@ -55,6 +56,111 @@ struct Heard {
     speech_end: Duration,
 }
 
+/// A call the operator received: an app opened through the desktop, or an action on
+/// a control.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Call {
+    Desktop(DesktopAction),
+    Action(Action),
+}
+
+/// Everything that reaches the desktop or the controls goes through here, early opens
+/// and the final step alike, each noted with when it was received. `dispatch` runs
+/// inside each call, so a test can make it take time.
+struct Operator<'a> {
+    clock: &'a dyn Clock,
+    dispatch: &'a dyn Fn(),
+    calls: RefCell<Vec<(Duration, Call)>>,
+}
+
+impl<'a> Operator<'a> {
+    fn new(clock: &'a dyn Clock, dispatch: &'a dyn Fn()) -> Self {
+        Self {
+            clock,
+            dispatch,
+            calls: RefCell::default(),
+        }
+    }
+
+    fn receive(&self, call: Call) {
+        self.calls.borrow_mut().push((self.clock.now(), call));
+        (self.dispatch)();
+    }
+
+    /// When the operator received its first call at or after `from`.
+    fn first_call_from(&self, from: Duration) -> Option<Duration> {
+        let calls = self.calls.borrow();
+        calls.iter().map(|(at, _)| *at).find(|at| *at >= from)
+    }
+}
+
+/// Apps an early open may find: the everyday apps the recordings name.
+const APPS: &[(&str, &str)] = &[
+    ("notepad.exe", "Untitled - Notepad"),
+    ("excel.exe", "Book1 - Excel"),
+    ("winword.exe", "Document1 - Word"),
+];
+
+/// The desktop as the operator sees it: every call is recorded, then carried out on an
+/// in-memory desktop.
+struct OperatorDesktop<'a> {
+    operator: &'a Operator<'a>,
+    fixture: FixtureDesktop,
+}
+
+impl DesktopExecutor for OperatorDesktop<'_> {
+    fn is_simulated(&self) -> bool {
+        true
+    }
+
+    fn execute(&mut self, action: &DesktopAction) -> Result<DesktopReport, DesktopError> {
+        self.operator.receive(Call::Desktop(action.clone()));
+        self.fixture.execute(action)
+    }
+}
+
+/// Watches the words so far while push-to-talk is held, as the tray does, and opens a
+/// safe app through the operator once they settle, with the same call the tray makes.
+struct Listening<'a> {
+    clock: &'a dyn Clock,
+    words: String,
+    early: Option<EarlyStart>,
+    desktop: OperatorDesktop<'a>,
+}
+
+impl<'a> Listening<'a> {
+    fn new(operator: &'a Operator<'a>, settle: Duration, request: early::Request) -> Self {
+        let programs = APPS
+            .iter()
+            .map(|(program, title)| ((*program).to_owned(), (*title).to_owned()));
+        Self {
+            clock: operator.clock,
+            words: String::new(),
+            early: EarlyStart::for_request(request, settle),
+            desktop: OperatorDesktop {
+                operator,
+                fixture: FixtureDesktop::new(programs),
+            },
+        }
+    }
+
+    /// Polls the recognizer once. Returns whether the words changed.
+    fn poll(&mut self, voice: &mut impl VoiceInput) -> Result<bool, VoiceUnavailable> {
+        let partial = voice.poll_partial()?;
+        if let Some(words) = &partial {
+            self.words.clone_from(words);
+        }
+        if let Some(app) = self
+            .early
+            .as_mut()
+            .and_then(|early| early.hear(&self.words, self.clock.now()))
+        {
+            early::open(&mut self.desktop, &app, Duration::from_secs(5));
+        }
+        Ok(partial.is_some())
+    }
+}
+
 /// The final transcript of one recording, run as a task, with the clock readings
 /// that time it.
 struct Handled {
@@ -64,67 +170,36 @@ struct Handled {
     dispatched: Option<String>,
     early: Early,
     transcribed: Duration,
+    /// When the operator received the first call that counts: the early open when the
+    /// final words keep it, otherwise the final step's first call.
     first_action: Option<Duration>,
+    /// When the operator received the final step's first call, as it would without any
+    /// early start: the same recording's own baseline.
+    final_action: Option<Duration>,
     finished: Duration,
+    /// Every call the operator received, in order, with when.
+    calls: Vec<(Duration, Call)>,
 }
 
-/// Watches the words so far while push-to-talk is held, as the tray does, and
-/// dispatches an early open of a safe app once they settle.
-struct Listening<'a> {
-    clock: &'a dyn Clock,
-    words: String,
-    early: EarlyStart,
-    /// The app opened early and when it was dispatched.
-    opened: Option<(String, Duration)>,
-}
-
-impl<'a> Listening<'a> {
-    fn new(clock: &'a dyn Clock, settle: Duration) -> Self {
-        Self {
-            clock,
-            words: String::new(),
-            early: EarlyStart::new(settle),
-            opened: None,
-        }
-    }
-
-    /// Polls the recognizer once. Returns whether the words changed.
-    fn poll(
-        &mut self,
-        voice: &mut impl VoiceInput,
-        dispatch: &dyn Fn(),
-    ) -> Result<bool, VoiceUnavailable> {
-        let partial = voice.poll_partial()?;
-        if let Some(words) = &partial {
-            self.words.clone_from(words);
-        }
-        if let Some(app) = self.early.hear(&self.words, self.clock.now()) {
-            self.opened = Some((app, self.clock.now()));
-            dispatch();
-        }
-        Ok(partial.is_some())
-    }
-}
-
-/// Releases push-to-talk, runs the final transcript as a task and reads `clock`
-/// when the transcript is ready, when the first action is dispatched and when
-/// the task has finished or failed. An early open counts as the first action
-/// only when the final words keep it. `dispatch` runs inside each dispatch, so a
-/// test can make it take time.
+/// Releases push-to-talk, runs the final transcript as a task and reads the clock
+/// when the transcript is ready, when the operator receives the first call and when
+/// the task has finished or failed.
 fn handle(
     voice: &mut impl VoiceInput,
     listening: Listening,
     target: &str,
-    clock: &dyn Clock,
-    dispatch: &dyn Fn(),
+    operator: &Operator,
 ) -> Result<Handled, VoiceUnavailable> {
     let transcript = voice.release_and_transcribe()?.unwrap_or_default();
-    let transcribed = clock.now();
-    let early = listening.early.finish(&transcript);
-    let run = run_task(&transcript, target, clock, dispatch);
-    let first_action = match (&early, listening.opened) {
-        (Early::Kept(_), Some((_, at))) => Some(at),
-        _ => run.first_action,
+    let transcribed = operator.clock.now();
+    let early = listening
+        .early
+        .map_or(Early::None, |early| early.finish(&transcript));
+    let run = run_task(&transcript, target, operator);
+    let final_action = operator.first_call_from(transcribed);
+    let first_action = match early {
+        Early::Kept(_) => operator.first_call_from(Duration::ZERO),
+        _ => final_action,
     };
     Ok(Handled {
         transcript,
@@ -134,7 +209,9 @@ fn handle(
         early,
         transcribed,
         first_action,
-        finished: clock.now(),
+        final_action,
+        finished: operator.clock.now(),
+        calls: operator.calls.take(),
     })
 }
 
@@ -148,6 +225,8 @@ struct Speed {
     /// The rest are milliseconds from when speech started.
     speech_end_ms: u128,
     first_action_ms: Option<u128>,
+    /// The final step's first call, as without any early start.
+    final_action_ms: Option<u128>,
     finished_ms: u128,
 }
 
@@ -163,6 +242,7 @@ impl Speed {
                 .as_millis(),
             speech_end_ms: since_speech(heard.speech_end),
             first_action_ms: handled.first_action.map(since_speech),
+            final_action_ms: handled.final_action.map(since_speech),
             finished_ms: since_speech(handled.finished),
         }
     }
@@ -172,18 +252,20 @@ impl Speed {
     }
 }
 
-const SPEED_COLUMNS: [&str; 4] = [
+const SPEED_COLUMNS: [&str; 5] = [
     "speech start",
     "speech end",
     "first action",
+    "without early",
     "done or failed",
 ];
 
-fn speed_cells(speed: &Speed) -> [Option<u128>; 4] {
+fn speed_cells(speed: &Speed) -> [Option<u128>; 5] {
     [
         Some(speed.speech_start_ms),
         Some(speed.speech_end_ms),
         speed.first_action_ms,
+        speed.final_action_ms,
         Some(speed.finished_ms),
     ]
 }
@@ -249,7 +331,7 @@ fn speed_table(speeds: &[Speed]) -> String {
 
 fn speed_csv(speeds: &[Speed]) -> String {
     let mut csv = String::from(
-        "recording,outcome,speech_start_ms,speech_end_ms,first_action_ms,finished_ms\n",
+        "recording,outcome,speech_start_ms,speech_end_ms,first_action_ms,final_action_ms,finished_ms\n",
     );
     for speed in speeds {
         let id = if speed.recording.contains([',', '"', '\r', '\n']) {
@@ -269,15 +351,12 @@ struct TaskRun {
     success: bool,
     outcome: String,
     dispatched: Option<String>,
-    first_action: Option<Duration>,
 }
 
 struct RecordedExecutor<'a> {
     fixture: FixtureExecutor,
     action: Option<Action>,
-    clock: &'a dyn Clock,
-    first_action: Option<Duration>,
-    dispatch: &'a dyn Fn(),
+    operator: &'a Operator<'a>,
 }
 
 impl ActionExecutor for RecordedExecutor<'_> {
@@ -286,14 +365,13 @@ impl ActionExecutor for RecordedExecutor<'_> {
     }
 
     fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError> {
-        self.first_action.get_or_insert(self.clock.now());
         self.action = Some(action.clone());
-        (self.dispatch)();
+        self.operator.receive(Call::Action(action.clone()));
         self.fixture.execute(action, route)
     }
 }
 
-fn run_task(transcript: &str, target: &str, clock: &dyn Clock, dispatch: &dyn Fn()) -> TaskRun {
+fn run_task(transcript: &str, target: &str, operator: &Operator) -> TaskRun {
     let decoy = if target.eq_ignore_ascii_case("Cancel") {
         "Save"
     } else {
@@ -319,9 +397,7 @@ fn run_task(transcript: &str, target: &str, clock: &dyn Clock, dispatch: &dyn Fn
     let mut actions = RecordedExecutor {
         fixture: FixtureExecutor::new(snapshot.clone(), events.event_sink()),
         action: None,
-        clock,
-        first_action: None,
-        dispatch,
+        operator,
     };
     let outcome = Engine {
         reader: &mut FixtureUi::new(snapshot, []),
@@ -341,7 +417,6 @@ fn run_task(transcript: &str, target: &str, clock: &dyn Clock, dispatch: &dyn Fn
             && outcome == StepOutcome::Completed(Verification::Verified),
         outcome: format!("{outcome:?}"),
         dispatched: actions.action.map(|action| format!("{action:?}")),
-        first_action: actions.first_action,
     }
 }
 
@@ -395,13 +470,14 @@ mod speed_tests {
 
     /// Plays one scripted recording the way the live harness does: listen, lead
     /// in, speak (each partial after its delay in ms), trail off, release. Each
-    /// dispatch takes 15 ms and is noted with the time it started.
+    /// call the operator receives takes 15 ms.
     fn talk(
         id: &str,
         script: &[(u64, &'static str)],
         transcript: &'static str,
         target: &str,
-    ) -> (Speed, Handled, Vec<Duration>) {
+        request: early::Request,
+    ) -> (Speed, Handled) {
         let clock = FakeClock::default();
         clock.advance(ms(1_000));
         let mut voice = ScriptedVoice {
@@ -413,44 +489,56 @@ mod speed_tests {
             decode: ms(40),
             transcript,
         };
-        let dispatched = std::cell::RefCell::new(Vec::new());
-        let dispatch = || {
-            dispatched.borrow_mut().push(clock.now());
-            clock.advance(ms(15));
-        };
-        let mut listening = Listening::new(&clock, ms(300));
+        let dispatch = || clock.advance(ms(15));
+        let operator = Operator::new(&clock, &dispatch);
+        let mut listening = Listening::new(&operator, ms(300), request);
         voice.press_to_talk().unwrap();
         let start = clock.now();
         clock.advance(ms(180));
         let speech_start = clock.now();
         while !voice.partials.is_empty() {
-            listening.poll(&mut voice, &dispatch).unwrap();
+            listening.poll(&mut voice).unwrap();
         }
         let speech_end = clock.now();
         for _ in 0..18 {
             clock.advance(ms(10));
-            listening.poll(&mut voice, &dispatch).unwrap();
+            listening.poll(&mut voice).unwrap();
         }
-        let handled = handle(&mut voice, listening, target, &clock, &dispatch).unwrap();
+        let handled = handle(&mut voice, listening, target, &operator).unwrap();
         let heard = Heard {
             listening: start,
             speech_start,
             speech_end,
         };
-        let speed = Speed::new(id, heard, &handled);
-        (speed, handled, dispatched.into_inner())
+        (Speed::new(id, heard, &handled), handled)
     }
 
     fn time(id: &str, transcript: &'static str, target: &str) -> (Speed, Handled) {
         let script = [(250, "click"), (300, "click s"), (200, transcript)];
-        let (speed, handled, _) = talk(id, &script, transcript, target);
-        (speed, handled)
+        talk(id, &script, transcript, target, early::Request::default())
+    }
+
+    /// The calls the operator received before the final words were ready.
+    fn before_final(handled: &Handled) -> Vec<&Call> {
+        handled
+            .calls
+            .iter()
+            .filter(|(at, _)| *at < handled.transcribed)
+            .map(|(_, call)| call)
+            .collect()
+    }
+
+    fn opens(app: &str) -> Call {
+        Call::Desktop(DesktopAction::Open {
+            app: howlpc::actions::desktop::AppSpec::Name(app.into()),
+            timeout: Duration::from_secs(5),
+        })
     }
 
     #[test]
     fn times_each_outcome_from_speech_start_on_one_clock() {
         // Speech runs 750 ms, the post-speech window 180 ms and decoding 40 ms,
-        // so the transcript is ready 970 ms after speech starts; each dispatch
+        // so the transcript is ready 970 ms after speech starts; each call
         // takes 15 ms.
         let cases = [
             ("done", "click save", "Save", true, Some(970), 985),
@@ -467,6 +555,7 @@ mod speed_tests {
                     speech_start_ms: 180,
                     speech_end_ms: 750,
                     first_action_ms,
+                    final_action_ms: first_action_ms,
                     finished_ms,
                 },
                 "{id}"
@@ -487,51 +576,76 @@ mod speed_tests {
     }
 
     #[test]
-    fn a_settled_safe_open_is_the_first_action_before_the_final_words() {
+    fn a_settled_safe_open_reaches_the_operator_before_the_final_words() {
         // "open notepad" settles 300 ms after it is heard, at 850 ms. The early
         // open takes 15 ms, so speech ends at 1165 ms and the transcript is
-        // ready at 1385 ms.
+        // ready at 1385 ms, when the final step's call would otherwise be first.
         let script = [(250, "open"), (300, "open notepad"), (600, "open notepad")];
-        let (speed, handled, dispatched) = talk("notepad", &script, "open notepad", "Notepad");
+        let (speed, handled) = talk(
+            "notepad",
+            &script,
+            "open notepad",
+            "Notepad",
+            early::Request::default(),
+        );
         assert_eq!(handled.early, Early::Kept("notepad".into()));
         assert_eq!(speed.first_action_ms, Some(850));
+        assert_eq!(speed.final_action_ms, Some(1_385));
         assert_eq!(speed.speech_end_ms, 1_165);
         assert!(speed.done);
         assert_eq!(handled.transcribed, ms(1_000 + 180 + 1_385));
-        assert_eq!(dispatched.len(), 2, "the early open, then the final step");
-        assert!(dispatched[0] < handled.transcribed);
-        assert!(dispatched[1] >= handled.transcribed);
+        assert_eq!(before_final(&handled), [&opens("notepad")]);
+        assert_eq!(
+            handled.calls.len(),
+            2,
+            "the early open, then the final step"
+        );
+        assert!(matches!(handled.calls[1].1, Call::Action(_)));
     }
 
     #[test]
-    fn nothing_but_a_safe_open_is_dispatched_before_the_final_words() {
-        // Each stream settles for a whole second before release.
+    fn nothing_but_a_safe_open_reaches_the_operator_before_the_final_words() {
+        // Each stream settles for a whole second before release, so any step the
+        // early start allowed would have reached the operator.
+        let plain = early::Request::default();
+        let answer = early::Request {
+            answers_a_question: true,
+            ..plain
+        };
+        let preview = early::Request {
+            preview: true,
+            ..plain
+        };
         let cases = [
-            ("type", "type hello", None),
-            ("click", "click save", None),
-            ("send", "click send", None),
-            ("delete", "delete the file", None),
-            ("install", "install notepad", None),
-            ("terminal", "open the terminal", None),
-            ("answer", "yes", None),
-            ("pay", "pay the invoice", None),
+            ("type", "type hello", plain, None),
+            ("click", "click save", plain, None),
+            ("send", "click send", plain, None),
+            ("delete", "delete the file", plain, None),
+            ("install", "install notepad", plain, None),
+            ("terminal", "open the terminal", plain, None),
+            ("answer-word", "yes", plain, None),
+            ("pay", "pay the invoice", plain, None),
             (
                 "open-then-type",
                 "open notepad and type hello",
+                plain,
                 Some("notepad"),
             ),
-            ("type-then-open", "type hello and open notepad", None),
+            ("type-then-open", "type hello and open notepad", plain, None),
+            ("answering", "open word", answer, None),
+            ("previewing", "open word", preview, None),
         ];
-        for (id, words, early) in cases {
+        for (id, words, request, early) in cases {
             let script = [(250, words), (1_000, words)];
-            let (_, handled, dispatched) = talk(id, &script, "click save", "Save");
-            let before: Vec<_> = dispatched
-                .iter()
-                .filter(|&&at| at < handled.transcribed)
-                .collect();
-            assert_eq!(before.len(), usize::from(early.is_some()), "{id}");
-            let expected = early.map_or(Early::None, |app| Early::Dropped(app.into()));
-            assert_eq!(handled.early, expected, "{id}");
+            let (_, handled) = talk(id, &script, "click save", "Save", request);
+            let expected: Vec<Call> = early.into_iter().map(opens).collect();
+            assert_eq!(
+                before_final(&handled),
+                expected.iter().collect::<Vec<_>>(),
+                "{id}"
+            );
+            let kept = early.map_or(Early::None, |app| Early::Dropped(app.into()));
+            assert_eq!(handled.early, kept, "{id}");
         }
     }
 
@@ -542,10 +656,16 @@ mod speed_tests {
             (350, "open excel"),
             (300, "open excel no word"),
         ];
-        let (speed, handled, dispatched) = talk("correction", &script, "open word", "Word");
+        let (speed, handled) = talk(
+            "correction",
+            &script,
+            "open word",
+            "Word",
+            early::Request::default(),
+        );
         assert_eq!(handled.early, Early::Dropped("excel".into()));
-        assert_eq!(dispatched.len(), 2);
-        assert!(dispatched[0] < handled.transcribed);
+        assert_eq!(before_final(&handled), [&opens("excel")]);
+        assert_eq!(handled.calls.len(), 2);
         // Speech ends at 915 ms (the early open took 15), so the final step
         // starts with the transcript at 1135 ms.
         assert_eq!(
@@ -553,17 +673,19 @@ mod speed_tests {
             Some(1_135),
             "the final step, not the early open"
         );
+        assert_eq!(speed.final_action_ms, speed.first_action_ms);
         assert!(speed.done, "the corrected words ran");
         assert!(handled.dispatched.is_some());
     }
 
-    fn speed(id: &str, done: bool, times: [u128; 3], first_action_ms: Option<u128>) -> Speed {
+    fn speed(id: &str, done: bool, times: [u128; 3], actions: [Option<u128>; 2]) -> Speed {
         Speed {
             recording: id.into(),
             done,
             speech_start_ms: times[0],
             speech_end_ms: times[1],
-            first_action_ms,
+            first_action_ms: actions[0],
+            final_action_ms: actions[1],
             finished_ms: times[2],
         }
     }
@@ -580,36 +702,36 @@ mod speed_tests {
     #[test]
     fn table_prints_every_column_and_its_median() {
         let speeds = [
-            speed("tts-save", true, [190, 800, 1_010], Some(990)),
-            speed("us-terminal", false, [200, 1_400, 1_620], None),
+            speed("tts-save", true, [190, 800, 1_010], [Some(850), Some(990)]),
+            speed("us-terminal", false, [200, 1_400, 1_620], [None, None]),
         ];
         assert_eq!(
             speed_table(&speeds),
             "Times in ms: speech start after listening began, the rest after speech start.\n\
-             recording    outcome  speech start  speech end  first action  done or failed\n\
-             tts-save     done              190         800           990            1010\n\
-             us-terminal  failed            200        1400             -            1620\n\
-             median                         195        1100           990            1315\n"
+             recording    outcome  speech start  speech end  first action  without early  done or failed\n\
+             tts-save     done              190         800           850            990            1010\n\
+             us-terminal  failed            200        1400             -              -            1620\n\
+             median                         195        1100           850            990            1315\n"
         );
         let empty = speed_table(&[]);
         let last = empty.lines().last().unwrap();
         assert_eq!(
             last.split_whitespace().collect::<Vec<_>>(),
-            ["median", "-", "-", "-", "-"]
+            ["median", "-", "-", "-", "-", "-"]
         );
     }
 
     #[test]
     fn csv_holds_only_ids_outcomes_and_times() {
         let speeds = [
-            speed("tts-save", true, [190, 800, 1_010], Some(990)),
-            speed("odd, \"id\"", false, [200, 1_400, 1_620], None),
+            speed("tts-save", true, [190, 800, 1_010], [Some(850), Some(990)]),
+            speed("odd, \"id\"", false, [200, 1_400, 1_620], [None, None]),
         ];
         assert_eq!(
             speed_csv(&speeds),
-            "recording,outcome,speech_start_ms,speech_end_ms,first_action_ms,finished_ms\n\
-             tts-save,done,190,800,990,1010\n\
-             \"odd, \"\"id\"\"\",failed,200,1400,,1620\n"
+            "recording,outcome,speech_start_ms,speech_end_ms,first_action_ms,final_action_ms,finished_ms\n\
+             tts-save,done,190,800,850,990,1010\n\
+             \"odd, \"\"id\"\"\",failed,200,1400,,,1620\n"
         );
         let (timed, handled) = time("tts-save", "click save", "Save");
         let csv = speed_csv(&[timed]);
@@ -620,12 +742,13 @@ mod speed_tests {
     #[test]
     fn task_requires_the_intended_action_even_when_the_decoy_was_verified() {
         let clock = FakeClock::default();
-        assert!(run_task("click save", "Save", &clock, &|| {}).success);
-        let run = run_task("click cancel", "Save", &clock, &|| {});
+        let operator = Operator::new(&clock, &|| {});
+        assert!(run_task("click save", "Save", &operator).success);
+        let run = run_task("click cancel", "Save", &operator);
         assert!(!run.success);
         assert_eq!(run.outcome, "Completed(Verified)");
         assert!(run.dispatched.is_some());
-        assert!(!run_task("", "Save", &clock, &|| {}).success);
+        assert!(!run_task("", "Save", &operator).success);
     }
 }
 

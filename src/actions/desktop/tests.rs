@@ -747,3 +747,20 @@ fn a_failed_scan_is_no_evidence_of_a_window_appearing_or_closing() {
         "closure of one window is read from the window itself, not the scan"
     );
 }
+
+#[test]
+fn a_launch_gate_starts_once_or_is_called_off_once() {
+    let gate = LaunchGate::default();
+    assert!(gate.start(), "an open gate lets the program start");
+    assert!(!gate.start(), "a launch starts once");
+    assert!(
+        gate.call_off(),
+        "calling off after the start says it had started"
+    );
+    assert!(gate.call_off(), "and keeps saying so");
+
+    let gate = LaunchGate::default();
+    assert!(!gate.call_off(), "nothing had started");
+    assert!(!gate.start(), "a called-off launch never starts");
+    assert!(!gate.call_off());
+}

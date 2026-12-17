@@ -6,9 +6,9 @@ use howlpc::{
         contract::{Action, ActionExecutor, Operation, Route},
         desktop::{
             AppSpec, Attribution, Chord, DesktopAction, DesktopError, DesktopExecutor,
-            DesktopReport, OpenReport, PressReport, SwitchReport, TitleMatch, WaitCondition,
-            WaitReport, WindowChange, WindowInfo, WindowQuery, WindowRef, WindowSelector,
-            process_stem,
+            DesktopReport, LaunchGate, OpenReport, PressReport, SwitchReport, TitleMatch,
+            WaitCondition, WaitReport, WindowChange, WindowInfo, WindowQuery, WindowRef,
+            WindowSelector, process_stem,
         },
         gesture::{
             Click, Effect, Gesture, GestureError, GestureOperator, GestureReport, GestureStop,
@@ -26,6 +26,7 @@ use std::{
     env, fs, io,
     path::PathBuf,
     process::{Child, Command},
+    sync::Arc,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -255,6 +256,37 @@ fn open_returns_notepads_new_window_and_alt_f4_closes_it() {
         press(&mut desktop, window.window, "Enter").map(|_| ()),
         Err(DesktopError::StaleWindow),
         "keys are never sent through a closed window's handle"
+    );
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn a_launch_called_off_before_it_starts_opens_no_window() {
+    let gate = Arc::new(LaunchGate::default());
+    let mut desktop = NativeDesktop::gated(Arc::clone(&gate));
+    let notepads = |desktop: &NativeDesktop| {
+        let windows = desktop.windows().expect("windows are listed");
+        windows
+            .iter()
+            .filter(|window| process_stem(&window.process) == "notepad")
+            .map(|window| window.window)
+            .collect::<Vec<_>>()
+    };
+    let before = notepads(&desktop);
+    assert!(!gate.call_off(), "nothing had started");
+    let result = run(
+        &mut desktop,
+        DesktopAction::Open {
+            app: AppSpec::Path(notepad_path()),
+            timeout: STARTUP,
+        },
+    );
+    assert!(matches!(result, Err(DesktopError::CalledOff)), "{result:?}");
+    thread::sleep(Duration::from_secs(2));
+    let after = notepads(&desktop);
+    assert!(
+        after.iter().all(|window| before.contains(window)),
+        "no Notepad window appeared: {before:?} then {after:?}"
     );
 }
 
@@ -596,14 +628,22 @@ $source.Location = New-Object Drawing.Point(20, 180)
 $source.Size = New-Object Drawing.Size(160, 60)
 $source.BackColor = [Drawing.Color]::LightBlue
 $source.Add_MouseDown({ [void]$source.DoDragDrop('howl', 'Copy') })
-$target = New-Object Windows.Forms.Label
-$target.Text = 'Drop target'
+$target = New-Object Windows.Forms.ListBox
+$target.AccessibleName = 'Drop target'
 $target.Location = New-Object Drawing.Point(300, 180)
 $target.Size = New-Object Drawing.Size(160, 60)
-$target.BackColor = [Drawing.Color]::LightGreen
 $target.AllowDrop = $true
 $target.Add_DragEnter({ param($sender, $e) $e.Effect = 'Copy' })
-$target.Add_DragDrop({ $form.Text = 'Howl dropped' })
+$target.Add_DragDrop({ [void]$target.Items.Add('Drag source'); $form.Text = 'Howl dropped' })
+$tick = New-Object Windows.Forms.Label
+$tick.Text = 'Tick 0'
+$tick.Location = New-Object Drawing.Point(300, 260)
+$tick.Size = New-Object Drawing.Size(160, 20)
+$ticks = 0
+$timer = New-Object Windows.Forms.Timer
+$timer.Interval = 100
+$timer.Add_Tick({ $script:ticks++; $tick.Text = "Tick $script:ticks" })
+$timer.Start()
 $colors = New-Object Windows.Forms.ListBox
 $colors.AccessibleName = 'Colors'
 [void]$colors.Items.AddRange(@('Red', 'Green', 'Blue'))
@@ -615,9 +655,28 @@ $secret.UseSystemPasswordChar = $true
 $secret.AccessibleName = 'Secret'
 $secret.Location = New-Object Drawing.Point(20, 260)
 $secret.Width = 200
-$form.Controls.AddRange(@($size, $double, $notes, $source, $target, $colors, $secret))
+$form.Controls.AddRange(@($size, $double, $notes, $source, $target, $colors, $tick, $secret))
 $form.Add_Shown({ $form.Activate() })
 [Windows.Forms.Application]::Run($form)
+"#;
+
+/// A WPF window with one slider, which UI Automation exposes with RangeValue.
+const SLIDER_FIXTURE: &str = r#"
+Add-Type -AssemblyName PresentationFramework
+$window = New-Object Windows.Window
+$window.Title = 'Howl slider fixture'
+$window.Width = 360
+$window.Height = 160
+$window.Topmost = $true
+$window.WindowStartupLocation = 'CenterScreen'
+$level = New-Object Windows.Controls.Slider
+$level.Minimum = 0
+$level.Maximum = 10
+$level.Margin = '20'
+[Windows.Automation.AutomationProperties]::SetName($level, 'Level')
+$level.Add_ValueChanged({ $window.Title = 'Howl level ' + $level.Value })
+$window.Content = $level
+[void]$window.ShowDialog()
 "#;
 
 struct GestureFixture {
@@ -628,17 +687,16 @@ struct GestureFixture {
 
 impl GestureFixture {
     fn launch() -> Self {
+        Self::launch_script(GESTURE_FIXTURE, "Drop target")
+    }
+
+    /// Start `script` in PowerShell and wait until its window lists `ready`.
+    fn launch_script(script: &str, ready: &str) -> Self {
         let process = Launched(
             Command::new("powershell.exe")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-STA",
-                    "-Command",
-                    GESTURE_FIXTURE,
-                ])
+                .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
                 .spawn()
-                .expect("launch the Windows Forms gesture fixture"),
+                .expect("launch the gesture fixture"),
         );
         let pid = process.0.id();
         let (reader, _events, executor) = until("the gesture fixture window", || {
@@ -655,7 +713,7 @@ impl GestureFixture {
                 .snapshot()
                 .elements
                 .iter()
-                .any(|element| element.name == "Drop target")
+                .any(|element| element.name == ready)
                 .then_some(())
         });
         fixture
@@ -889,6 +947,65 @@ fn double_click_and_drag_take_effect_and_hold_nothing() {
     assert_eq!(result.unwrap().verification(), Verification::Verified);
     assert!(!windows_with_title("Howl dropped").is_empty());
     assert!(left_button_up());
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn a_drop_nothing_takes_fails_while_the_window_keeps_changing() {
+    let mut fixture = GestureFixture::launch();
+    let (result, _) = fixture.run(
+        |s| Gesture::Drag {
+            from: named(s, "Drag source"),
+            to: named(s, "Double target"),
+        },
+        true,
+        &|| false,
+    );
+    assert_eq!(
+        result,
+        Err(GestureStop::Failed(GestureError::NothingMoved)),
+        "a ticking label is no proof of a drop"
+    );
+    assert!(windows_with_title("Howl dropped").is_empty());
+    assert!(left_button_up());
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn a_slider_drag_sets_its_value_through_range_value_without_the_pointer() {
+    let mut fixture = GestureFixture::launch_script(SLIDER_FIXTURE, "Level");
+    let (result, asked) = fixture.run(
+        |s| Gesture::Slide {
+            target: named(s, "Level"),
+            to: "7".into(),
+            onto: None,
+        },
+        false,
+        &|| false,
+    );
+    let report = result.unwrap();
+    assert_eq!(report.method, Method::RangeValue);
+    assert_eq!(report.verification(), Verification::Verified);
+    assert!(
+        asked.is_empty(),
+        "a slider is not moved anywhere: {asked:?}"
+    );
+    assert!(!windows_with_title("Howl level 7").is_empty());
+
+    let (result, _) = fixture.run(
+        |s| Gesture::Slide {
+            target: named(s, "Level"),
+            to: "11".into(),
+            onto: None,
+        },
+        false,
+        &|| false,
+    );
+    assert_eq!(
+        result,
+        Err(GestureStop::Failed(GestureError::Unavailable)),
+        "a value past the end is refused, not clamped"
+    );
 }
 
 #[test]

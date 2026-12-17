@@ -241,11 +241,66 @@ fn a_drag_asks_for_the_gravest_end_and_blocks_on_either() {
             from: report,
             to: archive,
         },
-        false,
+        true,
     );
     assert_eq!(run.result.unwrap().verification(), Verification::Verified);
-    assert!(run.asked.is_empty());
+    assert_eq!(run.asked, [(Impact::Move, "move 'Report.txt'".into())]);
     assert_eq!(executor.log, [FixtureStep::Dragged(report, archive)]);
+}
+
+#[test]
+fn a_drag_asks_once_as_a_move_unless_an_end_asks_as_something_graver() {
+    let window = snapshot(&[
+        ("Report.txt", Role::Other),
+        ("Archive", Role::Other),
+        ("Recycle Bin", Role::Other),
+    ]);
+    let report = find(&window, "Report.txt");
+    let drag = |to| Gesture::Drag {
+        from: report,
+        to: find(&window, to),
+    };
+    let mut executor = FixtureGestures::new(window.clone(), Vec::new());
+
+    let run = run_with(&mut executor, &window, &drag("Archive"), false);
+    assert_eq!(run.result, Err(GestureStop::Declined(Impact::Move)));
+    assert_eq!(run.asked, [(Impact::Move, "move 'Report.txt'".into())]);
+
+    let run = run_with(&mut executor, &window, &drag("Recycle Bin"), false);
+    assert_eq!(run.result, Err(GestureStop::Declined(Impact::Delete)));
+    assert_eq!(
+        run.asked,
+        [(Impact::Delete, "drop onto 'Recycle Bin'".into())]
+    );
+
+    let run = run_with(&mut executor, &window, &drag("Recycle Bin"), true);
+    assert!(run.result.is_ok());
+    assert_eq!(
+        run.asked.len(),
+        1,
+        "one question for a delete: {:?}",
+        run.asked
+    );
+    assert!(executor.log.len() == 1, "nothing ran before a yes");
+}
+
+#[test]
+fn a_drop_onto_a_bin_asks_as_a_delete_whatever_else_its_name_says() {
+    for (bin, other) in [
+        ("Send to Recycle Bin", Impact::Send),
+        ("Trash - install and updates", Impact::Install),
+    ] {
+        let window = snapshot(&[("Report.txt", Role::Other), (bin, Role::Other)]);
+        let mut executor = FixtureGestures::new(window.clone(), Vec::new());
+        let gesture = Gesture::Drag {
+            from: find(&window, "Report.txt"),
+            to: find(&window, bin),
+        };
+        let run = run_with(&mut executor, &window, &gesture, true);
+        let impacts: Vec<Impact> = run.asked.iter().map(|(impact, _)| *impact).collect();
+        assert_eq!(impacts, [other, Impact::Delete], "{bin}: {:?}", run.asked);
+        assert!(run.result.is_ok());
+    }
 }
 
 fn file_menu(window: &Snapshot, items: &[&str]) -> (MenuSource, FixtureGestures) {
@@ -454,7 +509,10 @@ fn each_control_is_outlined_before_it_is_acted_on_and_a_stop_acts_on_nothing() {
 
     let notes = find(&window, "Notes");
     let archive = find(&window, "Archive");
-    let mut asker = Asker::default();
+    let mut asker = Asker {
+        approve: true,
+        ..Asker::default()
+    };
     let drag = Gesture::Drag {
         from: notes,
         to: archive,
@@ -903,6 +961,7 @@ fn a_pause_cancels_a_drag_in_progress() {
     let mut executor = FixtureGestures::new(window.clone(), Vec::new());
     let mut asker = Asker {
         paused: true,
+        approve: true,
         ..Asker::default()
     };
     let result = run_as(
@@ -1134,4 +1193,188 @@ fn a_left_or_double_click_on_paste_is_refused_while_the_focus_is_or_may_be_a_pas
         assert!(run.result.is_ok(), "{click:?}");
         assert!(executor.password_reads.is_empty());
     }
+}
+
+#[test]
+fn a_dragged_item_left_its_place_only_when_it_is_gone_or_moved_onto_the_target() {
+    let (source, outside) = (2, 9);
+    let before = [1, 2, 3, 4];
+    assert!(
+        left_its_place(&before, &[1, 3, 4], &source, &outside),
+        "moved out"
+    );
+    assert!(
+        left_its_place(&before, &[2, 1, 3, 4], &source, &1),
+        "moved first, onto 1"
+    );
+    assert!(
+        left_its_place(&before, &[1, 3, 2, 4], &source, &3),
+        "moved down, onto 3"
+    );
+
+    assert!(
+        !left_its_place(&before, &before, &source, &3),
+        "nothing moved"
+    );
+    assert!(
+        !left_its_place(&before, &[9, 1, 2, 3, 4], &source, &3),
+        "an unrelated item appeared before it"
+    );
+    assert!(
+        !left_its_place(&before, &[2, 3, 4], &source, &3),
+        "the item before it went away"
+    );
+    assert!(
+        !left_its_place(&before, &[1, 2, 4, 3], &source, &outside),
+        "two other items swapped"
+    );
+    assert!(
+        !left_its_place(&[1, 3], &[1, 3], &source, &3),
+        "an item never listed cannot be shown to move"
+    );
+}
+
+#[test]
+fn a_dragged_item_that_kept_its_place_while_others_swapped_across_it_did_not_move() {
+    let (source, outside) = (2, 9);
+    assert!(
+        !left_its_place(&[1, 2, 4, 3], &[4, 2, 1, 3], &source, &outside),
+        "two other items swapped across it"
+    );
+    let before = [3, 1, 2, 5, 4];
+    for now in [
+        [1, 5, 2, 4, 3],
+        [5, 4, 2, 3, 1],
+        [4, 3, 2, 1, 5],
+        [3, 1, 2, 5, 4],
+    ] {
+        assert!(
+            !left_its_place(&before, &now, &source, &outside),
+            "a live list re-sorted around it: {now:?}"
+        );
+    }
+    assert!(
+        !left_its_place(&before, &[1, 5, 4, 2, 3], &source, &4),
+        "a move while the others re-sorted cannot be told from the re-sort"
+    );
+}
+
+#[test]
+fn a_drop_counts_only_when_every_other_item_kept_its_order() {
+    let source = 2;
+    assert!(
+        !left_its_place(&[1, 2, 3, 4], &[1, 4, 2, 3], &source, &4),
+        "only the target moved"
+    );
+    assert!(
+        !left_its_place(&[1, 2, 3, 4, 5], &[1, 3, 2, 5, 4], &source, &3),
+        "it crossed the target while two other items swapped"
+    );
+
+    assert!(
+        left_its_place(&[1, 2, 3, 4], &[1, 3, 4, 2], &source, &4),
+        "a real drop onto 4"
+    );
+    assert!(
+        left_its_place(&[1, 2, 3, 4], &[9, 1, 3, 4, 2], &source, &4),
+        "a real drop onto 4 while an unrelated item appeared"
+    );
+    assert!(
+        left_its_place(&[1, 2, 3, 4], &[1, 3, 2, 4], &source, &3),
+        "a real drop that looks exactly like the target moving stays accepted"
+    );
+}
+
+#[test]
+fn another_item_crossing_a_dragged_item_that_stayed_put_is_no_drop() {
+    let (source, outside) = (2, 9);
+    for (before, now) in [([1, 2, 3, 4], [2, 1, 3, 4]), ([1, 2, 3, 4], [1, 4, 2, 3])] {
+        assert!(
+            !left_its_place(&before, &now, &source, &outside),
+            "{before:?} -> {now:?} onto a target outside the list"
+        );
+    }
+    assert!(
+        !left_its_place(&[3, 1, 2, 5, 4], &[5, 4, 3, 2, 1], &source, &outside),
+        "a re-sort that crossed it, onto a target outside the list"
+    );
+    assert!(
+        !left_its_place(&[1, 2, 3, 4], &[1, 2, 4, 3], &source, &4),
+        "the target came next to it; the dragged item did not move"
+    );
+
+    assert!(
+        left_its_place(&[1, 2, 3, 4], &[1, 3, 4, 2], &source, &4),
+        "a real reorder onto 4"
+    );
+    assert!(
+        left_its_place(&[1, 2, 3, 4, 5], &[1, 3, 4, 2, 5], &source, &4),
+        "a real reorder to just before 4"
+    );
+}
+
+#[test]
+fn a_slide_sets_the_value_without_a_move_question_and_fails_when_it_does_not_read_back() {
+    let window = snapshot(&[("Volume", Role::Other), ("Delete level", Role::Other)]);
+    let volume = find(&window, "Volume");
+    let slide = |target, to: &str| Gesture::Slide {
+        target,
+        to: to.into(),
+        onto: None,
+    };
+    let mut executor = FixtureGestures::new(window.clone(), Vec::new());
+
+    let run = run_with(&mut executor, &window, &slide(volume, "40"), false);
+    assert_eq!(run.result.unwrap().verification(), Verification::Verified);
+    assert!(run.asked.is_empty());
+    assert_eq!(executor.log, [FixtureStep::Slid(volume, "40".into())]);
+
+    let run = run_with(
+        &mut executor,
+        &window,
+        &slide(find(&window, "Delete level"), "1"),
+        false,
+    );
+    assert_eq!(run.result, Err(GestureStop::Declined(Impact::Delete)));
+
+    executor.effective = false;
+    let run = run_with(&mut executor, &window, &slide(volume, "60"), false);
+    assert_eq!(
+        run.result,
+        Err(GestureStop::Failed(GestureError::NothingMoved))
+    );
+}
+
+#[test]
+fn a_number_that_names_a_control_is_a_drop_only_when_the_source_is_no_slider() {
+    let window = snapshot(&[
+        ("Volume", Role::Other),
+        ("Report.txt", Role::Other),
+        ("40", Role::Other),
+    ]);
+    let (volume, report, forty) = (
+        find(&window, "Volume"),
+        find(&window, "Report.txt"),
+        find(&window, "40"),
+    );
+    let mut executor = FixtureGestures::new(window.clone(), Vec::new());
+    executor.without_range = vec![report];
+    let slide = |target| Gesture::Slide {
+        target,
+        to: "40".into(),
+        onto: Some(forty),
+    };
+
+    let run = run_with(&mut executor, &window, &slide(volume), false);
+    assert!(run.result.is_ok(), "{:?}", run.result);
+    assert!(run.asked.is_empty());
+    assert_eq!(executor.log, [FixtureStep::Slid(volume, "40".into())]);
+
+    let run = run_with(&mut executor, &window, &slide(report), true);
+    assert!(run.result.is_ok(), "{:?}", run.result);
+    assert_eq!(run.asked, [(Impact::Move, "move 'Report.txt'".into())]);
+    assert_eq!(
+        executor.log.last(),
+        Some(&FixtureStep::Dragged(report, forty))
+    );
 }

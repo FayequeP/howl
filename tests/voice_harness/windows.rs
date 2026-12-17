@@ -29,7 +29,9 @@ use windows::{
     core::PCWSTR,
 };
 
-use super::{Heard, Listening, Speed, handle, speed_csv, speed_table, word_errors, words};
+use super::{
+    Heard, Listening, Operator, Speed, handle, speed_csv, speed_table, word_errors, words,
+};
 
 const PAD: Duration = Duration::from_millis(180);
 const POLL: Duration = Duration::from_millis(10);
@@ -320,9 +322,10 @@ fn measure(
         return Err("missing reference transcript".into());
     }
     let wav = root.join(&case.wav).canonicalize()?;
-    let mut early = Listening::new(clock, early::SETTLE);
+    let operator = Operator::new(clock, &|| {});
+    let mut early = Listening::new(&operator, early::SETTLE, early::Request::default());
     let (listening, played, released, partials) = capture(voice, &wav, &mut early)?;
-    let handled = handle(voice, early, &case.target, clock, &|| {})?;
+    let handled = handle(voice, early, &case.target, &operator)?;
     let heard = Heard {
         listening: clock.at(listening),
         speech_start: clock.at(played.0),
@@ -370,7 +373,7 @@ fn capture(
 ) -> TestResult<(Instant, (Instant, Instant), Instant, Partials)> {
     let mut partials = Vec::new();
     let mut poll = |voice: &mut PushToTalk<Microphone, Vosk>| -> TestResult<()> {
-        if early.poll(voice, &|| {})? {
+        if early.poll(voice)? {
             partials.push((Instant::now(), early.words.clone()));
         }
         Ok(())

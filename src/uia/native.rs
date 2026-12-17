@@ -2,7 +2,7 @@ use super::contract::{
     Bounds, ChangeKind, Element, ElementRef, Role, Snapshot, TreeQuality, UiEvent, UiEvents,
     UiReader,
 };
-use crate::actions::NativeExecutor;
+use crate::actions::{NativeExecutor, gesture::left_its_place};
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -26,7 +26,10 @@ use windows::{
                 CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
                 CoUninitialize, SAFEARRAY,
             },
-            Ole::{SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound},
+            Ole::{
+                SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetLBound,
+                SafeArrayGetUBound,
+            },
             Variant::{VARIANT, VT_ARRAY, VT_BOOL, VT_BSTR, VT_I4, VariantClear},
         },
         UI::{
@@ -898,6 +901,88 @@ impl Observation {
     }
 }
 
+/// Where a dragged item was before the drop: its container's items by runtime id, and
+/// how many controls named like it the drop target held.
+pub(crate) struct Place {
+    container: IUIAutomationElement,
+    item: RuntimeId,
+    target: RuntimeId,
+    items: Vec<RuntimeId>,
+    destination: IUIAutomationElement,
+    name: windows::core::BSTR,
+    copies: Option<i32>,
+}
+
+impl Session {
+    /// Read where `item` is before it is dragged onto `destination`. `None` when its
+    /// container or its items cannot be read, so the drop cannot be shown to work.
+    pub(crate) fn place_of(
+        &self,
+        item: &IUIAutomationElement,
+        destination: &IUIAutomationElement,
+    ) -> Option<Place> {
+        let walker = unsafe { self.automation.ControlViewWalker() }.ok()?;
+        let container = unsafe { walker.GetParentElement(item) }.ok()?;
+        let items = self.item_ids(&container)?;
+        let name = unsafe { item.CurrentName() }.ok()?;
+        Some(Place {
+            item: current_runtime_id(item)?,
+            target: current_runtime_id(destination)?,
+            items,
+            copies: self.named_within(destination, &name),
+            container,
+            destination: destination.clone(),
+            name,
+        })
+    }
+
+    /// Whether the drop took effect on the dragged item itself: it left its container or
+    /// moved next to the drop target (see [`left_its_place`]), or, for a drop that
+    /// copies, the drop target now holds one more control named like it. Nothing else in
+    /// the window counts: not its title, its text, a clock, or a window opening.
+    pub(crate) fn dropped(&self, place: &Place) -> bool {
+        let moved = self
+            .item_ids(&place.container)
+            .is_some_and(|now| left_its_place(&place.items, &now, &place.item, &place.target));
+        let copied = matches!(
+            (place.copies, self.named_within(&place.destination, &place.name)),
+            (Some(before), Some(now)) if now > before
+        );
+        moved || copied
+    }
+
+    /// The runtime ids of `container`'s items in the control view, in order.
+    fn item_ids(&self, container: &IUIAutomationElement) -> Option<Vec<RuntimeId>> {
+        let cache = unsafe { self.automation.CreateCacheRequest() }.ok()?;
+        unsafe { cache.AddProperty(UIA_RuntimeIdPropertyId) }.ok()?;
+        let condition = unsafe { self.automation.ControlViewCondition() }.ok()?;
+        let list =
+            unsafe { container.FindAllBuildCache(TreeScope_Children, &condition, &cache) }.ok()?;
+        let count = unsafe { list.Length() }.ok()?;
+        if count > MAX_ELEMENTS {
+            return None;
+        }
+        (0..count)
+            .map(|i| cached_runtime_id(&unsafe { list.GetElement(i) }.ok()?).ok())
+            .collect()
+    }
+
+    /// How many controls inside `element` are named `name`.
+    fn named_within(
+        &self,
+        element: &IUIAutomationElement,
+        name: &windows::core::BSTR,
+    ) -> Option<i32> {
+        let condition = unsafe {
+            self.automation
+                .CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from(name.clone()))
+        }
+        .ok()?;
+        let list = unsafe { element.FindAll(TreeScope_Descendants, &condition) }.ok()?;
+        unsafe { list.Length() }.ok()
+    }
+}
+
 impl Session {
     /// Where an element of the latest snapshot is on screen, clipped to its window, or
     /// `None` when none of it is inside the window. With `popup`, for the items of an open
@@ -1501,6 +1586,15 @@ fn cached_runtime_id(element: &IUIAutomationElement) -> Result<RuntimeId> {
     };
     unsafe { VariantClear(&mut value)? };
     result
+}
+
+fn current_runtime_id(element: &IUIAutomationElement) -> Option<RuntimeId> {
+    let array = unsafe { element.GetRuntimeId() }.ok()?;
+    let id = read_runtime_id(array).ok();
+    unsafe {
+        let _ = SafeArrayDestroy(array);
+    }
+    id
 }
 
 fn read_runtime_id(array: *const SAFEARRAY) -> Result<RuntimeId> {

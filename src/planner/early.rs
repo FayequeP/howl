@@ -9,6 +9,7 @@
 use std::time::Duration;
 
 use super::{Action, Impact, Op, Snapshot, safety::classify};
+use crate::actions::desktop::{AppSpec, DesktopAction, DesktopExecutor, DesktopReport, WindowInfo};
 
 /// How long the words so far must stay the same before an early step starts.
 /// Vosk's partial transcripts change a word at a time, often 300 ms or more
@@ -21,6 +22,40 @@ pub const SETTLE: Duration = Duration::from_millis(150);
 const OPEN_VERBS: &[&[&str]] = &[&["open"], &["launch"], &["start"], &["switch", "to"]];
 const ARTICLES: &[&str] = &["the", "a", "an", "my"];
 const CLAUSE_BREAKS: &[&str] = &["and", "then"];
+/// Words that take back or change what was just said. Final words that hold any of them
+/// drop an early open even when they still open the same app first, because the user
+/// may be correcting it ("open Excel and actually wait, open Word instead").
+const CORRECTIONS: &[&str] = &[
+    "actually",
+    "wait",
+    "instead",
+    "sorry",
+    "no",
+    "nope",
+    "not",
+    "dont",
+    "rather",
+    "mean",
+    "scratch",
+    "never",
+    "nevermind",
+    "cancel",
+    "stop",
+    "forget",
+    "undo",
+    "oops",
+    "or",
+    "correction",
+];
+
+/// The request whose words are being heard, as far as starting early goes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Request {
+    /// The words answer a question Howl asked, or a clarification that waits.
+    pub answers_a_question: bool,
+    /// The request runs in preview, where nothing acts until the user picks Go.
+    pub preview: bool,
+}
 
 /// The app an instruction opens first, when starting it before the final words
 /// is safe: the first clause is only "open", "launch", "start" or "switch to" and
@@ -114,12 +149,15 @@ pub enum Early {
 }
 
 impl EarlyStart {
-    pub fn new(settle: Duration) -> Self {
-        Self {
+    /// Watches the words of `request`, or `None` when its words may start nothing early:
+    /// an answer to a question waits for the final words, and so does everything in
+    /// preview, which runs nothing until the user picks Go.
+    pub fn for_request(request: Request, settle: Duration) -> Option<Self> {
+        (!request.answers_a_question && !request.preview).then_some(Self {
             settle,
             heard: None,
             started: None,
-        }
+        })
     }
 
     /// The words so far, read at `now` on a monotonic clock. Call it whenever the
@@ -142,15 +180,49 @@ impl EarlyStart {
         self.started.clone()
     }
 
-    /// The final words decide whether the early open stands.
+    /// The final words decide whether the early open stands: only when they open the
+    /// same app first and take nothing back anywhere, however they are punctuated.
     pub fn finish(self, final_words: &str) -> Early {
         match self.started {
             None => Early::None,
-            Some(app) if early_open(final_words).as_deref() == Some(app.as_str()) => {
+            Some(app)
+                if early_open(final_words).as_deref() == Some(app.as_str())
+                    && !corrects(final_words) =>
+            {
                 Early::Kept(app)
             }
             Some(app) => Early::Dropped(app),
         }
+    }
+}
+
+/// Whether any word of `words`, whatever the punctuation around it, takes back or
+/// changes what was said.
+fn corrects(words: &str) -> bool {
+    words
+        .split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '\u{2019}')
+        .map(|word| word.replace(['\'', '\u{2019}'], "").to_lowercase())
+        .any(|word| CORRECTIONS.contains(&word.as_str()))
+}
+
+/// The one call an early start makes: open `app` through `desktop`, waiting up to
+/// `timeout` for its window. Nothing else is dispatched before the final words.
+pub fn open(desktop: &mut dyn DesktopExecutor, app: &str, timeout: Duration) -> Option<WindowInfo> {
+    match desktop.execute(&DesktopAction::Open {
+        app: AppSpec::Name(app.to_owned()),
+        timeout,
+    }) {
+        Ok(DesktopReport::Opened(report)) => report.window.map(|(window, _)| window),
+        _ => None,
+    }
+}
+
+/// What Stop reports for a spoken request, given the app an early start had already
+/// opened, if any, so the result never claims that nothing ran when an app opened.
+pub fn stopped(opened: Option<&str>) -> String {
+    match opened {
+        Some(app) => format!("Stopped. Howl had already opened {app}; nothing else ran."),
+        None => "Stopped. Nothing was run.".to_owned(),
     }
 }
 
@@ -159,6 +231,10 @@ mod tests {
     use super::*;
 
     const MS: fn(u64) -> Duration = Duration::from_millis;
+
+    fn start(settle: Duration) -> EarlyStart {
+        EarlyStart::for_request(Request::default(), settle).unwrap()
+    }
 
     #[test]
     fn only_a_first_clause_that_opens_a_safe_app_can_start_early() {
@@ -234,7 +310,7 @@ mod tests {
 
     #[test]
     fn words_that_stay_the_same_for_the_settle_time_start_one_early_open() {
-        let mut early = EarlyStart::new(MS(300));
+        let mut early = start(MS(300));
         assert_eq!(early.hear("open", MS(0)), None);
         assert_eq!(early.hear("open notepad", MS(100)), None);
         assert_eq!(early.hear("open notepad", MS(399)), None);
@@ -252,7 +328,7 @@ mod tests {
 
     #[test]
     fn new_words_restart_the_settle_time() {
-        let mut early = EarlyStart::new(MS(300));
+        let mut early = start(MS(300));
         assert_eq!(early.hear("open notepad", MS(0)), None);
         assert_eq!(early.hear("open notepad plus", MS(200)), None);
         assert_eq!(early.hear("open notepad", MS(400)), None);
@@ -271,7 +347,7 @@ mod tests {
             "open the terminal",
             "install notepad",
         ] {
-            let mut early = EarlyStart::new(MS(300));
+            let mut early = start(MS(300));
             for at in (0..5_000).step_by(15) {
                 assert_eq!(early.hear(words, MS(at)), None, "{words:?}");
             }
@@ -296,9 +372,60 @@ mod tests {
                 Early::Kept("excel".into()),
             ),
             ("open excel", "Launch Excel.", Early::Kept("excel".into())),
+            // A correction after a clause break, with or without punctuation, drops it.
+            (
+                "open excel",
+                "open excel and actually wait open word instead",
+                Early::Dropped("excel".into()),
+            ),
+            (
+                "open excel",
+                "Open Excel. Actually, wait: open Word instead.",
+                Early::Dropped("excel".into()),
+            ),
+            (
+                "open excel",
+                "open excel then no open word",
+                Early::Dropped("excel".into()),
+            ),
+            (
+                "open excel",
+                "open excel and sorry I mean word",
+                Early::Dropped("excel".into()),
+            ),
+            (
+                "open excel",
+                "open excel and scratch that",
+                Early::Dropped("excel".into()),
+            ),
+            (
+                "open excel",
+                "open excel, never mind",
+                Early::Dropped("excel".into()),
+            ),
+            (
+                "open excel",
+                "open excel and don't type anything",
+                Early::Dropped("excel".into()),
+            ),
+            (
+                "open excel",
+                "open excel and don\u{2019}t save",
+                Early::Dropped("excel".into()),
+            ),
+            (
+                "open excel",
+                "open excel or rather word",
+                Early::Dropped("excel".into()),
+            ),
+            (
+                "open excel",
+                "open excel and open word",
+                Early::Kept("excel".into()),
+            ),
         ];
         for (partial, last, expected) in cases {
-            let mut early = EarlyStart::new(MS(300));
+            let mut early = start(MS(300));
             early.hear(partial, MS(0));
             assert_eq!(early.hear(partial, MS(300)).as_deref(), Some("excel"));
             assert_eq!(early.finish(last), expected, "{last:?}");
@@ -306,8 +433,75 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_or_a_preview_starts_nothing_early() {
+        let cases = [
+            (false, false, true),
+            (true, false, false),
+            (false, true, false),
+            (true, true, false),
+        ];
+        for (answers_a_question, preview, watches) in cases {
+            let request = Request {
+                answers_a_question,
+                preview,
+            };
+            assert_eq!(
+                EarlyStart::for_request(request, MS(300)).is_some(),
+                watches,
+                "{request:?}"
+            );
+        }
+        // Spoken preview phrasing never reads as an early open either.
+        for words in [
+            "show me first then open notepad",
+            "show me what you would do open notepad",
+            "preview first open notepad",
+        ] {
+            assert_eq!(early_open(words), None, "{words:?}");
+        }
+    }
+
+    #[test]
+    fn the_early_open_is_one_open_and_a_called_off_launch_starts_nothing() {
+        use crate::actions::desktop::{DesktopError, FixtureDesktop, LaunchGate};
+        use std::sync::Arc;
+
+        let programs = [("notepad.exe".to_owned(), "Untitled - Notepad".to_owned())];
+        let mut desktop = FixtureDesktop::new(programs.clone());
+        let window = open(&mut desktop, "notepad", MS(500)).expect("a window");
+        assert_eq!(desktop.windows, [window]);
+        assert!(desktop.pressed.is_empty());
+
+        let gate = Arc::new(LaunchGate::default());
+        let mut desktop = FixtureDesktop::new(programs);
+        desktop.gate = Some(gate.clone());
+        assert!(!gate.call_off(), "nothing had started");
+        assert_eq!(open(&mut desktop, "notepad", MS(500)), None);
+        assert!(
+            desktop.windows.is_empty(),
+            "the called-off launch opened nothing"
+        );
+        assert_eq!(
+            desktop.execute(&DesktopAction::Open {
+                app: AppSpec::Name("notepad".into()),
+                timeout: MS(500),
+            }),
+            Err(DesktopError::CalledOff)
+        );
+    }
+
+    #[test]
+    fn stop_says_which_app_had_opened() {
+        assert_eq!(stopped(None), "Stopped. Nothing was run.");
+        assert_eq!(
+            stopped(Some("notepad")),
+            "Stopped. Howl had already opened notepad; nothing else ran."
+        );
+    }
+
+    #[test]
     fn nothing_started_early_means_nothing_to_keep_or_drop() {
-        let mut early = EarlyStart::new(MS(300));
+        let mut early = start(MS(300));
         early.hear("open notepad", MS(0));
         assert_eq!(early.hear("open notepad", MS(299)), None);
         assert_eq!(early.finish("open notepad"), Early::None);

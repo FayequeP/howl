@@ -40,8 +40,9 @@ decoder; it automates press/release instead of synthesizing console
 keyboard events. It does not feed source PCM to the recognizer.
 
 While a clip plays, the words so far go to the same early-start rule as the
-tray's (`howlpc::planner::early`), which may dispatch an early, simulated open
-of a safe app such as Notepad once they settle. The final transcript alone goes
+tray's (`howlpc::planner::early`), which may send an early open of a safe app
+such as Notepad, through the same desktop call the tray makes, to a simulated
+desktop once they settle. The final transcript alone goes
 to Howl's actual Grammar, safety policy, Engine and event verifier. A successful task must dispatch the expected
 operation on the expected target and receive `Verified`. The test uses an
 isolated UI/action fixture, with a decoy button, so a bad transcript cannot
@@ -68,8 +69,12 @@ accent benchmark.
   capture window and polling; don't compare them directly with the spoken
   release gates' speech-end timing.
 - **Speed:** for each clip, the time from when speech started to the end
-  of speech, to the first action Howl dispatched and to the task finishing
-  or failing, plus how long after listening began speech started. The run
+  of speech, to the first call the simulated desktop or controls received,
+  to the final step's first call ("without early", the same clip as it would
+  run with no early start) and to the task finishing or failing, plus how
+  long after listening began speech started. Every early open and every
+  action goes through one recorder, so the harness tests also check that
+  nothing but a safe open reaches it before the final words. The run
   prints these as a table with the median of each column and writes them
   to `voice-speed.csv`, one row per clip id with its outcome (`done` or
   `failed`). The file holds no audio and no transcript text. All times come

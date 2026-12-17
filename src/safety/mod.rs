@@ -444,6 +444,7 @@ impl SafetyGate for FixedPolicy {
             | Impact::Pay
             | Impact::Permissions
             | Impact::Install
+            | Impact::Move
             | Impact::Unknown) => Decision::Confirm(impact),
         }
     }

@@ -450,7 +450,7 @@ impl Task {
             .clone();
         self.queue.seal_before(action.step);
         let mut before = hands.observer.snapshot();
-        if let Some(problem) = unusable_target(&action.op.control(), &before) {
+        if let Some(problem) = unusable_target(&action.op.controls(), &before) {
             self.queue.record(act, ActState::Failed(problem));
             return Ok(());
         }
@@ -484,7 +484,7 @@ impl Task {
             }
             let now = hands.observer.snapshot();
             if safety::describe(&action, &now) != request.description
-                || unusable_target(&action.op.control(), &now).is_some()
+                || unusable_target(&action.op.controls(), &now).is_some()
                 || self
                     .planned_in
                     .get(&act)
@@ -533,13 +533,12 @@ impl Task {
     }
 }
 
-fn unusable_target(control: &Option<u32>, snapshot: &Snapshot) -> Option<String> {
-    let id = (*control)?;
-    match snapshot.control(id) {
+fn unusable_target(controls: &[u32], snapshot: &Snapshot) -> Option<String> {
+    controls.iter().find_map(|&id| match snapshot.control(id) {
         None => Some(format!("control {id} is no longer on screen")),
         Some(row) if !row.enabled => Some(format!("control {id} is disabled")),
         Some(_) => None,
-    }
+    })
 }
 
 /// Whether `now` is the window a key press was planned in: the same window handle
