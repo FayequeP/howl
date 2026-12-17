@@ -101,11 +101,13 @@ pub enum Blocked {
 /// - Step and act ids are the next ones, in order, so none is reused or skipped.
 /// - Each step has one action, right after its step line.
 /// - Actions on this turn's screen name their control by id. A click, toggle, select,
-///   key press, scroll, drag or app opening can change the screen, so the actions after
-///   it may also name a click, typing or toggle's control by its visible name, which
-///   Howl finds when the action plays. At most [`LOOKAHEAD`] steps follow it, and at
-///   most [`ACTS_PER_REPLY`] steps fit in a reply, so a model that repeats itself stops
-///   and sees the screen.
+///   scroll, drag or app opening can change the screen, so the actions after it may also
+///   name a click, typing or toggle's control by its visible name, which Howl finds when
+///   the action plays. At most [`LOOKAHEAD`] steps follow it, and at most
+///   [`ACTS_PER_REPLY`] steps fit in a reply, so a model that repeats itself stops and
+///   sees the screen.
+/// - A key press ends the reply: Howl often cannot see what it did, and nothing planned
+///   behind an unconfirmed action plays.
 /// - When a step holds the plan, the reply starts by retrying that step with one
 ///   action, cancelling it, or asking. A step left with no action, such as after its
 ///   action line was rejected, can get that action line directly.
@@ -136,11 +138,6 @@ pub fn for_turn(snapshot: &Snapshot, turn: Turn) -> String {
                 grammar,
                 r#"root ::= "{{\"cancel\":{step}}}" (nl (p0 | end))? nl? | retry nl? | ask nl?"#
             );
-            let moves = if retry_without_keys {
-                "unkeyed"
-            } else {
-                "move"
-            };
             let mut retry = pair(
                 step,
                 next_act,
@@ -149,7 +146,8 @@ pub fn for_turn(snapshot: &Snapshot, turn: Turn) -> String {
                     moved: Some(&format!("q0n{LOOKAHEAD}")),
                 },
                 typing.then_some("type"),
-                moves,
+                "move",
+                !retry_without_keys,
             );
             if matches!(blocked, Some(Blocked::Empty(_))) {
                 retry = retry.replacen(" nl ", " nl)? ", 1);
@@ -179,15 +177,6 @@ pub fn for_turn(snapshot: &Snapshot, turn: Turn) -> String {
     grammar.push_str(NAMED);
     if typing {
         grammar.push_str("typed ::= type | ntype\n");
-    }
-    if blocked.is_some() && retry_without_keys {
-        let unkeyed: Vec<_> = ops
-            .moves
-            .iter()
-            .filter(|op| **op != "press")
-            .copied()
-            .collect();
-        let _ = writeln!(grammar, "unkeyed ::= {}", unkeyed.join(" | "));
     }
     grammar.push_str(&ops.rules);
     for line in for_table(snapshot).lines() {
@@ -279,7 +268,6 @@ impl Ops {
                 items.join(" | ")
             );
         }
-        moves.push("press");
         if !snapshot.controls.is_empty() {
             moves.push("scroll");
         }
@@ -322,7 +310,8 @@ fn chain(grammar: &mut String, prefix: &str, step: StepId, act: ActId, count: u3
                     moved: ahead(LOOKAHEAD).as_deref(),
                 },
                 typing.then_some("type"),
-                "move"
+                "move",
+                true,
             )
         );
         for left in 1..=LOOKAHEAD {
@@ -338,7 +327,8 @@ fn chain(grammar: &mut String, prefix: &str, step: StepId, act: ActId, count: u3
                         moved: next.as_deref(),
                     },
                     Some(if typing { "typed" } else { "ntype" }),
-                    "later"
+                    "later",
+                    true,
                 )
             );
         }
@@ -353,8 +343,16 @@ struct Then<'a> {
 }
 
 /// A step line and its one action: typing by the rule `typed`, which may also end the
-/// reply with `end`, or one of the rule `moves`.
-fn pair(step: StepId, act: ActId, then: Then<'_>, typed: Option<&str>, moves: &str) -> String {
+/// reply with `end`, one of the rule `moves`, or a key press when `keys` allows it, which
+/// ends the reply.
+fn pair(
+    step: StepId,
+    act: ActId,
+    then: Then<'_>,
+    typed: Option<&str>,
+    moves: &str,
+    keys: bool,
+) -> String {
     let after_typing = match then.typed {
         Some(next) => format!("(nl {next} | nl end)?"),
         None => "(nl end)?".to_owned(),
@@ -367,8 +365,9 @@ fn pair(step: StepId, act: ActId, then: Then<'_>, typed: Option<&str>, moves: &s
         Some(next) => format!(" (nl {next})?"),
         None => String::new(),
     };
+    let press = if keys { r#" | press confirm? "}""# } else { "" };
     format!(
-        r#""{{\"step\":{step},\"goal\":" text "}}" nl "{{\"act\":{act},\"step\":{step},\"do\":" ({typed}{moves} confirm? "}}"{after_move})"#
+        r#""{{\"step\":{step},\"goal\":" text "}}" nl "{{\"act\":{act},\"step\":{step},\"do\":" ({typed}{moves} confirm? "}}"{after_move}{press})"#
     )
 }
 
@@ -423,9 +422,7 @@ mod tests {
                 .contains(r#"select ::= "\"select\",\"control\":" ("4,\"option\":\"Font...\"")"#)
         );
         assert!(grammar.contains(r#"press ::= "\"press\",\"keys\":" keys"#));
-        assert!(
-            grammar.contains("move ::= click | toggle | select | press | scroll | open | drag\n")
-        );
+        assert!(grammar.contains("move ::= click | toggle | select | scroll | open | drag\n"));
 
         let no_fields = Snapshot {
             controls: vec![control(5, "button", "OK")],
@@ -447,11 +444,11 @@ mod tests {
                 .any(|line| line.starts_with("p0 ") && line.contains("type"))
         );
         assert!(
-            grammar.contains("move ::= click | toggle | press | scroll | open\n"),
+            grammar.contains("move ::= click | toggle | scroll | open\n"),
             "a drag needs two controls"
         );
         assert!(!grammar.contains("select"));
-        assert!(grammar.contains("move ::= click | toggle | press | scroll | open\n"));
+        assert!(grammar.contains("move ::= click | toggle | scroll | open\n"));
     }
 
     #[test]
@@ -523,7 +520,7 @@ mod tests {
                     retry_without_keys: false,
                 },
             );
-            assert!(grammar.contains("move ::= press | open\n"), "{grammar}");
+            assert!(grammar.contains("move ::= open\n"), "{grammar}");
             for rule in ["move", "retry", "p0", "q0"] {
                 let line = grammar
                     .lines()
@@ -555,7 +552,7 @@ mod tests {
         };
         assert!(
             rule("p0").ends_with(
-                r#"(type confirm? "}" (nl p1 | nl end)? | move confirm? "}" (nl p1n2)?)"#
+                r#"(type confirm? "}" (nl p1 | nl end)? | move confirm? "}" (nl p1n2)? | press confirm? "}")"#
             ),
             "{}",
             rule("p0")
@@ -565,17 +562,21 @@ mod tests {
         ));
         assert!(
             rule("p1n2").ends_with(
-                r#"(typed confirm? "}" (nl p2n1 | nl end)? | later confirm? "}" (nl p2n1)?)"#
+                r#"(typed confirm? "}" (nl p2n1 | nl end)? | later confirm? "}" (nl p2n1)? | press confirm? "}")"#
             ),
             "{}",
             rule("p1n2")
         );
         assert!(
-            rule("p2n1").ends_with(r#"(typed confirm? "}" (nl end)? | later confirm? "}")"#),
+            rule("p2n1").ends_with(
+                r#"(typed confirm? "}" (nl end)? | later confirm? "}" | press confirm? "}")"#
+            ),
             "at most {LOOKAHEAD} steps follow a screen change: {}",
             rule("p2n1")
         );
-        assert!(rule("p7n2").ends_with(r#"(typed confirm? "}" (nl end)? | later confirm? "}")"#));
+        assert!(rule("p7n2").ends_with(
+            r#"(typed confirm? "}" (nl end)? | later confirm? "}" | press confirm? "}")"#
+        ));
         assert_eq!(rule("later"), "later ::= move | nclick | ntoggle");
         assert_eq!(rule("typed"), "typed ::= type | ntype");
         assert_eq!(rule("nclick"), r#"nclick ::= "\"click\",\"name\":" name"#);
@@ -609,7 +610,7 @@ mod tests {
             },
         );
         assert!(grammar.contains(
-            r#"(ntype confirm? "}" (nl p2n1 | nl end)? | later confirm? "}" (nl p2n1)?)"#
+            r#"(ntype confirm? "}" (nl p2n1 | nl end)? | later confirm? "}" (nl p2n1)? | press confirm? "}")"#
         ));
         assert!(!grammar.contains("typed ::="));
     }
@@ -627,10 +628,10 @@ mod tests {
         );
         assert!(grammar.starts_with("root ::= (cancel nl){0,3} (p0 | end) nl?\n"));
         assert!(grammar.contains(
-            r#"p0 ::= "{\"step\":4,\"goal\":" text "}" nl "{\"act\":9,\"step\":4,\"do\":" (type confirm? "}" (nl p1 | nl end)? | move confirm? "}" (nl p1n2)?)"#
+            r#"p0 ::= "{\"step\":4,\"goal\":" text "}" nl "{\"act\":9,\"step\":4,\"do\":" (type confirm? "}" (nl p1 | nl end)? | move confirm? "}" (nl p1n2)? | press confirm? "}")"#
         ));
         assert!(grammar.contains(
-            r#"p7n2 ::= "{\"step\":11,\"goal\":" text "}" nl "{\"act\":16,\"step\":11,\"do\":" (typed confirm? "}" (nl end)? | later confirm? "}")"#
+            r#"p7n2 ::= "{\"step\":11,\"goal\":" text "}" nl "{\"act\":16,\"step\":11,\"do\":" (typed confirm? "}" (nl end)? | later confirm? "}" | press confirm? "}")"#
         ));
         assert!(!grammar.contains("p8"));
         assert!(grammar.contains(r#"control ::= "3" | "4" | "5""#));
@@ -655,7 +656,7 @@ mod tests {
             "root ::= \"{\\\"cancel\\\":2}\" (nl (p0 | end))? nl? | retry nl? | ask nl?\n"
         ));
         assert!(grammar.contains(
-            r#"retry ::= "{\"step\":2,\"goal\":" text "}" nl "{\"act\":9,\"step\":2,\"do\":" (type confirm? "}" (nl q0 | nl end)? | move confirm? "}" (nl q0n2)?)"#
+            r#"retry ::= "{\"step\":2,\"goal\":" text "}" nl "{\"act\":9,\"step\":2,\"do\":" (type confirm? "}" (nl q0 | nl end)? | move confirm? "}" (nl q0n2)? | press confirm? "}")"#
         ));
         assert!(grammar.contains(r#"q0 ::= "{\"step\":4,\"goal\":" text "}" nl "{\"act\":10,"#));
         assert!(!grammar.contains("unkeyed"));
@@ -669,9 +670,15 @@ mod tests {
                 retry_without_keys: true,
             },
         );
-        assert!(grammar.contains(
-            r#"(type confirm? "}" (nl q0 | nl end)? | unkeyed confirm? "}" (nl q0n2)?)"#
-        ));
-        assert!(grammar.contains("unkeyed ::= click | toggle | select | scroll | open | drag\n"));
+        let retry = grammar
+            .lines()
+            .find(|line| line.starts_with("retry ::= "))
+            .unwrap();
+        assert!(
+            retry.ends_with(
+                r#"(type confirm? "}" (nl q0 | nl end)? | move confirm? "}" (nl q0n2)?)"#
+            ),
+            "a retry after a key press that showed no change is no key press: {retry}"
+        );
     }
 }

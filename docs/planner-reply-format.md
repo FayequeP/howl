@@ -344,10 +344,13 @@ limit with nothing done):
 - Step and act ids are the next ones, in order, and each step has exactly one
   action, right after its step line.
 - Actions on the current screen name their control by id. A click, toggle,
-  select, key press, scroll, app opening or drag can change the screen, so the
-  steps after it may also give a click, typing or toggle's control by `name`.
-  At most 2 steps follow such an action: given more, Qwen3.5-4B repeated its
-  last named click until the reply was full. A reply holds at most 8 steps.
+  select, scroll, app opening or drag can change the screen, so the steps
+  after it may also give a click, typing or toggle's control by `name`. At
+  most 2 steps follow such an action: given more, Qwen3.5-4B repeated its last
+  named click until the reply was full. A reply holds at most 8 steps.
+- A key press ends the reply. Howl often cannot see what a key did, and an
+  unconfirmed action holds everything behind it: given room, Qwen3.5-4B
+  planned Delete and Enter behind an unconfirmed Ctrl+A.
 - When a step holds the plan, the reply starts by retrying it (its step line
   and one action), cancelling it, or asking. A step left with no action, such
   as after its action line was rejected, may get that action line directly.

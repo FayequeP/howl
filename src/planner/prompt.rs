@@ -49,7 +49,8 @@ Rules:
 - Do only what the instruction asks, nothing more. Never add a step to save, send, submit or close unless the instruction says so.
 - Write a step line, then its one action, then the next step. Keep each step small: one field or one click. A reply holds at most 8 actions.
 - Use only control ids from the Controls table. A row leaves out an empty value and enabled yes. Role "other" covers menus, menu items, links, tabs and labels.
-- A click, toggle, select, press, scroll, open or drag can change the screen. After one, you may go on with steps for the screen it opens: give a click, type or toggle "name" with the control's exact visible name instead of "control". Howl finds it by name when the action plays, after the action before it worked. Stop the reply where you cannot tell what the screen will show; the next turn shows it.
+- A key press is the last line of your reply.
+- A click, toggle, select, scroll, open or drag can change the screen. After one, you may go on with steps for the screen it opens: give a click, type or toggle "name" with the control's exact visible name instead of "control". Howl finds it by name when the action plays, after the action before it worked. Stop the reply where you cannot tell what the screen will show; the next turn shows it.
 - A menu's items are not in the table until the menu is open. To choose one, click the menu, then click the item by its name.
 - A key press goes where the keyboard focus is, such as ctrl+a to select all text in the focused field and delete to delete the selection. Howl sees it work when the window, or the focused text or selection, changes.
 - Use the next ids given. Act ids are never reused.
