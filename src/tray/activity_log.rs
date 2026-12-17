@@ -356,14 +356,16 @@ impl Entry {
     }
 }
 
-/// The instruction as it may be written down: any value Howl was asked to type is
-/// replaced, and an instruction whose typed text cannot be picked out is hidden whole.
+/// [`instruction_after`] for a request that typed nothing before.
+#[cfg(test)]
 fn instruction_text(clause: &str, operation: Option<&Operation>) -> String {
     instruction_after(clause, operation, &Typed::default())
 }
 
-/// [`instruction_text`] for a clause of a request that typed `typed` before it: the
-/// user's words lose that text too, as [`Typed::hide`] hides it.
+/// The instruction as it may be written down: any value Howl was asked to type is
+/// replaced, and an instruction whose typed text cannot be picked out is hidden whole.
+/// Text the request typed before, in `typed`, is hidden from the user's words too, as
+/// [`Typed::hide`] hides it.
 fn instruction_after(clause: &str, operation: Option<&Operation>, typed: &Typed) -> String {
     let clause = clause.trim();
     let (parts, words) = typed.split(None);
