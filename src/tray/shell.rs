@@ -1,4 +1,7 @@
-use crate::guide::{self, GuideFollowUp, Guided};
+use crate::{
+    activity_log::Typed,
+    guide::{self, GuideFollowUp, Guided},
+};
 use howlpc::{
     actions::{
         contract::{ActionError, Operation, Route},
@@ -44,6 +47,8 @@ pub struct ConfirmationDetail {
     pub clarification: Option<PendingClarification>,
     /// Set when the question came from a right or double click, drag or menu choice.
     pub gesture: Option<GestureApproval>,
+    /// The text the command typed before and in this step, kept out of the log.
+    pub typed: Typed,
 }
 
 /// What a gesture's approval covers. The approved run resolves the words again and
@@ -106,14 +111,15 @@ pub trait Presenter {
     /// Show the action that is about to run. Return `false` to stop before it does.
     fn about_to_act(&mut self, preview: &Preview) -> bool;
 
-    /// A step of the instruction ended, run or not. `clause` is the words it came from.
-    fn step_done(&mut self, _clause: &str, _report: &Report) {}
+    /// A step of the instruction ended, run or not. `clause` is the words it came from,
+    /// and `typed` the text the instruction typed before it.
+    fn step_done(&mut self, _clause: &str, _report: &Report, _typed: &Typed) {}
 
     /// A step ended as for [`Presenter::step_done`], and `clause` and `control` are how
     /// the activity log writes its instruction and names its control, already decided
     /// by the caller. A presenter that wraps another passes them on.
     fn step_done_naming(&mut self, clause: &str, report: &Report, _control: &str) {
-        self.step_done(clause, report);
+        self.step_done(clause, report, &Typed::default());
     }
 
     /// What the instruction loop reported for one step, with the scope it ran in.
@@ -189,7 +195,7 @@ pub fn execute_command_in_window(
 
     match guide::intercept(scope, trimmed, spoken, pending) {
         Some(Guided::Shown(result, pointed)) => {
-            presenter.step_done(trimmed, &guide_report(&result, pointed));
+            presenter.step_done(trimmed, &guide_report(&result, pointed), &Typed::default());
             return *result;
         }
         Some(Guided::OpenMenu {
@@ -216,6 +222,7 @@ pub fn execute_command_in_window(
         if let Some(resolution) =
             resolve_clarification(&pending.original_command, trimmed, &snapshot, true)
         {
+            let mut typed = typed_before(approved);
             let mut result = match resolution {
                 Resolution::Action(proposal) => {
                     let report = run_step(
@@ -225,11 +232,13 @@ pub fn execute_command_in_window(
                         snapshot,
                         Step::new(move |_: &Snapshot| Resolved::Proposal(proposal.clone())),
                         approved,
+                        &mut typed,
                         timeout,
                     );
                     action_result(
                         report,
                         trimmed,
+                        &typed,
                         &pending.remaining,
                         Some(PendingClarification {
                             original_command: pending.original_command.clone(),
@@ -262,6 +271,7 @@ pub fn execute_command_in_window(
                     presenter,
                     &pending.remaining,
                     None,
+                    typed,
                     window_title,
                     timeout,
                 );
@@ -276,7 +286,15 @@ pub fn execute_command_in_window(
         }
     }
 
-    execute_spoken(scope, presenter, trimmed, approved, window_title, timeout)
+    execute_spoken(
+        scope,
+        presenter,
+        trimmed,
+        approved,
+        typed_before(approved),
+        window_title,
+        timeout,
+    )
 }
 
 /// Whether `command` chains clauses that the fixed grammar cannot all carry out, judged
@@ -402,6 +420,7 @@ fn open_guided_menu(
         spoken,
     } = opening;
     let shown_menu = brief(menu.trim(), NAME_LIMIT).replace('&', "");
+    let mut typed = typed_before(approved);
     let report = run_step(
         scope,
         presenter,
@@ -409,6 +428,7 @@ fn open_guided_menu(
         snapshot,
         Step::new(move |_: &Snapshot| Resolved::Proposal(proposal.clone())),
         approved,
+        &mut typed,
         timeout,
     );
     let shown_item = brief(&item, NAME_LIMIT);
@@ -418,7 +438,7 @@ fn open_guided_menu(
         remaining: String::new(),
         guide: Some(Box::new(GuideFollowUp::OpenMenu { menu, item, bounds })),
     };
-    let mut result = action_result(report, OPEN_IT, "", Some(follow_up));
+    let mut result = action_result(report, OPEN_IT, &typed, "", Some(follow_up));
     if result.outcome == StepOutcome::Completed(Verification::Verified) {
         result.message = format!("Opened {shown_menu}. \"{shown_item}\" is in this menu.");
     }
@@ -449,6 +469,7 @@ pub fn execute_approved_in_window(
     window_title: Option<&str>,
     timeout: Duration,
 ) -> StepResult {
+    let mut typed = typed_before(Some(confirmed));
     let mut step = if let Some(pending) = &confirmed.clarification {
         let single_pending = PendingClarification {
             original_command: pending.original_command.clone(),
@@ -477,6 +498,7 @@ pub fn execute_approved_in_window(
             &confirmed.clause,
             &confirmed.remaining,
             Some(confirmed),
+            &mut typed,
             timeout,
         )
     };
@@ -488,6 +510,7 @@ pub fn execute_approved_in_window(
             presenter,
             &confirmed.remaining,
             None,
+            typed,
             window_title,
             timeout,
         );
@@ -514,11 +537,13 @@ fn resolver(title: Option<&str>) -> SpeechResolver<'_> {
     }
 }
 
+/// `typed` is the text the instruction typed before `transcript`.
 fn execute_spoken(
     scope: &mut dyn Scope,
     presenter: &mut dyn Presenter,
     transcript: &str,
     mut approved: Option<&ConfirmationDetail>,
+    mut typed: Typed,
     window_title: Option<&str>,
     timeout: Duration,
 ) -> StepResult {
@@ -539,6 +564,7 @@ fn execute_spoken(
             clause,
             tail,
             clause_approval,
+            &mut typed,
             timeout,
         );
         if last.executed_any || matches!(last.outcome, StepOutcome::Completed(_)) {
@@ -564,6 +590,7 @@ fn execute_clause(
     clause: &str,
     tail: &str,
     approved: Option<&ConfirmationDetail>,
+    typed: &mut Typed,
     timeout: Duration,
 ) -> StepResult {
     let identities = touched_identities(scope, clause, &snapshot);
@@ -582,7 +609,9 @@ fn execute_clause(
         },
         None => Step::command(clause, resolver),
     };
-    let report = run_step(scope, presenter, clause, snapshot, step, approved, timeout);
+    let report = run_step(
+        scope, presenter, clause, snapshot, step, approved, typed, timeout,
+    );
     if let (Some(gesture), StepOutcome::Unmatched | StepOutcome::Ambiguous) =
         (&report.gesture, report.outcome)
     {
@@ -609,7 +638,7 @@ fn execute_clause(
         _ => {
             let earlier = approved.and_then(|confirmed| confirmed.gesture.as_ref());
             gesture_result(
-                action_result(report.clone(), clause, tail, None),
+                action_result(report.clone(), clause, typed, tail, None),
                 &report,
                 earlier,
                 &identities,
@@ -828,7 +857,9 @@ impl Operator for TrayOperator<'_> {
 
 /// Decide, show and run one step. A routine action runs without asking; send, delete,
 /// pay, install and permission changes need the user's approval of that exact action
-/// first, and administrator or UAC targets are never run.
+/// first, and administrator or UAC targets are never run. `typed` holds the text the
+/// instruction typed before this step, and then this step's too.
+#[allow(clippy::too_many_arguments)]
 fn run_step(
     scope: &mut dyn Scope,
     presenter: &mut dyn Presenter,
@@ -836,6 +867,7 @@ fn run_step(
     snapshot: Snapshot,
     step: Step<'_>,
     approved: Option<&ConfirmationDetail>,
+    typed: &mut Typed,
     timeout: Duration,
 ) -> Report {
     let report = InstructionLoop {
@@ -853,9 +885,16 @@ fn run_step(
         settings: tray_settings(timeout),
     }
     .run_on(snapshot, step);
-    presenter.step_done(clause, &report);
+    presenter.step_done(clause, &report, typed);
+    typed.note(report.operation.as_ref());
     presenter.reported(scope, &report);
     report
+}
+
+/// The text an approved step's command typed before it, so its log lines keep leaving
+/// it out after the approval.
+fn typed_before(approved: Option<&ConfirmationDetail>) -> Typed {
+    approved.map_or_else(Typed::default, |confirmed| confirmed.typed.clone())
 }
 
 /// The tray acts in the foreground and runs routine actions on a live window without
@@ -872,6 +911,7 @@ fn tray_settings(timeout: Duration) -> Settings {
 fn action_result(
     report: Report,
     clause: &str,
+    typed: &Typed,
     remaining: &str,
     clarification: Option<PendingClarification>,
 ) -> StepResult {
@@ -918,6 +958,7 @@ fn action_result(
             remaining: remaining.trim().to_string(),
             clarification,
             gesture: None,
+            typed: typed.clone(),
         }),
         _ => None,
     };

@@ -12,7 +12,7 @@ use crate::{
 use howlpc::{
     actions::{
         contract::{Action as UiAction, ActionError, Operation, Route},
-        desktop::{Chord, Key, Modifiers},
+        desktop::Chord,
     },
     brain::models::{ModelFailure, ModelSettings},
     commands::guide,
@@ -23,7 +23,8 @@ use howlpc::{
     planner::{
         ActState, Action, Approval, ApprovalRequest, Approver, Boundaries, Clock, Control,
         Evidence, Execution, Executor, Impact, Inbox, Limits, Model, ModelError, Observer, Op,
-        Outcome, Prompt, Snapshot as Table, StepState, Stuck, Task, safety,
+        Outcome, Prompt, Snapshot as Table, StepState, Stuck, Task,
+        safety::{self, Slot},
     },
     safety::{
         FixedPolicy,
@@ -216,7 +217,11 @@ enum Halt {
     Declined(String),
     /// Nobody answered the question about this step in time.
     NoAnswer(String),
-    Blocked(String),
+    /// An administrator control, by its name and as the activity log names it.
+    Blocked {
+        name: String,
+        logged: String,
+    },
     Password,
     ModelOff,
 }
@@ -314,102 +319,34 @@ fn loop_operation(op: &Op) -> Option<Operation> {
     }
 }
 
-/// The activity log's instruction and action for `op`, described by Howl as
-/// [`safety::describe`] describes it. Text it types or a character key it presses is
-/// hidden in its own place in the description, so nothing else in it is searched.
-fn log_words(description: &str, op: &Op) -> (String, String) {
-    let hidden = |shown: String, hidden: String| {
-        description.strip_prefix(&shown).map_or_else(
-            || activity_log::HIDDEN_INSTRUCTION.to_owned(),
-            |rest| format!("{hidden}{rest}"),
-        )
-    };
-    match (op, loop_operation(op)) {
-        (Op::Type { text, .. }, _) => (
-            hidden(
-                format!("Type {}", safety::typed_quote(text)),
-                format!("Type {}", safety::typed_quote(activity_log::HIDDEN_TEXT)),
-            ),
-            activity_log::action_text(&Operation::SetValue(text.clone())),
-        ),
-        (_, Some(operation)) => (
-            description.to_owned(),
-            activity_log::action_text(&operation),
-        ),
-        (Op::Press { keys, .. }, None) if types_a_character(keys) => (
-            hidden(
-                format!("Press {keys}"),
-                format!("Press {}", activity_log::HIDDEN_TEXT),
-            ),
-            "press 1 character key (key not logged)".to_owned(),
-        ),
-        (Op::Press { keys, .. }, None) => (description.to_owned(), format!("press {keys}")),
-        (Op::Open { app }, None) => (description.to_owned(), format!("open {app}")),
-        (_, None) => (description.to_owned(), op.verb().to_owned()),
-    }
-}
-
 /// `element` named for the activity log as [`activity_log::control_text`] names it,
 /// judged against `words`, the user's own instructions: Howl's description always
 /// quotes the name, so it cannot show whether the user said it. Text in `typed`, which
-/// the task typed before, is left out of it. A name it keeps is quoted as
-/// [`safety::describe`] quotes it.
+/// the task typed before, is left out of it.
 fn log_target(element: &Element, op: &Op, words: &str, typed: &Typed) -> String {
     let operation = loop_operation(op);
-    let label = activity_log::control_text(
+    log_label(activity_log::control_text(
         &element.name,
         element.role,
         operation.as_ref(),
         typed,
         words,
-    );
+    ))
+}
+
+/// A control's name as [`activity_log::control_text`] wrote it, quoted as
+/// [`safety::describe`] quotes a name unless it is a kind such as "edit box".
+fn log_label(label: String) -> String {
     match label.as_str() {
         "edit box" | "document" | "control" => label,
         _ => safety::quote(&label, 60),
     }
 }
 
-/// `description` with every quoted copy of `element`'s name replaced by
-/// [`log_target`], as Windows can fill a control's name from what it holds. A Select
-/// quotes it twice, as the option chosen and as the control.
-fn log_description(
-    description: &str,
-    element: &Element,
-    op: &Op,
-    words: &str,
-    typed: &Typed,
-) -> String {
-    let quoted = safety::quote(&element.name, 60);
-    let target = log_target(element, op, words, typed);
-    if target == quoted {
-        return description.to_owned();
-    }
-    let masked = description.replace(&quoted, &target);
-    match op {
-        Op::Select { option, .. } if option.trim().eq_ignore_ascii_case(element.name.trim()) => {
-            masked.replace(&safety::quote(option, 60), &target)
-        }
-        _ => masked,
-    }
-}
-
 /// Whether pressing `keys` types a character, so a run of presses could spell out text.
-/// Ctrl+Alt counts too, as AltGr types characters on many layouts.
 fn types_a_character(keys: &str) -> bool {
-    keys.parse::<Chord>().is_ok_and(|chord| {
-        let printable = matches!(
-            chord.key,
-            Key::Letter(_)
-                | Key::Digit(_)
-                | Key::Space
-                | Key::Plus
-                | Key::Minus
-                | Key::Comma
-                | Key::Period
-        );
-        let Modifiers { ctrl, alt, .. } = chord.modifiers;
-        printable && ctrl == alt
-    })
+    keys.parse::<Chord>()
+        .is_ok_and(|chord| activity_log::typed_char(&chord).is_some())
 }
 
 /// The latest table the planner was given and the loop's snapshot it was read from.
@@ -418,8 +355,8 @@ struct Read {
     version: u64,
     snapshot: Snapshot,
     refs: HashMap<u32, ElementRef>,
-    /// The window's title, as the table gave it.
-    window: String,
+    /// The table the planner was given from it.
+    table: Table,
 }
 
 struct State<'d, 'p> {
@@ -446,43 +383,66 @@ impl State<'_, '_> {
         (self.people.stopped)()
     }
 
-    /// The control `op` acts on in the latest read.
-    fn element(&self, op: &Op) -> Option<&Element> {
+    /// The control with `id` in the latest read.
+    fn element_of(&self, id: u32) -> Option<&Element> {
         let read = self.last.as_ref()?;
-        let reference = read.refs.get(&op.control()?)?;
+        let reference = read.refs.get(&id)?;
         read.snapshot
             .elements
             .iter()
             .find(|element| element.reference == *reference)
     }
 
-    /// The activity log's instruction, control and action for `op`, described by Howl
-    /// as `description`, with no typed text and no field contents.
-    fn log_words(&self, description: &str, op: &Op) -> (String, String, String) {
-        let (instruction, action) = log_words(description, op);
-        let instruction = self.element(op).map_or_else(
-            || instruction.clone(),
-            |element| log_description(&instruction, element, op, &self.words, &self.typed),
-        );
-        let instruction = self.log_title(instruction, op);
-        let control = self.control_name(op).unwrap_or_else(|| "-".to_owned());
-        (instruction, control, action)
+    /// The control `op` acts on in the latest read.
+    fn element(&self, op: &Op) -> Option<&Element> {
+        self.element_of(op.control()?)
     }
 
-    /// `instruction` with the window's title, which [`safety::describe`] quotes last,
-    /// written without the text the task typed, this step's included, as titles often
-    /// repeat a search or a file name.
-    fn log_title(&self, instruction: String, op: &Op) -> String {
-        let Some(read) = &self.last else {
-            return instruction;
-        };
-        let title = format!(" in {}", safety::quote(&read.window, 60));
-        let Some(rest) = instruction.strip_suffix(&title) else {
-            return instruction;
-        };
+    /// The activity log's instruction, control and action for `op`. The instruction is
+    /// worded as [`safety::describe`] words it on the latest table, with each part that
+    /// is not Howl's own wording written for the log in its own place: text to type and
+    /// a character key hidden, a control named as [`log_target`] names it, and an
+    /// option, app or window title without the text the task typed, this step's
+    /// included. Nothing else is searched.
+    fn log_words(&self, op: &Op) -> (String, String, String) {
         let mut typed = self.typed.clone();
         typed.note(loop_operation(op).as_ref());
-        format!("{rest} in {}", safety::quote(&typed.hide(&read.window), 60))
+        let target = |id| {
+            self.element_of(id).map_or_else(
+                || "control".to_owned(),
+                |element| log_target(element, op, &self.words, &self.typed),
+            )
+        };
+        let instruction = match &self.last {
+            None => activity_log::HIDDEN_INSTRUCTION.to_owned(),
+            Some(read) => safety::describe_with(op, &read.table, &|slot| match slot {
+                Slot::Text(_) => safety::quote(activity_log::HIDDEN_TEXT, 80),
+                Slot::Keys(keys) if types_a_character(keys) => activity_log::HIDDEN_TEXT.to_owned(),
+                Slot::Keys(keys) => keys.to_owned(),
+                Slot::Control(row) => target(row.id),
+                Slot::Option(option)
+                    if self.element(op).is_some_and(|element| {
+                        option.trim().eq_ignore_ascii_case(element.name.trim())
+                    }) =>
+                {
+                    op.control().map_or_else(|| "control".to_owned(), target)
+                }
+                Slot::Option(text) | Slot::App(text) | Slot::Window(text) => {
+                    safety::quote(&typed.hide(text), 60)
+                }
+            }),
+        };
+        let action = match (op, loop_operation(op)) {
+            (_, Some(operation)) => activity_log::action_text(&operation),
+            (Op::Press { keys, .. }, None) if types_a_character(keys) => {
+                "press 1 character key (key not logged)".to_owned()
+            }
+            (Op::Press { keys, .. }, None) => format!("press {keys}"),
+            (Op::Open { app }, None) => format!("open {}", typed.hide(app)),
+            (_, None) => op.verb().to_owned(),
+        };
+        let control = self.control_name(op).unwrap_or_else(|| "-".to_owned());
+        (instruction, control, action)
     }
 
     /// The control `op` acts on in the latest read, named for the activity log as
@@ -501,8 +461,8 @@ impl State<'_, '_> {
     }
 
     /// Write the user's answer about `op` to the activity log.
-    fn log_answer(&self, description: &str, op: &Op, answer: Answer) {
-        let (instruction, control, action) = self.log_words(description, op);
+    fn log_answer(&self, op: &Op, answer: Answer) {
+        let (instruction, control, action) = self.log_words(op);
         (self.people.log)(Entry::answered(
             instruction,
             control,
@@ -527,19 +487,20 @@ impl State<'_, '_> {
             .map(|(reference, control)| (control.id, *reference))
             .collect();
         let controls = rows.into_iter().map(|(_, control)| control).collect();
-        self.last = Some(Read {
-            version: self.version,
-            snapshot,
-            refs,
-            window: window.clone(),
-        });
-        Table {
+        let table = Table {
             version: self.version,
             window,
             window_id,
             controls,
             focus: None,
-        }
+        };
+        self.last = Some(Read {
+            version: self.version,
+            snapshot,
+            refs,
+            table: table.clone(),
+        });
+        table
     }
 
     /// Show a window-level action for the outline's second; `false` when stopped.
@@ -567,8 +528,7 @@ impl State<'_, '_> {
             Op::Open { .. } | Op::Press { .. } => {
                 let (execution, ran) = self.run_on_desk(&action.op);
                 if let Some(outcome) = ran {
-                    let (instruction, control, words) =
-                        self.log_words(&safety::describe(action, table), &action.op);
+                    let (instruction, control, words) = self.log_words(&action.op);
                     (self.people.log)(Entry::window_step(
                         instruction,
                         control,
@@ -576,6 +536,10 @@ impl State<'_, '_> {
                         outcome,
                         approved.is_some(),
                     ));
+                }
+                match &action.op {
+                    Op::Press { keys, .. } => self.typed.note_key(keys),
+                    _ => self.typed.note(None),
                 }
                 execution
             }
@@ -700,7 +664,7 @@ impl State<'_, '_> {
             impact: product_impact(safety::classify(action, table)),
         };
         let description = safety::describe(action, table);
-        let (log_description, log_control, _) = self.log_words(&description, &action.op);
+        let (log_description, log_control, _) = self.log_words(&action.op);
         let State {
             desk,
             people,
@@ -780,7 +744,19 @@ impl State<'_, '_> {
                 Execution::Failed(secret_field::PASSWORD_REFUSAL.into())
             }
             StepOutcome::Blocked => {
-                self.halt = Some(Halt::Blocked(name));
+                let logged = report.target.as_ref().map_or_else(
+                    || "-".to_owned(),
+                    |target| {
+                        log_label(activity_log::control_text(
+                            &target.name,
+                            target.role,
+                            report.operation.as_ref(),
+                            &self.typed,
+                            &self.words,
+                        ))
+                    },
+                );
+                self.halt = Some(Halt::Blocked { name, logged });
                 Execution::Failed("Howl never runs administrator actions".into())
             }
             StepOutcome::Stopped => Execution::Failed(STOPPED_BY_USER.into()),
@@ -922,7 +898,7 @@ impl Approver for Bridge<'_, '_, '_> {
         let answer = (state.people.ask)(&Question::from_request(&request));
         // Stop logs its own line where it closed the question.
         if let Some(answer) = answer.filter(|answer| *answer != Answer::Stopped) {
-            state.log_answer(&request.description, &request.op, answer);
+            state.log_answer(&request.op, answer);
         }
         match answer {
             Some(Answer::Approved) => {
@@ -1210,26 +1186,18 @@ pub fn run(
             .find(|element| element.reference == *reference)
             .map(|element| log_target(element, op, &words, typed))
     };
-    ended(
-        &planned.task,
-        outcome,
-        state.halt,
-        stopped,
-        typed,
-        &target_of,
-    )
+    ended(&planned.task, outcome, state.halt, stopped, &target_of)
 }
 
 /// What the activity log keeps of why a task stopped on its own. It is written by Howl
 /// alone: model output and the text of a typing action may hold text Howl typed, so
 /// neither appears. An action is named by its kind, step and control, which is named as
-/// [`log_target`] names it, and a blocked control's name is written without `typed`.
+/// [`log_target`] names it, and so is a blocked control.
 fn stop_note(
     task: &Task,
     outcome: &Outcome,
     halt: Option<&Halt>,
     stopped: bool,
-    typed: &Typed,
     target_of: &dyn Fn(&Op) -> Option<String>,
 ) -> Option<String> {
     let action = |act: Option<howlpc::planner::ActId>| {
@@ -1257,10 +1225,9 @@ fn stop_note(
         None => "You declined an action.".to_owned(),
     };
     Some(match (outcome, halt) {
-        (_, Some(Halt::Blocked(name))) => format!(
-            "Howl never runs administrator actions (\"{}\").",
-            shell::brief(&typed.hide(name), 60)
-        ),
+        (_, Some(Halt::Blocked { logged, .. })) => {
+            format!("Howl never runs administrator actions ({logged}).")
+        }
         (_, Some(Halt::Password)) => secret_field::PASSWORD_REFUSAL.to_owned(),
         // Stop closes an open step question as a no; the user stopped, not declined.
         _ if stopped => return None,
@@ -1321,7 +1288,6 @@ fn ended(
     outcome: Outcome,
     halt: Option<Halt>,
     stopped: bool,
-    typed: &Typed,
     target_of: &dyn Fn(&Op) -> Option<String>,
 ) -> Ended {
     let queue = task.queue();
@@ -1338,11 +1304,11 @@ fn ended(
         1 => "1 step done.".to_owned(),
         done => format!("{done} steps done."),
     };
-    let note = stop_note(task, &outcome, halt.as_ref(), stopped, typed, target_of)
+    let note = stop_note(task, &outcome, halt.as_ref(), stopped, target_of)
         .map(|reason| format!("planner stopped: {reason} {progress}"));
     let stop = |message: String| (StepOutcome::Stopped, message, false);
     let (outcome, message, asked) = match (outcome, halt) {
-        (_, Some(Halt::Blocked(name))) => (
+        (_, Some(Halt::Blocked { name, .. })) => (
             StepOutcome::Blocked,
             format!(
                 "Stopped: Howl never runs administrator actions (\"{}\"). {progress}",
@@ -1803,8 +1769,10 @@ mod tests {
             self.shown.get() < self.stop_after
         }
 
-        fn step_done(&mut self, clause: &str, report: &Report) {
-            self.logged.borrow_mut().push(Entry::step(clause, report));
+        fn step_done(&mut self, clause: &str, report: &Report, typed: &Typed) {
+            self.logged
+                .borrow_mut()
+                .push(Entry::step_after(clause, report, typed));
         }
 
         fn step_done_naming(&mut self, clause: &str, report: &Report, control: &str) {
@@ -2699,6 +2667,167 @@ mod tests {
                 "{lines:#?}"
             );
         }
+    }
+
+    /// Run `acts`, one step each, in a window titled `title` with `controls`, and return
+    /// every log line and the stop note.
+    fn logged_run(
+        title: &str,
+        controls: &[(Role, &'static str)],
+        acts: &[&str],
+        words: &str,
+    ) -> Vec<String> {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(title, controls, &rig.log);
+        let mut script = Vec::new();
+        for (index, act) in acts.iter().enumerate() {
+            let step = index + 1;
+            script.push(format!(r#"{{"step":{step},"goal":"Goal {step}"}}"#));
+            script.push(act.replace("STEP", &step.to_string()));
+        }
+        script.push(r#"{"done":"Done."}"#.to_owned());
+        let script: Vec<&str> = script.iter().map(String::as_str).collect();
+        let ended = rig.run(&mut task(words), &mut model(&[&script]), true, usize::MAX);
+        let mut lines = rig.log_lines();
+        lines.extend(ended.note);
+        lines
+    }
+
+    fn assert_hidden(lines: &[String], value: &str) {
+        assert!(!lines.is_empty());
+        for line in lines {
+            assert!(!line.contains(value), "{value} leaked into {line}");
+        }
+    }
+
+    /// The title is its own slot: a control renamed for the log never stops the typed
+    /// text in the title from being hidden.
+    #[test]
+    fn a_title_that_quotes_the_control_name_still_hides_the_typed_text() {
+        let lines = logged_run(
+            "Search results for 4417 - \"Search\"",
+            &[(Role::Edit, "Search")],
+            &[r#"{"act":STEP,"step":STEP,"do":"type","control":1,"text":"4417"}"#],
+            "search for 4417",
+        );
+        assert_hidden(&lines, "4417");
+    }
+
+    /// Typed text joined to other characters in a title, label or option is still hidden.
+    #[test]
+    fn typed_text_joined_to_other_characters_is_hidden_in_title_and_labels() {
+        let lines = logged_run(
+            "4417.txt - Notepad",
+            &[
+                (Role::Edit, "Name"),
+                (Role::Button, "Open 4417.txt"),
+                (Role::Button, "Code4417"),
+            ],
+            &[
+                r#"{"act":STEP,"step":STEP,"do":"type","control":1,"text":"4417"}"#,
+                r#"{"act":STEP,"step":STEP,"do":"click","control":2}"#,
+                r#"{"act":STEP,"step":STEP,"do":"click","control":3}"#,
+            ],
+            "type 4417 into the name box, open it and copy the code",
+        );
+        assert_hidden(&lines, "4417");
+    }
+
+    /// Text typed one character key at a time is remembered like typed text.
+    #[test]
+    fn text_typed_key_by_key_is_hidden_in_a_later_label() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Form",
+            &[(Role::Edit, "Code"), (Role::Button, "Submit 417")],
+            &rig.log,
+        );
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"4"}"#,
+                r#"{"act":1,"step":1,"do":"press","keys":"4"}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"1"}"#,
+                r#"{"act":2,"step":1,"do":"press","keys":"1"}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"7"}"#,
+                r#"{"act":3,"step":1,"do":"press","keys":"7"}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"Submitted"}"#,
+                r#"{"act":4,"step":1,"do":"click","control":2}"#,
+            ],
+            &[r#"{"done":"Entered."}"#],
+        ]);
+        rig.run(
+            &mut task("enter the code and submit"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        let lines = rig.log_lines();
+        assert!(
+            lines.iter().any(|line| line.contains("action: click")),
+            "{lines:#?}"
+        );
+        assert_hidden(&lines, "417");
+    }
+
+    /// The stop note names a blocked control as its step line does: a text field by
+    /// its kind.
+    #[test]
+    fn the_administrator_stop_note_names_a_field_by_its_kind() {
+        let lines = logged_run(
+            "Form",
+            &[(Role::Edit, "Run as administrator 9876")],
+            &[r#"{"act":STEP,"step":STEP,"do":"click","control":1}"#],
+            "click the box",
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("administrator actions (edit box)")),
+            "{lines:#?}"
+        );
+        assert_hidden(&lines, "9876");
+    }
+
+    /// A Select's option is its own slot, hidden when it repeats typed text.
+    #[test]
+    fn a_select_option_that_repeats_typed_text_is_hidden() {
+        let lines = logged_run(
+            "Form",
+            &[(Role::Edit, "Code"), (Role::Button, "Select 4417")],
+            &[
+                r#"{"act":STEP,"step":STEP,"do":"type","control":1,"text":"4417"}"#,
+                r#"{"act":STEP,"step":STEP,"do":"select","control":2,"option":"4417","confirm":"Check first"}"#,
+            ],
+            "type the code and pick it",
+        );
+        assert!(lines.len() >= 2, "{lines:#?}");
+        assert_hidden(&lines, "4417");
+    }
+
+    /// A grammar chain keeps one record of what it typed across its clauses.
+    #[test]
+    fn a_grammar_chain_hides_typed_text_a_later_clause_repeats() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Form",
+            &[(Role::Edit, "Search"), (Role::Button, "Code 4417")],
+            &rig.log,
+        );
+        let mut model = model(&[&[r#"{"done":"Done."}"#]]);
+        tray_instruction(
+            &mut rig,
+            "type 4417 into Search, then click Code",
+            &mut model,
+        );
+        let lines = rig.log_lines();
+        assert_eq!(lines.len(), 2, "{lines:#?}");
+        assert_hidden(&lines, "4417");
     }
 
     /// Typed text the window's title or a blocked button repeats is hidden there too,

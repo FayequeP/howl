@@ -6,7 +6,11 @@
 
 use crate::shell::ConfirmationDetail;
 use howlpc::{
-    actions::{contract::Operation, gesture::Gesture},
+    actions::{
+        contract::Operation,
+        desktop::{Chord, Key, Modifiers},
+        gesture::Gesture,
+    },
     commands::speech::is_dictation,
     core::contract::{Report, StepOutcome},
     skills::{
@@ -104,8 +108,9 @@ impl Entry {
         Self::step_after(clause, report, &Typed::default())
     }
 
-    /// [`Entry::step`] for a step of a task or replay that typed `typed` before it.
-    fn step_after(clause: &str, report: &Report, typed: &Typed) -> Self {
+    /// [`Entry::step`] for a step of a task, replay or command that typed `typed` before
+    /// it.
+    pub fn step_after(clause: &str, report: &Report, typed: &Typed) -> Self {
         let operation = report.operation.as_ref();
         let approval = match (report.outcome, report.approved) {
             (_, true) => "approved by you".to_string(),
@@ -126,7 +131,7 @@ impl Entry {
                     .filter(|element| touched.contains(&element.reference))
                     .cloned();
                 (
-                    gesture_controls(gesture, controls, &instruction),
+                    gesture_controls(gesture, controls, typed, &instruction),
                     gesture.words(&report.before).action.to_string(),
                 )
             }
@@ -157,7 +162,7 @@ impl Entry {
             &detail.target,
             detail.role,
             Some(&detail.operation),
-            &Typed::default(),
+            &detail.typed,
             &instruction,
         );
         let (control, action) = match &detail.gesture {
@@ -175,7 +180,7 @@ impl Entry {
                 (
                     format!(
                         "{} (asked about {target})",
-                        gesture_controls(&approval.gesture, controls, &instruction)
+                        gesture_controls(&approval.gesture, controls, &detail.typed, &instruction)
                     ),
                     approval.words.action.to_string(),
                 )
@@ -293,22 +298,28 @@ impl Entry {
                 operation,
                 approved,
                 verification,
-            } => Self {
-                instruction: step(*index),
-                action: desktop_action(operation),
-                result: match verification {
-                    Some(verification) => outcome_text(StepOutcome::Completed(*verification)),
-                    None => "could not act",
+            } => {
+                match operation {
+                    DesktopOperation::Press { chord, .. } => typed.note_key(chord),
+                    _ => typed.note(None),
                 }
-                .into(),
-                approval: if *approved {
-                    "approved by you"
-                } else {
-                    "not needed"
+                Self {
+                    instruction: step(*index),
+                    action: desktop_action(operation),
+                    result: match verification {
+                        Some(verification) => outcome_text(StepOutcome::Completed(*verification)),
+                        None => "could not act",
+                    }
+                    .into(),
+                    approval: if *approved {
+                        "approved by you"
+                    } else {
+                        "not needed"
+                    }
+                    .into(),
+                    ..Self::note_for(step(*index))
                 }
-                .into(),
-                ..Self::note_for(step(*index))
-            },
+            }
             ReplayEvent::Passed {
                 step: index,
                 task_step,
@@ -370,26 +381,22 @@ pub fn control_text(
     typed: &Typed,
     instruction: &str,
 ) -> String {
-    let current: Vec<&str> = operation
-        .and_then(typed_text)
-        .map(str::trim)
-        .into_iter()
-        .collect();
-    let label = typed.hide_also(name, &current);
+    let label = typed.hide_also(name, operation.and_then(typed_text));
     match role {
         Role::Edit => "edit box".into(),
         Role::Document => "document".into(),
         Role::Button | Role::Checkbox => label,
-        Role::Other if label.trim().is_empty() || says(&field(instruction), label.trim()) => label,
+        Role::Other if label.trim().is_empty() || says(instruction, label.trim()) => label,
         Role::Other => "control".into(),
     }
 }
 
 /// The controls a gesture touched, each named as [`control_text`] names it. A gesture
-/// types nothing, so no typed value is left out.
+/// types nothing itself, so only text in `typed` is left out.
 fn gesture_controls(
     gesture: &Gesture,
     touched: impl IntoIterator<Item = Element>,
+    typed: &Typed,
     instruction: &str,
 ) -> String {
     let labels = Snapshot {
@@ -398,13 +405,7 @@ fn gesture_controls(
         elements: touched
             .into_iter()
             .map(|element| Element {
-                name: control_text(
-                    &element.name,
-                    element.role,
-                    None,
-                    &Typed::default(),
-                    instruction,
-                ),
+                name: control_text(&element.name, element.role, None, typed, instruction),
                 ..element
             })
             .collect(),
@@ -412,31 +413,78 @@ fn gesture_controls(
     gesture.words(&labels).controls
 }
 
-/// The text a task or replay has typed so far, so a later control whose label repeats
-/// it is logged without it.
-#[derive(Clone, Debug, Default)]
-pub struct Typed(Vec<String>);
+/// The text a task, replay or command has typed so far, so text an app shows later,
+/// such as a label or a title that repeats it, is logged without it. A run of character
+/// key presses counts as one typed value.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Typed {
+    values: Vec<String>,
+    /// The last value is a run of key presses that the next character key extends.
+    keys: bool,
+}
 
 impl Typed {
-    /// Remember the text `operation` types, if any.
+    /// Remember the text `operation` types, if any. Any action ends a run of keys.
     pub fn note(&mut self, operation: Option<&Operation>) {
+        self.keys = false;
         if let Some(value) = operation.and_then(typed_text).map(str::trim)
             && !value.is_empty()
         {
-            self.0.push(value.to_owned());
+            self.values.push(value.to_owned());
         }
     }
 
-    /// `text` with every value typed so far replaced where it stands as a whole word or
-    /// phrase, so short text never garbles the words around it.
-    pub fn hide(&self, text: &str) -> String {
-        self.hide_also(text, &[])
+    /// Remember the character `keys` type, if they type one, as part of a run.
+    pub fn note_key(&mut self, keys: &str) {
+        match keys.parse().ok().as_ref().and_then(typed_char) {
+            Some(typed) => match self.values.last_mut().filter(|_| self.keys) {
+                Some(run) => run.push(typed),
+                None => {
+                    self.values.push(typed.to_string());
+                    self.keys = true;
+                }
+            },
+            None => self.keys = false,
+        }
     }
 
-    /// [`Typed::hide`], and every occurrence of `parts` replaced too.
-    fn hide_also(&self, text: &str, parts: &[&str]) -> String {
-        let words: Vec<&str> = self.0.iter().map(String::as_str).collect();
-        hide(text, parts, &words).unwrap_or_else(|| text.to_string())
+    /// `text`, which an app wrote, with every value typed so far replaced: one of three
+    /// or more characters wherever it occurs, a shorter one where it stands as a whole
+    /// word, so a single letter never garbles the words around it.
+    pub fn hide(&self, text: &str) -> String {
+        self.hide_also(text, None)
+    }
+
+    /// [`Typed::hide`], with `current` typed too.
+    fn hide_also(&self, text: &str, current: Option<&str>) -> String {
+        let values = self
+            .values
+            .iter()
+            .map(String::as_str)
+            .chain(current.map(str::trim))
+            .filter(|value| !value.is_empty());
+        let (parts, words): (Vec<&str>, Vec<&str>) =
+            values.partition(|value| value.chars().count() >= 3);
+        hide(text, &parts, &words).unwrap_or_else(|| text.to_string())
+    }
+}
+
+/// The character a key chord types, if it types one. Ctrl+Alt counts, as AltGr types
+/// characters on many layouts.
+pub fn typed_char(chord: &Chord) -> Option<char> {
+    let Modifiers { ctrl, alt, .. } = chord.modifiers;
+    if ctrl != alt {
+        return None;
+    }
+    match chord.key {
+        Key::Letter(letter) => Some(letter),
+        Key::Digit(digit) => char::from_digit(u32::from(digit), 10),
+        Key::Space => Some(' '),
+        Key::Plus => Some('+'),
+        Key::Minus => Some('-'),
+        Key::Comma => Some(','),
+        Key::Period => Some('.'),
+        _ => None,
     }
 }
 
@@ -468,38 +516,52 @@ fn mentions_typing(clause: &str) -> bool {
 }
 
 /// Marks that join the letters or digits on either side into one word or number, as
-/// in 12,000, 12-3 or 12.5.
+/// in 12,000, 12-3 or 12.5, when judging whether the user named a control.
 const JOINERS: &str = ",.-/:_'";
 
-/// Whether `words` hold `name`, ignoring case, as a whole word or phrase.
-fn says(words: &str, name: &str) -> bool {
-    words
-        .char_indices()
-        .any(|(at, _)| whole_match(words, at, name).is_some())
+/// Whether `instruction`, as the log line writes it, holds `name` as a whole word or
+/// phrase. The match must lie in the part the line keeps, but whether it is whole is
+/// judged on the full wording, so a cut never turns "120" into "12…".
+fn says(instruction: &str, name: &str) -> bool {
+    let wording = whole(instruction);
+    let kept = match wording.char_indices().nth(FIELD_LIMIT) {
+        Some(_) => wording
+            .char_indices()
+            .nth(FIELD_LIMIT - 1)
+            .map_or(wording.len(), |(cut, _)| wording[..cut].trim_end().len()),
+        None => wording.len(),
+    };
+    wording.char_indices().any(|(at, _)| {
+        whole_match(&wording, at, name, JOINERS).is_some_and(|length| at + length <= kept)
+    })
 }
 
 /// The byte length of `name` at byte `at` of `text`, ignoring case, when it stands
-/// there as a whole word or phrase: on a side where `name` ends in a letter or digit,
-/// `text` has none beside it, directly or across one of the [`JOINERS`].
-fn whole_match(text: &str, at: usize, name: &str) -> Option<usize> {
+/// there whole: on a side where `name` ends in a letter or digit, `text` has none
+/// beside it, directly or across one of `joiners`.
+fn whole_match(text: &str, at: usize, name: &str, joiners: &str) -> Option<usize> {
     let length = prefix_match(&text[at..], name)?;
-    let before = joined(name.chars().next(), text[..at].chars().rev());
-    let after = joined(name.chars().next_back(), text[at + length..].chars());
+    let before = joined(name.chars().next(), text[..at].chars().rev(), joiners);
+    let after = joined(
+        name.chars().next_back(),
+        text[at + length..].chars(),
+        joiners,
+    );
     (!before && !after).then_some(length)
 }
 
 /// Whether `edge`, a letter or digit, joins the characters `beside` it into one word.
-fn joined(edge: Option<char>, mut beside: impl Iterator<Item = char>) -> bool {
+fn joined(edge: Option<char>, mut beside: impl Iterator<Item = char>, joiners: &str) -> bool {
     edge.is_some_and(char::is_alphanumeric)
         && match beside.next() {
             Some(c) if c.is_alphanumeric() => true,
-            Some(c) => JOINERS.contains(c) && beside.next().is_some_and(char::is_alphanumeric),
+            Some(c) => joiners.contains(c) && beside.next().is_some_and(char::is_alphanumeric),
             None => false,
         }
 }
 
 /// Replace in `clause` every case-insensitive occurrence of any of `parts`, and of any
-/// of `words` where it stands as a whole word or phrase, the longest first where they
+/// of `words` where no letter or digit is joined to it, the longest first where they
 /// overlap, in one pass, so a replacement is never searched again; `None` when none
 /// occurs, so the caller can hide the whole instruction.
 fn hide(clause: &str, parts: &[&str], words: &[&str]) -> Option<String> {
@@ -513,7 +575,7 @@ fn hide(clause: &str, parts: &[&str], words: &[&str]) -> Option<String> {
             .chain(
                 words
                     .iter()
-                    .filter_map(|word| whole_match(clause, at, word)),
+                    .filter_map(|word| whole_match(clause, at, word, "")),
             )
             .filter(|length| *length > 0)
             .max();
@@ -927,6 +989,7 @@ mod tests {
             remaining: String::new(),
             clarification: None,
             gesture: None,
+            typed: Typed::default(),
         };
         log.append(&Entry::answer(&detail, Answer::TimedOut, 30))
             .unwrap();
@@ -988,6 +1051,7 @@ mod tests {
             remaining: String::new(),
             clarification: None,
             gesture: None,
+            typed: Typed::default(),
         };
         let asked = ConfirmationDetail {
             impact: Impact::Delete,
@@ -1053,6 +1117,7 @@ mod tests {
             remaining: String::new(),
             clarification: None,
             gesture: None,
+            typed: Typed::default(),
         };
         let asked = ConfirmationDetail {
             clause: "open the label list".into(),
@@ -1112,6 +1177,7 @@ mod tests {
             remaining: String::new(),
             clarification: None,
             gesture: None,
+            typed: Typed::default(),
         };
         let mut lines = vec![Entry::step(&clause, &clicked).line()];
         for answer in [Answer::Approved, Answer::Declined, Answer::TimedOut] {
@@ -1149,6 +1215,49 @@ mod tests {
                 control,
                 "{name} in {clause}"
             );
+        }
+    }
+
+    /// The cut that shortens a long instruction never makes a longer number look like a
+    /// control's whole name.
+    #[test]
+    fn a_name_is_judged_whole_on_the_full_wording_not_the_cut() {
+        let head = format!("{} click order 12", "a".repeat(FIELD_LIMIT - 1 - 15));
+        let clause = format!("{head}0 now");
+        let clicked = report(
+            StepOutcome::Completed(Verification::Verified),
+            Role::Other,
+            "12",
+            Operation::Invoke,
+            false,
+        );
+        assert_eq!(Entry::step(&clause, &clicked).control, "control");
+    }
+
+    /// Text from an app hides a typed value of three or more characters wherever it
+    /// stands, and a shorter one only as a whole word.
+    #[test]
+    fn typed_text_is_hidden_in_app_text_by_its_length() {
+        let mut typed = Typed::default();
+        typed.note(Some(&Operation::SetValue("4417".into())));
+        for (text, hidden) in [
+            ("Code4417", "Code[typed text hidden]"),
+            ("Code:4417", "Code:[typed text hidden]"),
+            ("4417.txt - Notepad", "[typed text hidden].txt - Notepad"),
+            ("Delete 4417-A", "Delete [typed text hidden]-A"),
+        ] {
+            assert_eq!(typed.hide(text), hidden, "{text}");
+        }
+        let mut short = Typed::default();
+        short.note(Some(&Operation::SetValue("e".into())));
+        short.note(Some(&Operation::SetValue("ab".into())));
+        for (text, hidden) in [
+            ("Save", "Save"),
+            ("e mail", "[typed text hidden] mail"),
+            ("ab.cd", "[typed text hidden].cd"),
+            ("Tab", "Tab"),
+        ] {
+            assert_eq!(short.hide(text), hidden, "{text}");
         }
     }
 
@@ -1196,6 +1305,7 @@ mod tests {
             remaining: String::new(),
             clarification: None,
             gesture: None,
+            typed: Typed::default(),
         };
         assert_eq!(
             Entry::answer(&detail, Answer::Declined, 30).control,
@@ -1214,6 +1324,7 @@ mod tests {
             remaining: String::new(),
             clarification: None,
             gesture: None,
+            typed: Typed::default(),
         };
         let entry = Entry::answer(&detail, Answer::Stopped, 30);
         assert_eq!(entry.approval, STOPPED_ANSWER);
@@ -1706,6 +1817,49 @@ mod tests {
                 lines[4].contains("step 3 | control: Delete [typed text hidden] | action: click"),
                 "{lines:#?}"
             );
+        }
+
+        /// Text a replay types key by key is remembered like typed text.
+        #[test]
+        fn a_replay_hides_text_it_pressed_key_by_key_in_a_later_label() {
+            let mut typed = Typed::default();
+            let window = howlpc::skills::task::WindowView {
+                title: "Form".into(),
+                class: String::new(),
+                process: "notepad.exe".into(),
+            };
+            for (step, key) in ["4", "1", "7"].into_iter().enumerate() {
+                let press = DesktopOperation::Press {
+                    window: window.clone(),
+                    chord: key.into(),
+                };
+                Entry::replay(
+                    TASK,
+                    &ReplayEvent::Desktop {
+                        step,
+                        operation: &press,
+                        approved: false,
+                        verification: Some(Verification::Verified),
+                    },
+                    &mut typed,
+                );
+            }
+            let clicked = super::report(
+                StepOutcome::Completed(Verification::Verified),
+                Role::Button,
+                "Submit 417",
+                Operation::Invoke,
+                false,
+            );
+            let entry = Entry::replay(
+                TASK,
+                &ReplayEvent::Acted {
+                    step: 3,
+                    report: &clicked,
+                },
+                &mut typed,
+            );
+            assert_eq!(entry.control, "Submit [typed text hidden]");
         }
 
         #[test]

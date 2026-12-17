@@ -374,8 +374,8 @@ impl Presenter for Recorder<'_> {
         self.inner.about_to_act(preview)
     }
 
-    fn step_done(&mut self, clause: &str, report: &Report) {
-        self.inner.step_done(clause, report);
+    fn step_done(&mut self, clause: &str, report: &Report, typed: &Typed) {
+        self.inner.step_done(clause, report, typed);
     }
 
     fn step_done_naming(&mut self, clause: &str, report: &Report, control: &str) {

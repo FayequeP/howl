@@ -238,7 +238,7 @@ fn pointed(answer: Guided, control: Element) -> Guided {
 #[cfg(test)]
 mod tests {
     use crate::{
-        activity_log::Entry,
+        activity_log::{Entry, Typed},
         push_to_talk::{Event, Status},
         shell::{
             PendingClarification, Presenter, Preview, StepResult, execute_approved_in_window,
@@ -386,7 +386,7 @@ mod tests {
             true
         }
 
-        fn step_done(&mut self, clause: &str, report: &Report) {
+        fn step_done(&mut self, clause: &str, report: &Report, _typed: &Typed) {
             self.1.push((clause.to_string(), report.clone()));
         }
     }
