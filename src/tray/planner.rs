@@ -5,7 +5,7 @@
 //! a model can add a question but never remove one.
 
 use crate::{
-    activity_log::{self, Answer, Entry},
+    activity_log::{self, Answer, Entry, Typed},
     safety_controls::CONFIRM_TIMEOUT,
     shell::{self, Presenter, Preview, StepResult},
 };
@@ -351,11 +351,18 @@ fn log_words(description: &str, op: &Op) -> (String, String) {
 
 /// `element` named for the activity log as [`activity_log::control_text`] names it,
 /// judged against `words`, the user's own instructions: Howl's description always
-/// quotes the name, so it cannot show whether the user said it. A name it keeps is
-/// quoted as [`safety::describe`] quotes it.
-fn log_target(element: &Element, op: &Op, words: &str) -> String {
+/// quotes the name, so it cannot show whether the user said it. Text in `typed`, which
+/// the task typed before, is left out of it. A name it keeps is quoted as
+/// [`safety::describe`] quotes it.
+fn log_target(element: &Element, op: &Op, words: &str, typed: &Typed) -> String {
     let operation = loop_operation(op);
-    let label = activity_log::control_text(&element.name, element.role, operation.as_ref(), words);
+    let label = activity_log::control_text(
+        &element.name,
+        element.role,
+        operation.as_ref(),
+        typed,
+        words,
+    );
     match label.as_str() {
         "edit box" | "document" | "control" => label,
         _ => safety::quote(&label, 60),
@@ -365,9 +372,15 @@ fn log_target(element: &Element, op: &Op, words: &str) -> String {
 /// `description` with every quoted copy of `element`'s name replaced by
 /// [`log_target`], as Windows can fill a control's name from what it holds. A Select
 /// quotes it twice, as the option chosen and as the control.
-fn log_description(description: &str, element: &Element, op: &Op, words: &str) -> String {
+fn log_description(
+    description: &str,
+    element: &Element,
+    op: &Op,
+    words: &str,
+    typed: &Typed,
+) -> String {
     let quoted = safety::quote(&element.name, 60);
-    let target = log_target(element, op, words);
+    let target = log_target(element, op, words, typed);
     if target == quoted {
         return description.to_owned();
     }
@@ -422,6 +435,8 @@ struct State<'d, 'p> {
     timeout: Duration,
     /// The user's own instructions, which alone show whether they named a control.
     words: String,
+    /// The text the task has typed so far.
+    typed: Typed,
 }
 
 impl State<'_, '_> {
@@ -445,7 +460,7 @@ impl State<'_, '_> {
         let (instruction, action) = log_words(description, op);
         let instruction = self.element(op).map_or_else(
             || instruction.clone(),
-            |element| log_description(&instruction, element, op, &self.words),
+            |element| log_description(&instruction, element, op, &self.words, &self.typed),
         );
         let control = self.control_name(op).unwrap_or_else(|| "-".to_owned());
         (instruction, control, action)
@@ -456,7 +471,13 @@ impl State<'_, '_> {
     fn control_name(&self, op: &Op) -> Option<String> {
         self.element(op).map(|element| {
             let operation = loop_operation(op);
-            activity_log::control_text(&element.name, element.role, operation.as_ref(), &self.words)
+            activity_log::control_text(
+                &element.name,
+                element.role,
+                operation.as_ref(),
+                &self.typed,
+                &self.words,
+            )
         })
     }
 
@@ -653,6 +674,7 @@ impl State<'_, '_> {
             self.halt = Some(Halt::Password);
             return Execution::Failed(secret_field::PASSWORD_REFUSAL.into());
         }
+        self.typed.note(Some(&operation));
         let proposal = Proposal {
             action: UiAction { target, operation },
             impact: product_impact(safety::classify(action, table)),
@@ -665,12 +687,14 @@ impl State<'_, '_> {
             progress,
             timeout,
             words,
+            typed,
             ..
         } = self;
         let mut operator = TaskOperator {
             people,
             progress,
             words,
+            typed,
             approved,
             description,
             log_description,
@@ -758,6 +782,8 @@ struct TaskOperator<'a, 'p> {
     progress: &'a str,
     /// The user's own instructions, as [`State`] keeps them.
     words: &'a str,
+    /// The text the task typed before this step, as [`State`] keeps it.
+    typed: &'a Typed,
     approved: Option<Impact>,
     description: String,
     /// `description` as the activity log writes it: without the text it types or the
@@ -790,6 +816,7 @@ impl Operator for TaskOperator<'_, '_> {
                     &planned.target.name,
                     planned.target.role,
                     Some(planned.operation),
+                    self.typed,
                     self.words,
                 ),
                 activity_log::action_text(planned.operation),
@@ -965,10 +992,12 @@ pub struct Ended {
 }
 
 /// A task and the control ids its model has seen. The ids stay with the task, so
-/// steps queued before a question still reach the same controls after the answer.
+/// steps queued before a question still reach the same controls after the answer, as
+/// does the text it typed, so the log leaves it out of later lines too.
 pub struct PlanTask {
     task: Task,
     ids: Ids,
+    typed: Typed,
 }
 
 impl PlanTask {
@@ -988,6 +1017,7 @@ pub fn task(instruction: &str) -> PlanTask {
     PlanTask {
         task: Task::new(instruction, Limits::default()),
         ids: Ids::default(),
+        typed: Typed::default(),
     }
 }
 
@@ -1130,6 +1160,7 @@ pub fn run(
         halt: None,
         timeout,
         words: planned.task.instructions().join("\n"),
+        typed: std::mem::take(&mut planned.typed),
     });
     let task = &mut planned.task;
     let outcome = task.run(&mut Boundaries {
@@ -1148,6 +1179,8 @@ pub fn run(
     planned.ids = state.ids;
     let last = state.last;
     let words = state.words;
+    planned.typed = state.typed;
+    let typed = &planned.typed;
     let target_of = |op: &Op| {
         let read = last.as_ref()?;
         let reference = read.refs.get(&op.control()?)?;
@@ -1155,7 +1188,7 @@ pub fn run(
             .elements
             .iter()
             .find(|element| element.reference == *reference)
-            .map(|element| log_target(element, op, &words))
+            .map(|element| log_target(element, op, &words, typed))
     };
     ended(&planned.task, outcome, state.halt, stopped, &target_of)
 }
@@ -2595,6 +2628,46 @@ mod tests {
                 fields(line)[0],
                 "instruction: Type \"[typed text hidden]\" into edit box (edit) in \"Contact us - Example Shop\"",
                 "{line}"
+            );
+        }
+    }
+
+    /// A later button whose label repeats text the task typed loses that text in every
+    /// line about it: the question, the step and the note on why the task stopped.
+    #[test]
+    fn a_planner_log_line_hides_typed_text_a_later_button_repeats() {
+        let secret = "meet me at 5, code 4417";
+        for answer in [true, false] {
+            let mut rig = Rig::new();
+            rig.desk.windows[0] = Window::new(
+                "Messages",
+                &[(Role::Edit, "Message"), (Role::Button, secret)],
+                &rig.log,
+            );
+            let mut model = model(&[&[
+                r#"{"step":1,"goal":"The message is written"}"#,
+                &format!(r#"{{"act":1,"step":1,"do":"type","control":1,"text":"{secret}"}}"#),
+                r#"{"step":2,"goal":"The message is pinned"}"#,
+                r#"{"act":2,"step":2,"do":"click","control":2,"confirm":"Check first"}"#,
+                r#"{"done":"Pinned."}"#,
+            ]]);
+            let ended = rig.run(
+                &mut task(&format!("type {secret} into the message box and pin it")),
+                &mut model,
+                answer,
+                usize::MAX,
+            );
+            let mut lines = rig.log_lines();
+            lines.extend(ended.note);
+            assert!(lines.len() >= 3, "{lines:#?}");
+            for line in &lines {
+                assert!(!line.contains("4417"), "the typed text leaked into {line}");
+            }
+            assert!(
+                lines[1..]
+                    .iter()
+                    .all(|line| line.contains("\"[typed text hidden]\"")),
+                "{lines:#?}"
             );
         }
     }

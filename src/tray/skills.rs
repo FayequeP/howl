@@ -5,7 +5,7 @@
 //! risky step asks every time; no approval is ever stored.
 
 use crate::{
-    activity_log::{ActivityLog, Entry},
+    activity_log::{ActivityLog, Entry, Typed},
     shell::{NAME_LIMIT, Presenter, Preview, brief, intent},
     skills_confirm::ask_through,
     voice::{Finished, UpdateKind},
@@ -252,6 +252,7 @@ fn replay(
         log,
         post,
         stopped,
+        typed: Typed::default(),
     };
     let result = session::replay(&task, &mut desktop, &mut ui, &FixedPolicy, REPLAY_TIMEOUT);
     finished(result.reply)
@@ -285,6 +286,8 @@ struct TrayReplay<'a> {
     log: &'a ActivityLog,
     post: &'a dyn Fn(UpdateKind),
     stopped: &'a dyn Fn() -> bool,
+    /// The text the replay has typed so far.
+    typed: Typed,
 }
 
 impl ReplayUi for TrayReplay<'_> {
@@ -313,13 +316,14 @@ impl ReplayUi for TrayReplay<'_> {
     }
 
     fn ask(&mut self, request: &Confirmation) -> bool {
-        ask_through(self.task, request, self.stopped, &|question| {
+        ask_through(self.task, request, &self.typed, self.stopped, &|question| {
             (self.post)(UpdateKind::Confirm(question));
         })
     }
 
     fn record(&mut self, event: ReplayEvent<'_>) {
-        self.log.record(Entry::replay(self.task, &event));
+        self.log
+            .record(Entry::replay(self.task, &event, &mut self.typed));
     }
 }
 

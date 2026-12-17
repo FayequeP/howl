@@ -4,7 +4,7 @@
 //! for that answer.
 
 use crate::{
-    activity_log::{Answer, Entry, HIDDEN_INSTRUCTION, HIDDEN_TEXT, STOPPED_ANSWER},
+    activity_log::{Answer, Entry, HIDDEN_INSTRUCTION, HIDDEN_TEXT, STOPPED_ANSWER, Typed},
     shell::brief,
 };
 use howlpc::{safety::contract::Impact, skills::replay::Confirmation};
@@ -14,6 +14,8 @@ use std::{sync::mpsc, time::SystemTime};
 pub struct SavedStepQuestion {
     pub task: String,
     pub request: Confirmation,
+    /// The text the replay typed before this step.
+    pub typed: Typed,
     pub reply: mpsc::Sender<Answer>,
 }
 
@@ -40,7 +42,8 @@ impl SavedStepQuestion {
         text
     }
 
-    /// The activity log's record of the answer. Text the step would type is never in it.
+    /// The activity log's record of the answer. Text the step would type, or the replay
+    /// typed before it, is never in it.
     pub fn entry(&self, answer: Answer, limit_seconds: u64) -> Entry {
         let description = &self.request.description;
         let description = match self.request.value.as_deref() {
@@ -53,6 +56,7 @@ impl SavedStepQuestion {
                 None => description.clone(),
             },
         };
+        let description = self.typed.hide(&description);
         Entry {
             at: SystemTime::now(),
             instruction: format!(
@@ -91,9 +95,11 @@ fn opens_first(description: &str) -> Option<&str> {
 /// Hand the question to the window thread through `post` and wait for the answer. Only
 /// OK clicked in time approves; a question the window thread drops counts as no. A
 /// stopped replay asks nothing, and a yes that arrives once it is stopped is no.
+/// `typed` is the text the replay typed before, kept out of the log's record.
 pub fn ask_through(
     task: &str,
     request: &Confirmation,
+    typed: &Typed,
     stopped: &dyn Fn() -> bool,
     post: &dyn Fn(Box<SavedStepQuestion>),
 ) -> bool {
@@ -104,6 +110,7 @@ pub fn ask_through(
     post(Box::new(SavedStepQuestion {
         task: task.to_owned(),
         request: request.clone(),
+        typed: typed.clone(),
         reply,
     }));
     answer.recv() == Ok(Answer::Approved) && !stopped()
@@ -133,14 +140,20 @@ mod tests {
     /// The window thread: answers each question with `answer`, keeping the log line.
     fn answer_with(answer: Option<Answer>, request: &Confirmation) -> (bool, Option<String>) {
         let logged = std::sync::Mutex::new(None);
-        let approved = ask_through("weekly note", request, &|| false, &|question| {
-            let Some(answer) = answer else {
-                return;
-            };
-            *logged.lock().unwrap() =
-                Some(question.entry(answer, CONFIRM_TIMEOUT.as_secs()).line());
-            question.reply.send(answer).unwrap();
-        });
+        let approved = ask_through(
+            "weekly note",
+            request,
+            &Typed::default(),
+            &|| false,
+            &|question| {
+                let Some(answer) = answer else {
+                    return;
+                };
+                *logged.lock().unwrap() =
+                    Some(question.entry(answer, CONFIRM_TIMEOUT.as_secs()).line());
+                question.reply.send(answer).unwrap();
+            },
+        );
         (approved, logged.into_inner().unwrap())
     }
 
@@ -173,9 +186,15 @@ mod tests {
     #[test]
     fn a_stopped_replay_asks_nothing_and_an_ok_after_stop_is_no() {
         let posted = std::cell::Cell::new(false);
-        let approved = ask_through("weekly note", &request(None), &|| true, &|_| {
-            posted.set(true);
-        });
+        let approved = ask_through(
+            "weekly note",
+            &request(None),
+            &Typed::default(),
+            &|| true,
+            &|_| {
+                posted.set(true);
+            },
+        );
         assert!(!approved);
         assert!(!posted.get(), "a stopped replay opens no question");
 
@@ -183,6 +202,7 @@ mod tests {
         let approved = ask_through(
             "weekly note",
             &request(None),
+            &Typed::default(),
             &|| stopped.get(),
             &|question| {
                 stopped.set(true);
