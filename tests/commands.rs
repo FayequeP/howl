@@ -1112,6 +1112,37 @@ fn drags_name_both_ends_and_carry_the_gravest_hint() {
 }
 
 #[test]
+fn a_drag_to_a_number_slides_the_control_to_that_value() {
+    let slide = |to: &str| Gesture::Slide {
+        target: reference(5),
+        to: to.into(),
+    };
+    assert_eq!(
+        gesture("drag Font size to 50"),
+        (slide("50"), Impact::Routine)
+    );
+    assert_eq!(
+        gesture("drag the Font size slider to 12.5"),
+        (slide("12.5"), Impact::Routine)
+    );
+    assert_eq!(
+        gesture("drag Font size to -3"),
+        (slide("-3"), Impact::Routine)
+    );
+    for command in [
+        "drag Font size to fifty",
+        "drag Font size to 1e9",
+        "drag Font size to NaN",
+    ] {
+        assert_eq!(
+            resolve_gesture(command, &editor()),
+            GestureResolution::Unmatched,
+            "{command}"
+        );
+    }
+}
+
+#[test]
 fn menus_open_by_name_and_context_menus_by_their_control() {
     assert_eq!(
         gesture("open the File menu"),

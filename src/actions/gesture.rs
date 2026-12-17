@@ -15,7 +15,7 @@ use super::{
     input::PlayError,
 };
 use crate::{
-    commands::normalize_name,
+    commands::{drop_impact, normalize_name},
     safety::{
         assess_resolved_target,
         contract::{Decision, Impact, Proposal, SafetyGate},
@@ -60,6 +60,12 @@ pub enum Gesture {
         from: ElementRef,
         to: ElementRef,
     },
+    /// Drag a slider to a value: UI Automation's RangeValue sets it, with no pointer.
+    /// `to` is a finite number as the user wrote it.
+    Slide {
+        target: ElementRef,
+        to: String,
+    },
     OpenMenu(MenuSource),
     /// Open a menu and choose the item with exactly this name.
     Choose {
@@ -73,7 +79,7 @@ impl Gesture {
     /// click; a menu item is assessed separately once the menu is open.
     pub fn touched(&self) -> Vec<ElementRef> {
         match self {
-            Self::Click { target, .. } => vec![*target],
+            Self::Click { target, .. } | Self::Slide { target, .. } => vec![*target],
             Self::Drag { from, to } => vec![*from, *to],
             Self::OpenMenu(menu) | Self::Choose { menu, .. } => vec![menu.target()],
         }
@@ -96,6 +102,7 @@ impl Gesture {
                 ..
             } => format!("Double-clicking \"{target}\""),
             Self::Drag { .. } => format!("Dragging with \"{target}\""),
+            Self::Slide { to, .. } => format!("Dragging \"{target}\" to {to}"),
             Self::OpenMenu(_) => format!("Opening \"{target}\""),
             Self::Choose { item, .. } if crate::commands::same_name(item, target) => {
                 format!("Choosing \"{target}\"")
@@ -119,6 +126,7 @@ impl Gesture {
                 ..
             } => format!("Done: double-clicked \"{target}\"."),
             Self::Drag { .. } => format!("Done: dragged \"{target}\"."),
+            Self::Slide { to, .. } => format!("Done: \"{target}\" is at {to}."),
             Self::OpenMenu(_) => format!("Done: opened \"{target}\"."),
             Self::Choose { item, .. } => format!("Done: chose \"{item}\"."),
         }
@@ -169,6 +177,14 @@ impl Gesture {
                     "drag",
                     format!("{from} onto {to}"),
                     format!("Drag \"{from}\" onto \"{to}\""),
+                )
+            }
+            Self::Slide { target, to } => {
+                let target = name(*target);
+                (
+                    "drag",
+                    format!("{target} to {to}"),
+                    format!("Drag \"{target}\" to {to}"),
                 )
             }
             Self::OpenMenu(MenuSource::Opener(opener)) => {
@@ -227,6 +243,7 @@ pub enum Method {
     ShowContextMenu,
     /// Synthesized mouse or keyboard input under a foreground lease.
     Input,
+    RangeValue,
     /// Nothing: the list's items were already on screen.
     AlreadyShown,
 }
@@ -242,6 +259,11 @@ pub enum Effect {
     /// The menu closed and the choice took effect: a combo box shows the item, or the
     /// window changed.
     ItemChosen,
+    /// A slider reads back the value it was set to.
+    ValueSet,
+    /// The drop took effect: the dragged control left its place (see
+    /// [`left_its_place`]), or a drop that copies showed in its window.
+    Dropped,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -281,6 +303,9 @@ pub enum GestureError {
     TimedOut,
     /// A key or mouse button could not be released. No more input is sent until it is.
     InputStuck,
+    /// The drag ran, but no drop was seen to take effect, or a slider did not read back
+    /// its new value.
+    NothingMoved,
 }
 
 impl From<ActionError> for GestureError {
@@ -324,6 +349,11 @@ pub trait GestureExecutor {
         to: ElementRef,
         stop: &dyn Fn() -> bool,
     ) -> Result<GestureReport, GestureError>;
+
+    /// Set a slider to `value` through UI Automation's RangeValue pattern, never with
+    /// the pointer. `Unavailable` when the control has no such pattern, is read-only, or
+    /// `value` is outside its range.
+    fn slide(&mut self, target: ElementRef, value: f64) -> Result<GestureReport, GestureError>;
 
     fn open_menu(
         &mut self,
@@ -459,14 +489,46 @@ pub fn run(
             Ok(executor.click(*target, *click, &stop)?)
         }
         Gesture::Drag { from, to } => {
-            let source = clear(executor, snapshot, *from, "drag", &mut guard)?;
-            let destination = clear(executor, snapshot, *to, "drop onto", &mut guard)?;
+            let (source, source_asked) = assess(
+                executor,
+                snapshot,
+                *from,
+                "drag",
+                Impact::Routine,
+                &mut guard,
+            )?;
+            let dropped = snapshot
+                .elements
+                .iter()
+                .find(|element| element.reference == *to)
+                .map_or(Impact::Routine, |element| drop_impact(&element.name));
+            let (destination, destination_asked) =
+                assess(executor, snapshot, *to, "drop onto", dropped, &mut guard)?;
+            // A drop moves what is dragged, as a file into another folder, so a drag
+            // whose ends did not already ask asks once as a move.
+            if !source_asked && !destination_asked {
+                assess(executor, snapshot, *from, "move", Impact::Move, &mut guard)?;
+            }
             refuse_password(executor.is_password(Field::Control(*to)))?;
             outline(executor, source, "drag", &mut guard)?;
             outline(executor, destination, "drop onto", &mut guard)?;
             refuse_password(executor.is_password(Field::Control(*to)))?;
             let stop = || guard.operator.stopped() || guard.operator.paused();
-            Ok(executor.drag(*from, *to, &stop)?)
+            let report = executor.drag(*from, *to, &stop)?;
+            if !report.observed {
+                return Err(GestureStop::Failed(GestureError::NothingMoved));
+            }
+            Ok(report)
+        }
+        Gesture::Slide { target, to } => {
+            let value = slide_value(to).ok_or(GestureError::Unavailable)?;
+            let element = clear(executor, snapshot, *target, "drag", &mut guard)?;
+            outline(executor, element, "drag", &mut guard)?;
+            let report = executor.slide(*target, value)?;
+            if !report.observed {
+                return Err(GestureStop::Failed(GestureError::NothingMoved));
+            }
+            Ok(report)
         }
         Gesture::OpenMenu(menu) => {
             let what = opening(*menu);
@@ -622,24 +684,37 @@ fn clear<'s>(
     what: &str,
     guard: &mut Guard,
 ) -> Result<&'s Element, GestureStop> {
+    assess(executor, snapshot, target, what, Impact::Routine, guard).map(|(element, _)| element)
+}
+
+/// [`clear`], starting from `impact` rather than routine, so the control's own name can
+/// only make it graver. Also returns whether the user was asked.
+fn assess<'s>(
+    executor: &mut dyn GestureExecutor,
+    snapshot: &'s Snapshot,
+    target: ElementRef,
+    what: &str,
+    impact: Impact,
+    guard: &mut Guard,
+) -> Result<(&'s Element, bool), GestureStop> {
     let proposal = Proposal {
         action: Action {
             target,
             operation: Operation::Invoke,
         },
-        impact: Impact::Routine,
+        impact,
     };
     let (proposal, element) =
         assess_resolved_target(snapshot, proposal, guard.require_confirmation)
             .map_err(|error| GestureStop::Failed(error.into()))?;
     match guard.gate.assess(&proposal) {
-        Decision::Allow => Ok(element),
+        Decision::Allow => Ok((element, false)),
         Decision::Block => Err(GestureStop::Blocked),
         Decision::Confirm(impact) => {
             let what = format!("{what} '{}'", element.name);
             let bounds = executor.bounds(target);
             if guard.operator.confirm(element, impact, &what, bounds) {
-                Ok(element)
+                Ok((element, true))
             } else {
                 Err(GestureStop::Declined(impact))
             }
@@ -715,11 +790,50 @@ fn loose_wordings(name: &str) -> Vec<String> {
     wordings
 }
 
+/// The value of a slide, `to` as the user wrote it: a plain decimal number such as
+/// "50", "-3" or "12.5". Anything else, such as words or an exponent, is not one.
+pub fn slide_value(to: &str) -> Option<f64> {
+    let digits = to.strip_prefix('-').unwrap_or(to);
+    let plain = !digits.is_empty()
+        && digits.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && digits.chars().filter(|&c| c == '.').count() <= 1
+        && digits.chars().any(|c| c.is_ascii_digit());
+    plain.then(|| to.parse().ok()).flatten()
+}
+
+/// Whether a dragged control left its place, from two readings of its window's controls
+/// in order: it is listed a different number of times (moved out, as a file into a
+/// folder, or copied in), or a control listed just before it changed (moved within, as
+/// a reordered list item). Anything else, such as only a selection or a status line
+/// changing, is not a drag's effect. A control not listed before cannot be shown to move.
+pub fn left_its_place<T: PartialEq>(
+    before: &[T],
+    after: &[T],
+    is_source: impl Fn(&T) -> bool,
+) -> bool {
+    let places = |reading: &[T]| -> Vec<usize> {
+        (0..reading.len())
+            .filter(|&at| is_source(&reading[at]))
+            .collect()
+    };
+    let (was, is) = (places(before), places(after));
+    if was.is_empty() {
+        return false;
+    }
+    if was.len() != is.len() {
+        return true;
+    }
+    was.iter().zip(&is).any(|(&was, &is)| {
+        was.checked_sub(1).map(|at| &before[at]) != is.checked_sub(1).map(|at| &after[at])
+    })
+}
+
 /// What a [`FixtureGestures`] did, in order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FixtureStep {
     Clicked(ElementRef, Click),
     Dragged(ElementRef, ElementRef),
+    Slid(ElementRef, String),
     Opened(MenuSource),
     Chose(String),
     Closed,
@@ -830,7 +944,13 @@ impl GestureExecutor for FixtureGestures {
             return Err(GestureError::Stopped);
         }
         self.log.push(FixtureStep::Dragged(from, to));
-        Ok(self.report(Method::Input, Effect::WindowChanged))
+        Ok(self.report(Method::Input, Effect::Dropped))
+    }
+
+    fn slide(&mut self, target: ElementRef, value: f64) -> Result<GestureReport, GestureError> {
+        self.live(target)?;
+        self.log.push(FixtureStep::Slid(target, value.to_string()));
+        Ok(self.report(Method::RangeValue, Effect::ValueSet))
     }
 
     fn open_menu(

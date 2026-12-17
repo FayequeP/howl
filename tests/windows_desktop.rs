@@ -610,12 +610,19 @@ $colors.AccessibleName = 'Colors'
 $colors.Location = New-Object Drawing.Point(300, 40)
 $colors.Size = New-Object Drawing.Size(160, 80)
 $colors.Add_SelectedIndexChanged({ $form.Text = 'Howl color ' + $colors.SelectedItem })
+$level = New-Object Windows.Forms.TrackBar
+$level.AccessibleName = 'Level'
+$level.Minimum = 0
+$level.Maximum = 10
+$level.Location = New-Object Drawing.Point(300, 250)
+$level.Size = New-Object Drawing.Size(160, 45)
+$level.Add_ValueChanged({ $form.Text = 'Howl level ' + $level.Value })
 $secret = New-Object Windows.Forms.TextBox
 $secret.UseSystemPasswordChar = $true
 $secret.AccessibleName = 'Secret'
 $secret.Location = New-Object Drawing.Point(20, 260)
 $secret.Width = 200
-$form.Controls.AddRange(@($size, $double, $notes, $source, $target, $colors, $secret))
+$form.Controls.AddRange(@($size, $double, $notes, $source, $target, $colors, $level, $secret))
 $form.Add_Shown({ $form.Activate() })
 [Windows.Forms.Application]::Run($form)
 "#;
@@ -889,6 +896,42 @@ fn double_click_and_drag_take_effect_and_hold_nothing() {
     assert_eq!(result.unwrap().verification(), Verification::Verified);
     assert!(!windows_with_title("Howl dropped").is_empty());
     assert!(left_button_up());
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn a_slider_drag_sets_its_value_through_range_value_without_the_pointer() {
+    let mut fixture = GestureFixture::launch();
+    let (result, asked) = fixture.run(
+        |s| Gesture::Slide {
+            target: named(s, "Level"),
+            to: "7".into(),
+        },
+        false,
+        &|| false,
+    );
+    let report = result.unwrap();
+    assert_eq!(report.method, Method::RangeValue);
+    assert_eq!(report.verification(), Verification::Verified);
+    assert!(
+        asked.is_empty(),
+        "a slider is not moved anywhere: {asked:?}"
+    );
+    assert!(!windows_with_title("Howl level 7").is_empty());
+
+    let (result, _) = fixture.run(
+        |s| Gesture::Slide {
+            target: named(s, "Level"),
+            to: "11".into(),
+        },
+        false,
+        &|| false,
+    );
+    assert_eq!(
+        result,
+        Err(GestureStop::Failed(GestureError::Unavailable)),
+        "a value past the end is refused, not clamped"
+    );
 }
 
 #[test]

@@ -2,7 +2,7 @@ use super::contract::{
     Bounds, ChangeKind, Element, ElementRef, Role, Snapshot, TreeQuality, UiEvent, UiEvents,
     UiReader,
 };
-use crate::actions::NativeExecutor;
+use crate::actions::{NativeExecutor, gesture::left_its_place};
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -895,6 +895,27 @@ impl Observation {
             _ => false,
         };
         caption || text || self.windows != after.windows || self.foreground != after.foreground
+    }
+}
+
+impl Observation {
+    /// Whether a drag of the control named `name` took effect between this reading and
+    /// `after`: the control left its place in the window (see [`left_its_place`]), as a
+    /// file dropped into a folder or a reordered item does, or a drop that copies showed
+    /// in the window's title or opened or closed a window of its process. Other text
+    /// changing, such as a selection or a status line, is not a drop.
+    pub(crate) fn dropped_to(&self, after: &Self, name: &[u16]) -> bool {
+        let caption = matches!(
+            (&self.caption, &after.caption),
+            (Some(before), Some(after)) if before != after
+        );
+        let moved = match (&self.text, &after.text) {
+            (Some(before), Some(after)) => left_its_place(before, after, |text| {
+                text.len() > name.len() && text[..name.len()] == *name && text[name.len()] == 0
+            }),
+            _ => false,
+        };
+        moved || caption || self.windows != after.windows
     }
 }
 

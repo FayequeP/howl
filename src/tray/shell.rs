@@ -683,6 +683,7 @@ fn same_kind(a: &Gesture, b: &Gesture) -> bool {
     match (a, b) {
         (Gesture::Click { click: a, .. }, Gesture::Click { click: b, .. }) => a == b,
         (Gesture::Drag { .. }, Gesture::Drag { .. }) => true,
+        (Gesture::Slide { to: a, .. }, Gesture::Slide { to: b, .. }) => a == b,
         (Gesture::OpenMenu(a), Gesture::OpenMenu(b)) => same_source(*a, *b),
         (
             Gesture::Choose {

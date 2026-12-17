@@ -524,18 +524,83 @@ fn a_pause_cancels_a_drag_in_progress() {
         &[("Report", Role::Other), ("Archive", Role::Other)],
         Vec::new(),
     );
-    let result = execute_command_in_window(
+    let asked = say_to(&mut desk, &mut Shown::default(), "drag Report to Archive");
+    let confirmation = asked.confirmation.expect("a drag asks as a move");
+    let result = execute_approved_in_window(
         &mut desk,
         &mut Paused,
-        "drag Report to Archive",
-        false,
-        None,
-        None,
+        &confirmation,
         None,
         Duration::from_millis(50),
     );
     assert_eq!(result.outcome, StepOutcome::Stopped);
     assert!(desk.gestures.log.is_empty(), "nothing was dropped");
+}
+
+#[test]
+fn a_drag_asks_as_a_move_onto_a_folder_and_as_a_delete_onto_the_recycle_bin() {
+    let mut desk = Desk::new(
+        &[
+            ("Report.txt", Role::Other),
+            ("Archive", Role::Other),
+            ("Recycle Bin", Role::Other),
+        ],
+        Vec::new(),
+    );
+    let asked = say_to(
+        &mut desk,
+        &mut Shown::default(),
+        "drag Report.txt to Archive",
+    );
+    let question = asked.confirmation.expect("a move asks");
+    assert_eq!(
+        (question.target.as_str(), question.impact),
+        ("Report.txt", Impact::Move)
+    );
+    assert!(desk.gestures.log.is_empty(), "nothing moves before a yes");
+    let result = approve(&mut desk, &question);
+    assert_eq!(
+        result.outcome,
+        StepOutcome::Completed(Verification::Verified)
+    );
+    assert_eq!(result.message, "Done: dragged \"Report.txt\".");
+
+    let asked = say_to(
+        &mut desk,
+        &mut Shown::default(),
+        "drag Report.txt to Recycle Bin",
+    );
+    let question = asked.confirmation.expect("a delete asks");
+    assert_eq!(
+        (question.target.as_str(), question.impact),
+        ("Recycle Bin", Impact::Delete)
+    );
+    let result = approve(&mut desk, &question);
+    assert_eq!(
+        result.outcome,
+        StepOutcome::Completed(Verification::Verified),
+        "one yes to the delete is enough"
+    );
+}
+
+#[test]
+fn a_drag_that_moved_nothing_says_it_failed_not_done() {
+    let mut desk = Desk::new(
+        &[("Report.txt", Role::Other), ("Archive", Role::Other)],
+        Vec::new(),
+    );
+    desk.gestures.effective = false;
+    let asked = say_to(
+        &mut desk,
+        &mut Shown::default(),
+        "drag Report.txt to Archive",
+    );
+    let result = approve(&mut desk, &asked.confirmation.expect("a move asks"));
+    assert_eq!(
+        result.outcome,
+        StepOutcome::ActionFailed(ActionError::Unavailable)
+    );
+    assert!(!result.message.contains("Done"), "{}", result.message);
 }
 
 fn say_to(desk: &mut Desk, shown: &mut Shown, command: &str) -> StepResult {

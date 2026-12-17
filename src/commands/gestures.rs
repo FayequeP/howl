@@ -3,7 +3,7 @@
 //!
 //! - `right-click|right click <name>`, `double-click|double click <name>`,
 //!   `left-click|left click <name>`
-//! - `drag [and drop] <name> to|onto|into|on <name>`
+//! - `drag [and drop] <name> to|onto|into|on <name>`, and `drag <slider> to <number>`
 //! - `open the <name> menu|list|drop-down|dropdown`, and
 //!   `open the context menu of|for|on <name>`
 //! - `choose|select|pick|click <item> from|in|on the <name> menu|list|drop-down|box`,
@@ -18,7 +18,7 @@
 
 use super::{MatchMode, Targets, find_matches, named_impact, splits, strip_prefix_ci, unquote};
 use crate::{
-    actions::gesture::{Click, Gesture, MenuSource},
+    actions::gesture::{Click, Gesture, MenuSource, slide_value},
     safety::contract::Impact,
     uia::contract::{Element, Role, Snapshot, TreeQuality},
 };
@@ -291,6 +291,26 @@ fn click(targets: Targets, name: &str, click: Click) -> GestureResolution {
 }
 
 fn drag(targets: Targets, from: &str, to: &str) -> GestureResolution {
+    let to_value = to.trim();
+    if slide_value(to_value).is_some() && matches!(find(targets, to, CLICK_ROLES), Found::None) {
+        let named = from.trim();
+        let slider = named
+            .len()
+            .checked_sub(" slider".len())
+            .filter(|&at| named.is_char_boundary(at) && named[at..].eq_ignore_ascii_case(" slider"))
+            .map_or(named, |at| &named[..at]);
+        return match find(targets, slider, CLICK_ROLES) {
+            Found::One(slider) => proposal(
+                Gesture::Slide {
+                    target: slider.reference,
+                    to: to_value.to_owned(),
+                },
+                &[&slider.name],
+            ),
+            Found::Many(elements) => ambiguous(&elements),
+            Found::None => GestureResolution::Unmatched,
+        };
+    }
     match (
         find(targets, from, CLICK_ROLES),
         find(targets, to, CLICK_ROLES),

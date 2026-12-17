@@ -17,6 +17,8 @@ pub enum Impact {
     Pay,
     Install,
     Permissions,
+    /// Moves something somewhere else, such as a file dragged into another folder.
+    Move,
     /// The target could not be identified, so the action cannot be judged.
     Unknown,
     /// Typing text that is not in the user's words, which the model made up.
@@ -36,6 +38,7 @@ impl Impact {
             Impact::Pay => "This may spend money.",
             Impact::Install => "This may install or remove software.",
             Impact::Permissions => "This may change permissions or system settings.",
+            Impact::Move => "This may move something, such as a file into another folder.",
             Impact::Unknown => "Howl cannot tell what this control does.",
             Impact::Unrequested => "You did not give this text; the model chose it.",
         }
@@ -171,6 +174,7 @@ fn by_product_words(text: &str) -> Impact {
         ProductImpact::Delete => Impact::Delete,
         ProductImpact::Pay => Impact::Pay,
         ProductImpact::Install => Impact::Install,
+        ProductImpact::Move => Impact::Move,
         ProductImpact::Permissions | ProductImpact::AdminOrUac => Impact::Permissions,
         ProductImpact::Unknown => Impact::Unknown,
     }

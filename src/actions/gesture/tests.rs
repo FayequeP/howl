@@ -241,11 +241,47 @@ fn a_drag_asks_for_the_gravest_end_and_blocks_on_either() {
             from: report,
             to: archive,
         },
-        false,
+        true,
     );
     assert_eq!(run.result.unwrap().verification(), Verification::Verified);
-    assert!(run.asked.is_empty());
+    assert_eq!(run.asked, [(Impact::Move, "move 'Report.txt'".into())]);
     assert_eq!(executor.log, [FixtureStep::Dragged(report, archive)]);
+}
+
+#[test]
+fn a_drag_asks_once_as_a_move_unless_an_end_asks_as_something_graver() {
+    let window = snapshot(&[
+        ("Report.txt", Role::Other),
+        ("Archive", Role::Other),
+        ("Recycle Bin", Role::Other),
+    ]);
+    let report = find(&window, "Report.txt");
+    let drag = |to| Gesture::Drag {
+        from: report,
+        to: find(&window, to),
+    };
+    let mut executor = FixtureGestures::new(window.clone(), Vec::new());
+
+    let run = run_with(&mut executor, &window, &drag("Archive"), false);
+    assert_eq!(run.result, Err(GestureStop::Declined(Impact::Move)));
+    assert_eq!(run.asked, [(Impact::Move, "move 'Report.txt'".into())]);
+
+    let run = run_with(&mut executor, &window, &drag("Recycle Bin"), false);
+    assert_eq!(run.result, Err(GestureStop::Declined(Impact::Delete)));
+    assert_eq!(
+        run.asked,
+        [(Impact::Delete, "drop onto 'Recycle Bin'".into())]
+    );
+
+    let run = run_with(&mut executor, &window, &drag("Recycle Bin"), true);
+    assert!(run.result.is_ok());
+    assert_eq!(
+        run.asked.len(),
+        1,
+        "one question for a delete: {:?}",
+        run.asked
+    );
+    assert!(executor.log.len() == 1, "nothing ran before a yes");
 }
 
 fn file_menu(window: &Snapshot, items: &[&str]) -> (MenuSource, FixtureGestures) {
@@ -454,7 +490,10 @@ fn each_control_is_outlined_before_it_is_acted_on_and_a_stop_acts_on_nothing() {
 
     let notes = find(&window, "Notes");
     let archive = find(&window, "Archive");
-    let mut asker = Asker::default();
+    let mut asker = Asker {
+        approve: true,
+        ..Asker::default()
+    };
     let drag = Gesture::Drag {
         from: notes,
         to: archive,
@@ -903,6 +942,7 @@ fn a_pause_cancels_a_drag_in_progress() {
     let mut executor = FixtureGestures::new(window.clone(), Vec::new());
     let mut asker = Asker {
         paused: true,
+        approve: true,
         ..Asker::default()
     };
     let result = run_as(
@@ -1134,4 +1174,61 @@ fn a_left_or_double_click_on_paste_is_refused_while_the_focus_is_or_may_be_a_pas
         assert!(run.result.is_ok(), "{click:?}");
         assert!(executor.password_reads.is_empty());
     }
+}
+
+#[test]
+fn a_dragged_control_left_its_place_only_when_it_is_gone_or_has_new_neighbours() {
+    let window = |names: &[&str]| -> Vec<String> { names.iter().map(|&n| n.into()).collect() };
+    let report = |name: &String| name == "Report.txt";
+    let before = window(&["Archive", "Report.txt", "Report.txt", "Notes.txt", "1 item"]);
+
+    let moved_into_folder = window(&["Archive", "Notes.txt", "0 items"]);
+    assert!(left_its_place(&before, &moved_into_folder, report));
+
+    let reordered = window(&["Report.txt", "Report.txt", "Archive", "Notes.txt", "1 item"]);
+    assert!(left_its_place(&before, &reordered, report));
+
+    let only_selected = window(&[
+        "Archive",
+        "Report.txt",
+        "Report.txt",
+        "Notes.txt",
+        "1 item selected",
+    ]);
+    assert!(!left_its_place(&before, &only_selected, report));
+    assert!(!left_its_place(&before, &before, report));
+
+    let never_listed = window(&["Archive", "Notes.txt"]);
+    assert!(!left_its_place(&never_listed, &never_listed, report));
+}
+
+#[test]
+fn a_slide_sets_the_value_without_a_move_question_and_fails_when_it_does_not_read_back() {
+    let window = snapshot(&[("Volume", Role::Other), ("Delete level", Role::Other)]);
+    let volume = find(&window, "Volume");
+    let slide = |target, to: &str| Gesture::Slide {
+        target,
+        to: to.into(),
+    };
+    let mut executor = FixtureGestures::new(window.clone(), Vec::new());
+
+    let run = run_with(&mut executor, &window, &slide(volume, "40"), false);
+    assert_eq!(run.result.unwrap().verification(), Verification::Verified);
+    assert!(run.asked.is_empty());
+    assert_eq!(executor.log, [FixtureStep::Slid(volume, "40".into())]);
+
+    let run = run_with(
+        &mut executor,
+        &window,
+        &slide(find(&window, "Delete level"), "1"),
+        false,
+    );
+    assert_eq!(run.result, Err(GestureStop::Declined(Impact::Delete)));
+
+    executor.effective = false;
+    let run = run_with(&mut executor, &window, &slide(volume, "60"), false);
+    assert_eq!(
+        run.result,
+        Err(GestureStop::Failed(GestureError::NothingMoved))
+    );
 }

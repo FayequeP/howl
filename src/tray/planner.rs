@@ -284,6 +284,7 @@ fn product_impact(impact: Impact) -> ProductImpact {
         Impact::Pay => ProductImpact::Pay,
         Impact::Install => ProductImpact::Install,
         Impact::Permissions => ProductImpact::Permissions,
+        Impact::Move => ProductImpact::Move,
         Impact::Unknown => ProductImpact::Unknown,
         Impact::Unrequested => ProductImpact::Routine,
     }
@@ -296,6 +297,7 @@ fn planner_impact(impact: ProductImpact) -> Impact {
         ProductImpact::Delete => Impact::Delete,
         ProductImpact::Pay => Impact::Pay,
         ProductImpact::Install => Impact::Install,
+        ProductImpact::Move => Impact::Move,
         ProductImpact::Permissions | ProductImpact::AdminOrUac => Impact::Permissions,
         ProductImpact::Unknown => Impact::Unknown,
     }
