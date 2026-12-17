@@ -1,4 +1,4 @@
-use crate::guide::{self, GuideFollowUp, Guided};
+use crate::guide::{self, GuideFollowUp, Guided, Tour};
 use howlpc::{
     actions::{
         contract::{ActionError, Operation, Route},
@@ -77,6 +77,8 @@ pub struct StepResult {
     pub bounds: Option<Bounds>,
     /// The title of a dialog an action opened, which the instruction followed.
     pub dialog: Option<String>,
+    /// A guide answer's steps, for the overlay to annotate.
+    pub tour: Option<Tour>,
 }
 
 impl StepResult {
@@ -89,6 +91,7 @@ impl StepResult {
             executed_any: false,
             bounds: None,
             dialog: None,
+            tour: None,
         }
     }
 }
@@ -416,11 +419,16 @@ fn open_guided_menu(
         original_command: OPEN_IT.into(),
         spoken,
         remaining: String::new(),
-        guide: Some(Box::new(GuideFollowUp::OpenMenu { menu, item, bounds })),
+        guide: Some(Box::new(GuideFollowUp::OpenMenu {
+            menu: menu.clone(),
+            item: item.clone(),
+            bounds,
+        })),
     };
     let mut result = action_result(report, OPEN_IT, "", Some(follow_up));
     if result.outcome == StepOutcome::Completed(Verification::Verified) {
         result.message = format!("Opened {shown_menu}. \"{shown_item}\" is in this menu.");
+        result.tour = guide::opened_menu_tour(scope, &menu, bounds, &item);
     }
     result
 }
@@ -929,6 +937,7 @@ fn action_result(
         executed_any: matches!(report.outcome, StepOutcome::Completed(_)),
         bounds: report.bounds,
         dialog: report.dialog,
+        tour: None,
     }
 }
 

@@ -1,8 +1,9 @@
 use std::time::Duration;
 
 use super::{
+    annotation::{Annotations, Badge, Stage},
     contract::TargetRect,
-    label::{INK, Metrics, SURFACE},
+    label::{INK, Metrics, SLATE, SURFACE},
     layout::{Companion, Marker},
 };
 
@@ -235,6 +236,156 @@ pub(super) fn paint_marker(
         canvas.image(local(at, window), pixels);
     }
     canvas
+}
+
+/// The annotation window: each step's badge as a disc with a light halo, an earlier
+/// step's in slate, the current one's in `accent` and a later one's in ink; the
+/// current control's highlight ring and the arrow to it in `accent`, haloed so they
+/// show on dark controls; and the note as a light box with a faint ink keyline. The
+/// numbers and the note's text go in [`badge_text_box`] and [`note_text_boxes`].
+pub(super) fn paint_annotations(shown: &Annotations, metrics: &Metrics, accent: u32) -> Canvas {
+    let window = shown.window;
+    let mut canvas = Canvas::new(window.width(), window.height());
+    let halo = metrics.halo as f32;
+    if let Some(ring) = shown.ring {
+        let control = local(ring, window);
+        let bounds = edges(control);
+        let radius = metrics.outline_radius as f32;
+        let inner = metrics.border as f32;
+        let outer = (metrics.border + metrics.ring) as f32;
+        let area = control.grown(metrics.ring_reach() + 1);
+        canvas.shape(area, HALO, |x, y| {
+            band(rounded(bounds, radius, x, y), inner - halo, outer + halo) * 0.9
+        });
+        canvas.shape(area, accent, |x, y| {
+            band(rounded(bounds, radius, x, y), inner, outer)
+        });
+    }
+    if let Some(arrow) = shown.arrow {
+        let at = |(x, y): (i32, i32)| ((x - window.left) as f32, (y - window.top) as f32);
+        let (from, tip) = (at(arrow.from), at(arrow.to));
+        let length = (tip.0 - from.0).hypot(tip.1 - from.1).max(1.0);
+        let (ux, uy) = ((tip.0 - from.0) / length, (tip.1 - from.1) / length);
+        let head = metrics.arrow_head as f32;
+        let base = (tip.0 - ux * head, tip.1 - uy * head);
+        let wing = (uy * head / 2.0, -ux * head / 2.0);
+        let corners = [
+            tip,
+            (base.0 + wing.0, base.1 + wing.1),
+            (base.0 - wing.0, base.1 - wing.1),
+        ];
+        let shaft = metrics.arrow as f32 / 2.0;
+        let distance = move |x: f32, y: f32| {
+            (segment_distance((x, y), from, base) - shaft).min(triangle_distance((x, y), corners))
+        };
+        let area = TargetRect {
+            left: from.0.min(tip.0) as i32,
+            top: from.1.min(tip.1) as i32,
+            right: from.0.max(tip.0) as i32 + 1,
+            bottom: from.1.max(tip.1) as i32 + 1,
+        }
+        .grown(metrics.arrow_head + metrics.halo + 1);
+        canvas.shape(area, HALO, |x, y| {
+            (halo + 0.5 - distance(x, y)).clamp(0.0, 1.0) * 0.9
+        });
+        canvas.shape(area, accent, |x, y| (0.5 - distance(x, y)).clamp(0.0, 1.0));
+    }
+    for badge in &shown.badges {
+        let disc = local(badge.at, window);
+        let radius = disc.width() as f32 / 2.0 - halo;
+        let (cx, cy) = (
+            (disc.left + disc.right) as f32 / 2.0,
+            (disc.top + disc.bottom) as f32 / 2.0,
+        );
+        let fill = match badge.stage {
+            Stage::Earlier => SLATE,
+            Stage::Current => accent,
+            Stage::Later => INK,
+        };
+        canvas.shape(disc, HALO, |x, y| {
+            (radius + halo + 0.5 - (x - cx).hypot(y - cy)).clamp(0.0, 1.0) * 0.9
+        });
+        canvas.shape(disc, fill, |x, y| {
+            (radius + 0.5 - (x - cx).hypot(y - cy)).clamp(0.0, 1.0)
+        });
+    }
+    if let Some(note) = shown.note {
+        let area = local(note, window);
+        let bounds = edges(area);
+        let radius = (2 * metrics.outline_radius) as f32;
+        canvas.shape(area, SURFACE, |x, y| {
+            (0.5 - rounded(bounds, radius, x, y)).clamp(0.0, 1.0) * PLAIN_SURFACE
+        });
+        canvas.shape(area, INK, |x, y| {
+            band(rounded(bounds, radius, x, y), -1.0, 0.0) * 0.24
+        });
+    }
+    canvas
+}
+
+/// Where a badge's number, `width` pixels wide, goes in the annotation window: centred
+/// on the badge.
+pub(super) fn badge_text_box(badge: &Badge, window: TargetRect, width: i32) -> TargetRect {
+    let disc = local(badge.at, window);
+    let left = (disc.left + disc.right - width) / 2;
+    TargetRect {
+        left,
+        right: left + width + 1,
+        ..disc
+    }
+}
+
+/// Where each of `lines` lines of the note's text goes in the annotation window.
+pub(super) fn note_text_boxes(
+    shown: &Annotations,
+    metrics: &Metrics,
+    lines: usize,
+) -> Vec<TargetRect> {
+    let Some(note) = shown.note.map(|note| local(note, shown.window)) else {
+        return Vec::new();
+    };
+    (0..lines as i32)
+        .map(|line| {
+            let top = note.top + metrics.vertical_padding + line * metrics.line_height;
+            TargetRect {
+                left: note.left + metrics.note_padding,
+                top,
+                right: note.right - metrics.note_padding,
+                bottom: (top + metrics.line_height).min(note.bottom),
+            }
+        })
+        .collect()
+}
+
+/// Distance from `point` to the segment from `a` to `b`.
+fn segment_distance(point: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let along =
+        ((point.0 - a.0) * dx + (point.1 - a.1) * dy) / (dx * dx + dy * dy).max(f32::EPSILON);
+    let along = along.clamp(0.0, 1.0);
+    (point.0 - a.0 - along * dx).hypot(point.1 - a.1 - along * dy)
+}
+
+/// Signed distance from `point` to a triangle's edges, negative inside: the farthest
+/// it is outside any edge.
+fn triangle_distance(point: (f32, f32), corners: [(f32, f32); 3]) -> f32 {
+    (0..3)
+        .map(|index| {
+            let (a, b, c) = (
+                corners[index],
+                corners[(index + 1) % 3],
+                corners[(index + 2) % 3],
+            );
+            let length = (b.0 - a.0).hypot(b.1 - a.1).max(f32::EPSILON);
+            let normal = ((b.1 - a.1) / length, (a.0 - b.0) / length);
+            let side = |p: (f32, f32)| (p.0 - a.0) * normal.0 + (p.1 - a.1) * normal.1;
+            if side(c) > 0.0 {
+                -side(point)
+            } else {
+                side(point)
+            }
+        })
+        .fold(f32::MIN, f32::max)
 }
 
 /// Where each of `lines` lines of text goes in the pill window: one line
@@ -472,5 +623,104 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn guide(current: usize) -> (Annotations, Metrics) {
+        let metrics = Metrics::at_dpi(96);
+        let label = companion(DESKTOP, Some(TARGET), None, (180, 28), &metrics)
+            .unwrap()
+            .bounds();
+        let targets = [
+            Some(TargetRect {
+                left: 40,
+                top: 60,
+                right: 100,
+                bottom: 84,
+            }),
+            Some(TARGET),
+            Some(TargetRect {
+                left: 1200,
+                top: 700,
+                right: 1300,
+                bottom: 730,
+            }),
+        ];
+        let shown = super::super::annotation::annotate(
+            DESKTOP,
+            label,
+            &targets,
+            current,
+            metrics.note_size(120, 1),
+            &metrics,
+        )
+        .unwrap();
+        (shown, metrics)
+    }
+
+    #[test]
+    fn badges_show_earlier_steps_dimmed_and_the_current_one_in_the_accent() {
+        let (shown, metrics) = guide(1);
+        let canvas = paint_annotations(&shown, &metrics, ACCENT);
+        let fills: Vec<u32> = shown
+            .badges
+            .iter()
+            .map(|badge| {
+                let disc = local(badge.at, shown.window);
+                canvas.pixel((disc.left + disc.right) / 2, (disc.top + disc.bottom) / 2)
+            })
+            .collect();
+        assert_eq!(fills, [opaque(SLATE), opaque(ACCENT), opaque(INK)]);
+    }
+
+    #[test]
+    fn the_current_control_gets_a_haloed_ring_and_stays_uncovered() {
+        let (shown, metrics) = guide(1);
+        let canvas = paint_annotations(&shown, &metrics, ACCENT);
+        let control = local(TARGET, shown.window);
+        let y = (control.top + control.bottom) / 2;
+        let ring = control.left - metrics.border - metrics.ring / 2;
+        assert_eq!(canvas.pixel(ring, y), opaque(ACCENT));
+        let halo = canvas.pixel(control.left - metrics.ring_reach(), y);
+        assert_eq!(halo >> 24, 230, "light halo");
+        assert_eq!(canvas.pixel((control.left + control.right) / 2, y), 0);
+    }
+
+    #[test]
+    fn the_arrow_is_drawn_from_the_label_to_the_ring() {
+        let (shown, metrics) = guide(1);
+        let canvas = paint_annotations(&shown, &metrics, ACCENT);
+        let arrow = shown.arrow.unwrap();
+        for share in [0.1, 0.5, 0.95] {
+            let x = arrow.from.0 + ((arrow.to.0 - arrow.from.0) as f32 * share) as i32;
+            let y = arrow.from.1 + ((arrow.to.1 - arrow.from.1) as f32 * share) as i32;
+            let pixel = canvas.pixel(x - shown.window.left, y - shown.window.top);
+            assert_eq!(pixel, opaque(ACCENT), "{share} of the way at ({x}, {y})");
+        }
+    }
+
+    #[test]
+    fn the_note_is_a_light_box_with_its_lines_inside_the_padding() {
+        let (shown, metrics) = guide(1);
+        let canvas = paint_annotations(&shown, &metrics, ACCENT);
+        let note = local(shown.note.unwrap(), shown.window);
+        let centre = canvas.pixel((note.left + note.right) / 2, (note.top + note.bottom) / 2);
+        assert_eq!(centre >> 24, (PLAIN_SURFACE * 255.0).round() as u32);
+        let boxes = note_text_boxes(&shown, &metrics, 2);
+        assert_eq!(boxes.len(), 2);
+        for line in boxes {
+            assert_eq!(line.left, note.left + metrics.note_padding);
+            assert_eq!(line.right, note.right - metrics.note_padding);
+            assert!(line.bottom <= note.bottom, "{line:?} in {note:?}");
+        }
+    }
+
+    #[test]
+    fn a_badge_number_is_centred_on_its_disc() {
+        let (shown, _) = guide(0);
+        let badge = shown.badges[0];
+        let at = badge_text_box(&badge, shown.window, 8);
+        let disc = local(badge.at, shown.window);
+        assert_eq!((at.top, at.bottom), (disc.top, disc.bottom));
+        assert!(((at.left + at.right) - (disc.left + disc.right)).abs() <= 1);
     }
 }

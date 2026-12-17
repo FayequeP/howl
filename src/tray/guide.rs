@@ -24,6 +24,40 @@ pub(crate) enum GuideFollowUp {
     Choose { target: String },
 }
 
+/// A guide answer's steps as the overlay annotates them, the user on step `current`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Tour {
+    pub steps: Vec<TourStep>,
+    pub current: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TourStep {
+    /// Where the step's control is, or `None` while it is not on screen yet.
+    pub bounds: Option<Bounds>,
+    pub note: String,
+}
+
+impl Tour {
+    /// The steps `notes` names, the first `bounds.len()` with their controls at
+    /// `bounds`, the user on the last of those. `None` without a step to be on.
+    pub(crate) fn new(notes: Vec<String>, bounds: &[Option<Bounds>]) -> Option<Self> {
+        let steps: Vec<TourStep> = notes
+            .into_iter()
+            .enumerate()
+            .map(|(index, note)| TourStep {
+                bounds: bounds.get(index).copied().flatten(),
+                note,
+            })
+            .collect();
+        let current = bounds
+            .len()
+            .checked_sub(1)?
+            .min(steps.len().checked_sub(1)?);
+        Some(Self { steps, current })
+    }
+}
+
 pub(crate) enum Guided {
     /// The answer to show, with the control to outline and the control it points at, if
     /// any. Nothing was acted on.
@@ -94,8 +128,12 @@ fn answer(scope: &mut dyn Scope, command: &str, spoken: bool, request: GuideRequ
         );
     };
     let message = guide::message(&request.target, &located);
+    let tour = Tour::new(
+        guide::step_notes(&request.target, &located),
+        &[Some(bounds)],
+    );
     if !matches!(located, Located::InMenu { .. }) {
-        return pointed(shown(SHOWN, message, Some(bounds), None), found);
+        return pointed(shown(SHOWN, message, Some(bounds), None), found, tour);
     }
     if request.open_menu {
         return Guided::OpenMenu {
@@ -117,7 +155,26 @@ fn answer(scope: &mut dyn Scope, command: &str, spoken: bool, request: GuideRequ
         Some(bounds),
         follow_up(command, spoken, Some(guide)),
     );
-    pointed(answer, found)
+    pointed(answer, found, tour)
+}
+
+/// The steps after the menu `menu` at `menu_bounds` opened: its opener, done, then
+/// `item`, now pointed at in the open menu when it can be found there.
+pub(crate) fn opened_menu_tour(
+    scope: &mut dyn Scope,
+    menu: &str,
+    menu_bounds: Bounds,
+    item: &str,
+) -> Option<Tour> {
+    let snapshot = scope.snapshot();
+    let item_bounds = match guide::locate(item, &snapshot, |element| scope.opens_menu(element)) {
+        Located::Here(element) => scope.bounds(element.reference),
+        _ => None,
+    };
+    Tour::new(
+        guide::menu_step_notes(menu, item),
+        &[Some(menu_bounds), item_bounds],
+    )
 }
 
 /// "open it": open exactly the opener the answer outlined, or nothing.
@@ -172,15 +229,12 @@ fn choose(scope: &mut dyn Scope, reply: &str, spoken: bool, target: &str) -> Gui
         };
         return answer(scope, &format!("where is {reply}"), spoken, request);
     };
+    let here = Located::Here(&picked);
     match scope.bounds(picked.reference) {
         Some(bounds) => pointed(
-            shown(
-                SHOWN,
-                guide::message(&reply, &Located::Here(&picked)),
-                Some(bounds),
-                None,
-            ),
-            picked,
+            shown(SHOWN, guide::message(&reply, &here), Some(bounds), None),
+            picked.clone(),
+            Tour::new(guide::step_notes(&reply, &here), &[Some(bounds)]),
         ),
         None => shown(
             StepOutcome::Unmatched,
@@ -222,21 +276,26 @@ fn shown(
             executed_any: false,
             bounds,
             dialog: None,
+            tour: None,
         }),
         None,
     )
 }
 
-/// The same answer, naming the control it points at.
-fn pointed(answer: Guided, control: Element) -> Guided {
+/// The same answer, naming the control it points at and with the steps to annotate.
+fn pointed(answer: Guided, control: Element, tour: Option<Tour>) -> Guided {
     match answer {
-        Guided::Shown(result, _) => Guided::Shown(result, Some(control)),
+        Guided::Shown(mut result, _) => {
+            result.tour = tour;
+            Guided::Shown(result, Some(control))
+        }
         other => other,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::{Tour, TourStep};
     use crate::{
         activity_log::Entry,
         push_to_talk::{Event, Status},
@@ -823,5 +882,84 @@ mod tests {
             "The Format... menu is no longer where I pointed, so nothing was opened."
         );
         assert!(window.executed.is_empty());
+    }
+
+    fn step(bounds: Option<Bounds>, note: &str) -> TourStep {
+        TourStep {
+            bounds,
+            note: note.into(),
+        }
+    }
+
+    #[test]
+    fn a_control_in_the_window_is_one_annotated_step() {
+        let result = run(&mut Window::default(), "where is the Settings button", None);
+        assert_eq!(
+            result.tour,
+            Some(Tour {
+                steps: vec![step(Some(place(SETTINGS)), "\"Settings\" is here")],
+                current: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn a_closed_menu_item_is_two_steps_and_open_it_moves_to_the_second() {
+        let mut window = Window::default();
+        let first = run(&mut window, "where is Save as", None);
+        assert_eq!(
+            first.tour,
+            Some(Tour {
+                steps: vec![
+                    step(Some(place(FILE)), "Open File"),
+                    step(None, "Choose \"Save as\""),
+                ],
+                current: 0,
+            })
+        );
+        window.controls.push((7, Role::Button, "Save as"));
+        let pending = first.clarification.unwrap();
+        let opened = run(&mut window, "open it", Some(&pending));
+        assert_eq!(clicked(&window), [FILE]);
+        assert_eq!(
+            opened.tour,
+            Some(Tour {
+                steps: vec![
+                    step(Some(place(FILE)), "Open File"),
+                    step(Some(place(7)), "Choose \"Save as\""),
+                ],
+                current: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn an_item_not_found_in_the_opened_menu_is_the_current_step_without_a_control() {
+        let mut window = Window::default();
+        let first = run(&mut window, "where is Save as", None);
+        let opened = run(&mut window, "open it", first.clarification.as_ref());
+        let tour = opened.tour.unwrap();
+        assert_eq!(tour.current, 1);
+        assert_eq!(tour.steps[1], step(None, "Choose \"Save as\""));
+    }
+
+    #[test]
+    fn answers_that_point_at_nothing_have_no_steps() {
+        let mut window = Window::default();
+        window.hidden.push(SETTINGS);
+        for command in ["where is Frobnicate", "where is Settings"] {
+            let result = run(&mut window, command, None);
+            assert_eq!(result.bounds, None, "{command}: {}", result.message);
+            assert_eq!(result.tour, None, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_command_that_acts_is_never_annotated_as_a_guide() {
+        let mut window = Window::default();
+        let result = run(&mut window, "click Settings", None);
+        assert_eq!(clicked(&window), [SETTINGS]);
+        assert_eq!(result.bounds, Some(place(SETTINGS)));
+        assert_eq!(result.tour, None);
     }
 }

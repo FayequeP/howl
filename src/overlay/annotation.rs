@@ -1,0 +1,485 @@
+//! Where a guide's annotations go: a numbered badge on each step's control and, for
+//! the current step, a highlight ring, an arrow from the label and a short note.
+
+use super::{contract::TargetRect, label::Metrics};
+
+/// Where a step stands in the guide.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Stage {
+    /// Done already, so its badge is dimmed.
+    Earlier,
+    Current,
+    Later,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Badge {
+    pub at: TargetRect,
+    /// The step's number, counting from 1.
+    pub number: usize,
+    pub stage: Stage,
+}
+
+/// A straight arrow from the label to the current step's ring, tip at `to`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Arrow {
+    pub from: (i32, i32),
+    pub to: (i32, i32),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Annotations {
+    pub badges: Vec<Badge>,
+    /// The current step's control, pulled in from the work area's edges so the ring
+    /// drawn just outside it stays in the work area.
+    pub ring: Option<TargetRect>,
+    pub arrow: Option<Arrow>,
+    /// The current step's note, beside its control.
+    pub note: Option<TargetRect>,
+    /// Everything above: the annotation window.
+    pub window: TargetRect,
+}
+
+/// The annotations for a guide whose steps point at `targets`, the user on step
+/// `current`, with the label (the companion) at `label` and the current step's note
+/// `note` pixels in size. Everything stays in `work`. A step whose control is not on
+/// screen, or not on this work area, gets no badge. The note goes beside the current
+/// control, clear of it, the label, the badges and the arrow when space allows, else
+/// clear of the control, else wherever it fits. `None` when nothing is on screen.
+pub(super) fn annotate(
+    work: TargetRect,
+    label: TargetRect,
+    targets: &[Option<TargetRect>],
+    current: usize,
+    note: (i32, i32),
+    metrics: &Metrics,
+) -> Option<Annotations> {
+    let reach = metrics.ring_reach();
+    let visible = |index: usize| {
+        targets
+            .get(index)
+            .copied()
+            .flatten()
+            .and_then(|target| target.intersection(work))
+            .map(|target| pulled_in(target, work, reach))
+    };
+    let ring = visible(current);
+    let side = metrics.badge;
+    let badges: Vec<Badge> = (0..targets.len())
+        .filter(|_| work.width() >= side && work.height() >= side)
+        .filter_map(|index| {
+            let corner = visible(index)?.grown(reach);
+            let left = (corner.left - side / 2)
+                .min(work.right - side)
+                .max(work.left);
+            let top = (corner.top - side / 2)
+                .min(work.bottom - side)
+                .max(work.top);
+            Some(Badge {
+                at: rect(left, top, left + side, top + side),
+                number: index + 1,
+                stage: match index.cmp(&current) {
+                    std::cmp::Ordering::Less => Stage::Earlier,
+                    std::cmp::Ordering::Equal => Stage::Current,
+                    std::cmp::Ordering::Greater => Stage::Later,
+                },
+            })
+        })
+        .collect();
+    let arrow = ring.and_then(|ring| {
+        let outer = ring.grown(reach);
+        if label.intersection(outer.grown(metrics.gap)).is_some() {
+            return None;
+        }
+        let from = nearest(label, centre(outer));
+        let to = nearest(outer, from);
+        let length = f64::from(to.0 - from.0).hypot(f64::from(to.1 - from.1));
+        (length >= f64::from(2 * metrics.arrow_head)).then_some(Arrow { from, to })
+    });
+    let note = ring.map(|ring| {
+        let size = (note.0.min(work.width()), note.1.min(work.height()));
+        let mut avoid: Vec<TargetRect> = badges.iter().map(|badge| badge.at).collect();
+        avoid.push(label);
+        place_note(work, ring.grown(reach + metrics.gap), size, &avoid, arrow)
+    });
+    let arrow_room = arrow.map(|arrow| {
+        let (from, to) = (arrow.from, arrow.to);
+        rect(
+            from.0.min(to.0),
+            from.1.min(to.1),
+            from.0.max(to.0) + 1,
+            from.1.max(to.1) + 1,
+        )
+        .grown(metrics.arrow_head + metrics.halo)
+    });
+    let window = ring
+        .map(|ring| ring.grown(reach + 1))
+        .into_iter()
+        .chain(badges.iter().map(|badge| badge.at))
+        .chain(note)
+        .chain(arrow_room)
+        .reduce(TargetRect::union)?
+        .intersection(work)?;
+    Some(Annotations {
+        badges,
+        ring,
+        arrow,
+        note,
+        window,
+    })
+}
+
+const fn rect(left: i32, top: i32, right: i32, bottom: i32) -> TargetRect {
+    TargetRect {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
+
+/// `target` pulled in from any edge of `work` closer than `by`, unless that leaves
+/// nothing of it.
+fn pulled_in(target: TargetRect, work: TargetRect, by: i32) -> TargetRect {
+    let inner = work.grown(-by);
+    let pulled = rect(
+        target.left.max(inner.left),
+        target.top.max(inner.top),
+        target.right.min(inner.right),
+        target.bottom.min(inner.bottom),
+    );
+    if pulled.width() > 0 && pulled.height() > 0 {
+        pulled
+    } else {
+        target
+    }
+}
+
+fn centre(area: TargetRect) -> (i32, i32) {
+    ((area.left + area.right) / 2, (area.top + area.bottom) / 2)
+}
+
+/// The point of `area`'s edge or inside nearest to `point`.
+fn nearest(area: TargetRect, point: (i32, i32)) -> (i32, i32) {
+    (
+        point.0.clamp(area.left, area.right - 1),
+        point.1.clamp(area.top, area.bottom - 1),
+    )
+}
+
+/// `area` moved the least way into `work`, which it must fit.
+fn clamped(area: TargetRect, work: TargetRect) -> TargetRect {
+    let left = area.left.min(work.right - area.width()).max(work.left);
+    let top = area.top.min(work.bottom - area.height()).max(work.top);
+    rect(left, top, left + area.width(), top + area.height())
+}
+
+/// The note beside `keep` (the control and room around it): right of it, else left,
+/// below or above, each centred on it and moved into `work`.
+fn place_note(
+    work: TargetRect,
+    keep: TargetRect,
+    (width, height): (i32, i32),
+    avoid: &[TargetRect],
+    arrow: Option<Arrow>,
+) -> TargetRect {
+    let (x, y) = centre(keep);
+    let candidates = [
+        (keep.right, y - height / 2),
+        (keep.left - width, y - height / 2),
+        (x - width / 2, keep.bottom),
+        (x - width / 2, keep.top - height),
+    ]
+    .map(|(left, top)| clamped(rect(left, top, left + width, top + height), work));
+    let off_control = |note: &&TargetRect| note.intersection(keep).is_none();
+    let clear = |note: &&TargetRect| {
+        off_control(note)
+            && avoid
+                .iter()
+                .all(|other| note.intersection(*other).is_none())
+            && arrow.is_none_or(|arrow| !crosses(arrow, **note))
+    };
+    *candidates
+        .iter()
+        .find(clear)
+        .or_else(|| candidates.iter().find(off_control))
+        .unwrap_or(&candidates[0])
+}
+
+/// Whether the arrow's line passes through `area`.
+fn crosses(arrow: Arrow, area: TargetRect) -> bool {
+    let (x0, y0) = (f64::from(arrow.from.0), f64::from(arrow.from.1));
+    let (dx, dy) = (f64::from(arrow.to.0) - x0, f64::from(arrow.to.1) - y0);
+    let (mut enter, mut leave) = (0.0_f64, 1.0_f64);
+    for (step, low, high) in [
+        (dx, f64::from(area.left) - x0, f64::from(area.right) - x0),
+        (dy, f64::from(area.top) - y0, f64::from(area.bottom) - y0),
+    ] {
+        if step == 0.0 {
+            if low > 0.0 || high < 0.0 {
+                return false;
+            }
+        } else {
+            let (a, b) = (low / step, high / step);
+            enter = enter.max(a.min(b));
+            leave = leave.min(a.max(b));
+        }
+    }
+    enter <= leave
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{super::layout::companion, *};
+    use crate::overlay::label::fit_lines;
+
+    const WORK: TargetRect = rect(0, 0, 1920, 1040);
+    const NOTE: (i32, i32) = (160, 28);
+
+    fn metrics() -> Metrics {
+        Metrics::at_dpi(96)
+    }
+
+    /// The label where the overlay puts it for `target`.
+    fn label_for(work: TargetRect, target: TargetRect) -> TargetRect {
+        companion(work, Some(target), None, (180, 28), &metrics())
+            .unwrap()
+            .bounds()
+    }
+
+    fn inside(area: TargetRect, work: TargetRect) -> bool {
+        area.intersection(work) == Some(area)
+    }
+
+    /// What every guide layout keeps to: everything in the work area and the
+    /// window, and the arrow ending on the current control's ring.
+    fn assert_kept(shown: &Annotations, work: TargetRect) {
+        assert!(inside(shown.window, work), "{shown:?}");
+        for badge in &shown.badges {
+            assert!(inside(badge.at, work), "{badge:?}");
+            assert!(inside(badge.at, shown.window), "{badge:?}");
+        }
+        let note = shown.note.expect("the current step has a note");
+        assert!(inside(note, work), "{note:?}");
+        assert!(inside(note, shown.window), "{note:?}");
+        let ring = shown.ring.expect("the current step has a ring");
+        assert!(inside(ring.grown(metrics().ring_reach()), work), "{ring:?}");
+        if let Some(arrow) = shown.arrow {
+            let outer = ring.grown(metrics().ring_reach());
+            assert_eq!(nearest(outer, arrow.to), arrow.to, "{arrow:?}");
+            for point in [arrow.from, arrow.to] {
+                assert!(inside(
+                    rect(point.0, point.1, point.0 + 1, point.1 + 1),
+                    work
+                ));
+            }
+        }
+    }
+
+    fn show(targets: &[Option<TargetRect>], current: usize) -> Annotations {
+        let target = targets[current].unwrap();
+        let shown = annotate(
+            WORK,
+            label_for(WORK, target),
+            targets,
+            current,
+            NOTE,
+            &metrics(),
+        )
+        .unwrap();
+        assert_kept(&shown, WORK);
+        shown
+    }
+
+    #[test]
+    fn steps_are_numbered_in_order_and_earlier_ones_are_dimmed() {
+        let file = rect(20, 40, 60, 64);
+        let save_as = rect(24, 120, 220, 148);
+        let later = rect(600, 500, 700, 530);
+        let shown = show(&[Some(file), Some(save_as), Some(later)], 1);
+        let stages: Vec<_> = shown.badges.iter().map(|b| (b.number, b.stage)).collect();
+        assert_eq!(
+            stages,
+            [(1, Stage::Earlier), (2, Stage::Current), (3, Stage::Later)]
+        );
+        assert_eq!(shown.ring, Some(save_as));
+    }
+
+    #[test]
+    fn a_step_not_on_screen_keeps_its_number_but_gets_no_badge() {
+        let file = rect(20, 40, 60, 64);
+        let shown = show(&[Some(file), None], 0);
+        let numbers: Vec<_> = shown.badges.iter().map(|b| b.number).collect();
+        assert_eq!(numbers, [1]);
+        let shown = annotate(
+            WORK,
+            rect(900, 8, 1100, 94),
+            &[None, Some(file)],
+            1,
+            NOTE,
+            &metrics(),
+        )
+        .unwrap();
+        let numbers: Vec<_> = shown.badges.iter().map(|b| b.number).collect();
+        assert_eq!(numbers, [2]);
+    }
+
+    #[test]
+    fn the_badge_sits_on_the_rings_top_left_corner() {
+        let target = rect(600, 500, 700, 530);
+        let shown = show(&[Some(target)], 0);
+        let reach = metrics().ring_reach();
+        let badge = shown.badges[0].at;
+        assert_eq!(
+            centre(badge),
+            (target.left - reach, target.top - reach),
+            "{badge:?}"
+        );
+    }
+
+    #[test]
+    fn the_note_goes_right_of_the_control_centred_on_it() {
+        let target = rect(600, 500, 700, 530);
+        let note = show(&[Some(target)], 0).note.unwrap();
+        let m = metrics();
+        assert_eq!(note.left, target.right + m.ring_reach() + m.gap);
+        assert_eq!(centre(note).1, centre(target).1);
+    }
+
+    #[test]
+    fn a_control_at_the_right_edge_keeps_its_note_off_it_in_the_work_area() {
+        let target = rect(1840, 500, 1920, 530);
+        let shown = show(&[Some(target)], 0);
+        let note = shown.note.unwrap();
+        assert_eq!(note.intersection(target.grown(metrics().gap)), None);
+        assert!(
+            shown.ring.unwrap().right < WORK.right,
+            "the ring is pulled in"
+        );
+    }
+
+    #[test]
+    fn a_tall_control_gets_its_note_beside_it_in_the_work_area() {
+        for target in [rect(300, -200, 600, 1400), rect(0, 0, 400, 1040)] {
+            let shown = show(&[Some(target)], 0);
+            let note = shown.note.unwrap();
+            assert_eq!(note.intersection(target), None, "{target:?} -> {note:?}");
+        }
+    }
+
+    #[test]
+    fn a_control_filling_the_work_area_still_gets_a_note_in_it() {
+        let shown = annotate(
+            WORK,
+            rect(900, 8, 1100, 94),
+            &[Some(WORK)],
+            0,
+            NOTE,
+            &metrics(),
+        )
+        .unwrap();
+        assert!(inside(shown.note.unwrap(), WORK));
+        assert_eq!(shown.arrow, None, "the label is on the control");
+    }
+
+    #[test]
+    fn a_note_wider_than_the_work_area_is_cut_to_fit_it() {
+        let narrow = rect(0, 0, 120, 400);
+        let target = rect(10, 300, 50, 320);
+        let shown = annotate(
+            narrow,
+            rect(0, 0, 120, 86),
+            &[Some(target)],
+            0,
+            (300, 46),
+            &metrics(),
+        )
+        .unwrap();
+        assert_eq!(shown.note.unwrap().width(), 120);
+        assert!(inside(shown.note.unwrap(), narrow));
+    }
+
+    #[test]
+    fn the_arrow_runs_from_the_label_to_the_ring() {
+        let target = rect(600, 500, 700, 530);
+        let label = label_for(WORK, target);
+        let shown = show(&[Some(target)], 0);
+        let arrow = shown.arrow.unwrap();
+        assert_eq!(
+            nearest(label, arrow.from),
+            arrow.from,
+            "starts on the label"
+        );
+        assert!(arrow.to.1 < target.top, "ends above the control: {arrow:?}");
+    }
+
+    #[test]
+    fn the_note_never_crosses_the_arrow_or_covers_the_label_when_there_is_room() {
+        let m = metrics();
+        for left in (0..1920).step_by(53) {
+            for top in (0..1040).step_by(41) {
+                let target = rect(left, top, left + 120, top + 32);
+                let label = label_for(WORK, target);
+                let shown = annotate(WORK, label, &[Some(target)], 0, NOTE, &m).unwrap();
+                assert_kept(&shown, WORK);
+                let note = shown.note.unwrap();
+                assert_eq!(note.intersection(target), None, "{target:?}");
+                assert_eq!(note.intersection(label), None, "{target:?}");
+                if let Some(arrow) = shown.arrow {
+                    assert!(!crosses(arrow, note), "{target:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn everything_stays_in_a_monitor_left_of_the_primary_at_150_percent() {
+        let m = Metrics::at_dpi(144);
+        let work = rect(-1920, 40, 0, 1040);
+        for target in [
+            rect(-1920, 40, -1880, 70),
+            rect(-60, 1000, 0, 1040),
+            rect(-1000, -100, -900, 2000),
+        ] {
+            let label = companion(work, Some(target), None, (270, 43), &m)
+                .unwrap()
+                .bounds();
+            let shown = annotate(work, label, &[Some(target)], 0, (240, 43), &m).unwrap();
+            assert!(inside(shown.window, work), "{target:?}");
+            assert!(inside(shown.note.unwrap(), work), "{target:?}");
+            assert!(inside(shown.badges[0].at, work), "{target:?}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_drawn_when_no_step_is_on_screen() {
+        let away = rect(5000, 5000, 5100, 5030);
+        assert_eq!(
+            annotate(
+                WORK,
+                rect(900, 8, 1100, 94),
+                &[Some(away), None],
+                0,
+                NOTE,
+                &metrics()
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_long_note_wraps_to_two_lines_that_fit_in_its_box() {
+        let m = metrics();
+        let measure = |text: &str| 7 * text.chars().count() as i32;
+        let note = "2. Choose \"Save a copy of this document under another name\" near the bottom";
+        let lines = fit_lines(note, m.note_text_width, measure);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].ends_with('\u{2026}'), "{lines:?}");
+        let widest = lines.iter().map(|line| measure(line)).max().unwrap();
+        let (width, height) = m.note_size(widest, lines.len());
+        for line in &lines {
+            assert!(measure(line) + 2 * m.note_padding <= width, "{line}");
+        }
+        assert_eq!(height, 2 * m.line_height + 2 * m.vertical_padding);
+    }
+}

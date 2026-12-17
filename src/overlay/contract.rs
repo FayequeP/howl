@@ -64,6 +64,18 @@ impl WolfState {
     }
 }
 
+/// One step of a guide the overlay annotates. Each step whose control is on screen
+/// gets its number on a badge, earlier steps dimmed; the current step also gets a
+/// highlight ring, an arrow from the label and its note beside the control.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuideStep<'a> {
+    /// Where the step's control is, or `None` while it is not on screen yet, such as
+    /// an item in a menu that is still closed.
+    pub target: Option<TargetRect>,
+    /// A few words shown beside the control, such as "Open File".
+    pub note: &'a str,
+}
+
 pub trait Overlay {
     fn show(&mut self, hint: Hint<'_>);
 
@@ -77,6 +89,19 @@ pub trait Overlay {
             Some(target) => self.show_target(hint, target),
             None => self.show(hint),
         }
+    }
+
+    /// Shows the hint with a guide's annotated `steps`, the user on step `current`.
+    /// An overlay without annotations outlines the current step's control.
+    fn show_guide(
+        &mut self,
+        wolf: WolfState,
+        hint: Hint<'_>,
+        steps: &[GuideStep<'_>],
+        current: usize,
+    ) {
+        let target = steps.get(current).and_then(|step| step.target);
+        self.show_wolf(wolf, hint, target);
     }
 
     fn hide(&mut self);
@@ -139,6 +164,53 @@ mod tests {
             [
                 (HintKind::Result, "Done".into(), None),
                 (HintKind::Result, "Failed".into(), Some(target)),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_overlay_without_annotations_outlines_the_current_guide_step() {
+        #[derive(Default)]
+        struct Recorder(Vec<(WolfState, String, Option<TargetRect>)>);
+        impl Overlay for Recorder {
+            fn show(&mut self, _hint: Hint<'_>) {}
+            fn show_wolf(&mut self, wolf: WolfState, hint: Hint<'_>, target: Option<TargetRect>) {
+                self.0.push((wolf, hint.text.into(), target));
+            }
+            fn hide(&mut self) {}
+        }
+        let file = TargetRect {
+            left: 0,
+            top: 0,
+            right: 40,
+            bottom: 20,
+        };
+        let steps = [
+            GuideStep {
+                target: Some(file),
+                note: "Open File",
+            },
+            GuideStep {
+                target: None,
+                note: "Choose \"Save as\"",
+            },
+        ];
+        let hint = Hint {
+            kind: HintKind::ConfirmationRequired,
+            text: "In the File menu",
+        };
+        let mut overlay = Recorder::default();
+        overlay.show_guide(WolfState::Targeting, hint, &steps, 0);
+        let hint = Hint {
+            kind: HintKind::ConfirmationRequired,
+            text: "In the File menu",
+        };
+        overlay.show_guide(WolfState::Targeting, hint, &steps, 1);
+        assert_eq!(
+            overlay.0,
+            [
+                (WolfState::Targeting, "In the File menu".into(), Some(file)),
+                (WolfState::Targeting, "In the File menu".into(), None),
             ]
         );
     }

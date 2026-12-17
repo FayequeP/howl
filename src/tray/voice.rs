@@ -24,6 +24,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 
 use crate::{
     activity_log::Entry,
+    guide::Tour,
     live::{self, TargetWindow},
     planner::{self, Question},
     push_to_talk::IdleVoice,
@@ -96,6 +97,8 @@ pub(super) struct Finished {
     pub question: bool,
     /// A step of the command already acted before it finished.
     pub executed_any: bool,
+    /// A guide answer's steps, for the overlay to annotate.
+    pub tour: Option<Tour>,
 }
 
 impl Finished {
@@ -111,6 +114,7 @@ impl Finished {
             wolf: None,
             question: false,
             executed_any: false,
+            tour: None,
         }
     }
 
@@ -126,6 +130,7 @@ impl Finished {
             voice_unavailable: false,
             wolf: None,
             question: false,
+            tour: result.tour,
         }
     }
 

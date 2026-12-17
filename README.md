@@ -111,7 +111,7 @@ there, and `howl-tray` only prints that it requires Windows.
 | --- | --- | --- |
 | `check` | Windows | Formatting, Clippy and the workspace tests pass. Tests marked `#[ignore]` do not run: real keyboard input, live OCR, the real speech engine and the 20 browser workflows. |
 | `check-linux` | Linux | The same three commands pass for the portable code. |
-| `windows-tasks` | Windows | The live suite below passed. |
+| `windows-tasks` | Windows | The live suite below passed, a guide's annotations let the mouse through and left the foreground window in front, and each annotated guide state of the overlay example changed the screen. Its `overlay-guide-screenshots` artifact holds the captures; nothing checks them by eye. |
 | `voice-capture-probe` | Windows | Only that the probe ran. It reports whether a tone played on the runner reaches Howl's microphone. It is not a voice test. |
 | `windows-voice` | Windows | Ten clips played through a virtual audio cable were captured by Howl's microphone code and transcribed by Vosk, and the clean "Click Save" clip produced the right action on a simulated button. Runs only when the probe finds working capture; otherwise GitHub shows it as **skipped**, which is not a pass. |
 | `windows-installer` | Windows | The installer builds and installs silently; the installed tray starts from the Start with Windows entry and is still running with its notification icon after 5 s; uninstalling stops it and removes the program files, Start menu entry, Start with Windows entry and Apps entry, and with `/PURGEDATA` the voice model, settings and saved sign-ins. Nothing checks the installer's windows or the icon by eye. |
@@ -272,7 +272,7 @@ different features: `core::Engine` (tests and benchmarks only),
 | Skills | `src/skills/` | Saved tasks: the app and window a task runs in, control steps as role/name anchors, open/switch/key/wait-for-window steps, `{parameter}` text filled at replay, and the impact class recorded with each step. `record_task` turns an engine's journal of verified steps into a task, dropping failures and corrections; `replay_task` drives a `ReplayHost`, opening or switching to the app first, asking only for steps whose recorded or live class is not routine, and stopping at the first step it cannot find or confirm. The store reads version 1 and 2 files, writes version 1 while every task fits it, and lists, renames and deletes. The tray saves, lists, runs and deletes saved tasks ("remember this as <name>", "what have I saved", "<name>", "forget <name>", and the tray menu) in `%LOCALAPPDATA%\HowlPC\skills.txt`, replaying each control step through the shared instruction loop and asking for risky steps every time. The voice CLI still replays through the older skill path and records from tests only. |
 | Brain | `src/brain/` | Model settings, keys in Windows Credential Manager, ChatGPT sign-in and the cloud model for tray tasks via `brain::models`, which the Models window and the tray planner use. `Brain` gives the voice CLI's `--brain` one suggested action for an unmatched step; providers never dispatch actions. |
 | Voice | `src/voice/` | CPU-only push-to-talk transcription with Vosk via `VoiceInput`. |
-| Overlay | `src/overlay/` | Click-through target outline and cursor, and the wolf companion with its status pill at the top of the screen (draggable by the head), for progress, confirmation, and result hints via `Overlay`. |
+| Overlay | `src/overlay/` | Click-through target outline and cursor, and the wolf companion with its status pill at the top of the screen (draggable by the head), for progress, confirmation, and result hints via `Overlay`. `Overlay::show_guide` annotates a guide answer's steps: numbered badges (earlier steps dimmed), and for the current step a highlight ring, an arrow from the pill and a short note, all click-through and kept in the work area. |
 | Tray | `src/tray/` | Native Windows notification icon, global shortcut (hold to talk, tap to type), stop keys and Stop bar, pause when the user touches the mouse or keyboard, outline before acting, voice setup, confirmation dialog that counts no answer in 30 s, or a Stop, as no, a local text-only activity log (`%LOCALAPPDATA%\HowlPC\activity.log`, never typed text), and the Models window that chooses the model for multi-step tasks. |
 | Safety | `src/safety/` | Classify send, delete, pay, permissions and installer actions from English words in the control's name (or, for a click, toggle or select on a plain OK, Yes or Continue, in its window's text; a plain No in a prompt that asks about saving counts as a delete), require confirmation, veto admin/UAC, and audit decisions via `SafetyGate`. |
 | Benchmarks | `src/bench/`, `benchmarks/` | Time in-memory task fixtures and run the Windows spoken latency and memory gates. |
@@ -295,6 +295,16 @@ and bottom edges in physical desktop pixels. Add a sample name (`idle`,
 sample for 60 seconds, re-shown every 3 seconds. The example does not click or
 activate the target. The tray draws the same outline on the control it is
 about to act on; the voice CLI does not draw it.
+
+The guide samples show the annotations the tray draws for "where is X":
+`guide-open-menu` (step 1 of 2, the menu to open, before "open it"),
+`guide-in-menu` (step 2 of 2 after "open it", step 1 dimmed), `guide-three`
+(two dimmed steps) and `guide-long-note` (a note cut to two lines). Each later
+step is the target moved down by twice its height, so leave room under it.
+In the tray, "where is X" annotates one step for a control in the window, or
+two for an item in a closed menu: the menu, then after "open it" the item, when
+the open menu lists it. `scripts/overlay-screenshots.ps1` captures these states
+over Notepad; CI uploads them as `overlay-guide-screenshots`.
 
 ## Licence
 

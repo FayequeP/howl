@@ -292,6 +292,26 @@ pub fn message(target: &str, located: &Located<'_>) -> String {
     }
 }
 
+/// The note shown beside each control on the way to the requested one, step by step:
+/// the control itself, or the menu to open and then the item in it. Empty when no one
+/// control was found.
+pub fn step_notes(target: &str, located: &Located<'_>) -> Vec<String> {
+    let wanted = brief(&wanted(target));
+    match located {
+        Located::Here(element) => vec![format!("\"{}\" is here", shown(element, &wanted))],
+        Located::InMenu { menu } => menu_step_notes(&menu.name, target),
+        Located::Several(_) | Located::Missing(_) | Located::Unreadable => Vec::new(),
+    }
+}
+
+/// The notes for opening the menu named `menu`, then choosing `target` in it.
+pub fn menu_step_notes(menu: &str, target: &str) -> Vec<String> {
+    vec![
+        format!("Open {}", brief(menu.trim()).replace('&', "")),
+        format!("Choose \"{}\"", brief(&wanted(target))),
+    ]
+}
+
 /// The answer for a control that is in the window but has no visible area on screen.
 pub fn not_visible_message(element: &Element) -> String {
     format!(
@@ -740,5 +760,22 @@ mod tests {
             &locate("quarterly report", &snapshot, menu_bar),
         );
         assert_eq!(text, "Here is \"Export the quarterly report to…\".");
+    }
+
+    #[test]
+    fn step_notes_name_the_control_or_the_menu_then_its_item() {
+        let window = notepad();
+        let here = locate("the settings button", &window, menu_bar);
+        assert_eq!(
+            step_notes("the settings button", &here),
+            ["\"Settings\" is here"]
+        );
+        let in_menu = locate("Save as", &window, menu_bar);
+        assert_eq!(
+            step_notes("Save as", &in_menu),
+            ["Open File", "Choose \"Save as\""]
+        );
+        let missing = locate("Frobnicate", &window, menu_bar);
+        assert!(step_notes("Frobnicate", &missing).is_empty(), "{missing:?}");
     }
 }

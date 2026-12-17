@@ -1,5 +1,6 @@
 use crate::{
     activity_log::{ActivityLog, Answer, Entry},
+    guide::Tour,
     instance::Instance,
     live::{self, TargetWindow},
     models_window, planner,
@@ -23,7 +24,7 @@ use howlpc::{
     core::contract::{SplitScope, StepOutcome},
     overlay::{
         WindowsOverlay,
-        contract::{Overlay, TargetRect, WolfState},
+        contract::{GuideStep, Overlay, TargetRect, WolfState},
     },
     uia::{
         FixtureUi,
@@ -266,6 +267,8 @@ struct App {
     voice_status: Status,
     voice_hint_detail: Option<String>,
     hint_target: Option<TargetRect>,
+    /// A guide answer's steps, annotated around `hint_target`.
+    hint_tour: Option<Tour>,
     /// The wolf for a request that stopped for input: how it ended, or Asking while
     /// the confirmation box is open.
     ended_wolf: WolfState,
@@ -560,6 +563,7 @@ impl App {
                 voice_status: Status::default(),
                 voice_hint_detail: None,
                 hint_target: None,
+                hint_tour: None,
                 ended_wolf: WolfState::Idle,
                 hide_hint_at: None,
                 target: None,
@@ -743,6 +747,7 @@ impl App {
         self.hide_hint_at = None;
         self.voice_hint_detail = None;
         self.hint_target = None;
+        self.hint_tour = None;
     }
 
     fn start_voice(&mut self, hold_mode: HoldMode) {
@@ -858,6 +863,7 @@ impl App {
                 if self.voice_status.update(Event::Dismissed) {
                     self.voice_hint_detail = None;
                     self.hint_target = None;
+                    self.hint_tour = None;
                     self.render_voice_status();
                 }
             }
@@ -909,6 +915,7 @@ impl App {
                         unsafe { set_text(self.result, &preview.text) };
                         self.voice_hint_detail = Some(preview.text);
                         self.hint_target = preview.bounds.map(target_rect);
+                        self.hint_tour = None;
                         self.render_voice_status();
                     }
                 }
@@ -919,6 +926,7 @@ impl App {
                         }
                         self.voice_hint_detail = Some(text);
                         self.hint_target = None;
+                        self.hint_tour = None;
                         self.wolf = Some(wolf);
                         self.render_voice_status();
                     }
@@ -953,6 +961,7 @@ impl App {
         self.wolf = None;
         unsafe { set_text(self.result, &finished.detail) };
         self.hint_target = finished.bounds.map(target_rect);
+        self.hint_tour = finished.tour;
         self.task_question = finished
             .question
             .then(|| {
@@ -997,6 +1006,7 @@ impl App {
                 unsafe { set_text(self.result, &canceled) };
                 self.voice_hint_detail = Some(canceled);
                 self.hint_target = None;
+                self.hint_tour = None;
                 self.ended_wolf = if answer == Answer::Stopped {
                     WolfState::Stopped
                 } else {
@@ -1076,6 +1086,7 @@ impl App {
                 unsafe { set_text(self.result, detail) };
                 self.voice_hint_detail = Some(detail.into());
                 self.hint_target = None;
+                self.hint_tour = None;
                 self.render_voice_status();
                 self.schedule_hide(3);
             }
@@ -1140,6 +1151,7 @@ impl App {
             question.task
         ));
         self.hint_target = None;
+        self.hint_tour = None;
         self.render_voice_status();
         let stop = self.controls.stop_check(self.active_request);
         let answer = unsafe {
@@ -1231,6 +1243,7 @@ impl App {
             unsafe { set_text(self.result, detail) };
             self.voice_hint_detail = Some(detail.into());
             self.hint_target = None;
+            self.hint_tour = None;
             self.render_voice_status();
             self.schedule_hide(6);
         }
@@ -1257,7 +1270,20 @@ impl App {
                     let shown = self.wolf.unwrap_or_else(|| {
                         wolf::shown(self.voice_status, target.is_some(), self.ended_wolf)
                     });
-                    overlay.show_wolf(shown, hint, target);
+                    match &self.hint_tour {
+                        Some(tour) => {
+                            let steps: Vec<GuideStep> = tour
+                                .steps
+                                .iter()
+                                .map(|step| GuideStep {
+                                    target: step.bounds.map(target_rect),
+                                    note: &step.note,
+                                })
+                                .collect();
+                            overlay.show_guide(shown, hint, &steps, tour.current);
+                        }
+                        None => overlay.show_wolf(shown, hint, target),
+                    }
                 }
                 None => overlay.hide(),
             }
