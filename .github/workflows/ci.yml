@@ -74,7 +74,7 @@ jobs:
         run: cargo test --locked --lib "overlay::windows::" -- --ignored --test-threads=1 --nocapture
       # Screenshots for a reviewer. Nobody has looked at them on a real desktop.
       - name: Capture the overlay example's annotated guide states
-        shell: pwsh
+        shell: powershell
         run: ./scripts/overlay-screenshots.ps1
       - uses: actions/upload-artifact@v4
         if: always()
