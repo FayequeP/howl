@@ -156,6 +156,16 @@ the command and press Enter; Esc closes the box. The command acts on the
 foreground window, or on the topmost app window when the foreground one cannot
 be used.
 
+While you hold the shortcut, Howl may open an app before you finish speaking.
+It does this only when a model for multi-step tasks is switched on, no question
+is waiting on your answer, your words start with "open", "launch", "start" or
+"switch to" and an everyday app Howl opens without asking (such as Notepad,
+Word or Edge), and those words stay the same for 0.15 seconds. Typing, clicking
+and everything else wait for your final words. If your final words open the
+same app first, that step uses the window already opened; if they say
+something else, Howl runs them as said and leaves the early app open. The
+activity log holds only your final words.
+
 Each action is outlined on its control for one second before it runs. Press
 Esc twice within that second to stop it; Ctrl+Alt+Esc also stops a command
 while the shortcut is still held. Routine actions then run. Send, delete, pay,

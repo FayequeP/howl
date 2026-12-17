@@ -3535,7 +3535,7 @@ mod tests {
 }
 
 #[cfg(windows)]
-pub(super) use tray::{Ask, Tasks, ask_on_ui};
+pub(super) use tray::{Ask, Tasks, ask_on_ui, model_ready, open_early};
 
 /// The tray's live side: the window and desktop, the chosen model, the question box,
 /// and the task kept while the model waits for the user's answer.
@@ -3550,7 +3550,9 @@ mod tray {
     use howlpc::{
         actions::{
             NativeDesktop,
-            desktop::{AppSpec, DesktopAction, DesktopExecutor, DesktopReport, WindowSelector},
+            desktop::{
+                AppSpec, DesktopAction, DesktopExecutor, DesktopReport, WindowInfo, WindowSelector,
+            },
         },
         app::driver::window::WindowScope,
         brain::{
@@ -3558,9 +3560,12 @@ mod tray {
             models::{self, SettingsFile},
         },
         llm::{LocalInstall, LocalModel, LocalModelConfig, memory::system_memory},
-        planner::SystemClock,
+        planner::{SystemClock, early::same_app},
     };
-    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::{
+        sync::mpsc::{self, RecvTimeoutError},
+        thread,
+    };
     use windows::Win32::{
         Foundation::HWND,
         UI::WindowsAndMessaging::{
@@ -3574,6 +3579,52 @@ mod tray {
     const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
     const VERIFY_TIMEOUT: Duration = Duration::from_millis(750);
     const ANSWER_POLL: Duration = Duration::from_millis(15);
+
+    /// An app opened while the user was still talking, on its own thread so
+    /// listening goes on. Nothing about it is shown or logged; only the final
+    /// instruction's own step reports it.
+    pub struct EarlyOpen {
+        app: String,
+        window: thread::JoinHandle<Option<WindowInfo>>,
+    }
+
+    /// Open `app` now, before the final words, without waiting for its window.
+    pub fn open_early(app: String) -> EarlyOpen {
+        let name = app.clone();
+        let window = thread::spawn(move || {
+            match NativeDesktop::new().execute(&DesktopAction::Open {
+                app: AppSpec::Name(name),
+                timeout: OPEN_TIMEOUT,
+            }) {
+                Ok(DesktopReport::Opened(report)) => report.window.map(|(window, _)| window),
+                _ => None,
+            }
+        });
+        EarlyOpen { app, window }
+    }
+
+    /// Whether a model is switched on for the planner, so an instruction that opens
+    /// an app can run. Without one, nothing starts early.
+    pub fn model_ready() -> bool {
+        !matches!(pick_model().0, Choice::None(_))
+    }
+
+    fn saved_cloud() -> Result<ModelSettings, ModelFailure> {
+        SettingsFile::default_location().map_or(Ok(ModelSettings::Off), |file| file.load())
+    }
+
+    fn pick_model() -> (Choice, Option<LocalInstall>) {
+        let install = LocalInstall::default_root().map(LocalInstall::new);
+        let total = system_memory().map(|memory| memory.total);
+        let local = saved_local(LocalSettingsFile::default_location().as_ref(), total);
+        let choice = choose(saved_cloud(), local, |spec| match &install {
+            Some(install) => install.check(spec).map(drop),
+            None => Err(LocalModelError::NotDownloaded {
+                item: spec.name.to_owned(),
+            }),
+        });
+        (choice, install)
+    }
 
     /// A question the worker waits on while the tray window shows it.
     pub struct Ask {
@@ -3636,6 +3687,31 @@ mod tray {
     struct LiveDesk {
         scope: WindowScope,
         desktop: NativeDesktop,
+        /// An app the user's words opened before they finished speaking. The
+        /// plan's first open of that app uses its window instead of a second one.
+        early: Option<EarlyOpen>,
+    }
+
+    impl LiveDesk {
+        /// The early-opened window of `app`, brought to the front, if it is still open.
+        fn early_window(&mut self, app: &str) -> Option<WindowInfo> {
+            let early = self.early.take_if(|early| same_app(&early.app, app))?;
+            let window = early.window.join().ok()??;
+            let still_open = self
+                .desktop
+                .windows()
+                .ok()?
+                .into_iter()
+                .find(|info| info.window == window.window)?;
+            match self
+                .desktop
+                .execute(&DesktopAction::SwitchTo(WindowSelector::Window(
+                    still_open.window,
+                ))) {
+                Ok(DesktopReport::Switched(report)) if report.activated() => Some(still_open),
+                _ => None,
+            }
+        }
     }
 
     impl LiveDesk {
@@ -3653,6 +3729,12 @@ mod tray {
         }
 
         fn open(&mut self, app: &str) -> Result<bool, String> {
+            if let Some(window) = self.early_window(app) {
+                self.scope =
+                    WindowScope::attach(HWND(window.window.handle as *mut _), window.title)
+                        .map_err(|_| format!("could not read the {app} window"))?;
+                return Ok(true);
+            }
             let report = self
                 .desktop
                 .execute(&DesktopAction::Open {
@@ -3737,6 +3819,8 @@ mod tray {
         planned: bool,
         /// See [`Ended::note`].
         note: Option<String>,
+        /// See [`Tasks::opened_early`].
+        early: Option<EarlyOpen>,
     }
 
     impl Tasks {
@@ -3765,6 +3849,7 @@ mod tray {
         ) -> (TargetWindow, StepResult, bool) {
             self.planned = false;
             self.note = None;
+            let early = self.early.take();
             let waiting = self.asked.take(target.hwnd, answer, Instant::now());
             if waiting.is_none() {
                 match live::route(target, text, pending) {
@@ -3777,7 +3862,7 @@ mod tray {
                             // `plan` asks the model it picks.
                             model_on: &|| false,
                         };
-                        return self.plan(target, task(text), None, people, status);
+                        return self.plan(target, task(text), None, early, people, status);
                     }
                     Handler::Unread => return (target.clone(), unread_window(), false),
                     Handler::Grammar => {}
@@ -3802,9 +3887,16 @@ mod tray {
                 // `plan` asks the model it picks.
                 model_on: &|| false,
             };
-            let planned = self.plan(&window, task, grammar, people, status);
+            let planned = self.plan(&window, task, grammar, early, people, status);
             self.planned = planned.1.executed_any;
             planned
+        }
+
+        /// The final words of the next request open the same app first as `early`,
+        /// opened while the user was still talking. If the request plans that open,
+        /// it uses that window; otherwise the window is left as it is.
+        pub fn opened_early(&mut self, early: EarlyOpen) {
+            self.early = Some(early);
         }
 
         /// Whether the last request went to the planner and ran at least one step.
@@ -3823,6 +3915,7 @@ mod tray {
             target: &TargetWindow,
             mut task: PlanTask,
             grammar: Option<StepResult>,
+            early: Option<EarlyOpen>,
             people: People<'_>,
             status: &dyn Fn(&str),
         ) -> (TargetWindow, StepResult, bool) {
@@ -3839,18 +3932,7 @@ mod tray {
                 result.message = format!("{} {message}", result.message).trim().to_owned();
                 (target.clone(), result, false)
             };
-            let saved_cloud = || {
-                SettingsFile::default_location().map_or(Ok(ModelSettings::Off), |file| file.load())
-            };
-            let install = LocalInstall::default_root().map(LocalInstall::new);
-            let total = system_memory().map(|memory| memory.total);
-            let local = saved_local(LocalSettingsFile::default_location().as_ref(), total);
-            let choice = choose(saved_cloud(), local, |spec| match &install {
-                Some(install) => install.check(spec).map(drop),
-                None => Err(LocalModelError::NotDownloaded {
-                    item: spec.name.to_owned(),
-                }),
-            });
+            let (choice, install) = pick_model();
             // The settings are read again before each request, so switching the cloud
             // model off in the Models window stops a running task.
             let model_on = {
@@ -3898,6 +3980,7 @@ mod tray {
             let mut desk = LiveDesk {
                 scope,
                 desktop: NativeDesktop::new(),
+                early,
             };
             let ended = run(
                 &mut task,

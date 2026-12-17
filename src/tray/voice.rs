@@ -3,6 +3,10 @@ use howlpc::{
     core::contract::StepOutcome,
     llm::server::IDLE_UNLOAD,
     overlay::contract::WolfState,
+    planner::{
+        Clock, SystemClock,
+        early::{self, Early, EarlyStart},
+    },
     skills::session::Journal,
     uia::contract::{Bounds, Snapshot, TreeQuality},
     voice::{contract::VoiceUnavailable, diag, windows::DesktopVoice},
@@ -342,6 +346,7 @@ fn work(
     let mut voice = IdleVoice::new(IDLE_UNLOAD);
     let mut journal = Journal::default();
     let mut tasks = planner::Tasks::default();
+    let clock = SystemClock::default();
     loop {
         let message = match voice.wait(Instant::now()) {
             Some(left) => match requests.recv_timeout(left) {
@@ -467,16 +472,41 @@ fn work(
                             HoldMode::Button => !release_button.load(Ordering::Relaxed),
                         }
                 };
+                // Only a new instruction may start early: words that answer a
+                // question wait for the final transcript, as does everything when
+                // no model can plan the instruction.
+                let mut early = (request.pending.is_none()
+                    && !request.answer
+                    && target.is_some()
+                    && planner::model_ready())
+                .then(|| EarlyStart::new(early::SETTLE));
+                let mut opened = None;
                 let heard = listener.listen_while_held(
                     held,
                     || {
                         let _ = post(UpdateKind::CaptureStarted);
+                    },
+                    |words| {
+                        let Some(early) = early.as_mut() else {
+                            return;
+                        };
+                        if let Some(app) = early.hear(words, clock.now())
+                            && !stopped()
+                        {
+                            opened = Some(planner::open_early(app));
+                        }
                     },
                     || {
                         let _ = post(UpdateKind::Released);
                     },
                 );
                 voice.listened(Instant::now());
+                let opened = match (&heard, early, opened) {
+                    (Ok(Some(text)), Some(early), Some(opened)) if !stopped() => {
+                        matches!(early.finish(text), Early::Kept(_)).then_some(opened)
+                    }
+                    _ => None,
+                };
                 match heard {
                     _ if stopped() => Finished {
                         outcome: Some(StepOutcome::Stopped),
@@ -494,6 +524,9 @@ fn work(
                         None => match target {
                             Some(target) => {
                                 journal.begin(Instant::now());
+                                if let Some(opened) = opened {
+                                    tasks.opened_early(opened);
+                                }
                                 let (target, result, question) = tasks.run(
                                     &target,
                                     &text,

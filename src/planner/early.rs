@@ -1,0 +1,315 @@
+//! Safe steps that may start while the user is still talking.
+//!
+//! While a streaming transcript arrives, the only step that may start before the
+//! final words is opening or switching to an app the words name, and only an app
+//! the planner's trusted safety rules let a model open without asking. Typing,
+//! clicking and anything that asks first wait for the final transcript. The final
+//! words decide whether the early open stands; the early open is never the result.
+
+use std::time::Duration;
+
+use super::{Action, Impact, Op, Snapshot, safety::classify};
+
+/// How long the words so far must stay the same before an early step starts.
+/// Vosk's partial transcripts change a word at a time, often 300 ms or more
+/// apart mid-sentence, and the last word of a short command such as "Open
+/// Notepad" appears only about 100 ms before the speech ends. So the settle
+/// time guards against a word still being heard, and the list of safe apps,
+/// not the settle time, decides what may open.
+pub const SETTLE: Duration = Duration::from_millis(150);
+
+const OPEN_VERBS: &[&[&str]] = &[&["open"], &["launch"], &["start"], &["switch", "to"]];
+const ARTICLES: &[&str] = &["the", "a", "an", "my"];
+const CLAUSE_BREAKS: &[&str] = &["and", "then"];
+
+/// The app an instruction opens first, when starting it before the final words
+/// is safe: the first clause is only "open", "launch", "start" or "switch to" and
+/// an app name, the app is one a model may open without asking, and no question
+/// waits on the words. Anything else, or anything unclear, is `None`.
+pub fn early_open(words: &str) -> Option<String> {
+    let clause = first_clause(words)?;
+    let mut rest = clause.as_slice();
+    if rest.first().map(String::as_str) == Some("please") {
+        rest = &rest[1..];
+    }
+    let verb = OPEN_VERBS.iter().find(|verb| {
+        rest.len() > verb.len() && rest.iter().zip(verb.iter()).all(|(a, b)| a == b)
+    })?;
+    rest = &rest[verb.len()..];
+    if rest.len() > 1 && ARTICLES.contains(&rest[0].as_str()) {
+        rest = &rest[1..];
+    }
+    let app = rest.join(" ");
+    let action = Action {
+        id: 0,
+        step: 0,
+        op: Op::Open { app: app.clone() },
+        confirm: None,
+    };
+    let nothing = Snapshot {
+        version: 0,
+        window: String::new(),
+        window_id: None,
+        controls: Vec::new(),
+        focus: None,
+    };
+    (classify(&action, &nothing) == Impact::Routine).then_some(app)
+}
+
+/// The words before the first clause break, lowercased. A clause break is "and",
+/// "then" or punctuation between words; an apostrophe or other mark inside a word
+/// makes the words unclear, so there is no clause.
+fn first_clause(words: &str) -> Option<Vec<String>> {
+    let mut clause = Vec::new();
+    for raw in words.split_whitespace() {
+        let trimmed = raw.trim_end_matches([',', '.', ';', '!', '?', ':']);
+        let word = trimmed.to_lowercase();
+        if word.is_empty() || !word.chars().all(char::is_alphanumeric) {
+            return None;
+        }
+        if CLAUSE_BREAKS.contains(&word.as_str()) {
+            break;
+        }
+        clause.push(word);
+        if trimmed.len() != raw.len() {
+            break;
+        }
+    }
+    (!clause.is_empty()).then_some(clause)
+}
+
+/// Whether two app names, as spoken or as a model wrote them, name the same app:
+/// "Notepad", "notepad" and "notepad.exe" do; "Notepad++" does not.
+pub fn same_app(a: &str, b: &str) -> bool {
+    let compact = |name: &str| {
+        let name: String = name
+            .to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphanumeric() || "+#".contains(*c))
+            .collect();
+        name.strip_suffix("exe").map(str::to_owned).unwrap_or(name)
+    };
+    let a = compact(a);
+    !a.is_empty() && a == compact(b)
+}
+
+/// Watches the words so far and says when an early open may start.
+#[derive(Debug)]
+pub struct EarlyStart {
+    settle: Duration,
+    /// The words so far and when they last changed.
+    heard: Option<(String, Duration)>,
+    started: Option<String>,
+}
+
+/// What the final words make of an early open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Early {
+    /// Nothing started early.
+    None,
+    /// The final words open the same app first, so the early open stands.
+    Kept(String),
+    /// The final words differ, so the final plan runs without the early open.
+    Dropped(String),
+}
+
+impl EarlyStart {
+    pub fn new(settle: Duration) -> Self {
+        Self {
+            settle,
+            heard: None,
+            started: None,
+        }
+    }
+
+    /// The words so far, read at `now` on a monotonic clock. Call it whenever the
+    /// recognizer is polled, changed or not. Returns the app to open once, when
+    /// the words have stayed the same for the settle time and open a safe app.
+    pub fn hear(&mut self, words: &str, now: Duration) -> Option<String> {
+        let words = words.trim();
+        match &self.heard {
+            Some((same, _)) if same == words => {}
+            _ => self.heard = Some((words.to_owned(), now)),
+        }
+        if self.started.is_some() {
+            return None;
+        }
+        let (words, since) = self.heard.as_ref()?;
+        if now.saturating_sub(*since) < self.settle {
+            return None;
+        }
+        self.started = Some(early_open(words)?);
+        self.started.clone()
+    }
+
+    /// The final words decide whether the early open stands.
+    pub fn finish(self, final_words: &str) -> Early {
+        match self.started {
+            None => Early::None,
+            Some(app) if early_open(final_words).as_deref() == Some(app.as_str()) => {
+                Early::Kept(app)
+            }
+            Some(app) => Early::Dropped(app),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: fn(u64) -> Duration = Duration::from_millis;
+
+    #[test]
+    fn only_a_first_clause_that_opens_a_safe_app_can_start_early() {
+        let cases: &[(&str, Option<&str>)] = &[
+            ("open notepad", Some("notepad")),
+            ("Open Notepad.", Some("notepad")),
+            ("please open notepad", Some("notepad")),
+            ("open the notepad", Some("notepad")),
+            ("launch excel", Some("excel")),
+            ("start word", Some("word")),
+            ("switch to chrome", Some("chrome")),
+            ("open microsoft edge", Some("microsoft edge")),
+            ("open word pad", Some("word pad")),
+            ("open notepad and type hello", Some("notepad")),
+            ("open notepad then click save", Some("notepad")),
+            ("open notepad, type hello", Some("notepad")),
+            ("open notepad? no", Some("notepad")),
+            // Typing, clicking and anything else waits for the final words.
+            ("", None),
+            ("open", None),
+            ("open the", None),
+            ("type hello", None),
+            ("click save", None),
+            ("click send", None),
+            ("press enter", None),
+            ("type hello and open notepad", None),
+            ("switch notepad", None),
+            ("start", None),
+            // Apps that ask first, or that are not known to be safe, wait too.
+            ("open the terminal", None),
+            ("open a terminal", None),
+            ("open cmd", None),
+            ("open powershell", None),
+            ("start windows terminal", None),
+            ("open notepad installer", None),
+            ("open setup", None),
+            ("open the window", None),
+            ("open regedit", None),
+            ("start shutdown", None),
+            ("open send", None),
+            ("delete notepad", None),
+            ("install notepad", None),
+            // A correction or unclear words in the clause make the app unknown.
+            ("open notepad no word", None),
+            ("open notepad notepad", None),
+            ("don't open notepad", None),
+            ("open note-pad", None),
+            ("open [unk]", None),
+        ];
+        for (words, app) in cases {
+            assert_eq!(early_open(words).as_deref(), *app, "{words:?}");
+        }
+    }
+
+    #[test]
+    fn app_names_match_whatever_their_case_spacing_or_exe() {
+        let cases = [
+            ("notepad", "Notepad", true),
+            ("notepad", "notepad.exe", true),
+            ("microsoft edge", "MicrosoftEdge", true),
+            ("word pad", "wordpad", true),
+            ("word", "wordpad", false),
+            ("notepad", "notepad++", false),
+            ("notepad++", "Notepad++.exe", true),
+            ("excel", "word", false),
+            ("", "", false),
+            ("exe", "", false),
+        ];
+        for (a, b, same) in cases {
+            assert_eq!(same_app(a, b), same, "{a:?} {b:?}");
+        }
+    }
+
+    #[test]
+    fn words_that_stay_the_same_for_the_settle_time_start_one_early_open() {
+        let mut early = EarlyStart::new(MS(300));
+        assert_eq!(early.hear("open", MS(0)), None);
+        assert_eq!(early.hear("open notepad", MS(100)), None);
+        assert_eq!(early.hear("open notepad", MS(399)), None);
+        assert_eq!(
+            early.hear("open notepad", MS(400)).as_deref(),
+            Some("notepad")
+        );
+        assert_eq!(early.hear("open notepad", MS(800)), None, "it starts once");
+        assert_eq!(early.hear("open notepad and type", MS(900)), None);
+        assert_eq!(
+            early.finish("open notepad and type hello"),
+            Early::Kept("notepad".into())
+        );
+    }
+
+    #[test]
+    fn new_words_restart_the_settle_time() {
+        let mut early = EarlyStart::new(MS(300));
+        assert_eq!(early.hear("open notepad", MS(0)), None);
+        assert_eq!(early.hear("open notepad plus", MS(200)), None);
+        assert_eq!(early.hear("open notepad", MS(400)), None);
+        assert_eq!(early.hear("open notepad", MS(699)), None);
+        assert_eq!(
+            early.hear("open notepad", MS(700)).as_deref(),
+            Some("notepad")
+        );
+    }
+
+    #[test]
+    fn risky_or_typing_words_never_start_early_however_long_they_settle() {
+        for words in [
+            "type hello",
+            "click send",
+            "open the terminal",
+            "install notepad",
+        ] {
+            let mut early = EarlyStart::new(MS(300));
+            for at in (0..5_000).step_by(15) {
+                assert_eq!(early.hear(words, MS(at)), None, "{words:?}");
+            }
+            assert_eq!(early.finish(words), Early::None);
+        }
+    }
+
+    #[test]
+    fn a_correction_in_the_final_words_drops_the_early_open() {
+        let cases = [
+            ("open excel", "open word", Early::Dropped("excel".into())),
+            (
+                "open excel",
+                "open excel no word",
+                Early::Dropped("excel".into()),
+            ),
+            ("open excel", "type hello", Early::Dropped("excel".into())),
+            ("open excel", "", Early::Dropped("excel".into())),
+            (
+                "open excel",
+                "open excel and type hello",
+                Early::Kept("excel".into()),
+            ),
+            ("open excel", "Launch Excel.", Early::Kept("excel".into())),
+        ];
+        for (partial, last, expected) in cases {
+            let mut early = EarlyStart::new(MS(300));
+            early.hear(partial, MS(0));
+            assert_eq!(early.hear(partial, MS(300)).as_deref(), Some("excel"));
+            assert_eq!(early.finish(last), expected, "{last:?}");
+        }
+    }
+
+    #[test]
+    fn nothing_started_early_means_nothing_to_keep_or_drop() {
+        let mut early = EarlyStart::new(MS(300));
+        early.hear("open notepad", MS(0));
+        assert_eq!(early.hear("open notepad", MS(299)), None);
+        assert_eq!(early.finish("open notepad"), Early::None);
+    }
+}

@@ -9,7 +9,7 @@ use std::{
 };
 
 use howlpc::{
-    planner::Clock,
+    planner::{Clock, early},
     voice::{
         PcmCapture, PushToTalk, SAMPLE_RATE,
         contract::VoiceInput,
@@ -29,7 +29,7 @@ use windows::{
     core::PCWSTR,
 };
 
-use super::{Heard, Speed, handle, speed_csv, speed_table, word_errors, words};
+use super::{Heard, Listening, Speed, handle, speed_csv, speed_table, word_errors, words};
 
 const PAD: Duration = Duration::from_millis(180);
 const POLL: Duration = Duration::from_millis(10);
@@ -68,6 +68,8 @@ struct Sample {
     task_success: bool,
     outcome: String,
     dispatched: Option<String>,
+    /// What the final words made of an early open: none, kept or dropped.
+    early_open: String,
     /// Each change of the words so far, in ms after speech started (negative
     /// before), so the settle time for early steps can be checked.
     partials: Vec<(i128, String)>,
@@ -318,8 +320,9 @@ fn measure(
         return Err("missing reference transcript".into());
     }
     let wav = root.join(&case.wav).canonicalize()?;
-    let (listening, played, released, partials) = capture(voice, &wav)?;
-    let handled = handle(voice, &case.target, clock, &|| {})?;
+    let mut early = Listening::new(clock, early::SETTLE);
+    let (listening, played, released, partials) = capture(voice, &wav, &mut early)?;
+    let handled = handle(voice, early, &case.target, clock, &|| {})?;
     let heard = Heard {
         listening: clock.at(listening),
         speech_start: clock.at(played.0),
@@ -340,6 +343,7 @@ fn measure(
         task_success: handled.success,
         outcome: handled.outcome,
         dispatched: handled.dispatched,
+        early_open: format!("{:?}", handled.early),
         transcript: handled.transcript,
         partials: partials
             .into_iter()
@@ -362,11 +366,12 @@ type Partials = Vec<(Instant, String)>;
 fn capture(
     voice: &mut PushToTalk<Microphone, Vosk>,
     wav: &Path,
+    early: &mut Listening,
 ) -> TestResult<(Instant, (Instant, Instant), Instant, Partials)> {
     let mut partials = Vec::new();
     let mut poll = |voice: &mut PushToTalk<Microphone, Vosk>| -> TestResult<()> {
-        if let Some(words) = voice.poll_partial()? {
-            partials.push((Instant::now(), words));
+        if early.poll(voice, &|| {})? {
+            partials.push((Instant::now(), early.words.clone()));
         }
         Ok(())
     };
