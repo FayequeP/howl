@@ -1419,7 +1419,8 @@ mod tests {
 
         let mut asked = point(Pointer::Click, "red square");
         asked.confirm = Some("Fill it?".into());
-        let request = approval_for(&asked, &canvas, &[]).expect("the model's question adds one");
+        let request = approval_for(&asked, &canvas, &[], Impact::Routine)
+            .expect("the model's question adds one");
         assert_eq!(request.impact, Impact::Routine);
         assert_eq!(
             request.description,
