@@ -1874,6 +1874,9 @@ mod tests {
         }
 
         fn windows(&mut self) -> Vec<String> {
+            if self.nothing_in_front {
+                return Vec::new();
+            }
             let front = self.window().title.clone();
             std::iter::once(front.clone())
                 .chain(
