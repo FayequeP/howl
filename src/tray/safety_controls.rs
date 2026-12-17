@@ -315,6 +315,7 @@ impl Presenter for GuardedPresenter<'_> {
     fn step_done_naming(&mut self, clause: &str, report: &Report, control: &str) {
         self.controls.dispatch.end(Instant::now());
         self.controls.log.record(Entry {
+            instruction: clause.to_owned(),
             control: control.to_owned(),
             ..Entry::step(clause, report)
         });

@@ -315,20 +315,32 @@ fn loop_operation(op: &Op) -> Option<Operation> {
 }
 
 /// The activity log's instruction and action for `op`, described by Howl as
-/// `description`, with any text it types left out.
+/// [`safety::describe`] describes it. Text it types or a character key it presses is
+/// hidden in its own place in the description, so nothing else in it is searched.
 fn log_words(description: &str, op: &Op) -> (String, String) {
+    let hidden = |shown: String, hidden: String| {
+        description.strip_prefix(&shown).map_or_else(
+            || activity_log::HIDDEN_INSTRUCTION.to_owned(),
+            |rest| format!("{hidden}{rest}"),
+        )
+    };
     match (op, loop_operation(op)) {
+        (Op::Type { text, .. }, _) => (
+            hidden(
+                format!("Type {}", safety::typed_quote(text)),
+                format!("Type {}", safety::typed_quote(activity_log::HIDDEN_TEXT)),
+            ),
+            activity_log::action_text(&Operation::SetValue(text.clone())),
+        ),
         (_, Some(operation)) => (
-            activity_log::instruction_text(description, Some(&operation)),
+            description.to_owned(),
             activity_log::action_text(&operation),
         ),
         (Op::Press { keys, .. }, None) if types_a_character(keys) => (
-            description
-                .strip_prefix(&format!("Press {keys}"))
-                .map_or_else(
-                    || activity_log::HIDDEN_INSTRUCTION.to_owned(),
-                    |rest| format!("Press {}{rest}", activity_log::HIDDEN_TEXT),
-                ),
+            hidden(
+                format!("Press {keys}"),
+                format!("Press {}", activity_log::HIDDEN_TEXT),
+            ),
             "press 1 character key (key not logged)".to_owned(),
         ),
         (Op::Press { keys, .. }, None) => (description.to_owned(), format!("press {keys}")),
@@ -430,11 +442,11 @@ impl State<'_, '_> {
     /// The activity log's instruction, control and action for `op`, described by Howl
     /// as `description`, with no typed text and no field contents.
     fn log_words(&self, description: &str, op: &Op) -> (String, String, String) {
-        let description = self.element(op).map_or_else(
-            || description.to_owned(),
-            |element| log_description(description, element, op, &self.words),
+        let (instruction, action) = log_words(description, op);
+        let instruction = self.element(op).map_or_else(
+            || instruction.clone(),
+            |element| log_description(&instruction, element, op, &self.words),
         );
-        let (instruction, action) = log_words(&description, op);
         let control = self.control_name(op).unwrap_or_else(|| "-".to_owned());
         (instruction, control, action)
     }
@@ -646,11 +658,7 @@ impl State<'_, '_> {
             impact: product_impact(safety::classify(action, table)),
         };
         let description = safety::describe(action, table);
-        let log_description = self.element(&action.op).map_or_else(
-            || description.clone(),
-            |element| log_description(&description, element, &action.op, &self.words),
-        );
-        let log_control = self.control_name(&action.op);
+        let (log_description, log_control, _) = self.log_words(&description, &action.op);
         let State {
             desk,
             people,
@@ -693,13 +701,11 @@ impl State<'_, '_> {
             report.approved |= approved_by_you;
             // The step hook would judge the control against Howl's words, which quote
             // its name; the log names it as the answer did, from the user's.
-            let presenter = &mut *operator.people.presenter;
-            match &log_control {
-                Some(control) => {
-                    presenter.step_done_naming(&operator.log_description, &report, control);
-                }
-                None => presenter.step_done(&operator.log_description, &report),
-            }
+            operator.people.presenter.step_done_naming(
+                &operator.log_description,
+                &report,
+                &log_control,
+            );
         }
         if let Some(halt) = operator.halt {
             self.halt = Some(halt);
@@ -754,8 +760,8 @@ struct TaskOperator<'a, 'p> {
     words: &'a str,
     approved: Option<Impact>,
     description: String,
-    /// `description` for the activity log, without the control's name where it may hold
-    /// field contents.
+    /// `description` as the activity log writes it: without the text it types or the
+    /// control's name where it may hold field contents.
     log_description: String,
     model_note: Option<String>,
     /// Why the task stops after the user did not say yes.
@@ -779,7 +785,7 @@ impl Operator for TaskOperator<'_, '_> {
         // Stop logs its own line where it closed the question.
         if let Some(answer) = answer.filter(|answer| *answer != Answer::Stopped) {
             (self.people.log)(Entry::answered(
-                activity_log::instruction_text(&self.log_description, Some(planned.operation)),
+                self.log_description.clone(),
                 activity_log::control_text(
                     &planned.target.name,
                     planned.target.role,
@@ -1741,6 +1747,7 @@ mod tests {
 
         fn step_done_naming(&mut self, clause: &str, report: &Report, control: &str) {
             self.logged.borrow_mut().push(Entry {
+                instruction: clause.to_owned(),
                 control: control.to_owned(),
                 ..Entry::step(clause, report)
             });
@@ -2566,6 +2573,29 @@ mod tests {
             for leak in ["hunter", "horse", "correct"] {
                 assert!(!lower.contains(leak), "{leak} leaked into {line}");
             }
+        }
+    }
+
+    /// The typed text is hidden in its own slot of the instruction, so short text that
+    /// also occurs in Howl's own words or the window's title neither garbles them nor
+    /// shows where it was.
+    #[test]
+    fn a_planner_log_line_hides_short_typed_text_without_touching_howls_words() {
+        let mut rig = Rig::new();
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"The email is filled in"}"#,
+            r#"{"act":1,"step":1,"do":"type","control":2,"text":"e"}"#,
+            r#"{"done":"Filled in."}"#,
+        ]]);
+        rig.run(&mut task("fill in the form"), &mut model, true, usize::MAX);
+        let lines = rig.log_lines();
+        assert_eq!(lines.len(), 2, "the answer, then the step: {lines:#?}");
+        for line in &lines {
+            assert_eq!(
+                fields(line)[0],
+                "instruction: Type \"[typed text hidden]\" into edit box (edit) in \"Contact us - Example Shop\"",
+                "{line}"
+            );
         }
     }
 

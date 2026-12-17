@@ -433,6 +433,11 @@ pub fn quote(text: &str, max: usize) -> String {
     }
 }
 
+/// Text to type, quoted as [`describe`] quotes it.
+pub fn typed_quote(text: &str) -> String {
+    quote(text, 80)
+}
+
 /// Describe an action from Howl's own data, for the approval prompt.
 pub fn describe(action: &Action, snapshot: &Snapshot) -> String {
     let control = |id| match snapshot.control(id) {
@@ -443,7 +448,7 @@ pub fn describe(action: &Action, snapshot: &Snapshot) -> String {
         Op::Click { control: id } => format!("Click {}", control(*id)),
         Op::Toggle { control: id } => format!("Toggle {}", control(*id)),
         Op::Type { control: id, text } => {
-            format!("Type {} into {}", quote(text, 80), control(*id))
+            format!("Type {} into {}", typed_quote(text), control(*id))
         }
         Op::Select {
             control: id,
