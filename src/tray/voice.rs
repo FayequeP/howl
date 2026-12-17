@@ -23,7 +23,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 
 use crate::{
-    activity_log::Entry,
+    activity_log::{Answer, Entry},
     again::{Again, Last},
     guide::Tour,
     live::{self, TargetWindow},
@@ -423,7 +423,7 @@ fn work(
                 None => (text.to_owned(), spoken),
                 Some(Ok(Last::Said { text, spoken })) => (text, spoken),
                 Some(Ok(Last::Replay(name))) => {
-                    return skills::replay_by_name(
+                    let ran = skills::replay_by_name(
                         &name,
                         presenter.preview,
                         journal,
@@ -432,10 +432,11 @@ fn work(
                         &post_skill,
                         &stopped,
                     );
+                    return finish_replay(ran, tasks, presenter, &mut ask, &log, &stopped, &status);
                 }
                 Some(Err(nothing)) => return Finished::without_action(target.clone(), nothing),
             };
-            if let Some(finished) = skills::handle(
+            if let Some(ran) = skills::handle(
                 &text,
                 presenter.preview,
                 journal,
@@ -444,7 +445,7 @@ fn work(
                 &post_skill,
                 &stopped,
             ) {
-                return finished;
+                return finish_replay(ran, tasks, presenter, &mut ask, &log, &stopped, &status);
             }
             journal.begin(Instant::now());
             let (target, result, question) = tasks.run(
@@ -459,9 +460,6 @@ fn work(
                 &stopped,
                 &status,
             );
-            if tasks.planned() {
-                journal.note_planned(Instant::now());
-            }
             if let Some(note) = tasks.take_note() {
                 controls.log.record(Entry::note(&note));
             }
@@ -492,7 +490,7 @@ fn work(
             },
             Job::Replay(name) => {
                 again.replayed(&name);
-                skills::replay_by_name(
+                let ran = skills::replay_by_name(
                     &name,
                     presenter.preview,
                     &mut journal,
@@ -500,6 +498,15 @@ fn work(
                     &controls.log,
                     &post_skill,
                     &stopped,
+                );
+                finish_replay(
+                    ran,
+                    &mut tasks,
+                    &mut presenter,
+                    &mut ask,
+                    &log,
+                    &stopped,
+                    &status,
                 )
             }
             Job::Listen(hold_mode) => {
@@ -570,6 +577,36 @@ fn work(
         if !post(UpdateKind::Finished(Box::new(finished))) {
             break;
         }
+    }
+}
+
+/// A saved-task command's result. A replay that stopped at a step it could no longer
+/// find is finished by the planner in the window in front now, or from no window when
+/// none is open, as a fresh task that
+/// asks again at every risky step, at least as the saved steps left would. Its steps
+/// are not journaled, since saving them alone would save half the task.
+#[allow(clippy::too_many_arguments)]
+fn finish_replay(
+    ran: skills::Ran,
+    tasks: &mut planner::Tasks,
+    presenter: &mut LivePresenter<'_>,
+    ask: &mut dyn FnMut(&Question) -> Option<Answer>,
+    log: &dyn Fn(Entry),
+    stopped: &dyn Fn() -> bool,
+    status: &dyn Fn(&str),
+) -> Finished {
+    let Some(rest) = ran.rest else {
+        return ran.finished;
+    };
+    let target = live::find_target_window(std::process::id());
+    let (target, result, question) =
+        tasks.finish_replay(target.as_ref(), rest, presenter, ask, log, stopped, status);
+    if let Some(note) = tasks.take_note() {
+        log(Entry::note(&note));
+    }
+    Finished {
+        wolf: ran.finished.wolf.filter(|_| !result.executed_any),
+        ..Finished::from_task(target, result, question)
     }
 }
 

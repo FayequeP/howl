@@ -34,6 +34,11 @@ use howlpc::{
         contract::{Impact as ProductImpact, Proposal},
         secret_field, typing_into,
     },
+    skills::{
+        record::Executed,
+        session::Rest,
+        task::{AppRef, WindowView},
+    },
     uia::contract::{
         Element, ElementRef, Role, Snapshot, TreeQuality, UiEvent, UiEvents, UiReader,
     },
@@ -53,6 +58,8 @@ const NOT_DOWNLOADED: &str = "A multi-step task needs a model. The local model i
 const STOPPED_BY_USER: &str = "the user stopped the task";
 /// Why an app Howl asked about, after seeing what it starts, did not open.
 const DECLINED_BY_USER: &str = "the user said no to what this opens";
+/// Said after why a task could not start.
+const NOTHING_RUN: &str = "Nothing was run.";
 /// Why a step the user chose Skip for, when it was shown in preview, did not run.
 const SKIPPED_BY_USER: &str = "the user chose Skip in preview, so this step did not run";
 /// Shown when the cloud model a task uses was switched off while the task ran.
@@ -110,7 +117,7 @@ pub fn choose(
     match cloud {
         Ok(ModelSettings::Off) => {}
         Ok(settings) => return Choice::Cloud(settings),
-        Err(failure) => return Choice::None(format!("{} Nothing was run.", failure.message())),
+        Err(failure) => return Choice::None(format!("{} {NOTHING_RUN}", failure.message())),
     }
     match local.map(|spec| (spec, local_ready(spec))) {
         Some((spec, Ok(()))) => Choice::Local(spec),
@@ -140,8 +147,9 @@ pub trait Desk {
     /// [`howlpc::actions::open::resolve`] reads it, launching nothing yet.
     fn opening(&mut self, app: &str) -> Result<Opening, String>;
     /// Carry out what opening `app` came to. On success the scope is the window it
-    /// opened, or the window it ended in; `true` when that window was seen.
-    fn open(&mut self, app: &str, opening: &Opening) -> Result<bool, String>;
+    /// opened, or the window it ended in, which is returned when there is one; `true`
+    /// when that window was seen.
+    fn open(&mut self, app: &str, opening: &Opening) -> Result<(bool, Option<WindowView>), String>;
     /// Bring the open window `window` names (see [`howlpc::actions::open::running`]) to
     /// the front, launching nothing. On success the scope is that window. Returns `true`
     /// once it is in front, and its program's image name for the activity log.
@@ -150,6 +158,9 @@ pub trait Desk {
     fn windows(&mut self) -> Vec<String>;
     /// Whether an app window is in front for the desk to act in.
     fn window_in_front(&self) -> bool;
+    /// The scope's window as the desktop lists it, with its handle, when it can be read.
+    /// It need not be the window in front.
+    fn scope_window(&mut self) -> Option<(WindowView, usize)>;
     /// Press `chord` in the scope's window, wherever its focus is; `true` when a change
     /// was seen. Immediately before sending, after bringing the window to the front,
     /// the desk must look again: it refuses when the keyboard focus is outside the
@@ -423,6 +434,8 @@ struct State<'d, 'p> {
     progress: String,
     /// What was seen to change after the last action.
     seen: Option<String>,
+    /// The window the latest app launch produced, for the step hook.
+    launched: Option<WindowView>,
     halt: Option<Halt>,
     timeout: Duration,
     /// The user's own instructions, which alone show whether they named a control.
@@ -648,9 +661,33 @@ impl State<'_, '_> {
         if self.stopped() {
             return Execution::Failed(STOPPED_BY_USER.into());
         }
+        let window = self.desk.scope_window();
+        self.people.presenter.acting_in(window);
         match &action.op {
             Op::Open { .. } | Op::Switch { .. } | Op::Press { .. } => {
                 let (execution, ran) = self.run_on_desk(&action.op, &mut approved);
+                let launched = self.launched.take();
+                let step = match &action.op {
+                    Op::Press { keys, .. } => Some(Executed::Press(keys.clone())),
+                    Op::Open { app }
+                        if self
+                            .opens_window
+                            .as_ref()
+                            .is_some_and(|(opened, _)| opened == app) =>
+                    {
+                        launched.map(Executed::SwitchTo)
+                    }
+                    Op::Open { app } => Some(Executed::Open {
+                        app: AppRef::Name(app.clone()),
+                        window: launched,
+                    }),
+                    Op::Switch { .. } => launched.map(Executed::SwitchTo),
+                    _ => None,
+                };
+                if let (Some(step), Some(outcome)) = (step, &ran) {
+                    let impact = product_impact(safety::classify(action, table));
+                    self.people.presenter.desk_step(&step, outcome, impact);
+                }
                 if let Some(outcome) = ran {
                     let (instruction, control, words) = self.log_words(&action.op);
                     (self.people.log)(Entry::window_step(
@@ -718,9 +755,10 @@ impl State<'_, '_> {
                     return held_back;
                 }
                 match self.desk.open(app, &opening) {
-                    Ok(opened) => {
+                    Ok((opened, window)) => {
                         self.typed.note(None);
                         self.seen = opened.then(|| format!("{app} is open"));
+                        self.launched = window;
                         (Execution::Performed, Some(seen(opened)))
                     }
                     Err(problem) => failed(problem),
@@ -734,6 +772,7 @@ impl State<'_, '_> {
                 match self.desk.switch(window) {
                     Ok((front, program)) => {
                         self.switched = Some(program);
+                        self.launched = self.desk.scope_window().map(|(window, _)| window);
                         self.typed.note(None);
                         self.seen = front.then(|| format!("{window} is in front"));
                         (Execution::Performed, Some(seen(front)))
@@ -895,6 +934,7 @@ impl State<'_, '_> {
                 &report,
                 &log_control,
             );
+            operator.people.presenter.reported(desk.scope(), &report);
         }
         if let Some(halt) = operator.halt {
             self.halt = Some(halt);
@@ -1195,6 +1235,9 @@ pub struct PlanTask {
     task: Task,
     ids: Ids,
     typed: Typed,
+    /// For a task that finishes a saved task's replay: why the replay stopped, said
+    /// first when the task itself runs nothing.
+    replayed: Option<String>,
 }
 
 impl PlanTask {
@@ -1215,6 +1258,40 @@ pub fn task(instruction: &str) -> PlanTask {
         task: Task::new(instruction, Limits::default()),
         ids: Ids::default(),
         typed: Typed::default(),
+        replayed: None,
+    }
+}
+
+/// A task that finishes a saved task whose replay stopped at a step it could no longer
+/// find: `rest` is what the replay left (see `session::ReplayReply::rest`), `typed` the
+/// text the replay typed, and `replayed` why it stopped. It is a fresh task, so no
+/// approval given during the replay carries over, and every action asks at least as the
+/// saved steps left would. The saved steps are Howl's words, never the user's.
+pub fn finish_replay(rest: &Rest, typed: Typed, replayed: &str) -> PlanTask {
+    PlanTask {
+        task: Task::resume(
+            rest.instruction.as_str(),
+            planner_impact(rest.floor),
+            Limits::default(),
+        ),
+        ids: Ids::default(),
+        typed,
+        replayed: Some(replayed.to_owned()),
+    }
+}
+
+/// `message` from a task that ran nothing, after why the replay it finishes stopped
+/// when there is one. Steps the replay ran may have acted, so it never says nothing was
+/// run.
+fn after_replay(replayed: Option<&str>, message: String) -> String {
+    match replayed {
+        Some(replayed) => format!(
+            "{replayed} {}",
+            message.trim().trim_end_matches(NOTHING_RUN).trim_end()
+        )
+        .trim_end()
+        .to_owned(),
+        None => message,
     }
 }
 
@@ -1647,9 +1724,10 @@ pub fn run(
         approved: None,
         progress: "Step 1".into(),
         seen: None,
+        launched: None,
         halt: None,
         timeout,
-        words: planned.task.instructions().join("\n"),
+        words: planned.task.user_instructions().join("\n"),
         typed: std::mem::take(&mut planned.typed),
         switched: None,
         opens_window: None,
@@ -1682,7 +1760,11 @@ pub fn run(
             .find(|element| element.reference == *reference)
             .map(|element| log_target(element, op, &words, typed))
     };
-    ended(&planned.task, outcome, state.halt, stopped, &target_of)
+    let mut ended = ended(&planned.task, outcome, state.halt, stopped, &target_of);
+    if !ended.result.executed_any {
+        ended.result.message = after_replay(planned.replayed.as_deref(), ended.result.message);
+    }
+    ended
 }
 
 /// What the activity log keeps of why a task stopped on its own. It is written by Howl
@@ -1846,7 +1928,7 @@ fn ended(
         ),
         (Outcome::Stuck(Stuck::Model(error)), None) if !executed_any => (
             StepOutcome::Unmatched,
-            format!("{} Nothing was run.", sentence(&error)),
+            format!("{} {NOTHING_RUN}", sentence(&error)),
             false,
         ),
         (Outcome::Stuck(Stuck::Model(error)), None) => {
@@ -2602,7 +2684,11 @@ mod tests {
             })
         }
 
-        fn open(&mut self, app: &str, _opening: &Opening) -> Result<bool, String> {
+        fn open(
+            &mut self,
+            app: &str,
+            _opening: &Opening,
+        ) -> Result<(bool, Option<WindowView>), String> {
             self.log.borrow_mut().push(format!("open {app}"));
             let index = self
                 .windows
@@ -2611,7 +2697,14 @@ mod tests {
                 .ok_or_else(|| format!("{app} is not installed"))?;
             self.current = index;
             self.nothing_in_front = false;
-            Ok(true)
+            Ok((
+                true,
+                Some(WindowView {
+                    title: self.windows[index].title.clone(),
+                    class: String::new(),
+                    process: format!("{}.exe", app.to_lowercase()),
+                }),
+            ))
         }
 
         fn switch(&mut self, window: &str) -> Result<(bool, String), String> {
@@ -2642,6 +2735,18 @@ mod tests {
 
         fn window_in_front(&self) -> bool {
             !self.nothing_in_front
+        }
+
+        fn scope_window(&mut self) -> Option<(WindowView, usize)> {
+            (!self.nothing_in_front).then(|| {
+                let window = &self.windows[self.current];
+                let view = WindowView {
+                    title: window.title.clone(),
+                    class: String::new(),
+                    process: String::new(),
+                };
+                (view, self.current)
+            })
         }
 
         fn press(&mut self, chord: &Chord) -> Result<bool, PressRefused> {
@@ -4504,6 +4609,420 @@ mod tests {
         line.split(" | ").skip(1).collect()
     }
 
+    /// Notes each step a task ran in a saved-task journal, as the tray's recorder does.
+    struct Journaling {
+        journal: howlpc::skills::session::Journal,
+        /// The window the planner said it acts in, when it said one.
+        acting_in: Option<WindowView>,
+    }
+
+    impl Journaling {
+        fn window() -> howlpc::skills::task::WindowView {
+            howlpc::skills::task::WindowView {
+                title: "Contact us - Example Shop".into(),
+                class: "Chrome_WidgetWin_1".into(),
+                process: "msedge.exe".into(),
+            }
+        }
+    }
+
+    impl Presenter for Journaling {
+        fn stopped(&self) -> bool {
+            false
+        }
+
+        fn paused(&self) -> bool {
+            false
+        }
+
+        fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
+            Proceed::Act
+        }
+
+        fn acting_in(&mut self, window: Option<(WindowView, usize)>) {
+            self.acting_in = window.map(|(window, _)| window);
+        }
+
+        fn reported(&mut self, scope: &mut dyn Scope, report: &Report) {
+            let after = scope.snapshot();
+            let window = self.acting_in.clone().unwrap_or_else(Self::window);
+            self.journal
+                .note(window, report, after, Some(false), Instant::now());
+        }
+
+        fn desk_step(&mut self, step: &Executed, outcome: &StepOutcome, impact: ProductImpact) {
+            self.journal.note_step(
+                Some(self.acting_in.clone().unwrap_or_else(Self::window)),
+                step.clone(),
+                outcome,
+                impact,
+                Instant::now(),
+            );
+        }
+    }
+
+    #[test]
+    fn a_planner_task_is_saved_like_a_recorded_one_with_its_risky_step_still_risky() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0].remove_first_after_action = false;
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"The form is filled in and sent"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":1,"text":"Ada"}"#,
+            ],
+            &[
+                r#"{"step":2,"goal":"The form is sent"}"#,
+                r#"{"act":2,"step":2,"do":"click","control":3}"#,
+            ],
+            &[
+                r#"{"step":3,"goal":"The page is saved"}"#,
+                r#"{"act":3,"step":3,"do":"press","keys":"ctrl+s"}"#,
+            ],
+            &[r#"{"done":"Sent the form."}"#],
+        ]);
+        let mut presenter = Journaling {
+            journal: Default::default(),
+            acting_in: None,
+        };
+        run(
+            &mut task("send the contact form as Ada"),
+            &mut model,
+            &mut rig.desk,
+            People {
+                presenter: &mut presenter,
+                ask: &mut |_: &Question| Some(Answer::Approved),
+                log: &|_| {},
+                stopped: &|| false,
+                model_on: &|| true,
+            },
+            &SystemClock::default(),
+            Duration::from_millis(50),
+        );
+        assert_eq!(
+            rig.actions(),
+            [
+                "type \"Ada\" into Name",
+                "click Send message",
+                "press Ctrl+S"
+            ]
+        );
+
+        let dir = std::env::temp_dir().join(format!("howl-planner-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("skills.txt");
+        let mut store = howlpc::skills::FileSkills::open(&path).unwrap();
+        let saved =
+            howlpc::skills::session::save(&mut store, &mut presenter.journal, "contact form");
+        assert!(saved.done, "{}", saved.message);
+        assert!(
+            saved
+                .message
+                .contains("Left out 1 step: press ctrl+s: its effect was not confirmed"),
+            "{}",
+            saved.message
+        );
+        let task = howlpc::skills::TaskStore::task(&store, "contact form")
+            .unwrap()
+            .clone();
+        let steps: Vec<String> = task.steps.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            steps,
+            [
+                "type \"Ada\" into field \"Name\"",
+                "press button \"Send message\""
+            ]
+        );
+        assert!(matches!(
+            task.steps[1],
+            howlpc::skills::task::TaskStep::Control {
+                impact: ProductImpact::Send,
+                ..
+            }
+        ));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_task_finishing_a_replay_asks_afresh_and_never_logs_the_saved_steps_as_your_words() {
+        let saved = "Ada Lovelace";
+        let instruction = format!(
+            "Finish the saved task \"contact form\". Its steps: 1. press \"{saved}\"; 2. press button \"Send message\". 1 of 2 steps done; do not repeat them. Step 2 no longer matches the screen."
+        );
+        let replies: &[&str] = &[
+            r#"{"step":1,"goal":"The message is sent"}"#,
+            r#"{"act":1,"step":1,"do":"click","control":1}"#,
+            r#"{"act":2,"step":1,"do":"click","control":2}"#,
+            r#"{"done":"Sent."}"#,
+        ];
+        let mut logged = Vec::new();
+        for planned in [
+            task(&instruction),
+            handed(&instruction, ProductImpact::Routine),
+        ] {
+            let mut rig = Rig::new();
+            rig.desk.windows[0] = Window::new(
+                "Contact us - Example Shop",
+                &[(Role::Other, saved), (Role::Button, "Send")],
+                &rig.log,
+            );
+            let ended = rig.run(&mut { planned }, &mut model(&[replies]), true, usize::MAX);
+            assert_eq!(
+                ended.result.outcome,
+                StepOutcome::Completed(Verification::Verified),
+                "{}",
+                ended.result.message
+            );
+            assert_eq!(rig.questions.len(), 1, "the send asks: {:?}", rig.questions);
+            logged.push(rig.log_lines().join("\n"));
+        }
+        assert!(logged[0].contains(saved), "the user's own words name it");
+        assert!(!logged[1].contains("Ada"), "{}", logged[1]);
+    }
+
+    /// Why the replay a fallback finishes stopped, as the replay said it.
+    const REPLAYED: &str = "\"contact form\": Stopped at step 2 (press button \"Send message\"): that control is not on screen.";
+
+    /// A task finishing a replay of "contact form" whose step 2 no longer resolves.
+    fn handed(instruction: &str, floor: ProductImpact) -> PlanTask {
+        finish_replay(
+            &howlpc::skills::session::Rest {
+                instruction: instruction.into(),
+                floor,
+            },
+            Typed::default(),
+            REPLAYED,
+        )
+    }
+
+    const HANDED: &str = "Finish the saved task \"contact form\". Its steps: 1. type \"Ada\" into field \"Name\"; 2. press button \"Send message\". 1 of 2 steps done; do not repeat them. Step 2 no longer matches the screen.";
+
+    #[test]
+    fn a_saved_risky_step_left_to_the_planner_asks_whatever_its_control_is_now_called() {
+        let replies: &[&str] = &[
+            r#"{"step":1,"goal":"The message is sent"}"#,
+            r#"{"act":1,"step":1,"do":"click","control":1}"#,
+            r#"{"done":"Sent."}"#,
+        ];
+        for name in ["Go", "Continue", "OK", "\u{27a4}", ""] {
+            let mut rig = Rig::new();
+            rig.desk.windows[0] = Window::new(
+                "Contact us - Example Shop",
+                &[(Role::Button, name)],
+                &rig.log,
+            );
+            rig.run(
+                &mut handed(HANDED, ProductImpact::Send),
+                &mut model(&[replies]),
+                false,
+                usize::MAX,
+            );
+            assert_eq!(rig.questions.len(), 1, "{name:?}: {:?}", rig.questions);
+            assert_eq!(rig.questions[0].reason, Impact::Send.reason(), "{name:?}");
+            assert!(rig.actions().is_empty(), "{name:?}: a no runs nothing");
+        }
+
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Contact us - Example Shop",
+            &[(Role::Button, "Go")],
+            &rig.log,
+        );
+        rig.run(
+            &mut handed(HANDED, ProductImpact::Routine),
+            &mut model(&[replies]),
+            false,
+            usize::MAX,
+        );
+        assert!(rig.questions.is_empty(), "nothing risky was left");
+        assert_eq!(rig.actions(), ["click Go"]);
+    }
+
+    #[test]
+    fn text_the_replay_typed_stays_out_of_the_fallbacks_log() {
+        let typed = "Ada Lovelace";
+        let replies: &[&str] = &[
+            r#"{"step":1,"goal":"The form moves on"}"#,
+            r#"{"act":1,"step":1,"do":"click","control":1}"#,
+            r#"{"done":"Done."}"#,
+        ];
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Contact us - Example Shop",
+            &[(Role::Button, "Continue as Ada Lovelace")],
+            &rig.log,
+        );
+        let mut replayed = Typed::default();
+        replayed.note(Some(&Operation::SetValue(typed.into())));
+        let mut planned = finish_replay(
+            &howlpc::skills::session::Rest {
+                instruction: HANDED.into(),
+                floor: ProductImpact::Routine,
+            },
+            replayed,
+            REPLAYED,
+        );
+        rig.run(&mut planned, &mut model(&[replies]), true, usize::MAX);
+        assert_eq!(rig.actions(), [format!("click Continue as {typed}")]);
+        let log = rig.log_lines().join("\n");
+        assert!(!log.contains(typed), "{log}");
+    }
+
+    #[test]
+    fn a_saved_label_in_the_handed_over_steps_is_not_text_you_gave() {
+        let label = "Weekly reports";
+        let instruction = format!(
+            "Finish the saved task \"contact form\". Its steps: 1. press button \"{label}\"; 2. press button \"Send message\". 1 of 2 steps done; do not repeat them. Step 2 no longer matches the screen."
+        );
+        let replies: &[&str] = &[
+            r#"{"step":1,"goal":"The name is filled in"}"#,
+            r#"{"act":1,"step":1,"do":"type","control":1,"text":"Weekly reports"}"#,
+            r#"{"done":"Done."}"#,
+        ];
+        let mut rig = Rig::new();
+        rig.run(
+            &mut handed(&instruction, ProductImpact::Routine),
+            &mut model(&[replies]),
+            false,
+            usize::MAX,
+        );
+        assert_eq!(rig.questions.len(), 1, "{:?}", rig.questions);
+        assert_eq!(rig.questions[0].reason, Impact::Unrequested.reason());
+        assert!(rig.actions().is_empty());
+    }
+
+    #[test]
+    fn a_model_failure_after_replayed_steps_keeps_where_the_replay_stopped() {
+        let mut rig = Rig::new();
+        let ended = rig.run(
+            &mut handed(HANDED, ProductImpact::Send),
+            &mut Failing(ModelFailure::MissingKey),
+            true,
+            usize::MAX,
+        );
+        assert!(rig.actions().is_empty());
+        assert!(
+            ended.result.message.starts_with(REPLAYED),
+            "{}",
+            ended.result.message
+        );
+        assert!(
+            ended
+                .result
+                .message
+                .contains("No API key is saved for this model"),
+            "{}",
+            ended.result.message
+        );
+        assert!(
+            !ended.result.message.contains("Nothing was run"),
+            "{}",
+            ended.result.message
+        );
+    }
+
+    #[test]
+    fn a_planner_task_that_opened_an_app_saves_the_open() {
+        let mut rig = Rig::new();
+        let mut presenter = Journaling {
+            journal: Default::default(),
+            acting_in: None,
+        };
+        run(
+            &mut task("open Notepad"),
+            &mut model(&[
+                &[
+                    r#"{"step":1,"goal":"Notepad is open"}"#,
+                    r#"{"act":1,"step":1,"do":"open","app":"Notepad"}"#,
+                ],
+                &[r#"{"done":"Opened Notepad."}"#],
+            ]),
+            &mut rig.desk,
+            People {
+                presenter: &mut presenter,
+                ask: &mut |_: &Question| Some(Answer::Approved),
+                log: &|_| {},
+                stopped: &|| false,
+                model_on: &|| true,
+            },
+            &SystemClock::default(),
+            Duration::from_millis(50),
+        );
+        assert_eq!(rig.actions(), ["open Notepad"]);
+        let launched = howlpc::skills::task::WindowView {
+            title: "Untitled - Notepad".into(),
+            class: String::new(),
+            process: "notepad.exe".into(),
+        };
+        assert_eq!(
+            presenter.journal.entries()[0].step,
+            Executed::Open {
+                app: AppRef::Name("Notepad".into()),
+                window: Some(launched),
+            },
+            "the window the launch produced, not the one that was in front"
+        );
+        let dir = std::env::temp_dir().join(format!("howl-planner-open-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("skills.txt");
+        let mut store = howlpc::skills::FileSkills::open(&path).unwrap();
+        let saved =
+            howlpc::skills::session::save(&mut store, &mut presenter.journal, "notepad please");
+        assert!(saved.done, "{}", saved.message);
+        let steps: Vec<String> = howlpc::skills::TaskStore::task(&store, "notepad please")
+            .unwrap()
+            .steps
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        assert!(steps[0].to_lowercase().contains("notepad"), "{steps:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_step_in_an_app_the_planner_opened_behind_the_browser_is_saved_in_that_app() {
+        let mut rig = Rig::new();
+        let mut presenter = Journaling {
+            journal: Default::default(),
+            acting_in: None,
+        };
+        run(
+            &mut task("open Notepad and click in the text"),
+            &mut model(&[
+                &[
+                    r#"{"step":1,"goal":"Notepad is open"}"#,
+                    r#"{"act":1,"step":1,"do":"open","app":"Notepad"}"#,
+                ],
+                &[
+                    r#"{"step":2,"goal":"The text has focus"}"#,
+                    r#"{"act":2,"step":2,"do":"click","control":5}"#,
+                ],
+                &[r#"{"done":"Done."}"#],
+            ]),
+            &mut rig.desk,
+            People {
+                presenter: &mut presenter,
+                ask: &mut |_: &Question| Some(Answer::Approved),
+                log: &|_| {},
+                stopped: &|| false,
+                model_on: &|| true,
+            },
+            &SystemClock::default(),
+            Duration::from_millis(50),
+        );
+        assert_eq!(rig.actions(), ["open Notepad", "click Text editor"]);
+        let windows: Vec<&str> = presenter
+            .journal
+            .entries()
+            .iter()
+            .map(|entry| entry.window.title.as_str())
+            .collect();
+        assert_eq!(
+            windows[1], "Untitled - Notepad",
+            "the browser stayed in front, but the click went to Notepad: {windows:?}"
+        );
+    }
+
     #[test]
     fn each_planner_step_is_logged_like_a_single_command_without_the_typed_text() {
         let secret = "Hunter2-Correct-Horse";
@@ -6236,12 +6755,22 @@ mod tray {
                 .map_err(|error| open::refusal(app, &error))
         }
 
-        fn open(&mut self, app: &str, opening: &Opening) -> Result<bool, String> {
+        fn open(
+            &mut self,
+            app: &str,
+            opening: &Opening,
+        ) -> Result<(bool, Option<WindowView>), String> {
             let (window, seen) = carry_out(&mut self.desktop, app, opening)?;
-            if let Some(window) = window {
-                self.attach(window)?;
-            }
-            Ok(seen)
+            let Some(window) = window else {
+                return Ok((seen, None));
+            };
+            let view = WindowView {
+                title: window.title.clone(),
+                class: window.class.clone(),
+                process: window.process.clone(),
+            };
+            self.attach(window)?;
+            Ok((seen, Some(view)))
         }
 
         fn switch(&mut self, window: &str) -> Result<(bool, String), String> {
@@ -6265,6 +6794,24 @@ mod tray {
 
         fn window_in_front(&self) -> bool {
             self.scope.is_some()
+        }
+
+        fn scope_window(&mut self) -> Option<(WindowView, usize)> {
+            let handle = self.scope.as_ref()?.window().0 as usize;
+            let window = self
+                .desktop
+                .windows()
+                .ok()?
+                .into_iter()
+                .find(|info| info.window.handle == handle)?;
+            Some((
+                WindowView {
+                    title: window.title,
+                    class: window.class,
+                    process: window.process,
+                },
+                handle,
+            ))
         }
 
         fn press(&mut self, chord: &Chord) -> Result<bool, PressRefused> {
@@ -6337,8 +6884,6 @@ mod tray {
         asked: Asked,
         /// The local model stays loaded between tasks.
         local: Option<LocalModel>,
-        /// The last request went to the planner and ran at least one step.
-        planned: bool,
         /// See [`Ended::note`].
         note: Option<String>,
         /// The "Which one?" question a no-model open asked, until it is answered.
@@ -6371,7 +6916,6 @@ mod tray {
             stopped: &dyn Fn() -> bool,
             status: &dyn Fn(&str),
         ) -> (Option<TargetWindow>, StepResult, bool) {
-            self.planned = false;
             self.note = None;
             let waiting = self.asked.take(
                 target.map_or(0, |target| target.hwnd),
@@ -6461,9 +7005,7 @@ mod tray {
                     // `plan` asks the model it picks.
                     model_on: &|| false,
                 };
-                let planned = self.plan(None, task, None, people, status);
-                self.planned = planned.1.executed_any;
-                return planned;
+                return self.plan(None, task, None, people, status);
             };
             if waiting.is_none() {
                 match live::route(target, text, pending) {
@@ -6501,14 +7043,34 @@ mod tray {
                 // `plan` asks the model it picks.
                 model_on: &|| false,
             };
-            let planned = self.plan(Some(&window), task, grammar, people, status);
-            self.planned = planned.1.executed_any;
-            planned
+            self.plan(Some(&window), task, grammar, people, status)
         }
 
-        /// Whether the last request went to the planner and ran at least one step.
-        pub fn planned(&self) -> bool {
-            self.planned
+        /// Run `planned`, a task that finishes a saved task's replay (see
+        /// [`super::finish_replay`]), in `target`, or from no window when none is open.
+        /// When it runs nothing, such as without a model, the result says first why the
+        /// replay stopped.
+        #[allow(clippy::too_many_arguments)]
+        pub fn finish_replay(
+            &mut self,
+            target: Option<&TargetWindow>,
+            planned: PlanTask,
+            presenter: &mut dyn Presenter,
+            ask: &mut dyn FnMut(&Question) -> Option<Answer>,
+            log: &dyn Fn(Entry),
+            stopped_by_user: &dyn Fn() -> bool,
+            status: &dyn Fn(&str),
+        ) -> (Option<TargetWindow>, StepResult, bool) {
+            self.note = None;
+            let people = People {
+                presenter,
+                ask,
+                log,
+                stopped: stopped_by_user,
+                // `plan` asks the model it picks.
+                model_on: &|| false,
+            };
+            self.plan(target, planned, None, people, status)
         }
 
         /// Why the last task stopped on its own, for the activity log (see [`Ended::note`]).
@@ -6525,6 +7087,7 @@ mod tray {
             people: People<'_>,
             status: &dyn Fn(&str),
         ) -> (Option<TargetWindow>, StepResult, bool) {
+            let replayed = task.replayed.clone();
             let not_run = |message: String| {
                 let mut result = grammar.clone().unwrap_or_else(|| StepResult {
                     outcome: StepOutcome::Unmatched,
@@ -6538,6 +7101,7 @@ mod tray {
                     tour: None,
                 });
                 result.message = format!("{} {message}", result.message).trim().to_owned();
+                result.message = after_replay(replayed.as_deref(), result.message);
                 (target.cloned(), result, false)
             };
             let needs_model = |reason: &str| not_run(no_model(target.is_some(), reason.to_owned()));
@@ -6570,7 +7134,7 @@ mod tray {
                         }
                         Ok(None) => return needs_model(NEEDS_MODEL),
                         Err(failure) => {
-                            return not_run(format!("{} Nothing was run.", failure.message()));
+                            return not_run(format!("{} {NOTHING_RUN}", failure.message()));
                         }
                     }
                 }

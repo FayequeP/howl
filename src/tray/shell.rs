@@ -22,6 +22,7 @@ use howlpc::{
         contract::{Impact, Proposal},
         secret_field,
     },
+    skills::{record::Executed, task::WindowView},
     uia::contract::{Bounds, Element, ElementRef, Role, Snapshot, TreeQuality},
     verification::{EventVerifier, contract::Verification},
 };
@@ -180,8 +181,17 @@ pub trait Presenter {
         self.step_done(clause, report, &Typed::default());
     }
 
+    /// A task acts in `window`, with its handle, from its next step on, whichever window
+    /// is in front; `None` when its window cannot be read.
+    fn acting_in(&mut self, _window: Option<(WindowView, usize)>) {}
+
     /// What the instruction loop reported for one step, with the scope it ran in.
     fn reported(&mut self, _scope: &mut dyn Scope, _report: &Report) {}
+
+    /// A task ran `step`, a key press or an app launch, outside the instruction loop.
+    /// `impact` is the class trusted code gave it before it ran, and `outcome` how it
+    /// ended.
+    fn desk_step(&mut self, _step: &Executed, _outcome: &StepOutcome, _impact: Impact) {}
 
     /// The user pressed the stop key. A drag checks this while it holds the button.
     /// Required, so a presenter that wraps another one cannot silently drop it.
