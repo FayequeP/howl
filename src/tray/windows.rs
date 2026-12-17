@@ -934,6 +934,7 @@ impl App {
                 }
                 UpdateKind::Confirm(question) => self.confirm_saved_step(*question),
                 UpdateKind::Ask(ask) => self.answer_step(ask),
+                UpdateKind::Say(sentence) => self.replies.reply(Some(sentence)),
                 UpdateKind::Finished(finished) => {
                     self.finish(*finished);
                     return;
@@ -1198,7 +1199,11 @@ impl App {
                     unsafe { set_text(self.result, STILL_WORKING) };
                     return;
                 }
-                let reply = saved::delete_asking(Some(self.command), &name);
+                let owner = self.command;
+                let replies = &mut self.replies;
+                let reply = saved::delete_asking(Some(owner), &name, &mut |sentence| {
+                    replies.reply(Some(sentence))
+                });
                 if !self.begin_saved_task(None) {
                     unsafe { set_text(self.result, &reply.message) };
                     return;

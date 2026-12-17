@@ -178,11 +178,13 @@ Omit the field name only when there is one editable element.
 
 Howl says a short sentence aloud when a command finishes, fails or is
 stopped, and when it needs your answer, such as "Done." or "This may send
-something. Should I click Send?". It uses the voice built into Windows, on this
-PC. It never says text you typed or asked it to type, what a field holds, or
-anything from a password field: it names such a control only by its kind, as
-"the edit box", "the document" or "this control". You still answer every question in the box: speaking is
-never an approval. A new reply cuts off the one being spoken. Untick **Speak
+something. Should I click it?". It uses the voice built into Windows, on this
+PC. It never says a control's name, text you typed or asked it to type, what a
+field holds, a window's title or the model's words: a question speaks of "it",
+the control outlined on screen, and a reason points to the box ("The reason is
+on screen."). It also says the question before a saved task is deleted, without
+the task's name. You still answer every question in the box: speaking is never
+an approval. A new reply cuts off the one being spoken. Untick **Speak
 replies** in the tray menu to turn it off; Howl remembers the choice in
 `%LOCALAPPDATA%\HowlPC\speak-replies-off`.
 
@@ -289,7 +291,7 @@ different features: `core::Engine` (tests and benchmarks only),
 | Brain | `src/brain/` | Model settings, keys in Windows Credential Manager, ChatGPT sign-in and the cloud model for tray tasks via `brain::models`, which the Models window and the tray planner use. `Brain` gives the voice CLI's `--brain` one suggested action for an unmatched step; providers never dispatch actions. |
 | Voice | `src/voice/` | CPU-only push-to-talk transcription with Vosk via `VoiceInput`, and the built-in Windows voice that turns the tray's replies into audio in memory and plays it (`voice::windows::tts`). |
 | Overlay | `src/overlay/` | Click-through target outline and cursor, and the wolf companion with its status pill at the top of the screen (draggable by the head), for progress, confirmation, and result hints via `Overlay`. |
-| Tray | `src/tray/` | Native Windows notification icon, global shortcut (hold to talk, tap to type), stop keys and Stop bar, pause when the user touches the mouse or keyboard, outline before acting, voice setup, confirmation dialog that counts no answer in 30 s, or a Stop, as no, a local text-only activity log (`%LOCALAPPDATA%\HowlPC\activity.log`, never typed text), replies said aloud with the built-in Windows voice under the same masking (`reply_speech`, switched off with **Speak replies**), and the Models window that chooses the model for multi-step tasks. |
+| Tray | `src/tray/` | Native Windows notification icon, global shortcut (hold to talk, tap to type), stop keys and Stop bar, pause when the user touches the mouse or keyboard, outline before acting, voice setup, confirmation dialog that counts no answer in 30 s, or a Stop, as no, a local text-only activity log (`%LOCALAPPDATA%\HowlPC\activity.log`, never typed text), replies said aloud with the built-in Windows voice that never name a control or repeat typed text (`reply_speech`, switched off with **Speak replies**), and the Models window that chooses the model for multi-step tasks. |
 | Safety | `src/safety/` | Classify send, delete, pay, permissions and installer actions from English words in the control's name (or, for a click, toggle or select on a plain OK, Yes or Continue, in its window's text; a plain No in a prompt that asks about saving counts as a delete), require confirmation, veto admin/UAC, and audit decisions via `SafetyGate`. |
 | Benchmarks | `src/bench/`, `benchmarks/` | Time in-memory task fixtures and run the Windows spoken latency and memory gates. |
 | Distribution | `packaging/` | Build and test the unsigned Windows installer; no runtime interface. |

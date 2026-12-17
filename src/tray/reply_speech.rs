@@ -1,20 +1,17 @@
 //! What Howl says aloud when a request ends or waits for an answer, and the "Speak
 //! replies" setting that turns it off.
 //!
-//! A reply is one short sentence in Howl's own words. Names follow the activity log's
-//! masking: a control is named as the log names it, and only a button's or checkbox's
-//! label survives as itself, so typed text, a field's content and anything from a
-//! password field are never spoken. Speaking is output only: a spoken question is
-//! answered in the question box, never by voice, and adds no way to approve.
+//! A reply is one short sentence in Howl's own fixed words. It never names a control
+//! and never quotes the request, the window or the model, so text Howl typed at any
+//! point in the request, a field's content and anything from a password field cannot
+//! be spoken; the question box and the outline show which control is meant. Speaking
+//! is output only: a spoken question is answered in the question box, never by voice,
+//! and adds no way to approve.
 
-use crate::{
-    activity_log::{self, Answer},
-    shell::ConfirmationDetail,
-};
+use crate::{activity_log::Answer, shell::ConfirmationDetail};
 use howlpc::{
     actions::contract::Operation, core::contract::StepOutcome, migrate::DATA_DIR,
-    overlay::contract::WolfState, safety::contract::Impact, uia::contract::Role,
-    verification::contract::Verification,
+    overlay::contract::WolfState, safety::contract::Impact, verification::contract::Verification,
 };
 use std::{
     fs, io,
@@ -28,10 +25,10 @@ use std::{
 
 /// Present while "Speak replies" is off. Replies are spoken by default.
 const OFF_MARKER: &str = "speak-replies-off";
-/// Longest control name spoken, in characters; a longer one is cut at a word.
-const NAME_LIMIT: usize = 40;
-/// Said in place of a control whose name could hold typed text or a field's content.
-const UNNAMED: &str = "this control";
+
+/// Said before the box that asks to delete a saved task. The task's name is not said:
+/// it is the user's own text.
+pub const DELETE_TASK_QUESTION: &str = "This deletes a saved task for good. Should I delete it?";
 
 /// Says a sentence aloud. A new sentence cuts off the one being spoken.
 pub trait Speaker {
@@ -75,9 +72,21 @@ impl<S: Speaker> ReplyVoice<S> {
     }
 }
 
+/// Say `question`, then open the box that asks it with `ask`. For a box that the
+/// question box helpers do not open, such as deleting a saved task.
+pub fn ask_aloud<T>(
+    say: &mut dyn FnMut(&'static str),
+    question: &'static str,
+    ask: impl FnOnce() -> T,
+) -> T {
+    say(question);
+    ask()
+}
+
 /// What to say when a request ends or stops to ask. `wolf` is the wolf the request chose
 /// for itself, such as a saved-task command's; it says how it ended more truly than the
-/// outcome does. Nothing is said for a request that ended without acting or asking.
+/// outcome does. A request that ended before it could act, such as one with no app
+/// window, has no outcome.
 pub fn finished(
     outcome: Option<StepOutcome>,
     wolf: Option<WolfState>,
@@ -103,21 +112,23 @@ pub fn finished(
             | WolfState::Asking => return None,
         },
         (None, Some(outcome)) => outcome_sentence(outcome),
-        (None, None) => return None,
+        (None, None) => "Nothing was run. The reason is on screen.",
     };
     Some(sentence.into())
 }
 
+/// The planner reuses `Blocked` and `Unmatched` for several reasons (a window it could
+/// not read, a password field, a model error), so those say only that the reason shows.
 fn outcome_sentence(outcome: StepOutcome) -> &'static str {
     match outcome {
         StepOutcome::Completed(Verification::Verified) => "Done.",
         StepOutcome::Completed(Verification::Unknown) => {
             "I did it, but I couldn't confirm that it worked."
         }
-        StepOutcome::Unmatched => "I couldn't find that control.",
+        StepOutcome::Unmatched => "I couldn't do that. The reason is on screen.",
         StepOutcome::Ambiguous => "More than one control matches. Which one did you mean?",
         StepOutcome::NeedsConfirmation(_) => "I need your answer before I go on.",
-        StepOutcome::Blocked => "I never run administrator actions.",
+        StepOutcome::Blocked => "I didn't run that. The reason is on screen.",
         StepOutcome::ActionFailed(_) => "That didn't work.",
         StepOutcome::Stopped => "Stopped.",
         StepOutcome::Shown => "It's outlined on screen.",
@@ -158,73 +169,24 @@ pub fn impact_reason(impact: Impact) -> &'static str {
     }
 }
 
-/// The question box's question, spoken. `None` when the tray shows no box for it.
+/// The question box's question, spoken, about "it": the outlined control. `None` when
+/// the tray shows no box for it.
 fn confirmation_question(detail: &ConfirmationDetail) -> Option<String> {
     let reason = impact_reason(detail.impact);
     if detail.gesture.is_some() {
         return Some(join(reason, "Should I go ahead?"));
     }
-    let verb = match &detail.operation {
-        Operation::Invoke => "click",
-        Operation::SetValue(text) if text.is_empty() => "clear",
-        Operation::SetValue(_) => "type into",
-        Operation::Append(_) | Operation::AppendSpoken(_) => "add text to",
-        Operation::Toggle => "toggle",
-        Operation::Select => "select",
-        Operation::Scroll { .. } => "scroll",
+    let act = match &detail.operation {
+        Operation::Invoke => "click it",
+        Operation::SetValue(text) if text.is_empty() => "clear it",
+        Operation::SetValue(_) => "type into it",
+        Operation::Append(_) | Operation::AppendSpoken(_) => "add text to it",
+        Operation::Toggle => "toggle it",
+        Operation::Select => "select it",
+        Operation::Scroll { .. } => "scroll it",
         Operation::Explorer(_) => return None,
     };
-    Some(join(
-        reason,
-        &format!("Should I {verb} {}?", spoken_control(detail)),
-    ))
-}
-
-/// The control a question is about, as the activity log names it. A text field is
-/// named by its kind, and any name that could hold typed text or a value is not said.
-fn spoken_control(detail: &ConfirmationDetail) -> String {
-    let instruction = activity_log::instruction_text(&detail.clause, Some(&detail.operation));
-    let logged = activity_log::control_text(
-        &detail.target,
-        detail.role,
-        Some(&detail.operation),
-        &instruction,
-    );
-    match detail.role {
-        Role::Edit => return "the edit box".into(),
-        Role::Document => return "the document".into(),
-        Role::Button | Role::Checkbox | Role::Other => {}
-    }
-    let name = words(&logged);
-    let masked = detail.role == Role::Other && name == "control";
-    if name.is_empty() || masked || logged.contains(activity_log::HIDDEN_TEXT) {
-        UNNAMED.into()
-    } else {
-        name
-    }
-}
-
-/// `name` on one line of plain words, cut at a word when it is long.
-fn words(name: &str) -> String {
-    let clean: String = name
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    let mut spoken = String::new();
-    for word in clean.split_whitespace() {
-        let length = spoken.chars().count() + usize::from(!spoken.is_empty());
-        if length + word.chars().count() > NAME_LIMIT {
-            if spoken.is_empty() {
-                spoken.extend(word.chars().take(NAME_LIMIT));
-            }
-            break;
-        }
-        if !spoken.is_empty() {
-            spoken.push(' ');
-        }
-        spoken.push_str(word);
-    }
-    spoken
+    Some(join(reason, &format!("Should I {act}?")))
 }
 
 fn join(reason: &str, question: &str) -> String {
@@ -353,7 +315,7 @@ mod tests {
             contract::{ActionError, ExplorerCommand},
             gesture::{Click, Gesture},
         },
-        uia::contract::{Element, ElementRef, Snapshot, TreeQuality},
+        uia::contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
     };
     use std::{
         cell::RefCell,
@@ -395,40 +357,63 @@ mod tests {
     #[test]
     fn each_way_a_request_ends_is_one_short_sentence() {
         let cases = [
-            (StepOutcome::Completed(Verification::Verified), "Done."),
             (
-                StepOutcome::Completed(Verification::Unknown),
+                Some(StepOutcome::Completed(Verification::Verified)),
+                "Done.",
+            ),
+            (
+                Some(StepOutcome::Completed(Verification::Unknown)),
                 "I did it, but I couldn't confirm that it worked.",
             ),
-            (StepOutcome::Unmatched, "I couldn't find that control."),
             (
-                StepOutcome::Ambiguous,
+                Some(StepOutcome::Unmatched),
+                "I couldn't do that. The reason is on screen.",
+            ),
+            (
+                Some(StepOutcome::Ambiguous),
                 "More than one control matches. Which one did you mean?",
             ),
             (
-                StepOutcome::NeedsConfirmation(Impact::Send),
+                Some(StepOutcome::NeedsConfirmation(Impact::Send)),
                 "I need your answer before I go on.",
             ),
-            (StepOutcome::Blocked, "I never run administrator actions."),
             (
-                StepOutcome::ActionFailed(ActionError::Unavailable),
+                Some(StepOutcome::Blocked),
+                "I didn't run that. The reason is on screen.",
+            ),
+            (
+                Some(StepOutcome::ActionFailed(ActionError::Unavailable)),
                 "That didn't work.",
             ),
-            (StepOutcome::Stopped, "Stopped."),
-            (StepOutcome::Shown, "It's outlined on screen."),
+            (Some(StepOutcome::Stopped), "Stopped."),
+            (Some(StepOutcome::Shown), "It's outlined on screen."),
             (
-                StepOutcome::PasswordField,
+                Some(StepOutcome::PasswordField),
                 "I don't type into password fields.",
             ),
+            // Ended before acting: no app window, or no speech heard.
+            (None, "Nothing was run. The reason is on screen."),
         ];
         for (outcome, sentence) in cases {
             assert_eq!(
-                finished(Some(outcome), None, false, None).as_deref(),
+                finished(outcome, None, false, None).as_deref(),
                 Some(sentence),
                 "{outcome:?}"
             );
         }
-        assert_eq!(finished(None, None, false, None), None);
+    }
+
+    /// The planner ends with `Blocked` for a window it could not read and a password
+    /// field, and with `Unmatched` for a model error; none of those is an administrator
+    /// action or a missing control, so neither sentence names a reason.
+    #[test]
+    fn reused_outcomes_claim_no_particular_reason() {
+        for outcome in [StepOutcome::Blocked, StepOutcome::Unmatched] {
+            let spoken = finished(Some(outcome), None, false, None).unwrap();
+            for claim in ["administrator", "password", "find", "control", "model"] {
+                assert!(!spoken.contains(claim), "{outcome:?}: {spoken}");
+            }
+        }
     }
 
     /// A saved-task command's wolf says how it ended; its outcome alone would call a
@@ -456,7 +441,7 @@ mod tests {
     #[test]
     fn a_question_from_the_model_is_announced_not_read_out() {
         assert_eq!(
-            finished(Some(StepOutcome::Unmatched), None, true, None).as_deref(),
+            finished(Some(StepOutcome::Ambiguous), None, true, None).as_deref(),
             Some("I have a question for you. It's on screen.")
         );
     }
@@ -466,7 +451,7 @@ mod tests {
         let cases = [
             (
                 detail(Impact::Send, "Send", Role::Button, Operation::Invoke),
-                Some("This may send something. Should I click Send?"),
+                Some("This may send something. Should I click it?"),
             ),
             (
                 detail(
@@ -475,15 +460,15 @@ mod tests {
                     Role::Button,
                     Operation::Invoke,
                 ),
-                Some("This may delete something. Should I click Delete draft?"),
+                Some("This may delete something. Should I click it?"),
             ),
             (
                 detail(Impact::Pay, "Pay now", Role::Button, Operation::Invoke),
-                Some("This may spend money. Should I click Pay now?"),
+                Some("This may spend money. Should I click it?"),
             ),
             (
                 detail(Impact::Install, "Install", Role::Button, Operation::Invoke),
-                Some("This may install or remove software. Should I click Install?"),
+                Some("This may install or remove software. Should I click it?"),
             ),
             (
                 detail(
@@ -492,19 +477,24 @@ mod tests {
                     Role::Checkbox,
                     Operation::Toggle,
                 ),
-                Some("This may change permissions or settings. Should I toggle Allow?"),
+                Some("This may change permissions or settings. Should I toggle it?"),
             ),
             (
-                detail(Impact::Unknown, "Go", Role::Button, Operation::Invoke),
-                Some("I can't tell what this control does. Should I click Go?"),
+                detail(Impact::Unknown, "Go", Role::Other, Operation::Select),
+                Some("I can't tell what this control does. Should I select it?"),
             ),
             (
                 detail(Impact::AdminOrUac, "Yes", Role::Button, Operation::Invoke),
-                Some("This needs administrator rights. Should I click Yes?"),
+                Some("This needs administrator rights. Should I click it?"),
             ),
             (
-                detail(Impact::Routine, "Next", Role::Button, Operation::Invoke),
-                Some("Should I click Next?"),
+                detail(
+                    Impact::Routine,
+                    "Next",
+                    Role::Button,
+                    Operation::Scroll { lines: 3 },
+                ),
+                Some("Should I scroll it?"),
             ),
             (
                 detail(
@@ -513,16 +503,25 @@ mod tests {
                     Role::Edit,
                     Operation::SetValue(String::new()),
                 ),
-                Some("This may delete something. Should I clear the edit box?"),
+                Some("This may delete something. Should I clear it?"),
+            ),
+            (
+                detail(
+                    Impact::Delete,
+                    "Body",
+                    Role::Edit,
+                    Operation::SetValue("x".into()),
+                ),
+                Some("This may delete something. Should I type into it?"),
             ),
             (
                 detail(
                     Impact::Send,
                     "Notes",
                     Role::Document,
-                    Operation::Append("hi".into()),
+                    Operation::AppendSpoken("hi".into()),
                 ),
-                Some("This may send something. Should I add text to the document?"),
+                Some("This may send something. Should I add text to it?"),
             ),
             (
                 detail(
@@ -577,9 +576,10 @@ mod tests {
         );
     }
 
-    /// The same secrets as the activity log's masking tests: a typed password, a field that
-    /// reports its content as its name, a value control and a label that holds the typed
-    /// value, in any case.
+    /// The activity log's masking cases, and the cases it cannot see: a value typed in an
+    /// earlier step of the same request ("type 4417 into PIN, then click Pay $4417 now"),
+    /// and a label that holds it with other spacing. No name is ever said, so none of
+    /// them can leak, in any case, quoting, spacing or length.
     #[test]
     fn typed_text_field_content_and_passwords_are_never_spoken() {
         let secret = "Hunter2-Correct-Horse";
@@ -603,16 +603,10 @@ mod tests {
                 &format!("ADD {} TO PIN", secret.to_uppercase()),
             ),
             asked(
-                "Password",
-                Role::Edit,
-                Operation::SetValue("hunter 2".into()),
-                "type hunter two in password",
-            ),
-            asked(
                 echoed,
                 Role::Edit,
                 Operation::SetValue(echoed.into()),
-                &format!("type {echoed} into {echoed}"),
+                echoed,
             ),
             asked(echoed, Role::Document, Operation::Invoke, "click the note"),
             asked(
@@ -621,7 +615,12 @@ mod tests {
                 Operation::Select,
                 "select the label list",
             ),
-            asked(value, Role::Other, Operation::Invoke, "open the label list"),
+            asked(
+                value,
+                Role::Other,
+                Operation::Invoke,
+                &format!("click {value}"),
+            ),
             asked(
                 &format!("Send \"{}\" now", secret.to_uppercase()),
                 Role::Button,
@@ -629,86 +628,56 @@ mod tests {
                 &format!("write {secret} in message"),
             ),
             asked(
-                &format!("Search: {secret}"),
+                "Pay $4417 now",
                 Role::Button,
-                Operation::Append(secret.to_lowercase()),
-                &format!("add {secret} to search"),
+                Operation::Invoke,
+                "click pay",
+            ),
+            asked("Send 4417", Role::Button, Operation::Invoke, "click send"),
+            asked(
+                "Search: hunter  2",
+                Role::Button,
+                Operation::Invoke,
+                "search",
+            ),
+            asked(
+                "Search:\thunter\n2",
+                Role::Checkbox,
+                Operation::Toggle,
+                "toggle it",
             ),
             asked(echoed, Role::Other, Operation::Toggle, "toggle it"),
+            asked(
+                &"Layoffs ".repeat(40),
+                Role::Button,
+                Operation::Invoke,
+                "click",
+            ),
+            asked("‘Café’ «4417»", Role::Button, Operation::Invoke, "click"),
         ];
         for case in &cases {
             let spoken = finished(None, None, false, Some(case)).unwrap();
-            let lower = spoken.to_lowercase();
+            let squeezed: String = spoken
+                .to_lowercase()
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .collect();
             for leak in [
-                secret.to_lowercase().as_str(),
                 "hunter",
                 "horse",
                 "meet",
                 "4417",
                 "layoffs",
-                "typed text hidden",
+                "confidential",
+                "café",
+                "pin",
+                "password",
+                "search",
+                "pay",
             ] {
-                assert!(!lower.contains(leak), "{leak} spoken in: {spoken}");
+                assert!(!squeezed.contains(leak), "{leak} spoken in: {spoken}");
             }
             assert!(spoken.ends_with('?'), "{spoken}");
-        }
-        assert_eq!(
-            finished(None, None, false, Some(&cases[0])).as_deref(),
-            Some("This may send something. Should I type into the edit box?")
-        );
-        assert_eq!(
-            finished(None, None, false, Some(&cases[5])).as_deref(),
-            Some("This may send something. Should I select this control?")
-        );
-        assert_eq!(
-            finished(None, None, false, Some(&cases[7])).as_deref(),
-            Some("This may send something. Should I type into this control?")
-        );
-    }
-
-    /// A value control's name is said only when the user's own words already said it,
-    /// as the log writes it.
-    #[test]
-    fn a_value_control_is_named_only_when_the_instruction_names_it() {
-        let named = ConfirmationDetail {
-            clause: "select High priority".into(),
-            ..detail(
-                Impact::Send,
-                "High priority",
-                Role::Other,
-                Operation::Select,
-            )
-        };
-        assert_eq!(
-            finished(None, None, false, Some(&named)).as_deref(),
-            Some("This may send something. Should I select High priority?")
-        );
-    }
-
-    #[test]
-    fn a_control_name_is_spoken_as_one_short_line() {
-        let cases = [
-            ("  Send\r\nnow\t", "Send now"),
-            ("\"Save\" as…", "\"Save\" as…"),
-            ("Dr. Smith's report.docx", "Dr. Smith's report.docx"),
-            (
-                "Send the quarterly report to everyone in finance and legal today",
-                "Send the quarterly report to everyone in",
-            ),
-            (
-                "Supercalifragilisticexpialidocious-and-then-some-more",
-                "Supercalifragilisticexpialidocious-and-t",
-            ),
-            ("Café ✓", "Café ✓"),
-            ("   ", "this control"),
-        ];
-        for (name, spoken) in cases {
-            let asked = detail(Impact::Routine, name, Role::Button, Operation::Invoke);
-            assert_eq!(
-                finished(None, None, false, Some(&asked)),
-                Some(format!("Should I click {spoken}?")),
-                "{name:?}"
-            );
         }
     }
 
@@ -732,18 +701,40 @@ mod tests {
         assert_eq!(step_question(""), "Should I go ahead?");
     }
 
+    /// Deleting a saved task asks in its own box, from the menu or from "forget <name>".
+    #[test]
+    fn the_delete_question_is_said_before_its_box_opens_without_the_task_s_name() {
+        let events = RefCell::new(Vec::new());
+        let kept = ask_aloud(
+            &mut |sentence| events.borrow_mut().push(format!("say {sentence}")),
+            DELETE_TASK_QUESTION,
+            || {
+                events.borrow_mut().push("box".into());
+                false
+            },
+        );
+        assert!(!kept);
+        assert_eq!(
+            events.into_inner(),
+            [
+                "say This deletes a saved task for good. Should I delete it?",
+                "box"
+            ]
+        );
+    }
+
     #[test]
     fn a_new_reply_stops_the_one_being_spoken() {
         let speaker = FakeSpeaker::default();
         let mut voice = ReplyVoice::new(speaker.clone(), true);
-        voice.reply(Some("This may send something. Should I click Send?"));
+        voice.reply(Some("This may send something. Should I click it?"));
         voice.reply(Some("Done."));
         voice.reply(None);
         assert_eq!(
             *speaker.0.borrow(),
             [
                 "stop",
-                "say This may send something. Should I click Send?",
+                "say This may send something. Should I click it?",
                 "stop",
                 "say Done.",
                 "stop",
@@ -761,13 +752,13 @@ mod tests {
         assert!(speaker.0.borrow().is_empty());
 
         let mut voice = ReplyVoice::new(speaker.clone(), true);
-        voice.reply(Some("Should I click Send?"));
+        voice.reply(Some("Should I click it?"));
         voice.set_on(false);
         voice.reply(Some("Done."));
         voice.set_on(false);
         assert_eq!(
             *speaker.0.borrow(),
-            ["stop", "say Should I click Send?", "stop"]
+            ["stop", "say Should I click it?", "stop"]
         );
         voice.set_on(true);
         voice.reply(Some("Done."));
