@@ -52,6 +52,13 @@ fn literal(rest: &str) -> Option<&str> {
 /// hi" is left to the planner. A link, mail draft, path or quoted name after "open" is
 /// one target however many commas or "and"s it holds, and is kept exactly as written.
 pub fn parse(text: &str) -> Option<Quick<'_>> {
+    parse_with(text, &|_| false)
+}
+
+/// [`parse`], where `names_window` tells whether a whole name is an open window's title:
+/// "switch to" such a title, or to a quoted one, is one target however many commas or
+/// "and"s it holds.
+pub fn parse_with<'a>(text: &'a str, names_window: &dyn Fn(&str) -> bool) -> Option<Quick<'a>> {
     let raw = text.trim();
     let raw = strip_prefix_ignoring_case(raw, "please ").map_or(raw, str::trim_start);
     if let Some(literal) = OPEN
@@ -71,6 +78,19 @@ pub fn parse(text: &str) -> Option<Quick<'_>> {
     }
     if AGAIN.iter().any(|again| text.eq_ignore_ascii_case(again)) {
         return Some(Quick::Again);
+    }
+    if let Some(rest) = SWITCH
+        .iter()
+        .find_map(|verb| strip_prefix_ignoring_case(text, verb))
+        .map(str::trim)
+    {
+        let quoted = rest.len() >= 2 && rest.starts_with('"') && rest.ends_with('"');
+        if quoted && !rest[1..rest.len() - 1].trim().is_empty() {
+            return Some(Quick::Switch(rest[1..rest.len() - 1].trim()));
+        }
+        if !rest.is_empty() && names_window(rest) {
+            return Some(Quick::Switch(rest));
+        }
     }
     let named = |verbs: &[&str]| {
         verbs
@@ -160,6 +180,31 @@ mod tests {
             assert_eq!(parse(text), Some(Quick::Open(target)), "{text}");
         }
         assert_eq!(parse("open https://example.com and type hi"), None);
+    }
+
+    #[test]
+    fn a_window_title_with_and_or_a_comma_is_one_switch_target() {
+        let titles = ["Research and Development - Excel", "Salt, Pepper - Word"];
+        let open = |name: &str| titles.contains(&name);
+        for (text, title) in [
+            (
+                "switch to Research and Development - Excel",
+                "Research and Development - Excel",
+            ),
+            ("go to Salt, Pepper - Word.", "Salt, Pepper - Word"),
+            (
+                r#"switch to "Tom and Jerry - Notepad""#,
+                "Tom and Jerry - Notepad",
+            ),
+        ] {
+            assert_eq!(
+                parse_with(text, &open),
+                Some(Quick::Switch(title)),
+                "{text}"
+            );
+        }
+        assert_eq!(parse_with("switch to Excel and type hi", &open), None);
+        assert_eq!(parse("switch to Research and Development - Excel"), None);
     }
 
     #[test]

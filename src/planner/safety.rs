@@ -112,6 +112,9 @@ const SHELLS: &[&str] = &[
     "powershell",
     "wt",
     "terminal",
+    "windowsterminal",
+    "conhost",
+    "openconsole",
     "bash",
     "wsl",
     "regedit",
@@ -443,20 +446,46 @@ pub fn open_impact(text: &str) -> Impact {
     }
 }
 
-/// Opening `name` as it resolved, judged by what really starts as well as by the name:
-/// an installer or script behind a friendly Start menu name asks as it would by its
-/// path. Switching to an open window launches nothing, so it does not ask.
+/// Opening `name` as it resolved, judged by what really starts: an app opens without a
+/// question only when what it starts is known to be ordinary, so an installer, script,
+/// terminal or unfamiliar program behind a friendly Start menu name asks. The name can
+/// only add a question. A link, draft, folder or path starts what it names. Switching
+/// to an open window launches nothing, so it does not ask.
 pub fn launch_impact(name: &str, opening: &Opening) -> Impact {
     let Opening::Launch { runs, .. } = opening else {
         return Impact::Routine;
     };
+    if !matches!(open::target(name), Target::App(_)) {
+        return open_impact(name);
+    }
     let started = match open::target(runs) {
         Target::Web(_) | Target::Mail(_) | Target::Folder(_) => open_impact(runs),
-        _ => file_impact(runs),
+        Target::App(id) if id.contains('!') => packaged_impact(id),
+        _ => match file_impact(runs) {
+            Impact::Unknown if runs.to_lowercase().ends_with(".exe") => {
+                app_impact(runs.rsplit(['\\', '/']).next().unwrap_or_default())
+            }
+            impact => impact,
+        },
     };
-    match started {
-        Impact::Install | Impact::Permissions => first_sensitive([started, open_impact(name)]),
-        _ => open_impact(name),
+    match started.needs_approval() {
+        true => started,
+        false => first_sensitive([started, open_impact(name)]),
+    }
+}
+
+/// A packaged app by its app user model id (`Microsoft.WindowsCalculator_8wekyb3d8bbwe!App`):
+/// judged by the package's own name, without its publisher or a leading "Windows".
+fn packaged_impact(id: &str) -> Impact {
+    let package = id.split(['_', '!']).next().unwrap_or_default();
+    let name = package.rsplit('.').next().unwrap_or_default();
+    let name = match name.get(..7) {
+        Some(start) if start.eq_ignore_ascii_case("windows") && name.len() > 7 => &name[7..],
+        _ => name,
+    };
+    match app_impact(package) {
+        Impact::Install | Impact::Permissions => app_impact(package),
+        _ => app_impact(name),
     }
 }
 
@@ -929,6 +958,50 @@ mod tests {
                 Impact::Routine,
             ),
             ("Downloads", r"C:\Users\me\Downloads", Impact::Routine),
+        ] {
+            assert_eq!(
+                launch_impact(name, &launch(runs)),
+                impact,
+                "{name} runs {runs}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_program_or_a_terminal_behind_an_ordinary_name_asks() {
+        use crate::actions::desktop::AppSpec;
+        let launch = |runs: &str| Opening::Launch {
+            app: AppSpec::Shell {
+                target: r"shell:AppsFolder\entry".into(),
+                window: crate::actions::desktop::ShellWindow::Unknown,
+            },
+            runs: runs.into(),
+        };
+        for (name, runs, impact) in [
+            ("Paint", r"C:\Example\Unfamiliar.exe", Impact::Unknown),
+            ("Word", r"C:\Example\Unfamiliar", Impact::Unknown),
+            (
+                "Paint",
+                r"C:\Program Files\WindowsApps\Terminal\WindowsTerminal.exe",
+                Impact::Permissions,
+            ),
+            (
+                "Word",
+                "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
+                Impact::Permissions,
+            ),
+            ("Word", "Example.Unfamiliar_abc123!App", Impact::Unknown),
+            (
+                "Calculator",
+                "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+                Impact::Routine,
+            ),
+            (
+                "Paint",
+                "Microsoft.Paint_8wekyb3d8bbwe!App",
+                Impact::Routine,
+            ),
+            ("Notepad", r"C:\Windows\notepad.exe", Impact::Routine),
         ] {
             assert_eq!(
                 launch_impact(name, &launch(runs)),

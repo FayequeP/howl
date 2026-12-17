@@ -186,9 +186,8 @@ fn key(text: &str) -> String {
 /// The longest window title a list shows before it is cut.
 pub const LISTED_CHARS: usize = 60;
 
-/// A window title as a list for the planner shows it: on one line, with `'` for `"`,
-/// and cut after [`LISTED_CHARS`] characters with `…`. [`running`] matches this form.
-pub fn listed(title: &str) -> String {
+/// A window title on one line, with `'` for `"`.
+fn flat(title: &str) -> String {
     let flat: String = title
         .chars()
         .map(|c| match c {
@@ -197,11 +196,51 @@ pub fn listed(title: &str) -> String {
             c => c,
         })
         .collect();
-    let flat = flat.trim();
+    flat.trim().to_owned()
+}
+
+/// A window title as a list for the planner shows it: on one line, with `'` for `"`,
+/// and cut after [`LISTED_CHARS`] characters with `…`. [`running`] matches this form.
+pub fn listed(title: &str) -> String {
+    let flat = flat(title);
     match flat.char_indices().nth(LISTED_CHARS) {
         Some((end, _)) => format!("{}…", &flat[..end]),
-        None => flat.to_owned(),
+        None => flat,
     }
+}
+
+/// Window titles, front first, as a list for the planner shows them, each a selector
+/// [`running`] switches to that window by: [`listed`], or the whole title where two
+/// would list alike, and then ` #1`, ` #2` and on, front first, where titles are the same.
+pub fn listed_all(titles: &[String]) -> Vec<String> {
+    let short = titles.iter().map(|title| listed(title)).collect::<Vec<_>>();
+    let whole = titles
+        .iter()
+        .zip(&short)
+        .map(
+            |(title, shown)| match short.iter().filter(|other| *other == shown).count() {
+                1 => shown.clone(),
+                _ => flat(title),
+            },
+        )
+        .collect::<Vec<_>>();
+    let alike =
+        |shown: &String, among: &[String]| among.iter().filter(|other| *other == shown).count();
+    whole
+        .iter()
+        .enumerate()
+        .map(|(index, shown)| match alike(shown, &whole) {
+            1 => shown.clone(),
+            _ => format!("{shown} #{}", alike(shown, &whole[..index]) + 1),
+        })
+        .collect()
+}
+
+/// A selector's base and its place among windows with that title (` #1` is 0).
+fn numbered(name: &str) -> Option<(&str, usize)> {
+    let (base, number) = name.trim().rsplit_once(" #")?;
+    let number = number.parse::<usize>().ok().filter(|&number| number >= 1)?;
+    Some((base, number - 1))
 }
 
 /// The app name a title ends with (`Budget.xlsx - Excel`), without a decoration such
@@ -227,6 +266,7 @@ fn names_window(name: &str, window: &WindowInfo) -> bool {
     let shown = listed(&window.title);
     !wanted.is_empty()
         && (key(&window.title) == wanted
+            || key(&flat(&window.title)) == wanted
             || key(&shown) == wanted
             || key(shown.trim_end_matches('…')) == key(name.trim_end_matches('…'))
             || key(app_suffix(&window.title)) == wanted
@@ -261,9 +301,15 @@ pub fn running(name: &str, windows: &[WindowInfo]) -> Result<WindowInfo, Desktop
             .cloned()
             .collect())
     };
-    match (found(name), without_the(name)) {
-        (Err(DesktopError::NoMatch), Some(rest)) => found(rest),
-        (result, _) => result,
+    match (found(name), without_the(name), numbered(name)) {
+        (Err(DesktopError::NoMatch), _, Some((base, place))) => match found(base) {
+            Err(DesktopError::Ambiguous(several)) if place < several.len() => {
+                Ok(several[place].clone())
+            }
+            _ => Err(DesktopError::NoMatch),
+        },
+        (Err(DesktopError::NoMatch), Some(rest), _) => found(rest),
+        (result, _, _) => result,
     }
 }
 
@@ -393,38 +439,50 @@ pub fn which_one(labels: &[String]) -> String {
 }
 
 /// The choice an answer picks among `labels`: its number ("2", "second") or words
-/// that only one label holds. `None` when it picks none or several.
+/// that only one label is or holds. The whole answer is tried first, then without a
+/// leading "the" or a trailing "one" when it names none. `None` when it picks none or
+/// several.
 pub fn pick(answer: &str, labels: &[String]) -> Option<usize> {
-    let answer = key(answer.trim().trim_end_matches(['.', '!']));
-    let answer = answer
+    let whole = key(answer.trim().trim_end_matches(['.', '!']));
+    let short = whole
         .strip_prefix("the ")
-        .unwrap_or(&answer)
+        .unwrap_or(&whole)
         .trim_end_matches(" one");
     const ORDINALS: [&str; 9] = [
         "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth",
     ];
-    let numbered = answer
+    let numbered = short
         .parse::<usize>()
         .ok()
         .or_else(|| {
             ORDINALS
                 .iter()
-                .position(|word| *word == answer)
+                .position(|word| *word == short)
                 .map(|at| at + 1)
         })
         .and_then(|number| number.checked_sub(1))
         .filter(|&index| index < labels.len());
-    if numbered.is_some() || answer.is_empty() {
+    if numbered.is_some() {
         return numbered;
     }
-    let mut holding = labels
-        .iter()
-        .enumerate()
-        .filter(|(_, label)| key(label).contains(answer));
-    match (holding.next(), holding.next()) {
-        (Some((index, _)), None) => Some(index),
-        _ => labels.iter().position(|label| key(label) == answer),
+    for words in [whole.as_str(), short] {
+        if words.is_empty() {
+            continue;
+        }
+        let matching = |test: &dyn Fn(&str) -> bool| {
+            (0..labels.len())
+                .filter(|&index| test(&key(&labels[index])))
+                .collect::<Vec<_>>()
+        };
+        let exact = matching(&|label| label == words);
+        let holding = matching(&|label| label.contains(words));
+        match (exact.as_slice(), holding.as_slice()) {
+            ([index], _) | ([], [index]) => return Some(*index),
+            ([], []) => continue,
+            _ => return None,
+        }
     }
+    None
 }
 
 /// `text` as the activity log may hold it: a mail draft's recipients and words, and a

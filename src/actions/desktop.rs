@@ -554,7 +554,8 @@ pub enum ShellWindow {
     Program(String),
     /// A window with this app user model id, as a Store app's frame has.
     App(String),
-    /// A window whose title starts with this folder or file name (`report.docx - Word`).
+    /// A window whose title starts with this folder or file name (`report.docx - Word`),
+    /// or with its stem when the title leaves the extension out.
     Named(String),
     /// Nothing tells its window apart, as for a link opened in a running browser.
     Unknown,
@@ -567,16 +568,21 @@ impl ShellWindow {
         window: &WindowInfo,
         app_id: &dyn Fn(&WindowInfo) -> Option<String>,
     ) -> bool {
-        let stem = |name: &str| {
+        let split = |name: &str| {
             let name = name.trim().to_lowercase();
             match name.rsplit_once('.') {
                 Some((stem, extension))
                     if !stem.is_empty() && (1..=5).contains(&extension.len()) =>
                 {
-                    stem.to_owned()
+                    (stem.to_owned(), Some(extension.to_owned()))
                 }
-                _ => name,
+                _ => (name, None),
             }
+        };
+        // The whole file name, or the stem when the title leaves the extension out.
+        let same_file = |shown: &str, name: &str| match (split(shown), split(name)) {
+            ((shown, Some(a)), (name, Some(b))) => shown == name && a == b,
+            ((shown, _), (name, _)) => shown == name,
         };
         match self {
             ShellWindow::Program(program) => {
@@ -592,7 +598,7 @@ impl ShellWindow {
                     .map(|(first, _)| first)
                     .min_by_key(|first| first.len())
                     .unwrap_or(&window.title);
-                !name.trim().is_empty() && stem(first) == stem(name)
+                !name.trim().is_empty() && same_file(first, name)
             }
             ShellWindow::Unknown => false,
         }

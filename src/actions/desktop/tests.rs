@@ -310,6 +310,35 @@ fn app_resolution_prefers_registration_then_absolute_directories_only() {
 }
 
 #[test]
+fn a_document_opened_through_the_shell_is_found_by_its_whole_file_name() {
+    let no_ids = |_: &WindowInfo| None;
+    let other = window(1, 10, "Budget.txt - Notepad", "notepad.exe");
+    let wanted = window(2, 20, "Budget.xlsx - Excel", "excel.exe");
+    let budget = ShellWindow::Named("Budget.xlsx".into());
+    assert_eq!(
+        attribute_opened(&[], &[other.clone(), wanted.clone()], 0, &budget, &no_ids),
+        Some((wanted, Attribution::Title))
+    );
+    assert_eq!(
+        attribute_opened(&[], &[other], 0, &budget, &no_ids),
+        None,
+        "another file with the same stem is not it"
+    );
+    let hidden_extension = window(3, 30, "Budget - Excel", "excel.exe");
+    assert_eq!(
+        attribute_opened(
+            &[],
+            std::slice::from_ref(&hidden_extension),
+            0,
+            &budget,
+            &no_ids
+        ),
+        Some((hidden_extension, Attribution::Title)),
+        "a title that leaves the extension out still names it"
+    );
+}
+
+#[test]
 fn a_shell_open_is_attributed_by_its_process_then_the_identity_of_a_new_window() {
     let existing = window(1, 10, "Downloads", "explorer.exe");
     let before = [existing.clone()];

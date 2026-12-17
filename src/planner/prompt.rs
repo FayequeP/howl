@@ -109,11 +109,10 @@ pub fn build(input: &TurnInput<'_>) -> Prompt {
     }
     user.push(format!("Window: {}", cell(&input.snapshot.window, 100)));
     if !input.windows.is_empty() {
-        let titles: Vec<String> = input
-            .windows
-            .iter()
-            .take(WINDOWS_LISTED)
-            .map(|title| format!("\"{}\"", open::listed(title)))
+        let shown = &input.windows[..input.windows.len().min(WINDOWS_LISTED)];
+        let titles: Vec<String> = open::listed_all(shown)
+            .into_iter()
+            .map(|title| format!("\"{title}\""))
             .collect();
         user.push(format!("Open windows: {}", titles.join(", ")));
     }

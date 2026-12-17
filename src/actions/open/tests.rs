@@ -229,6 +229,35 @@ fn every_title_the_planner_is_shown_switches_to_its_window() {
 }
 
 #[test]
+fn titles_that_list_alike_get_selectors_that_each_switch_to_their_own_window() {
+    let prefix = "Quarterly revenue forecast for the northern region FY2027 dra";
+    let windows = [
+        window(1, &format!("{prefix}ft v3.xlsx - Excel"), "EXCEL.EXE"),
+        window(2, &format!("{prefix}ft v4.xlsx - Excel"), "EXCEL.EXE"),
+        window(3, "Untitled - Notepad", "notepad.exe"),
+        window(4, "Untitled - Notepad", "notepad.exe"),
+        window(5, "Inbox - Outlook", "OUTLOOK.EXE"),
+    ];
+    let titles = windows
+        .iter()
+        .map(|window| window.title.clone())
+        .collect::<Vec<_>>();
+    let selectors = listed_all(&titles);
+    let mut unique = selectors.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), windows.len(), "{selectors:?}");
+    for (selector, shown) in selectors.iter().zip(&windows) {
+        assert_eq!(
+            running(selector, &windows).as_ref(),
+            Ok(shown),
+            "{selector}"
+        );
+    }
+    assert_eq!(selectors[4], "Inbox - Outlook");
+}
+
+#[test]
 fn two_open_windows_of_the_app_are_offered_as_choices() {
     let first = window(1, "A.docx - Word", "WINWORD.EXE");
     let second = window(2, "B.docx - Word", "WINWORD.EXE");
@@ -290,6 +319,27 @@ fn two_start_menu_apps_with_one_name_are_offered_by_what_they_start() {
             r"C:\Windows\System32\mspaint.exe"
         )
     );
+}
+
+#[test]
+fn an_answer_that_still_names_several_windows_picks_none() {
+    let labels = [
+        "Untitled - Notepad".to_owned(),
+        "Untitled - Notepad".to_owned(),
+    ];
+    assert_eq!(pick("Untitled - Notepad", &labels), None);
+    assert_eq!(pick("untitled", &labels), None);
+    assert_eq!(pick("second", &labels), Some(1));
+}
+
+#[test]
+fn an_answer_starting_with_the_is_checked_whole_first() {
+    let labels = ["Budget - Excel".to_owned(), "The Budget - Excel".to_owned()];
+    assert_eq!(pick("The Budget - Excel", &labels), Some(1));
+    assert_eq!(pick("Budget - Excel", &labels), Some(0));
+    let labels = ["Budget - Excel".to_owned(), "Rates - Excel".to_owned()];
+    assert_eq!(pick("the budget one", &labels), Some(0));
+    assert_eq!(pick("the second one", &labels), Some(1));
 }
 
 #[test]
