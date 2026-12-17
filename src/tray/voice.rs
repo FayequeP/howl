@@ -124,7 +124,7 @@ impl Finished {
         }
     }
 
-    fn from_step(target: TargetWindow, result: StepResult) -> Self {
+    fn from_step(target: Option<TargetWindow>, result: StepResult) -> Self {
         Self {
             executed_any: result.executed_any,
             outcome: Some(result.outcome),
@@ -132,7 +132,7 @@ impl Finished {
             clarification: result.clarification,
             confirmation: result.confirmation,
             bounds: result.bounds,
-            target: Some(target),
+            target,
             voice_unavailable: false,
             wolf: None,
             question: false,
@@ -141,7 +141,7 @@ impl Finished {
         }
     }
 
-    fn from_task(target: TargetWindow, result: StepResult, question: bool) -> Self {
+    fn from_task(target: Option<TargetWindow>, result: StepResult, question: bool) -> Self {
         Self {
             question,
             ..Self::from_step(target, result)
@@ -420,31 +420,28 @@ fn work(
                     &stopped,
                 ) {
                     Some(finished) => finished,
-                    None => match target {
-                        Some(target) => {
-                            journal.begin(Instant::now());
-                            let (target, result, question) = tasks.run(
-                                &target,
-                                text,
-                                false,
-                                request.pending.as_ref(),
-                                request.answer,
-                                &mut Recorder::new(&mut presenter, &mut journal),
-                                &mut ask,
-                                &log,
-                                &stopped,
-                                &status,
-                            );
-                            if tasks.planned() {
-                                journal.note_planned(Instant::now());
-                            }
-                            if let Some(note) = tasks.take_note() {
-                                controls.log.record(Entry::note(&note));
-                            }
-                            Finished::from_task(target, result, question)
+                    None => {
+                        journal.begin(Instant::now());
+                        let (target, result, question) = tasks.run(
+                            target.as_ref(),
+                            text,
+                            false,
+                            request.pending.as_ref(),
+                            request.answer,
+                            &mut Recorder::new(&mut presenter, &mut journal),
+                            &mut ask,
+                            &log,
+                            &stopped,
+                            &status,
+                        );
+                        if tasks.planned() {
+                            journal.note_planned(Instant::now());
                         }
-                        None => Finished::without_action(None, NO_TARGET),
-                    },
+                        if let Some(note) = tasks.take_note() {
+                            controls.log.record(Entry::note(&note));
+                        }
+                        Finished::from_task(target, result, question)
+                    }
                 }
             }
             Job::Approved(confirmed) => match target {
@@ -454,7 +451,7 @@ fn work(
                         &confirmed,
                         &mut Recorder::new(&mut presenter, &mut journal),
                     );
-                    Finished::from_step(target, result)
+                    Finished::from_step(Some(target), result)
                 }
                 None => Finished::without_action(None, NO_TARGET),
             },
@@ -518,31 +515,28 @@ fn work(
                             &stopped,
                         ) {
                             Some(finished) => finished,
-                            None => match target {
-                                Some(target) => {
-                                    journal.begin(Instant::now());
-                                    let (target, result, question) = tasks.run(
-                                        &target,
-                                        text,
-                                        true,
-                                        request.pending.as_ref(),
-                                        request.answer,
-                                        &mut Recorder::new(&mut presenter, &mut journal),
-                                        &mut ask,
-                                        &log,
-                                        &stopped,
-                                        &status,
-                                    );
-                                    if tasks.planned() {
-                                        journal.note_planned(Instant::now());
-                                    }
-                                    if let Some(note) = tasks.take_note() {
-                                        controls.log.record(Entry::note(&note));
-                                    }
-                                    Finished::from_task(target, result, question)
+                            None => {
+                                journal.begin(Instant::now());
+                                let (target, result, question) = tasks.run(
+                                    target.as_ref(),
+                                    text,
+                                    true,
+                                    request.pending.as_ref(),
+                                    request.answer,
+                                    &mut Recorder::new(&mut presenter, &mut journal),
+                                    &mut ask,
+                                    &log,
+                                    &stopped,
+                                    &status,
+                                );
+                                if tasks.planned() {
+                                    journal.note_planned(Instant::now());
                                 }
-                                None => Finished::without_action(None, NO_TARGET),
-                            },
+                                if let Some(note) = tasks.take_note() {
+                                    controls.log.record(Entry::note(&note));
+                                }
+                                Finished::from_task(target, result, question)
+                            }
                         }
                     }
                     Ok(None) => Finished::without_action(

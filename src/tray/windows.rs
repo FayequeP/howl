@@ -704,7 +704,7 @@ impl App {
     fn update_target_label(&self) {
         let text = match &self.target {
             Some(target) => format!("Target: {}", target.title),
-            None => "Target: No active app window found.".into(),
+            None => "Target: none. Howl can open an app for you.".into(),
         };
         unsafe { set_text(self.target_label, &text) };
     }
@@ -843,25 +843,17 @@ impl App {
             };
             return;
         }
-        let Some(target) = self.user_window() else {
-            unsafe {
-                set_text(
-                    self.result,
-                    "No app window to act on. Click the app, then press Ctrl+Alt+Space.",
-                )
-            };
-            return;
-        };
+        let target = self.user_window();
         self.abandon_request();
         self.voice_status.update(Event::Submitted);
         self.clear_hint();
         self.typed = true;
-        unsafe { hand_back(self.command, Some(&target)) };
+        unsafe { hand_back(self.command, target.as_ref()) };
         if self.overlay.is_none() {
             self.overlay = WindowsOverlay::new().ok();
         }
         self.render_voice_status();
-        if !self.send(Some(target), Job::Typed(text.to_string())) {
+        if !self.send(target, Job::Typed(text.to_string())) {
             self.finish_unstarted();
         }
     }
@@ -975,15 +967,12 @@ impl App {
         unsafe { set_text(self.result, &finished.detail) };
         self.hint_target = finished.bounds.map(target_rect);
         self.hint_tour = finished.tour;
-        self.task_question = finished
-            .question
-            .then(|| {
-                finished
-                    .target
-                    .as_ref()
-                    .map(|window| (window.hwnd, Instant::now()))
-            })
-            .flatten();
+        self.task_question = finished.question.then(|| {
+            (
+                finished.target.as_ref().map_or(0, |window| window.hwnd),
+                Instant::now(),
+            )
+        });
         remember_finished(
             &mut self.target,
             &mut self.pending_clarification,
@@ -2397,10 +2386,11 @@ fn remember_finished(
         .map(|(clarification, window)| (window.hwnd, clarification));
 }
 
-/// Whether a request to `target` answers the planner's open question.
+/// Whether a request to `target` answers the planner's open question. A question asked
+/// with no app window in front is answered by a request with none in front.
 fn planner_answer(question: Option<(isize, Instant)>, target: Option<&TargetWindow>) -> bool {
-    question.zip(target).is_some_and(|((hwnd, at), target)| {
-        hwnd == target.hwnd && at.elapsed() < planner::ANSWER_WINDOW
+    question.is_some_and(|(hwnd, at)| {
+        hwnd == target.map_or(0, |target| target.hwnd) && at.elapsed() < planner::ANSWER_WINDOW
     })
 }
 
