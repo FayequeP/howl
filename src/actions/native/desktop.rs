@@ -1,8 +1,9 @@
 use super::{ForegroundLease, key, user_input_held};
 use crate::actions::desktop::{
-    AppSpec, Chord, DesktopAction, DesktopError, DesktopExecutor, DesktopReport, MAX_WAIT,
-    OpenReport, PressReport, SwitchReport, WaitCondition, WaitReport, WindowInfo, WindowRef,
-    WindowSelector, attribute_launch, check_wait, is_target_window, select_window, window_changes,
+    AppSpec, Chord, DesktopAction, DesktopError, DesktopExecutor, DesktopReport, KeyStroke,
+    MAX_WAIT, OpenReport, PressReport, SwitchReport, WaitCondition, WaitReport, WindowInfo,
+    WindowRef, WindowSelector, attribute_launch, check_wait, is_target_window, select_window,
+    window_changes,
 };
 use crate::{
     safety::{
@@ -288,7 +289,7 @@ fn press_with(
         check_chord_into_focus(chord, focused.as_ref().and_then(is_password_field))
             .map_err(DesktopError::PasswordField)?;
     }
-    send_keys(lease, &inputs)?;
+    send_keys(lease, &inputs, &strokes)?;
     let start = Instant::now();
     let changes = loop {
         let title = is_live(target.window).then(|| window_text(window));
@@ -320,7 +321,11 @@ fn press_with(
 /// not be holding a modifier or mouse button, and the window must still be in front. The
 /// lease does not restore the previous window, because input already queued to the target
 /// cannot be recalled, and whatever the keys opened should stay in front.
-fn send_keys(mut lease: ForegroundLease, inputs: &[INPUT]) -> Result<(), DesktopError> {
+fn send_keys(
+    mut lease: ForegroundLease,
+    inputs: &[INPUT],
+    strokes: &[KeyStroke],
+) -> Result<(), DesktopError> {
     lease.restore = false;
     if user_input_held() {
         return Err(DesktopError::UserInputActive);
@@ -335,7 +340,7 @@ fn send_keys(mut lease: ForegroundLease, inputs: &[INPUT]) -> Result<(), Desktop
             .collect::<Vec<_>>();
         unsafe { SendInput(&releases, size_of::<INPUT>() as i32) };
     }
-    DesktopError::from_sent(sent, inputs.len())
+    DesktopError::from_sent(sent, strokes)
 }
 
 fn registered_app(file: &str) -> Option<PathBuf> {

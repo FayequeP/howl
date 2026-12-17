@@ -886,7 +886,8 @@ pub enum DesktopError {
     FocusLost,
     /// Windows accepted only part of the input; any held modifiers were released.
     InputRejected,
-    /// Windows accepted none of the input. Nothing was sent.
+    /// Windows took none of the input, or only modifier keys, so no key was pressed.
+    /// Any held modifiers were released.
     InputBlocked,
     /// The chord would type or paste into the focused control, which is a password field
     /// or could not be shown not to be one. Nothing was sent.
@@ -895,11 +896,13 @@ pub enum DesktopError {
 }
 
 impl DesktopError {
-    /// How sending `total` input events ended when Windows accepted `accepted` of them.
-    pub fn from_sent(accepted: usize, total: usize) -> Result<(), DesktopError> {
+    /// How sending a chord's `strokes` ended when Windows accepted the first `accepted`
+    /// of them. Its key was pressed only once its key-down, the last stroke down, was.
+    pub fn from_sent(accepted: usize, strokes: &[KeyStroke]) -> Result<(), DesktopError> {
+        let key_down = strokes.iter().filter(|stroke| !stroke.up).count();
         match accepted {
-            _ if accepted == total => Ok(()),
-            0 => Err(DesktopError::InputBlocked),
+            _ if accepted >= strokes.len() => Ok(()),
+            _ if accepted < key_down => Err(DesktopError::InputBlocked),
             _ => Err(DesktopError::InputRejected),
         }
     }

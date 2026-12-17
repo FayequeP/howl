@@ -2713,6 +2713,67 @@ mod tests {
         }
     }
 
+    /// A drag whose drop was not seen to take effect still moved the mouse, and maybe the
+    /// focus, so it ends a run of typed keys as a drag that worked does.
+    #[test]
+    fn a_drag_whose_drop_was_not_seen_ends_a_run_of_typed_keys() {
+        let mut rig = Rig::new();
+        let controls = &[
+            (Role::Other, "Report.txt"),
+            (Role::Other, "Archive"),
+            (Role::Button, "Submit 417"),
+        ];
+        rig.desk.windows[0] = Window::new("Documents - File Explorer", controls, &rig.log);
+        rig.desk.windows[0].silent = true;
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"4"}"#,
+                r#"{"act":1,"step":1,"do":"press","keys":"4"}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"1"}"#,
+                r#"{"act":2,"step":1,"do":"press","keys":"1"}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"7"}"#,
+                r#"{"act":3,"step":1,"do":"press","keys":"7"}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"Moved"}"#,
+                r#"{"act":4,"step":1,"do":"drag","control":1,"onto":2}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"8"}"#,
+                r#"{"act":5,"step":1,"do":"press","keys":"8"}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"Submitted"}"#,
+                r#"{"act":6,"step":1,"do":"click","control":3}"#,
+            ],
+            &[r#"{"done":"Done."}"#],
+        ]);
+        rig.run(
+            &mut task("enter the code, move the report and submit"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        assert_eq!(
+            rig.actions(),
+            [
+                "press 4",
+                "press 1",
+                "press 7",
+                "drag Report.txt onto Archive",
+                "press 8",
+                "click Submit 417"
+            ]
+        );
+        for line in rig.log_lines() {
+            assert!(!line.contains("417"), "{line}");
+        }
+    }
+
     /// A step that failed before anything was sent typed nothing and ends no run of
     /// typed keys.
     #[test]

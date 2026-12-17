@@ -750,9 +750,26 @@ fn a_failed_scan_is_no_evidence_of_a_window_appearing_or_closing() {
 
 #[test]
 fn keys_windows_took_none_of_sent_nothing_and_some_of_may_have_arrived() {
-    assert_eq!(DesktopError::from_sent(4, 4), Ok(()));
-    let none = DesktopError::from_sent(0, 4).unwrap_err();
+    let strokes = chord("4").strokes().unwrap();
+    assert_eq!(DesktopError::from_sent(2, &strokes), Ok(()));
+    let none = DesktopError::from_sent(0, &strokes).unwrap_err();
     assert!(none.sent_nothing(), "{none:?}");
-    let some = DesktopError::from_sent(3, 4).unwrap_err();
+    let some = DesktopError::from_sent(1, &strokes).unwrap_err();
     assert!(!some.sent_nothing(), "{some:?}");
+}
+
+/// A chord types its key only once Windows takes the key's own key-down; a modifier
+/// alone types nothing.
+#[test]
+fn a_chord_whose_key_down_windows_did_not_take_sent_nothing() {
+    let strokes = chord("shift+a").strokes().unwrap();
+    assert_eq!(DesktopError::from_sent(4, &strokes), Ok(()));
+    for accepted in [0, 1] {
+        let error = DesktopError::from_sent(accepted, &strokes).unwrap_err();
+        assert!(error.sent_nothing(), "{accepted}: {error:?}");
+    }
+    for accepted in [2, 3] {
+        let error = DesktopError::from_sent(accepted, &strokes).unwrap_err();
+        assert!(!error.sent_nothing(), "{accepted}: {error:?}");
+    }
 }

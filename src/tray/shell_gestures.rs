@@ -598,7 +598,7 @@ fn a_drag_that_moved_nothing_says_it_failed_not_done() {
     let result = approve(&mut desk, &asked.confirmation.expect("a move asks"));
     assert_eq!(
         result.outcome,
-        StepOutcome::ActionFailed(ActionError::Unavailable)
+        StepOutcome::ActionFailed(ActionError::Interrupted)
     );
     assert!(!result.message.contains("Done"), "{}", result.message);
 }
