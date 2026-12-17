@@ -3640,7 +3640,7 @@ mod tests {
 
         fn desk_step(&mut self, step: &Executed, outcome: &StepOutcome, impact: ProductImpact) {
             self.journal.note_step(
-                Self::window(),
+                Some(Self::window()),
                 step.clone(),
                 outcome,
                 impact,

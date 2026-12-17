@@ -1626,7 +1626,7 @@ mod tray_skills {
                 SkillCommand, delete, is_saved, list, parse_command, password_evidence, preview,
                 replay, save,
             },
-            task::{TaskOperation, TaskStep, WindowMatch, WindowView},
+            task::{AppRef, TaskOperation, TaskStep, WindowMatch, WindowView},
         },
         uia::contract::{
             Bounds, ChangeKind, Element, ElementRef, Role, Snapshot, TreeQuality, UiEvent,
@@ -2283,21 +2283,21 @@ mod tray_skills {
         let mut journal = Journal::default();
         run_instructions(&mut desk, &mut journal, &[("Text editor", typed("x"))]);
         journal.note_step(
-            notepad_view(),
+            Some(notepad_view()),
             Executed::Press("Ctrl+S".into()),
             &StepOutcome::Completed(Verification::Verified),
             Impact::Routine,
             Instant::now(),
         );
         journal.note_step(
-            notepad_view(),
+            Some(notepad_view()),
             Executed::Press("Ctrl+P".into()),
             &StepOutcome::Completed(Verification::Unknown),
             Impact::Routine,
             Instant::now(),
         );
         journal.note_step(
-            notepad_view(),
+            Some(notepad_view()),
             Executed::Press("Ctrl+Q".into()),
             &StepOutcome::Skipped,
             Impact::Routine,
@@ -2326,6 +2326,45 @@ mod tray_skills {
                 && matches!(&steps[1], TaskStep::Press { chord, .. } if chord == "Ctrl+S")
                 && matches!(&steps[2], TaskStep::Control { .. }),
             "{steps:?}"
+        );
+        std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn an_app_opened_with_no_window_in_front_is_saved_and_reopens_that_app() {
+        let mut store = FileSkills::open(temp_file("tray-open-from-nothing")).unwrap();
+        let mut journal = Journal::default();
+        journal.note_step(
+            None,
+            Executed::Open {
+                app: AppRef::Name("Notepad".into()),
+                window: Some(notepad_view()),
+            },
+            &StepOutcome::Completed(Verification::Verified),
+            Impact::Routine,
+            Instant::now(),
+        );
+        let reply = save(&mut store, &mut journal, "notepad starter");
+        assert!(reply.done, "{}", reply.message);
+        assert_eq!(
+            store.task("notepad starter").unwrap().steps,
+            [TaskStep::Open {
+                app: AppRef::Name("Notepad".into()),
+                window: WindowMatch::process("notepad"),
+                impact: Impact::Routine,
+            }]
+        );
+
+        journal.note_step(
+            None,
+            Executed::Press("Ctrl+S".into()),
+            &StepOutcome::Completed(Verification::Verified),
+            Impact::Routine,
+            Instant::now(),
+        );
+        assert!(
+            journal.entries().is_empty(),
+            "a key press with no window to go to is never saved"
         );
         std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
     }

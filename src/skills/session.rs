@@ -248,12 +248,14 @@ impl Journal {
         self.last = Some(now);
     }
 
-    /// Note a step a task ran in `window` outside the instruction loop, such as a key
-    /// press or opening an app, as [`Journal::note`] notes a control step. `impact` is
-    /// the class trusted code gave it before it ran.
+    /// Note a step a task ran outside the instruction loop, such as a key press or
+    /// opening an app, as [`Journal::note`] notes a control step. `window` is the window
+    /// in front just before it ran, when there was one: opening an app needs none, as
+    /// right after sign-in, but a step that goes to a window is kept only with it.
+    /// `impact` is the class trusted code gave the step before it ran.
     pub fn note_step(
         &mut self,
-        window: WindowView,
+        window: Option<WindowView>,
         step: Executed,
         outcome: &StepOutcome,
         impact: Impact,
@@ -261,6 +263,11 @@ impl Journal {
     ) {
         let Some(outcome) = journal_outcome(outcome) else {
             return;
+        };
+        let window = match (window, &step) {
+            (Some(window), _) => window,
+            (None, Executed::Open { window, .. }) => window.clone().unwrap_or_default(),
+            (None, _) => return,
         };
         self.push(JournalEntry {
             window,

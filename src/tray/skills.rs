@@ -465,9 +465,7 @@ impl Presenter for Recorder<'_> {
 
     fn desk_step(&mut self, step: &Executed, outcome: &StepOutcome, impact: Impact) {
         self.inner.desk_step(step, outcome, impact);
-        let Some((window, _)) = self.window.take() else {
-            return;
-        };
+        let window = self.window.take().map(|(window, _)| window);
         let step = match step {
             Executed::Open { app, window: None } => Executed::Open {
                 app: app.clone(),
