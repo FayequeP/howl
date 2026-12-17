@@ -752,14 +752,13 @@ impl State<'_, '_> {
         let between_controls = matches!(pointer, Pointer::Drag(_))
             && rows.iter().any(|(_, in_table)| *in_table)
             && spots[0].found != spots[1].found;
-        if matches!(pointer, Pointer::Drag(_)) {
-            if spots
+        if matches!(pointer, Pointer::Drag(_))
+            && spots
                 .iter()
                 .any(|spot| spot.found.as_ref().and_then(|found| found.password) == Some(true))
-            {
-                self.halt = Some(Halt::Password);
-                return Execution::Failed(secret_field::PASSWORD_REFUSAL.into());
-            }
+        {
+            self.halt = Some(Halt::Password);
+            return Execution::Failed(secret_field::PASSWORD_REFUSAL.into());
         }
         let hits: Vec<&Control> = rows.iter().map(|(row, _)| row).collect();
         let impact = match safety::point_impact(pointer, what, &hits, table) {
