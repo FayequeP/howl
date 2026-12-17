@@ -39,8 +39,9 @@ after a step line (rule 1).
 | `step` | step, act | Step id, a whole number 1 to 9999 |
 | `goal` | step | What the screen shows when the step is done, 1 to 300 characters |
 | `act` | act | Action id, 1 to 9999. Must be larger than every act id used before in the task; Howl gives the next free id each turn |
-| `do` | act | One of `click`, `type`, `toggle`, `select`, `press`, `scroll`, `open` |
+| `do` | act | One of `click`, `type`, `toggle`, `select`, `press`, `scroll`, `open`, `drag` |
 | `control` | act | Id of a control in the controls table of the current turn |
+| `onto` | act (drag) | Id of the control in the same table to drop `control` onto |
 | `text` | act (type) | The text the field should hold afterwards (replaces what is there, so Howl asks first when the field already holds text; Howl also asks first when the text, ignoring case, spacing and surrounding quotes, is not a whole run of one of the user's instructions) |
 | `option` | act (select) | The visible name of the option to choose |
 | `keys` | act (press) | A key or chord: `enter`, `tab`, `ctrl+s`, `ctrl+shift+n`, `alt+f4` |
@@ -65,6 +66,7 @@ once. Unknown keys are refused.
 | `press` | `keys` | `control` | Press keys on `control` if given, else on the focused control |
 | `scroll` | `control`, `lines` | | Scroll a list, document or pane |
 | `open` | `app` | | Start or switch to an app by name |
+| `drag` | `control`, `onto` | | Drag `control` and drop it onto `onto`, such as a file onto a folder |
 
 Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
 `space`, `backspace`, `delete`, `insert`, `home`, `end`, `pageup`,
@@ -136,6 +138,12 @@ Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
   an installer (a name containing setup or install, msiexec, winget, choco)
   or a shell or system tool (cmd, PowerShell, Windows Terminal, regedit and
   the like) asks.
+- **Drags.** A `drag` is judged as a click on each of its controls, and a drop
+  onto a recycle bin, trash or deleted-items folder as a delete. A drag that
+  neither judges as risky asks as a move, since a drop moves what is dragged,
+  such as a file into another folder. It counts only when Howl sees the dragged
+  control leave its place (gone from the window, or between other controls), or
+  a drop that copies change the window's title or windows; otherwise it failed.
 - **Key presses.** A `press` is judged by the control its keys reach: the
   one it names, else the focused control the observer reports. Enter, Delete,
   Ctrl+D and Alt+S ask wherever they go. Navigation keys (Tab, arrows, Home,
@@ -165,7 +173,7 @@ and one more turn; a second invalid reply in a row stops the task. The message
 is:
 
 ```text
-Line 3 was rejected: "do" must be one of click, type, toggle, select, press, scroll, open. Lines before it were kept; nothing after it was read. Reply again from that line.
+Line 3 was rejected: "do" must be one of click, type, toggle, select, press, scroll, open, drag. Lines before it were kept; nothing after it was read. Reply again from that line.
 ```
 
 Problems, in the words Howl uses (`<...>` is filled in):
@@ -291,13 +299,13 @@ limit with nothing done):
 
 - `control` is narrowed to the ids in the table, `type` to its text fields,
   `toggle` to its other controls, and `select` to a list or menu item with
-  that item's own name as `option`. `press` takes no control. An empty
-  table allows no action on a control: only `press`, `open`, `cancel`, `ask`
-  and `done`.
+  that item's own name as `option`. `press` takes no control. `drag` needs a
+  table of two controls or more. An empty table allows no action on a
+  control: only `press`, `open`, `cancel`, `ask` and `done`.
 - Step and act ids are the next ones, in order, and each step has exactly one
   action, right after its step line.
 - Only typing may be followed by another step. A click, toggle, select, key
-  press, scroll or app opening can change the screen, so it ends the reply
+  press, scroll, app opening or drag can change the screen, so it ends the reply
   and the next turn shows the new controls. A reply holds at most 8 steps.
 - When a step holds the plan, the reply starts by retrying it (its step line
   and one action), cancelling it, or asking. A step left with no action, such
@@ -312,7 +320,7 @@ end     ::= ask | done
 nl      ::= "\n"
 step    ::= "{\"step\":" id ",\"goal\":" text "}"
 act     ::= "{\"act\":" id ",\"step\":" id ",\"do\":" op confirm? "}"
-op      ::= click | type | toggle | select | press | scroll | open
+op      ::= click | type | toggle | select | press | scroll | open | drag
 click   ::= "\"click\",\"control\":" control
 type    ::= "\"type\",\"control\":" control ",\"text\":" text
 toggle  ::= "\"toggle\",\"control\":" control
@@ -320,6 +328,7 @@ select  ::= "\"select\",\"control\":" control ",\"option\":" name
 press   ::= "\"press\"" (",\"control\":" control)? ",\"keys\":" keys
 scroll  ::= "\"scroll\",\"control\":" control ",\"lines\":" lines
 open    ::= "\"open\",\"app\":" name
+drag    ::= "\"drag\",\"control\":" control ",\"onto\":" control
 confirm ::= ",\"confirm\":" text
 cancel  ::= "{\"cancel\":" id "}"
 ask     ::= "{\"ask\":" text "}"

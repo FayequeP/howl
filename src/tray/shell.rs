@@ -809,10 +809,7 @@ impl Operator for TrayOperator<'_> {
 
     fn about_to_act(&mut self, planned: &Planned<'_>) -> bool {
         self.presenter.about_to_act(&Preview {
-            text: match planned.gesture {
-                Some(gesture) => gesture.doing(&brief(&planned.target.name, NAME_LIMIT)),
-                None => preview_text(&planned.target.name, planned.operation),
-            },
+            text: planned_text(planned),
             bounds: planned.bounds,
             approved: planned.approved,
         })
@@ -961,6 +958,15 @@ fn guide_report(result: &StepResult, pointed: Option<Element>) -> Report {
 /// What the overlay says while `operation` on `target` is about to run.
 pub(crate) fn preview_text(target: &str, operation: &Operation) -> String {
     intent(&brief(target, NAME_LIMIT), operation)
+}
+
+/// What the outline says about the action the loop is about to run: the gesture's own
+/// words for a gesture, else what the operation does to its target.
+pub(crate) fn planned_text(planned: &Planned<'_>) -> String {
+    match planned.gesture {
+        Some(gesture) => gesture.doing(&brief(&planned.target.name, NAME_LIMIT)),
+        None => preview_text(&planned.target.name, planned.operation),
+    }
 }
 
 /// What the result says when Stop closed the question about `target`. A step that already

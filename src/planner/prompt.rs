@@ -40,6 +40,7 @@ Reply with JSON Lines only: one JSON object per line, no other text. Each line i
   press, with "keys" such as "ctrl+a" or "delete": press keys where the keyboard focus is.
   scroll, with "control" and "lines": scroll; negative lines scroll up.
   open, with "app": open or switch to an app by name.
+  drag, with "control" and "onto": drag one control onto another, such as a file onto a folder or a list item to a new place.
 - cancel: {"cancel":N} cancels step N if it is not done.
 - ask: {"ask":"..."} asks the user one short question. It is the last line.
 - done: {"done":"..."} says in one sentence that the whole task is finished. It is the last line.
@@ -47,7 +48,7 @@ Reply with JSON Lines only: one JSON object per line, no other text. Each line i
 Rules:
 - Do only what the instruction asks, nothing more. Never add a step to save, send, submit or close unless the instruction says so.
 - Write a step line, then its one action, then the next step. Keep each step small: one field or one click.
-- A click, toggle, select, press, scroll or open can change the screen, so it is the last line of your reply; the next turn shows the new screen. Only typing can be followed by another step.
+- A click, toggle, select, press, scroll, open or drag can change the screen, so it is the last line of your reply; the next turn shows the new screen. Only typing can be followed by another step.
 - Use only control ids from the Controls table. A row leaves out an empty value and enabled yes. Role "other" covers menus, menu items, links, tabs and labels.
 - A menu's items are not in the table until the menu is open. To choose one, click the menu; the next turn shows its items to click.
 - A key press goes where the keyboard focus is, such as ctrl+a to select all text in the focused field and delete to delete the selection. Howl sees it work when the window, or the focused text or selection, changes.
