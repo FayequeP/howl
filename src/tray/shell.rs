@@ -966,7 +966,7 @@ fn run_step(
     }
     .run_on(snapshot, step);
     presenter.step_done(clause, &report, typed);
-    if activity_log::ran(&report.outcome) {
+    if activity_log::may_have_sent(&report.outcome) {
         typed.note(report.operation.as_ref());
     }
     presenter.reported(scope, &report);

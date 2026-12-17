@@ -147,12 +147,15 @@ pub trait Desk {
     fn focused_is_password(&mut self) -> Option<bool>;
 }
 
-/// Why a key press was not sent.
+/// Why a key press did not complete.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PressRefused {
-    /// The chord would type or paste into a password field.
+    /// The chord would type or paste into a password field. Nothing was sent.
     Password,
+    /// Nothing was sent.
     Other(String),
+    /// Sending began but did not finish, so some of the keys may have arrived.
+    Interrupted(String),
 }
 
 /// The check a desk makes right before sending `chord`.
@@ -550,21 +553,15 @@ impl State<'_, '_> {
                         approved.is_some(),
                     ));
                 }
-                if ran.as_ref().is_some_and(activity_log::ran) {
-                    match &action.op {
-                        Op::Press { keys, .. } => self.typed.note_key(keys),
-                        _ => self.typed.note(None),
-                    }
-                }
                 execution
             }
             _ => self.run_in_loop(action, table, approved),
         }
     }
 
-    /// Open an app or press keys, outside the instruction loop. Also returns how the
-    /// action ended once it was shown, for the activity log; `None` when it was refused
-    /// before then.
+    /// Open an app or press keys, outside the instruction loop, noting in the typed
+    /// record any keys that may have been sent. Also returns how the action ended once it
+    /// was shown, for the activity log; `None` when it was refused before then.
     fn run_on_desk(&mut self, op: &Op) -> (Execution, Option<StepOutcome>) {
         let held_back = |shown| match shown {
             Proceed::Skip => Some((
@@ -598,6 +595,7 @@ impl State<'_, '_> {
                 }
                 match self.desk.open(app) {
                     Ok(opened) => {
+                        self.typed.note(None);
                         self.seen = opened.then(|| format!("{app} is open"));
                         (Execution::Performed, Some(seen(opened)))
                     }
@@ -624,7 +622,11 @@ impl State<'_, '_> {
                 if let Some(held_back) = held_back(self.show(format!("Pressing {keys}"))) {
                     return held_back;
                 }
-                match self.desk.press(&chord) {
+                let pressed = self.desk.press(&chord);
+                if matches!(pressed, Ok(_) | Err(PressRefused::Interrupted(_))) {
+                    self.typed.note_key(keys);
+                }
+                match pressed {
                     Ok(changed) => {
                         self.seen = changed.then(|| format!("{keys} changed the window"));
                         (Execution::Performed, Some(seen(changed)))
@@ -636,7 +638,9 @@ impl State<'_, '_> {
                             Some(StepOutcome::Blocked),
                         )
                     }
-                    Err(PressRefused::Other(problem)) => failed(problem),
+                    Err(PressRefused::Other(problem) | PressRefused::Interrupted(problem)) => {
+                        failed(problem)
+                    }
                 }
             }
             _ => (Execution::Failed("not a window action".into()), None),
@@ -754,7 +758,7 @@ impl State<'_, '_> {
         if let Some(halt) = operator.halt {
             self.halt = Some(halt);
         }
-        if !activity_log::ran(&report.outcome) {
+        if !activity_log::may_have_sent(&report.outcome) {
             self.typed = before;
         }
         self.outcome(report)
@@ -1481,6 +1485,8 @@ mod tests {
         texts: Vec<(i32, String)>,
         /// Whether the focused control is a password field; unreadable when unset.
         focus: Option<Rc<Cell<bool>>>,
+        /// Typing delivers its text, then fails, as a partly accepted SendInput does.
+        typing_fails_after_delivery: bool,
     }
 
     impl Window {
@@ -1503,6 +1509,7 @@ mod tests {
                 cold: Vec::new(),
                 texts: Vec::new(),
                 focus: None,
+                typing_fails_after_delivery: false,
             }
         }
 
@@ -1591,6 +1598,11 @@ mod tests {
                 other => (format!("{other:?}"), ChangeKind::StateChanged),
             };
             self.log.borrow_mut().push(format!("{verb} {name}"));
+            if self.typing_fails_after_delivery
+                && matches!(action.operation, Operation::SetValue(_))
+            {
+                return Err(ActionError::Unavailable);
+            }
             if std::mem::take(&mut self.remove_first_after_action) {
                 self.controls.remove(0);
             }
@@ -1705,6 +1717,9 @@ mod tests {
         focused_password: Rc<Cell<bool>>,
         /// The keyboard focus is outside the window the first time this key is pressed.
         focus_outside_for: Option<&'static str>,
+        /// The first press of this key is delivered, then reported as failed, as a
+        /// partly accepted SendInput is.
+        fails_after_delivery: Option<&'static str>,
     }
 
     impl FakeDesk {
@@ -1736,6 +1751,15 @@ mod tests {
                 .is_some();
             press_check(chord, !outside, Some(self.focused_password.get()))?;
             self.log.borrow_mut().push(format!("press {chord}"));
+            if self
+                .fails_after_delivery
+                .take_if(|key| key.parse::<Chord>().ok() == Some(*chord))
+                .is_some()
+            {
+                return Err(PressRefused::Interrupted(format!(
+                    "Windows took only part of {chord}"
+                )));
+            }
             Ok(false)
         }
 
@@ -1794,6 +1818,7 @@ mod tests {
                 log: log.clone(),
                 focused_password: Rc::default(),
                 focus_outside_for: None,
+                fails_after_delivery: None,
             };
             Self {
                 log,
@@ -2605,6 +2630,68 @@ mod tests {
         );
         for line in &lines {
             assert!(!line.contains("4817"), "{line}");
+        }
+    }
+
+    /// A key press that failed after Windows took it may have typed, so it still counts
+    /// toward the run of typed keys.
+    #[test]
+    fn a_key_press_that_failed_after_it_was_sent_is_remembered_as_typed() {
+        let mut rig = Rig::new();
+        rig.desk.fails_after_delivery = Some("8");
+        let lines = logged_steps(
+            &mut rig,
+            &[(Role::Edit, "Code"), (Role::Button, "Submit 418")],
+            &[
+                (1, &press_key("4")),
+                (1, &press_key("1")),
+                (1, &press_key("8")),
+                (1, r#"{"act":ACT,"step":STEP,"do":"click","control":2}"#),
+            ],
+        );
+        assert_eq!(
+            rig.actions(),
+            ["press 4", "press 1", "press 8", "click Submit 418"]
+        );
+        for line in &lines {
+            assert!(!line.contains("418"), "{line}");
+        }
+    }
+
+    /// Typing that failed after its text was delivered may have typed it, so a later
+    /// label that repeats the text is logged without it.
+    #[test]
+    fn typing_that_failed_after_its_text_was_sent_is_remembered_as_typed() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Documents - File Explorer",
+            &[(Role::Edit, "Code"), (Role::Button, "Submit 4417")],
+            &rig.log,
+        );
+        rig.desk.windows[0].typing_fails_after_delivery = true;
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"The code is in"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":1,"text":"4417"}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"Submitted"}"#,
+                r#"{"act":2,"step":1,"do":"click","control":2}"#,
+            ],
+            &[r#"{"done":"Done."}"#],
+        ]);
+        rig.run(
+            &mut task("enter 4417 and submit"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        assert_eq!(
+            rig.actions(),
+            ["type \"4417\" into Code", "click Submit 4417"]
+        );
+        for line in rig.log_lines() {
+            assert!(!line.contains("4417"), "{line}");
         }
     }
 
@@ -4687,9 +4774,14 @@ mod tray {
                 Ok(DesktopReport::Pressed(report)) => Ok(!report.changes.is_empty()
                     || text.is_some_and(|before| self.scope.focused_text_state() != Some(before))),
                 Ok(_) => Ok(false),
-                Err(error) => Err(PressRefused::Other(format!(
-                    "could not press {chord}: {error}"
-                ))),
+                Err(error) => {
+                    let problem = format!("could not press {chord}: {error}");
+                    Err(if error.sent_nothing() {
+                        PressRefused::Other(problem)
+                    } else {
+                        PressRefused::Interrupted(problem)
+                    })
+                }
             }
         }
 

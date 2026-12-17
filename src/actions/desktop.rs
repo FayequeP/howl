@@ -892,6 +892,18 @@ pub enum DesktopError {
     Unavailable,
 }
 
+impl DesktopError {
+    /// Whether the action was refused before any input reached Windows or any program
+    /// was started. When it failed later, such as with input Windows took only part of,
+    /// some of it may have arrived.
+    pub fn sent_nothing(&self) -> bool {
+        !matches!(
+            self,
+            DesktopError::InputRejected | DesktopError::LaunchFailed(_) | DesktopError::Unavailable
+        )
+    }
+}
+
 impl fmt::Display for DesktopError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

@@ -7,7 +7,7 @@
 use crate::shell::ConfirmationDetail;
 use howlpc::{
     actions::{
-        contract::Operation,
+        contract::{ActionError, Operation},
         desktop::{Chord, Key, Modifiers},
         gesture::Gesture,
     },
@@ -305,7 +305,7 @@ impl Entry {
                     instruction: step(*index),
                     ..Self::step_after("", report, typed)
                 };
-                if ran(&report.outcome) {
+                if may_have_sent(&report.outcome) {
                     typed.note(report.operation.as_ref());
                 }
                 entry
@@ -315,8 +315,9 @@ impl Entry {
                 operation,
                 approved,
                 verification,
+                sent,
             } => {
-                if verification.is_some() {
+                if *sent {
                     match operation {
                         DesktopOperation::Press { chord, .. } => typed.note_key(chord),
                         _ => typed.note(None),
@@ -569,11 +570,14 @@ pub fn types_a_character(keys: &str) -> bool {
         .is_ok_and(|chord| typed_char(&chord).is_some())
 }
 
-/// Whether a step that ended with `outcome` was sent, so it may have typed. A step
-/// skipped or stopped in preview, never approved, or refused or failed before it was
-/// sent ran nothing.
-pub fn ran(outcome: &StepOutcome) -> bool {
-    matches!(outcome, StepOutcome::Completed(_))
+/// Whether a step that ended with `outcome` may have sent its input, and so typed. A
+/// step that failed once sending began may have been delivered; one skipped or stopped
+/// in preview, never approved, refused, or failed on a stale control sent nothing.
+pub fn may_have_sent(outcome: &StepOutcome) -> bool {
+    matches!(
+        outcome,
+        StepOutcome::Completed(_) | StepOutcome::ActionFailed(ActionError::Unavailable)
+    )
 }
 
 fn typed_text(operation: &Operation) -> Option<&str> {
@@ -1426,6 +1430,7 @@ mod tests {
                 operation: &open,
                 approved: true,
                 verification: Some(Verification::Verified),
+                sent: true,
             },
             &mut typed,
         );
@@ -1435,25 +1440,19 @@ mod tests {
         );
     }
 
-    /// A replayed key press that could not act sent nothing, so it never joins a run of
-    /// keys.
-    #[test]
-    fn a_replayed_key_that_could_not_be_pressed_is_not_remembered_as_typed() {
+    /// The typed record after a replay pressed each of `keys`: its verification, `None`
+    /// when it could not act, and whether any of it may have been sent.
+    fn replayed_keys(keys: &[(&str, Option<Verification>, bool)]) -> Typed {
         let window = howlpc::skills::task::WindowView {
             title: "Form".into(),
             class: String::new(),
             process: "notepad.exe".into(),
         };
         let mut typed = Typed::default();
-        for (key, verification) in [
-            ("4", Some(Verification::Verified)),
-            ("8", None),
-            ("1", Some(Verification::Verified)),
-            ("7", Some(Verification::Verified)),
-        ] {
+        for (key, verification, sent) in keys {
             let press = DesktopOperation::Press {
                 window: window.clone(),
-                chord: key.into(),
+                chord: (*key).into(),
             };
             Entry::replay(
                 "t",
@@ -1461,12 +1460,35 @@ mod tests {
                     step: 0,
                     operation: &press,
                     approved: false,
-                    verification,
+                    verification: *verification,
+                    sent: *sent,
                 },
                 &mut typed,
             );
         }
+        typed
+    }
+
+    /// A replayed key press refused before it was sent never joins a run of keys.
+    #[test]
+    fn a_replayed_key_that_could_not_be_pressed_is_not_remembered_as_typed() {
+        let done = Some(Verification::Verified);
+        let typed = replayed_keys(&[
+            ("4", done, true),
+            ("8", None, false),
+            ("1", done, true),
+            ("7", done, true),
+        ]);
         assert_eq!(typed.hide("Submit 417"), "Submit [typed text hidden]");
+    }
+
+    /// A replayed key press that failed after Windows took some of it may have typed,
+    /// so it still joins the run of keys.
+    #[test]
+    fn a_replayed_key_that_failed_after_it_was_sent_is_remembered_as_typed() {
+        let done = Some(Verification::Verified);
+        let typed = replayed_keys(&[("4", done, true), ("1", done, true), ("8", None, true)]);
+        assert_eq!(typed.hide("Submit 418"), "Submit [typed text hidden]");
     }
 
     /// A replay step skipped in preview typed nothing, so it never splits a run of keys.
@@ -1490,6 +1512,7 @@ mod tests {
                     operation: &press,
                     approved: false,
                     verification: Some(Verification::Verified),
+                    sent: true,
                 },
                 typed,
             );
@@ -2110,6 +2133,7 @@ mod tests {
                         operation: &press,
                         approved: false,
                         verification: Some(Verification::Verified),
+                        sent: true,
                     },
                     &mut typed,
                 );
@@ -2150,6 +2174,7 @@ mod tests {
                     operation: &press,
                     approved: false,
                     verification: Some(Verification::Verified),
+                    sent: true,
                 },
                 &mut Typed::default(),
             );
@@ -2281,6 +2306,7 @@ mod tests {
                     operation: &wait,
                     approved: false,
                     verification: None,
+                    sent: false,
                 },
                 &mut Typed::default(),
             );
