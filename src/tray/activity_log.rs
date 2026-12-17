@@ -141,7 +141,12 @@ impl Entry {
             instruction,
             control,
             action,
-            result: outcome_text(report.outcome).to_string(),
+            result: if report.menu_opened {
+                "menu opened, then skipped by you in preview; nothing was chosen"
+            } else {
+                outcome_text(report.outcome)
+            }
+            .to_string(),
             approval,
         }
     }
@@ -248,6 +253,14 @@ impl Entry {
         }
     }
 
+    /// The user picked Go for a step shown in preview. The step's own entry follows it.
+    pub fn preview_go() -> Self {
+        Self {
+            action: "preview".into(),
+            ..Self::note("Go by you; the next entry is how the step went")
+        }
+    }
+
     /// Something the user did to a running command, such as stopping or pausing it.
     /// This entry, labelled as a step of Howl Jr job `number`. The label is the job's
     /// number, never its goal, which can hold text the user asked Howl to type.
@@ -318,6 +331,19 @@ impl Entry {
                 step: index,
                 task_step,
             } => passed(task_step, step(*index)),
+            ReplayEvent::Skipped { step: index } => Self {
+                result: outcome_text(StepOutcome::Skipped).into(),
+                ..Self::note_for(step(*index))
+            },
+            ReplayEvent::Shown { step: index, found } => Self {
+                result: if *found {
+                    "shown in preview, nothing was run"
+                } else {
+                    "shown in preview, not on screen now, nothing was run"
+                }
+                .into(),
+                ..Self::note_for(step(*index))
+            },
             ReplayEvent::Ended(outcome) => Self {
                 result: ended_text(outcome),
                 ..Self::note_for(replay)
@@ -578,6 +604,7 @@ fn outcome_text(outcome: StepOutcome) -> &'static str {
         StepOutcome::Completed(Verification::Unknown) => "sent, no change confirmed",
         StepOutcome::Stopped => "stopped before acting",
         StepOutcome::Shown => "shown, nothing was run",
+        StepOutcome::Skipped => "skipped by you in preview, nothing was run",
     }
 }
 
@@ -791,6 +818,7 @@ mod tests {
             approved,
             suggested: false,
             dialog: None,
+            menu_opened: false,
         }
     }
 
@@ -848,6 +876,7 @@ mod tests {
         ))
         .unwrap();
         let detail = ConfirmationDetail {
+            earlier: Default::default(),
             impact: Impact::Send,
             target: "Message".into(),
             role: Role::Edit,
@@ -909,6 +938,7 @@ mod tests {
         log.append(&Entry::step("right-click the note", &clicked))
             .unwrap();
         let detail = ConfirmationDetail {
+            earlier: Default::default(),
             impact: Impact::Send,
             target: echoed.into(),
             role: Role::Edit,
@@ -974,6 +1004,7 @@ mod tests {
             false,
         );
         let detail = ConfirmationDetail {
+            earlier: Default::default(),
             impact: Impact::Send,
             target: value.into(),
             role: Role::Other,
@@ -1033,6 +1064,7 @@ mod tests {
             false,
         );
         let detail = ConfirmationDetail {
+            earlier: Default::default(),
             impact: Impact::Pay,
             target: "Account 4417".into(),
             role: Role::Other,
@@ -1070,6 +1102,7 @@ mod tests {
             "Code [typed text hidden]"
         );
         let detail = ConfirmationDetail {
+            earlier: Default::default(),
             impact: Impact::Delete,
             target: "Delete draft".into(),
             role: Role::Button,
@@ -1088,6 +1121,7 @@ mod tests {
     #[test]
     fn a_live_question_closed_by_stop_is_logged_as_stopped() {
         let detail = ConfirmationDetail {
+            earlier: Default::default(),
             impact: Impact::Delete,
             target: "Delete draft".into(),
             role: Role::Button,
@@ -1339,17 +1373,17 @@ mod tests {
                     WindowInfo,
                 },
             },
-            core::contract::{Planned, Scope},
+            core::contract::{Planned, Proceed, Scope},
             safety::{FixedPolicy, contract::Impact},
             skills::{
                 contract::Anchor,
                 replay::Confirmation,
-                session::{ReplayDesktop, ReplayUi, replay},
+                session::{ReplayDesktop, ReplayUi, preview, replay},
                 task::{AppRef, Task, TaskOperation, TaskStep, Template, WindowMatch},
             },
             uia::contract::{
-                ChangeKind, Element, ElementRef, Role, Snapshot, TreeQuality, UiEvent, UiEvents,
-                UiReader,
+                Bounds, ChangeKind, Element, ElementRef, Role, Snapshot, TreeQuality, UiEvent,
+                UiEvents, UiReader,
             },
         };
         use std::{cell::Cell, collections::VecDeque, sync::mpsc, time::Duration};
@@ -1437,6 +1471,8 @@ mod tests {
             answer: Answer,
             stop_at: Option<&'a str>,
             stopped: Cell<bool>,
+            /// The person picks Skip when this control is shown in preview.
+            skip_at: Option<&'a str>,
         }
 
         impl ReplayUi for Person<'_> {
@@ -1446,14 +1482,21 @@ mod tests {
 
             fn progress(&mut self, _text: &str) {}
 
-            fn outline(&mut self, planned: &Planned<'_>) -> bool {
+            fn outline(&mut self, planned: &Planned<'_>) -> Proceed {
                 if self.stop_at == Some(planned.target.name.as_str()) {
                     self.stopped.set(true);
                 }
-                !self.stopped.get()
+                if self.skip_at == Some(planned.target.name.as_str()) {
+                    return Proceed::Skip;
+                }
+                (!self.stopped.get()).into()
             }
 
-            fn announce_action(&mut self, _text: &str) -> bool {
+            fn announce_action(&mut self, _text: &str) -> Proceed {
+                Proceed::Act
+            }
+
+            fn show_step(&mut self, _text: &str, _bounds: Option<Bounds>) -> bool {
                 true
             }
 
@@ -1519,8 +1562,18 @@ mod tests {
             name: &str,
             task: &Task,
             answer: Answer,
-            stop_at: Option<&str>,
+            stop_at: Option<&'static str>,
         ) -> Vec<String> {
+            logged(name, |desk, person| {
+                person.answer = answer;
+                person.stop_at = stop_at;
+                replay(task, desk, person, &FixedPolicy, Duration::from_millis(50));
+            })
+        }
+
+        /// Run `run` on Notepad's desk with a person who declines, and return the log's
+        /// entries, one per line, checking that no typed text reached them.
+        fn logged(name: &str, run: impl FnOnce(&mut Desk, &mut Person<'_>)) -> Vec<String> {
             let (log, path) = temp_log(name);
             let mut desk = Desk(FixtureDesktop::new([(
                 "notepad.exe".to_owned(),
@@ -1528,17 +1581,12 @@ mod tests {
             )]));
             let mut person = Person {
                 log: &log,
-                answer,
-                stop_at,
+                answer: Answer::Declined,
+                stop_at: None,
                 stopped: Cell::new(false),
+                skip_at: None,
             };
-            replay(
-                task,
-                &mut desk,
-                &mut person,
-                &FixedPolicy,
-                Duration::from_millis(50),
-            );
+            run(&mut desk, &mut person);
             let text = fs::read_to_string(&path).unwrap();
             let _ = fs::remove_dir_all(path.parent().unwrap());
             for leak in [SECRET, "4417", "meet me"] {
@@ -1567,6 +1615,39 @@ mod tests {
                     "instruction: replay \"weekly note\", step 3 | control: Save | action: click | result: done | approval: not needed",
                     "instruction: replay \"weekly note\" | control: - | action: - | result: completed | approval: -",
                 ]
+            );
+        }
+
+        #[test]
+        fn a_preview_logs_each_step_as_shown_and_a_skip_as_skipped_without_the_typed_text() {
+            let lines = logged("replay-preview", |desk, person| {
+                preview(&task("Save"), desk, person);
+            });
+            assert_eq!(
+                columns(&lines),
+                [
+                    "instruction: replay \"weekly note\", step 1 | control: - | action: - | result: shown in preview, nothing was run | approval: -",
+                    "instruction: replay \"weekly note\", step 2 | control: - | action: - | result: shown in preview, not on screen now, nothing was run | approval: -",
+                    "instruction: replay \"weekly note\", step 3 | control: - | action: - | result: shown in preview, not on screen now, nothing was run | approval: -",
+                ]
+            );
+            let lines = logged("replay-skip", |desk, person| {
+                person.skip_at = Some("Text editor");
+                replay(
+                    &task("Save"),
+                    desk,
+                    person,
+                    &FixedPolicy,
+                    Duration::from_millis(50),
+                );
+            });
+            assert!(
+                lines[2].contains("step 2 | control: edit box | action: type 23 characters (text not logged) | result: skipped by you in preview, nothing was run"),
+                "{lines:#?}"
+            );
+            assert!(
+                lines[3].contains("step 3 | control: Save | action: click | result: done"),
+                "{lines:#?}"
             );
         }
 

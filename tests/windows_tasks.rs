@@ -2,10 +2,14 @@
 
 use howlpc::{
     actions::{
-        NativeExecutor,
+        NativeDesktop, NativeExecutor,
         contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route},
+        desktop::{DesktopAction, DesktopError, DesktopExecutor, DesktopReport, WindowInfo},
+        gesture::{
+            self, GestureError, GestureExecutor, GestureOperator, GestureReport, GestureStop, Guard,
+        },
     },
-    app::cli::DEFAULT_TIMEOUT_MS,
+    app::{cli::DEFAULT_TIMEOUT_MS, driver::window::WindowScope},
     browser::{
         CdpBrowser, CdpConfig,
         contract::{Browser, BrowserDriver},
@@ -13,17 +17,24 @@ use howlpc::{
     commands::{
         Grammar,
         contract::{CommandResolver, Resolution},
+        gestures::{GestureResolution, resolve_gesture},
         same_name,
         speech::SpeechResolver,
     },
-    core::contract::{Engine, StepOutcome},
+    core::contract::{Engine, Planned, Proceed, Scope, StepOutcome},
     safety::{
         FixedPolicy,
         contract::{Decision, Impact, Proposal, SafetyGate},
     },
+    skills::{
+        contract::Anchor,
+        replay::{Confirmation, ReplayOutcome, ReplayStop, StopReason},
+        session::{REPLAY_TIMEOUT, ReplayDesktop, ReplayUi, preview, replay},
+        task::{Task, TaskOperation, TaskStep, Template},
+    },
     uia::{
         NativeUi, NativeUiEvents,
-        contract::{Element, Role, Snapshot, UiEvent, UiEvents, UiReader},
+        contract::{Bounds, Element, Role, Snapshot, UiEvent, UiEvents, UiReader},
     },
     verification::{EventVerifier, contract::Verification},
 };
@@ -39,7 +50,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, WPARAM},
+    Foundation::{HWND, LPARAM, RECT, WPARAM},
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
@@ -504,6 +515,164 @@ fn verify_extensionless_copies(window: &Window, workspace: &Workspace, expected_
     }
 }
 
+/// The replay side of a saved task on the live desktop, bound to one window so nothing
+/// else on the runner is read or acted on.
+struct OneWindow(HWND);
+
+impl ReplayDesktop for OneWindow {
+    fn windows(&mut self) -> Vec<WindowInfo> {
+        NativeDesktop::new()
+            .windows()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|info| info.window.handle == self.0.0 as usize)
+            .collect()
+    }
+
+    fn execute(&mut self, action: &DesktopAction) -> Result<DesktopReport, DesktopError> {
+        NativeDesktop::new().execute(action)
+    }
+
+    fn attach(&mut self, window: &WindowInfo) -> Option<Box<dyn Scope>> {
+        WindowScope::attach(HWND(window.window.handle as *mut _), window.title.clone())
+            .ok()
+            .map(|scope| Box::new(scope) as Box<dyn Scope>)
+    }
+}
+
+/// The user in preview: notes each step a preview shows, and picks `pick` for every
+/// action shown before it runs.
+struct Previewer {
+    pick: Proceed,
+    shown: Vec<(String, Option<Bounds>)>,
+    outlined: usize,
+}
+
+impl ReplayUi for Previewer {
+    fn stopped(&self) -> bool {
+        false
+    }
+
+    fn progress(&mut self, _text: &str) {}
+
+    fn outline(&mut self, _planned: &Planned<'_>) -> Proceed {
+        self.outlined += 1;
+        self.pick
+    }
+
+    fn announce_action(&mut self, _text: &str) -> Proceed {
+        self.pick
+    }
+
+    fn show_step(&mut self, text: &str, bounds: Option<Bounds>) -> bool {
+        self.shown.push((text.to_owned(), bounds));
+        true
+    }
+
+    fn ask(&mut self, _request: &Confirmation) -> bool {
+        false
+    }
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn a_previewed_task_changes_nothing_until_it_runs() {
+    let workspace = Workspace::new();
+    let name = format!("{}.txt", workspace.0.file_name().unwrap().to_string_lossy());
+    let document = workspace.0.join(&name);
+    fs::write(&document, "").expect("seed the empty document");
+    let notepad = Launched(
+        system_app("System32/notepad.exe")
+            .arg(&document)
+            .spawn()
+            .expect("launch Notepad"),
+    );
+    let mut window = window("Notepad opens the test document", || {
+        windows_with(
+            |title| title.contains(name.trim_end_matches(".txt")),
+            &["Notepad"],
+        )
+    });
+    let mut owner = 0;
+    unsafe { GetWindowThreadProcessId(window.0, Some(&mut owner)) };
+    window.1 = owner == notepad.0.id();
+    let mut adapters = native(&window);
+    wait_for(&mut adapters.0, "Notepad editor", |e| e.role == Role::Edit);
+    let editor = adapters
+        .0
+        .snapshot()
+        .elements
+        .into_iter()
+        .find(|element| element.role == Role::Edit)
+        .expect("Notepad editor");
+    let text = "Howl ran this after the preview";
+    let task = Task {
+        name: "preview note".into(),
+        home: None,
+        steps: vec![TaskStep::Control {
+            anchor: Anchor {
+                role: editor.role,
+                name: editor.name.clone(),
+            },
+            operation: TaskOperation::Set(Template::literal(text)),
+            impact: Impact::Routine,
+        }],
+    };
+    let saved = || {
+        fs::read_to_string(&document)
+            .unwrap_or_default()
+            .trim_start_matches('\u{feff}')
+            .to_owned()
+    };
+
+    let mut desk = OneWindow(window.0);
+    let mut user = Previewer {
+        pick: Proceed::Stop,
+        shown: Vec::new(),
+        outlined: 0,
+    };
+    let previewed = preview(&task, &mut desk, &mut user);
+    println!("  preview: {}", previewed.reply.message);
+    assert!(!previewed.ended, "{}", previewed.reply.message);
+    assert_eq!(user.shown.len(), 1);
+    assert!(
+        user.shown[0].1.is_some(),
+        "the editor is outlined: {:?}",
+        user.shown
+    );
+    let stopped = replay(&task, &mut desk, &mut user, &FixedPolicy, REPLAY_TIMEOUT);
+    println!("  stopped at the first Go: {}", stopped.reply.message);
+    assert_ne!(stopped.outcome, ReplayOutcome::Completed);
+    assert_eq!(user.outlined, 1, "the step was shown before it could run");
+    // Saving writes whatever the editor holds; a step that ran would show here.
+    keys(&window, &[VK_CONTROL], &[VK_S]);
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(saved(), "", "nothing changed in preview");
+
+    user.pick = Proceed::Act;
+    let ran = replay(&task, &mut desk, &mut user, &FixedPolicy, REPLAY_TIMEOUT);
+    println!("  after Go: {}", ran.reply.message);
+    assert!(
+        matches!(
+            &ran.outcome,
+            ReplayOutcome::Completed
+                | ReplayOutcome::Stopped(ReplayStop {
+                    reason: StopReason::NotConfirmed,
+                    ..
+                })
+        ),
+        "{}",
+        ran.reply.message
+    );
+    keys(&window, &[VK_CONTROL], &[VK_S]);
+    assert_eq!(
+        until("Notepad saves the text the task typed", || {
+            Some(saved()).filter(|value| !value.is_empty())
+        }),
+        text
+    );
+}
+
 #[test]
 #[ignore = "requires an interactive Windows desktop"]
 fn calculator_evaluates_an_expression() {
@@ -579,6 +748,137 @@ fn explorer_navigates_and_creates_a_folder() {
     });
     keys(&window, &[], &[VK_RETURN]);
     println!("  verified Explorer created a folder inside the navigation target");
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn explorer_drags_a_file_into_a_folder_at_the_top_screen_edge() {
+    let workspace = Workspace::new();
+    let report = workspace.0.join("Howl report.txt");
+    let notes = workspace.0.join("Howl notes.txt");
+    let archive = workspace.0.join("Howl archive");
+    fs::write(&report, "report").expect("seed the file to drag");
+    fs::write(&notes, "notes").expect("seed a file that is no drop target");
+    fs::create_dir(&archive).expect("seed the destination folder");
+    let window = open_explorer(&workspace);
+    unsafe {
+        let _ = ShowWindow(window.0, SW_RESTORE);
+        MoveWindow(window.0, 0, 0, 720, 480, true).expect("move Explorer to the screen corner");
+    }
+    let mut adapters = native(&window);
+    for name in ["Howl report", "Howl notes", "Howl archive"] {
+        wait_for(
+            &mut adapters.0,
+            &format!("Explorer lists {name}"),
+            |element| element.name == name || element.name == format!("{name}.txt"),
+        );
+    }
+    adapters.2.allow_foreground(true);
+
+    let (result, asked) = drag(&mut adapters, "drag Howl report to Howl notes");
+    assert_eq!(
+        result,
+        Err(GestureStop::Failed(GestureError::NothingMoved)),
+        "a drop onto a plain file moves nothing and never reports done"
+    );
+    assert_eq!(asked, ["Move: move 'Howl report'".to_owned()]);
+    assert!(report.is_file() && notes.is_file(), "both files stay put");
+
+    let into_archive = "drag Howl report to Howl archive";
+    let row = destination(&mut adapters.0, into_archive);
+    unsafe {
+        let mut frame = RECT::default();
+        GetWindowRect(window.0, &mut frame).expect("read Explorer's frame");
+        MoveWindow(
+            window.0,
+            frame.left,
+            frame.top - row.top + EDGE,
+            frame.right - frame.left,
+            frame.bottom - frame.top,
+            true,
+        )
+        .expect("lift Explorer so the folder row meets the top screen edge");
+    }
+    let row = until("the folder row sits at the top screen edge", || {
+        let row = destination(&mut adapters.0, into_archive);
+        (0..=EDGE + 2).contains(&row.top).then_some(row)
+    });
+    println!(
+        "  the destination row is at {row:?}, {} px below the screen edge",
+        row.top
+    );
+
+    let (result, asked) = drag(&mut adapters, into_archive);
+    let report_moved = archive.join("Howl report.txt");
+    assert_eq!(
+        result.map(|done| done.verification()),
+        Ok(Verification::Verified),
+        "the file left the list"
+    );
+    assert_eq!(asked, ["Move: move 'Howl report'".to_owned()]);
+    until("the file is in the folder on disk", || {
+        (report_moved.is_file() && !report.exists()).then_some(())
+    });
+    println!("  verified Explorer moved the dragged file into the folder");
+}
+
+/// How far below the top screen edge the drop target's row is put.
+const EDGE: i32 = 2;
+
+/// Where the control `command` drops onto is on screen.
+fn destination(reader: &mut NativeUi, command: &str) -> Bounds {
+    let snapshot = reader.snapshot();
+    let GestureResolution::Gesture(proposal) = resolve_gesture(command, &snapshot) else {
+        panic!("{command} names no drag");
+    };
+    let to = *proposal
+        .gesture
+        .touched()
+        .last()
+        .expect("a drag has a destination");
+    reader.bounds(to).expect("the destination is on screen")
+}
+
+/// Resolve `command` in Explorer's window as the tray does, then run the drag through
+/// the trusted gesture runner with the real safety policy, approving the question.
+fn drag(
+    (reader, _, executor): &mut (NativeUi, NativeUiEvents, NativeExecutor),
+    command: &str,
+) -> (Result<GestureReport, GestureStop>, Vec<String>) {
+    struct Approve(Vec<String>);
+
+    impl GestureOperator for Approve {
+        fn confirm(&mut self, _: &Element, impact: Impact, what: &str, _: Option<Bounds>) -> bool {
+            self.0.push(format!("{impact:?}: {what}"));
+            true
+        }
+    }
+
+    let snapshot = reader.snapshot();
+    let GestureResolution::Gesture(proposal) = resolve_gesture(command, &snapshot) else {
+        let names: Vec<_> = snapshot
+            .elements
+            .iter()
+            .map(|e| (e.role, &e.name))
+            .collect();
+        panic!("{command} names no drag; accessible elements: {names:?}");
+    };
+    for end in proposal.gesture.touched() {
+        println!("  {command}: {end:?} at {:?}", reader.bounds(end));
+    }
+    let mut asker = Approve(Vec::new());
+    let result = gesture::run(
+        executor,
+        &snapshot,
+        &proposal.gesture,
+        Guard {
+            gate: &FixedPolicy,
+            require_confirmation: false,
+            operator: &mut asker,
+        },
+    );
+    println!("  {command}: {result:?} asked {:?}", asker.0);
+    (result, asker.0)
 }
 
 fn open_explorer(workspace: &Workspace) -> Window {

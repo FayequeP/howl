@@ -2,6 +2,7 @@ pub mod contract;
 pub mod explorer;
 pub mod gestures;
 pub mod guide;
+pub mod preview;
 pub mod speech;
 
 use crate::{
@@ -368,6 +369,7 @@ pub fn vocabulary(snapshot: &Snapshot) -> Vec<String> {
         GRAMMAR_WORDS,
         guide::GUIDE_WORDS,
         gestures::GESTURE_WORDS,
+        preview::PREVIEW_WORDS,
     ]
     .concat()
     .into_iter()
@@ -629,6 +631,31 @@ pub(crate) fn named_impact(name: &str) -> Impact {
         }
     }
     Impact::Routine
+}
+
+/// What dropping something onto a control named `name` does beyond clicking it: a drop
+/// onto a recycle bin, trash or deleted-items folder deletes what was dropped.
+pub fn drop_impact(name: &str) -> Impact {
+    const BINS: &[&str] = &[
+        "recycle bin",
+        "recycling bin",
+        "rubbish bin",
+        "trash",
+        "trash can",
+        "wastebasket",
+        "deleted items",
+    ];
+    let words: Vec<String> = normalize_name(name)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let phrase = format!(" {} ", words.join(" "));
+    if BINS.iter().any(|bin| phrase.contains(&format!(" {bin} "))) {
+        Impact::Delete
+    } else {
+        Impact::Routine
+    }
 }
 
 /// A button named just "Format" is the action that formats a disk, as in the last step

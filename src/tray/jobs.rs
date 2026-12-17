@@ -17,7 +17,7 @@ use howlpc::{
         desktop::Chord,
         gesture::GestureExecutor,
     },
-    core::contract::{Report, Scope, StepOutcome},
+    core::contract::{Proceed, Report, Scope, StepOutcome},
     planner::{Clock, Model},
     uia::contract::{Bounds, Element, ElementRef, Snapshot, UiEvent, UiEvents, UiReader},
 };
@@ -214,6 +214,10 @@ impl Desk for Background<'_> {
     fn focused_is_password(&mut self) -> Option<bool> {
         self.desk.focused_is_password()
     }
+
+    fn takes_screen(&self) -> bool {
+        false
+    }
 }
 
 /// A job's question, naming its goal so the user knows which job asks.
@@ -234,8 +238,12 @@ struct JobPresenter<'a> {
 }
 
 impl Presenter for JobPresenter<'_> {
-    fn about_to_act(&mut self, _preview: &Preview) -> bool {
-        !(self.stopped)()
+    fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
+        if (self.stopped)() {
+            Proceed::Stop
+        } else {
+            Proceed::Act
+        }
     }
 
     fn step_done(&mut self, clause: &str, report: &Report) {
@@ -502,6 +510,10 @@ impl Jobs {
         self.shared.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
+
+/// Said when a job is asked for in preview: preview waits for Go before each step, and a
+/// job never waits, so nothing starts.
+pub const NOT_IN_PREVIEW: &str = "Howl Jr jobs run on their own, so they cannot run in preview. Nothing was started. Turn off Preview first, or ask without \"show me\", to start one.";
 
 /// What the user sees once job `number` has started.
 pub fn started_message(number: u64, goal: &str) -> String {

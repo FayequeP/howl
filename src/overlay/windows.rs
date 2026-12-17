@@ -36,12 +36,14 @@ use windows::{
 };
 
 use super::{
+    annotation::annotate,
     companion::{cursor, premultiplied},
-    contract::{Hint, HintKind, Overlay, TargetRect, WolfState},
-    label::{INK, Metrics, dot_color, ended, fit_lines},
+    contract::{GuideStep, Hint, HintKind, Overlay, TargetRect, WolfState},
+    label::{INK, Metrics, SIGNAL_ORANGE, SURFACE, dot_color, ended, fit_lines},
     layout::{Companion, companion, companion_at, marker},
     paint::{
-        Canvas, GLASS_SURFACE, PLAIN_SURFACE, outline_opacity, paint_marker, paint_pill, text_boxes,
+        Canvas, GLASS_SURFACE, PLAIN_SURFACE, badge_text_box, note_text_boxes, outline_opacity,
+        paint_annotations, paint_marker, paint_pill, text_boxes,
     },
 };
 
@@ -63,7 +65,15 @@ struct DisplayHint {
     kind: HintKind,
     wolf: WolfState,
     text: String,
+    /// The control to outline, or a guide's current control.
     target: Option<TargetRect>,
+    guide: Option<Guide>,
+}
+
+/// A guide's steps, each a control and its note, and the step the user is on.
+struct Guide {
+    steps: Vec<(Option<TargetRect>, String)>,
+    current: usize,
 }
 
 enum Update {
@@ -86,6 +96,8 @@ struct Windows {
     pill: HWND,
     head: HWND,
     marker: HWND,
+    /// A guide's badges, ring, arrow and note.
+    annotations: HWND,
     /// The frosted system backdrop behind the pill, where Windows has one.
     backdrop: Option<HWND>,
 }
@@ -149,12 +161,19 @@ impl WindowsOverlay {
         })
     }
 
-    fn show_hint(&self, wolf: WolfState, hint: Hint<'_>, target: Option<TargetRect>) {
+    fn show_hint(
+        &self,
+        wolf: WolfState,
+        hint: Hint<'_>,
+        target: Option<TargetRect>,
+        guide: Option<Guide>,
+    ) {
         self.update(Update::Show(DisplayHint {
             kind: hint.kind,
             wolf,
             text: hint.text.chars().take(512).collect(),
             target,
+            guide,
         }));
     }
 
@@ -177,15 +196,38 @@ impl WindowsOverlay {
 
 impl Overlay for WindowsOverlay {
     fn show(&mut self, hint: Hint<'_>) {
-        self.show_hint(WolfState::for_hint(hint.kind, false), hint, None);
+        self.show_hint(WolfState::for_hint(hint.kind, false), hint, None, None);
     }
 
     fn show_target(&mut self, hint: Hint<'_>, target: TargetRect) {
-        self.show_hint(WolfState::for_hint(hint.kind, true), hint, Some(target));
+        self.show_hint(
+            WolfState::for_hint(hint.kind, true),
+            hint,
+            Some(target),
+            None,
+        );
     }
 
     fn show_wolf(&mut self, wolf: WolfState, hint: Hint<'_>, target: Option<TargetRect>) {
-        self.show_hint(wolf, hint, target);
+        self.show_hint(wolf, hint, target, None);
+    }
+
+    fn show_guide(
+        &mut self,
+        wolf: WolfState,
+        hint: Hint<'_>,
+        steps: &[GuideStep<'_>],
+        current: usize,
+    ) {
+        let target = steps.get(current).and_then(|step| step.target);
+        let guide = Guide {
+            steps: steps
+                .iter()
+                .map(|step| (step.target, step.note.chars().take(512).collect()))
+                .collect(),
+            current,
+        };
+        self.show_hint(wolf, hint, target, Some(guide));
     }
 
     fn hide(&mut self) {
@@ -220,7 +262,12 @@ fn run(ready: &mpsc::SyncSender<io::Result<isize>>, pending: &Mutex<Option<Updat
             }
         };
         let hwnd = windows.pill;
-        let others = [Some(windows.head), Some(windows.marker), windows.backdrop];
+        let others = [
+            Some(windows.head),
+            Some(windows.marker),
+            Some(windows.annotations),
+            windows.backdrop,
+        ];
         STATE.with(|state| state.borrow_mut().windows = Some(windows));
         if ready.send(Ok(hwnd.0 as isize)).is_err() {
             let _ = DestroyWindow(hwnd);
@@ -330,7 +377,8 @@ impl State {
                 };
                 let scene = unsafe { prepare(hint, self.drag.is_some(), spot) };
                 let shown = scene.as_ref().is_some_and(|scene| unsafe {
-                    present_companion(windows, scene).is_some()
+                    present_annotations(windows, scene).is_some()
+                        && present_companion(windows, scene).is_some()
                         && present_marker(windows, scene, 1.0).is_some()
                 });
                 if !shown {
@@ -338,7 +386,9 @@ impl State {
                 }
                 self.scene = scene.filter(|_| shown);
                 self.scene.as_ref().is_some_and(|scene| {
-                    ended(scene.hint.kind, scene.hint.wolf) && scene.hint.target.is_some()
+                    ended(scene.hint.kind, scene.hint.wolf)
+                        && scene.hint.target.is_some()
+                        && scene.hint.guide.is_none()
                 })
             }
             Update::Hide => {
@@ -362,10 +412,14 @@ impl State {
         opacity > 0.0
     }
 
+    /// Starts dragging the companion. A guide's annotations hide until it is dropped.
     fn start_drag(&mut self, grab: POINT) -> bool {
         let Some(scene) = &self.scene else {
             return false;
         };
+        if let Some(windows) = &self.windows {
+            let _ = unsafe { ShowWindow(windows.annotations, SW_HIDE) };
+        }
         self.drag = Some(Drag {
             grab,
             origin: scene.companion.anchor(&scene.metrics),
@@ -425,7 +479,10 @@ impl State {
         ) {
             scene.companion = placed;
             if let Some(windows) = &self.windows {
-                unsafe { present_companion(windows, scene) };
+                unsafe {
+                    present_annotations(windows, scene);
+                    present_companion(windows, scene);
+                }
             }
         }
     }
@@ -481,18 +538,26 @@ unsafe fn create_windows() -> windows::core::Result<Windows> {
         let pill = create(CLASS, passive)?;
         let parts = (|| {
             let marker = create(PASSIVE_CLASS, passive)?;
+            let annotations = match create(PASSIVE_CLASS, passive) {
+                Ok(annotations) => annotations,
+                Err(error) => {
+                    let _ = DestroyWindow(marker);
+                    return Err(error);
+                }
+            };
             match create(
                 HEAD_CLASS,
                 WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             ) {
-                Ok(head) => Ok((marker, head)),
+                Ok(head) => Ok((marker, annotations, head)),
                 Err(error) => {
                     let _ = DestroyWindow(marker);
+                    let _ = DestroyWindow(annotations);
                     Err(error)
                 }
             }
         })();
-        let (marker, head) = match parts {
+        let (marker, annotations, head) = match parts {
             Ok(parts) => parts,
             Err(error) => {
                 let _ = DestroyWindow(pill);
@@ -511,6 +576,7 @@ unsafe fn create_windows() -> windows::core::Result<Windows> {
             pill,
             head,
             marker,
+            annotations,
             backdrop,
         })
     }
@@ -545,6 +611,7 @@ unsafe fn hide(windows: &Windows) {
         Some(windows.pill),
         Some(windows.head),
         Some(windows.marker),
+        Some(windows.annotations),
         windows.backdrop,
     ]
     .into_iter()
@@ -722,8 +789,67 @@ unsafe fn present_companion(windows: &Windows, scene: &Scene) -> Option<()> {
     }
 }
 
+/// Draws a guide's badges, the current control's ring, the arrow to it from the
+/// label and its note, the current step always in signal orange, the step to do
+/// next; hides them when the hint is no guide or none of its controls
+/// is on the work area.
+unsafe fn present_annotations(windows: &Windows, scene: &Scene) -> Option<()> {
+    unsafe {
+        let hide = || {
+            let _ = ShowWindow(windows.annotations, SW_HIDE);
+            Some(())
+        };
+        let Some(guide) = &scene.hint.guide else {
+            return hide();
+        };
+        let metrics = &scene.metrics;
+        let label = LabelDc::new(metrics)?;
+        let note = guide
+            .steps
+            .get(guide.current)
+            .map(|(_, note)| format!("{}. {}", guide.current + 1, note.trim()))
+            .unwrap_or_default();
+        let lines = fit_lines(&note, metrics.note_text_width, |text| label.width(text));
+        let widest = lines
+            .iter()
+            .map(|line| label.width(line))
+            .max()
+            .unwrap_or(0);
+        let targets: Vec<_> = guide.steps.iter().map(|(target, _)| *target).collect();
+        let Some(shown) = annotate(
+            scene.work,
+            &scene.companion,
+            &targets,
+            guide.current,
+            metrics.note_size(widest, lines.len()),
+            metrics,
+        ) else {
+            return hide();
+        };
+        let mut canvas = paint_annotations(&shown, metrics, SIGNAL_ORANGE);
+        let boxes = note_text_boxes(&shown, metrics, lines.len());
+        let coverage = label.coverage(canvas.width, canvas.height, &lines, &boxes)?;
+        canvas.tint(&coverage, INK);
+        let numbers: Vec<String> = shown
+            .badges
+            .iter()
+            .map(|badge| badge.number.to_string())
+            .collect();
+        let boxes: Vec<_> = shown
+            .badges
+            .iter()
+            .zip(&numbers)
+            .map(|(badge, number)| badge_text_box(badge, shown.window, label.width(number)))
+            .collect();
+        let coverage = label.coverage(canvas.width, canvas.height, &numbers, &boxes)?;
+        canvas.tint(&coverage, SURFACE);
+        label.push(windows.annotations, &canvas, shown.window)
+    }
+}
+
 /// Draws the target outline at `opacity` and, while targeting, the cursor;
-/// hides them when there is no target or the outline has faded.
+/// hides them when there is no target, the outline has faded or a guide's ring
+/// and arrow point at the target instead.
 unsafe fn present_marker(windows: &Windows, scene: &Scene, opacity: f32) -> Option<()> {
     unsafe {
         let hint = &scene.hint;
@@ -731,7 +857,7 @@ unsafe fn present_marker(windows: &Windows, scene: &Scene, opacity: f32) -> Opti
         let pointing = hint.wolf == WolfState::Targeting;
         let marked = hint
             .target
-            .filter(|_| opacity > 0.0)
+            .filter(|_| opacity > 0.0 && hint.guide.is_none())
             .and_then(|target| marker(target, scene.desktop, &scene.screens, pointing, metrics));
         let Some(marked) = marked else {
             let _ = ShowWindow(windows.marker, SW_HIDE);
@@ -1039,6 +1165,7 @@ mod tests {
                 wolf: WolfState::Idle,
                 text: String::new(),
                 target: None,
+                guide: None,
             })
         };
         assert_eq!(update(HintKind::Result).expiry_ms(), Some(3500));
@@ -1116,6 +1243,7 @@ mod tests {
                 wolf: WolfState::Asking,
                 text: "Confirm in the dialog".into(),
                 target: Some(target),
+                guide: None,
             },
             desktop: work,
             screens: vec![work],
@@ -1206,6 +1334,7 @@ mod tests {
             wolf: WolfState::Asking,
             text: "Confirm in the dialog".into(),
             target: Some(target),
+            guide: None,
         };
         state.update(Update::Show(hint), false);
         assert!(state.drag.is_none());
@@ -1221,5 +1350,76 @@ mod tests {
             1
         );
         assert_eq!(result_timer_delay(deadline, deadline), 0);
+    }
+
+    /// A guide's annotation window is up over its current control, the mouse reaches
+    /// whatever is under every annotation, and the app in front keeps the focus.
+    #[test]
+    #[ignore = "needs an interactive Windows desktop"]
+    fn guide_annotations_let_clicks_through_and_never_take_focus() {
+        let front = unsafe { GetForegroundWindow() };
+        let mut overlay = WindowsOverlay::new().unwrap();
+        let rect = |left, top, right, bottom| TargetRect {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let save_as = rect(600, 400, 760, 430);
+        let steps = [
+            GuideStep {
+                target: Some(rect(40, 60, 100, 84)),
+                note: "Open File",
+            },
+            GuideStep {
+                target: Some(save_as),
+                note: "Choose \"Save as\"",
+            },
+        ];
+        let hint = Hint {
+            kind: HintKind::ConfirmationRequired,
+            text: "\"Save as\" is in the File menu.",
+        };
+        overlay.show_guide(WolfState::Targeting, hint, &steps, 1);
+        thread::sleep(Duration::from_millis(800));
+        let ours = |hwnd: HWND| {
+            let mut process = 0;
+            unsafe { GetWindowThreadProcessId(hwnd, Some(&mut process)) };
+            process == std::process::id()
+        };
+        let class = |hwnd: HWND| {
+            let mut name = [0u16; 64];
+            let len = unsafe { GetClassNameW(hwnd, &mut name) };
+            String::from_utf16_lossy(&name[..len.max(0) as usize])
+        };
+        let mut annotations = None;
+        let mut after = None;
+        while let Ok(hwnd) = unsafe { FindWindowExW(None, after, PASSIVE_CLASS, None) } {
+            let mut area = RECT::default();
+            if ours(hwnd)
+                && unsafe { IsWindowVisible(hwnd) }.as_bool()
+                && unsafe { GetWindowRect(hwnd, &mut area) }.is_ok()
+                && area.left <= save_as.left
+                && area.right >= save_as.right
+                && area.top <= save_as.top
+                && area.bottom >= save_as.bottom
+            {
+                annotations = Some(area);
+            }
+            after = Some(hwnd);
+        }
+        let area = annotations.expect("the annotation window covers the current control");
+        for y in (area.top..area.bottom).step_by(4) {
+            for x in (area.left..area.right).step_by(4) {
+                let hit = unsafe { WindowFromPoint(POINT { x, y }) };
+                assert!(
+                    !ours(hit) || class(hit) == "HowlPCCompanionHead",
+                    "({x}, {y}) hit the overlay's {}",
+                    class(hit)
+                );
+            }
+        }
+        assert_eq!(unsafe { GetForegroundWindow() }, front, "focus stayed put");
+        overlay.hide();
     }
 }

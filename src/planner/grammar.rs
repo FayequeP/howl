@@ -15,7 +15,7 @@ end     ::= ask | done
 nl      ::= "\n"
 step    ::= "{\"step\":" id ",\"goal\":" text "}"
 act     ::= "{\"act\":" id ",\"step\":" id ",\"do\":" op confirm? "}"
-op      ::= click | type | toggle | select | press | scroll | open
+op      ::= click | type | toggle | select | press | scroll | open | drag
 click   ::= "\"click\",\"control\":" control
 type    ::= "\"type\",\"control\":" control ",\"text\":" text
 toggle  ::= "\"toggle\",\"control\":" control
@@ -23,6 +23,7 @@ select  ::= "\"select\",\"control\":" control ",\"option\":" name
 press   ::= "\"press\"" (",\"control\":" control)? ",\"keys\":" keys
 scroll  ::= "\"scroll\",\"control\":" control ",\"lines\":" lines
 open    ::= "\"open\",\"app\":" name
+drag    ::= "\"drag\",\"control\":" control ",\"onto\":" control
 confirm ::= ",\"confirm\":" text
 cancel  ::= "{\"cancel\":" id "}"
 ask     ::= "{\"ask\":" text "}"
@@ -58,9 +59,9 @@ pub fn for_table(snapshot: &Snapshot) -> String {
 /// Rules of [`GRAMMAR`] that a turn's grammar keeps: the actions, the end records and
 /// the terminals. The turn's grammar writes its own `root`.
 const KEPT: &[&str] = &[
-    "nl", "click", "type", "toggle", "select", "press", "scroll", "open", "confirm", "cancel",
-    "ask", "done", "control", "id", "lines", "keys", "key", "text", "name", "lead", "blank",
-    "char",
+    "nl", "click", "type", "toggle", "select", "press", "scroll", "open", "drag", "confirm",
+    "cancel", "ask", "done", "control", "id", "lines", "keys", "key", "text", "name", "lead",
+    "blank", "char",
 ];
 
 /// Steps one reply may add, at most.
@@ -253,6 +254,9 @@ impl Ops {
             moves.push("scroll");
         }
         moves.push("open");
+        if snapshot.controls.len() > 1 {
+            moves.push("drag");
+        }
         rules.push_str(r#"press ::= "\"press\",\"keys\":" keys"#);
         rules.push('\n');
         Self {
@@ -348,7 +352,9 @@ mod tests {
                 .contains(r#"select ::= "\"select\",\"control\":" ("4,\"option\":\"Font...\"")"#)
         );
         assert!(grammar.contains(r#"press ::= "\"press\",\"keys\":" keys"#));
-        assert!(grammar.contains("move ::= click | toggle | select | press | scroll | open\n"));
+        assert!(
+            grammar.contains("move ::= click | toggle | select | press | scroll | open | drag\n")
+        );
 
         let no_fields = Snapshot {
             controls: vec![control(5, "button", "OK")],
@@ -364,6 +370,10 @@ mod tests {
             },
         );
         assert!(!grammar.contains("type"));
+        assert!(
+            grammar.contains("move ::= click | toggle | press | scroll | open\n"),
+            "a drag needs two controls"
+        );
         assert!(!grammar.contains("select"));
         assert!(grammar.contains("move ::= click | toggle | press | scroll | open\n"));
     }
@@ -508,6 +518,6 @@ mod tests {
         assert!(
             grammar.contains(r#"(type confirm? "}" (nl q0 | nl end)? | unkeyed confirm? "}")"#)
         );
-        assert!(grammar.contains("unkeyed ::= click | toggle | select | scroll | open\n"));
+        assert!(grammar.contains("unkeyed ::= click | toggle | select | scroll | open | drag\n"));
     }
 }

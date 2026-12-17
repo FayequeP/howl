@@ -283,6 +283,7 @@ impl Executor for FakeScreen {
             (Op::Click { .. }, Some(row)) => format!("{} was invoked", row.name),
             (Op::Scroll { .. }, Some(row)) => format!("{} scrolled", row.name),
             (Op::Open { app }, _) => format!("{app} is in front"),
+            (Op::Drag { onto, .. }, Some(row)) => format!("{} was dropped onto {onto}", row.name),
             (Op::Press { .. }, _) => unreachable!("presses are handled above"),
             (_, None) => return Execution::Failed("no such control".into()),
         };

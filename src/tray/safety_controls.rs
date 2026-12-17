@@ -7,7 +7,7 @@ use crate::{
     jobs::Jobs,
     shell::{Presenter, Preview},
 };
-use howlpc::core::contract::Report;
+use howlpc::core::contract::{Proceed, Report};
 use std::{
     sync::{
         Arc, Mutex, PoisonError,
@@ -44,6 +44,10 @@ pub const DISPATCH_LIMIT: Duration = Duration::from_secs(2);
 pub const PAUSED_TEXT: &str = "Paused: you used the mouse or keyboard.";
 pub const PAUSED_HINT: &str = "Paused. Continue or Stop?";
 pub const WORKING_TEXT: &str = "Working. Esc twice also stops.";
+/// The Stop bar's text while a step shown in preview waits for Go, Skip or Stop.
+pub const PREVIEW_TEXT: &str = "Nothing runs until Go.";
+/// How long a step shown in preview waits for Go or Skip. No answer counts as Stop.
+pub const PREVIEW_LIMIT: Duration = CONFIRM_TIMEOUT;
 
 /// What a running command shares with the window thread: whether it is paused or
 /// stopped, and the log it writes each step to.
@@ -58,6 +62,8 @@ pub struct TaskControls {
     pub dispatch: DispatchWindow,
     /// The Howl Jr background job, which Stop ends too.
     pub jobs: Jobs,
+    /// The Go or Skip for the step a request in preview shows.
+    pub step: StepGate,
 }
 
 impl TaskControls {
@@ -69,6 +75,7 @@ impl TaskControls {
             active: AtomicU64::new(0),
             dispatch: DispatchWindow::default(),
             jobs: Jobs::default(),
+            step: StepGate::default(),
         }
     }
 
@@ -199,6 +206,79 @@ impl PauseLatch {
     }
 }
 
+const IDLE: u8 = 0;
+const WAITING: u8 = 1;
+const GO: u8 = 2;
+const SKIP: u8 = 3;
+
+/// The answer to a step shown in preview. Go and Skip count only while a step waits for
+/// them, so a late or repeated click never answers the step after it.
+#[derive(Debug, Default)]
+pub struct StepGate(AtomicU8);
+
+impl StepGate {
+    fn open(&self) {
+        self.0.store(WAITING, Ordering::SeqCst);
+    }
+
+    pub fn is_waiting(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == WAITING
+    }
+
+    /// The user picked Go (`true`) or Skip. True when a step was waiting for it.
+    pub fn answer(&self, go: bool) -> bool {
+        self.0
+            .compare_exchange(
+                WAITING,
+                if go { GO } else { SKIP },
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+    }
+
+    fn take(&self) -> Option<Proceed> {
+        match self.0.load(Ordering::SeqCst) {
+            GO => Some(Proceed::Act),
+            SKIP => Some(Proceed::Skip),
+            _ => None,
+        }
+    }
+
+    fn close(&self) {
+        self.0.store(IDLE, Ordering::SeqCst);
+    }
+}
+
+/// Show a step in preview and wait for the user's Go or Skip. Stop, or no answer within
+/// `limit`, is `Stop`. A pause holds the step before it is shown, as for any action.
+pub fn wait_for_go(
+    show: &dyn Fn(),
+    stopped: &dyn Fn() -> bool,
+    pause: &PauseLatch,
+    gate: &StepGate,
+    limit: Duration,
+    poll: Duration,
+) -> Proceed {
+    if !pause.hold(stopped, poll) {
+        return Proceed::Stop;
+    }
+    gate.open();
+    show();
+    let shown = Instant::now();
+    let answer = loop {
+        if let Some(answer) = gate.take() {
+            break answer;
+        }
+        if stopped() || shown.elapsed() >= limit {
+            break Proceed::Stop;
+        }
+        thread::sleep(poll);
+    };
+    gate.close();
+    answer
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Dispatch {
     Running(Instant),
@@ -291,13 +371,16 @@ pub fn show_then_wait(
 }
 
 /// The tray's presenter with the safety controls on: each action waits out a pause, can
-/// be stopped while shown, and is written to the activity log when its step ends.
+/// be stopped while shown, and is written to the activity log when its step ends. In
+/// preview, each action first waits for the user's Go or Skip.
 pub struct GuardedPresenter<'a> {
     pub show: &'a dyn Fn(Preview),
     pub stopped: &'a dyn Fn() -> bool,
     pub controls: &'a TaskControls,
     pub dwell: Duration,
     pub poll: Duration,
+    /// Set for a request in preview: how long each action waits for Go or Skip.
+    pub preview: Option<Duration>,
 }
 
 impl Presenter for GuardedPresenter<'_> {
@@ -309,8 +392,35 @@ impl Presenter for GuardedPresenter<'_> {
         self.controls.pause.is_paused()
     }
 
-    fn about_to_act(&mut self, preview: &Preview) -> bool {
+    fn about_to_act(&mut self, preview: &Preview) -> Proceed {
         self.controls.dispatch.end(Instant::now());
+        if let Some(limit) = self.preview {
+            let asking = Preview {
+                text: format!("{} - Go, Skip or Stop?", preview.text),
+                ..preview.clone()
+            };
+            match wait_for_go(
+                &|| (self.show)(asking.clone()),
+                self.stopped,
+                &self.controls.pause,
+                &self.controls.step,
+                limit,
+                self.poll,
+            ) {
+                Proceed::Act => self.controls.log.record(Entry::preview_go()),
+                Proceed::Skip => return Proceed::Skip,
+                Proceed::Stop => {
+                    if !(self.stopped)() {
+                        self.controls.log.record(Entry::note(&format!(
+                            "no Go or Skip in {} s, stopped",
+                            limit.as_secs()
+                        )));
+                        self.controls.request_stop();
+                    }
+                    return Proceed::Stop;
+                }
+            }
+        }
         let go = show_then_wait(
             &|| (self.show)(preview.clone()),
             self.stopped,
@@ -321,7 +431,7 @@ impl Presenter for GuardedPresenter<'_> {
         if go {
             self.controls.dispatch.begin(Instant::now());
         }
-        go
+        go.into()
     }
 
     fn step_done(&mut self, clause: &str, report: &Report) {
@@ -488,14 +598,15 @@ pub fn bar_origin(work: [i32; 4], size: (i32, i32), margin: i32) -> (i32, i32) {
 mod tests {
     use super::*;
     use crate::shell::{
-        ConfirmationDetail, StepResult, execute_approved_in_window, execute_command_in_window,
+        ConfirmationDetail, Presenter, StepResult, execute_approved_in_window,
+        execute_command_in_window, stopped_at_question,
     };
     use howlpc::{
         actions::{
             FixtureExecutor,
             contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route},
         },
-        core::contract::{SplitScope, StepOutcome},
+        core::contract::{Scope, SplitScope, StepOutcome},
         safety::contract::Impact,
         uia::{
             FixtureUi,
@@ -687,15 +798,16 @@ mod tests {
             controls: &controls,
             dwell: DISPATCH_SETTLE + DWELL,
             poll: POLL,
+            preview: None,
         };
         let preview = Preview {
             text: "Opening Notepad".into(),
             bounds: None,
             approved: false,
         };
-        assert!(presenter.about_to_act(&preview));
+        assert_eq!(presenter.about_to_act(&preview), Proceed::Act);
         assert!(controls.dispatch.covers(Instant::now()));
-        assert!(presenter.about_to_act(&preview));
+        assert_eq!(presenter.about_to_act(&preview), Proceed::Act);
         assert!(
             !outline_ended_dispatching.get(),
             "the next outline closes the last dispatch"
@@ -787,6 +899,7 @@ mod tests {
             controls: &controls,
             dwell: DISPATCH_SETTLE + DWELL,
             poll: POLL,
+            preview: None,
         };
         let result = execute_command_in_window(
             &mut scope,
@@ -1050,6 +1163,7 @@ mod tests {
             controls,
             dwell: DWELL,
             poll: POLL,
+            preview: None,
         };
         let timeout = Duration::from_millis(50);
         let result = match approved {
@@ -1139,6 +1253,7 @@ mod tests {
             approved: false,
             suggested: false,
             dialog: None,
+            menu_opened: false,
         };
         let mut presenter = GuardedPresenter {
             show: &|_| {},
@@ -1146,12 +1261,410 @@ mod tests {
             controls: &controls,
             dwell: DWELL,
             poll: POLL,
+            preview: None,
         };
         presenter.step_done_naming("Click control (other) in \"Order\"", &report, "control");
         let log = std::fs::read_to_string(&path).unwrap();
         assert!(
             log.contains("instruction: Click control (other) in \"Order\" | control: control | action: click | result: done"),
             "{log}"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    // Preview: every action waits for the user's Go or Skip before anything is dispatched.
+
+    type Dispatched = Arc<std::sync::Mutex<Vec<Operation>>>;
+
+    struct Counted {
+        inner: FixtureExecutor,
+        dispatched: Dispatched,
+    }
+
+    impl ActionExecutor for Counted {
+        fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError> {
+            self.dispatched
+                .lock()
+                .unwrap()
+                .push(action.operation.clone());
+            self.inner.execute(action, route)
+        }
+    }
+
+    /// Run `command` in preview on the form. A second thread plays the user: at each step
+    /// that waits for an answer it notes what was dispatched so far, then gives the next
+    /// pick (`true` is Go, `false` Skip); with no pick left it presses Stop.
+    fn run_in_preview(
+        controls: &Arc<TaskControls>,
+        command: &str,
+        approved: Option<&ConfirmationDetail>,
+        picks: Vec<bool>,
+    ) -> (StepResult, Vec<Operation>, Vec<Vec<Operation>>) {
+        let timeout = Duration::from_millis(50);
+        run_in_preview_with(controls, form(), picks, |scope, presenter| match approved {
+            Some(confirmed) => {
+                execute_approved_in_window(scope, presenter, confirmed, None, timeout)
+            }
+            None => execute_command_in_window(
+                scope, presenter, command, false, None, None, None, timeout,
+            ),
+        })
+    }
+
+    /// As [`run_in_preview`], with `run` choosing how the instruction is run.
+    fn run_in_preview_with(
+        controls: &Arc<TaskControls>,
+        snapshot: Snapshot,
+        picks: Vec<bool>,
+        run: impl FnOnce(&mut dyn Scope, &mut dyn Presenter) -> StepResult,
+    ) -> (StepResult, Vec<Operation>, Vec<Vec<Operation>>) {
+        let dispatched = Dispatched::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let user = {
+            let (controls, dispatched, stop) = (controls.clone(), dispatched.clone(), stop.clone());
+            thread::spawn(move || {
+                let mut seen = Vec::new();
+                let mut picks = picks.into_iter();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline && !stop.load(Ordering::SeqCst) {
+                    if controls.step.is_waiting() {
+                        seen.push(dispatched.lock().unwrap().clone());
+                        match picks.next() {
+                            Some(go) => assert!(controls.step.answer(go)),
+                            None => stop.store(true, Ordering::SeqCst),
+                        }
+                    }
+                    thread::sleep(POLL);
+                }
+                seen
+            })
+        };
+        let mut reader = FixtureUi::new(snapshot.clone(), []);
+        let mut events = FixtureUi::new(snapshot.clone(), []);
+        let mut actions = Counted {
+            inner: FixtureExecutor::new(snapshot, events.event_sink()),
+            dispatched: dispatched.clone(),
+        };
+        let mut scope = SplitScope {
+            reader: &mut reader,
+            events: &mut events,
+            actions: &mut actions,
+        };
+        let stopped = || stop.load(Ordering::SeqCst);
+        let mut presenter = GuardedPresenter {
+            show: &|_| {},
+            stopped: &stopped,
+            controls,
+            dwell: DWELL,
+            poll: POLL,
+            preview: Some(Duration::from_secs(5)),
+        };
+        let result = run(&mut scope, &mut presenter);
+        stop.store(true, Ordering::SeqCst);
+        let seen = user.join().unwrap();
+        let dispatched = dispatched.lock().unwrap().clone();
+        (result, dispatched, seen)
+    }
+
+    #[test]
+    fn in_preview_nothing_is_dispatched_until_go() {
+        let (controls, path) = controls("preview-go");
+        let controls = Arc::new(controls);
+        let (result, dispatched, seen) = run_in_preview(
+            &controls,
+            "click save and type report.txt into file name",
+            None,
+            vec![true, true],
+        );
+        assert_eq!(
+            result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+        assert_eq!(
+            seen,
+            vec![vec![], vec![Operation::Invoke]],
+            "each step waited with nothing of it dispatched"
+        );
+        assert_eq!(
+            dispatched,
+            vec![Operation::Invoke, Operation::SetValue("report.txt".into())]
+        );
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            log.matches("action: preview | result: Go by you").count(),
+            2,
+            "{log}"
+        );
+        assert!(
+            log.contains("instruction: click save | control: Save | action: click | result: done")
+        );
+        assert!(!log.contains("report.txt"), "{log}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn skip_in_preview_leaves_the_step_out_and_goes_on_with_the_next() {
+        let (controls, path) = controls("preview-skip");
+        let controls = Arc::new(controls);
+        let (result, dispatched, seen) = run_in_preview(
+            &controls,
+            "click save and type report.txt into file name",
+            None,
+            vec![false, true],
+        );
+        assert_eq!(
+            result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+        assert_eq!(seen, vec![vec![], vec![]]);
+        assert_eq!(dispatched, vec![Operation::SetValue("report.txt".into())]);
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            log.contains("instruction: click save | control: Save | action: click | result: skipped by you in preview, nothing was run"),
+            "{log}"
+        );
+        assert!(
+            log.contains("type [typed text hidden] into file name"),
+            "{log}"
+        );
+        assert!(!log.contains("report.txt"), "{log}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_skipped_clause_is_not_offered_again_or_handed_to_the_planner() {
+        let (controls, _) = controls("preview-skip-retry");
+        let controls = Arc::new(controls);
+        let command = "click save and click export";
+        let (result, dispatched, seen) =
+            run_in_preview_with(&controls, form(), vec![false, false], |scope, presenter| {
+                crate::planner::run_in_grammar(
+                    scope,
+                    presenter,
+                    command,
+                    false,
+                    None,
+                    Duration::from_millis(50),
+                    &mut || {},
+                )
+            });
+        assert_eq!(seen, vec![Vec::<Operation>::new()], "Save was offered once");
+        assert!(dispatched.is_empty(), "{dispatched:?}");
+        assert!(
+            !crate::planner::takes_over(command, &result, None, false),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn a_skip_after_go_says_the_earlier_step_ran() {
+        let (controls, _) = controls("preview-go-skip");
+        let controls = Arc::new(controls);
+        let (result, dispatched, _) = run_in_preview(
+            &controls,
+            "click save and type report.txt into file name",
+            None,
+            vec![true, false],
+        );
+        assert_eq!(dispatched, vec![Operation::Invoke]);
+        assert_eq!(result.outcome, StepOutcome::Skipped);
+        assert!(result.executed_any);
+        assert_eq!(result.message, "Skipped \"File name\". 1 earlier step ran.");
+    }
+
+    #[test]
+    fn a_skip_counts_only_the_earlier_steps_that_ran() {
+        let (controls, _) = controls("preview-mixed");
+        let controls = Arc::new(controls);
+        let (result, dispatched, _) = run_in_preview(
+            &controls,
+            "click save and click save and type report.txt into file name",
+            None,
+            vec![false, true, false],
+        );
+        assert_eq!(dispatched, vec![Operation::Invoke]);
+        assert_eq!(result.outcome, StepOutcome::Skipped);
+        assert!(result.executed_any);
+        assert_eq!(result.message, "Skipped \"File name\". 1 earlier step ran.");
+    }
+
+    #[test]
+    fn a_skip_after_a_safety_question_still_counts_the_step_that_ran_before_it() {
+        let (controls, _) = controls("preview-approved-progress");
+        let controls = Arc::new(controls);
+        let (asked, dispatched, _) = run_in_preview(
+            &controls,
+            "click save and click delete draft",
+            None,
+            vec![true],
+        );
+        assert_eq!(dispatched, vec![Operation::Invoke]);
+        assert_eq!(
+            asked.outcome,
+            StepOutcome::NeedsConfirmation(Impact::Delete)
+        );
+        let detail = asked.confirmation.expect("asks before deleting");
+        let (result, dispatched, _) = run_in_preview(&controls, "", Some(&detail), vec![false]);
+        assert!(dispatched.is_empty(), "{dispatched:?}");
+        assert_eq!(result.outcome, StepOutcome::Skipped);
+        assert!(result.executed_any);
+        assert_eq!(
+            result.message,
+            "Skipped \"Delete draft\". 1 earlier step ran."
+        );
+    }
+
+    #[test]
+    fn a_skip_after_a_clarifying_question_still_counts_the_step_that_ran_before_it() {
+        let (controls, _) = controls("preview-clarified-progress");
+        let controls = Arc::new(controls);
+        let mut window = form();
+        for (id, name) in [(4, "Search docs"), (5, "Search web")] {
+            window.elements.push(Element {
+                reference: ElementRef { snapshot: 1, id },
+                role: Role::Button,
+                name: name.into(),
+            });
+        }
+        let timeout = Duration::from_millis(50);
+        let (asked, dispatched, _) =
+            run_in_preview_with(&controls, window.clone(), vec![true], |scope, presenter| {
+                execute_command_in_window(
+                    scope,
+                    presenter,
+                    "click save and click search",
+                    false,
+                    None,
+                    None,
+                    None,
+                    timeout,
+                )
+            });
+        assert_eq!(dispatched, vec![Operation::Invoke]);
+        assert_eq!(asked.outcome, StepOutcome::Ambiguous, "{asked:?}");
+        let pending = asked.clarification.expect("asks which search");
+        let (result, dispatched, _) =
+            run_in_preview_with(&controls, window, vec![false], |scope, presenter| {
+                execute_command_in_window(
+                    scope,
+                    presenter,
+                    "web",
+                    true,
+                    Some(&pending),
+                    None,
+                    None,
+                    timeout,
+                )
+            });
+        assert!(dispatched.is_empty(), "{dispatched:?}");
+        assert_eq!(result.outcome, StepOutcome::Skipped, "{result:?}");
+        assert!(result.executed_any);
+        assert_eq!(
+            result.message,
+            "Skipped \"Search web\". 1 earlier step ran."
+        );
+    }
+
+    #[test]
+    fn a_skip_of_every_step_says_nothing_was_run() {
+        let (controls, _) = controls("preview-skip-all");
+        let controls = Arc::new(controls);
+        let (result, dispatched, _) = run_in_preview(
+            &controls,
+            "click save and type report.txt into file name",
+            None,
+            vec![false, false],
+        );
+        assert!(dispatched.is_empty());
+        assert!(!result.executed_any);
+        assert_eq!(result.message, "Skipped \"File name\". Nothing was run.");
+    }
+
+    #[test]
+    fn skipping_an_approved_step_does_not_count_it_as_run() {
+        let (controls, _) = controls("preview-approved-skip");
+        let controls = Arc::new(controls);
+        let (asked, _, _) = run_in_preview(
+            &controls,
+            "click delete draft and click delete draft",
+            None,
+            vec![],
+        );
+        let detail = asked.confirmation.expect("asks before deleting");
+        let (result, dispatched, _) = run_in_preview(&controls, "", Some(&detail), vec![false]);
+        assert!(dispatched.is_empty(), "{dispatched:?}");
+        assert_eq!(
+            result.outcome,
+            StepOutcome::NeedsConfirmation(Impact::Delete)
+        );
+        assert!(!result.executed_any);
+        assert_eq!(
+            stopped_at_question("Delete draft", result.executed_any),
+            "Stopped. Nothing was run."
+        );
+    }
+
+    #[test]
+    fn stop_in_preview_runs_nothing() {
+        let (controls, path) = controls("preview-stop");
+        let controls = Arc::new(controls);
+        let (result, dispatched, seen) = run_in_preview(
+            &controls,
+            "click save and type report.txt into file name",
+            None,
+            vec![],
+        );
+        assert_eq!(result.outcome, StepOutcome::Stopped);
+        assert_eq!(seen, vec![Vec::<Operation>::new()]);
+        assert!(dispatched.is_empty(), "{dispatched:?}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_risky_step_in_preview_still_asks_first_and_runs_only_after_go() {
+        let (controls, path) = controls("preview-risky");
+        let controls = Arc::new(controls);
+        let (asked, dispatched, seen) =
+            run_in_preview(&controls, "click delete draft", None, vec![]);
+        assert_eq!(
+            asked.outcome,
+            StepOutcome::NeedsConfirmation(Impact::Delete),
+            "the safety question comes as before"
+        );
+        assert!(seen.is_empty() && dispatched.is_empty());
+        let detail = asked.confirmation.expect("asks before deleting");
+        let (approved, dispatched, seen) = run_in_preview(&controls, "", Some(&detail), vec![true]);
+        assert_eq!(
+            approved.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+        assert_eq!(
+            seen,
+            vec![Vec::<Operation>::new()],
+            "the approved step waited for Go"
+        );
+        assert_eq!(dispatched, vec![Operation::Invoke]);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_step_shown_in_preview_with_no_answer_stops_the_request() {
+        let (controls, path) = controls("preview-silence");
+        let gate = StepGate::default();
+        let shown = AtomicBool::new(false);
+        let answer = wait_for_go(
+            &|| shown.store(true, Ordering::SeqCst),
+            &|| false,
+            &controls.pause,
+            &gate,
+            DWELL,
+            POLL,
+        );
+        assert_eq!(answer, Proceed::Stop);
+        assert!(shown.load(Ordering::SeqCst));
+        assert!(
+            !gate.answer(true),
+            "a Go after the step stopped answers nothing"
         );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }

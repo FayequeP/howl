@@ -1,5 +1,6 @@
 use crate::{
     activity_log::{ActivityLog, Answer, Entry},
+    guide::Tour,
     instance::Instance,
     jobs::JobEnd,
     live::{self, TargetWindow},
@@ -24,7 +25,7 @@ use howlpc::{
     core::contract::{SplitScope, StepOutcome},
     overlay::{
         WindowsOverlay,
-        contract::{Overlay, TargetRect, WolfState},
+        contract::{GuideStep, Overlay, TargetRect, WolfState},
     },
     uia::{
         FixtureUi,
@@ -116,7 +117,8 @@ const RUN: usize = 110;
 const STOP: usize = 111;
 const ACTIVITY_LOG: usize = 112;
 const CLEAR_LOG: usize = 113;
-const RUN_BACKGROUND: usize = 114;
+const PREVIEW_FIRST: usize = 114;
+const RUN_BACKGROUND: usize = 115;
 const WIZ_PRIMARY: usize = 201;
 const WIZ_SECONDARY: usize = 202;
 const WIZ_SETTINGS: usize = 203;
@@ -273,6 +275,8 @@ struct App {
     voice_status: Status,
     voice_hint_detail: Option<String>,
     hint_target: Option<TargetRect>,
+    /// A guide answer's steps, annotated around `hint_target`.
+    hint_tour: Option<Tour>,
     /// The wolf for a request that stopped for input: how it ended, or Asking while
     /// the confirmation box is open.
     ended_wolf: WolfState,
@@ -302,6 +306,11 @@ struct App {
     wolf: Option<WolfState>,
     /// The saved task names in the tray menu that is open.
     menu_tasks: Vec<String>,
+    /// "Preview first" in the tray menu: every request runs in preview, each step
+    /// waiting for Go, Skip or Stop.
+    preview_first: bool,
+    /// The last request ran in preview, so its approval or answer runs in preview too.
+    last_preview: bool,
     _fonts: Fonts,
 }
 
@@ -576,6 +585,7 @@ impl App {
                 voice_status: Status::default(),
                 voice_hint_detail: None,
                 hint_target: None,
+                hint_tour: None,
                 ended_wolf: WolfState::Idle,
                 hide_hint_at: None,
                 target: None,
@@ -592,6 +602,8 @@ impl App {
                 controls,
                 wolf: None,
                 menu_tasks: Vec::new(),
+                preview_first: false,
+                last_preview: false,
                 _fonts: fonts,
                 first_run_marker,
                 voice_root,
@@ -736,6 +748,8 @@ impl App {
             .as_ref()
             .and_then(|target| self.pending_for(target.hwnd));
         let answer = planner_answer(self.task_question.take(), target.as_ref());
+        let follows_up = pending.is_some() || answer || matches!(job, Job::Approved(_));
+        let preview = self.preview_first || (self.last_preview && follows_up);
         let timer = unsafe { SetTimer(Some(self.command), VOICE_TIMER, 15, None) } != 0;
         timer
             && self.voice.as_ref().is_some_and(|worker| {
@@ -744,6 +758,7 @@ impl App {
                     target,
                     pending,
                     answer,
+                    preview,
                     job,
                 })
             })
@@ -764,6 +779,7 @@ impl App {
         self.hide_hint_at = None;
         self.voice_hint_detail = None;
         self.hint_target = None;
+        self.hint_tour = None;
     }
 
     fn start_voice(&mut self, hold_mode: HoldMode) {
@@ -885,6 +901,7 @@ impl App {
                 if self.voice_status.update(Event::Dismissed) {
                     self.voice_hint_detail = None;
                     self.hint_target = None;
+                    self.hint_tour = None;
                     self.render_voice_status();
                 }
             }
@@ -932,10 +949,12 @@ impl App {
                 }
                 UpdateKind::Preview(preview) => {
                     if self.voice_status == Status::Working {
-                        self.wolf = None;
+                        // A step shown in preview waits for the user's answer.
+                        self.wolf = self.controls.step.is_waiting().then_some(WolfState::Asking);
                         unsafe { set_text(self.result, &preview.text) };
                         self.voice_hint_detail = Some(preview.text);
                         self.hint_target = preview.bounds.map(target_rect);
+                        self.hint_tour = None;
                         self.render_voice_status();
                     }
                 }
@@ -946,6 +965,7 @@ impl App {
                         }
                         self.voice_hint_detail = Some(text);
                         self.hint_target = None;
+                        self.hint_tour = None;
                         self.wolf = Some(wolf);
                         self.render_voice_status();
                     }
@@ -974,12 +994,14 @@ impl App {
         if !self.voice_status.update(Event::Finished(finished.outcome)) {
             return;
         }
+        self.last_preview = finished.preview;
         self.ended_wolf = finished
             .wolf
             .unwrap_or_else(|| wolf::finished(finished.outcome));
         self.wolf = None;
         unsafe { set_text(self.result, &finished.detail) };
         self.hint_target = finished.bounds.map(target_rect);
+        self.hint_tour = finished.tour;
         self.task_question = finished
             .question
             .then(|| {
@@ -1024,6 +1046,7 @@ impl App {
                 unsafe { set_text(self.result, &canceled) };
                 self.voice_hint_detail = Some(canceled);
                 self.hint_target = None;
+                self.hint_tour = None;
                 self.ended_wolf = if answer == Answer::Stopped {
                     WolfState::Stopped
                 } else {
@@ -1176,6 +1199,7 @@ impl App {
                 unsafe { set_text(self.result, detail) };
                 self.voice_hint_detail = Some(detail.into());
                 self.hint_target = None;
+                self.hint_tour = None;
                 self.render_voice_status();
                 self.schedule_hide(3);
             }
@@ -1240,6 +1264,7 @@ impl App {
             question.task
         ));
         self.hint_target = None;
+        self.hint_tour = None;
         self.render_voice_status();
         let stop = self.controls.stop_check(self.active_request);
         let answer = unsafe {
@@ -1331,6 +1356,7 @@ impl App {
             unsafe { set_text(self.result, detail) };
             self.voice_hint_detail = Some(detail.into());
             self.hint_target = None;
+            self.hint_tour = None;
             self.render_voice_status();
             self.schedule_hide(6);
         }
@@ -1357,7 +1383,20 @@ impl App {
                     let shown = self.wolf.unwrap_or_else(|| {
                         wolf::shown(self.voice_status, target.is_some(), self.ended_wolf)
                     });
-                    overlay.show_wolf(shown, hint, target);
+                    match &self.hint_tour {
+                        Some(tour) => {
+                            let steps: Vec<GuideStep> = tour
+                                .steps
+                                .iter()
+                                .map(|step| GuideStep {
+                                    target: step.bounds.map(target_rect),
+                                    note: &step.note,
+                                })
+                                .collect();
+                            overlay.show_guide(shown, hint, &steps, tour.current);
+                        }
+                        None => overlay.show_wolf(shown, hint, target),
+                    }
                 }
                 None => overlay.hide(),
             }
@@ -1436,6 +1475,12 @@ impl App {
                 AppendMenuW(menu, MF_STRING, TALK, w!("Push to talk"))?;
                 AppendMenuW(menu, MF_STRING, SETUP, w!("Setup guide && voice..."))?;
                 AppendMenuW(menu, MF_STRING, SETTINGS, w!("Models..."))?;
+                let preview_state = if self.preview_first {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING
+                };
+                AppendMenuW(menu, preview_state, PREVIEW_FIRST, w!("Preview first"))?;
                 AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
                 let stop_state = if self.voice_status.is_active() || self.controls.jobs.busy() {
                     MF_STRING
@@ -1485,6 +1530,7 @@ impl App {
                 RUN_BACKGROUND => self.submit_typed(true),
                 STOP => self.stop_command(),
                 ACTIVITY_LOG => self.open_activity_log(),
+                PREVIEW_FIRST => self.preview_first = !self.preview_first,
                 CLEAR_LOG => self.clear_activity_log(),
                 OPEN => self.open_command(),
                 SETTINGS => self.open_settings(),
@@ -2499,6 +2545,7 @@ mod tests {
             title: "Clean up".into(),
         };
         let question = PendingClarification {
+            earlier: Default::default(),
             original_command: "click Delete".into(),
             spoken: false,
             remaining: String::new(),
