@@ -542,9 +542,13 @@ pub fn fixed_reason(reason: &str) -> bool {
         PASSWORD_REFUSAL,
     ]
     .contains(&reason)
-        || [ActionError::StaleTarget, ActionError::Unavailable]
-            .into_iter()
-            .any(|error| action_failed(error) == reason)
+        || [
+            ActionError::StaleTarget,
+            ActionError::Unavailable,
+            ActionError::Interrupted,
+        ]
+        .into_iter()
+        .any(|error| action_failed(error) == reason)
         || [
             DesktopError::EmptyQuery,
             DesktopError::NoMatch,
@@ -559,6 +563,7 @@ pub fn fixed_reason(reason: &str) -> bool {
             DesktopError::FocusRefused,
             DesktopError::FocusLost,
             DesktopError::InputRejected,
+            DesktopError::InputBlocked,
             DesktopError::Unavailable,
         ]
         .iter()

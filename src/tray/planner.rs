@@ -684,7 +684,6 @@ impl State<'_, '_> {
                 };
                 // The gesture runner checks each end as a click, asks once as a move
                 // when neither end asks, and refuses a drop onto a password field.
-                self.typed.note(None);
                 Resolved::Gesture(Gesture::Drag { from: target, to })
             }
             (_, None) => return Execution::Failed("not a control action".into()),
@@ -758,9 +757,9 @@ impl State<'_, '_> {
         if let Some(halt) = operator.halt {
             self.halt = Some(halt);
         }
-        if !activity_log::may_have_sent(&report.outcome) {
-            self.typed = before;
-        }
+        self.typed = before;
+        self.typed
+            .note_outcome(&report.outcome, loop_operation(&action.op).as_ref());
         self.outcome(report)
     }
 
@@ -1489,6 +1488,9 @@ mod tests {
         focus: Option<Rc<Cell<bool>>>,
         /// Typing delivers its text, then fails, as a partly accepted SendInput does.
         typing_fails_after_delivery: bool,
+        /// Acting on the control with this name fails before anything is sent, as on a
+        /// disabled button.
+        refuses: Option<&'static str>,
     }
 
     impl Window {
@@ -1512,6 +1514,7 @@ mod tests {
                 texts: Vec::new(),
                 focus: None,
                 typing_fails_after_delivery: false,
+                refuses: None,
             }
         }
 
@@ -1599,11 +1602,14 @@ mod tests {
                 }
                 other => (format!("{other:?}"), ChangeKind::StateChanged),
             };
+            if self.refuses == Some(name.as_str()) {
+                return Err(ActionError::Unavailable);
+            }
             self.log.borrow_mut().push(format!("{verb} {name}"));
             if self.typing_fails_after_delivery
                 && matches!(action.operation, Operation::SetValue(_))
             {
-                return Err(ActionError::Unavailable);
+                return Err(ActionError::Interrupted);
             }
             if std::mem::take(&mut self.remove_first_after_action) {
                 self.controls.remove(0);
@@ -2664,10 +2670,17 @@ mod tests {
     /// label that repeats the text is logged without it.
     #[test]
     fn typing_that_failed_after_its_text_was_sent_is_remembered_as_typed() {
+        // Windows may have taken all of the text or only the start of it.
+        for label in ["Submit 4417", "Submit 441"] {
+            typing_fails_after_delivery_then_click(label);
+        }
+    }
+
+    fn typing_fails_after_delivery_then_click(label: &'static str) {
         let mut rig = Rig::new();
         rig.desk.windows[0] = Window::new(
             "Documents - File Explorer",
-            &[(Role::Edit, "Code"), (Role::Button, "Submit 4417")],
+            &[(Role::Edit, "Code"), (Role::Button, label)],
             &rig.log,
         );
         rig.desk.windows[0].typing_fails_after_delivery = true;
@@ -2690,10 +2703,63 @@ mod tests {
         );
         assert_eq!(
             rig.actions(),
-            ["type \"4417\" into Code", "click Submit 4417"]
+            [
+                "type \"4417\" into Code".to_owned(),
+                format!("click {label}")
+            ]
         );
         for line in rig.log_lines() {
-            assert!(!line.contains("4417"), "{line}");
+            assert!(!line.contains("441"), "{line}");
+        }
+    }
+
+    /// A step that failed before anything was sent typed nothing and ends no run of
+    /// typed keys.
+    #[test]
+    fn a_step_that_failed_before_sending_does_not_split_the_typed_keys_around_it() {
+        let mut rig = Rig::new();
+        let controls = &[
+            (Role::Edit, "Code"),
+            (Role::Button, "Refresh"),
+            (Role::Button, "Submit 417"),
+        ];
+        rig.desk.windows[0] = Window::new("Documents - File Explorer", controls, &rig.log);
+        rig.desk.windows[0].refuses = Some("Refresh");
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"4"}"#,
+                r#"{"act":1,"step":1,"do":"press","keys":"4"}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"Refreshed"}"#,
+                r#"{"act":2,"step":1,"do":"click","control":2}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"1"}"#,
+                r#"{"act":3,"step":1,"do":"press","keys":"1"}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"7"}"#,
+                r#"{"act":4,"step":1,"do":"press","keys":"7"}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"Submitted"}"#,
+                r#"{"act":5,"step":1,"do":"click","control":3}"#,
+            ],
+            &[r#"{"done":"Done."}"#],
+        ]);
+        rig.run(
+            &mut task("enter the code and submit"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        assert_eq!(
+            rig.actions(),
+            ["press 4", "press 1", "press 7", "click Submit 417"]
+        );
+        for line in rig.log_lines() {
+            assert!(!line.contains("417"), "{line}");
         }
     }
 

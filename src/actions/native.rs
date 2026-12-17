@@ -543,10 +543,7 @@ impl ForegroundLease {
                     .is_ok();
         }
         session.stop_watching_input();
-        if sent as usize != inputs.len() {
-            return Err(ActionError::Unavailable);
-        }
-        Ok(())
+        ActionError::from_sent(sent as usize, inputs.len())
     }
 }
 

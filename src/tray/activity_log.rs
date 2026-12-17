@@ -305,9 +305,7 @@ impl Entry {
                     instruction: step(*index),
                     ..Self::step_after("", report, typed)
                 };
-                if may_have_sent(&report.outcome) {
-                    typed.note(report.operation.as_ref());
-                }
+                typed.note_outcome(&report.outcome, report.operation.as_ref());
                 entry
             }
             ReplayEvent::Desktop {
@@ -481,6 +479,23 @@ impl Typed {
         }
     }
 
+    /// Remember the text `operation` may have typed in a step that ended with `outcome`:
+    /// all of it when the step ran, and every start of it when Windows took only part of
+    /// it. A step that sent nothing is not remembered, so it ends no run of keys.
+    pub fn note_outcome(&mut self, outcome: &StepOutcome, operation: Option<&Operation>) {
+        match outcome {
+            StepOutcome::Completed(_) => self.note(operation),
+            StepOutcome::ActionFailed(ActionError::Interrupted) => {
+                self.keys = false;
+                let value = known(operation.and_then(typed_text).unwrap_or_default().trim());
+                for end in 1..=value.len() {
+                    self.values.push(value[..end].to_vec());
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Remember the character `keys` type, if they type one, as part of a run.
     pub fn note_key(&mut self, keys: &str) {
         match keys.parse().ok().as_ref().and_then(typed_char) {
@@ -568,16 +583,6 @@ pub fn typed_char(chord: &Chord) -> Option<Glyph> {
 pub fn types_a_character(keys: &str) -> bool {
     keys.parse::<Chord>()
         .is_ok_and(|chord| typed_char(&chord).is_some())
-}
-
-/// Whether a step that ended with `outcome` may have sent its input, and so typed. A
-/// step that failed once sending began may have been delivered; one skipped or stopped
-/// in preview, never approved, refused, or failed on a stale control sent nothing.
-pub fn may_have_sent(outcome: &StepOutcome) -> bool {
-    matches!(
-        outcome,
-        StepOutcome::Completed(_) | StepOutcome::ActionFailed(ActionError::Unavailable)
-    )
 }
 
 fn typed_text(operation: &Operation) -> Option<&str> {

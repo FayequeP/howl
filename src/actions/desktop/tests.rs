@@ -747,3 +747,12 @@ fn a_failed_scan_is_no_evidence_of_a_window_appearing_or_closing() {
         "closure of one window is read from the window itself, not the scan"
     );
 }
+
+#[test]
+fn keys_windows_took_none_of_sent_nothing_and_some_of_may_have_arrived() {
+    assert_eq!(DesktopError::from_sent(4, 4), Ok(()));
+    let none = DesktopError::from_sent(0, 4).unwrap_err();
+    assert!(none.sent_nothing(), "{none:?}");
+    let some = DesktopError::from_sent(3, 4).unwrap_err();
+    assert!(!some.sent_nothing(), "{some:?}");
+}

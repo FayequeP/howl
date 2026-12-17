@@ -316,7 +316,7 @@ impl From<ActionError> for GestureError {
     fn from(error: ActionError) -> Self {
         match error {
             ActionError::StaleTarget => Self::StaleTarget,
-            ActionError::Unavailable => Self::Unavailable,
+            ActionError::Unavailable | ActionError::Interrupted => Self::Unavailable,
         }
     }
 }

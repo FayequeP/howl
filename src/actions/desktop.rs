@@ -886,6 +886,8 @@ pub enum DesktopError {
     FocusLost,
     /// Windows accepted only part of the input; any held modifiers were released.
     InputRejected,
+    /// Windows accepted none of the input. Nothing was sent.
+    InputBlocked,
     /// The chord would type or paste into the focused control, which is a password field
     /// or could not be shown not to be one. Nothing was sent.
     PasswordField(PasswordRefused),
@@ -893,13 +895,22 @@ pub enum DesktopError {
 }
 
 impl DesktopError {
+    /// How sending `total` input events ended when Windows accepted `accepted` of them.
+    pub fn from_sent(accepted: usize, total: usize) -> Result<(), DesktopError> {
+        match accepted {
+            _ if accepted == total => Ok(()),
+            0 => Err(DesktopError::InputBlocked),
+            _ => Err(DesktopError::InputRejected),
+        }
+    }
+
     /// Whether the action was refused before any input reached Windows or any program
     /// was started. When it failed later, such as with input Windows took only part of,
     /// some of it may have arrived.
     pub fn sent_nothing(&self) -> bool {
         !matches!(
             self,
-            DesktopError::InputRejected | DesktopError::LaunchFailed(_) | DesktopError::Unavailable
+            DesktopError::InputRejected | DesktopError::LaunchFailed(_)
         )
     }
 }

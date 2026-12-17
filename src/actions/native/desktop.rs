@@ -327,18 +327,15 @@ fn send_keys(mut lease: ForegroundLease, inputs: &[INPUT]) -> Result<(), Desktop
     }
     lease.check().map_err(|_| DesktopError::FocusLost)?;
     let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) } as usize;
-    if sent < inputs.len() {
-        if sent > 0 {
-            let releases = inputs[sent..]
-                .iter()
-                .filter(|input| unsafe { input.Anonymous.ki.dwFlags }.contains(KEYEVENTF_KEYUP))
-                .copied()
-                .collect::<Vec<_>>();
-            unsafe { SendInput(&releases, size_of::<INPUT>() as i32) };
-        }
-        return Err(DesktopError::InputRejected);
+    if sent > 0 && sent < inputs.len() {
+        let releases = inputs[sent..]
+            .iter()
+            .filter(|input| unsafe { input.Anonymous.ki.dwFlags }.contains(KEYEVENTF_KEYUP))
+            .copied()
+            .collect::<Vec<_>>();
+        unsafe { SendInput(&releases, size_of::<INPUT>() as i32) };
     }
-    Ok(())
+    DesktopError::from_sent(sent, inputs.len())
 }
 
 fn registered_app(file: &str) -> Option<PathBuf> {
