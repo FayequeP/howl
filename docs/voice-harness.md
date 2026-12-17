@@ -24,7 +24,8 @@ still play into the cable while it is the default. Do not switch sound
 devices or lock/disconnect the desktop during the test.
 
 The command writes `target/voice-harness.json` (override with
-`-ReportPath`). First-run downloads are cached below `target/voice-assets/`
+`-ReportPath`) and the speed report `target/voice-speed.csv` (override
+with `-SpeedPath`). First-run downloads are cached below `target/voice-assets/`
 and verified against SHA-256 pins. Rust builds with two jobs; one Vosk small
 English model is loaded, one utterance at a time. The report includes the
 peak working set of the Rust test process, not total system or build memory.
@@ -64,6 +65,17 @@ accent benchmark.
   sample. The playback-end metrics include the 180 ms post-playback
   capture window and polling; don't compare them directly with the spoken
   release gates' speech-end timing.
+- **Speed:** for each clip, the time from when speech started to the end
+  of speech, to the first action Howl dispatched and to the task finishing
+  or failing, plus how long after listening began speech started. The run
+  prints these as a table with the median of each column and writes them
+  to `voice-speed.csv`, one row per clip id with its outcome (`done` or
+  `failed`). The file holds no audio and no transcript text. All times come
+  from one monotonic clock. Speech start and end are when the Windows
+  playback call starts and returns, not the first and last voiced samples,
+  so a clip's leading silence counts as speech. A clip that dispatched no
+  action has no first-action time, and that column's median covers only
+  the clips that did. Measuring changes nothing the harness does.
 - **Task success:** report the intended-action match and engine outcome,
   per case and aggregated. Only the clean “Click Save” control gates the
   live test; the other samples characterize accuracy rather than set
@@ -78,6 +90,8 @@ Two jobs run on GitHub's hosted Windows runner:
   `available` or `unavailable` with the reason to the job summary. A green
   probe only means the probe ran; it recognizes no speech.
 - `windows-voice` runs `run.ps1` only when the probe reported `available`.
+  It uploads the full report as `windows-voice-report` and the speed
+  report as `windows-voice-speed`.
   Neither script has a skip mode: the run captures audio or fails. When the
   probe reports `unavailable`, GitHub shows `windows-voice` as **skipped**. A
   skipped job is not a pass and provides no voice evidence.
@@ -88,7 +102,9 @@ microphone access in the registry. It is meant for throwaway CI machines;
 hosted runner refuses capture with "Access is denied", because the per-user
 consent value is unset there.
 
-The normal workspace tests always cover scoring without audio hardware.
+The normal workspace tests always cover scoring and the speed report without
+audio hardware: a scripted push-to-talk with a fake clock checks every
+reported time exactly.
 
 ## Sources and verification
 
