@@ -6,9 +6,9 @@ use howlpc::{
         contract::{Action, ActionExecutor, Operation, Route},
         desktop::{
             AppSpec, Attribution, Chord, DesktopAction, DesktopError, DesktopExecutor,
-            DesktopReport, OpenReport, PressReport, SwitchReport, TitleMatch, WaitCondition,
-            WaitReport, WindowChange, WindowInfo, WindowQuery, WindowRef, WindowSelector,
-            process_stem,
+            DesktopReport, OpenReport, PressReport, ShellWindow, SwitchReport, TitleMatch,
+            WaitCondition, WaitReport, WindowChange, WindowInfo, WindowQuery, WindowRef,
+            WindowSelector, process_stem,
         },
         gesture::{
             Click, Effect, Gesture, GestureError, GestureOperator, GestureReport, GestureStop,
@@ -1239,16 +1239,21 @@ fn open_finds_an_app_by_its_start_menu_name_and_launches_it_from_there() {
         .find(|app| app.name == "Notepad")
         .expect("the Start menu lists Notepad");
     let opening = desktop.opening("notepad").expect("Notepad resolves");
-    let Opening::Launch(app @ AppSpec::Shell { .. }) = opening else {
+    let Opening::Launch {
+        app: app @ AppSpec::Shell { .. },
+        runs,
+    } = opening
+    else {
         panic!("Notepad opens from the Start menu, not App Paths or PATH: {opening:?}");
     };
     assert_eq!(
         app,
         AppSpec::Shell {
             target: format!(r"shell:AppsFolder\{}", notepad.id),
-            title: "Notepad".into(),
+            window: ShellWindow::Program("notepad".into()),
         }
     );
+    assert_eq!(runs, notepad.runs(), "what the entry starts is judged");
     let Ok(DesktopReport::Opened(report)) = run(
         &mut desktop,
         DesktopAction::Open {
@@ -1305,7 +1310,11 @@ fn open_and_switch_bring_a_running_app_forward_without_starting_another() {
 fn open_downloads_shows_the_downloads_folder() {
     let mut desktop = NativeDesktop::new();
     let opening = desktop.opening("Downloads").expect("Downloads resolves");
-    let Opening::Launch(app @ AppSpec::Shell { .. }) = opening else {
+    let Opening::Launch {
+        app: app @ AppSpec::Shell { .. },
+        ..
+    } = opening
+    else {
         panic!("Downloads opens through the shell: {opening:?}");
     };
     let Ok(DesktopReport::Opened(report)) = run(

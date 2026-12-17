@@ -3,11 +3,11 @@
 //! Start menu's app list (the shell's AppsFolder, which holds Start menu shortcuts and
 //! Store apps), then through App Paths and the system and `PATH` folders. Known
 //! folders, existing drive paths, `https:` links and `mailto:` drafts open through the
-//! shell. A name that several windows or apps share is refused, so nothing opens on a
-//! guess. The rules are platform-neutral; [`crate::actions::NativeDesktop::places`]
-//! reads the PC on Windows.
+//! shell. A name that several windows or apps share is not opened on a guess: the
+//! caller gets the choices to ask about. The rules are platform-neutral;
+//! [`crate::actions::NativeDesktop::opening`] reads the PC on Windows.
 
-use super::desktop::{AppSpec, DesktopError, WindowInfo, process_stem};
+use super::desktop::{AppSpec, DesktopError, ShellWindow, WindowInfo, process_stem};
 use std::path::PathBuf;
 
 /// The longest text an open or switch target may be.
@@ -20,6 +20,46 @@ pub struct InstalledApp {
     pub name: String,
     /// The shell's parsing name: an app user model id or a known-folder path.
     pub id: String,
+    /// What the entry's shortcut starts, when it is a shortcut to a file.
+    pub target: Option<String>,
+}
+
+impl InstalledApp {
+    /// What the entry starts: its shortcut's target, or else its parsing name.
+    pub fn runs(&self) -> &str {
+        self.target.as_deref().unwrap_or(&self.id)
+    }
+
+    /// How the window it opens is told apart: by the program it starts when that is
+    /// known, else by its app user model id.
+    fn window(&self) -> ShellWindow {
+        match file_name(self.runs()) {
+            file if file.to_lowercase().ends_with(".exe") => {
+                ShellWindow::Program(process_stem(file))
+            }
+            _ => ShellWindow::App(self.id.clone()),
+        }
+    }
+
+    /// The entry named for a choice: its name and what it starts.
+    fn label(&self) -> String {
+        format!("{} ({})", self.name, file_name(self.runs()))
+    }
+
+    fn opening(&self) -> Opening {
+        Opening::Launch {
+            app: AppSpec::Shell {
+                target: format!("shell:AppsFolder\\{}", self.id),
+                window: self.window(),
+            },
+            runs: self.runs().to_owned(),
+        }
+    }
+}
+
+/// The last part of a path, or the whole text when it has none.
+fn file_name(path: &str) -> &str {
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,7 +153,9 @@ pub fn target(text: &str) -> Target<'_> {
 pub enum Opening {
     /// The app is already open in this window: bring it forward instead of launching.
     Switch(WindowInfo),
-    Launch(AppSpec),
+    /// Launch `app`. `runs` is the program, file or link it starts, as far as it is
+    /// known, so an approval can be judged by what really runs.
+    Launch { app: AppSpec, runs: String },
 }
 
 /// What the PC offers to open, read only as far as a target needs.
@@ -127,6 +169,8 @@ pub trait Places {
     fn exists(&self, path: &str) -> bool;
     /// A program found through App Paths or the system and `PATH` folders.
     fn program(&self, name: &str) -> Result<PathBuf, DesktopError>;
+    /// A window's app user model id, when it has one.
+    fn app_id(&self, window: &WindowInfo) -> Option<String>;
 }
 
 /// Lower case with single spaces and without a leading "Microsoft", so `Edge` names
@@ -139,74 +183,162 @@ fn key(text: &str) -> String {
         .map_or(lower.clone(), str::to_owned)
 }
 
-/// Whether `window` is the app `name` names: its whole title, the app name its title
-/// ends with (`Budget.xlsx - Excel`), or its program (`spotify`).
-fn names_window(name: &str, window: &WindowInfo) -> bool {
-    let wanted = key(name);
+/// The longest window title a list shows before it is cut.
+pub const LISTED_CHARS: usize = 60;
+
+/// A window title as a list for the planner shows it: on one line, with `'` for `"`,
+/// and cut after [`LISTED_CHARS`] characters with `…`. [`running`] matches this form.
+pub fn listed(title: &str) -> String {
+    let flat: String = title
+        .chars()
+        .map(|c| match c {
+            '"' => '\'',
+            c if c.is_control() || c == '|' => ' ',
+            c => c,
+        })
+        .collect();
+    let flat = flat.trim();
+    match flat.char_indices().nth(LISTED_CHARS) {
+        Some((end, _)) => format!("{}…", &flat[..end]),
+        None => flat.to_owned(),
+    }
+}
+
+/// The app name a title ends with (`Budget.xlsx - Excel`), without a decoration such
+/// as ` (Unlicensed Product)` or ` [Compatibility Mode]`.
+fn app_suffix(title: &str) -> &str {
     let suffix = [" - ", " — ", " – "]
         .iter()
-        .filter_map(|separator| window.title.rsplit_once(separator))
+        .filter_map(|separator| title.rsplit_once(separator))
         .map(|(_, suffix)| suffix)
         .min_by_key(|suffix| suffix.len())
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .trim();
+    match suffix.rfind(" (").or_else(|| suffix.rfind(" [")) {
+        Some(at) if suffix.ends_with([')', ']']) => suffix[..at].trim(),
+        _ => suffix,
+    }
+}
+
+/// Whether `window` is the one `name` names: its whole title as it is or as a list
+/// shows it, the app name its title ends with, or its program (`winword`).
+fn names_window(name: &str, window: &WindowInfo) -> bool {
+    let wanted = key(name);
+    let shown = listed(&window.title);
     !wanted.is_empty()
         && (key(&window.title) == wanted
-            || key(suffix) == wanted
+            || key(&shown) == wanted
+            || key(shown.trim_end_matches('…')) == key(name.trim_end_matches('…'))
+            || key(app_suffix(&window.title)) == wanted
             || process_stem(&window.process) == wanted)
+}
+
+/// `name` without a leading "the", to try when the whole name matches nothing.
+fn without_the(name: &str) -> Option<&str> {
+    name.get(..4)
+        .filter(|start| start.eq_ignore_ascii_case("the "))
+        .map(|_| name[4..].trim())
+        .filter(|rest| !rest.is_empty())
+}
+
+/// At most one main window, or the several that `found` leaves, front first.
+fn one(found: Vec<WindowInfo>) -> Result<WindowInfo, DesktopError> {
+    match found.len() {
+        0 => Err(DesktopError::NoMatch),
+        1 => Ok(found.into_iter().next().expect("one match")),
+        _ => Err(DesktopError::Ambiguous(found)),
+    }
 }
 
 /// The one open main window `name` names. Several are refused as ambiguous, front
 /// first; dialogs are left out, since switching to their window brings them along.
+/// A leading "the" is dropped only when the whole name matches nothing.
 pub fn running(name: &str, windows: &[WindowInfo]) -> Result<WindowInfo, DesktopError> {
-    let matches = windows
-        .iter()
-        .filter(|window| window.owner.is_none() && names_window(name, window))
-        .cloned()
-        .collect::<Vec<_>>();
-    match matches.len() {
-        0 => Err(DesktopError::NoMatch),
-        1 => Ok(matches.into_iter().next().expect("one match")),
-        _ => Err(DesktopError::Ambiguous(matches)),
+    let found = |name: &str| {
+        one(windows
+            .iter()
+            .filter(|window| window.owner.is_none() && names_window(name, window))
+            .cloned()
+            .collect())
+    };
+    match (found(name), without_the(name)) {
+        (Err(DesktopError::NoMatch), Some(rest)) => found(rest),
+        (result, _) => result,
     }
 }
 
-fn shell(target: impl Into<String>, title: impl Into<String>) -> Opening {
-    Opening::Launch(AppSpec::Shell {
-        target: target.into(),
-        title: title.into(),
-    })
-}
-
-/// The name a window opened for `path` shows: a folder's name or a file's stem.
-fn shown_name(path: &str) -> String {
-    let file = path.rsplit('\\').next().unwrap_or_default();
-    match file.rsplit_once('.') {
-        Some((stem, _)) if !stem.is_empty() => stem,
-        _ => file,
+fn shell(target: impl Into<String>, window: ShellWindow) -> Opening {
+    let target = target.into();
+    Opening::Launch {
+        runs: target.clone(),
+        app: AppSpec::Shell { target, window },
     }
-    .to_owned()
 }
 
 /// Resolve what `text` asks to open, in order: links, mail drafts, known folders and
 /// paths, then an app's open window, its Start menu entry, and App Paths and `PATH`.
+/// An app whose program already has a window switches to it rather than starting
+/// another copy.
 pub fn resolve(text: &str, places: &impl Places) -> Result<Opening, DesktopError> {
     match target(text) {
         Target::Invalid => Err(DesktopError::InvalidApp),
-        Target::Web(link) | Target::Mail(link) => Ok(shell(link, "")),
+        Target::Web(link) | Target::Mail(link) => Ok(shell(link, ShellWindow::Unknown)),
         Target::Folder(folder) => places
             .known_folder(folder)
-            .map(|path| shell(path.to_string_lossy(), format!("{folder:?}")))
+            .map(|path| {
+                shell(
+                    path.to_string_lossy(),
+                    ShellWindow::Named(format!("{folder:?}")),
+                )
+            })
             .ok_or(DesktopError::AppNotFound),
         Target::Path(path) if places.exists(&path) => {
-            let title = shown_name(&path);
-            Ok(shell(path, title))
+            let name = file_name(&path).to_owned();
+            Ok(shell(path, ShellWindow::Named(name)))
         }
         Target::Path(_) => Err(DesktopError::AppNotFound),
-        Target::App(name) => match running(name, &places.windows()?) {
-            Ok(window) => Ok(Opening::Switch(window)),
-            Err(DesktopError::NoMatch) => installed_or_program(name, places),
-            Err(error) => Err(error),
+        Target::App(name) => match (app(name, places), without_the(name)) {
+            (Err(DesktopError::NoMatch | DesktopError::AppNotFound), Some(rest)) => {
+                app(rest, places)
+            }
+            (result, _) => result,
         },
+    }
+}
+
+fn app(name: &str, places: &impl Places) -> Result<Opening, DesktopError> {
+    let windows = places.windows()?;
+    let found = |name: &str| {
+        windows
+            .iter()
+            .filter(|window| window.owner.is_none() && names_window(name, window))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    match one(found(name)) {
+        Ok(window) => return Ok(Opening::Switch(window)),
+        Err(DesktopError::NoMatch) => {}
+        Err(error) => return Err(error),
+    }
+    let launch = installed_or_program(name, places)?;
+    let Opening::Launch { app, .. } = &launch else {
+        return Ok(launch);
+    };
+    let identity = match app {
+        AppSpec::Path(program) => ShellWindow::Program(process_stem(&program.to_string_lossy())),
+        AppSpec::Shell { window, .. } => window.clone(),
+        AppSpec::Name(name) => ShellWindow::Program(process_stem(name)),
+    };
+    let app_id = |window: &WindowInfo| places.app_id(window);
+    match one(windows
+        .iter()
+        .filter(|window| window.owner.is_none() && identity.shows(window, &app_id))
+        .cloned()
+        .collect())
+    {
+        Ok(window) => Ok(Opening::Switch(window)),
+        Err(DesktopError::NoMatch) => Ok(launch),
+        Err(error) => Err(error),
     }
 }
 
@@ -221,38 +353,104 @@ fn installed_or_program(name: &str, places: &impl Places) -> Result<Opening, Des
     match found.as_slice() {
         [] => places
             .program(name)
-            .map(|program| Opening::Launch(AppSpec::Path(program)))
+            .map(|program| Opening::Launch {
+                runs: program.to_string_lossy().into_owned(),
+                app: AppSpec::Path(program),
+            })
             .map_err(|_| DesktopError::AppNotFound),
-        [app] => Ok(shell(
-            format!("shell:AppsFolder\\{}", app.id),
-            app.name.clone(),
-        )),
-        _ => Err(DesktopError::AmbiguousApp(
-            found.into_iter().map(|app| app.name).collect(),
-        )),
+        [app] => Ok(app.opening()),
+        _ => Err(DesktopError::AmbiguousApp(found)),
+    }
+}
+
+/// The choices an ambiguous name leaves, each named for the user with what picking it
+/// opens: the windows it names, or the Start menu apps that share it.
+pub fn choices(error: &DesktopError) -> Option<Vec<(String, Opening)>> {
+    match error {
+        DesktopError::Ambiguous(windows) => Some(
+            windows
+                .iter()
+                .map(|window| (window.title.clone(), Opening::Switch(window.clone())))
+                .collect(),
+        ),
+        DesktopError::AmbiguousApp(apps) => Some(
+            apps.iter()
+                .map(|app| (app.label(), app.opening()))
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+/// The question that asks which of `labels` to open.
+pub fn which_one(labels: &[String]) -> String {
+    let listed = labels
+        .iter()
+        .enumerate()
+        .map(|(index, label)| format!("{}. \"{label}\"", index + 1))
+        .collect::<Vec<_>>();
+    format!("Which one? {}", listed.join(", "))
+}
+
+/// The choice an answer picks among `labels`: its number ("2", "second") or words
+/// that only one label holds. `None` when it picks none or several.
+pub fn pick(answer: &str, labels: &[String]) -> Option<usize> {
+    let answer = key(answer.trim().trim_end_matches(['.', '!']));
+    let answer = answer
+        .strip_prefix("the ")
+        .unwrap_or(&answer)
+        .trim_end_matches(" one");
+    const ORDINALS: [&str; 9] = [
+        "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth",
+    ];
+    let numbered = answer
+        .parse::<usize>()
+        .ok()
+        .or_else(|| {
+            ORDINALS
+                .iter()
+                .position(|word| *word == answer)
+                .map(|at| at + 1)
+        })
+        .and_then(|number| number.checked_sub(1))
+        .filter(|&index| index < labels.len());
+    if numbered.is_some() || answer.is_empty() {
+        return numbered;
+    }
+    let mut holding = labels
+        .iter()
+        .enumerate()
+        .filter(|(_, label)| key(label).contains(answer));
+    match (holding.next(), holding.next()) {
+        (Some((index, _)), None) => Some(index),
+        _ => labels.iter().position(|label| key(label) == answer),
+    }
+}
+
+/// `text` as the activity log may hold it: a mail draft's recipients and words, and a
+/// link's query and fragment, are hidden.
+pub fn for_log(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    if let Some(at) = lower.find("mailto:") {
+        return format!("{}[draft hidden]", &text[..at + "mailto:".len()]);
+    }
+    match (lower.contains("://"), text.find(['?', '#'])) {
+        (true, Some(at)) => format!("{}[query hidden]", &text[..=at]),
+        _ => text.to_owned(),
     }
 }
 
 /// What to tell the user when opening or switching to `text` was refused.
 pub fn refusal(text: &str, error: &DesktopError) -> String {
     let name = text.trim().trim_matches('"').trim();
+    if let Some(choices) = choices(error) {
+        let labels = choices
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect::<Vec<_>>();
+        return format!("{} Nothing was opened.", which_one(&labels));
+    }
     match error {
-        DesktopError::Ambiguous(windows) => {
-            let titles = windows
-                .iter()
-                .map(|window| format!("\"{}\"", window.title))
-                .collect::<Vec<_>>();
-            let (last, rest) = titles.split_last().expect("several windows");
-            format!(
-                "Which one: {} or {last}? Nothing was opened.",
-                rest.join(", ")
-            )
-        }
-        DesktopError::AmbiguousApp(names) => format!(
-            "{} apps in the Start menu are called \"{}\". Open the one you want from the Start menu. Nothing was opened.",
-            names.len(),
-            names.first().map_or(name, String::as_str)
-        ),
         DesktopError::NoMatch => format!("No open window is \"{name}\"."),
         DesktopError::AppNotFound => format!("Howl could not find \"{name}\" to open."),
         DesktopError::InvalidApp => {

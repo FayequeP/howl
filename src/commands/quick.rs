@@ -28,13 +28,40 @@ fn strip_prefix_ignoring_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str
         .map(|_| &text[prefix.len()..])
 }
 
+/// A link, mail draft, drive path or quoted name, kept byte for byte: a link may be
+/// followed only by "please", and a path or quoted name is taken whole.
+fn literal(rest: &str) -> Option<&str> {
+    let lower = rest.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("mailto:") {
+        return match rest.split_once(char::is_whitespace) {
+            None => Some(rest),
+            Some((link, after)) if after.trim().eq_ignore_ascii_case("please") => Some(link),
+            Some(_) => None,
+        };
+    }
+    let bytes = rest.as_bytes();
+    let drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    let quoted = rest.len() >= 2 && rest.starts_with('"') && rest.ends_with('"');
+    (drive || quoted).then_some(rest)
+}
+
 /// The quick command `text` is, if it is one: a single clause, so "open Word and type
-/// hi" is left to the planner.
+/// hi" is left to the planner. A link, mail draft, path or quoted name after "open" is
+/// one target however many commas or "and"s it holds, and is kept exactly as written.
 pub fn parse(text: &str) -> Option<Quick<'_>> {
-    let mut text = text.trim().trim_end_matches(['.', '!', '?']).trim();
-    text = strip_prefix_ignoring_case(text, "please ")
-        .unwrap_or(text)
-        .trim();
+    let raw = text.trim();
+    let raw = strip_prefix_ignoring_case(raw, "please ").map_or(raw, str::trim_start);
+    if let Some(literal) = OPEN
+        .iter()
+        .find_map(|verb| strip_prefix_ignoring_case(raw, verb))
+        .and_then(|rest| literal(rest.trim()))
+    {
+        return Some(Quick::Open(literal));
+    }
+    let mut text = raw.trim_end_matches(['.', '!', '?']).trim();
     if let Some(start) = text.len().checked_sub(" please".len())
         && text
             .get(start..)
@@ -49,12 +76,7 @@ pub fn parse(text: &str) -> Option<Quick<'_>> {
         verbs
             .iter()
             .find_map(|verb| strip_prefix_ignoring_case(text, verb))
-            .map(|rest| {
-                let rest = rest.trim();
-                strip_prefix_ignoring_case(rest, "the ")
-                    .unwrap_or(rest)
-                    .trim()
-            })
+            .map(str::trim)
             .filter(|rest| {
                 let lower = rest.to_lowercase();
                 !rest.is_empty()
@@ -80,7 +102,7 @@ mod tests {
             ("Open Word.", Some(Quick::Open("Word"))),
             (
                 "please launch the Calculator",
-                Some(Quick::Open("Calculator")),
+                Some(Quick::Open("the Calculator")),
             ),
             ("start Excel please", Some(Quick::Open("Excel"))),
             (
@@ -97,8 +119,8 @@ mod tests {
             ),
             ("switch to Excel", Some(Quick::Switch("Excel"))),
             (
-                "Go to the Budget.xlsx - Excel",
-                Some(Quick::Switch("Budget.xlsx - Excel")),
+                "switch to The Budget - Excel",
+                Some(Quick::Switch("The Budget - Excel")),
             ),
             ("again", Some(Quick::Again)),
             ("Do that again!", Some(Quick::Again)),
@@ -106,6 +128,38 @@ mod tests {
         ] {
             assert_eq!(parse(text), quick, "{text}");
         }
+    }
+
+    #[test]
+    fn a_link_draft_or_path_is_one_target_kept_exactly_as_written() {
+        for (text, target) in [
+            (
+                "open mailto:ana@example.com?subject=Hi&body=Thanks!",
+                "mailto:ana@example.com?subject=Hi&body=Thanks!",
+            ),
+            (
+                "open https://example.com/search?",
+                "https://example.com/search?",
+            ),
+            ("open https://example.org/a,b", "https://example.org/a,b"),
+            (
+                "open mailto:a@example.com,b@example.com",
+                "mailto:a@example.com,b@example.com",
+            ),
+            (
+                r"please open C:\Users\me\Tom and Jerry.mp4",
+                r"C:\Users\me\Tom and Jerry.mp4",
+            ),
+            (
+                r"open D:/Notes, drafts and ideas",
+                r"D:/Notes, drafts and ideas",
+            ),
+            (r#"open "Salt, Pepper and Co""#, r#""Salt, Pepper and Co""#),
+            ("open https://example.com please", "https://example.com"),
+        ] {
+            assert_eq!(parse(text), Some(Quick::Open(target)), "{text}");
+        }
+        assert_eq!(parse("open https://example.com and type hi"), None);
     }
 
     #[test]

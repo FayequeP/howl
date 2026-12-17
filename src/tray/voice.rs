@@ -24,6 +24,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 
 use crate::{
     activity_log::Entry,
+    again::{Again, Last},
     guide::Tour,
     live::{self, TargetWindow},
     planner::{self, Question},
@@ -362,6 +363,7 @@ fn work(
     let mut voice = IdleVoice::new(IDLE_UNLOAD);
     let mut journal = Journal::default();
     let mut tasks = planner::Tasks::default();
+    let mut again = Again::default();
     loop {
         let message = match voice.wait(Instant::now()) {
             Some(left) => match requests.recv_timeout(left) {
@@ -407,42 +409,75 @@ fn work(
             let _ = post(kind);
         };
         let status = |text: &str| post_skill(UpdateKind::Wolf(WolfState::Working, text.to_owned()));
+        // A typed or spoken instruction: a saved-task command, or else a task. A new one
+        // is remembered for "again", which runs the last command, a menu replay included.
+        let mut instruct = |text: &str,
+                            spoken: bool,
+                            presenter: &mut LivePresenter<'_>,
+                            journal: &mut Journal,
+                            tasks: &mut planner::Tasks,
+                            again: &mut Again|
+         -> Finished {
+            let fresh = !request.answer && request.pending.is_none();
+            let (text, spoken) = match fresh.then(|| again.take(text, spoken)) {
+                None => (text.to_owned(), spoken),
+                Some(Ok(Last::Said { text, spoken })) => (text, spoken),
+                Some(Ok(Last::Replay(name))) => {
+                    return skills::replay_by_name(
+                        &name,
+                        presenter.preview,
+                        journal,
+                        presenter,
+                        &controls.log,
+                        &post_skill,
+                        &stopped,
+                    );
+                }
+                Some(Err(nothing)) => return Finished::without_action(target.clone(), nothing),
+            };
+            if let Some(finished) = skills::handle(
+                &text,
+                presenter.preview,
+                journal,
+                presenter,
+                &controls.log,
+                &post_skill,
+                &stopped,
+            ) {
+                return finished;
+            }
+            journal.begin(Instant::now());
+            let (target, result, question) = tasks.run(
+                target.as_ref(),
+                &text,
+                spoken,
+                request.pending.as_ref(),
+                request.answer,
+                &mut Recorder::new(presenter, journal),
+                &mut ask,
+                &log,
+                &stopped,
+                &status,
+            );
+            if tasks.planned() {
+                journal.note_planned(Instant::now());
+            }
+            if let Some(note) = tasks.take_note() {
+                controls.log.record(Entry::note(&note));
+            }
+            Finished::from_task(target, result, question)
+        };
         let finished = match request.job {
             Job::Typed(typed) => {
                 let text = previewed(&typed, &mut presenter);
-                match skills::handle(
+                instruct(
                     text,
-                    presenter.preview,
-                    &mut journal,
+                    false,
                     &mut presenter,
-                    &controls.log,
-                    &post_skill,
-                    &stopped,
-                ) {
-                    Some(finished) => finished,
-                    None => {
-                        journal.begin(Instant::now());
-                        let (target, result, question) = tasks.run(
-                            target.as_ref(),
-                            text,
-                            false,
-                            request.pending.as_ref(),
-                            request.answer,
-                            &mut Recorder::new(&mut presenter, &mut journal),
-                            &mut ask,
-                            &log,
-                            &stopped,
-                            &status,
-                        );
-                        if tasks.planned() {
-                            journal.note_planned(Instant::now());
-                        }
-                        if let Some(note) = tasks.take_note() {
-                            controls.log.record(Entry::note(&note));
-                        }
-                        Finished::from_task(target, result, question)
-                    }
-                }
+                    &mut journal,
+                    &mut tasks,
+                    &mut again,
+                )
             }
             Job::Approved(confirmed) => match target {
                 Some(target) => {
@@ -455,15 +490,18 @@ fn work(
                 }
                 None => Finished::without_action(None, NO_TARGET),
             },
-            Job::Replay(name) => skills::replay_by_name(
-                &name,
-                presenter.preview,
-                &mut journal,
-                &mut presenter,
-                &controls.log,
-                &post_skill,
-                &stopped,
-            ),
+            Job::Replay(name) => {
+                again.replayed(&name);
+                skills::replay_by_name(
+                    &name,
+                    presenter.preview,
+                    &mut journal,
+                    &mut presenter,
+                    &controls.log,
+                    &post_skill,
+                    &stopped,
+                )
+            }
             Job::Listen(hold_mode) => {
                 let loaded = voice.get_or_load(Instant::now(), || {
                     status(LOADING_VOICE);
@@ -505,39 +543,14 @@ fn work(
                     },
                     Ok(Some(heard)) => {
                         let text = previewed(&heard, &mut presenter);
-                        match skills::handle(
+                        instruct(
                             text,
-                            presenter.preview,
-                            &mut journal,
+                            true,
                             &mut presenter,
-                            &controls.log,
-                            &post_skill,
-                            &stopped,
-                        ) {
-                            Some(finished) => finished,
-                            None => {
-                                journal.begin(Instant::now());
-                                let (target, result, question) = tasks.run(
-                                    target.as_ref(),
-                                    text,
-                                    true,
-                                    request.pending.as_ref(),
-                                    request.answer,
-                                    &mut Recorder::new(&mut presenter, &mut journal),
-                                    &mut ask,
-                                    &log,
-                                    &stopped,
-                                    &status,
-                                );
-                                if tasks.planned() {
-                                    journal.note_planned(Instant::now());
-                                }
-                                if let Some(note) = tasks.take_note() {
-                                    controls.log.record(Entry::note(&note));
-                                }
-                                Finished::from_task(target, result, question)
-                            }
-                        }
+                            &mut journal,
+                            &mut tasks,
+                            &mut again,
+                        )
                     }
                     Ok(None) => Finished::without_action(
                         target,

@@ -542,9 +542,61 @@ pub enum AppSpec {
     Path(PathBuf),
     /// Something the Windows shell opens: a Start menu app (`shell:AppsFolder\<id>`), an
     /// existing folder or document, an `https:` link or a `mailto:` draft, which the mail
-    /// app opens unsent. Resolve it with [`crate::actions::open::resolve`]. `title` is the
-    /// name its window's title is expected to show, or empty when nothing can be told.
-    Shell { target: String, title: String },
+    /// app opens unsent. Resolve it with [`crate::actions::open::resolve`]. `window` tells
+    /// the window it opens apart from others.
+    Shell { target: String, window: ShellWindow },
+}
+
+/// How the window an [`AppSpec::Shell`] open produces is told apart from other windows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShellWindow {
+    /// A window of this program, by its image name's stem, such as `winword`.
+    Program(String),
+    /// A window with this app user model id, as a Store app's frame has.
+    App(String),
+    /// A window whose title starts with this folder or file name (`report.docx - Word`).
+    Named(String),
+    /// Nothing tells its window apart, as for a link opened in a running browser.
+    Unknown,
+}
+
+impl ShellWindow {
+    /// Whether `window` is one; `app_id` reads a window's app user model id.
+    pub fn shows(
+        &self,
+        window: &WindowInfo,
+        app_id: &dyn Fn(&WindowInfo) -> Option<String>,
+    ) -> bool {
+        let stem = |name: &str| {
+            let name = name.trim().to_lowercase();
+            match name.rsplit_once('.') {
+                Some((stem, extension))
+                    if !stem.is_empty() && (1..=5).contains(&extension.len()) =>
+                {
+                    stem.to_owned()
+                }
+                _ => name,
+            }
+        };
+        match self {
+            ShellWindow::Program(program) => {
+                !program.is_empty() && process_stem(&window.process) == *program
+            }
+            ShellWindow::App(id) => {
+                app_id(window).is_some_and(|found| found.eq_ignore_ascii_case(id))
+            }
+            ShellWindow::Named(name) => {
+                let first = [" - ", " — ", " – "]
+                    .iter()
+                    .filter_map(|separator| window.title.split_once(separator))
+                    .map(|(first, _)| first)
+                    .min_by_key(|first| first.len())
+                    .unwrap_or(&window.title);
+                !name.trim().is_empty() && stem(first) == stem(name)
+            }
+            ShellWindow::Unknown => false,
+        }
+    }
 }
 
 impl AppSpec {
@@ -615,8 +667,8 @@ pub enum Attribution {
     /// No new window; an existing window of the program came to the foreground
     /// (a single-instance app such as Windows 11 Notepad opening a tab).
     Reused,
-    /// A new window whose title shows the name of what the shell opened, such as a Store
-    /// app's frame or a document in an app that was already running.
+    /// A new window that names what the shell opened: a Store app's frame by its app
+    /// user model id, or a folder or document by the title it starts with.
     Title,
 }
 
@@ -673,31 +725,36 @@ pub fn attribute_launch(
     None
 }
 
-/// Attribute a window to a shell open of something whose window is expected to show
-/// `title`, from the windows before and after it: by the launched process when the shell
-/// started one (`launched` is 0 when it did not), else by a new window whose title shows
-/// `title`. With an empty `title`, only the launched process is evidence.
+/// Attribute a window to a shell open, from the windows before and after it: by the
+/// process the shell started (`launched` is 0 when it started none), else by a new
+/// window that `window` says is the one opened. A title that only mentions the name, as
+/// "Word count - Notepad" mentions Word, is no evidence.
 pub fn attribute_opened(
     before: &[WindowInfo],
     after: &[WindowInfo],
     launched: u32,
-    title: &str,
+    window: &ShellWindow,
+    app_id: &dyn Fn(&WindowInfo) -> Option<String>,
 ) -> Option<(WindowInfo, Attribution)> {
     if launched != 0
         && let Some(found) = attribute_launch(before, after, launched, "", None, false)
     {
         return Some(found);
     }
-    let wanted = title.trim().to_lowercase();
-    let mut shown = after.iter().filter(|window| {
-        !wanted.is_empty()
-            && !before.iter().any(|old| old.window == window.window)
-            && window.title.to_lowercase().contains(&wanted)
-    });
-    let first = shown.clone().find(|window| window.owner.is_none());
-    first
-        .or_else(|| shown.next())
-        .map(|window| (window.clone(), Attribution::Title))
+    let new = after
+        .iter()
+        .filter(|found| {
+            !before.iter().any(|old| old.window == found.window) && window.shows(found, app_id)
+        })
+        .collect::<Vec<_>>();
+    let attribution = match window {
+        ShellWindow::Program(_) => Attribution::ProcessName,
+        _ => Attribution::Title,
+    };
+    new.iter()
+        .find(|found| found.owner.is_none())
+        .or(new.first())
+        .map(|found| ((*found).clone(), attribution))
 }
 
 /// Window-level changes after a key press. `title_now` is the target's current title, or
@@ -900,8 +957,8 @@ pub enum DesktopError {
     NoMatch,
     /// A query matched several windows, listed in Z-order; name one with `WindowSelector::Window`.
     Ambiguous(Vec<WindowInfo>),
-    /// Several Start menu apps have the name that was asked for, listed by name.
-    AmbiguousApp(Vec<String>),
+    /// Several Start menu apps have the name that was asked for.
+    AmbiguousApp(Vec<crate::actions::open::InstalledApp>),
     /// The window closed, is hidden, or its handle now belongs to another process or thread.
     StaleWindow,
     /// The window is not an app window: the desktop, the taskbar, a cloaked, tool or
@@ -962,7 +1019,7 @@ impl fmt::Display for DesktopError {
             DesktopError::Ambiguous(windows) => {
                 write!(f, "{} windows match", windows.len())
             }
-            DesktopError::AmbiguousApp(names) => write!(f, "{} apps match", names.len()),
+            DesktopError::AmbiguousApp(apps) => write!(f, "{} apps match", apps.len()),
             DesktopError::InvalidChord(error) => write!(f, "{error}"),
             DesktopError::LaunchFailed(reason) => write!(f, "launch failed: {reason}"),
             DesktopError::PasswordField(refused) => write!(f, "{refused}"),
@@ -1045,9 +1102,13 @@ impl DesktopExecutor for FixtureDesktop {
                     AppSpec::Path(path) => path.file_name().is_some_and(|name| {
                         process_stem(program) == process_stem(&name.to_string_lossy())
                     }),
-                    AppSpec::Shell { title: shown, .. } => {
-                        !shown.is_empty() && shown.eq_ignore_ascii_case(title)
-                    }
+                    AppSpec::Shell { window, .. } => match window {
+                        ShellWindow::Program(stem) => process_stem(program) == *stem,
+                        ShellWindow::App(name) | ShellWindow::Named(name) => {
+                            name.eq_ignore_ascii_case(title)
+                        }
+                        ShellWindow::Unknown => false,
+                    },
                 };
                 match app {
                     AppSpec::Name(name) => drop(AppSpec::executable_name(name)?),

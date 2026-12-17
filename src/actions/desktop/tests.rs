@@ -310,34 +310,99 @@ fn app_resolution_prefers_registration_then_absolute_directories_only() {
 }
 
 #[test]
-fn a_shell_open_is_attributed_by_its_process_then_a_new_window_showing_its_name() {
+fn a_shell_open_is_attributed_by_its_process_then_the_identity_of_a_new_window() {
     let existing = window(1, 10, "Downloads", "explorer.exe");
     let before = [existing.clone()];
+    let no_ids = |_: &WindowInfo| None;
     let frame = window(8, 80, "Calculator", "ApplicationFrameHost.exe");
+    let calculator = |found: &WindowInfo| {
+        (found.window == frame.window).then(|| "Microsoft.WindowsCalculator!App".to_owned())
+    };
     assert_eq!(
-        attribute_opened(&before, &[frame.clone(), existing.clone()], 0, "Calculator"),
+        attribute_opened(
+            &before,
+            &[frame.clone(), existing.clone()],
+            0,
+            &ShellWindow::App("Microsoft.WindowsCalculator!App".into()),
+            &calculator
+        ),
         Some((frame.clone(), Attribution::Title)),
-        "a Store app's frame shows its name"
+        "a Store app's frame by its app user model id"
+    );
+    let counter = window(7, 70, "Word count - Notepad", "notepad.exe");
+    let password = window(6, 60, "Enter password", "KeePass.exe");
+    let word = window(9, 90, "Document1 - Word", "WINWORD.EXE");
+    assert_eq!(
+        attribute_opened(
+            &before,
+            &[counter.clone(), password.clone(), word.clone()],
+            0,
+            &ShellWindow::Program("winword".into()),
+            &no_ids
+        ),
+        Some((word.clone(), Attribution::ProcessName)),
+        "a title that mentions the app is not the app"
+    );
+    assert_eq!(
+        attribute_opened(
+            &before,
+            &[counter.clone(), password],
+            0,
+            &ShellWindow::Program("winword".into()),
+            &no_ids
+        ),
+        None
     );
     let document = window(9, 90, "report.docx - Word", "WINWORD.EXE");
+    let mention = window(
+        11,
+        91,
+        "Notes on report.docx and more - Notepad",
+        "notepad.exe",
+    );
     assert_eq!(
-        attribute_opened(&before, &[document.clone(), existing.clone()], 0, "report"),
-        Some((document.clone(), Attribution::Title))
+        attribute_opened(
+            &before,
+            &[mention, document.clone(), existing.clone()],
+            0,
+            &ShellWindow::Named("report.docx".into()),
+            &no_ids
+        ),
+        Some((document, Attribution::Title)),
+        "a document by the title it starts with"
     );
     let launched = window(10, 50, "Song - Artist", "Spotify.exe");
     assert_eq!(
-        attribute_opened(&before, std::slice::from_ref(&launched), 50, "Spotify"),
+        attribute_opened(
+            &before,
+            std::slice::from_ref(&launched),
+            50,
+            &ShellWindow::Unknown,
+            &no_ids
+        ),
         Some((launched, Attribution::LaunchedProcess))
     );
     assert_eq!(
-        attribute_opened(&before, &before, 0, "Downloads"),
+        attribute_opened(
+            &before,
+            &before,
+            0,
+            &ShellWindow::Named("Downloads".into()),
+            &no_ids
+        ),
         None,
         "a window that was already open is not the one this opened"
     );
     assert_eq!(
-        attribute_opened(&before, &[frame, existing], 0, ""),
+        attribute_opened(
+            &before,
+            &[frame, existing],
+            0,
+            &ShellWindow::Unknown,
+            &no_ids
+        ),
         None,
-        "with no name to look for, a new window is no evidence"
+        "with nothing to tell it apart, a new window is no evidence"
     );
 }
 

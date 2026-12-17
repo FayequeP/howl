@@ -1,9 +1,9 @@
 use super::{ForegroundLease, key, user_input_held};
 use crate::actions::desktop::{
     AppSpec, Chord, DesktopAction, DesktopError, DesktopExecutor, DesktopReport, KeyStroke,
-    MAX_WAIT, OpenReport, PressReport, SwitchReport, WaitCondition, WaitReport, WindowInfo,
-    WindowRef, WindowSelector, attribute_launch, attribute_opened, check_wait, is_target_window,
-    select_window, window_changes,
+    MAX_WAIT, OpenReport, PressReport, ShellWindow, SwitchReport, WaitCondition, WaitReport,
+    WindowInfo, WindowRef, WindowSelector, attribute_launch, attribute_opened, check_wait,
+    is_target_window, select_window, window_changes,
 };
 use crate::actions::open::{self, InstalledApp, KnownFolder, Opening, Places};
 use crate::{
@@ -24,12 +24,12 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HWND, LPARAM},
+        Foundation::{CloseHandle, HWND, LPARAM, PROPERTYKEY},
         Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
         System::{
             Com::{
                 COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree,
-                CoUninitialize, IBindCtx,
+                CoUninitialize, IBindCtx, StructuredStorage::PropVariantToStringAlloc,
             },
             Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW},
             Threading::{
@@ -42,10 +42,11 @@ use windows::{
             Shell::{
                 BHID_EnumItems, FOLDERID_AppsFolder, FOLDERID_Desktop, FOLDERID_Documents,
                 FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Videos,
-                IEnumShellItems, IShellItem, KF_FLAG_DEFAULT, SEE_MASK_FLAG_NO_UI,
-                SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, SHGetKnownFolderItem,
-                SHGetKnownFolderPath, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
-                ShellExecuteExW,
+                IEnumShellItems, IShellItem, IShellItem2, KF_FLAG_DEFAULT,
+                PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
+                SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+                SHGetKnownFolderItem, SHGetKnownFolderPath, SIGDN_NORMALDISPLAY,
+                SIGDN_PARENTRELATIVEPARSING, ShellExecuteExW,
             },
             WindowsAndMessaging::*,
         },
@@ -121,6 +122,31 @@ impl Places for ThisPc {
     fn program(&self, name: &str) -> Result<PathBuf, DesktopError> {
         AppSpec::Name(name.to_owned()).resolve(registered_app, &search_directories(), Path::is_file)
     }
+
+    fn app_id(&self, window: &WindowInfo) -> Option<String> {
+        app_id(window)
+    }
+}
+
+/// `System.AppUserModel.ID`: the app a window belongs to, as the taskbar groups it.
+const APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
+    fmtid: windows::core::GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+    pid: 5,
+};
+/// `System.Link.TargetParsingPath`: the file a shortcut starts.
+const LINK_TARGET: PROPERTYKEY = PROPERTYKEY {
+    fmtid: windows::core::GUID::from_u128(0xb9b4b3fc_2b51_4a42_b5d8_324146afcf25),
+    pid: 2,
+};
+
+/// A window's app user model id, such as a Store app's frame has.
+fn app_id(window: &WindowInfo) -> Option<String> {
+    let _com = ShellCom::enter();
+    let store: IPropertyStore =
+        unsafe { SHGetPropertyStoreForWindow(handle(window.window)) }.ok()?;
+    let value = unsafe { store.GetValue(&APP_USER_MODEL_ID) }.ok()?;
+    let text = unsafe { PropVariantToStringAlloc(&value) }.ok()?;
+    Some(take_text(text)).filter(|id| !id.is_empty())
 }
 
 /// COM for one shell call on this thread, left as it was afterwards. A thread already in
@@ -170,8 +196,13 @@ fn installed_apps() -> Vec<InstalledApp> {
             };
             let name = unsafe { item.GetDisplayName(SIGDN_NORMALDISPLAY) }.map(take_text);
             let id = unsafe { item.GetDisplayName(SIGDN_PARENTRELATIVEPARSING) }.map(take_text);
+            let target = windows::core::Interface::cast::<IShellItem2>(&item)
+                .and_then(|item| unsafe { item.GetString(&LINK_TARGET) })
+                .map(take_text)
+                .ok()
+                .filter(|target| !target.is_empty());
             if let (Ok(name), Ok(id)) = (name, id) {
-                apps.push(InstalledApp { name, id });
+                apps.push(InstalledApp { name, id, target });
             }
         }
     };
@@ -185,9 +216,9 @@ impl DesktopExecutor for NativeDesktop {
                 press(target, chord).map(DesktopReport::Pressed)
             }
             DesktopAction::Open {
-                app: AppSpec::Shell { target, title },
+                app: AppSpec::Shell { target, window },
                 timeout,
-            } => shell_open(target, title, *timeout).map(DesktopReport::Opened),
+            } => shell_open(target, window, *timeout).map(DesktopReport::Opened),
             DesktopAction::Open { app, timeout } => open(app, *timeout).map(DesktopReport::Opened),
             DesktopAction::SwitchTo(target) => switch_to(target).map(DesktopReport::Switched),
             DesktopAction::Wait { condition, timeout } => {
@@ -565,9 +596,14 @@ fn open(app: &AppSpec, timeout: Duration) -> Result<OpenReport, DesktopError> {
 }
 
 /// Open what [`AppSpec::Shell`] names through the shell and look for its window: by the
-/// process the shell started, if any, else by a new window showing `title`. With neither
-/// to go on, as for a link opened in a running browser, it reports no window at once.
-fn shell_open(target: &str, title: &str, timeout: Duration) -> Result<OpenReport, DesktopError> {
+/// process the shell started, if any, else by a new window that `window` says is the one.
+/// With neither to go on, as for a link opened in a running browser, it reports no
+/// window at once.
+fn shell_open(
+    target: &str,
+    window: &ShellWindow,
+    timeout: Duration,
+) -> Result<OpenReport, DesktopError> {
     if timeout > MAX_WAIT {
         return Err(DesktopError::TimeoutTooLong);
     }
@@ -596,12 +632,13 @@ fn shell_open(target: &str, title: &str, timeout: Duration) -> Result<OpenReport
     };
     let start = Instant::now();
     let mut after = before.clone();
+    let wanted = window;
     let window = loop {
         if let Ok(scan) = windows() {
             after = scan;
         }
-        let found = attribute_opened(&before, &after, process_id, title);
-        let nothing_to_find = process_id == 0 && title.trim().is_empty();
+        let found = attribute_opened(&before, &after, process_id, wanted, &app_id);
+        let nothing_to_find = process_id == 0 && *wanted == ShellWindow::Unknown;
         if found.is_some() || nothing_to_find || start.elapsed() >= timeout {
             break found;
         }

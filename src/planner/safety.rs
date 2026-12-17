@@ -3,7 +3,7 @@ use super::{
     boundary::{Control, Snapshot},
 };
 use crate::{
-    actions::open::{self, Target},
+    actions::open::{self, Opening, Target},
     commands::{asks_to_save, drop_impact, named_impact, names_only_format, names_only_no},
     safety::contract::Impact as ProductImpact,
 };
@@ -443,6 +443,23 @@ pub fn open_impact(text: &str) -> Impact {
     }
 }
 
+/// Opening `name` as it resolved, judged by what really starts as well as by the name:
+/// an installer or script behind a friendly Start menu name asks as it would by its
+/// path. Switching to an open window launches nothing, so it does not ask.
+pub fn launch_impact(name: &str, opening: &Opening) -> Impact {
+    let Opening::Launch { runs, .. } = opening else {
+        return Impact::Routine;
+    };
+    let started = match open::target(runs) {
+        Target::Web(_) | Target::Mail(_) | Target::Folder(_) => open_impact(runs),
+        _ => file_impact(runs),
+    };
+    match started {
+        Impact::Install | Impact::Permissions => first_sensitive([started, open_impact(name)]),
+        _ => open_impact(name),
+    }
+}
+
 fn first_sensitive(impacts: impl IntoIterator<Item = Impact>) -> Impact {
     impacts
         .into_iter()
@@ -860,6 +877,64 @@ mod tests {
             ("http://example.com", Impact::Unknown),
         ] {
             assert_eq!(judge(&open(app), None), impact, "{app}");
+        }
+    }
+
+    #[test]
+    fn an_installer_or_script_behind_a_friendly_name_asks_as_it_would_by_its_path() {
+        use crate::actions::desktop::AppSpec;
+        let launch = |runs: &str| Opening::Launch {
+            app: AppSpec::Shell {
+                target: r"shell:AppsFolder\entry".into(),
+                window: crate::actions::desktop::ShellWindow::Unknown,
+            },
+            runs: runs.into(),
+        };
+        for (name, runs, impact) in [
+            (
+                "Word",
+                r"C:\Users\me\Downloads\ExampleSetup.exe",
+                Impact::Install,
+            ),
+            ("Paint", r"C:\Tools\paint.bat", Impact::Permissions),
+            (
+                "Paint",
+                r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\paint.cmd",
+                Impact::Permissions,
+            ),
+            ("Notes", r"C:\Windows\System32\cmd.exe", Impact::Permissions),
+            (
+                "Store",
+                "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe!App",
+                Impact::Install,
+            ),
+            (
+                "Word",
+                r"C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE",
+                Impact::Routine,
+            ),
+            (
+                "Notepad",
+                r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\notepad.exe",
+                Impact::Routine,
+            ),
+            (
+                "Spotify",
+                "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify",
+                Impact::Unknown,
+            ),
+            (
+                "https://example.com/news",
+                "https://example.com/news",
+                Impact::Routine,
+            ),
+            ("Downloads", r"C:\Users\me\Downloads", Impact::Routine),
+        ] {
+            assert_eq!(
+                launch_impact(name, &launch(runs)),
+                impact,
+                "{name} runs {runs}"
+            );
         }
     }
 

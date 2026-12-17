@@ -3,6 +3,7 @@ use super::{
     boundary::{Prompt, Snapshot},
     grammar::{self, Blocked},
 };
+use crate::actions::open;
 
 /// Everything one turn's prompt is built from.
 pub struct TurnInput<'a> {
@@ -112,7 +113,7 @@ pub fn build(input: &TurnInput<'_>) -> Prompt {
             .windows
             .iter()
             .take(WINDOWS_LISTED)
-            .map(|title| format!("\"{}\"", cell(&title.replace('"', "'"), NAME_CHARS)))
+            .map(|title| format!("\"{}\"", open::listed(title)))
             .collect();
         user.push(format!("Open windows: {}", titles.join(", ")));
     }
