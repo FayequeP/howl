@@ -348,12 +348,83 @@ pub fn privacy_notice(settings: &ModelSettings) -> String {
 /// image support Howl cannot know, gets text only.
 fn sees_images(settings: &ModelSettings) -> bool {
     match settings {
-        ModelSettings::Anthropic { .. } | ModelSettings::ChatGpt { .. } => true,
-        ModelSettings::OpenAiCompatible { base_url, .. } => {
+        ModelSettings::Anthropic { model } => claude_sees(model),
+        ModelSettings::ChatGpt { model, .. } => openai_sees(model),
+        ModelSettings::OpenAiCompatible { base_url, model } => {
             settings::normalize_base(base_url).is_ok_and(|base| base == OPENAI_BASE_URL)
+                && openai_sees(model)
         }
         ModelSettings::Off | ModelSettings::Local { .. } => false,
     }
+}
+
+/// A Claude model of a family known to read images: Claude 3 Opus, Sonnet and Haiku,
+/// 3.5 and 3.7 Sonnet, and Opus, Sonnet or Haiku 4 and later. Any other name is text
+/// only.
+fn claude_sees(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    let Some(name) = model.strip_prefix("claude-") else {
+        return false;
+    };
+    const CLAUDE_3: &[&str] = &["3-opus", "3-sonnet", "3-haiku", "3-5-sonnet", "3-7-sonnet"];
+    if CLAUDE_3
+        .iter()
+        .any(|family| name == *family || name.starts_with(&format!("{family}-")))
+    {
+        return true;
+    }
+    ["opus-", "sonnet-", "haiku-"].iter().any(|tier| {
+        name.strip_prefix(tier)
+            .and_then(|rest| rest.split(['-', '.']).next())
+            .and_then(|major| major.parse::<u32>().ok())
+            .is_some_and(|major| major >= 4)
+    })
+}
+
+/// An OpenAI model of a family known to read images: GPT-4o, GPT-4.1, GPT-4.5,
+/// GPT-4 Turbo, GPT-5 and later, o1, o3 and o4-mini. Audio, realtime, speech,
+/// transcription, search and image-making models are text only here, as is any
+/// other name.
+fn openai_sees(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    const NOT_CHAT_IMAGES: &[&str] = &[
+        "audio",
+        "realtime",
+        "transcribe",
+        "tts",
+        "search",
+        "image",
+        "embedding",
+        "instruct",
+    ];
+    if NOT_CHAT_IMAGES.iter().any(|kind| model.contains(kind)) {
+        return false;
+    }
+    let family = |family: &str| model == family || model.starts_with(&format!("{family}-"));
+    const FAMILIES: &[&str] = &[
+        "gpt-4o",
+        "chatgpt-4o",
+        "gpt-4.1",
+        "gpt-4.5",
+        "gpt-4-turbo",
+        "o1",
+        "o3",
+        "o4-mini",
+    ];
+    if model.starts_with("o1-mini")
+        || model.starts_with("o1-preview")
+        || model.starts_with("o3-mini")
+    {
+        return false;
+    }
+    if FAMILIES.iter().any(|name| family(name)) {
+        return true;
+    }
+    model
+        .strip_prefix("gpt-")
+        .and_then(|rest| rest.split(['-', '.']).next())
+        .and_then(|major| major.parse::<u32>().ok())
+        .is_some_and(|major| major >= 5)
 }
 
 enum Backend {
@@ -407,8 +478,13 @@ impl PlannerModel {
     /// See [`sees_images`].
     fn sees(&self) -> bool {
         match &self.backend {
-            Backend::Anthropic { .. } | Backend::ChatGpt { .. } => true,
-            Backend::OpenAiCompatible { base_url, key, .. } => *key && base_url == OPENAI_BASE_URL,
+            Backend::Anthropic { model, .. } => claude_sees(model),
+            Backend::ChatGpt { model, .. } => openai_sees(model),
+            Backend::OpenAiCompatible {
+                base_url,
+                key,
+                model,
+            } => *key && base_url == OPENAI_BASE_URL && openai_sees(model),
         }
     }
 

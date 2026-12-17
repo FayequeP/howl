@@ -88,24 +88,34 @@ local model's grammar does not include them.
 this turn; a point outside it is rejected. `what` names what is there. The key
 order is `at`, `to`, `box`, then `lines`, then `what`, then `confirm`.
 
-A turn carries a screenshot only for a model that sees, and only when the
-controls table is thin (fewer than four controls, or UI Automation cannot read
-the window fully), after the model wrote `inspect`, or once for a zoom. The
-screenshot shows the window's client area alone, at most 1280 pixels on its
-long side, and is never taken while a password field has, or may have, the
-keyboard focus, or for a window that asks not to be captured. Each screenshot
-sent is listed in the activity log by window and size; no pixels are written.
+A turn carries a screenshot only for a model that sees, only while the cloud
+model is switched on, and only when the controls table is thin (fewer than four
+controls, or UI Automation cannot read the window fully), or on the turn after
+the model wrote `inspect` in that same window, enlarged once for a box. An
+`inspect` Howl cannot capture for fails instead. The screenshot shows the
+window's client area alone, at most 1280 pixels on its long side, and is never
+taken while a password field has, or may have, the keyboard focus, or for a
+window that asks not to be captured. Each screenshot sent is listed in the
+activity log by window and size; no pixels are written. Whether a model sees
+is decided per model: only known image-reading Claude and OpenAI families do.
 
-Before a point action plays, Howl reads what UI Automation finds at each point.
-A click on a control of the table gets every rule a click on that control
-gets, and so does the model's `what`: either one naming send, delete, pay or
-install asks. A drag from one element to another where either is a control of
-the table asks as a move, as a drag by ids does; a drag within one surface,
-such as a canvas, does not. A drag may not start or end on a password field. Right before sending, Howl brings the
-window forward and refuses if the window changed size, another window covers a
+A point action plays only in the turn it was written, into the screenshot it
+was written for, and only while the window still shows what that screenshot
+showed; otherwise it fails and the model points again. Before it plays, Howl
+reads what UI Automation finds at each point now and judges by that: a named
+element gets every rule a click on it gets, and an unnamed area, such as a
+canvas, by the text Windows' own OCR reads around the point on this PC, or asks
+when OCR cannot read there. The model's `what` gets the same rules and can only
+add a question; every distinct risk asks once. A drag between two distinct
+elements asks as a move, a drop onto a recycle bin as a delete; a drag within
+one surface does not ask. A drop needs a destination known not to be a password
+field, and an administrator action is never run. Right before sending, Howl
+brings the window forward, rests the pointer on the start and takes its
+baseline, and refuses if the window changed size, another window covers a
 point, or what is at a point changed. The action counts only when the window's
-pixels change and settle within 1.5 s; otherwise it is "sent, no change
-confirmed" and holds its step.
+pixels change and the change is still there when they settle within 1.5 s;
+otherwise it is "sent, no change confirmed", and a task that sent one never ends
+as verified.
 
 Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
 `space`, `backspace`, `delete`, `insert`, `home`, `end`, `pageup`,

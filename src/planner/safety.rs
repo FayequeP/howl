@@ -427,32 +427,71 @@ pub fn classify(action: &Action, snapshot: &Snapshot) -> Impact {
         Op::Press { keys, .. } => press_impact(keys, target, snapshot),
         Op::Open { app } => app_impact(app),
         Op::Drag { onto, .. } => drag_impact(target, snapshot.control(*onto), snapshot),
-        Op::Point { pointer, what, .. } => point_impact(*pointer, what, &[], snapshot),
+        Op::Point { pointer, what, .. } => {
+            point_impacts(*pointer, what, &[], None, false, snapshot)
+                .first()
+                .copied()
+                .unwrap_or(Impact::Routine)
+        }
         Op::Inspect { .. } => Impact::Routine,
     }
 }
 
-/// A point action that can activate something (a click, a double click, or a drag,
-/// which presses and releases) gets every rule a click on a control gets: by the
-/// model's own name for what is there, which can only add a question, and by each
-/// control Howl itself finds at the points, as in `hits`. Hovering and scrolling
-/// activate nothing.
-pub fn point_impact(pointer: Pointer, what: &str, hits: &[&Control], screen: &Snapshot) -> Impact {
+/// Every question a point action asks, each once: a point action that can activate
+/// something (a click, a double click, or a drag, which presses and releases) gets
+/// every rule a click on a control gets, by the model's own name for what is there,
+/// which can only add a question, and by each control Howl itself finds at the points,
+/// as in `hits`. A drop onto a recycle bin or trash, `onto`, deletes what is dropped,
+/// and a drag between two distinct elements, `between`, moves something, so it asks
+/// as a move when nothing else asks. Hovering and scrolling activate nothing.
+pub fn point_impacts(
+    pointer: Pointer,
+    what: &str,
+    hits: &[Control],
+    onto: Option<&Control>,
+    between: bool,
+    screen: &Snapshot,
+) -> Vec<Impact> {
     if matches!(pointer, Pointer::Hover | Pointer::Scroll(_)) {
-        return Impact::Routine;
+        return Vec::new();
     }
-    let named = Control {
+    let mut impacts = Vec::new();
+    let mut add = |impact: Impact| {
+        if impact.needs_approval() && !impacts.contains(&impact) {
+            impacts.push(impact);
+        }
+    };
+    add(activation(&named(what), screen));
+    for row in hits {
+        add(activation(row, screen));
+    }
+    if let Some(onto) = onto
+        && by_product(drop_impact(&onto.name)) == Impact::Delete
+    {
+        add(Impact::Delete);
+    }
+    if between && impacts.is_empty() {
+        impacts.push(Impact::Move);
+    }
+    impacts
+}
+
+/// The name, of the model's label for what is at a point and the controls Howl finds
+/// there, that names an administrator action, which Howl never runs, by point or by id.
+pub fn point_blocked<'a>(what: &'a str, hits: &'a [Control]) -> Option<&'a str> {
+    std::iter::once(what)
+        .chain(hits.iter().map(|row| row.name.as_str()))
+        .find(|name| named_impact(name) == ProductImpact::AdminOrUac)
+}
+
+fn named(name: &str) -> Control {
+    Control {
         id: 0,
         role: "other".into(),
-        name: what.into(),
+        name: name.into(),
         value: String::new(),
         enabled: true,
-    };
-    first_sensitive(
-        std::iter::once(&named)
-            .chain(hits.iter().copied())
-            .map(|row| activation(row, screen)),
-    )
+    }
 }
 
 /// A drag is a click on each end, and a drop onto a recycle bin or trash deletes what
@@ -1231,6 +1270,86 @@ mod tests {
     }
 
     #[test]
+    fn a_point_action_asks_every_risk_it_carries_and_never_runs_an_administrator_action() {
+        let at = crate::planner::action::Point { x: 90, y: 50 };
+        let canvas = Snapshot {
+            version: 1,
+            window: "Documents".into(),
+            window_id: None,
+            controls: Vec::new(),
+            focus: None,
+        };
+        let impacts = |pointer, what: &str, hits: &[Control], onto: Option<&Control>, between| {
+            point_impacts(pointer, what, hits, onto, between, &canvas)
+        };
+        let (send, delete, bin, folder) = (
+            control("Send"),
+            control("Delete"),
+            control("Recycle Bin"),
+            control("Archive"),
+        );
+        assert_eq!(
+            impacts(
+                Pointer::Click,
+                "Send",
+                std::slice::from_ref(&delete),
+                None,
+                false
+            ),
+            [Impact::Send, Impact::Delete],
+            "a label adds a question and never replaces what Howl found"
+        );
+        assert_eq!(
+            impacts(
+                Pointer::Drag(at),
+                "item",
+                &[send.clone(), delete.clone()],
+                Some(&delete),
+                true
+            ),
+            [Impact::Send, Impact::Delete],
+            "a risky source does not hide a risky destination"
+        );
+        assert_eq!(
+            impacts(
+                Pointer::Drag(at),
+                "Report.txt",
+                &[control("Report.txt"), bin.clone()],
+                Some(&bin),
+                true
+            ),
+            [Impact::Delete]
+        );
+        assert_eq!(
+            impacts(
+                Pointer::Drag(at),
+                "Report.txt",
+                &[control("Report.txt"), folder.clone()],
+                Some(&folder),
+                true
+            ),
+            [Impact::Move]
+        );
+        assert_eq!(
+            impacts(Pointer::Drag(at), "stroke", &[], None, false),
+            [],
+            "a drag within one surface moves nothing between elements"
+        );
+        assert_eq!(impacts(Pointer::Hover, "Send", &[send], None, false), []);
+
+        let admin = [control("Run as administrator")];
+        assert_eq!(
+            point_blocked("blue button", &admin),
+            Some("Run as administrator")
+        );
+        assert_eq!(
+            point_blocked("Run as administrator", &[]),
+            Some("Run as administrator")
+        );
+        assert_eq!(point_blocked("blue button", &[folder]), None);
+    }
+
+    #[test]
     fn a_point_action_asks_by_what_is_there_and_never_less_than_a_click_on_it() {
         use crate::planner::action::Point;
         let at = Point { x: 40, y: 50 };
@@ -1266,8 +1385,15 @@ mod tests {
 
         let send = control("Send");
         assert_eq!(
-            point_impact(Pointer::Click, "blue square", &[&send], &canvas),
-            Impact::Send,
+            point_impacts(
+                Pointer::Click,
+                "blue square",
+                std::slice::from_ref(&send),
+                None,
+                false,
+                &canvas
+            ),
+            [Impact::Send],
             "the control Howl finds at the point counts whatever the model calls it"
         );
         let ok = control("OK");
@@ -1276,8 +1402,8 @@ mod tests {
             ..canvas.clone()
         };
         assert_eq!(
-            point_impact(Pointer::Click, "button", &[&ok], &dialog),
-            Impact::Delete
+            point_impacts(Pointer::Click, "button", &[ok], None, false, &dialog),
+            [Impact::Delete]
         );
         assert_eq!(
             describe(

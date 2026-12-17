@@ -259,10 +259,10 @@ pub fn changed(before: &Frame, after: &Frame) -> bool {
         >= MIN_CHANGED_PIXELS
 }
 
-/// Wait up to `timeout` for the window to change from `before`, capturing it every
-/// `poll`, then until two captures in a row agree so the change has finished. True
-/// once a change was seen, even if it had not settled when the time ran out. A capture
-/// that fails counts as no change; `stop` ends the wait at once.
+/// Wait up to `timeout` for the window to change from `before` and settle, capturing it
+/// every `poll`: true once two captures in a row agree and still differ from `before`.
+/// A change that returns to `before`, or never settles in time, is no confirmation. A
+/// capture that fails counts as no change; `stop` ends the wait at once.
 pub fn wait_for_change(
     before: &Frame,
     timeout: Duration,
@@ -275,14 +275,16 @@ pub fn wait_for_change(
     while Instant::now() < deadline && !stop() {
         thread::sleep(poll);
         let Some(now) = capture() else { continue };
-        match &last {
-            Some(previous) if !changed(previous, &now) => return true,
-            Some(_) => last = Some(now),
-            None if changed(before, &now) => last = Some(now),
-            None => {}
+        if last
+            .as_ref()
+            .is_some_and(|previous| !changed(previous, &now))
+            && changed(before, &now)
+        {
+            return true;
         }
+        last = Some(now);
     }
-    last.is_some()
+    false
 }
 
 #[cfg(test)]
@@ -499,6 +501,18 @@ mod tests {
             &mut failing,
             &never
         ));
+
+        let mut flash = vec![after.clone(), before.clone(), before.clone()].into_iter();
+        assert!(
+            !wait_for_change(
+                &before,
+                Duration::from_millis(30),
+                poll,
+                &mut || flash.next(),
+                &never
+            ),
+            "a change that went back is no change"
+        );
 
         let mut changing = || Some(after.clone());
         assert!(

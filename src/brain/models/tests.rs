@@ -218,13 +218,65 @@ fn seen_prompt() -> Prompt {
 const PICTURE: &str = "iVBORyBmYWtl";
 
 #[test]
+fn image_capability_is_decided_per_model_and_an_unknown_model_is_text_only() {
+    let openai = |model: &str| ModelSettings::OpenAiCompatible {
+        base_url: OPENAI_BASE_URL.into(),
+        model: model.into(),
+    };
+    let chatgpt = |model: &str| ModelSettings::ChatGpt {
+        account: "account".into(),
+        model: model.into(),
+    };
+    let claude = |model: &str| ModelSettings::Anthropic {
+        model: model.into(),
+    };
+    for (settings, sees) in [
+        (openai("gpt-4o"), true),
+        (openai("gpt-4o-mini"), true),
+        (openai("gpt-4.1-mini"), true),
+        (openai("gpt-5.2"), true),
+        (openai("o3"), true),
+        (openai("o4-mini"), true),
+        (openai("o3-mini"), false),
+        (openai("o1-mini"), false),
+        (openai("gpt-audio"), false),
+        (openai("gpt-audio-1.5"), false),
+        (openai("gpt-4o-audio-preview"), false),
+        (openai("gpt-4o-mini-transcribe"), false),
+        (openai("gpt-3.5-turbo"), false),
+        (openai("some-new-model"), false),
+        (chatgpt("gpt-5-codex"), true),
+        (chatgpt("o3-mini"), false),
+        (claude("claude-sonnet-4-5"), true),
+        (claude("claude-opus-4-1-20250805"), true),
+        (claude("claude-3-5-sonnet-latest"), true),
+        (claude("claude-3-5-haiku-latest"), false),
+        (claude("claude-2.1"), false),
+        (claude("claude-instant-1.2"), false),
+    ] {
+        let notice = privacy_notice(&settings);
+        assert_eq!(
+            notice.contains("a screenshot of that window alone"),
+            sees,
+            "{settings:?}"
+        );
+        if !matches!(settings, ModelSettings::ChatGpt { .. }) {
+            let model = open(&settings, CredentialStore::default())
+                .unwrap()
+                .unwrap();
+            assert_eq!(model.sees_images(), sees, "{settings:?}");
+        }
+    }
+}
+
+#[test]
 fn only_cloud_models_known_to_read_images_see_and_are_told_so() {
     let anthropic = ModelSettings::Anthropic {
-        model: "claude".into(),
+        model: "claude-sonnet-4-5".into(),
     };
     let openai = ModelSettings::OpenAiCompatible {
         base_url: OPENAI_BASE_URL.into(),
-        model: "gpt".into(),
+        model: "gpt-4o".into(),
     };
     let other = ModelSettings::OpenAiCompatible {
         base_url: "https://models.example.com/v1".into(),
@@ -552,7 +604,7 @@ fn anthropic(server: &FakeServer) -> PlannerModel {
     PlannerModel::new(
         Backend::Anthropic {
             base_url: server.url.clone(),
-            model: "claude-test".into(),
+            model: "claude-sonnet-4-5".into(),
         },
         credentials,
     )
@@ -682,7 +734,7 @@ fn anthropic_maps_each_error_to_a_typed_failure() {
     let mut keyless = PlannerModel::new(
         Backend::Anthropic {
             base_url: closed_port_url(),
-            model: "claude-test".into(),
+            model: "claude-sonnet-4-5".into(),
         },
         credentials,
     );
@@ -711,7 +763,7 @@ fn chatgpt(
                 resource,
             ),
             account: account.into(),
-            model: "gpt-test".into(),
+            model: "gpt-5".into(),
         },
         credentials.clone(),
     )
@@ -760,7 +812,7 @@ fn chatgpt_streams_with_the_plan_token_and_reports_each_failure() {
     assert_eq!(
         seen.json(),
         json!({
-            "model": "gpt-test",
+            "model": "gpt-5",
             "input": [
                 {"role": "developer", "content": "SYSTEM RULES"},
                 {"role": "user", "content": "Instruction 1: save the note"},

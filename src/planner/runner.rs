@@ -145,6 +145,9 @@ pub struct Task {
     /// The window each key press without a control was planned in. A key press goes
     /// wherever the focus is, so it runs only in that window.
     planned_in: HashMap<ActId, (Option<u64>, String)>,
+    /// The turn each act that points into a screenshot was chosen on: it plays only in
+    /// that turn, before another screenshot replaces the one it points into.
+    pointed_in: HashMap<ActId, u32>,
 }
 
 impl Task {
@@ -166,6 +169,7 @@ impl Task {
             writing: false,
             shown: None,
             planned_in: HashMap::new(),
+            pointed_in: HashMap::new(),
         }
     }
 
@@ -342,6 +346,11 @@ impl Task {
                                 self.new_steps += 1;
                             }
                             if let Record::Act(action) = &record
+                                && points_into_screenshot(&action.op)
+                            {
+                                self.pointed_in.insert(action.id, self.turns);
+                            }
+                            if let Record::Act(action) = &record
                                 && matches!(action.op, Op::Press { control: None, .. })
                             {
                                 self.planned_in
@@ -479,6 +488,20 @@ impl Task {
             return Ok(());
         }
 
+        if self
+            .pointed_in
+            .get(&act)
+            .is_some_and(|turn| *turn != self.turns)
+        {
+            self.queue.record(
+                act,
+                ActState::Failed(
+                    "it points into an earlier screenshot; point again into this one".into(),
+                ),
+            );
+            return Ok(());
+        }
+
         let attempt = (action.op.signature(), before.fingerprint());
         if self.attempts.get(&attempt).copied().unwrap_or_default() >= self.limits.max_repeats {
             return Err(Interrupt::Stop(Outcome::Stuck(Stuck::Repeated {
@@ -541,6 +564,11 @@ impl Task {
         let steps = (!self.writing).then_some(live.len());
         (index + 1, steps, goal)
     }
+}
+
+/// Whether `op` names pixels of the screenshot it was chosen on.
+fn points_into_screenshot(op: &Op) -> bool {
+    matches!(op, Op::Point { .. } | Op::Inspect { area: Some(_) })
 }
 
 /// Why a point or inspect action cannot be planned: the model does not see images, or
