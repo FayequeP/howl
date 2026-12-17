@@ -701,11 +701,14 @@ pub fn preview(task: &Task, desktop: &mut dyn ReplayDesktop, ui: &mut dyn Replay
             text.push_str(" (not on screen now)");
             missing.push(index + 1);
         }
-        ui.record(ReplayEvent::Shown {
-            step: index,
-            found: found.is_some(),
-        });
-        if ui.stopped() || !ui.show_step(&text, found.flatten()) {
+        let shown = !ui.stopped() && {
+            ui.record(ReplayEvent::Shown {
+                step: index,
+                found: found.is_some(),
+            });
+            ui.show_step(&text, found.flatten())
+        };
+        if !shown {
             return Previewed {
                 reply: SkillReply {
                     message: format!("Preview of \"{}\" stopped. Nothing was run.", task.name),

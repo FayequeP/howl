@@ -175,7 +175,8 @@ fn impact_label(impact: Impact) -> &'static str {
 
 /// Replay a saved task. Routine steps run without asking; a step whose recorded or live
 /// class is not routine asks every time; administrator prompts are refused. A step whose
-/// window or control cannot be found, or whose effect is not observed, stops the replay.
+/// window or control cannot be found, or whose effect is not observed, stops the replay;
+/// a step whose action the host reports as [`SKIPPED`] is left out and replay goes on.
 pub fn replay_task(
     task: &Task,
     supplied: &[(&str, &str)],
