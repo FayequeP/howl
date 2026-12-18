@@ -408,8 +408,10 @@ fn product_impact(impact: Impact) -> ProductImpact {
 
 /// Whether the window, once the pointer rests on a point action's start, still reads as
 /// in `chosen`, the capture the action was chosen on, near each of `points`: the same
-/// pixels there, or the same words as OCR (`read`) reads them in both. A pointer that
-/// reveals something, such as a hover that paints a new label, changes the words.
+/// pixels there, or the same shapes and the same words as OCR (`read`) reads them in
+/// both, as under a hover tint. A pointer that reveals something, such as a hover that
+/// paints a new label or icon, changes the shapes; the same words, or none, never make
+/// up for that.
 #[cfg(any(windows, test))]
 fn reads_the_same(
     chosen: &Frame,
@@ -425,10 +427,11 @@ fn reads_the_same(
     };
     points.iter().all(|&point| {
         !vision::changed_near(chosen, rested, &[point], NEAR_POINT)
-            || matches!(
-                (read(chosen, point).map(words), read(rested, point).map(words)),
-                (Some(before), Some(after)) if before == after
-            )
+            || !vision::restructured_near(chosen, rested, &[point], NEAR_POINT)
+                && matches!(
+                    (read(chosen, point).map(words), read(rested, point).map(words)),
+                    (Some(before), Some(after)) if before == after
+                )
     })
 }
 
@@ -875,8 +878,8 @@ impl State<'_, '_> {
             enabled: true,
         };
         // What Howl reads at each end: the element's own name, unless it is no click
-        // target and named only as its window is, and for anything but a named click
-        // target, the text OCR reads around the point too.
+        // target and named only as its window is, and the text OCR reads around the
+        // point, as a harmless name can sit on a painted Send.
         let mut read: Vec<Vec<Control>> = Vec::new();
         let mut unread = false;
         for (end, spot) in ends.iter().zip(&spots) {
@@ -892,11 +895,9 @@ impl State<'_, '_> {
                 .map(|found| control(found.name.clone(), role_name(found.role)))
                 .into_iter()
                 .collect();
-            if !named.is_some_and(|found| found.click_target) {
-                match self.desk.text_at(*end) {
-                    Some(text) => here.push(control(text, "text")),
-                    None => unread = true,
-                }
+            match self.desk.text_at(*end) {
+                Some(text) => here.push(control(text, "text")),
+                None => unread = true,
             }
             read.push(here);
         }
@@ -3564,26 +3565,38 @@ mod tests {
     }
 
     #[test]
-    fn only_a_named_click_target_skips_ocr() {
-        for (click_target, asked) in [(false, Some(Impact::Send)), (true, None)] {
-            let mut rig = canvas_rig();
-            let canvas = rig.desk.canvas.as_mut().unwrap();
-            canvas.found = Some(Found {
-                click_target,
-                ..found("Status", Role::Other, 31)
-            });
-            canvas.text = Some("SEND".into());
-            rig.run(
-                &mut task("click it"),
-                &mut one_point(CLICK_AT),
-                false,
-                usize::MAX,
-            );
-            assert_eq!(
-                reasons(&rig),
-                asked.map(Impact::reason).into_iter().collect::<Vec<_>>(),
-                "click target: {click_target}"
-            );
+    fn ocr_reads_around_every_point_click_whatever_is_named_there() {
+        for (name, role, click_target) in [
+            ("Status", Role::Other, false),
+            ("OK", Role::Button, true),
+            ("Item 3", Role::Other, true),
+            ("Invoice 42", Role::Other, true),
+        ] {
+            for (text, asked) in [
+                (Some("SEND"), Some(Impact::Send)),
+                (Some("Delete"), Some(Impact::Delete)),
+                (None, Some(Impact::Unknown)),
+                (Some(""), None),
+            ] {
+                let mut rig = canvas_rig();
+                let canvas = rig.desk.canvas.as_mut().unwrap();
+                canvas.found = Some(Found {
+                    click_target,
+                    ..found(name, role, 31)
+                });
+                canvas.text = text.map(str::to_owned);
+                rig.run(
+                    &mut task("click it"),
+                    &mut one_point(CLICK_AT),
+                    false,
+                    usize::MAX,
+                );
+                assert_eq!(
+                    reasons(&rig),
+                    asked.map(Impact::reason).into_iter().collect::<Vec<_>>(),
+                    "{name} reading {text:?}"
+                );
+            }
         }
     }
 
@@ -3619,6 +3632,99 @@ mod tests {
         assert!(
             !reads_the_same(&blank, &tinted, &at, words("Save", None)),
             "changed and unreadable"
+        );
+    }
+
+    #[test]
+    fn a_point_whose_shapes_change_as_the_pointer_arrives_is_not_sent() {
+        let blank = Canvas::blank(400, 300).frame;
+        let paint = |frame: &Frame,
+                     (left, top, right, bottom): (u32, u32, u32, u32),
+                     bgr: [u8; 3]| {
+            let mut frame = frame.clone();
+            for y in top..bottom {
+                for x in left..right {
+                    frame.bgra[((y * frame.width + x) * 4) as usize..][..3].copy_from_slice(&bgr);
+                }
+            }
+            frame
+        };
+        let tint = [255, 224, 192];
+        let row = paint(&blank, (0, 80, 400, 120), tint);
+        let mut can = paint(&row, (92, 84, 108, 116), [64, 64, 64]);
+        can = paint(&can, (95, 88, 105, 113), tint);
+        let label = paint(&blank, (200, 80, 260, 120), [96, 32, 0]);
+        let moved = paint(&blank, (80, 80, 140, 120), [96, 32, 0]);
+        let at = [(100, 100)];
+        let nothing = |_: &Frame, _| Some(String::new());
+        let send = |_: &Frame, _| Some("SEND".to_owned());
+        assert!(
+            reads_the_same(&blank, &row, &at, nothing),
+            "a hover tint on a row with no words"
+        );
+        assert!(
+            !reads_the_same(&blank, &can, &at, nothing),
+            "a hover that reveals an icon with no words"
+        );
+        assert!(
+            !reads_the_same(&label, &moved, &at, send),
+            "the same words moved onto the point"
+        );
+    }
+
+    #[test]
+    fn a_stop_before_an_inspects_screenshot_is_sent_does_not_count_it_shown() {
+        struct StopsWithTheImage {
+            stop: Rc<Cell<bool>>,
+            script: ScriptedModel,
+        }
+        impl Model for StopsWithTheImage {
+            fn sees_images(&self) -> bool {
+                true
+            }
+            fn reply<'a>(
+                &'a mut self,
+                prompt: &Prompt,
+            ) -> Box<dyn Iterator<Item = Result<String, ModelError>> + 'a> {
+                self.script.reply(prompt)
+            }
+            fn reply_if<'a>(
+                &'a mut self,
+                prompt: &Prompt,
+                may_send: &mut dyn FnMut() -> bool,
+            ) -> Box<dyn Iterator<Item = Result<String, ModelError>> + 'a> {
+                if prompt.image.is_some() {
+                    self.stop.set(true);
+                }
+                self.script.reply_if(prompt, may_send)
+            }
+        }
+        let mut rig = Rig::new();
+        rig.desk.canvas = Some(Canvas::blank(200, 100));
+        let mut plan = task("inspect the logo");
+        let mut model = StopsWithTheImage {
+            stop: rig.stop.clone(),
+            script: model(&[
+                &[
+                    r#"{"step":1,"goal":"Look at the logo"}"#,
+                    r#"{"act":1,"step":1,"do":"inspect"}"#,
+                ],
+                &[r#"{"done":"Looked at the logo."}"#],
+            ])
+            .seeing(),
+        };
+        let ended = rig.run(&mut plan, &mut model, true, usize::MAX);
+        assert!(
+            rig.log_lines()
+                .iter()
+                .all(|line| !line.contains("screenshot sent to the model")),
+            "no screenshot left"
+        );
+        assert_ne!(plan.queue().steps()[0].state, StepState::Done);
+        assert!(
+            ended.result.message.contains("0 steps done"),
+            "{}",
+            ended.result.message
         );
     }
 
@@ -7920,6 +8026,10 @@ mod tray {
             right: 380,
             bottom: 130,
         };
+        /// Once tinted, the window also paints an outlined bin with no words where the
+        /// pointer rests, as a row that reveals a delete icon on hover does, when this is
+        /// set.
+        static ICON_ON_HOVER: AtomicBool = AtomicBool::new(false);
         /// A button painted with the word SEND, which UI Automation cannot see.
         const SEND: RECT = RECT {
             left: 420,
@@ -8001,6 +8111,23 @@ mod tray {
                         &mut revealed,
                         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                     );
+                }
+                if TINTED.load(Ordering::SeqCst) && ICON_ON_HOVER.load(Ordering::SeqCst) {
+                    let grey = CreateSolidBrush(COLORREF(0x0040_4040));
+                    for (left, top, right, bottom, brush) in [
+                        (284, 84, 316, 89, grey),
+                        (288, 92, 312, 124, grey),
+                        (292, 96, 308, 120, white),
+                    ] {
+                        let part = RECT {
+                            left,
+                            top,
+                            right,
+                            bottom,
+                        };
+                        FillRect(dc, &part, brush);
+                    }
+                    let _ = DeleteObject(grey.into());
                 }
                 SelectObject(dc, previous);
                 let _ = DeleteObject(font.into());
@@ -8311,6 +8438,53 @@ mod tray {
                 let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
             assert!(revealed, "the pointer reached the point");
+            assert_eq!(
+                clicked,
+                Err("what is at the point changed when the pointer reached it".into())
+            );
+        }
+
+        #[test]
+        #[ignore = "requires an interactive Windows desktop"]
+        fn a_click_is_not_sent_when_the_pointer_reveals_an_icon_with_no_words_there() {
+            TINT_ON_HOVER.store(true, Ordering::SeqCst);
+            ICON_ON_HOVER.store(true, Ordering::SeqCst);
+            let window = open();
+            unsafe {
+                let _ = SetCursorPos(0, 0);
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            TINTED.store(false, Ordering::SeqCst);
+            let _ = unsafe { InvalidateRect(Some(window), None, false) };
+            std::thread::sleep(Duration::from_millis(200));
+            let frame = capture(window);
+            let size = (frame.width, frame.height);
+            let mut desk = LiveDesk {
+                scope: Some(WindowScope::attach(window, "Howl canvas fixture".into()).unwrap()),
+                nowhere: NoWindow,
+                desktop: NativeDesktop::new(),
+            };
+            let at = Point { x: 300, y: 100 };
+            let spot = desk.spot(at, size).expect("the point is on the fixture");
+            let clicked = desk.point(at, Pointer::Click, size, &[spot], &frame, &|| false);
+            let revealed = TINTED.load(Ordering::SeqCst);
+            let shown = capture(window);
+            TINT_ON_HOVER.store(false, Ordering::SeqCst);
+            ICON_ON_HOVER.store(false, Ordering::SeqCst);
+            unsafe {
+                let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            println!(
+                "OCR before: {:?}, after: {:?}",
+                ocr_near(&frame, (at.x, at.y)),
+                ocr_near(&shown, (at.x, at.y))
+            );
+            assert!(revealed, "the pointer reached the point");
+            assert_eq!(
+                rgb(&shown, 289, 100),
+                [0x40, 0x40, 0x40],
+                "the bin is shown"
+            );
             assert_eq!(
                 clicked,
                 Err("what is at the point changed when the pointer reached it".into())

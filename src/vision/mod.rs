@@ -20,6 +20,15 @@ const MAX_ZOOM: f64 = 4.0;
 const CHANNEL_NOISE: u8 = 24;
 /// Fewer changed pixels than this is noise, such as a blinking caret at 100% scale.
 const MIN_CHANGED_PIXELS: usize = 64;
+/// Neighbouring pixels whose brightness differs by more than this meet at an edge, such
+/// as a letter's or an icon's outline; a hover tint's own outline is fainter.
+const EDGE: u8 = 64;
+/// Neighbouring pixels whose brightness differs by less than this meet at no edge. An
+/// edge must cross from one to the other to count as appearing or vanishing, so one a
+/// tint only fades does not.
+const NO_EDGE: u8 = 32;
+/// Fewer edge pixels appearing or vanishing than this is noise, such as a blinking caret.
+const MIN_CHANGED_EDGES: usize = 48;
 
 /// One capture of a window's client area: `width` × `height` pixels, 4 bytes each in
 /// blue, green, red, unused order, top row first.
@@ -270,27 +279,81 @@ pub fn changed_near(
     if (before.width, before.height) != (after.width, after.height) {
         return true;
     }
-    points.iter().any(|&(x, y)| {
-        let around = |at: u32, side: u32, length: u32| {
-            let first = at.saturating_sub(side / 2).min(length);
-            (first, (first + side).min(length) - first)
-        };
-        let (left, width) = around(x, size.0, before.width);
-        let (top, height) = around(y, size.1, before.height);
-        let crop = |frame: &Frame| Frame {
-            width,
-            height,
-            bgra: (top..top + height)
-                .flat_map(|row| {
-                    let start = ((row * frame.width + left) * 4) as usize;
-                    frame.bgra[start..start + (width * 4) as usize]
-                        .iter()
-                        .copied()
-                })
-                .collect(),
-        };
-        changed(&crop(before), &crop(after))
+    points
+        .iter()
+        .any(|&point| changed(&near(before, point, size), &near(after, point, size)))
+}
+
+/// Whether the shapes in the area of `size` centred on any of `points` differ: a
+/// different window size, or enough edges, where neighbouring pixels differ sharply in
+/// brightness, that appear or vanish there. A hover tint shifts colours but keeps the
+/// outlines of what it covers, and its own outline is faint, so it changes no shape; a
+/// revealed icon or a moved word does.
+pub fn restructured_near(
+    before: &Frame,
+    after: &Frame,
+    points: &[(u32, u32)],
+    size: (u32, u32),
+) -> bool {
+    if (before.width, before.height) != (after.width, after.height) {
+        return true;
+    }
+    points.iter().any(|&point| {
+        let (before, after) = (
+            edges(&near(before, point, size)),
+            edges(&near(after, point, size)),
+        );
+        before
+            .iter()
+            .zip(&after)
+            .filter(|&(&a, &b)| (a < NO_EDGE && b > EDGE) || (a > EDGE && b < NO_EDGE))
+            .take(MIN_CHANGED_EDGES)
+            .count()
+            >= MIN_CHANGED_EDGES
     })
+}
+
+/// The part of `frame` of `size` centred on `(x, y)`, cut to the frame.
+fn near(frame: &Frame, (x, y): (u32, u32), size: (u32, u32)) -> Frame {
+    let around = |at: u32, side: u32, length: u32| {
+        let first = at.saturating_sub(side / 2).min(length);
+        (first, (first + side).min(length) - first)
+    };
+    let (left, width) = around(x, size.0, frame.width);
+    let (top, height) = around(y, size.1, frame.height);
+    Frame {
+        width,
+        height,
+        bgra: (top..top + height)
+            .flat_map(|row| {
+                let start = ((row * frame.width + left) * 4) as usize;
+                frame.bgra[start..start + (width * 4) as usize]
+                    .iter()
+                    .copied()
+            })
+            .collect(),
+    }
+}
+
+/// How sharply each pixel's brightness differs from its right and lower neighbours.
+fn edges(frame: &Frame) -> Vec<u8> {
+    let luma: Vec<u8> = frame
+        .bgra
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|[b, g, r, _]| {
+            ((29 * u16::from(*b) + 150 * u16::from(*g) + 77 * u16::from(*r)) >> 8) as u8
+        })
+        .collect();
+    let (width, height) = (frame.width as usize, frame.height as usize);
+    (0..width * height)
+        .map(|at| {
+            let right = (at % width + 1 < width).then(|| luma[at].abs_diff(luma[at + 1]));
+            let below = (at / width + 1 < height).then(|| luma[at].abs_diff(luma[at + width]));
+            right.max(below).unwrap_or(0)
+        })
+        .collect()
 }
 
 /// Wait up to `timeout` for the window to change from `before` and settle, capturing it

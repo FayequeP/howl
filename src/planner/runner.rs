@@ -349,6 +349,9 @@ impl Task {
             });
             // Reading the screen can take a while: a stop during the read sends nothing.
             if hands.inbox.stopped() {
+                if let Some(queue) = unshown {
+                    self.queue = queue;
+                }
                 return Outcome::Stopped;
             }
             self.feedback = None;
@@ -428,6 +431,9 @@ impl Task {
                     break;
                 }
                 if hands.inbox.stopped() {
+                    if let Some(queue) = unshown.take() {
+                        self.queue = queue;
+                    }
                     return Outcome::Stopped;
                 }
                 match stream.next() {
