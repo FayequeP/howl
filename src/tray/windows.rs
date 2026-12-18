@@ -4310,9 +4310,13 @@ mod tests {
         );
         // In that mode a "stop" is a Stop, never an instruction utterance.
         let mut listen = Listen::new(
-            Frames(VecDeque::from([half_second(), half_second()])),
+            Frames(VecDeque::from([
+                half_second(),
+                half_second(),
+                half_second(),
+            ])),
             NoWords,
-            Script(VecDeque::from([stop_hearing("stop"), None])),
+            Script(VecDeque::from([stop_hearing("stop"), None, None])),
         );
         listen.set_mode(ListenMode::Stop);
         assert_eq!(listen_events(&mut listen), [ListenEvent::Stop]);
