@@ -112,7 +112,8 @@ fn speak(work: Receiver<Command>, speaking: Arc<AtomicBool>) {
                 match work.recv_timeout(PUMP) {
                     Ok(Command::Say(text)) => {
                         let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
-                        speaking.store(true, Ordering::Relaxed);
+                        // Asking the voice to speak is not playback: `speaking` is only
+                        // ever SAPI's own running state, from the pump below.
                         let _ = voice.Speak(PCWSTR(text.as_ptr()), REPLACE, None);
                     }
                     Ok(Command::Stop) => {
