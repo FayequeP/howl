@@ -89,8 +89,8 @@ fn wait_for(timeout: Duration, stop: &dyn Fn() -> bool, mut seen: impl FnMut() -
 /// go only while `window` is in front; releases always go. Cleanup after an early end
 /// moves the pointer wherever the window is, presses a key only while it is in front,
 /// and never presses a mouse button.
-struct Sink {
-    window: HWND,
+pub(super) struct Sink {
+    pub(super) window: HWND,
 }
 
 impl Sink {
@@ -149,6 +149,23 @@ impl InputSink for Sink {
                 Held::Mouse(Button::Right) => mouse(0, 0, 0, MOUSEEVENTF_RIGHTUP),
                 Held::Key(code) => key(VIRTUAL_KEY(code), 0, KEYEVENTF_KEYUP),
             },
+            InputStep::Type(character) => {
+                if !self.in_front() {
+                    return false;
+                }
+                let inputs: Vec<INPUT> = character
+                    .encode_utf16(&mut [0; 2])
+                    .iter()
+                    .flat_map(|&unit| {
+                        [
+                            key(VIRTUAL_KEY(0), unit, KEYEVENTF_UNICODE),
+                            key(VIRTUAL_KEY(0), unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP),
+                        ]
+                    })
+                    .collect();
+                return unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) } as usize
+                    == inputs.len();
+            }
         };
         submit(input)
     }

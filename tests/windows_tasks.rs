@@ -192,6 +192,14 @@ impl ActionExecutor for Foreground<'_> {
     }
 }
 
+struct Drive<'a>(&'a mut NativeExecutor);
+
+impl ActionExecutor for Drive<'_> {
+    fn execute(&mut self, action: &Action, _: Route) -> Result<Receipt, ActionError> {
+        self.0.execute(action, Route::Drive)
+    }
+}
+
 fn run_step(
     reader: &mut dyn UiReader,
     events: &mut dyn UiEvents,
@@ -268,6 +276,54 @@ fn keys(window: &Window, modifiers: &[VIRTUAL_KEY], strokes: &[VIRTUAL_KEY]) {
         unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) } as usize,
         inputs.len()
     );
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn drive_types_a_long_line_into_notepad_exactly() {
+    let workspace = Workspace::new();
+    let name = format!("{}.txt", workspace.0.file_name().unwrap().to_string_lossy());
+    let document = workspace.0.join(&name);
+    fs::write(&document, "").expect("seed the empty document");
+    let notepad = Launched(
+        system_app("System32/notepad.exe")
+            .arg(&document)
+            .spawn()
+            .expect("launch Notepad"),
+    );
+    let mut window = window("Notepad opens the test document", || {
+        windows_with(
+            |title| title.contains(name.trim_end_matches(".txt")),
+            &["Notepad"],
+        )
+    });
+    let mut owner = 0;
+    unsafe { GetWindowThreadProcessId(window.0, Some(&mut owner)) };
+    window.1 = owner == notepad.0.id();
+    let (mut reader, mut events, mut actions) = native(&window);
+    wait_for(&mut reader, "Notepad editor", |e| e.role == Role::Edit);
+    let text = "Howl drove this line, one key at a time: 1, 2, 3! ".repeat(4);
+    let text = text.trim_end();
+    let started = Instant::now();
+    let outcome = run_step(
+        &mut reader,
+        &mut events,
+        &mut Drive(&mut actions),
+        &format!("type \"{text}\""),
+    );
+    assert!(matches!(outcome, StepOutcome::Completed(_)), "{outcome:?}");
+    assert!(
+        started.elapsed() >= howlpc::actions::input::TYPE_GAP * (text.len() as u32 - 1),
+        "Drive types one character at a time, a gap apart"
+    );
+    keys(&window, &[VK_CONTROL], &[VK_S]);
+    let saved = until("Notepad saves the test document", || {
+        fs::read_to_string(&document)
+            .ok()
+            .filter(|value| !value.is_empty())
+    });
+    assert_eq!(saved.trim_start_matches('\u{feff}'), text);
+    println!("  verified {} characters typed exactly", text.len());
 }
 
 #[test]

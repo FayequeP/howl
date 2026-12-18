@@ -10,7 +10,7 @@
 
 use super::{
     Held, HeldInputs, Input, InputWatch, MouseButton, PAUSED_TEXT, PREVIEW_TEXT, PauseLatch,
-    StopCheck, TaskControls, WORKING_TEXT, ask_timed, bar_origin, confirm_caption, confirm_note,
+    StopCheck, TaskControls, VK_ESCAPE, ask_timed, bar_origin, confirm_caption, confirm_note,
     from_pen_or_touch, howl_input, seconds_left,
 };
 use crate::activity_log::Answer;
@@ -57,6 +57,10 @@ pub const RESUME_EVENT: u32 = WM_APP + 10;
 /// Posted to the owner window when the user chose Go or Skip for a step in preview.
 const GO_EVENT: u32 = WM_APP + 11;
 const SKIP_EVENT: u32 = WM_APP + 12;
+/// Posted to the owner window when typing in front ended early and paused the command.
+const INTERRUPTED_EVENT: u32 = WM_APP + 13;
+/// Posted to the owner window when typing in front starts or ends.
+const DRIVE_EVENT: u32 = WM_APP + 14;
 
 const BAR_CLASS: PCWSTR = w!("HowlPCSafetyBar");
 const CONTINUE_ID: usize = 1;
@@ -130,12 +134,21 @@ pub fn handle_message(message: u32) -> bool {
         release_held();
         PENDING.fetch_or(PENDING_STOP, Ordering::SeqCst);
     } else if message == PAUSE_EVENT {
-        if controls.pause.touched() {
+        if controls.pause.touched() || controls.pause.is_paused() {
             release_held();
             set_bar_paused(true);
             PENDING.fetch_or(PENDING_PAUSE, Ordering::SeqCst);
         } else {
             PAUSE_POSTED.store(false, Ordering::SeqCst);
+        }
+    } else if message == INTERRUPTED_EVENT {
+        if controls.pause.is_paused() {
+            set_bar_paused(true);
+            PENDING.fetch_or(PENDING_PAUSE, Ordering::SeqCst);
+        }
+    } else if message == DRIVE_EVENT {
+        if !controls.pause.is_paused() && !controls.step.is_waiting() {
+            set_bar_previewing(false);
         }
     } else if message == RESUME_EVENT {
         if controls.pause.resume() {
@@ -165,7 +178,7 @@ fn set_bar_paused(paused: bool) {
         return;
     }
     unsafe {
-        let text: Vec<u16> = if paused { PAUSED_TEXT } else { WORKING_TEXT }
+        let text: Vec<u16> = if paused { PAUSED_TEXT } else { working_text() }
             .encode_utf16()
             .chain([0])
             .collect();
@@ -188,7 +201,7 @@ fn set_bar_previewing(previewing: bool) {
         let text: Vec<u16> = if previewing {
             PREVIEW_TEXT
         } else {
-            WORKING_TEXT
+            working_text()
         }
         .encode_utf16()
         .chain([0])
@@ -227,6 +240,42 @@ fn cursor() -> Option<(i32, i32)> {
         .map(|()| (point.x, point.y))
 }
 
+/// Howl is typing in front now.
+static DRIVING: AtomicBool = AtomicBool::new(false);
+
+/// What typing in front checks between keys: the running request's Stop and pause.
+struct TrayDrive(Arc<TaskControls>);
+
+impl howlpc::actions::input::DriveControl for TrayDrive {
+    fn halted(&self) -> bool {
+        self.0.drive_halted()
+    }
+
+    fn driving(&self, on: bool) {
+        DRIVING.store(on, Ordering::SeqCst);
+        post_to_owner(DRIVE_EVENT);
+    }
+
+    fn interrupted(&self) {
+        if self.0.drive_interrupted() {
+            post_to_owner(INTERRUPTED_EVENT);
+        }
+    }
+}
+
+fn post_to_owner(message: u32) {
+    let owner = OWNER.load(Ordering::SeqCst);
+    if owner != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(owner as *mut _)), message, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn working_text() -> &'static str {
+    super::working_text(DRIVING.load(Ordering::SeqCst))
+}
+
 /// The Stop bar and the input hooks, owned by the tray's window thread.
 pub struct SafetyControls {
     owner: HWND,
@@ -243,6 +292,7 @@ impl SafetyControls {
     pub fn new(owner: HWND, stop_message: u32, controls: Arc<TaskControls>) -> Self {
         OWNER.store(owner.0 as isize, Ordering::SeqCst);
         STOP_MESSAGE.store(stop_message, Ordering::SeqCst);
+        howlpc::actions::input::set_drive_control(Some(Arc::new(TrayDrive(controls.clone()))));
         *CONTROLS.lock().unwrap_or_else(PoisonError::into_inner) = Some(controls);
         Self {
             owner,
@@ -326,6 +376,7 @@ impl Drop for SafetyControls {
     fn drop(&mut self) {
         self.hooks = None;
         self.bar = None;
+        howlpc::actions::input::set_drive_control(None);
         OWNER.store(0, Ordering::SeqCst);
         CONTROLS
             .lock()
@@ -404,13 +455,20 @@ fn observe(
         .unwrap_or_else(PoisonError::into_inner)
         .as_mut()
         .is_some_and(|watch| watch.touched(input, now_ms(), ours));
+    // While Howl types in front, the user's Esc pauses the command too; Esc twice stops it.
+    let touched =
+        touched || (!ours && input == Input::KeyDown(VK_ESCAPE) && DRIVING.load(Ordering::SeqCst));
     if touched {
         post_pause();
     }
 }
 
-/// Pause the command as for any touch, once.
+/// Pause the command as for any touch: the latch at once, so typing in front halts
+/// before its next key, and the bar once the owner window runs the posted message.
 fn post_pause() {
+    if let Some(controls) = controls() {
+        controls.pause.touched();
+    }
     if PAUSE_POSTED.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -1037,7 +1095,12 @@ pub(crate) mod hook_probe {
 mod tests {
     use super::hook_probe::SERIAL;
     use super::*;
-    use crate::activity_log::ActivityLog;
+    use crate::{
+        activity_log::ActivityLog,
+        safety_controls::{DRIVING_TEXT, WORKING_TEXT},
+    };
+    use howlpc::actions::input::{Held as InputHeld, InputSink, InputStep, drive, typing_steps};
+    use std::cell::RefCell;
     use windows::Win32::Graphics::Gdi::HBRUSH;
 
     const TEST_STOP: u32 = WM_APP + 40;
@@ -1196,6 +1259,237 @@ mod tests {
                 None,
             )
             .unwrap()
+        }
+    }
+
+    /// Runs the window's posted messages, as the tray's loop does between keys.
+    fn pump() {
+        unsafe {
+            let mut message = MSG::default();
+            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+    }
+
+    fn bar_text() -> String {
+        let label = HWND(BAR_LABEL.load(Ordering::SeqCst) as *mut _);
+        let mut text = [0; 128];
+        let count = unsafe { GetWindowTextW(label, &mut text) };
+        String::from_utf16_lossy(&text[..count.max(0) as usize])
+    }
+
+    /// Records the keys typing in front sent and runs `between` after each character, as
+    /// the user's hand or the tray's loop would act while Howl types.
+    struct Keys<'a> {
+        sent: Vec<InputStep>,
+        between: &'a dyn Fn(),
+    }
+
+    impl InputSink for Keys<'_> {
+        fn send(&mut self, step: InputStep) -> bool {
+            self.sent.push(step);
+            if matches!(step, InputStep::Type(_)) {
+                (self.between)();
+            }
+            true
+        }
+    }
+
+    impl Keys<'_> {
+        fn typed(&self) -> String {
+            self.sent
+                .iter()
+                .filter_map(|step| match step {
+                    InputStep::Type(character) => Some(*character),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    /// Ctrl+A, then "abc" one key at a time, through the drive control the tray set.
+    fn type_in_front(keys: &mut Keys<'_>, in_front: &dyn Fn() -> bool) -> bool {
+        let mut steps = vec![
+            InputStep::Press(InputHeld::Key(0x11)),
+            InputStep::Press(InputHeld::Key(0x41)),
+            InputStep::Release(InputHeld::Key(0x41)),
+            InputStep::Release(InputHeld::Key(0x11)),
+        ];
+        steps.extend(typing_steps("abc").unwrap());
+        drive(
+            keys,
+            &steps,
+            in_front,
+            &|| true,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .is_ok()
+    }
+
+    /// A running command with the Stop bar up, as the tray shows it while it acts.
+    unsafe fn acting(id: u64) -> (HWND, Arc<TaskControls>, SafetyControls) {
+        unsafe {
+            let window = test_window(WINDOW_EX_STYLE(0));
+            TEST_WINDOW.store(window.0 as isize, Ordering::SeqCst);
+            let controls = Arc::new(TaskControls::new(ActivityLog::new(None)));
+            controls.active.store(id, Ordering::SeqCst);
+            let mut safety = SafetyControls::new(window, TEST_STOP, controls.clone());
+            safety.sync(true, true, &controls.pause);
+            // The command has been acting for a while, well past its settling time.
+            *WATCH.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some(InputWatch::new(now_ms().wrapping_sub(60_000), Some((0, 0))));
+            pump();
+            (window, controls, safety)
+        }
+    }
+
+    unsafe fn done(window: HWND, controls: &TaskControls, safety: SafetyControls) {
+        controls.pause.disarm();
+        drop(safety);
+        *WATCH.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        PAUSE_POSTED.store(false, Ordering::SeqCst);
+        unsafe {
+            let _ = DestroyWindow(window);
+        }
+    }
+
+    #[test]
+    fn stop_on_the_bar_ends_typing_in_front_before_its_next_key() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        unsafe {
+            let (window, controls, safety) = acting(5);
+            let stop = || {
+                let _ = PostMessageW(Some(window), TEST_STOP, WPARAM(0), LPARAM(0));
+                pump();
+            };
+            let mut keys = Keys {
+                sent: Vec::new(),
+                between: &stop,
+            };
+            assert!(!type_in_front(&mut keys, &|| true));
+            assert_eq!(keys.typed(), "a", "nothing went out after Stop");
+            done(window, &controls, safety);
+        }
+    }
+
+    #[test]
+    fn a_touch_or_esc_while_typing_halts_the_next_key_before_the_bar_updates() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        for input in [Input::MouseButton, Input::KeyDown(VK_ESCAPE)] {
+            unsafe {
+                let (window, controls, safety) = acting(10);
+                let hand = || observe(Some(input), None, false, false, false);
+                let mut keys = Keys {
+                    sent: Vec::new(),
+                    between: &hand,
+                };
+                assert!(!type_in_front(&mut keys, &|| true));
+                assert_eq!(keys.typed(), "a", "{input:?}: the busy tray ran no message");
+                assert!(controls.pause.is_paused());
+                pump();
+                assert_eq!(bar_text(), PAUSED_TEXT, "{input:?}");
+                done(window, &controls, safety);
+            }
+        }
+    }
+
+    #[test]
+    fn a_pause_between_the_outline_and_the_first_key_types_nothing() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        unsafe {
+            let (window, controls, safety) = acting(6);
+            observe(Some(Input::MouseButton), None, false, false, false);
+            pump();
+            assert!(controls.pause.is_paused());
+            let mut keys = Keys {
+                sent: Vec::new(),
+                between: &|| {},
+            };
+            assert!(!type_in_front(&mut keys, &|| true));
+            assert!(keys.sent.is_empty(), "not even Ctrl+A: {:?}", keys.sent);
+            done(window, &controls, safety);
+        }
+    }
+
+    #[test]
+    fn a_single_esc_while_typing_in_front_pauses_the_command() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        unsafe {
+            let (window, controls, safety) = acting(7);
+            observe(Some(Input::KeyDown(VK_ESCAPE)), None, false, false, false);
+            pump();
+            assert!(
+                !controls.pause.is_paused(),
+                "outside typing, one Esc does nothing"
+            );
+            let esc = || {
+                observe(Some(Input::KeyDown(VK_ESCAPE)), None, false, false, false);
+                pump();
+            };
+            let mut keys = Keys {
+                sent: Vec::new(),
+                between: &esc,
+            };
+            assert!(!type_in_front(&mut keys, &|| true));
+            assert_eq!(keys.typed(), "a");
+            assert!(controls.pause.is_paused(), "the command waits for Continue");
+            assert_eq!(bar_text(), PAUSED_TEXT);
+            done(window, &controls, safety);
+        }
+    }
+
+    #[test]
+    fn the_window_leaving_the_front_while_typing_pauses_the_command() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        unsafe {
+            let (window, controls, safety) = acting(8);
+            let gone = std::cell::Cell::new(false);
+            let switch_away = || gone.set(true);
+            let mut keys = Keys {
+                sent: Vec::new(),
+                between: &switch_away,
+            };
+            assert!(!type_in_front(&mut keys, &|| !gone.get()));
+            assert_eq!(keys.typed(), "a");
+            assert!(controls.pause.is_paused(), "the command waits for Continue");
+            pump();
+            assert_eq!(bar_text(), PAUSED_TEXT);
+            done(window, &controls, safety);
+        }
+    }
+
+    #[test]
+    fn the_stop_bar_says_driving_only_while_howl_types_in_front_and_hides_after() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        unsafe {
+            let (window, controls, mut safety) = acting(9);
+            assert_eq!(bar_text(), WORKING_TEXT);
+            let seen = RefCell::new(Vec::new());
+            let look = || {
+                pump();
+                seen.borrow_mut().push(bar_text());
+            };
+            let mut keys = Keys {
+                sent: Vec::new(),
+                between: &look,
+            };
+            assert!(type_in_front(&mut keys, &|| true));
+            assert!(
+                seen.borrow().iter().all(|text| text == DRIVING_TEXT),
+                "{:?}",
+                seen.borrow()
+            );
+            pump();
+            assert_eq!(bar_text(), WORKING_TEXT);
+            safety.sync(false, false, &controls.pause);
+            let bar = GetParent(HWND(BAR_LABEL.load(Ordering::SeqCst) as *mut _)).unwrap();
+            assert!(
+                !IsWindowVisible(bar).as_bool(),
+                "the bar hides when the command ends"
+            );
+            done(window, &controls, safety);
         }
     }
 
