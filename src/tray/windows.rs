@@ -378,7 +378,9 @@ struct App {
     /// A Live notice on screen until its few seconds pass, even when the tray is idle.
     notice: Option<(&'static str, Instant)>,
     target: Option<TargetWindow>,
-    pending_clarification: Option<(isize, PendingClarification)>,
+    /// The clarification waiting for the typed box: the window, when it was asked,
+    /// and what it said.
+    pending_clarification: Option<(isize, Instant, PendingClarification)>,
     /// The planner's open question.
     question: OpenQuestion,
     /// The request whose updates are shown. Updates from any other request are dropped.
@@ -847,7 +849,7 @@ impl App {
             if self
                 .pending_clarification
                 .as_ref()
-                .is_some_and(|(hwnd, _)| *hwnd != target.hwnd)
+                .is_some_and(|(hwnd, _, _)| *hwnd != target.hwnd)
             {
                 self.pending_clarification = None;
             }
@@ -1171,15 +1173,15 @@ impl App {
 
     fn close_typing(&mut self) {
         self.question.clear();
+        // The box is gone, so a clarification that waited for it is dismissed.
+        self.pending_clarification = None;
         if self.voice_status == Status::Typing && self.voice_status.update(Event::Dismissed) {
             self.render_voice_status();
         }
         // The box no longer has the microphone: a Live session takes it back, or
         // the one Live would have put back when it ended.
         self.open_for_live();
-        if std::mem::take(&mut self.reopen_mic) {
-            self.open_mic_when_free();
-        }
+        self.restore_mic();
     }
 
     /// Open the command box to type a correction for the running task. Nothing is
@@ -1322,6 +1324,9 @@ impl App {
             self.overlay = new_overlay();
         }
         self.render_voice_status();
+        // Run hides the box like Esc does: what it held is restored, or waits for
+        // the task the box started.
+        self.restore_mic();
         if !self.send(target, Job::Typed(text.to_string())) {
             self.finish_unstarted();
         }
@@ -2213,9 +2218,10 @@ impl App {
         self.apply_hands_free(before.mic, false);
         match reason {
             LiveEnd::Off | LiveEnd::Quiet if before.mic_open => {
-                // The typed box may hold the microphone: it is opened when it closes.
-                self.reopen_mic = self.box_open();
-                self.open_mic_when_free();
+                // The typed box (or a task) may hold the microphone: it is opened
+                // when it is free.
+                self.reopen_mic = !self.mic.is_open();
+                self.restore_mic();
             }
             _ => self.close_mic(),
         }
@@ -2280,12 +2286,19 @@ impl App {
         unsafe { IsWindowVisible(self.command).as_bool() }
     }
 
-    /// Open the hands-free microphone when nothing else has it.
-    fn open_mic_when_free(&mut self) {
-        if self.mic.is_open() || self.voice_status.is_active() || self.box_open() {
+    /// Open the microphone again once nothing else holds it, for Live or a session
+    /// that ended wanting it open. The box and a running task hold it until done.
+    fn restore_mic(&mut self) {
+        if self.mic.is_open() {
+            self.reopen_mic = false;
             return;
         }
-        self.toggle_mic();
+        if self.voice_status.is_active() || self.box_open() {
+            return;
+        }
+        if std::mem::take(&mut self.reopen_mic) {
+            self.toggle_mic();
+        }
     }
 
     /// An utterance Live accepted: its quiet limit starts over.
@@ -2321,9 +2334,11 @@ impl App {
         }
     }
 
-    /// After a command ends, Live listens again if it is still on.
+    /// After a command ends, Live listens again if it is still on, and a microphone
+    /// that waited for the task is restored.
     fn live_after_finish(&mut self) {
         self.open_for_live();
+        self.restore_mic();
     }
 
     /// Whether a question, approval, preview step, delete prompt, planner question or
@@ -2335,7 +2350,10 @@ impl App {
                 self.question.asked.map(|(_, at)| at),
                 at,
             ),
-            clarification: self.pending_clarification.is_some(),
+            clarification: self
+                .pending_clarification
+                .as_ref()
+                .is_some_and(|(_, asked, _)| live_session::question_open(Some(*asked), at)),
             during: self.questions.blocks(at),
         }
         .open()
@@ -2467,6 +2485,9 @@ impl App {
     unsafe fn escape(&mut self, window: HWND) {
         unsafe {
             self.stop_active_audio();
+            // Hidden first: closing the box restores the microphone it held, and an
+            // open box still counts as holding it.
+            let _ = ShowWindow(window, SW_HIDE);
             if window == self.command {
                 if self.correcting {
                     self.correcting = false;
@@ -2474,13 +2495,10 @@ impl App {
                 } else {
                     self.close_typing();
                 }
+                self.open_for_live();
             }
             if window == self.wizard_ui.window {
                 self.leave_demo();
-            }
-            let _ = ShowWindow(window, SW_HIDE);
-            if window == self.command {
-                self.open_for_live();
             }
         }
     }
@@ -3651,7 +3669,7 @@ fn control_notification(wparam: WPARAM) -> Option<usize> {
 /// a clarifying question is kept for that window.
 fn remember_finished(
     target: &mut Option<TargetWindow>,
-    pending: &mut Option<(isize, PendingClarification)>,
+    pending: &mut Option<(isize, Instant, PendingClarification)>,
     ended_in: Option<&TargetWindow>,
     clarification: Option<PendingClarification>,
 ) {
@@ -3660,7 +3678,7 @@ fn remember_finished(
     }
     *pending = clarification
         .zip(ended_in)
-        .map(|(clarification, window)| (window.hwnd, clarification));
+        .map(|(clarification, window)| (window.hwnd, Instant::now(), clarification));
 }
 
 /// The planner's open question: the window it was asked in (0 with no app window in
@@ -3703,12 +3721,12 @@ impl OpenQuestion {
 }
 
 fn pending_for(
-    pending: Option<&(isize, PendingClarification)>,
+    pending: Option<&(isize, Instant, PendingClarification)>,
     hwnd: isize,
 ) -> Option<PendingClarification> {
     pending
-        .filter(|(saved_hwnd, _)| *saved_hwnd == hwnd)
-        .map(|(_, pending)| pending.clone())
+        .filter(|(saved_hwnd, _, _)| *saved_hwnd == hwnd)
+        .map(|(_, _, pending)| pending.clone())
 }
 
 #[cfg(test)]

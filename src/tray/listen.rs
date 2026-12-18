@@ -183,12 +183,7 @@ fn listen(
                     }
                 }
                 let result = engine.as_mut().expect("the engine was just loaded").run(
-                    wanted,
-                    &shared,
-                    session.load(Ordering::Relaxed),
-                    &quit,
-                    &reset,
-                    &heard,
+                    wanted, &shared, &session, &quit, &reset, &heard,
                 );
                 if let Err(detail) = result {
                     failed = Some(wanted);
@@ -257,7 +252,7 @@ impl Engine {
         &mut self,
         mode: Mode,
         shared: &AtomicU8,
-        session: u64,
+        session: &AtomicU64,
         quit: &AtomicBool,
         reset: &AtomicBool,
         heard: &Sender<Heard>,
@@ -268,6 +263,11 @@ impl Engine {
             .map_err(|_| "Could not start listening on your microphone.".to_string())?;
         // The stream starts now: an utterance's position in it maps back to a time.
         let stream_started = Instant::now();
+        // The session the words are stamped with. A quick close and reopen changes
+        // it while the mode looks the same both times, so it is followed here too:
+        // what was heard before the change belongs to the closed microphone.
+        let mut session_id = session.load(Ordering::Relaxed);
+        self.listen.set_session(session_id);
         loop {
             if quit.load(Ordering::Relaxed) {
                 self.release();
@@ -275,6 +275,11 @@ impl Engine {
             }
             if reset.swap(false, Ordering::Relaxed) {
                 self.listen.reset_idle();
+            }
+            let latest = session.load(Ordering::Relaxed);
+            if latest != session_id {
+                session_id = latest;
+                self.listen.set_session(session_id);
             }
             if self.listen.mode() != mode || shared_mode(shared) != mode {
                 self.release();
@@ -289,7 +294,7 @@ impl Engine {
                 match self.listen.poll() {
                     Ok(Some(ListenEvent::Utterance { text, began })) => {
                         let _ = heard.send(Heard::Utterance {
-                            session,
+                            session: session_id,
                             text,
                             began: stream_started + began,
                         });

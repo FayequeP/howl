@@ -214,6 +214,8 @@ pub struct Listen<C, O, S> {
     heard: usize,
     /// Where the sound of the utterance being heard began, in samples.
     utterance_began: usize,
+    /// The open microphone's session: it changes when the mic closed and reopened.
+    session: u64,
     stop_started: bool,
     stopped: bool,
     idle_sent: bool,
@@ -237,6 +239,7 @@ impl<C: PcmCapture, O: SpeechDecoder, S: StopDecoder> Listen<C, O, S> {
             utterance: 0,
             heard: 0,
             utterance_began: 0,
+            session: 0,
             stop_started: false,
             stopped: false,
             idle_sent: false,
@@ -267,6 +270,24 @@ impl<C: PcmCapture, O: SpeechDecoder, S: StopDecoder> Listen<C, O, S> {
         if mode != Mode::Off {
             self.settle = SETTLE_SAMPLES;
         }
+    }
+
+    /// The open microphone's session. It changes when the microphone closes and
+    /// reopens, even when the mode looks the same both times: words heard under the
+    /// old session belong to a microphone that is gone, so the segment in progress
+    /// is dropped rather than delivered as the new session's.
+    pub fn set_session(&mut self, session: u64) {
+        if std::mem::replace(&mut self.session, session) == session {
+            return;
+        }
+        self.open.discard();
+        self.vad.reset();
+        self.carry.clear();
+        self.pre_roll.clear();
+        self.utterance = 0;
+        self.utterance_began = 0;
+        self.events
+            .retain(|event| !matches!(event, ListenEvent::Utterance { .. }));
     }
 
     /// Leaving the stop watch: the recognizer's final result is judged, and a stop
@@ -620,6 +641,24 @@ mod tests {
         fn discard(&mut self) {}
     }
 
+    /// An instruction decoder that names each utterance it finishes, in order.
+    #[derive(Default)]
+    struct Words(usize);
+
+    impl SpeechDecoder for Words {
+        fn start(&mut self) -> Result<(), VoiceUnavailable> {
+            Ok(())
+        }
+        fn accept(&mut self, _pcm: &[i16]) -> Result<DecodeUpdate, VoiceUnavailable> {
+            Ok(DecodeUpdate::Partial(String::new()))
+        }
+        fn finish(&mut self) -> Result<String, VoiceUnavailable> {
+            self.0 += 1;
+            Ok(format!("utterance {}", self.0))
+        }
+        fn discard(&mut self) {}
+    }
+
     /// The stop check with one scripted hearing per frame fed to it.
     struct Script(VecDeque<Option<StopHearing>>);
 
@@ -641,7 +680,7 @@ mod tests {
         vec![0; SAMPLE_RATE as usize / 2]
     }
 
-    fn events(listen: &mut Listen<Frames, NoWords, Script>) -> Vec<ListenEvent> {
+    fn events<O: SpeechDecoder>(listen: &mut Listen<Frames, O, Script>) -> Vec<ListenEvent> {
         let mut events = Vec::new();
         while let Ok(Some(event)) = listen.poll() {
             events.push(event);
@@ -687,6 +726,46 @@ mod tests {
             [],
             "without a Live session, a running command hears nothing but stops"
         );
+    }
+
+    #[test]
+    fn a_quick_close_and_reopen_moves_the_listener_to_the_new_session() {
+        let loud = || vec![12_000; SAMPLE_RATE as usize / 2];
+        let quiet = || vec![0; SAMPLE_RATE as usize / 2];
+        let mut listen = Listen::new(
+            Frames(Vec::new()),
+            Words::default(),
+            Script(VecDeque::new()),
+        );
+        listen.set_mode(Mode::Open);
+        listen.set_session(1);
+        // The settle window after the mode change.
+        listen.capture.0.push(quiet());
+        assert_eq!(events(&mut listen), []);
+        // A segment begins under session 1...
+        listen.capture.0.extend([loud(), quiet()]);
+        assert_eq!(events(&mut listen), [], "it is still being heard");
+        // ...and the microphone closes and reopens before it ends. The mode looks
+        // the same both times, but the session changed.
+        listen.set_session(2);
+        // Silence now belongs to the new session: the old segment never ends, so it
+        // is never delivered.
+        listen.capture.0.extend([quiet(), quiet()]);
+        assert_eq!(
+            events(&mut listen),
+            [],
+            "the segment that began before the change is dropped"
+        );
+        // The three utterances after the reopen are delivered, in order.
+        for n in 1..=3 {
+            listen.capture.0.extend([loud(), quiet(), quiet()]);
+            let heard = events(&mut listen);
+            assert_eq!(heard.len(), 1, "{heard:?}");
+            let ListenEvent::Utterance { text, .. } = &heard[0] else {
+                panic!("{heard:?}")
+            };
+            assert_eq!(text, &format!("utterance {n}"));
+        }
     }
 
     #[test]
