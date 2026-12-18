@@ -3,7 +3,9 @@ use super::{
     contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route},
     input::{self, Held, InputStep, TYPE_GAP, Unplayed},
     is_letter_or_digit,
-    messages::{MessagedControl, WindowMessage, classic_control, window_message},
+    messages::{
+        MessagedControl, WindowMessage, check_box_toggles_itself, classic_control, window_message,
+    },
     receipt_for, spoken_append_needs_separator,
 };
 use crate::{
@@ -424,43 +426,92 @@ fn is_target_control(
     thread != 0 && target_process == Some(owner) && element_process == Some(owner)
 }
 
-/// Sends one window message to `handle`. `Ok(false)` when the control's class or style
-/// cannot carry it, and [`ActionError::Interrupted`] for a sent message that timed out,
-/// since the control may still act on it.
-fn send_control_message(handle: HWND, message: &WindowMessage) -> Result<bool, ActionError> {
+/// Sends one window message to a control of `target`. `Ok(false)` when the control's
+/// class or style cannot carry it, when a click would notify a window that is not
+/// the target's, and for a check box that did not change. [`ActionError::Interrupted`]
+/// is a sent message that timed out, since the control may still act on it.
+fn send_control_message(
+    target: HWND,
+    handle: HWND,
+    message: &WindowMessage,
+) -> Result<bool, ActionError> {
     let Some(control) = classic_control(&class_name(handle), control_style(handle)) else {
         return Ok(false);
     };
     match message {
-        WindowMessage::Click => click_control(handle, control),
+        WindowMessage::Click => click_control(target, handle, control),
         WindowMessage::SetText(_) if control != MessagedControl::Edit => Ok(false),
         WindowMessage::SetText(text) => set_control_text(handle, text),
     }
 }
 
+/// The parent a click notification may go to: the target window or a descendant of
+/// it, in the target's process. A window hierarchy can cross processes, so the
+/// recipient is checked and not only the control.
+fn notification_parent(target: HWND, handle: HWND) -> Option<HWND> {
+    let parent = unsafe { GetParent(handle) }.ok()?;
+    let mut target_process = 0;
+    let mut parent_process = 0;
+    unsafe { GetWindowThreadProcessId(target, Some(&mut target_process)) };
+    unsafe { GetWindowThreadProcessId(parent, Some(&mut parent_process)) };
+    (target_process != 0
+        && parent_process == target_process
+        && (parent == target || unsafe { IsChild(target, parent) }.as_bool()))
+    .then_some(parent)
+}
+
+/// Notifies `parent` of a click on `handle` the way the control itself would after a
+/// real click.
+fn notify_click(parent: HWND, handle: HWND) -> bool {
+    let id = unsafe { GetDlgCtrlID(handle) };
+    let command = WPARAM(((BN_CLICKED as usize) << 16) | (id as usize & 0xffff));
+    unsafe { PostMessageW(Some(parent), WM_COMMAND, command, LPARAM(handle.0 as isize)) }.is_ok()
+}
+
 /// Notifies a control's parent the way the control would after a click, instead of
 /// `BM_CLICK`: `BM_CLICK` delivers a simulated mouse press, which moves the keyboard
-/// focus in the target window. A check box is set to its toggled state first, since
-/// `BN_CLICKED` alone would not change it.
-fn click_control(handle: HWND, control: MessagedControl) -> Result<bool, ActionError> {
-    if control == MessagedControl::CheckBox {
-        let checked = send_bounded(handle, BM_GETCHECK, WPARAM(0), LPARAM(0))?;
-        let next = if checked == BST_CHECKED.0 as usize {
+/// focus in the target window. A check box that toggles itself is set to its toggled
+/// state first; a manual one is changed by its app when it handles the notification.
+/// A check box whose state did not change is not reported as acted on.
+fn click_control(
+    target: HWND,
+    handle: HWND,
+    control: MessagedControl,
+) -> Result<bool, ActionError> {
+    let Some(parent) = notification_parent(target, handle) else {
+        return Ok(false);
+    };
+    if control != MessagedControl::CheckBox {
+        return Ok(notify_click(parent, handle));
+    }
+    let before = send_bounded(handle, BM_GETCHECK, WPARAM(0), LPARAM(0))?;
+    if check_box_toggles_itself(control_style(handle)) {
+        let next = if before == BST_CHECKED.0 as usize {
             BST_UNCHECKED
         } else {
             BST_CHECKED
         };
         send_bounded(handle, BM_SETCHECK, WPARAM(next.0 as usize), LPARAM(0))?;
     }
-    let Ok(parent) = (unsafe { GetParent(handle) }) else {
+    if !notify_click(parent, handle) {
         return Ok(false);
-    };
-    let id = unsafe { GetDlgCtrlID(handle) };
-    let command = WPARAM(((BN_CLICKED as usize) << 16) | (id as usize & 0xffff));
-    Ok(
-        unsafe { PostMessageW(Some(parent), WM_COMMAND, command, LPARAM(handle.0 as isize)) }
-            .is_ok(),
-    )
+    }
+    check_state_changed(handle, before)
+}
+
+/// Waits at most [`MESSAGE_TIMEOUT`] for the check state to leave `before`: an app
+/// changes a manual check box only after it handles the notification.
+fn check_state_changed(handle: HWND, before: usize) -> Result<bool, ActionError> {
+    let deadline = Instant::now() + Duration::from_millis(MESSAGE_TIMEOUT.into());
+    loop {
+        if send_bounded(handle, BM_GETCHECK, WPARAM(0), LPARAM(0))? != before {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Sends `message` to `handle` and waits at most [`MESSAGE_TIMEOUT`] for it to be
@@ -546,7 +597,7 @@ impl NativeExecutor {
         let Some(message) = window_message(control, operation) else {
             return Ok(false);
         };
-        send_control_message(handle, &message)
+        send_control_message(self.session.window, handle, &message)
     }
 
     fn foreground(

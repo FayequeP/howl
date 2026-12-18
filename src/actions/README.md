@@ -22,10 +22,14 @@ Two executors carry out actions:
   click, a check box is set to its toggled state and then reported, and any other
   class - `Static`, a rich edit, a custom class - gets nothing. It goes only to a
   child window of the target window, owned by the target's process, and the
-  element must be of that process too. The pointer never moves and focus is never
-  taken: a click is the `WM_COMMAND` with `BN_CLICKED` the control would send its
-  parent, never `BM_CLICK`, which delivers a mouse press and moves the keyboard
-  focus. A password or read-only edit is never written. No key is ever sent this
+  element must be of that process too, and a click's notification goes only to a
+  parent that is the target window or its descendant, in the target's process.
+  The pointer never moves and focus is never taken: a click is the `WM_COMMAND`
+  with `BN_CLICKED` the control would send its parent, never `BM_CLICK`, which
+  delivers a mouse press and moves the keyboard focus. An automatic check box is
+  set to its toggled state first, a manual one is left to its app, and a check box
+  that did not change is not reported as acted on. A password or read-only edit is
+  never written. No key is ever sent this
   way, so a shortcut with modifiers cannot be posted. `WM_SETTEXT` is sent, since
   the system copies a string across processes only for the `SendMessage` family,
   with a 1 s timeout whose expiry is reported as interrupted because the control

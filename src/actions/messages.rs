@@ -51,6 +51,14 @@ pub(crate) fn classic_control(class: &str, style: u32) -> Option<MessagedControl
     }
 }
 
+/// Whether a check box of `style` changes its own state when clicked (`BS_AUTO*`). A
+/// manual box leaves the change to its app, which makes it when it handles the
+/// notification.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn check_box_toggles_itself(style: u32) -> bool {
+    style & BS_TYPE_MASK == BS_AUTOCHECKBOX
+}
+
 /// The window message for `control` when UI Automation has no pattern for `operation`,
 /// or `None` when a message cannot carry it. Only button-like controls and text boxes
 /// are covered, and no message carries a key.
@@ -86,6 +94,8 @@ mod tests {
         assert_eq!(classic_control("button", BS_AUTOCHECKBOX), Some(CheckBox));
         assert_eq!(classic_control("Edit", 0), Some(Edit));
         assert_eq!(classic_control("edit", 0x0004), Some(Edit), "ES_MULTILINE");
+        assert!(check_box_toggles_itself(BS_AUTOCHECKBOX));
+        assert!(!check_box_toggles_itself(BS_CHECKBOX));
         for (class, style) in [
             ("Static", 0),
             ("RichEdit50W", 0),
