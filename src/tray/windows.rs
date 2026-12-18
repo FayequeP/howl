@@ -3212,6 +3212,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires Windows: the Windows CI job runs it with --ignored"]
     fn updating_the_tooltip_keeps_the_tray_icon_and_menu_after_explorer_restarts() {
         // Explorer's restart re-adds the icon from the same data, so a tooltip change
         // must keep the icon and callback flags.
