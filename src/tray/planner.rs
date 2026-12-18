@@ -2776,8 +2776,10 @@ pub fn run(
     clock: &dyn Clock,
     timeout: Duration,
 ) -> Ended {
-    // While this task runs, the tray hands it what the user types or says.
-    let _taking = corrections.taking();
+    // While this task runs, the tray hands it what the user types or says. A task
+    // opened by [`Tasks::plan`] already opened the line, before the model loaded: it is
+    // not cleared here, or a correction given during the load would be lost.
+    let _taking = (!corrections.takes()).then(|| corrections.taking());
     let drive = people.presenter.drive() && planned.replayed.is_none();
     let state = RefCell::new(State {
         desk,
@@ -4623,6 +4625,51 @@ mod tests {
             }
             self.inner.reply(prompt)
         }
+    }
+
+    /// A correction given before the task runs, while the local model is still
+    /// loading (the tray opens the line then), is kept, not cleared when the task
+    /// starts, and reaches the first turn. A task is never told it is a quick command.
+    #[test]
+    fn a_correction_while_the_local_model_loads_is_taken() {
+        let mut rig = Rig::new();
+        let line = CorrectionLine::default();
+        // The tray opens the line before the model loads, and the user corrects
+        // while it loads.
+        line.begin();
+        assert!(line.push("actually, use the other file"));
+        let mut planned = task("open the file");
+        let mut model = model(&[&[r#"{"done":"Opened the other file."}"#]]);
+        rig.run_inbox(
+            &mut planned,
+            &mut model,
+            Answer::Approved,
+            usize::MAX,
+            &mut line.clone(),
+            &line,
+        );
+
+        assert!(
+            model.prompts[0]
+                .user
+                .contains("actually, use the other file"),
+            "{}",
+            model.prompts[0].user
+        );
+        assert!(
+            rig.log_lines()
+                .iter()
+                .any(|logged| logged.contains("Correction received")),
+            "{:?}",
+            rig.log_lines()
+        );
+        assert!(
+            !rig.log_lines()
+                .iter()
+                .any(|logged| logged.contains(crate::correction::QUICK_COMMAND)),
+            "a planner task is never refused as a quick command: {:?}",
+            rig.log_lines()
+        );
     }
 
     /// A correction given while an action is outlined stops that action from playing:
@@ -13841,6 +13888,9 @@ mod tray {
             status: &dyn Fn(&str),
             corrections: &CorrectionLine,
         ) -> (Option<TargetWindow>, StepResult, bool) {
+            // While this task runs, the tray hands it what the user types or says. It
+            // opens before the model loads, so a correction given meanwhile is kept.
+            let _taking = corrections.taking();
             let replayed = task.replayed.clone();
             let not_run = |message: String| {
                 let mut result = grammar.clone().unwrap_or_else(|| StepResult {

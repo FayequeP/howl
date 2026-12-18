@@ -23,10 +23,21 @@ use std::{
 /// corrections, so the text cannot go to it.
 pub const QUICK_COMMAND: &str = "Still running a quick command. Try again in a moment.";
 
-/// What a press of the talk shortcut does while a command runs and no box is open:
-/// say why a correction cannot be taken, or `None` to listen for one.
-pub fn press(takes: bool) -> Option<&'static str> {
-    (!takes).then_some(QUICK_COMMAND)
+/// Where a notice about a correction is shown: the tray's overlay hint, or a test's.
+pub trait Hints {
+    fn hint(&mut self, text: &str);
+}
+
+/// A press of the talk shortcut while a command runs and no box is open: listen for a
+/// correction when the task takes one, or show why it cannot. Returns whether to
+/// listen. The command window is hidden while a command runs, so a refusal has to go to
+/// the overlay hint to be seen at all.
+pub fn pressed(takes: bool, hints: &mut dyn Hints) -> bool {
+    if takes {
+        return true;
+    }
+    hints.hint(QUICK_COMMAND);
+    false
 }
 
 /// The correction line of one request, shared between the tray window and its task.
@@ -278,15 +289,30 @@ mod tests {
         assert_eq!(line.next().as_deref(), Some("blue"));
     }
 
-    /// During a quick command the shortcut says exactly why it cannot correct.
+    /// During a quick command the shortcut shows exactly why it cannot correct, as a
+    /// hint the user can see: the command window is hidden while a command runs.
     #[test]
-    fn the_shortcut_during_a_quick_command_shows_the_refusal() {
-        assert_eq!(press(true), None, "a planner task takes the correction");
-        assert_eq!(
-            press(false),
-            Some("Still running a quick command. Try again in a moment."),
-            "a quick command reads no corrections, and says so"
+    fn the_quick_command_refusal_is_shown_as_a_hint() {
+        #[derive(Default)]
+        struct Shown(Vec<String>);
+        impl Hints for Shown {
+            fn hint(&mut self, text: &str) {
+                self.0.push(text.to_owned());
+            }
+        }
+        let mut shown = Shown::default();
+        assert!(
+            !pressed(false, &mut shown),
+            "a quick command takes no correction"
         );
+        assert_eq!(
+            shown.0,
+            ["Still running a quick command. Try again in a moment."],
+            "the user sees it on the overlay"
+        );
+        let mut shown = Shown::default();
+        assert!(pressed(true, &mut shown), "a planner task listens");
+        assert!(shown.0.is_empty(), "there is nothing to refuse");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use crate::{
     activity_log::{ActivityLog, Answer, Entry},
-    correction::{self, CorrectionEnd, CorrectionLine, QUICK_COMMAND},
+    correction::{self, CorrectionEnd, CorrectionLine, Hints, QUICK_COMMAND},
     demo_note::DemoNote,
     guide::Tour,
     instance::Instance,
@@ -145,6 +145,18 @@ enum WorkerEvent {
     PracticeStarted,
     PracticePartial(String),
     PracticeFinished(std::result::Result<Option<String>, String>),
+}
+
+/// Shows a notice about a correction as the overlay's hint, where the user sees it
+/// even while the command window is hidden.
+struct TrayHints<'a> {
+    app: &'a mut App,
+}
+
+impl Hints for TrayHints<'_> {
+    fn hint(&mut self, text: &str) {
+        self.app.show_hint(text, 6);
+    }
 }
 
 /// A push-to-talk capture for a correction, from the press until it is let go.
@@ -828,10 +840,13 @@ impl App {
                 && !self.asking
                 && !self.controls.step.is_waiting()
             {
-                // A task takes the correction; a quick command says why it cannot.
-                match correction::press(self.corrections.takes()) {
-                    Some(refusal) => unsafe { set_text(self.result, refusal) },
-                    None => self.start_correction_capture(),
+                // A task takes the correction; a quick command says why it cannot, as
+                // a hint on the overlay: the command window is hidden while a command
+                // runs, so a label there would never be seen.
+                let takes = self.corrections.takes();
+                let mut hints = TrayHints { app: self };
+                if correction::pressed(takes, &mut hints) {
+                    hints.app.start_correction_capture();
                 }
             }
             return;
@@ -918,6 +933,17 @@ impl App {
             );
             show(self.command, self.command_edit);
         }
+    }
+
+    /// Show `text` on the overlay hint for `seconds`, as the tray shows a status: the
+    /// user sees it even while the command window is hidden.
+    fn show_hint(&mut self, text: &str, seconds: u64) {
+        if self.overlay.is_none() {
+            self.overlay = WindowsOverlay::new().ok();
+        }
+        self.voice_hint_detail = Some(text.to_owned());
+        self.render_voice_status();
+        self.schedule_hide(seconds);
     }
 
     /// Let the command go on after a correction. Giving one is a touch of the
