@@ -81,6 +81,17 @@ fn ready_local<'a>(
     }
 }
 
+/// A task's window attached again, or `None` when it could not be because it closed
+/// after the user pressed Stop: the task then ends as stopped, with the steps already
+/// done. Any other failure to attach is the error.
+fn reattached<S, E>(attached: Result<S, E>, stopped: &dyn Fn() -> bool) -> Result<Option<S>, E> {
+    match attached {
+        Ok(scope) => Ok(Some(scope)),
+        Err(_) if stopped() => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// A local model that could not be readied: every reply is its error.
 struct Unready(ModelError);
 
@@ -7322,6 +7333,38 @@ mod tests {
         assert_eq!(ended.result.message, "Stopped. 1 step done.");
     }
 
+    #[test]
+    fn a_window_closed_before_a_stop_during_the_load_ends_the_task_as_stopped() {
+        let mut rig = Rig::new();
+        let mut planned = task("fill the form");
+        let mut first = model(&[
+            &[
+                r#"{"step":1,"goal":"Name is Asha"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":1,"text":"Asha"}"#,
+            ],
+            &[r#"{"ask":"Which email?"}"#],
+        ]);
+        rig.run(&mut planned, &mut first, true, usize::MAX);
+
+        planned.instruct("asha@example.com");
+        assert_eq!(reattached(Err::<(), _>("closed"), &|| false), Err("closed"));
+        rig.stop.set(true);
+        let stop = rig.stop.clone();
+        assert_eq!(reattached(Err::<(), _>("closed"), &|| stop.get()), Ok(None));
+        rig.desk.nothing_in_front = true;
+        let ended = rig.run(
+            &mut planned,
+            &mut Unready(ModelError::not_sent()),
+            true,
+            usize::MAX,
+        );
+
+        assert_eq!(ended.result.outcome, StepOutcome::Stopped);
+        assert!(ended.result.executed_any);
+        assert_eq!(ended.result.message, "Stopped. 1 step done.");
+        assert_eq!(rig.actions(), ["type \"Asha\" into Name"]);
+    }
+
     /// Renews its sign-in before sending, and while it renews the user does `meanwhile`.
     struct RenewsFirst<F: FnMut()> {
         meanwhile: F,
@@ -12359,14 +12402,15 @@ mod tray {
                 }
             };
             let scope = match target {
-                Some(target) => {
-                    match WindowScope::attach(HWND(target.hwnd as *mut _), target.title.clone()) {
-                        Ok(scope) => Some(scope),
-                        Err(_) => {
-                            return not_run(format!("Could not connect to \"{}\".", target.title));
-                        }
+                Some(target) => match reattached(
+                    WindowScope::attach(HWND(target.hwnd as *mut _), target.title.clone()),
+                    people.stopped,
+                ) {
+                    Ok(scope) => scope,
+                    Err(_) => {
+                        return not_run(format!("Could not connect to \"{}\".", target.title));
                     }
-                }
+                },
                 None => None,
             };
             let mut desk = LiveDesk {
