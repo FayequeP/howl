@@ -8,6 +8,9 @@
 //! cargo run --release --example planner_trial -- <llama-server> <model.gguf> [runs] [task]
 //! ```
 //!
+//! Set `TRIAL_WARM` to read the system prompt after the start and before the first
+//! task, as the tray does before a task's time limit starts.
+//!
 //! The model must be one of the catalog's pinned files. Each run prints its replies to
 //! stderr and a JSON line to stdout. Linux only: the runtime and model are linked into
 //! a temporary install folder.
@@ -531,6 +534,11 @@ mod trial {
         let load = started.elapsed();
         let pid = model.process_id().unwrap();
         eprintln!("{} loaded in {:.1}s", spec.name, load.as_secs_f64());
+        let warming = Instant::now();
+        if env::var_os("TRIAL_WARM").is_some() {
+            model.warm(&mut || true).expect("the warm-up");
+        }
+        let warm = warming.elapsed();
 
         for (task, instruction) in TASKS {
             if only.as_deref().is_some_and(|only| only != *task) {
@@ -581,6 +589,7 @@ mod trial {
                     "first_action_s": since(screen.first_action),
                     "total_s": total.as_secs_f64(),
                     "load_s": load.as_secs_f64(),
+                    "warm_s": warm.as_secs_f64(),
                     "peak_rss_mib": peak_rss_kib(pid).map(|kib| kib / 1024),
                 });
                 println!("{line}");

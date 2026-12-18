@@ -23,6 +23,7 @@ use crate::{
 use howlpc::{
     actions::{FixtureExecutor, contract::Operation},
     core::contract::{SplitScope, StepOutcome},
+    llm::server::SharedModel,
     overlay::{
         WindowsOverlay,
         contract::{GuideStep, Overlay, TargetRect, WolfState},
@@ -294,6 +295,8 @@ struct App {
     asking: bool,
     /// Pause and log state shared with the command thread.
     controls: Arc<TaskControls>,
+    /// The local model, warmed up at start and kept for the command thread.
+    local: SharedModel,
     /// The Stop bar and the input hooks that pause a command.
     safety: SafetyControls,
     /// The wolf a running saved-task replay asked for, such as Asking while its
@@ -354,6 +357,8 @@ impl App {
             let controls = Arc::new(TaskControls::new(ActivityLog::new(
                 ActivityLog::default_path(),
             )));
+            let local = SharedModel::default();
+            planner::warm_up(&local);
             let hotkey = RegisterHotKey(
                 Some(command),
                 HOTKEY,
@@ -590,6 +595,7 @@ impl App {
                 asking: false,
                 safety: SafetyControls::new(command, STOP_EVENT, controls.clone()),
                 controls,
+                local,
                 wolf: None,
                 menu_tasks: Vec::new(),
                 preview_first: false,
@@ -724,7 +730,7 @@ impl App {
     /// Give the worker a new request and make it the one whose updates are shown.
     fn send(&mut self, target: Option<TargetWindow>, job: Job) -> bool {
         if self.voice.is_none() {
-            self.voice = Worker::new(self.controls.clone()).ok();
+            self.voice = Worker::new(self.controls.clone(), self.local.clone()).ok();
         }
         self.last_request += 1;
         self.active_request = self.last_request;

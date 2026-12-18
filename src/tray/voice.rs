@@ -1,7 +1,7 @@
 use howlpc::{
     commands,
     core::contract::{Proceed, StepOutcome},
-    llm::server::IDLE_UNLOAD,
+    llm::server::{IDLE_UNLOAD, SharedModel},
     overlay::contract::WolfState,
     skills::session::Journal,
     uia::contract::{Bounds, Snapshot, TreeQuality},
@@ -169,7 +169,7 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    pub fn new(controls: Arc<TaskControls>) -> std::io::Result<Self> {
+    pub fn new(controls: Arc<TaskControls>, local: SharedModel) -> std::io::Result<Self> {
         let (start, requests) = mpsc::channel();
         let (sender, updates) = mpsc::channel();
         let stopping = Arc::new(AtomicBool::new(false));
@@ -180,7 +180,11 @@ impl Worker {
         let stopped = stopped_through.clone();
         thread::Builder::new()
             .name("howl-tray-voice".into())
-            .spawn(move || work(requests, sender, &stop, &release, &stopped, &controls))?;
+            .spawn(move || {
+                work(
+                    requests, sender, &stop, &release, &stopped, &controls, local,
+                )
+            })?;
         Ok(Self {
             start,
             updates,
@@ -362,10 +366,11 @@ fn work(
     release_button: &AtomicBool,
     stopped_through: &AtomicU64,
     controls: &TaskControls,
+    local: SharedModel,
 ) {
     let mut voice = IdleVoice::new(IDLE_UNLOAD);
     let mut journal = Journal::default();
-    let mut tasks = planner::Tasks::default();
+    let mut tasks = planner::Tasks::new(local);
     let mut again = Again::default();
     loop {
         let message = match voice.wait(Instant::now()) {
