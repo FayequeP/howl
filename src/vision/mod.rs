@@ -441,12 +441,15 @@ fn caret_sized(
     true
 }
 
-/// The left, top, width and height of the area of `size` centred on `(x, y)`, cut to
-/// `frame`.
+/// The left, top, width and height of the area of `size` centred on `(x, y)`, trimmed
+/// where it runs past `frame`'s edges, never shifted inward.
 fn area(frame: &Frame, (x, y): (u32, u32), size: (u32, u32)) -> (u32, u32, u32, u32) {
     let around = |at: u32, side: u32, length: u32| {
         let first = at.saturating_sub(side / 2).min(length);
-        (first, (first + side).min(length) - first)
+        (
+            first,
+            (at + side - side / 2).min(length).saturating_sub(first),
+        )
     };
     let (left, width) = around(x, size.0, frame.width);
     let (top, height) = around(y, size.1, frame.height);
@@ -533,6 +536,42 @@ mod tests {
             width,
             height,
             bgra,
+        }
+    }
+
+    #[test]
+    fn the_pixels_around_a_point_at_a_window_edge_stop_at_the_edge() {
+        let blank = frame(40, 30, |_, _| [255, 255, 255]);
+        for (point, line) in [
+            ((0, 15), (3, 13, 1, 5)),
+            ((39, 15), (36, 13, 1, 5)),
+            ((20, 0), (18, 3, 5, 1)),
+            ((20, 29), (18, 26, 5, 1)),
+        ] {
+            let painted = |(left, top, width, height): (u32, u32, u32, u32)| {
+                frame(40, 30, |x, y| {
+                    if (left..left + width).contains(&x) && (top..top + height).contains(&y) {
+                        [0, 0, 0]
+                    } else {
+                        [255, 255, 255]
+                    }
+                })
+            };
+            assert!(
+                !changed_at(&blank, &painted(line), point, 2),
+                "a change 3 px in from {point:?}"
+            );
+            let (left, top, width, height) = line;
+            let inside = match point {
+                (0, _) => (left - 1, top, width, height),
+                (39, _) => (left + 1, top, width, height),
+                (_, 0) => (left, top - 1, width, height),
+                _ => (left, top + 1, width, height),
+            };
+            assert!(
+                changed_at(&blank, &painted(inside), point, 2),
+                "a change 2 px in from {point:?}"
+            );
         }
     }
 

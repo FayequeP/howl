@@ -450,12 +450,16 @@ impl StepQueue {
 /// How far apart, in pixels of the window's client area, a point action and its retry
 /// may be.
 const RETRY_REACH: u32 = 16;
+/// How far apart they may be on a container, such as a canvas, where a painted
+/// neighbour a few pixels further is a different target.
+const CONTAINER_REACH: u32 = 4;
 
 /// Whether `later` retries point action `held`: the same use of the pointer, a click
 /// or double click for either, aimed, as the executor found both, into the same window
 /// at about the same pixel of it and the same UI element, at both ends for a drag. Where
 /// that element is no click target but a container, such as a canvas, `later` must also
-/// have changed the held end's own pixels, as a click on a painted neighbour does not.
+/// be aimed within a few pixels of it and have changed the held end's own pixels from
+/// right before its press, as a click on a painted neighbour, or a hover tint, does not.
 /// Where either was never aimed or no element was identified, nothing shows it is a
 /// retry.
 fn retries(held: &Act, later: &Act) -> bool {
@@ -482,7 +486,10 @@ fn retries(held: &Act, later: &Act) -> bool {
                 && one.at.y.abs_diff(other.at.y) <= RETRY_REACH
                 && one.element.is_some()
                 && one.element == other.element
-                && (one.click_target || again.changed.contains(&one.at))
+                && (one.click_target
+                    || one.at.x.abs_diff(other.at.x) <= CONTAINER_REACH
+                        && one.at.y.abs_diff(other.at.y) <= CONTAINER_REACH
+                        && again.changed.contains(&one.at))
         })
 }
 
@@ -604,6 +611,11 @@ mod tests {
         for (name, retry, cleared) in [
             ("a painted neighbour changed", aim(133, Vec::new()), false),
             ("the held target changed", aim(121, vec![held_at]), true),
+            (
+                "a neighbour 5 px away shaded the held target",
+                aim(118, vec![held_at]),
+                false,
+            ),
             (
                 "another earlier point changed",
                 aim(121, vec![Point { x: 300, y: 60 }]),

@@ -135,8 +135,9 @@ if its step was cancelled, unless a later action of that step retried it with a
 confirmed effect: the same use of the pointer (a click or double click for either)
 that Howl found aimed into the same window, within 16 pixels of the window and at
 the same UI element, at both ends for a drag; where that element is no click target
-but a container, such as a canvas, the retry must also have changed the few pixels
-right around the held point. A hover, a scroll, a key press, a click on another
+but a container, such as a canvas, the retry must also be within 4 pixels of the held
+point and have changed the few pixels right around it, compared from right before its
+press, with the pointer resting on it, to once its change settled. A hover, a scroll, a key press, a click on another
 element or on a painted neighbour, or a point whose element Howl could not identify
 never makes it good.
 

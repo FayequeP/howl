@@ -217,7 +217,7 @@ pub trait Desk {
     /// desk looks again and refuses when the window around a point no longer looks as
     /// in `chosen`, the capture the point was chosen on, or what is at each point is no
     /// longer as in `spots`. Every button it presses is released on every path, `stop`
-    /// included. `true` when the window's pixels were seen to change afterwards.
+    /// included. What it was seen to do when the window's pixels changed afterwards.
     fn point(
         &mut self,
         _at: Point,
@@ -226,9 +226,17 @@ pub trait Desk {
         _spots: &[Spot],
         _chosen: &Frame,
         _stop: &dyn Fn() -> bool,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<PointEffect>, String> {
         Err("Howl cannot point in this window".into())
     }
+}
+
+/// What a point action was seen to do: the window right before the press, once the
+/// pointer rested on its start (for a hover, before the pointer moved), and once the
+/// change it made settled.
+pub struct PointEffect {
+    before: Frame,
+    after: Frame,
 }
 
 /// A point of the scope window as the desk read it: where it is on screen, in physical
@@ -1131,19 +1139,19 @@ impl State<'_, '_> {
             self.typed.note(None);
         }
         match played {
-            Ok(changed) => {
-                if changed
-                    && let (Ok(now), Some(shot), Some(aimed)) = (
-                        self.desk.capture(),
-                        self.seeing.sent.as_ref(),
-                        self.aimed.as_mut(),
-                    )
-                {
+            Ok(effect) => {
+                let changed = effect.is_some();
+                if let (Some(effect), Some(aimed)) = (effect, self.aimed.as_mut()) {
                     aimed.changed = earlier
                         .iter()
                         .filter(|(earlier, at)| {
                             *earlier == window
-                                && vision::changed_at(&shot.frame, &now, (at.x, at.y), OWN_PIXELS)
+                                && vision::changed_at(
+                                    &effect.before,
+                                    &effect.after,
+                                    (at.x, at.y),
+                                    OWN_PIXELS,
+                                )
                         })
                         .map(|(_, at)| *at)
                         .collect();
@@ -3272,6 +3280,9 @@ mod tests {
         /// The window paints near a point while OCR reads there.
         repaints_when_read: bool,
         still: bool,
+        /// A hover tint over the 10 by 10 pixels from this point fades back to white as
+        /// the pointer leaves it for a point action's own spot.
+        fades: Option<Point>,
     }
 
     impl Canvas {
@@ -3293,6 +3304,7 @@ mod tests {
                 text: Some(String::new()),
                 repaints_when_read: false,
                 still: false,
+                fades: None,
             }
         }
     }
@@ -3501,7 +3513,7 @@ mod tests {
             _spots: &[Spot],
             chosen: &Frame,
             _stop: &dyn Fn() -> bool,
-        ) -> Result<bool, String> {
+        ) -> Result<Option<PointEffect>, String> {
             let canvas = self.canvas.as_mut().ok_or("no pixels")?;
             if vision::changed_near(chosen, &canvas.frame, &[(at.x, at.y)], NEAR_POINT) {
                 return Err("the window changed near the point since the screenshot".into());
@@ -3510,15 +3522,26 @@ mod tests {
                 .borrow_mut()
                 .push(format!("point {pointer:?} at {},{}", at.x, at.y));
             if canvas.still {
-                return Ok(false);
+                return Ok(None);
             }
             let width = canvas.frame.width as usize;
+            if let Some(faded) = canvas.fades.take() {
+                for y in faded.y as usize..faded.y as usize + 10 {
+                    for x in faded.x as usize..faded.x as usize + 10 {
+                        canvas.frame.bgra[(y * width + x) * 4..][..3].fill(255);
+                    }
+                }
+            }
+            let before = canvas.frame.clone();
             for y in at.y as usize..at.y as usize + 10 {
                 for x in at.x as usize..at.x as usize + 10 {
                     canvas.frame.bgra[(y * width + x) * 4..][..3].copy_from_slice(&[0, 0, 255]);
                 }
             }
-            Ok(true)
+            Ok(Some(PointEffect {
+                before,
+                after: canvas.frame.clone(),
+            }))
         }
     }
 
@@ -4344,19 +4367,15 @@ mod tests {
 
     #[test]
     fn a_click_on_a_canvas_makes_good_a_held_click_only_where_it_changed_the_held_spot() {
-        for (retry, verified) in [
-            (
-                r#"{"act":2,"step":1,"do":"click","at":[133,60],"what":"Grid"}"#,
-                false,
-            ),
-            (
-                r#"{"act":2,"step":1,"do":"click","at":[135,60],"what":"Grid"}"#,
-                false,
-            ),
-            (
-                r#"{"act":2,"step":1,"do":"click","at":[121,60],"what":"Blue Square"}"#,
-                true,
-            ),
+        let click = |x: u32, what: &str| {
+            format!(r#"{{"act":2,"step":1,"do":"click","at":[{x},60],"what":"{what}"}}"#)
+        };
+        for (retry, faded, verified) in [
+            (click(133, "Grid"), false, false),
+            (click(135, "Grid"), false, false),
+            (click(118, "Grid"), false, false),
+            (click(127, "Grid"), true, false),
+            (click(121, "Blue Square"), false, true),
         ] {
             let mut rig = canvas_rig();
             let mut canvas = Canvas::blank(256, 128);
@@ -4373,12 +4392,23 @@ mod tests {
             .seeing();
             rig.run(&mut plan, &mut first, true, usize::MAX);
             assert!(!pointed(&rig), "held");
-            rig.desk.canvas.as_mut().unwrap().repaints_when_read = false;
+            let canvas = rig.desk.canvas.as_mut().unwrap();
+            canvas.repaints_when_read = false;
+            if faded {
+                let width = canvas.frame.width as usize;
+                for y in 55..65 {
+                    for x in 118..128 {
+                        canvas.frame.bgra[(y * width + x) * 4..][..3]
+                            .copy_from_slice(&[255, 224, 192]);
+                    }
+                }
+                canvas.fades = Some(Point { x: 118, y: 55 });
+            }
             plan.instruct("Try again.");
             let mut second = model(&[
                 &[
                     r#"{"step":1,"goal":"The blue square is painted red"}"#,
-                    retry,
+                    &retry,
                 ],
                 &[r#"{"done":"Painted the blue square red."}"#],
             ])
@@ -9393,7 +9423,7 @@ mod tray {
             spots: &[Spot],
             chosen: &Frame,
             stop: &dyn Fn() -> bool,
-        ) -> Result<bool, String> {
+        ) -> Result<Option<PointEffect>, String> {
             let _physical = PhysicalPixels::new();
             let window = self.scoped()?.window();
             if unsafe { GetForegroundWindow() } != window {
@@ -9469,13 +9499,17 @@ mod tray {
                 .ok_or("Howl cannot use the pointer in this window")?
                 .play_at(&screen, &steps, &cancel, stop)
                 .map_err(|error| format!("the pointer action did not finish ({error:?})"))?;
-            Ok(vision::wait_for_change(
+            let changed = vision::wait_for_change(
                 &before,
                 POINT_EFFECT,
                 POINT_POLL,
                 &mut || vision::windows::capture(window).ok(),
                 stop,
-            ))
+            );
+            Ok(changed
+                .then(|| vision::windows::capture(window).ok())
+                .flatten()
+                .map(|after| PointEffect { before, after }))
         }
     }
 
@@ -10346,7 +10380,9 @@ mod tray {
             };
             let at = Point { x: 300, y: 100 };
             let spot = desk.spot(at, size).expect("the point is on the fixture");
-            let clicked = desk.point(at, Pointer::Click, size, &[spot], &frame, &|| false);
+            let clicked = desk
+                .point(at, Pointer::Click, size, &[spot], &frame, &|| false)
+                .map(|effect| effect.is_some());
             let revealed = TINTED.load(Ordering::SeqCst);
             TINT_ON_HOVER.store(false, Ordering::SeqCst);
             REVEAL_ON_HOVER.store(false, Ordering::SeqCst);
@@ -10382,7 +10418,9 @@ mod tray {
             };
             let at = Point { x: 300, y: 100 };
             let spot = desk.spot(at, size).expect("the point is on the fixture");
-            let clicked = desk.point(at, Pointer::Click, size, &[spot], &frame, &|| false);
+            let clicked = desk
+                .point(at, Pointer::Click, size, &[spot], &frame, &|| false)
+                .map(|effect| effect.is_some());
             let revealed = TINTED.load(Ordering::SeqCst);
             let shown = capture(window);
             TINT_ON_HOVER.store(false, Ordering::SeqCst);
@@ -10431,7 +10469,10 @@ mod tray {
                 };
                 let at = Point { x: 300, y: 100 };
                 let spot = desk.spot(at, size).expect("the point is on the fixture");
-                clicked.push(desk.point(at, Pointer::Click, size, &[spot], &frame, &|| false));
+                clicked.push(
+                    desk.point(at, Pointer::Click, size, &[spot], &frame, &|| false)
+                        .map(|effect| effect.is_some()),
+                );
                 std::thread::sleep(Duration::from_millis(270));
             }
             CARET.store(false, Ordering::SeqCst);
@@ -10465,7 +10506,9 @@ mod tray {
             };
             let at = Point { x: 300, y: 100 };
             let spot = desk.spot(at, size).expect("the point is on the fixture");
-            let clicked = desk.point(at, Pointer::Click, size, &[spot], &frame, &|| false);
+            let clicked = desk
+                .point(at, Pointer::Click, size, &[spot], &frame, &|| false)
+                .map(|effect| effect.is_some());
             let tinted = TINTED.load(Ordering::SeqCst);
 
             unsafe {
@@ -10477,7 +10520,9 @@ mod tray {
             std::thread::sleep(Duration::from_millis(200));
             let frame = capture(window);
             let spot = desk.spot(at, size).expect("the point is on the fixture");
-            let hovered = desk.point(at, Pointer::Hover, size, &[spot], &frame, &|| false);
+            let hovered = desk
+                .point(at, Pointer::Hover, size, &[spot], &frame, &|| false)
+                .map(|effect| effect.is_some());
             TINT_ON_HOVER.store(false, Ordering::SeqCst);
             unsafe {
                 let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
