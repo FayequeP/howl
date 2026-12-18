@@ -65,6 +65,9 @@ use std::{
 /// Shown while the local model starts or reloads after an idle unload.
 const LOADING_MODEL: &str = "Loading the local model...";
 
+/// Shown after a copy wrote the picture: it replaced whatever was on the clipboard.
+const COPIED: &str = "Howl put a picture on your clipboard.";
+
 /// The local model, started and holding its system prompt, so that loading it counts
 /// toward no task's time limit. `status` says when the task waits for it. A load that
 /// fails, or a stop while waiting, comes back as a model that only gives that error,
@@ -292,6 +295,12 @@ pub trait Desk {
         _stop: &dyn Fn() -> bool,
     ) -> Result<Option<PointEffect>, String> {
         Err("Howl cannot point in this window".into())
+    }
+
+    /// Put `picture` on the clipboard as a picture, replacing what was there. Only a
+    /// copy the user asked for reaches here.
+    fn copy_picture(&mut self, _picture: &Frame) -> Result<(), String> {
+        Err("Howl cannot copy from this window".into())
     }
 }
 
@@ -592,6 +601,8 @@ fn planner_impact(impact: ProductImpact) -> Impact {
 fn loop_operation(op: &Op) -> Option<Operation> {
     match op {
         Op::Click { .. } => Some(Operation::Invoke),
+        Op::Double { .. } => Some(Operation::DoubleClick),
+        Op::Focus { .. } => Some(Operation::Focus),
         Op::Type { text, .. } => Some(Operation::SetValue(text.clone())),
         Op::Toggle { .. } => Some(Operation::Toggle),
         Op::Scroll { lines, .. } => Some(Operation::Scroll { lines: *lines }),
@@ -599,9 +610,11 @@ fn loop_operation(op: &Op) -> Option<Operation> {
         Op::Open { .. }
         | Op::Switch { .. }
         | Op::Press { .. }
+        | Op::Wait { .. }
         | Op::Drag { .. }
         | Op::Point { .. }
-        | Op::Inspect { .. } => None,
+        | Op::Inspect { .. }
+        | Op::Copy { .. } => None,
     }
 }
 
@@ -881,6 +894,8 @@ impl State<'_, '_> {
                 activity_log::CHARACTER_KEY.to_owned()
             }
             (Op::Press { keys, .. }, None) => format!("press {keys}"),
+            (Op::Wait { ms }, None) => format!("wait {ms} ms"),
+            (Op::Copy { .. }, None) => "picture of a screen area".to_owned(),
             (Op::Open { app }, None) => format!("open {}", self.unnoted(&typed.hide(app))),
             (Op::Point { at, .. }, None) => format!("{} at {},{}", op.verb(), at.x, at.y),
             (_, None) => op.verb().to_owned(),
@@ -1020,6 +1035,18 @@ impl State<'_, '_> {
         self.show_at(text, None, false)
     }
 
+    /// Show what an action left behind, once it ran. Unlike [`Self::show`], a
+    /// correction given while it is up does not make the action one that did not run:
+    /// the action already happened, and the correction is for the steps after it.
+    fn notice(&mut self, text: String) {
+        let text = format!("{}: {text}", self.progress);
+        self.people.presenter.about_to_act(&Preview {
+            text,
+            bounds: None,
+            approved: false,
+        });
+    }
+
     /// [`Self::show`], outlining `bounds` on screen.
     fn show_at(&mut self, text: String, bounds: Option<Bounds>, approved: bool) -> Proceed {
         let text = format!("{}: {text}", self.progress);
@@ -1128,6 +1155,35 @@ impl State<'_, '_> {
         false
     }
 
+    /// The window as it is now, captured, when it is the window of the model's last
+    /// screenshot and still shows what that showed; otherwise why `act` cannot run on
+    /// it. Point actions and copy both check this before they act.
+    fn unchanged_since_looked(&mut self, table: &Table, act: &str) -> Result<Frame, String> {
+        let window = match self.seeing.sent.as_ref() {
+            Some(shot) => shot.window,
+            None => {
+                return Err(format!(
+                    "no screenshot was sent, so there is nothing to {act}"
+                ));
+            }
+        };
+        if window != table.window_id {
+            return Err("the window changed since the screenshot".into());
+        }
+        let now = self.desk.capture()?;
+        if self
+            .seeing
+            .sent
+            .as_ref()
+            .is_none_or(|shot| vision::changed(&shot.frame, &now))
+        {
+            return Err(format!(
+                "the window changed since the screenshot; {act} again into the next one"
+            ));
+        }
+        Ok(now)
+    }
+
     /// Play a point action at the pixels of the screenshot the model was sent, while the
     /// window still shows what it showed. Howl reads what is at each point now and
     /// judges by that, never by an older read or the model's label alone, which can
@@ -1155,9 +1211,6 @@ impl State<'_, '_> {
                 "no screenshot was sent, so there is nothing to point into".into(),
             );
         };
-        if window != table.window_id {
-            return Execution::Failed("the window changed since the screenshot".into());
-        }
         let client = |point: Point| {
             view.to_window(point.x, point.y)
                 .map(|(x, y)| Point { x, y })
@@ -1173,19 +1226,8 @@ impl State<'_, '_> {
             },
             other => (*other, vec![from]),
         };
-        let now = match self.desk.capture() {
-            Ok(now) => now,
-            Err(problem) => return Execution::Failed(problem),
-        };
-        if self
-            .seeing
-            .sent
-            .as_ref()
-            .is_none_or(|shot| vision::changed(&shot.frame, &now))
-        {
-            return Execution::Failed(
-                "the window changed since the screenshot; point again into the next one".into(),
-            );
+        if let Err(problem) = self.unchanged_since_looked(table, "point") {
+            return Execution::Failed(problem);
         }
         let mut spots = Vec::new();
         for end in &ends {
@@ -1378,8 +1420,12 @@ impl State<'_, '_> {
         let window = self.desk.scope_window();
         self.people.presenter.acting_in(window);
         match &action.op {
-            Op::Open { .. } | Op::Switch { .. } | Op::Press { .. } => {
-                let (execution, ran) = self.run_on_desk(&action.op, &mut approved);
+            Op::Open { .. }
+            | Op::Switch { .. }
+            | Op::Press { .. }
+            | Op::Wait { .. }
+            | Op::Copy { .. } => {
+                let (execution, ran) = self.run_on_desk(&action.op, table, &mut approved);
                 let launched = self.launched.take();
                 let step = match &action.op {
                     Op::Press { keys, .. } => Some(Executed::Press(keys.clone())),
@@ -1442,6 +1488,7 @@ impl State<'_, '_> {
     fn run_on_desk(
         &mut self,
         op: &Op,
+        table: &Table,
         approved: &mut Option<Impact>,
     ) -> (Execution, Option<StepOutcome>) {
         let held_back = |shown| match shown {
@@ -1469,6 +1516,34 @@ impl State<'_, '_> {
             )
         };
         match op {
+            Op::Wait { ms } => {
+                let shown = self.show(format!("Waiting {ms} ms"));
+                if let Some(held_back) = held_back(shown) {
+                    return held_back;
+                }
+                let deadline = Instant::now() + Duration::from_millis(u64::from(*ms));
+                loop {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    if self.stopped() {
+                        return (
+                            Execution::Failed(STOPPED_BY_USER.into()),
+                            Some(StepOutcome::Stopped),
+                        );
+                    }
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    std::thread::sleep(left.min(Duration::from_millis(25)));
+                }
+                self.seen = Some(format!("waited {ms} ms"));
+                (
+                    Execution::Performed,
+                    Some(StepOutcome::Completed(Verification::Verified)),
+                )
+            }
             Op::Open { app } => {
                 let opening = self.desk.opening(app);
                 self.note_opening(app, opening.as_ref().ok());
@@ -1564,6 +1639,43 @@ impl State<'_, '_> {
                         Execution::Unfinished(problem),
                         Some(StepOutcome::ActionFailed(ActionError::Unavailable)),
                     ),
+                }
+            }
+            Op::Copy { area } => {
+                if !asks_to_copy(&self.words) {
+                    return failed("Howl copies to the clipboard only when you ask it to".into());
+                }
+                let frame = match self.unchanged_since_looked(table, "copy") {
+                    Ok(frame) => frame,
+                    Err(problem) => return failed(problem),
+                };
+                let area = match self
+                    .seeing
+                    .sent
+                    .as_ref()
+                    .and_then(|shot| shot.view.area_to_window(*area))
+                {
+                    Some(area) => area,
+                    None => return failed("the box is not in this turn's screenshot".into()),
+                };
+                let Some(picture) = frame.part(area) else {
+                    return failed("the box is not in this window".into());
+                };
+                // The outline comes before the write, so a correction, Skip or Stop
+                // here leaves the clipboard alone.
+                if let Some(held_back) = held_back(self.show(format!(
+                    "Copying {}x{} pixels",
+                    picture.width, picture.height
+                ))) {
+                    return held_back;
+                }
+                match self.desk.copy_picture(&picture) {
+                    Ok(()) => {
+                        self.seen = Some("the picture is on the clipboard".into());
+                        self.notice(COPIED.into());
+                        (Execution::Performed, Some(seen(true)))
+                    }
+                    Err(problem) => failed(format!("Howl cannot copy the picture: {problem}")),
                 }
             }
             _ => (Execution::Failed("not a window action".into()), None),
@@ -3185,6 +3297,14 @@ fn ended(
     }
 }
 
+/// Whether the user's own words ask for a copy, as the whole word "copy" anywhere in
+/// them, so a model cannot put the screen on the clipboard unasked.
+fn asks_to_copy(words: &str) -> bool {
+    words
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| word.eq_ignore_ascii_case("copy"))
+}
+
 fn lowercase_first(text: &str) -> String {
     let mut chars = text.chars();
     match chars.next() {
@@ -3807,6 +3927,8 @@ mod tests {
                 .clone();
             let (verb, kind) = match &action.operation {
                 Operation::Invoke => ("click".to_owned(), ChangeKind::Invoked),
+                Operation::DoubleClick => ("double-click".to_owned(), ChangeKind::Invoked),
+                Operation::Focus => ("focus".to_owned(), ChangeKind::FocusChanged),
                 Operation::SetValue(text) => {
                     (format!("type {text:?} into"), ChangeKind::ValueChanged)
                 }
@@ -3960,6 +4082,8 @@ mod tests {
         selector_windows: Vec<WindowInfo>,
         /// Opening this app starts it, but no window of it is found.
         starts_without_window: Option<&'static str>,
+        /// Every picture put on the fake clipboard, in order.
+        copied: Vec<Frame>,
     }
 
     /// A custom-drawn window: its pixels, what UI Automation finds at any point of it,
@@ -4215,6 +4339,11 @@ mod tests {
             canvas.text.clone()
         }
 
+        fn copy_picture(&mut self, picture: &Frame) -> Result<(), String> {
+            self.copied.push(picture.clone());
+            Ok(())
+        }
+
         fn point(
             &mut self,
             at: Point,
@@ -4281,9 +4410,13 @@ mod tests {
         close_while_asked: Option<&'static str>,
         /// The user turned on Drive mode.
         drive: bool,
+        /// How long the Stop check takes, to model a loaded machine.
+        slow_stop: Option<Duration>,
         /// A correction the user gives while the task runs, pushed at the outline of
         /// this act (1-based) with this text.
         correction: Option<(CorrectionLine, usize, String)>,
+        /// A correction the user gives while the copy's clipboard notice is up.
+        correct_at_notice: Option<(CorrectionLine, String)>,
         /// The text is pushed into this line when a step question is asked, as the
         /// user saying "yes" while the question is open.
         correct_on_ask: Option<CorrectionLine>,
@@ -4315,6 +4448,7 @@ mod tests {
                 lookup_fails: false,
                 selector_windows: Vec::new(),
                 starts_without_window: None,
+                copied: Vec::new(),
             };
             Self {
                 log,
@@ -4328,7 +4462,9 @@ mod tests {
                 stop_while_asked: false,
                 close_while_asked: None,
                 drive: false,
+                slow_stop: None,
                 correction: None,
+                correct_at_notice: None,
                 correct_on_ask: None,
             }
         }
@@ -4381,7 +4517,13 @@ mod tests {
             let shown = Cell::new(0);
             let stop = self.stop.clone();
             let stopped_while_asked = Cell::new(false);
-            let stopped = || shown.get() >= stop_after || stop.get() || stopped_while_asked.get();
+            let slow_stop = self.slow_stop;
+            let stopped = || {
+                if let Some(slow) = slow_stop {
+                    std::thread::sleep(slow);
+                }
+                shown.get() >= stop_after || stop.get() || stopped_while_asked.get()
+            };
             let mut presenter = Recorder {
                 previews: &mut self.previews,
                 logged: &self.logged,
@@ -4392,6 +4534,7 @@ mod tests {
                     .then(|| self.desk.focused_password.clone()),
                 drive: self.drive,
                 correction: self.correction.take(),
+                correct_at_notice: self.correct_at_notice.take(),
             };
             let questions = &mut self.questions;
             let stop_while_asked = self.stop_while_asked;
@@ -4447,6 +4590,8 @@ mod tests {
         drive: bool,
         /// A correction to push before this outline (1-based) plays.
         correction: Option<(CorrectionLine, usize, String)>,
+        /// A correction to push while the copy's clipboard notice is up.
+        correct_at_notice: Option<(CorrectionLine, String)>,
     }
 
     impl Presenter for Recorder<'_> {
@@ -4470,6 +4615,11 @@ mod tests {
             self.shown.set(self.shown.get() + 1);
             if let Some((line, at, text)) = &self.correction
                 && *at == self.shown.get()
+            {
+                line.push(text);
+            }
+            if let Some((line, text)) = &self.correct_at_notice
+                && preview.text.ends_with(COPIED)
             {
                 line.push(text);
             }
@@ -7685,8 +7835,8 @@ mod tests {
             stop_after: usize::MAX,
             focus: None,
             drive: false,
-
             correction: None,
+            correct_at_notice: None,
         };
         run_in_grammar(
             rig.desk.scope(),
@@ -8489,8 +8639,8 @@ mod tests {
                 stop_after: usize::MAX,
                 focus: None,
                 drive: false,
-
                 correction: None,
+                correct_at_notice: None,
             };
             let result = run_in_grammar(
                 rig.desk.scope(),
@@ -8535,6 +8685,7 @@ mod tests {
             focus: None,
             drive: false,
             correction: None,
+            correct_at_notice: None,
         };
         let result = run_in_grammar(
             rig.desk.scope(),
@@ -12472,8 +12623,8 @@ mod tests {
             stop_after: usize::MAX,
             focus: None,
             drive: false,
-
             correction: None,
+            correct_at_notice: None,
         };
         run_in_grammar(
             rig.desk.scope(),
@@ -12908,6 +13059,410 @@ mod tests {
                 "result: sent, no change confirmed",
                 "approval: not needed",
             ]
+        );
+    }
+
+    #[test]
+    fn a_planner_focus_and_double_click_run_through_the_loop() {
+        let mut rig = Rig::new();
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"The Email field has the focus"}"#,
+                r#"{"act":1,"step":1,"do":"focus","control":2}"#,
+            ],
+            &[
+                r#"{"step":2,"goal":"The Name item is open"}"#,
+                r#"{"act":2,"step":2,"do":"double","control":1}"#,
+            ],
+            &[r#"{"done":"Focused and opened."}"#],
+        ]);
+        let ended = rig.run(
+            &mut task("focus Email then open Name"),
+            &mut model,
+            false,
+            usize::MAX,
+        );
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified),
+            "{}",
+            ended.result.message
+        );
+        assert_eq!(
+            rig.actions(),
+            ["focus Email", "double-click Name"],
+            "each acts on the control it named, through the loop"
+        );
+        let lines = rig.log_lines();
+        assert_eq!(lines.len(), 2, "{lines:#?}");
+        assert_eq!(fields(&lines[0])[1], "control: edit box");
+        assert_eq!(fields(&lines[0])[2], "action: focus");
+        assert_eq!(fields(&lines[1])[1], "control: edit box");
+        assert_eq!(fields(&lines[1])[2], "action: double-click");
+    }
+
+    #[test]
+    fn a_wait_survives_a_slow_stop_check() {
+        let mut rig = Rig::new();
+        rig.slow_stop = Some(Duration::from_millis(20));
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"A moment has passed"}"#,
+                r#"{"act":1,"step":1,"do":"wait","ms":1}"#,
+            ],
+            &[r#"{"done":"Waited."}"#],
+        ]);
+        let ended = rig.run(&mut task("wait a moment"), &mut model, false, usize::MAX);
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified),
+            "{}",
+            ended.result.message
+        );
+    }
+
+    #[test]
+    fn a_wait_after_an_unconfirmed_click_stays_not_confirmed() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0].silent = true;
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"The form is cleared"}"#,
+                r#"{"act":1,"step":1,"do":"click","control":4}"#,
+            ],
+            &[
+                r#"{"cancel":1}"#,
+                r#"{"step":2,"goal":"A moment has passed"}"#,
+                r#"{"act":2,"step":2,"do":"wait","ms":5}"#,
+            ],
+            &[r#"{"done":"The form is clear."}"#],
+        ]);
+        let ended = rig.run(&mut task("clear the form"), &mut model, true, usize::MAX);
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Unknown),
+            "{}",
+            ended.result.message
+        );
+        assert!(
+            ended.result.message.contains("Not confirmed"),
+            "{}",
+            ended.result.message
+        );
+    }
+
+    #[test]
+    fn focus_and_double_click_never_log_a_field_name_that_holds_private_text() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Contact us - Example Shop",
+            &[(Role::Edit, "SECRET-7731")],
+            &rig.log,
+        );
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"The field has the focus"}"#,
+                r#"{"act":1,"step":1,"do":"focus","control":1}"#,
+            ],
+            &[
+                r#"{"step":2,"goal":"The field is open"}"#,
+                r#"{"act":2,"step":2,"do":"double","control":1}"#,
+            ],
+            &[r#"{"done":"Focused and opened."}"#],
+        ]);
+        rig.run(
+            &mut task("focus the field and open it"),
+            &mut model,
+            false,
+            usize::MAX,
+        );
+        let lines = rig.log_lines();
+        assert_eq!(lines.len(), 2, "{lines:#?}");
+        for line in &lines {
+            assert!(!line.contains("SECRET-7731"), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_planner_wait_is_logged_as_done_without_a_screen_change() {
+        let mut rig = Rig::new();
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"A moment has passed"}"#,
+                r#"{"act":1,"step":1,"do":"wait","ms":20}"#,
+            ],
+            &[r#"{"done":"Waited."}"#],
+        ]);
+        let ended = rig.run(&mut task("wait a moment"), &mut model, false, usize::MAX);
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified),
+            "{}",
+            ended.result.message
+        );
+        let lines = rig.log_lines();
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert_eq!(
+            fields(&lines[0]),
+            [
+                "instruction: Wait 20 ms",
+                "control: -",
+                "action: wait 20 ms",
+                "result: done",
+                "approval: not needed",
+            ]
+        );
+    }
+
+    #[test]
+    fn copy_is_refused_unless_the_user_asked_to_copy() {
+        for (instruction, copied) in [("look at the sketch", 0), ("copy the sketch", 1)] {
+            let mut rig = canvas_rig();
+            let mut model = model(&[
+                &[
+                    r#"{"step":1,"goal":"Copy the corner"}"#,
+                    r#"{"act":1,"step":1,"do":"copy","box":[10,10,20,20]}"#,
+                ],
+                &[r#"{"done":"Copied."}"#],
+            ])
+            .seeing();
+            let ended = rig.run(&mut task(instruction), &mut model, false, usize::MAX);
+            assert_eq!(
+                rig.desk.copied.len(),
+                copied,
+                "{instruction}: {}",
+                ended.result.message
+            );
+        }
+    }
+
+    #[test]
+    fn copy_puts_a_picture_on_the_clipboard_and_says_so() {
+        let mut rig = canvas_rig();
+        rig.desk.canvas = Some(Canvas::blank(200, 100));
+        let width = rig.desk.canvas.as_ref().unwrap().frame.width as usize;
+        let at = (10 * width + 10) * 4;
+        rig.desk.canvas.as_mut().unwrap().frame.bgra[at..at + 3].copy_from_slice(&[10, 20, 30]);
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Copy the corner"}"#,
+                r#"{"act":1,"step":1,"do":"copy","box":[10,10,20,20]}"#,
+            ],
+            &[r#"{"done":"Copied the corner."}"#],
+        ])
+        .seeing();
+        let ended = rig.run(
+            &mut task("copy the top left corner"),
+            &mut model,
+            false,
+            usize::MAX,
+        );
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified),
+            "{}",
+            ended.result.message
+        );
+        let copied = &rig.desk.copied[0];
+        assert_eq!((copied.width, copied.height), (20, 20));
+        assert_eq!(
+            copied.bgra[..3],
+            [10, 20, 30],
+            "the picture starts at the box's corner"
+        );
+        assert!(
+            rig.previews
+                .iter()
+                .any(|shown| shown.ends_with("Howl put a picture on your clipboard.")),
+            "{:#?}",
+            rig.previews
+        );
+        let lines = rig.log_lines();
+        let line = lines
+            .iter()
+            .find(|line| line.contains("picture of a screen area"))
+            .expect("the copy is logged");
+        assert_eq!(
+            fields(line),
+            [
+                "instruction: Copy",
+                "control: -",
+                "action: picture of a screen area",
+                "result: done",
+                "approval: not needed",
+            ]
+        );
+    }
+
+    /// A correction given while the copy's outline is up: the clipboard is untouched
+    /// and the step is reported as not run.
+    #[test]
+    fn a_correction_during_the_copy_outline_writes_nothing() {
+        let mut rig = canvas_rig();
+        rig.desk.canvas = Some(Canvas::blank(200, 100));
+        let line = CorrectionLine::default();
+        line.begin();
+        let mut planned = task("copy the sketch corner");
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Copy the corner"}"#,
+                r#"{"act":1,"step":1,"do":"copy","box":[10,10,20,20]}"#,
+            ],
+            &[r#"{"done":"Left it as it was."}"#],
+        ])
+        .seeing();
+        rig.correction = Some((line.clone(), 1, "actually, leave it as it is".into()));
+        let ended = rig.run_inbox(
+            &mut planned,
+            &mut model,
+            Answer::Approved,
+            usize::MAX,
+            &mut line.clone(),
+            &line,
+        );
+        assert!(
+            rig.desk.copied.is_empty(),
+            "a correction during the outline leaves the clipboard alone"
+        );
+        assert!(
+            !ended.result.message.starts_with("Done"),
+            "{}",
+            ended.result.message
+        );
+    }
+
+    /// A correction given once the picture is on the clipboard does not undo it: the
+    /// copy stays recorded as done and the correction is for the steps after it.
+    #[test]
+    fn a_correction_after_the_copy_keeps_it_done() {
+        let mut rig = canvas_rig();
+        rig.desk.canvas = Some(Canvas::blank(200, 100));
+        let line = CorrectionLine::default();
+        line.begin();
+        let mut planned = task("copy the sketch corner");
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Copy the corner"}"#,
+                r#"{"act":1,"step":1,"do":"copy","box":[10,10,20,20]}"#,
+            ],
+            &[r#"{"done":"Copied the corner."}"#],
+        ])
+        .seeing();
+        rig.correct_at_notice = Some((line.clone(), "Thanks, leave everything as it is".into()));
+        let ended = rig.run_inbox(
+            &mut planned,
+            &mut model,
+            Answer::Approved,
+            usize::MAX,
+            &mut line.clone(),
+            &line,
+        );
+        assert_eq!(rig.desk.copied.len(), 1, "the picture was written once");
+        let next = &model.prompts[1].user;
+        assert!(!next.contains("step 1 queued"), "{next}");
+        assert!(next.contains("step 1 done"), "{next}");
+        assert!(next.contains("Thanks, leave everything as it is"), "{next}");
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified),
+            "{}",
+            ended.result.message
+        );
+        assert_eq!(rig.desk.copied.len(), 1, "nothing copies a second time");
+    }
+
+    /// The outline comes before the first clipboard write: stopping at the first
+    /// outline leaves the clipboard alone.
+    #[test]
+    fn copy_outlines_before_it_writes() {
+        let mut rig = canvas_rig();
+        rig.desk.canvas = Some(Canvas::blank(200, 100));
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"Copy the corner"}"#,
+            r#"{"act":1,"step":1,"do":"copy","box":[10,10,20,20]}"#,
+        ]])
+        .seeing();
+        rig.run(&mut task("copy the sketch corner"), &mut model, false, 1);
+        assert_eq!(rig.previews.len(), 1, "{:?}", rig.previews);
+        assert!(
+            rig.desk.copied.is_empty(),
+            "the first outline is the copy's own, before any write"
+        );
+        assert!(
+            rig.desk.copied.is_empty(),
+            "the first outline is the copy's own, before any write"
+        );
+    }
+
+    #[test]
+    fn copy_refuses_when_the_window_changed_since_the_model_looked() {
+        let mut rig = Rig::new();
+        rig.desk.canvas = None;
+        rig.desk.windows[0] = Window::new("Untitled - Sketch", &[], &rig.log);
+        rig.desk.windows[0].handle = Some(111);
+        rig.desk.windows[0].pixels = Some(Frame {
+            width: 200,
+            height: 100,
+            bgra: vec![255; 200 * 100 * 4],
+        });
+        rig.desk.windows[1].handle = Some(222);
+        rig.desk.windows[1].pixels = Some(Frame {
+            width: 200,
+            height: 100,
+            bgra: vec![42; 200 * 100 * 4],
+        });
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Notepad is in front"}"#,
+                r#"{"act":1,"step":1,"do":"switch","window":"Untitled - Notepad"}"#,
+                r#"{"step":2,"goal":"Copy the corner"}"#,
+                r#"{"act":2,"step":2,"do":"copy","box":[10,10,20,20]}"#,
+            ],
+            &[r#"{"done":"Copied the corner."}"#],
+        ])
+        .seeing();
+        let ended = rig.run(
+            &mut task("copy the top left corner of the sketch"),
+            &mut model,
+            false,
+            usize::MAX,
+        );
+        assert!(
+            rig.desk.copied.is_empty(),
+            "nothing is copied from a window the model did not see"
+        );
+        assert!(
+            !ended.result.message.starts_with("Done"),
+            "{}",
+            ended.result.message
+        );
+    }
+
+    #[test]
+    fn copy_never_logs_what_was_copied() {
+        const SECRET: &str = "SECRET-7731";
+        let mut rig = canvas_rig();
+        rig.desk.windows[0] = Window::new(&format!("{SECRET} - Sketch"), &[], &rig.log);
+        rig.desk.canvas.as_mut().unwrap().text = Some(SECRET.to_owned());
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Copy the corner"}"#,
+                r#"{"act":1,"step":1,"do":"copy","box":[10,10,20,20]}"#,
+            ],
+            &[r#"{"done":"Copied the corner."}"#],
+        ])
+        .seeing();
+        rig.run(
+            &mut task("copy the top left corner"),
+            &mut model,
+            false,
+            usize::MAX,
+        );
+        assert_eq!(rig.desk.copied.len(), 1);
+        let lines = rig.log_lines();
+        assert!(
+            lines.iter().all(|line| !line.contains(SECRET)),
+            "{lines:#?}"
         );
     }
 
@@ -14385,7 +14940,12 @@ mod tray {
         mpsc::{self, RecvTimeoutError},
     };
     use windows::Win32::{
-        Foundation::{HWND, POINT},
+        Foundation::{GlobalFree, HANDLE, HWND, POINT},
+        System::{
+            DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
+            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
+            Ole::CF_DIB,
+        },
         UI::WindowsAndMessaging::{
             GA_ROOT, GUITHREADINFO, GetAncestor, GetCaretBlinkTime, GetForegroundWindow,
             GetGUIThreadInfo, GetWindowThreadProcessId, WindowFromPoint,
@@ -14747,6 +15307,49 @@ mod tray {
 
         fn focused_is_password(&mut self) -> Option<bool> {
             self.scope.as_mut()?.focused_is_password()
+        }
+
+        fn copy_picture(&mut self, picture: &Frame) -> Result<(), String> {
+            let (width, height) = (picture.width as i32, picture.height as i32);
+            let row = picture.width as usize * 4;
+            let pixels = row * picture.height as usize;
+            let mut dib = Vec::with_capacity(40 + pixels);
+            dib.extend_from_slice(&40u32.to_le_bytes());
+            dib.extend_from_slice(&width.to_le_bytes());
+            dib.extend_from_slice(&height.to_le_bytes());
+            dib.extend_from_slice(&1u16.to_le_bytes());
+            dib.extend_from_slice(&32u16.to_le_bytes());
+            dib.extend_from_slice(&0u32.to_le_bytes());
+            dib.extend_from_slice(&(pixels as u32).to_le_bytes());
+            dib.extend_from_slice(&2835i32.to_le_bytes());
+            dib.extend_from_slice(&2835i32.to_le_bytes());
+            dib.extend_from_slice(&0u32.to_le_bytes());
+            dib.extend_from_slice(&0u32.to_le_bytes());
+            for line in (0..picture.height as usize).rev() {
+                dib.extend_from_slice(&picture.bgra[line * row..(line + 1) * row]);
+            }
+            unsafe {
+                OpenClipboard(None).map_err(|error| format!("the clipboard is busy ({error})"))?;
+                let written = (|| {
+                    EmptyClipboard()
+                        .map_err(|error| format!("the clipboard was not cleared ({error})"))?;
+                    let global = GlobalAlloc(GMEM_MOVEABLE, dib.len())
+                        .map_err(|error| format!("no memory for the picture ({error})"))?;
+                    let pointer = GlobalLock(global);
+                    if pointer.is_null() {
+                        let _ = GlobalFree(Some(global));
+                        return Err("the picture memory was not locked".to_owned());
+                    }
+                    std::ptr::copy_nonoverlapping(dib.as_ptr(), pointer.cast::<u8>(), dib.len());
+                    let _ = GlobalUnlock(global);
+                    SetClipboardData(CF_DIB.0 as u32, Some(HANDLE(global.0))).map_err(|error| {
+                        format!("the picture was not put on the clipboard ({error})")
+                    })?;
+                    Ok(())
+                })();
+                let _ = CloseClipboard();
+                written
+            }
         }
 
         fn capture(&mut self) -> Result<Frame, String> {

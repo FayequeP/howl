@@ -1260,7 +1260,7 @@ impl Scope for DriverScope<'_> {
     }
 
     fn before_action(&mut self, action: &Action, target: &Element) {
-        self.navigation = (action.operation == Operation::Invoke)
+        self.navigation = matches!(action.operation, Operation::Invoke | Operation::DoubleClick)
             .then(|| self.driver.explorer_folder())
             .flatten()
             .and_then(|folder| {
@@ -1543,6 +1543,8 @@ fn describe_operation(operation: &Operation, target_name: &str) -> String {
             format!("move '{}' to '{target_name}'", sanitize_for_terminal(item))
         }
         Operation::Invoke => format!("invoke '{target_name}'"),
+        Operation::DoubleClick => format!("double-click '{target_name}'"),
+        Operation::Focus => format!("focus '{target_name}'"),
         Operation::SetValue(value) if value.is_empty() => format!("clear '{target_name}'"),
         Operation::SetValue(_) => format!("set value in '{target_name}'"),
         Operation::Append(_) | Operation::AppendSpoken(_) => format!("append to '{target_name}'"),
@@ -1585,6 +1587,8 @@ fn describe_past_tense(operation: &Operation, target_name: &str) -> String {
         }
         Operation::Explorer(ExplorerCommand::Move { .. }) => format!("moved item to {target_name}"),
         Operation::Invoke => format!("invoked {target_name}"),
+        Operation::DoubleClick => format!("double-clicked {target_name}"),
+        Operation::Focus => format!("focused {target_name}"),
         Operation::SetValue(value) if value.is_empty() => format!("cleared {target_name}"),
         Operation::SetValue(_) => format!("updated {target_name}"),
         Operation::Append(_) | Operation::AppendSpoken(_) => format!("appended to {target_name}"),
@@ -1633,4 +1637,94 @@ fn parse_kv_pairs(raw: &[&str]) -> Result<Vec<(String, String)>, String> {
         pairs.push((key.trim().to_string(), value.to_string()));
     }
     Ok(pairs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::uia::contract::ChangeKind;
+    use std::path::PathBuf;
+
+    struct Explorer {
+        folder: PathBuf,
+        opened: PathBuf,
+        dispatched: bool,
+    }
+
+    impl UiDriver for Explorer {
+        fn label(&self) -> &str {
+            "explorer-test"
+        }
+
+        fn snapshot(&mut self) -> Snapshot {
+            Snapshot {
+                version: 1,
+                quality: TreeQuality::Partial,
+                elements: vec![Element {
+                    reference: ElementRef { snapshot: 1, id: 1 },
+                    role: Role::Other,
+                    name: "Inbox".into(),
+                }],
+            }
+        }
+
+        fn discard_pending(&mut self) {}
+
+        fn next_event(&mut self, _: Duration) -> Option<UiEvent> {
+            None
+        }
+
+        fn execute(&mut self, action: &Action, _: Route) -> Result<Receipt, ActionError> {
+            self.dispatched = true;
+            Ok(Receipt {
+                expected: UiEvent {
+                    source: action.target,
+                    kind: ChangeKind::Invoked,
+                },
+            })
+        }
+
+        fn explorer_folder(&mut self) -> Option<PathBuf> {
+            Some(
+                if self.dispatched {
+                    &self.opened
+                } else {
+                    &self.folder
+                }
+                .clone(),
+            )
+        }
+    }
+
+    #[test]
+    fn a_double_click_that_navigates_gets_a_fresh_look() {
+        let root = std::env::temp_dir().join(format!("howl-double-{}", std::process::id()));
+        let inbox = root.join("Inbox");
+        std::fs::create_dir_all(&inbox).unwrap();
+        let target = Element {
+            reference: ElementRef { snapshot: 1, id: 1 },
+            role: Role::Other,
+            name: "Inbox".into(),
+        };
+        let mut driver = Explorer {
+            folder: root.clone(),
+            opened: inbox,
+            dispatched: false,
+        };
+        let mut scope = DriverScope {
+            driver: &mut driver,
+            navigation: None,
+        };
+        let action = Action {
+            target: target.reference,
+            operation: Operation::DoubleClick,
+        };
+        scope.before_action(&action, &target);
+        scope.execute(&action, Route::BackgroundOnly).unwrap();
+        assert!(
+            scope.effect_seen(),
+            "the folder change is the double click's effect"
+        );
+        std::fs::remove_dir_all(root).ok();
+    }
 }

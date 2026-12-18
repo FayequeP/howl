@@ -49,6 +49,7 @@ Reply with JSON Lines only: one JSON object per line, no other text. Each line i
 - step: {"step":N,"goal":"..."} declares step N and what the screen shows when it is done.
 - act: {"act":N,"step":N,"do":"...",...} is one action of a step. "do" is one of:
   click, with "control": press a button, link, tab, menu, menu item or list item.
+  double, with "control": double-click an item, such as a file or a list item, to open it.
   type, with "control" and "text": set a text field to that text.
   toggle, with "control": flip a checkbox or switch.
   select, with "control" and "option": choose an option in a combo box or list.
@@ -57,6 +58,8 @@ Reply with JSON Lines only: one JSON object per line, no other text. Each line i
   open, with "app": open an app by name, or a folder such as Downloads, a file path, an https link or a mailto draft. An app already open comes to the front.
   switch, with "window": bring an open window to the front by its title from Open windows. It never starts an app.
   drag, with "control" and "onto": drag one control onto another, such as a file onto a folder or a list item to a new place.
+  focus, with "control": put the keyboard focus on a control, such as a field before pressing keys.
+  wait, with "ms": do nothing for that many milliseconds (at most 10000); the next turn shows the screen again.
 - cancel: {"cancel":N} cancels step N if it is not done.
 - ask: {"ask":"..."} asks the user one short question. It is the last line.
 - done: {"done":"..."} says in one sentence that the whole task is finished. It is the last line.
@@ -64,7 +67,7 @@ Reply with JSON Lines only: one JSON object per line, no other text. Each line i
 Rules:
 - Do only what the instruction asks, nothing more. Never add a step to save, send, submit or close unless the instruction says so.
 - Write a step line, then its one action, then the next step. Keep each step small: one field or one click.
-- A click, toggle, select, press, scroll, open, switch or drag can change the screen, so it is the last line of your reply; the next turn shows the new screen. Only typing can be followed by another step.
+- A click, double, toggle, select, press, scroll, open, switch, drag or wait ends your reply; the next turn shows the new screen. Only typing can be followed by another step.
 - Use only control ids from the Controls table. A row leaves out an empty value and enabled yes. Role "other" covers menus, menu items, links, tabs and labels.
 - A menu's items are not in the table until the menu is open. To choose one, click the menu; the next turn shows its items to click.
 - A key press goes where the keyboard focus is, such as ctrl+a to select all text in the focused field and delete to delete the selection. Howl sees it work when the window, or the focused text or selection, changes.
@@ -96,14 +99,15 @@ pub const SEEING: &str = r#"Seeing the window:
 - A point is a pixel of this turn's screenshot: "at":[x,y]. "what" names what is there in a few words, such as "red square" or "Export button".
 - Point actions, with "at" and "what": click; double, to double-click; hover, to rest the pointer there; scroll, with "lines"; drag, with "to":[x,y] where it is released.
 - inspect: {"act":N,"step":N,"do":"inspect"} shows a fresh screenshot of the window next turn. With "box":[x,y,width,height] it shows that part of this screenshot enlarged instead.
+- copy: {"act":N,"step":N,"do":"copy","box":[x,y,width,height]} puts that part of the screen on the clipboard as a picture, replacing what was there. Only write it when the user asked to copy.
 - When the user names something the Controls table does not have and no screenshot is attached, inspect first.
 - A point action or inspect changes what you see, so it is the last line of your reply. Howl compares the window before and after a point action; one that changed nothing is not confirmed.
 - Howl asks the user before a point action on anything that sends, deletes, pays or installs, whatever you write.
 Example: {"act":4,"step":2,"do":"drag","at":[120,340],"to":[480,340],"what":"blue clip on the timeline"}"#;
 
-const ONE_SCREEN: &str = "- A click, toggle, select, press, scroll, open, switch or drag can change the screen, so it is the last line of your reply; the next turn shows the new screen. Only typing can be followed by another step.";
+const ONE_SCREEN: &str = "- A click, double, toggle, select, press, scroll, open, switch, drag or wait ends your reply; the next turn shows the new screen. Only typing can be followed by another step.";
 const PLAN_AHEAD: &str = r#"- A key press is the last line of your reply. A reply holds at most 8 actions.
-- A click, toggle, select, scroll, open, switch or drag can change the screen. After one, you may go on with steps for the screen it opens: give a click, type or toggle "name" with the control's exact visible name instead of "control". Howl finds it by name when the action plays, after the action before it worked. Stop the reply where you cannot tell what the screen will show; the next turn shows it."#;
+- A click, double, toggle, select, scroll, open, switch or drag can change the screen. After one, you may go on with steps for the screen it opens: give a click, type or toggle "name" with the control's exact visible name instead of "control". Howl finds it by name when the action plays, after the action before it worked. Stop the reply where you cannot tell what the screen will show; the next turn shows it."#;
 const MENU_NEXT_TURN: &str =
     "To choose one, click the menu; the next turn shows its items to click.";
 const MENU_BY_NAME: &str = "To choose one, click the menu, then click the item by its name.";
@@ -269,6 +273,20 @@ mod tests {
         boundary::Control,
         reply::{Record, parse_reply},
     };
+
+    #[test]
+    fn the_prompt_before_the_action_list_is_unchanged() {
+        // The action list may grow, but everything before it stays as main had it, so
+        // the local model's cached prompt prefix still holds.
+        let before = SYSTEM
+            .split_once("\"do\" is one of:")
+            .expect("the action list follows \"do\" is one of:")
+            .0;
+        assert_eq!(
+            before,
+            "You are the planner for Howl, a Windows assistant that operates apps for the user through UI Automation. You plan; Howl plays each action, checks that the screen changed, and asks the user before anything risky.\n\nReply with JSON Lines only: one JSON object per line, no other text. Each line is one of:\n- step: {\"step\":N,\"goal\":\"...\"} declares step N and what the screen shows when it is done.\n- act: {\"act\":N,\"step\":N,\"do\":\"...\",...} is one action of a step. "
+        );
+    }
 
     #[test]
     fn the_example_reply_in_the_system_message_parses() {

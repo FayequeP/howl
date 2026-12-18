@@ -552,7 +552,10 @@ pub fn classify(action: &Action, snapshot: &Snapshot) -> Impact {
     }
     let window = snapshot.window.as_str();
     match &action.op {
-        Op::Click { .. } => target.map_or(Impact::Routine, |row| activation(row, snapshot)),
+        Op::Click { .. } | Op::Double { .. } => {
+            target.map_or(Impact::Routine, |row| activation(row, snapshot))
+        }
+        Op::Focus { .. } | Op::Wait { .. } => Impact::Routine,
         // A toggle or a choice can end in a real click on the control, so each
         // gets every rule a click gets, and any control it flips counts as a switch.
         Op::Toggle { .. } => first_sensitive([
@@ -580,7 +583,7 @@ pub fn classify(action: &Action, snapshot: &Snapshot) -> Impact {
             .first()
             .copied()
             .unwrap_or(Impact::Routine),
-        Op::Inspect { .. } => Impact::Routine,
+        Op::Inspect { .. } | Op::Copy { .. } => Impact::Routine,
     }
 }
 
@@ -714,6 +717,9 @@ pub fn describe_with(op: &Op, snapshot: &Snapshot, show: &dyn Fn(Slot<'_>) -> St
     };
     let what = match op {
         Op::Click { control: id } => format!("Click {}", control(*id)),
+        Op::Double { control: id } => format!("Double-click {}", control(*id)),
+        Op::Focus { control: id } => format!("Focus {}", control(*id)),
+        Op::Wait { ms } => return format!("Wait {ms} ms"),
         Op::Toggle { control: id } => format!("Toggle {}", control(*id)),
         Op::Type { control: id, text } => {
             format!("Type {} into {}", show(Slot::Text(text)), control(*id))
@@ -754,6 +760,7 @@ pub fn describe_with(op: &Op, snapshot: &Snapshot, show: &dyn Fn(Slot<'_>) -> St
                 Pointer::Drag(to) => format!("Drag {what} from {x},{y} to {},{}", to.x, to.y),
             }
         }
+        Op::Copy { .. } => return "Copy".to_owned(),
         Op::Inspect { area: None } => "Look at the whole window".to_owned(),
         Op::Inspect { area: Some(area) } => format!(
             "Look closer at {}x{} pixels from {},{}",
@@ -1047,6 +1054,25 @@ mod tests {
         ] {
             assert_eq!(judge(&click, Some(&control(name))), impact, "{name}");
         }
+    }
+
+    /// The window-message fallback in the action layer delivers the same `Op::Click`
+    /// judged here, and it runs below this decision: a Send button asks first whichever
+    /// way the click reaches it.
+    #[test]
+    fn a_window_message_click_on_send_still_asks() {
+        let snapshot = Snapshot {
+            version: 1,
+            window: "Inbox - Mail".into(),
+            window_id: None,
+            controls: vec![control("Send")],
+            focus: None,
+        };
+        let click = act(Op::Click { control: 7 });
+        assert_eq!(classify(&click, &snapshot), Impact::Send);
+        let request =
+            approval_for(&click, &snapshot, &[], Impact::Routine).expect("a Send click asks");
+        assert_eq!(request.impact, Impact::Send);
     }
 
     #[test]

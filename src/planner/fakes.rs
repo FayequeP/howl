@@ -334,6 +334,13 @@ impl FakeScreen {
         if let Some(clock) = &self.clock {
             clock.advance(screen.cost);
         }
+        if let Op::Wait { ms } = &action.op {
+            if let Some(clock) = &self.clock {
+                clock.advance(Duration::from_millis(u64::from(*ms)));
+            }
+            screen.changes.push((action.id, format!("waited {ms} ms")));
+            return Execution::Performed;
+        }
         if action
             .op
             .control()
@@ -377,13 +384,20 @@ impl FakeScreen {
                 format!("{} is {}", row.name, row.value)
             }
             (Op::Click { .. }, Some(row)) => format!("{} was invoked", row.name),
+            (Op::Double { .. }, Some(row)) => format!("{} was opened", row.name),
+            (Op::Focus { .. }, Some(row)) => format!("{} is focused", row.name),
             (Op::Scroll { .. }, Some(row)) => format!("{} scrolled", row.name),
             (Op::Open { app }, _) => format!("{app} is in front"),
             (Op::Switch { window }, _) => format!("{window} is in front"),
             (Op::Drag { onto, .. }, Some(row)) => format!("{} was dropped onto {onto}", row.name),
-            (Op::Press { .. } | Op::Point { .. } | Op::Inspect { .. }, _) => {
-                unreachable!("presses and point actions are handled above")
-            }
+            (
+                Op::Press { .. }
+                | Op::Point { .. }
+                | Op::Inspect { .. }
+                | Op::Copy { .. }
+                | Op::Wait { .. },
+                _,
+            ) => unreachable!("presses, waits and point actions are handled above"),
             (_, None) => return Execution::Failed("no such control".into()),
         };
         if let Some(name) = change.strip_suffix(" was invoked") {

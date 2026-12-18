@@ -121,12 +121,12 @@ pub fn replacing_impact<R: UiReader + ?Sized>(reader: &mut R, target: ElementRef
     }
 }
 
-/// Invoke, toggle and select can all end in a mouse click on the control when it has
-/// no pattern for them, so each gets the decision a click would.
+/// Invoke, double click, toggle and select can all end in a mouse click on the
+/// control when it has no pattern for them, so each gets the decision a click would.
 fn can_click(operation: &Operation) -> bool {
     matches!(
         operation,
-        Operation::Invoke | Operation::Toggle | Operation::Select
+        Operation::Invoke | Operation::DoubleClick | Operation::Toggle | Operation::Select
     )
 }
 
@@ -472,6 +472,8 @@ impl AuditedPolicy {
         let target = proposal.action.target;
         let operation = match &proposal.action.operation {
             Operation::Invoke => "invoke",
+            Operation::DoubleClick => "double_click",
+            Operation::Focus => "focus",
             Operation::SetValue(_) => "set_value",
             Operation::Append(_) | Operation::AppendSpoken(_) => "append",
             Operation::Toggle => "toggle",

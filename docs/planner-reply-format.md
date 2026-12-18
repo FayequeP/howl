@@ -39,14 +39,15 @@ after a step line (rule 1).
 | `step` | step, act | Step id, a whole number 1 to 9999 |
 | `goal` | step | What the screen shows when the step is done, 1 to 300 characters |
 | `act` | act | Action id, 1 to 9999. Must be larger than every act id used before in the task; Howl gives the next free id each turn |
-| `do` | act | One of `click`, `type`, `toggle`, `select`, `press`, `scroll`, `open`, `switch`, `drag` |
+| `do` | act | One of `click`, `double`, `focus`, `type`, `toggle`, `select`, `press`, `scroll`, `open`, `switch`, `drag`, `wait` |
 | `control` | act | Id of a control in the controls table of the current turn |
-| `name` | act (click, type, toggle), instead of `control` | The visible name of a control on a screen an earlier action of the reply will open, 1 to 100 characters. Howl finds it when the action plays (see Named controls) |
+| `name` | act (click, double, focus, type, toggle), instead of `control` | The visible name of a control on a screen an earlier action of the reply will open, 1 to 100 characters. Howl finds it when the action plays (see Named controls) |
 | `onto` | act (drag) | Id of the control in the same table to drop `control` onto |
 | `text` | act (type) | The text the field should hold afterwards (replaces what is there, so Howl asks first when the field already holds text; Howl also asks first when the text, ignoring case, spacing and surrounding quotes, is not a whole run of one of the user's instructions, or when it reads as a key or chord) |
 | `option` | act (select) | The visible name of the option to choose |
 | `keys` | act (press) | A key or chord: `enter`, `tab`, `ctrl+s`, `ctrl+shift+n`, `alt+f4` |
 | `lines` | act (scroll) | Lines to scroll, -99 to 99 and not 0; negative is up |
+| `ms` | act (wait) | Milliseconds to wait, 1 to 10000 |
 | `app` | act (open) | An app name, a known folder such as Downloads, a drive path, an `https:` link or a `mailto:` draft |
 | `window` | act (switch) | The title of an open window, or its app's name |
 | `confirm` | act, optional, last | A question for the user before this action plays. It can add a prompt; it can never remove one |
@@ -62,6 +63,8 @@ once. Unknown keys are refused.
 | `do` | Needs | Optional | Effect |
 |---|---|---|---|
 | `click` | `control` or `name` | | Press a button, link, tab, menu item, list or tree item |
+| `double` | `control` or `name` | | Double-click an item, such as a file, list item or icon, to open it |
+| `focus` | `control` or `name` | | Put the keyboard focus on a control, such as a field before pressing keys |
 | `type` | `control` or `name`, `text` | | Set an edit box or document to `text` |
 | `toggle` | `control` or `name` | | Flip a checkbox or switch |
 | `select` | `control`, `option` | | Choose an option in a combo box or list |
@@ -70,6 +73,7 @@ once. Unknown keys are refused.
 | `open` | `app` | | Open an app, switching to its window when it is already open; or open a folder, file, link or mail draft (never sent) |
 | `switch` | `window` | | Bring an open window to the front; never starts an app |
 | `drag` | `control`, `onto` | | Drag `control` and drop it onto `onto`, such as a file onto a folder |
+| `wait` | `ms` | | Do nothing for that long, then the next turn shows the screen again |
 
 ### Point actions (a model that sees only)
 
@@ -86,6 +90,7 @@ local model's grammar does not include them.
 | `scroll` | `at`, `lines`, `what` | | Turn the wheel there |
 | `drag` | `at`, `to`, `what` | | Press at `at`, move to `to`, release |
 | `inspect` | | `box` | Show a fresh screenshot next turn; with `box` (`[x,y,width,height]`), that part enlarged, at most four times |
+| `copy` | `box` | | Put that part of the screen on the clipboard as a picture, only when the request asks to copy |
 
 `at` and `to` are `[x,y]` in pixels of the screenshot the model was shown
 this turn; a point outside it is rejected. `what` names what is there. The key
@@ -202,7 +207,8 @@ Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
   screen read just before it: the name must equal a control's whole name,
   ignoring case, spacing, an access-key `&` and trailing `.`, `!`, `?`, `…`
   or `:`, among the controls the action works on (a text field or document
-  for `type`, a checkbox for `toggle`, any other control for `click`). Words
+  for `type`, a checkbox for `toggle`, any control for `focus`, any other
+  control for `click`). Words
   such as "tab" or "button" are part of the name. When no control or more
   than one has that name the action fails without playing (`no control named
   "<name>" is on screen`, `<n> controls are named "<name>"; use the id of the
@@ -491,13 +497,13 @@ limit with nothing done):
   `toggle` to its other controls, and `select` to a list or menu item with
   that item's own name as `option`. `press` takes no control. `drag` needs a
   table of two controls or more. An empty table allows no action on a
-  control: only `press`, `open`, `switch`, `cancel`, `ask` and `done`.
+  control: only `press`, `open`, `switch`, `wait`, `cancel`, `ask` and `done`.
 - Step and act ids are the next ones, in order, and each step has exactly one
   action, right after its step line.
 - Every action names its control by id from the table; the grammar never
   allows `name`. Only typing may be followed by another step. A click,
-  toggle, select, key press, scroll, app opening, switch or drag can change the
-  screen, so it ends the reply and the next turn shows the new controls. A
+  double, toggle, select, key press, scroll, app opening, switch, drag or wait
+  ends the reply and the next turn shows the new controls. A
   reply holds at most 8 steps. Named controls on later screens are for models
   that do not follow the grammar: given room to plan past a screen change,
   Qwen3.5-4B repeated named clicks until the reply was full, guessed field
@@ -515,7 +521,7 @@ end     ::= ask | done
 nl      ::= "\n"
 step    ::= "{\"step\":" id ",\"goal\":" text "}"
 act     ::= "{\"act\":" id ",\"step\":" id ",\"do\":" op confirm? "}"
-op      ::= click | type | toggle | select | press | scroll | open | switch | drag
+op      ::= click | type | toggle | select | press | scroll | open | switch | drag | double | focus | wait
 click   ::= "\"click\"," target
 type    ::= "\"type\"," target ",\"text\":" text
 toggle  ::= "\"toggle\"," target
@@ -525,6 +531,9 @@ scroll  ::= "\"scroll\",\"control\":" control ",\"lines\":" lines
 open    ::= "\"open\",\"app\":" app
 switch  ::= "\"switch\",\"window\":" name
 drag    ::= "\"drag\",\"control\":" control ",\"onto\":" control
+double  ::= "\"double\"," target
+focus   ::= "\"focus\"," target
+wait    ::= "\"wait\",\"ms\":" ms
 target  ::= "\"control\":" control | "\"name\":" name
 confirm ::= ",\"confirm\":" text
 cancel  ::= "{\"cancel\":" id "}"
@@ -533,6 +542,7 @@ done    ::= "{\"done\":" text "}"
 control ::= id
 id      ::= [1-9] [0-9]? [0-9]? [0-9]?
 lines   ::= "-"? [1-9] [0-9]?
+ms      ::= [1-9] [0-9]? [0-9]? [0-9]? | "10000"
 keys    ::= "\"" "ctrl+"? "alt+"? "shift+"? "win+"? key "\""
 key     ::= [a-z0-9] | "f" ([1-9] | "1" [0-9] | "2" [0-4]) | "enter" | "tab" | "esc" | "space" | "backspace" | "delete" | "insert" | "home" | "end" | "pageup" | "pagedown" | "up" | "down" | "left" | "right"
 text    ::= "\"" (lead char{0,299} | blank{1,16} lead char{0,283}) "\""

@@ -1176,6 +1176,8 @@ pub(crate) fn intent(target: &str, operation: &Operation) -> String {
     let shown = |text: &str| brief(text, PREVIEW_TEXT_LIMIT);
     match operation {
         Operation::Invoke => format!("Clicking \"{target}\""),
+        Operation::DoubleClick => format!("Double-clicking \"{target}\""),
+        Operation::Focus => format!("Focusing \"{target}\""),
         Operation::SetValue(text) if text.is_empty() => format!("Clearing \"{target}\""),
         Operation::SetValue(text) => format!("Typing \"{}\" into \"{target}\"", shown(text)),
         Operation::Append(text) | Operation::AppendSpoken(text) => {
@@ -1191,6 +1193,8 @@ pub(crate) fn intent(target: &str, operation: &Operation) -> String {
 fn verified_summary(target: &str, operation: &Operation) -> String {
     match operation {
         Operation::Invoke => format!("Done: clicked \"{target}\"."),
+        Operation::DoubleClick => format!("Done: double-clicked \"{target}\"."),
+        Operation::Focus => format!("Done: focused \"{target}\"."),
         Operation::SetValue(text) if text.is_empty() => format!("Done: cleared \"{target}\"."),
         Operation::SetValue(_) => format!("Done: updated \"{target}\"."),
         Operation::Append(_) | Operation::AppendSpoken(_) => {
