@@ -20,6 +20,9 @@ mod live;
 mod models_window;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
+mod notes_window;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod planner;
 #[cfg(any(windows, test))]
 mod push_to_talk;

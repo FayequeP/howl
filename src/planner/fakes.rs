@@ -193,6 +193,8 @@ struct Screen {
     still: bool,
     /// Controls a click on a control shows, such as a menu's items or a dialog.
     reveals: Vec<(ControlId, Vec<Control>)>,
+    /// The program the window belongs to, if the observer says.
+    program: Option<String>,
 }
 
 /// A small simulated window. One clone is the executor and another the
@@ -221,6 +223,7 @@ impl FakeScreen {
                 canvas: None,
                 still: false,
                 reveals: Vec::new(),
+                program: None,
             })),
             trace: trace.clone(),
             clock: None,
@@ -253,6 +256,12 @@ impl FakeScreen {
             .borrow_mut()
             .reveals
             .push((control, rows(controls)));
+        self
+    }
+
+    /// The window belongs to `program`, such as `outlook.exe`.
+    pub fn program(self, program: &str) -> Self {
+        self.screen.borrow_mut().program = Some(program.into());
         self
     }
 
@@ -426,6 +435,10 @@ impl Observer for FakeScreen {
             height,
             zoomed: false,
         })
+    }
+
+    fn program(&mut self) -> Option<String> {
+        self.screen.borrow().program.clone()
     }
 
     fn evidence(&mut self, action: &Action, _before: &Snapshot) -> Evidence {

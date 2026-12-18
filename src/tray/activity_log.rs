@@ -424,6 +424,19 @@ fn instruction_after(clause: &str, operation: Option<&Operation>, typed: &Typed)
     }
 }
 
+/// An instruction as Howl may keep it in memory for the next task's model: every value
+/// typed so far, in `typed`, hidden as [`Typed::hide`] hides it. When none is found, one
+/// that asks to type or sign in is hidden whole, since its text cannot be picked out.
+pub fn remembered_instruction(clause: &str, typed: &Typed) -> String {
+    let clause = clause.trim();
+    let (parts, words) = typed.split(None);
+    match hide(clause, &parts, &words) {
+        Some(hidden) => hidden,
+        None if is_dictation(clause) || mentions_typing(clause) => HIDDEN_INSTRUCTION.to_string(),
+        None => clause.to_string(),
+    }
+}
+
 /// A control's name as it may be written down, beside `instruction` as it is written
 /// down. A text field (an edit box, document or editable combo box) is named by its
 /// kind, since its name can be what it holds. Any other control can be a read-only combo
@@ -2557,6 +2570,24 @@ mod tests {
         assert_eq!(
             timestamp(UNIX_EPOCH + Duration::from_secs(951_782_400)),
             "2000-02-29T00:00:00Z"
+        );
+    }
+
+    #[test]
+    fn a_remembered_instruction_holds_no_text_howl_typed() {
+        let mut typed = Typed::default();
+        typed.note(Some(&Operation::SetValue("Priya Sharma".into())));
+        assert_eq!(
+            remembered_instruction("Fill in the name Priya Sharma", &typed),
+            format!("Fill in the name {HIDDEN_TEXT}")
+        );
+        assert_eq!(
+            remembered_instruction("type hunter2 in the box", &Typed::default()),
+            HIDDEN_INSTRUCTION
+        );
+        assert_eq!(
+            remembered_instruction(" rename report-1.txt to report-2.txt ", &Typed::default()),
+            "rename report-1.txt to report-2.txt"
         );
     }
 }

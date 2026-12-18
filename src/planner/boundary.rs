@@ -202,6 +202,12 @@ pub trait Observer {
         Vec::new()
     }
 
+    /// The program of the window the task works in, such as `OUTLOOK.EXE`, when it
+    /// can be read, so the planner sees that app's note.
+    fn program(&mut self) -> Option<String> {
+        None
+    }
+
     /// Wait a bounded time for the change `action` should cause, compared
     /// with `before`.
     fn evidence(&mut self, action: &Action, before: &Snapshot) -> Evidence;

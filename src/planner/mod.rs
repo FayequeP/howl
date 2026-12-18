@@ -13,6 +13,7 @@ pub mod action;
 pub mod boundary;
 pub mod fakes;
 pub mod grammar;
+pub mod notes;
 pub mod prompt;
 pub mod queue;
 pub mod reply;

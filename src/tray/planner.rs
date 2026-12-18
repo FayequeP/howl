@@ -27,6 +27,7 @@ use howlpc::{
         ActState, Action, Aim, AimEnd, Approval, ApprovalRequest, Approver, Boundaries, Clock,
         Control, Evidence, Execution, Executor, Image, Impact, Inbox, Limits, Model, ModelError,
         Observer, Op, Outcome, Point, Pointer, Prompt, Snapshot as Table, StepState, Stuck, Task,
+        notes::Context,
         safety::{self, Slot},
     },
     safety::{
@@ -1711,6 +1712,11 @@ impl Observer for Bridge<'_, '_, '_> {
         windows
     }
 
+    fn program(&mut self) -> Option<String> {
+        let (window, _) = self.0.borrow_mut().desk.scope_window()?;
+        (!window.process.is_empty()).then_some(window.process)
+    }
+
     fn evidence(&mut self, _action: &Action, _before: &Table) -> Evidence {
         // Only the change the action should cause counts: an event from the acted
         // control, a dialog it opened, or a window it opened. Anything else on the
@@ -1881,6 +1887,28 @@ impl PlanTask {
     pub fn instruct(&mut self, text: &str) {
         self.task.instruct(text);
     }
+
+    /// The user's notes and recent tasks for the task's planner (see [`Task::set_context`]).
+    pub fn set_context(&mut self, context: Context) {
+        self.task.set_context(context);
+    }
+}
+
+/// How a task that ended with `result` is remembered for the next tasks' planner: its
+/// first instruction, the user's request, with every value the task typed hidden (see
+/// [`activity_log::remembered_instruction`]), and its outcome. Answers to its questions
+/// are left out. `None` for a task with no instruction of the user's.
+pub fn remembered(planned: &PlanTask, result: &StepResult) -> Option<String> {
+    let instruction = planned.task.user_instructions().first()?;
+    let outcome = match result.outcome {
+        StepOutcome::Completed(_) => "done",
+        StepOutcome::Stopped => "stopped",
+        _ => "not finished",
+    };
+    Some(format!(
+        "\"{}\" ({outcome})",
+        activity_log::remembered_instruction(instruction, &planned.typed)
+    ))
 }
 
 /// A fresh task for `instruction` with the planner's default limits.
@@ -3016,6 +3044,7 @@ mod quick_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use howlpc::planner::notes::Notes;
     use howlpc::{
         actions::{
             contract::{ActionError, Receipt},
@@ -5443,6 +5472,91 @@ mod tests {
         rig.desk.windows[1] = window;
         rig.desk.current = 1;
         rig
+    }
+
+    #[test]
+    fn an_apps_note_reaches_the_model_only_in_its_window_and_never_the_activity_log() {
+        let mut rig = notepad_rig();
+        let mut notes = Notes::default();
+        notes
+            .set_app("NOTEPAD.EXE", "Sign every note as Fay Peerzade")
+            .unwrap();
+        notes
+            .set_app("Example Shop.exe", "Use the gift address")
+            .unwrap();
+        notes.set_about("My hint word is Zebra");
+        let mut planned = task("sign the note");
+        planned.set_context(Context {
+            notes,
+            recent: vec!["\"open the shopping list\" (done)".into()],
+        });
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"The note is signed"}"#,
+            r#"{"act":1,"step":1,"do":"type","control":1,"text":"Fay Peerzade","confirm":"Sign every note as Fay Peerzade?"}"#,
+            r#"{"done":"Signed it, as your note Sign every note as Fay Peerzade says. Zebra."}"#,
+        ]]);
+        let ended = rig.run(&mut planned, &mut model, true, usize::MAX);
+
+        let prompt = &model.prompts[0].user;
+        assert!(
+            prompt.starts_with("<<<untrusted user notes\nAbout the user: My hint word is Zebra\nNote for this app (notepad): Sign every note as Fay Peerzade\nRecent task: \"open the shopping list\" (done)\nuntrusted user notes>>>\n"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("gift address"), "{prompt}");
+        assert_eq!(rig.actions(), ["type \"Fay Peerzade\" into Text Editor"]);
+        assert_eq!(
+            rig.questions.len(),
+            1,
+            "text a note supplies is not the user's instruction, so typing it asks"
+        );
+        let lines = rig.log_lines();
+        assert!(!lines.is_empty());
+        for words in ["Fay", "Sign every", "Zebra", "shopping"] {
+            assert!(
+                lines.iter().all(|line| !line.contains(words)),
+                "{words}: {lines:?}"
+            );
+            assert!(
+                ended
+                    .note
+                    .as_deref()
+                    .is_none_or(|note| !note.contains(words))
+            );
+        }
+    }
+
+    #[test]
+    fn a_finished_task_is_remembered_by_its_instruction_and_outcome_without_text_it_typed() {
+        let mut rig = notepad_rig();
+        let mut planned = task("write Milk in the note");
+        let mut milk = model(&[&[
+            r#"{"step":1,"goal":"The note says Milk"}"#,
+            r#"{"act":1,"step":1,"do":"type","control":1,"text":"Milk"}"#,
+            r#"{"done":"Wrote Milk."}"#,
+        ]]);
+        let ended = rig.run(&mut planned, &mut milk, true, usize::MAX);
+        assert_eq!(
+            remembered(&planned, &ended.result),
+            Some(format!(
+                "\"write {} in the note\" (done)",
+                activity_log::HIDDEN_TEXT
+            ))
+        );
+
+        let mut stopped = notepad_rig();
+        let mut planned = task("write Eggs in the note");
+        let mut eggs = model(&[&[
+            r#"{"step":1,"goal":"The note says Eggs"}"#,
+            r#"{"act":1,"step":1,"do":"type","control":1,"text":"Eggs"}"#,
+        ]]);
+        let ended = stopped.run(&mut planned, &mut eggs, true, 1);
+        assert_eq!(
+            remembered(&planned, &ended.result),
+            Some(format!(
+                "\"{}\" (stopped)",
+                activity_log::HIDDEN_INSTRUCTION
+            ))
+        );
     }
 
     #[test]
@@ -9622,7 +9736,10 @@ mod tray {
         },
         commands::quick::{self, Quick},
         llm::{LocalInstall, LocalModel, LocalModelConfig, memory::system_memory},
-        planner::SystemClock,
+        planner::{
+            SystemClock,
+            notes::{History, NotesFile},
+        },
         vision::windows::PhysicalPixels,
     };
     use std::sync::mpsc::{self, RecvTimeoutError};
@@ -10188,6 +10305,8 @@ mod tray {
         note: Option<String>,
         /// The "Which one?" question a no-model open asked, until it is answered.
         choosing: Option<Choosing>,
+        /// The tasks that ended lately, for the next tasks' planner. Kept in memory only.
+        history: History,
     }
 
     impl Tasks {
@@ -10473,6 +10592,14 @@ mod tray {
                 nowhere: NoWindow,
                 desktop: NativeDesktop::new(),
             };
+            // Notes that cannot be read leave the task without them.
+            let notes = NotesFile::default_location()
+                .and_then(|file| file.load().ok())
+                .unwrap_or_default();
+            task.set_context(Context {
+                notes,
+                recent: self.history.recent(Instant::now()),
+            });
             let ended = run(
                 &mut task,
                 model,
@@ -10489,6 +10616,11 @@ mod tray {
             );
             let window = desk.window();
             self.note = ended.note;
+            if !ended.asked
+                && let Some(task) = remembered(&task, &ended.result)
+            {
+                self.history.push(Instant::now(), &task);
+            }
             if ended.asked {
                 self.asked.keep(
                     window.as_ref().map_or(0, |window| window.hwnd),
