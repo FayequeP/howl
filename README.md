@@ -73,16 +73,28 @@ from this repository's
 it. Setup installs Howl for the current user without administrator rights,
 adds **Howl** to the Start menu and offers **Start with Windows**.
 
+Or, in PowerShell, let a script download the installer, check its SHA-256
+against the release's `.sha256` file and run it only on a match:
+
+```powershell
+irm https://raw.githubusercontent.com/fayequep/zipline/main/packaging/install-howl.ps1 | iex
+```
+
 The installer is unsigned, so SmartScreen warns before it runs: choose **More
 info → Run anyway**, if offered. See
 [Installer and releases](docs/installer-and-releases.md) for each step, what
 uninstalling removes, and how to cut a release.
 
-**Howl** opens a 4-step first-run wizard: it downloads the CPU-only
-Vosk runtime and small English model (~54 MB, verified by SHA-256), checks
-your default microphone and its privacy permission, explains the shortcut,
-and lets you say **click save** against a built-in simulation that changes
-nothing on your desktop.
+**Howl** opens a 7-step first-run wizard. Its **Try it** step runs a real
+demo with no AI model and no download: **Run demo** opens a scratch note of
+Howl's own, shows the step, and after **Go** on the Stop bar types one line
+into it with the built-in rules; leaving the step closes the note. It saves no
+note or document; like any request, it adds the usual activity-log line, which
+leaves out the typed text. **Next** skips it. The wizard then explains the safety questions
+and the optional AI models, downloads the CPU-only Vosk runtime and small
+English model (~54 MB, verified by SHA-256), checks your default microphone
+and its privacy permission, and lets you say **click save** against a built-in
+simulation that changes nothing on your desktop.
 
 Afterwards, hold **Ctrl+Alt+Space** from any app to speak, or tap it to type.
 Reopen the wizard with **Setup guide & voice...** in the notification area menu or
@@ -117,6 +129,7 @@ there, and `howl-tray` only prints that it requires Windows.
 | `windows-tasks` | Windows | The live suite below passed, a guide's annotations let the mouse through and left the foreground window in front, and each annotated guide state of the overlay example changed the screen. Its `overlay-guide-screenshots` artifact holds the captures; nothing checks them by eye. |
 | `voice-capture-probe` | Windows | Only that the probe ran. It reports whether a tone played on the runner reaches Howl's microphone. It is not a voice test. |
 | `windows-voice` | Windows | Ten clips played through a virtual audio cable were captured by Howl's microphone code and transcribed by Vosk, and the clean "Click Save" clip produced the right action on a simulated button. Runs only when the probe finds working capture; otherwise GitHub shows it as **skipped**, which is not a pass. |
+| `packaging-scripts` | Windows | The Pester tests in `packaging/packaging.Tests.ps1` pass: the install script runs the installer only when its SHA-256 matches the release's `.sha256` file and deletes the download either way, `find-iscc.ps1` finds a per-user Inno Setup, and `test-installer.ps1` refuses to start where a Howl or Zipline install's folders exist. Downloads and Setup are stand-ins; nothing is fetched from GitHub. |
 | `windows-installer` | Windows | The installer builds and installs silently; the installed tray starts from the Start with Windows entry and is still running with its notification icon after 5 s; uninstalling stops it and removes the program files, Start menu entry, Start with Windows entry and Apps entry, and with `/PURGEDATA` the voice model, settings and saved sign-ins. Nothing checks the installer's windows or the icon by eye. |
 
 The voice job has no skip mode: when it runs it captures audio or fails. It
@@ -154,7 +167,12 @@ one and checks which got the dialog, refuses the desktop and taskbar as
 targets, and waits for windows that appear, close or never come. The same job
 runs the ignored `actions::native::desktop` unit tests, which check that a
 press is refused when the target cannot come to the front or loses it inside
-the lease. The job uploads `windows-tasks-log`, including on failure.
+the lease. It also runs the tray's ignored tests (`cargo test --bin howl-tray
+-- --ignored`), among them the wizard's Try it demo: Howl opens its scratch
+note without taking focus, the grammar types the demo line into it and sees
+the change, and closing the demo destroys the note. That test answers Go
+itself; nobody clicks the Stop bar. The job uploads `windows-tasks-log`,
+including on failure.
 
 ## Tray app
 

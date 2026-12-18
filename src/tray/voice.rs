@@ -53,6 +53,9 @@ pub(super) enum Job {
     Approved(Box<ConfirmationDetail>),
     /// Replay the saved task with this name.
     Replay(String),
+    /// The wizard's Try it demo: the built-in rules alone run its instruction in the
+    /// scratch note it opened, which is the request's target.
+    Demo,
 }
 
 pub(super) struct Request {
@@ -488,6 +491,19 @@ fn work(
                         &target,
                         &confirmed,
                         &mut Recorder::new(&mut presenter, &mut journal),
+                    );
+                    Finished::from_step(Some(target), result)
+                }
+                None => Finished::without_action(None, NO_TARGET),
+            },
+            Job::Demo => match target {
+                Some(target) => {
+                    let (target, result) = live::run_on_window(
+                        &target,
+                        crate::wizard::DEMO_INSTRUCTION,
+                        false,
+                        None,
+                        &mut presenter,
                     );
                     Finished::from_step(Some(target), result)
                 }

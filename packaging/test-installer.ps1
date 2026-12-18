@@ -4,6 +4,10 @@
 # with /PURGEDATA, checking that nothing is left behind. The first install
 # upgrades a Zipline install, the product's former name, and checks Setup and the
 # tray move it to Howl's names.
+#
+# It overwrites, upgrades and deletes Howl and Zipline installs, data and saved
+# sign-ins, so it refuses to start on a Windows account that has any of them.
+# Run it on a throwaway account or a CI runner.
 param(
     [Parameter(Mandatory)]
     [string] $Installer,
@@ -92,6 +96,17 @@ public static class InstallerProbe {
         return IntPtr.Zero;
     }
 
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool CredEnumerateW(string filter, int flags, out int count, out IntPtr credentials);
+
+    public static int CredentialCount(string filter) {
+        int count;
+        IntPtr credentials;
+        if (!CredEnumerateW(filter, 0, out count, out credentials)) return 0;
+        CredFree(credentials);
+        return count;
+    }
+
     public static bool HasCredential(string target) {
         IntPtr credential;
         if (!CredReadW(target, 1, 0, out credential)) return false;
@@ -173,12 +188,29 @@ function Assert-Removed {
     Assert (!(Test-Path -LiteralPath $uninstallKey)) 'Uninstall left the Windows Apps entry.'
 }
 
-Assert (!(Test-Path -LiteralPath $installDir) -and !(Test-Path -LiteralPath $shortcut) -and
-    !(Test-Path -LiteralPath $uninstallKey) -and ($null -eq (Get-RunValue)) -and
-    !(Test-Path -LiteralPath $dataDir) -and !(Get-Process -Name $trayName -ErrorAction SilentlyContinue) -and
-    !(Test-Path -LiteralPath $ziplineDir) -and !(Test-Path -LiteralPath $ziplineDataDir) -and
-    ($null -eq (Get-RunValue $ziplineName))) `
-    "The installer test needs a user profile without $name or $ziplineName installed, running or holding data."
+# Everything of a real Howl or Zipline install the test would overwrite or delete.
+$found = @(
+    foreach ($path in $installDir, $shortcut, $dataDir, $ziplineDir, $ziplineShortcut, $ziplineDataDir) {
+        if (Test-Path -LiteralPath $path) { $path }
+    }
+    if (Test-Path -LiteralPath $uninstallKey) { "the $name or $ziplineName entry in Windows Apps" }
+    foreach ($valueName in $product.Id, $ziplineName) {
+        if ($null -ne (Get-RunValue $valueName)) { "the $valueName Start with Windows entry" }
+    }
+    foreach ($exe in $product.TrayExe, $product.CliExe, $product.ZiplineTrayExe, $product.ZiplineCliExe) {
+        $process = [IO.Path]::GetFileNameWithoutExtension($exe)
+        if (Get-Process -Name $process -ErrorAction SilentlyContinue) { "a running $exe" }
+    }
+    foreach ($prefix in $product.CredentialPrefix, $product.ZiplineCredentialPrefix) {
+        $count = [InstallerProbe]::CredentialCount("$prefix*")
+        if ($count) { "$count saved sign-in or key entries under $prefix in Credential Manager" }
+    }
+)
+if ($found) {
+    throw ("Refusing to run: this test installs over, upgrades and uninstalls $name and $ziplineName, " +
+        "so it would overwrite or delete what this Windows account already has. Run it on a throwaway " +
+        "account or a CI runner. Found: $($found -join '; ').")
+}
 
 $trayProcess = $null
 try {
