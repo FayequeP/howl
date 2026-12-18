@@ -20,8 +20,6 @@ const MAX_ZOOM: f64 = 4.0;
 const CHANNEL_NOISE: u8 = 24;
 /// Fewer changed pixels than this is noise, such as a blinking caret at 100% scale.
 const MIN_CHANGED_PIXELS: usize = 64;
-/// Fewer changed pixels than this right around a point is noise.
-const MIN_SPOT_PIXELS: usize = 3;
 /// Neighbouring pixels whose brightness differs by more than this meet at an edge, such
 /// as a letter's or an icon's outline; a hover tint's own outline is fainter.
 const EDGE: u8 = 64;
@@ -292,27 +290,21 @@ pub fn changed_near(
     })
 }
 
-/// Whether the few pixels within `reach` of `(x, y)` changed from `before` to `after`
-/// beyond noise: at least [`MIN_SPOT_PIXELS`] of them, in frames of the same size.
-pub fn changed_at(before: &Frame, after: &Frame, (x, y): (u32, u32), reach: u32) -> bool {
-    if (before.width, before.height) != (after.width, after.height) {
+/// Whether the pixel at `(x, y)` itself changed from `before` to `after` beyond noise,
+/// in frames of the same size: what a point's own target shows there, not what paints
+/// beside it.
+pub fn changed_at(before: &Frame, after: &Frame, (x, y): (u32, u32)) -> bool {
+    if (before.width, before.height) != (after.width, after.height)
+        || x >= before.width
+        || y >= before.height
+    {
         return false;
     }
-    let area = area(before, (x, y), (reach * 2 + 1, reach * 2 + 1));
-    crop(before, area)
-        .bgra
-        .as_chunks::<4>()
-        .0
+    let at = ((y * before.width + x) * 4) as usize;
+    before.bgra[at..at + 3]
         .iter()
-        .zip(crop(after, area).bgra.as_chunks::<4>().0)
-        .filter(|(a, b)| {
-            a[..3]
-                .iter()
-                .zip(&b[..3])
-                .any(|(a, b)| a.abs_diff(*b) > CHANNEL_NOISE)
-        })
-        .count()
-        >= MIN_SPOT_PIXELS
+        .zip(&after.bgra[at..at + 3])
+        .any(|(a, b)| a.abs_diff(*b) > CHANNEL_NOISE)
 }
 
 /// Mark in `flickers`, one flag per pixel of `base`, each pixel that `frame` shows
@@ -368,10 +360,21 @@ pub fn restructured_near(
         if !caret_sized(flickers, before.width, area) {
             return true;
         }
-        let (before, after) = (edges(&crop(before, area)), edges(&crop(after, area)));
-        before
+        let (before, after) = (crop(before, area), crop(after, area));
+        let (frame_width, frame_height) = (width, height);
+        let mut after_edges = edges(&after);
+        // Past the window's own border lies what was there before, so a shape that
+        // appears against the border has an edge along it, as it would mid-window.
+        for (at, (old, new)) in luma(&before).into_iter().zip(luma(&after)).enumerate() {
+            let x = left as usize + at % area_width as usize;
+            let y = top as usize + at / area_width as usize;
+            if x == 0 || y == 0 || x + 1 == frame_width || y + 1 == frame_height {
+                after_edges[at] = after_edges[at].max(old.abs_diff(new));
+            }
+        }
+        edges(&before)
             .iter()
-            .zip(&after)
+            .zip(&after_edges)
             .enumerate()
             .filter(|&(at, (&a, &b))| {
                 ((a < NO_EDGE && b > EDGE) || (a > EDGE && b < NO_EDGE))
@@ -473,15 +476,7 @@ fn crop(frame: &Frame, (left, top, width, height): (u32, u32, u32, u32)) -> Fram
 
 /// How sharply each pixel's brightness differs from its right and lower neighbours.
 fn edges(frame: &Frame) -> Vec<u8> {
-    let luma: Vec<u8> = frame
-        .bgra
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|[b, g, r, _]| {
-            ((29 * u16::from(*b) + 150 * u16::from(*g) + 77 * u16::from(*r)) >> 8) as u8
-        })
-        .collect();
+    let luma = luma(frame);
     let (width, height) = (frame.width as usize, frame.height as usize);
     (0..width * height)
         .map(|at| {
@@ -492,17 +487,31 @@ fn edges(frame: &Frame) -> Vec<u8> {
         .collect()
 }
 
+/// Each pixel's brightness.
+fn luma(frame: &Frame) -> Vec<u8> {
+    frame
+        .bgra
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|[b, g, r, _]| {
+            ((29 * u16::from(*b) + 150 * u16::from(*g) + 77 * u16::from(*r)) >> 8) as u8
+        })
+        .collect()
+}
+
 /// Wait up to `timeout` for the window to change from `before` and settle, capturing it
-/// every `poll`: true once two captures in a row agree and still differ from `before`.
-/// A change that returns to `before`, or never settles in time, is no confirmation. A
-/// capture that fails counts as no change; `stop` ends the wait at once.
+/// every `poll`: the capture that agrees with the one before it and still differs from
+/// `before`, once there is one. A change that returns to `before`, or never settles in
+/// time, is no confirmation. A capture that fails counts as no change; `stop` ends the
+/// wait at once.
 pub fn wait_for_change(
     before: &Frame,
     timeout: Duration,
     poll: Duration,
     capture: &mut dyn FnMut() -> Option<Frame>,
     stop: &dyn Fn() -> bool,
-) -> bool {
+) -> Option<Frame> {
     let deadline = Instant::now() + timeout;
     let mut last: Option<Frame> = None;
     while Instant::now() < deadline && !stop() {
@@ -513,11 +522,11 @@ pub fn wait_for_change(
             .is_some_and(|previous| !changed(previous, &now))
             && changed(before, &now)
         {
-            return true;
+            return Some(now);
         }
         last = Some(now);
     }
-    false
+    None
 }
 
 #[cfg(test)]
@@ -540,39 +549,49 @@ mod tests {
     }
 
     #[test]
-    fn the_pixels_around_a_point_at_a_window_edge_stop_at_the_edge() {
-        let blank = frame(40, 30, |_, _| [255, 255, 255]);
-        for (point, line) in [
-            ((0, 15), (3, 13, 1, 5)),
-            ((39, 15), (36, 13, 1, 5)),
-            ((20, 0), (18, 3, 5, 1)),
-            ((20, 29), (18, 26, 5, 1)),
+    fn an_area_at_a_window_edge_is_trimmed_there_not_shifted_inward() {
+        let window = frame(40, 30, |_, _| [255; 3]);
+        for (point, trimmed) in [
+            ((0, 15), (0, 13, 3, 5)),
+            ((39, 15), (37, 13, 3, 5)),
+            ((20, 0), (18, 0, 5, 3)),
+            ((20, 29), (18, 27, 5, 3)),
         ] {
-            let painted = |(left, top, width, height): (u32, u32, u32, u32)| {
-                frame(40, 30, |x, y| {
-                    if (left..left + width).contains(&x) && (top..top + height).contains(&y) {
-                        [0, 0, 0]
-                    } else {
-                        [255, 255, 255]
-                    }
-                })
-            };
+            assert_eq!(area(&window, point, (5, 5)), trimmed, "{point:?}");
+        }
+    }
+
+    #[test]
+    fn a_block_revealed_against_any_window_edge_changes_the_shapes() {
+        let blank = frame(400, 300, |_, _| [255; 3]);
+        for (left, top) in [
+            (0, 0),
+            (392, 0),
+            (0, 292),
+            (392, 292),
+            (196, 0),
+            (0, 146),
+            (392, 146),
+            (196, 292),
+            (196, 146),
+        ] {
+            let block = frame(400, 300, |x, y| {
+                if (left..left + 8).contains(&x) && (top..top + 8).contains(&y) {
+                    [40, 40, 40]
+                } else {
+                    [255; 3]
+                }
+            });
             assert!(
-                !changed_at(&blank, &painted(line), point, 2),
-                "a change 3 px in from {point:?}"
-            );
-            let (left, top, width, height) = line;
-            let inside = match point {
-                (0, _) => (left - 1, top, width, height),
-                (39, _) => (left + 1, top, width, height),
-                (_, 0) => (left, top - 1, width, height),
-                _ => (left, top + 1, width, height),
-            };
-            assert!(
-                changed_at(&blank, &painted(inside), point, 2),
-                "a change 2 px in from {point:?}"
+                restructured_near(&blank, &block, &[], &[(left + 4, top + 4)], (240, 120)),
+                "an 8 px block at {left},{top}"
             );
         }
+        let tint = frame(400, 300, |_, _| [192, 224, 255]);
+        assert!(
+            !restructured_near(&blank, &tint, &[], &[(4, 4)], (240, 120)),
+            "a tint over the whole window, its border included"
+        );
     }
 
     fn rgb(frame: &Frame, x: u32, y: u32) -> [u8; 3] {
@@ -763,59 +782,65 @@ mod tests {
         let never = || false;
         let poll = Duration::from_millis(1);
 
-        let mut frames = vec![before.clone(), after.clone(), after.clone()].into_iter();
+        let flashed = frame(100, 100, |_, y| if y < 50 { [0; 3] } else { [255; 3] });
+        let mut frames = vec![before.clone(), after.clone(), after.clone(), flashed].into_iter();
         let mut captures = 0;
-        assert!(wait_for_change(
-            &before,
-            Duration::from_secs(5),
-            poll,
-            &mut || {
-                captures += 1;
-                frames.next()
-            },
-            &never
-        ));
+        assert_eq!(
+            wait_for_change(
+                &before,
+                Duration::from_secs(5),
+                poll,
+                &mut || {
+                    captures += 1;
+                    frames.next()
+                },
+                &never
+            ),
+            Some(after.clone()),
+            "the capture that agreed, never a later one"
+        );
         assert_eq!(captures, 3, "waited until two captures agreed");
 
         let mut same = || Some(before.clone());
-        assert!(!wait_for_change(
-            &before,
-            Duration::from_millis(30),
-            poll,
-            &mut same,
-            &never
-        ));
+        assert!(
+            wait_for_change(&before, Duration::from_millis(30), poll, &mut same, &never).is_none()
+        );
 
         let mut failing = || None;
-        assert!(!wait_for_change(
-            &before,
-            Duration::from_millis(30),
-            poll,
-            &mut failing,
-            &never
-        ));
+        assert!(
+            wait_for_change(
+                &before,
+                Duration::from_millis(30),
+                poll,
+                &mut failing,
+                &never
+            )
+            .is_none()
+        );
 
         let mut flash = vec![after.clone(), before.clone(), before.clone()].into_iter();
         assert!(
-            !wait_for_change(
+            wait_for_change(
                 &before,
                 Duration::from_millis(30),
                 poll,
                 &mut || flash.next(),
                 &never
-            ),
+            )
+            .is_none(),
             "a change that went back is no change"
         );
 
         let mut changing = || Some(after.clone());
         assert!(
-            !wait_for_change(
+            wait_for_change(
                 &before,
                 Duration::from_secs(5),
                 poll,
                 &mut changing,
                 &|| true
-            ),
+            )
+            .is_none(),
             "stopped"
         );
     }

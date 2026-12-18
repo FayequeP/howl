@@ -74,9 +74,6 @@ const THIN_TABLE: usize = 4;
 /// The client-area pixels around a point that must look as in the screenshot when a
 /// point action is sent.
 const NEAR_POINT: (u32, u32) = (240, 120);
-/// How far from a point, in pixels, its target's own pixels reach for telling a retry on
-/// a canvas from a click on a painted neighbour.
-const OWN_PIXELS: u32 = 2;
 /// Half the side of the outline shown around a point before a point action.
 const POINT_OUTLINE: i32 = 12;
 
@@ -1146,12 +1143,7 @@ impl State<'_, '_> {
                         .iter()
                         .filter(|(earlier, at)| {
                             *earlier == window
-                                && vision::changed_at(
-                                    &effect.before,
-                                    &effect.after,
-                                    (at.x, at.y),
-                                    OWN_PIXELS,
-                                )
+                                && vision::changed_at(&effect.before, &effect.after, (at.x, at.y))
                         })
                         .map(|(_, at)| *at)
                         .collect();
@@ -4367,11 +4359,13 @@ mod tests {
 
     #[test]
     fn a_click_on_a_canvas_makes_good_a_held_click_only_where_it_changed_the_held_spot() {
-        let click = |x: u32, what: &str| {
-            format!(r#"{{"act":2,"step":1,"do":"click","at":[{x},60],"what":"{what}"}}"#)
+        let click_at = |x: u32, y: u32, what: &str| {
+            format!(r#"{{"act":2,"step":1,"do":"click","at":[{x},{y}],"what":"{what}"}}"#)
         };
+        let click = |x: u32, what: &str| click_at(x, 60, what);
         for (retry, faded, verified) in [
             (click(133, "Grid"), false, false),
+            (click_at(125, 58, "Grid"), false, false),
             (click(135, "Grid"), false, false),
             (click(118, "Grid"), false, false),
             (click(127, "Grid"), true, false),
@@ -9499,17 +9493,14 @@ mod tray {
                 .ok_or("Howl cannot use the pointer in this window")?
                 .play_at(&screen, &steps, &cancel, stop)
                 .map_err(|error| format!("the pointer action did not finish ({error:?})"))?;
-            let changed = vision::wait_for_change(
+            Ok(vision::wait_for_change(
                 &before,
                 POINT_EFFECT,
                 POINT_POLL,
                 &mut || vision::windows::capture(window).ok(),
                 stop,
-            );
-            Ok(changed
-                .then(|| vision::windows::capture(window).ok())
-                .flatten()
-                .map(|after| PointEffect { before, after }))
+            )
+            .map(|after| PointEffect { before, after }))
         }
     }
 
