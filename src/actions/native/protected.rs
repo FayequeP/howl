@@ -1,7 +1,9 @@
 //! Whether a program file is one only an administrator could have put there: inside the
 //! real Windows or Program Files folder, read from the system rather than from the
-//! path's text, and neither the file nor its folder writable by the current user, as
-//! the file's access control list says once links and junctions are followed.
+//! path's text, and neither the file nor its folder writable by the current user without
+//! administrator rights, as the access control lists say once links and junctions are
+//! followed. A file only an elevated process could change was put there by an
+//! administrator; one the user can change could have been planted by anything they ran.
 
 use std::path::{Path, PathBuf};
 use windows::{
@@ -10,9 +12,11 @@ use windows::{
         Security::{
             AccessCheck,
             Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT},
-            DACL_SECURITY_INFORMATION, DuplicateToken, GENERIC_MAPPING, GROUP_SECURITY_INFORMATION,
-            OWNER_SECURITY_INFORMATION, PRIVILEGE_SET, PSECURITY_DESCRIPTOR, SecurityImpersonation,
-            TOKEN_DUPLICATE, TOKEN_QUERY,
+            CreateRestrictedToken, CreateWellKnownSid, DACL_SECURITY_INFORMATION,
+            DISABLE_MAX_PRIVILEGE, DuplicateToken, GENERIC_MAPPING, GROUP_SECURITY_INFORMATION,
+            OWNER_SECURITY_INFORMATION, PRIVILEGE_SET, PSECURITY_DESCRIPTOR, PSID,
+            SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, SecurityImpersonation, TOKEN_DUPLICATE,
+            TOKEN_QUERY, WinBuiltinAdministratorsSid,
         },
         Storage::FileSystem::{
             DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS, FILE_APPEND_DATA,
@@ -115,7 +119,8 @@ fn cannot(path: &Path, rights: u32) -> bool {
 
 /// The rights the current user's token has on `path`.
 fn granted(path: &Path) -> Option<u32> {
-    let name = HSTRING::from(path.as_os_str());
+    let text = path.to_string_lossy();
+    let name = HSTRING::from(text.strip_prefix(r"\\?\").unwrap_or(&text));
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
     let read = unsafe {
         GetNamedSecurityInfoW(
@@ -168,7 +173,9 @@ fn granted(path: &Path) -> Option<u32> {
     granted
 }
 
-/// An impersonation copy of this process's token, which [`AccessCheck`] needs.
+/// An impersonation copy of this process's token with the Administrators group made
+/// deny-only and privileges dropped: the current user without administrator rights,
+/// which [`AccessCheck`] needs.
 fn token() -> Option<HANDLE> {
     let mut process = HANDLE::default();
     unsafe {
@@ -179,10 +186,39 @@ fn token() -> Option<HANDLE> {
         )
     }
     .ok()?;
-    let mut copy = HANDLE::default();
-    let duplicated = unsafe { DuplicateToken(process, SecurityImpersonation, &mut copy) };
+    let mut sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
+    let mut size = sid.len() as u32;
+    let administrators = PSID(sid.as_mut_ptr().cast());
+    let mut limited = HANDLE::default();
+    let restricted = unsafe {
+        CreateWellKnownSid(
+            WinBuiltinAdministratorsSid,
+            None,
+            Some(administrators),
+            &mut size,
+        )
+    }
+    .and_then(|()| unsafe {
+        CreateRestrictedToken(
+            process,
+            DISABLE_MAX_PRIVILEGE,
+            Some(&[SID_AND_ATTRIBUTES {
+                Sid: administrators,
+                Attributes: 0,
+            }]),
+            None,
+            None,
+            &mut limited,
+        )
+    });
     unsafe {
         let _ = CloseHandle(process);
+    }
+    restricted.ok()?;
+    let mut copy = HANDLE::default();
+    let duplicated = unsafe { DuplicateToken(limited, SecurityImpersonation, &mut copy) };
+    unsafe {
+        let _ = CloseHandle(limited);
     }
     duplicated.ok().map(|()| copy)
 }
