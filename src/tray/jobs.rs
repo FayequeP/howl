@@ -464,14 +464,18 @@ impl JobLimits {
         Duration::from_secs(u64::from(self.bounded().minutes) * 60)
     }
 
-    /// The planner's own limits for a job's task: its time and tries reach at least as
-    /// far as the job's, so the job's limits are the ones that end it. The planner's
-    /// limit on tries still ends a job that keeps failing.
+    /// The planner's own limits for a job's task: its time, plan steps and tries reach
+    /// at least as far as the job's, so the job's limits are the ones that end it. The
+    /// planner's limits on replies and repeats still end a job that keeps failing.
     fn for_planner(self) -> Limits {
         let planner = Limits::default();
+        // One more than the job's limit, so the planner takes the step past it and the
+        // job's own check ends the job before that step runs.
+        let steps = self.bounded().steps as usize + 1;
         Limits {
             max_time: self.time().max(planner.max_time),
-            max_actions: planner.max_actions.max(self.bounded().steps as usize),
+            max_steps: planner.max_steps.max(steps),
+            max_actions: planner.max_actions.max(steps),
             ..planner
         }
     }

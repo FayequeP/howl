@@ -1028,6 +1028,43 @@ fn a_job_that_reaches_its_step_or_time_limit_ends_as_stopped_limit_reached() {
 }
 
 #[test]
+fn a_job_takes_more_plan_steps_than_a_foreground_task_up_to_its_own_step_limit() {
+    // A foreground task's plan ends after 16 steps; a job's own limit decides instead.
+    // (step limit, steps the model plans, how it ends, steps taken)
+    let cases = [
+        (20, 25, EndKind::LimitReached, 20),
+        (30, 20, EndKind::Finished, 20),
+        (200, 17, EndKind::Finished, 17),
+    ];
+    for (limit, planned, kind, taken) in cases {
+        let mut replies: Vec<Vec<String>> = (1..=planned)
+            .map(|n| {
+                vec![
+                    format!(r#"{{"step":{n},"goal":"Name reads Asha {n}"}}"#),
+                    format!(
+                        r#"{{"act":{n},"step":{n},"do":"type","control":1,"text":"Asha {n}"}}"#
+                    ),
+                ]
+            })
+            .collect();
+        replies.push(vec![r#"{"done":"Filled in."}"#.to_owned()]);
+        let lines: Vec<Vec<&str>> = replies
+            .iter()
+            .map(|reply| reply.iter().map(String::as_str).collect())
+            .collect();
+        let replies: Vec<&[&str]> = lines.iter().map(Vec::as_slice).collect();
+        let limits = JobLimits {
+            steps: limit,
+            minutes: 10,
+        };
+        let run = run_limited("fill in the name", &replies, limits, Duration::ZERO);
+        assert_eq!(run.end.kind, kind, "limit {limit}: {}", run.end.message);
+        assert_eq!(run.steps, taken, "limit {limit}");
+        assert_eq!(run.acted.len(), taken as usize, "limit {limit}");
+    }
+}
+
+#[test]
 fn a_job_at_its_step_limit_asks_no_further_question() {
     let run = run_limited(
         "fill in and send the form",
