@@ -8643,6 +8643,34 @@ mod tests {
     }
 
     #[test]
+    fn a_link_whose_query_holds_a_mail_draft_is_hidden_from_its_query_on() {
+        for link in [
+            "https://example.invalid/search?q=boats&ref=PrivateRef987",
+            "https://example.invalid/search?q=boats&ref=PrivateRef987&contact=mailto:demo@example.invalid",
+        ] {
+            let lines = logged_run(
+                "Links",
+                &[
+                    (Role::Edit, "Search"),
+                    (Role::Button, Box::leak(link.to_owned().into_boxed_str())),
+                ],
+                &[
+                    r#"{"act":STEP,"step":STEP,"do":"type","control":1,"text":"https://example.invalid/search?q=boats"}"#,
+                    r#"{"act":STEP,"step":STEP,"do":"click","control":2,"confirm":"Open it?"}"#,
+                ],
+                "type https://example.invalid/search?q=boats into Search then click the result",
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("action: click") && line.contains("result: done")),
+                "{lines:#?}"
+            );
+            assert_hidden(&lines, "PrivateRef987");
+        }
+    }
+
+    #[test]
     fn a_planner_click_answer_and_step_never_log_a_mailto_label() {
         let lines = logged_run(
             "Example contact app",

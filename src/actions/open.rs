@@ -552,16 +552,17 @@ pub const QUERY_HIDDEN: &str = "[query hidden]";
 
 /// Where the part of `text` that [`for_log`] hides starts, and what it writes instead: a
 /// mail draft's recipients and words after "mailto:", or a link's query and fragment
-/// after its "?" or "#".
+/// after its "?" or "#", whichever comes first.
 pub fn private_part(text: &str) -> Option<(usize, &'static str)> {
     let lower = text.to_ascii_lowercase();
-    if let Some(at) = lower.find("mailto:") {
-        return Some((at + "mailto:".len(), DRAFT_HIDDEN));
-    }
-    match (lower.contains("://"), text.find(['?', '#'])) {
-        (true, Some(at)) => Some((at + 1, QUERY_HIDDEN)),
-        _ => None,
-    }
+    let draft = lower
+        .find("mailto:")
+        .map(|at| (at + "mailto:".len(), DRAFT_HIDDEN));
+    let query = text
+        .find(['?', '#'])
+        .filter(|_| lower.contains("://"))
+        .map(|at| (at + 1, QUERY_HIDDEN));
+    draft.into_iter().chain(query).min_by_key(|(at, _)| *at)
 }
 
 /// What to tell the user when opening or switching to `text` was refused.
