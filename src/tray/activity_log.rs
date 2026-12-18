@@ -493,9 +493,10 @@ pub fn remembered_instruction(clause: &str, typed: &Typed) -> String {
         rest.char_indices()
             .any(|(at, _)| prefix_match(&rest[at..], value).is_some())
     };
-    let still_typed = parts.iter().chain(&words).any(|value| {
-        found(value) || value.len() >= 4 && value.windows(4).any(|piece| found(piece))
-    });
+    let still_typed = parts
+        .iter()
+        .chain(&words)
+        .any(|value| found(value) || value.len() >= 4 && value.windows(4).any(&found));
     match merged.is_empty() {
         _ if still_typed => HIDDEN_INSTRUCTION.to_string(),
         true if is_dictation(clause) || mentions_typing(clause) => HIDDEN_INSTRUCTION.to_string(),
