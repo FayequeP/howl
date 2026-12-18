@@ -773,6 +773,29 @@ fn fold(text: &str) -> String {
     text.chars().flat_map(char::to_lowercase).collect()
 }
 
+/// `text` split into tokens, each folded with [`fold`], without the sentence marks
+/// around it or a closing backslash: at spaces and quotes, and at commas and
+/// semicolons outside double quotes, so a quoted name such as "C:\Cases\Smith,Jane"
+/// stays whole.
+fn path_tokens(text: &str) -> Vec<String> {
+    let mut quoted = false;
+    text.split(|c: char| {
+        if matches!(c, '"' | '\u{201c}' | '\u{201d}') {
+            quoted = !quoted;
+        }
+        c.is_whitespace() || QUOTES.contains(c) || !quoted && ",;".contains(c)
+    })
+    .map(|token| {
+        fold(
+            token
+                .trim_matches(|c: char| ".:!?()".contains(c))
+                .trim_end_matches('\\'),
+        )
+    })
+    .filter(|token| !token.is_empty())
+    .collect()
+}
+
 /// `text`, a target or label a model wrote, as the activity log may hold it when the
 /// model was shown `noted` (the user's notes and recent tasks). Text is split into
 /// words before each word is folded with [`fold`], on both sides.
@@ -793,18 +816,6 @@ pub fn hide_noted(text: &str, noted: &[String], said: &str, shown: &[String]) ->
         text.split(|c: char| !c.is_alphanumeric())
             .filter(|word| !word.is_empty())
             .map(|word| (word.to_owned(), fold(word)))
-            .collect()
-    };
-    let path_tokens = |text: &str| -> Vec<String> {
-        text.split(|c: char| c.is_whitespace() || QUOTES.contains(c) || ",;".contains(c))
-            .map(|token| {
-                fold(
-                    token
-                        .trim_matches(|c: char| ".:!?()".contains(c))
-                        .trim_end_matches('\\'),
-                )
-            })
-            .filter(|token| !token.is_empty())
             .collect()
     };
     let tokens_of = |text: &str| -> Vec<String> {
@@ -3012,6 +3023,20 @@ mod tests {
 
     fn screen(names: &[&str]) -> Vec<String> {
         names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_comma_splits_names_only_outside_double_quotes() {
+        for quoted in [
+            r#""C:\Cases\Smith,Jane""#,
+            "\u{201c}C:\\Cases\\Smith,Jane\u{201d}",
+        ] {
+            assert_eq!(path_tokens(quoted), [r"c:\cases\smith,jane"], "{quoted}");
+        }
+        assert_eq!(
+            path_tokens(r"C:\Cases\Smith,C:\Reports"),
+            [r"c:\cases\smith", r"c:\reports"]
+        );
     }
 
     #[test]

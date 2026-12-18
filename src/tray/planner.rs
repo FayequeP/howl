@@ -5562,6 +5562,39 @@ mod tests {
         }
     }
     #[test]
+    fn a_comma_inside_a_quoted_folder_does_not_make_a_note_only_prefix_known() {
+        let path = r"C:\Cases\Smith";
+        let other = r"C:\Cases\Smith,Jane";
+        assert_eq!(open::target(path), open::Target::Path(path.to_owned()));
+        assert_eq!(open::target(other), open::Target::Path(other.to_owned()));
+        let instruction = format!("Review the folder \"{other}\" and list the reports");
+        let mut planned = task(&instruction);
+        let mut context = Context::default();
+        context.notes.set_about(path);
+        planned.set_context(context);
+        let act = format!(
+            r#"{{"act":1,"step":1,"do":"open","app":{},"confirm":"Open this folder?"}}"#,
+            serde_json::to_string(path).unwrap()
+        );
+        let mut model = model(&[&[r#"{"step":1,"goal":"Open the folder"}"#, &act]]);
+        let mut rig = Rig::new();
+        rig.run(&mut planned, &mut model, false, usize::MAX);
+        let prompt = &model.prompts[0].user;
+        assert!(
+            prompt.contains(&format!("About the user: {path}")),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains(&format!("Instruction 1: {instruction}")),
+            "{prompt}"
+        );
+        assert_eq!(rig.questions.len(), 1);
+        assert!(rig.actions().is_empty());
+        let lines = rig.log_lines().join("\n");
+        assert!(lines.contains("declined by you"), "{lines}");
+        assert!(!lines.contains(path), "{lines}");
+    }
+    #[test]
     fn a_longer_path_on_screen_does_not_make_a_notes_parent_folder_known() {
         let (path, nested) = (r"C:\R&D", r"C:\R&D\PrivatePlans");
         let mut planned = task("Open my usual project folder and review it");
