@@ -19,8 +19,7 @@ use howlpc::{
     brain::models::{ModelFailure, ModelSettings},
     commands::guide,
     core::contract::{
-        InstructionLoop, Operator, Planned, Proceed, Report, Resolved, Scope, Settings, Step,
-        StepOutcome,
+        InstructionLoop, Operator, Planned, Proceed, Report, Resolved, Scope, Step, StepOutcome,
     },
     llm::{LocalModelError, LocalSettings, LocalSettingsFile, ModelSpec},
     planner::{
@@ -1502,16 +1501,13 @@ impl State<'_, '_> {
             halt: None,
         };
         let approved_by_you = approved.is_some();
+        let settings = shell::tray_settings(*timeout, operator.people.presenter.drive());
         let mut report = InstructionLoop {
             scope: desk.scope(),
             safety: &FixedPolicy,
             verifier: &mut EventVerifier,
             operator: &mut operator,
-            settings: Settings {
-                route: Route::ForegroundAllowed,
-                confirm_live: false,
-                timeout: *timeout,
-            },
+            settings,
         }
         .run_on(
             read.snapshot,

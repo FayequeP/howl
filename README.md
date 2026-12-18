@@ -208,6 +208,21 @@ each step waits for Go, Skip or Stop. The activity log records each step as
 shown, skipped, or run after Go, with the same masking as other entries.
 **Preview first** resets when Howl restarts.
 
+### Drive mode
+
+Some apps accept text set through UI Automation and then ignore it, and some
+editors drop or repeat characters when text arrives as one burst of keys. Turn
+on **Drive mode: type in front, key by key** in the tray menu for those. A
+typed or spoken command then brings its window to the front and types text one
+character at a time, 15 ms apart, instead of setting the field's value. The
+Stop bar reads "Driving the screen." Touching the mouse or keyboard, Esc, or
+another window coming to the front stops the typing before its next character
+and pauses the command as usual. One action types at most 1,000 characters.
+Clicks and other actions are unchanged, saved-task replays do not use it, and
+nothing goes through the clipboard. Every question still asks: typing over text
+asks as a delete, and password fields are refused. Drive mode is off at every
+start and resets when Howl restarts.
+
 Say "append next steps to Body" to add text without replacing what is there.
 Typing into a field or document that already holds text replaces that text, so
 it asks first as a delete; a field whose text cannot be read asks too. Typing

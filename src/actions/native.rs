@@ -1,6 +1,7 @@
 use super::{
     SYNTHETIC_INPUT_TAG,
     contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route},
+    input::{self, Held, InputStep, TYPE_GAP, Unplayed},
     is_letter_or_digit, receipt_for, spoken_append_needs_separator,
 };
 use crate::{
@@ -36,6 +37,9 @@ const LEASE_DURATION: Duration = Duration::from_millis(250);
 const MAX_SCROLL_LINES: u32 = 32;
 const MAX_FALLBACK_TEXT: usize = 2_048;
 const MAX_APPEND_DOCUMENT: i32 = 65_536;
+/// The most characters Drive types in one action: about 15 s at one character per
+/// [`TYPE_GAP`].
+const MAX_DRIVE_CHARS: usize = 1_000;
 
 fn can_space_after(character: char) -> bool {
     is_letter_or_digit(character) || matches!(character, '.' | '!' | '?' | ',' | ';' | ':')
@@ -172,7 +176,11 @@ impl NativeExecutor {
         } else {
             None
         };
-        let dispatched = if filename {
+        let typing = matches!(
+            action.operation,
+            Operation::SetValue(_) | Operation::Append(_) | Operation::AppendSpoken(_)
+        );
+        let dispatched = if filename || (route == Route::Drive && typing) {
             Ok(false)
         } else {
             dispatch(&element, &action.operation)
@@ -183,9 +191,12 @@ impl NativeExecutor {
                     self.session.watch_invoke(evidence);
                 }
             }
-            Ok(false) if route == Route::ForegroundAllowed => {
-                self.foreground(&element, &action.operation, receipt.expected)?
-            }
+            Ok(false) if route.allows_foreground() => self.foreground(
+                &element,
+                &action.operation,
+                receipt.expected,
+                route == Route::Drive,
+            )?,
             Ok(false) => return Err(ActionError::Unavailable),
             Err(error) => return Err(error),
         }
@@ -346,6 +357,7 @@ impl NativeExecutor {
         element: &IUIAutomationElement,
         operation: &Operation,
         expected: UiEvent,
+        drive: bool,
     ) -> Result<(), ActionError> {
         if unsafe { element.CurrentIsOffscreen() }
             .map_err(action_error)?
@@ -365,6 +377,7 @@ impl NativeExecutor {
                     .map_err(action_error)?
                     .as_bool()
                 || text.encode_utf16().count() > MAX_FALLBACK_TEXT
+                || (drive && text.chars().count() > MAX_DRIVE_CHARS)
             {
                 return Err(ActionError::Unavailable);
             }
@@ -403,10 +416,31 @@ impl NativeExecutor {
                 .last()
                 .is_some_and(|result| result.is_ok_and(can_space_after))
                 && spoken_append_needs_separator(text);
-            let utf16 = insert_space
-                .then_some(u16::from(b' '))
+            let typed: String = insert_space
+                .then_some(' ')
                 .into_iter()
-                .chain(text.encode_utf16());
+                .chain(text.chars())
+                .collect();
+            if drive {
+                expected_text.extend(typed.encode_utf16());
+                let mut steps = vec![
+                    InputStep::Press(Held::Key(VK_CONTROL.0)),
+                    InputStep::Press(Held::Key(key_code.0)),
+                    InputStep::Release(Held::Key(key_code.0)),
+                    InputStep::Release(Held::Key(VK_CONTROL.0)),
+                ];
+                if !append && text.is_empty() {
+                    steps.extend([
+                        InputStep::Press(Held::Key(VK_BACK.0)),
+                        InputStep::Release(Held::Key(VK_BACK.0)),
+                    ]);
+                }
+                steps.push(InputStep::Pause(TYPE_GAP));
+                steps.extend(input::typing_steps(&typed));
+                let lease = self.focus(element)?;
+                return lease.drive(&self.session, expected, expected_text, &steps);
+            }
+            let utf16 = typed.encode_utf16();
             let mut inputs = vec![
                 key(VK_CONTROL, 0, KEYBD_EVENT_FLAGS(0)),
                 key(key_code, 0, KEYBD_EVENT_FLAGS(0)),
@@ -426,16 +460,7 @@ impl NativeExecutor {
                     key(VIRTUAL_KEY(0), unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP),
                 ]);
             }
-            let lease = ForegroundLease::acquire(self.session.window)?;
-            unsafe { element.SetFocus() }.map_err(action_error)?;
-            let focused =
-                unsafe { self.session.automation.GetFocusedElement() }.map_err(action_error)?;
-            if !unsafe { self.session.automation.CompareElements(element, &focused) }
-                .map_err(action_error)?
-                .as_bool()
-            {
-                return Err(ActionError::Unavailable);
-            }
+            let lease = self.focus(element)?;
             return lease.send_and_wait(&self.session, expected, Some(expected_text), &inputs);
         }
 
@@ -485,6 +510,23 @@ impl NativeExecutor {
                 ],
             )
         }
+    }
+}
+
+impl NativeExecutor {
+    /// Bring the window forward and focus `element` in it.
+    fn focus(&self, element: &IUIAutomationElement) -> Result<ForegroundLease, ActionError> {
+        let lease = ForegroundLease::acquire(self.session.window)?;
+        unsafe { element.SetFocus() }.map_err(action_error)?;
+        let focused =
+            unsafe { self.session.automation.GetFocusedElement() }.map_err(action_error)?;
+        if !unsafe { self.session.automation.CompareElements(element, &focused) }
+            .map_err(action_error)?
+            .as_bool()
+        {
+            return Err(ActionError::Unavailable);
+        }
+        Ok(lease)
     }
 }
 
@@ -560,6 +602,44 @@ impl ForegroundLease {
         }
         session.stop_watching_input();
         ActionError::from_sent(sent as usize, inputs.len())
+    }
+}
+
+impl ForegroundLease {
+    /// Play `steps` in the leased window, one character at a time. Before each step the
+    /// window must still be in front and the user must not have touched the mouse or
+    /// keyboard since the typing began; either ends it, and the keys Howl holds are let go.
+    fn drive(
+        mut self,
+        session: &Session,
+        expected: UiEvent,
+        value: Vec<u16>,
+        steps: &[InputStep],
+    ) -> Result<(), ActionError> {
+        self.check()?;
+        let touches = input::user_input_count();
+        let window = self.window;
+        let stop =
+            || input::user_input_count() != touches || unsafe { GetForegroundWindow() } != window;
+        let typed = steps
+            .iter()
+            .filter(|step| matches!(step, InputStep::Type(_)));
+        let deadline = Instant::now() + TYPE_GAP * 4 * (typed.count() as u32 + 1) + LEASE_DURATION;
+        let evidence = session.watch_input(expected, Some(value));
+        let played = input::play_cancellable(
+            &mut gesture::Sink { window },
+            steps,
+            &[],
+            &|| !user_input_held(),
+            &stop,
+            deadline,
+        );
+        self.restore = played.is_ok() && evidence.recv_timeout(LEASE_DURATION).is_ok();
+        session.stop_watching_input();
+        played.map_err(|Unplayed { sent, .. }| match sent {
+            true => ActionError::Interrupted,
+            false => ActionError::Unavailable,
+        })
     }
 }
 

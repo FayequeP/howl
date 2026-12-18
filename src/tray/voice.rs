@@ -64,6 +64,8 @@ pub(super) struct Request {
     /// Run in preview: each step waits for the user's Go, Skip or Stop. Saying "show me
     /// what you'd do" before an instruction also asks for it.
     pub preview: bool,
+    /// Drive mode: text is typed in front, one character at a time.
+    pub drive: bool,
     pub job: Job,
 }
 
@@ -235,6 +237,8 @@ struct LivePresenter<'a> {
     controls: &'a TaskControls,
     /// Each action waits for the user's Go or Skip first.
     preview: bool,
+    /// The user turned on Drive mode for this command.
+    drive: bool,
 }
 
 impl Presenter for LivePresenter<'_> {
@@ -266,6 +270,10 @@ impl Presenter for LivePresenter<'_> {
 
     fn paused(&self) -> bool {
         self.controls.pause.is_paused()
+    }
+
+    fn drive(&self) -> bool {
+        self.drive
     }
 }
 
@@ -399,6 +407,7 @@ fn work(
             stopped: &stopped,
             controls,
             preview: request.preview,
+            drive: request.drive,
         };
         let mut ask = |question: &Question| {
             planner::ask_on_ui(&|ask| post(UpdateKind::Ask(ask)), &stopped, question)
@@ -669,6 +678,7 @@ mod tests {
             stopped: &never,
             controls: &controls,
             preview: false,
+            drive: false,
         };
         assert_eq!(presenter.about_to_act(&preview), Proceed::Act);
         assert!(started.elapsed() >= PREVIEW_DWELL);
@@ -680,6 +690,7 @@ mod tests {
             stopped: &after_a_moment,
             controls: &controls,
             preview: false,
+            drive: false,
         };
         assert_eq!(presenter.about_to_act(&preview), Proceed::Stop);
     }

@@ -10,7 +10,7 @@
 
 use super::{
     Held, HeldInputs, Input, InputWatch, MouseButton, PAUSED_TEXT, PREVIEW_TEXT, PauseLatch,
-    StopCheck, TaskControls, WORKING_TEXT, ask_timed, bar_origin, confirm_caption, confirm_note,
+    StopCheck, TaskControls, VK_ESCAPE, ask_timed, bar_origin, confirm_caption, confirm_note,
     from_pen_or_touch, howl_input, seconds_left,
 };
 use crate::activity_log::Answer;
@@ -165,7 +165,7 @@ fn set_bar_paused(paused: bool) {
         return;
     }
     unsafe {
-        let text: Vec<u16> = if paused { PAUSED_TEXT } else { WORKING_TEXT }
+        let text: Vec<u16> = if paused { PAUSED_TEXT } else { working_text() }
             .encode_utf16()
             .chain([0])
             .collect();
@@ -188,7 +188,7 @@ fn set_bar_previewing(previewing: bool) {
         let text: Vec<u16> = if previewing {
             PREVIEW_TEXT
         } else {
-            WORKING_TEXT
+            working_text()
         }
         .encode_utf16()
         .chain([0])
@@ -225,6 +225,13 @@ fn cursor() -> Option<(i32, i32)> {
     unsafe { GetCursorPos(&mut point) }
         .ok()
         .map(|()| (point.x, point.y))
+}
+
+/// The command running now types in front in Drive mode.
+static DRIVING: AtomicBool = AtomicBool::new(false);
+
+fn working_text() -> &'static str {
+    super::working_text(DRIVING.load(Ordering::SeqCst))
 }
 
 /// The Stop bar and the input hooks, owned by the tray's window thread.
@@ -316,6 +323,13 @@ impl SafetyControls {
             .map(|()| rect)
     }
 
+    /// Say on the Stop bar whether the command about to run drives the screen.
+    pub fn set_driving(&mut self, driving: bool) {
+        if DRIVING.swap(driving, Ordering::SeqCst) != driving {
+            self.shown = None;
+        }
+    }
+
     /// The command is being stopped: let go of anything Howl still holds.
     pub fn stopping(&mut self) {
         release_held();
@@ -404,6 +418,9 @@ fn observe(
         .unwrap_or_else(PoisonError::into_inner)
         .as_mut()
         .is_some_and(|watch| watch.touched(input, now_ms(), ours));
+    if touched || (!ours && input == Input::KeyDown(VK_ESCAPE)) {
+        howlpc::actions::input::note_user_input();
+    }
     if touched && !PAUSE_POSTED.swap(true, Ordering::SeqCst) {
         let owner = OWNER.load(Ordering::SeqCst);
         if owner != 0 {

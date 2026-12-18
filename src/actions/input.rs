@@ -33,6 +33,9 @@ pub enum InputStep {
     Pause(Duration),
     /// Turn the mouse wheel where the pointer is by this many lines; negative scrolls up.
     Wheel(i32),
+    /// Type one character as a Unicode key press and release in one call, so nothing
+    /// stays held and a surrogate pair is never split.
+    Type(char),
 }
 
 pub trait InputSink {
@@ -75,6 +78,20 @@ const RELEASE_RETRY: Duration = Duration::from_millis(10);
 
 /// How many input sequences are being played right now, on any thread.
 static PLAYING: AtomicUsize = AtomicUsize::new(0);
+
+/// How many times the user's own hand touched the mouse or keyboard while a command ran.
+static USER_INPUT: AtomicUsize = AtomicUsize::new(0);
+
+/// The user touched the mouse or keyboard while a command ran. The hook that tells the
+/// user's input from Howl's calls this, so typing in front stops before its next key.
+pub fn note_user_input() {
+    USER_INPUT.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Changes whenever [`note_user_input`] is called.
+pub fn user_input_count() -> usize {
+    USER_INPUT.load(Ordering::SeqCst)
+}
 
 /// Whether input steps are being played. While they are, the player owns every key and
 /// button it pressed and releases them itself, cancelling first when it ends early (a
@@ -224,7 +241,9 @@ impl Holding<'_> {
                     self.send(step)?;
                     self.held.retain(|&other| other != input);
                 }
-                InputStep::MoveTo { .. } | InputStep::Wheel(_) => self.send(step)?,
+                InputStep::MoveTo { .. } | InputStep::Wheel(_) | InputStep::Type(_) => {
+                    self.send(step)?
+                }
             }
         }
         Ok(())
@@ -260,7 +279,7 @@ impl Holding<'_> {
                     InputStep::MoveTo { .. } => {
                         self.sink.send_cleanup(step);
                     }
-                    InputStep::Wheel(_) => {}
+                    InputStep::Wheel(_) | InputStep::Type(_) => {}
                 }
             }
         }
@@ -345,6 +364,23 @@ pub fn drag_steps(from: (i32, i32), to: (i32, i32)) -> Vec<InputStep> {
         InputStep::Pause(Duration::from_millis(100)),
         InputStep::Release(Held::Mouse(Button::Left)),
     ]);
+    steps
+}
+
+/// The pause between typed characters. Text sent as one burst of Unicode key events
+/// lost and repeated characters in Windows 11 Notepad, while one character per call
+/// this far apart arrived exactly (freefall issue 939).
+pub const TYPE_GAP: Duration = Duration::from_millis(15);
+
+/// Type `text` one character at a time, [`TYPE_GAP`] apart.
+pub fn typing_steps(text: &str) -> Vec<InputStep> {
+    let mut steps = Vec::new();
+    for character in text.chars() {
+        if !steps.is_empty() {
+            steps.push(InputStep::Pause(TYPE_GAP));
+        }
+        steps.push(InputStep::Type(character));
+    }
     steps
 }
 
@@ -460,6 +496,47 @@ mod tests {
             Some(&InputStep::Release(Held::Mouse(Button::Left)))
         );
         assert!(still_held(&sent).is_empty());
+    }
+
+    #[test]
+    fn typed_text_goes_out_one_character_at_a_time_at_least_a_gap_apart() {
+        struct Timed(Vec<(InputStep, Instant)>);
+        impl InputSink for Timed {
+            fn send(&mut self, step: InputStep) -> bool {
+                self.0.push((step, Instant::now()));
+                true
+            }
+        }
+        let mut sink = Timed(Vec::new());
+        let text = "Hi \u{1F43A}!";
+        assert_eq!(
+            play(&mut sink, &typing_steps(text), &|| false, later()),
+            Ok(())
+        );
+        let typed: Vec<_> = sink.0.iter().map(|(step, _)| *step).collect();
+        assert_eq!(
+            typed,
+            text.chars().map(InputStep::Type).collect::<Vec<_>>(),
+            "one step per character, a surrogate pair included"
+        );
+        for pair in sink.0.windows(2) {
+            assert!(pair[1].1 - pair[0].1 >= TYPE_GAP);
+        }
+    }
+
+    #[test]
+    fn a_stop_while_typing_leaves_the_rest_untyped() {
+        let mut sink = Recorder::default();
+        let sent = sink.sent.clone();
+        let stop = || sent.borrow().len() == 2;
+        assert_eq!(
+            play(&mut sink, &typing_steps("hello"), &stop, later()),
+            Err(PlayError::Stopped)
+        );
+        assert_eq!(
+            sent.borrow().as_slice(),
+            [InputStep::Type('h'), InputStep::Type('e')]
+        );
     }
 
     #[test]

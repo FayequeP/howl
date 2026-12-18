@@ -43,6 +43,13 @@ pub const DISPATCH_LIMIT: Duration = Duration::from_secs(2);
 pub const PAUSED_TEXT: &str = "Paused: you used the mouse or keyboard.";
 pub const PAUSED_HINT: &str = "Paused. Continue or Stop?";
 pub const WORKING_TEXT: &str = "Working. Esc twice also stops.";
+/// The Stop bar's text while a command runs in Drive mode, typing in front.
+pub const DRIVING_TEXT: &str = "Driving the screen. Esc twice stops.";
+
+/// The Stop bar's text while a command runs, saying so when Howl drives the screen.
+pub fn working_text(driving: bool) -> &'static str {
+    if driving { DRIVING_TEXT } else { WORKING_TEXT }
+}
 /// The Stop bar's text while a step shown in preview waits for Go, Skip or Stop.
 pub const PREVIEW_TEXT: &str = "Nothing runs until Go.";
 /// How long a step shown in preview waits for Go or Skip. No answer counts as Stop.
@@ -608,6 +615,17 @@ mod tests {
 
     const POLL: Duration = Duration::from_millis(2);
     const DWELL: Duration = Duration::from_millis(40);
+
+    #[test]
+    fn the_stop_bar_says_howl_drives_the_screen_only_in_drive_mode() {
+        assert_eq!(working_text(false), WORKING_TEXT);
+        assert_eq!(working_text(true), DRIVING_TEXT);
+        assert!(DRIVING_TEXT.starts_with("Driving"));
+        assert!(
+            DRIVING_TEXT.len() <= PAUSED_TEXT.len(),
+            "fits the label the paused text fits"
+        );
+    }
 
     #[test]
     fn the_pause_latch_pauses_only_a_running_command_and_resumes_on_continue() {

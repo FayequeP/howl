@@ -477,7 +477,7 @@ impl InstructionLoop<'_> {
             Gesture::Choose { menu, .. } => self.scope.bounds(menu.target()),
             _ => None,
         };
-        let foreground = self.settings.route == Route::ForegroundAllowed;
+        let foreground = self.settings.route.allows_foreground();
         let InstructionLoop {
             scope,
             safety,
