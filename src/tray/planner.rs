@@ -18,10 +18,10 @@ use howlpc::{
     },
     brain::models::{self, ModelFailure, ModelSettings},
     commands::{
-        Grammar,
         contract::{CommandResolver, Resolution},
         guide,
         instant::{self, Instant as InstantKey},
+        speech::SpeechResolver,
     },
     core::contract::{
         InstructionLoop, Operator, Planned, Proceed, Report, Resolved, Scope, Step, StepOutcome,
@@ -2542,8 +2542,15 @@ pub fn run_instant(desk: &mut dyn Desk, people: &mut People<'_>, text: &str) -> 
     if !instant::runs_in(&window.process) {
         return None;
     }
+    // The same speech resolver the ordinary path uses, so a phrase it resolves to an
+    // on-screen control (polite wrappers included) takes that control instead of a key.
     let snapshot = desk.scope().snapshot();
-    if Grammar.resolve(text, &snapshot) != Resolution::Unmatched {
+    let title = desk.scope().title().unwrap_or_else(|| window.title.clone());
+    if SpeechResolver::default()
+        .with_window_title(&title)
+        .resolve(text, &snapshot)
+        != Resolution::Unmatched
+    {
         return None;
     }
     Some(instant_carry_out(desk, people, instant))
@@ -12171,6 +12178,48 @@ mod tests {
             result.outcome,
             StepOutcome::Completed(Verification::Verified)
         );
+    }
+
+    #[test]
+    fn a_polite_open_of_an_on_screen_control_clicks_the_control() {
+        for (phrase, button) in [
+            ("Open Next Tab please", "Next Tab"),
+            ("open Previous Tab please", "Previous Tab"),
+            ("could you open Zoom In", "Zoom In"),
+            ("open Zoom In for me", "Zoom In"),
+            ("open Zoom In please", "Zoom In"),
+        ] {
+            let mut rig = Rig::new();
+            rig.desk.windows[rig.desk.current] =
+                Window::new("Page - msedge", &[(Role::Button, button)], &rig.log);
+            let mut presenter = shown(Proceed::Act);
+            run_press(
+                &mut rig.desk,
+                &mut presenter,
+                Answer::Approved,
+                &|| false,
+                |desk, people| {
+                    run_instant(desk, people, phrase).unwrap_or_else(|| {
+                        quick_result(StepOutcome::Unmatched, "the grammar takes it")
+                    })
+                },
+            );
+            assert!(
+                presenter.previews.is_empty(),
+                "{phrase}: {:?}",
+                presenter.previews
+            );
+            assert!(rig.actions().is_empty(), "{phrase}: {:?}", rig.actions());
+            let mut model = model(&[]);
+            let result = tray_instruction(&mut rig, phrase, &mut model);
+            assert!(model.prompts.is_empty(), "{phrase}");
+            assert_eq!(rig.actions(), [format!("click {button}")], "{phrase}");
+            assert_eq!(
+                result.outcome,
+                StepOutcome::Completed(Verification::Verified),
+                "{phrase}"
+            );
+        }
     }
 
     #[test]
