@@ -22,7 +22,10 @@ use howlpc::{
         InstructionLoop, Operator, Planned, Proceed, Report, Resolved, Scope, Settings, Step,
         StepOutcome,
     },
-    llm::{LocalModelError, LocalSettings, LocalSettingsFile, ModelSpec},
+    llm::{
+        LocalModel, LocalModelError, LocalSettings, LocalSettingsFile, ModelSpec,
+        server::{LocalGuard, SharedModel},
+    },
     planner::{
         ActState, Action, Aim, AimEnd, Approval, ApprovalRequest, Approver, Boundaries, Clock,
         Control, Evidence, Execution, Executor, Image, Impact, Inbox, Limits, Model, ModelError,
@@ -51,6 +54,48 @@ use std::{
     collections::HashMap,
     time::{Duration, Instant},
 };
+
+/// Shown while the local model starts or reloads after an idle unload.
+const LOADING_MODEL: &str = "Loading the local model...";
+
+/// The local model, started and holding its system prompt, so that loading it counts
+/// toward no task's time limit. `status` says when the task waits for it. A load that
+/// fails, or a stop while waiting, comes back as a model that only gives that error,
+/// so the task reports it with the steps it has already done.
+fn ready_local<'a>(
+    shared: &'a SharedModel,
+    wanted: LocalModel,
+    stopped: &dyn Fn() -> bool,
+    status: &dyn Fn(&str),
+) -> Result<LocalGuard<'a>, Unready> {
+    let waiting = || status(LOADING_MODEL);
+    let Some(mut local) = shared.lock(wanted, stopped, &waiting) else {
+        return Err(Unready(ModelError::not_sent()));
+    };
+    if !local.is_loaded() {
+        status(LOADING_MODEL);
+    }
+    match local.warm(&mut || !stopped()) {
+        Ok(_) => Ok(local),
+        Err(error) => Err(Unready(error.into())),
+    }
+}
+
+/// A local model that could not be readied: every reply is its error.
+struct Unready(ModelError);
+
+impl Model for Unready {
+    fn follows_grammar(&self) -> bool {
+        true
+    }
+
+    fn reply<'a>(
+        &'a mut self,
+        _: &Prompt,
+    ) -> Box<dyn Iterator<Item = Result<String, ModelError>> + 'a> {
+        Box::new(std::iter::once(Err(self.0.clone())))
+    }
+}
 
 /// Shown when no model is on, after what the grammar said.
 pub const NEEDS_MODEL: &str = "A multi-step task needs a model. Switch on a cloud model in model settings, or turn on the local model, then try again.";
@@ -3112,6 +3157,7 @@ mod tests {
             },
         },
         brain::models::SettingsFile,
+        llm::{LocalInstall, LocalModelConfig, catalog::QWEN3_5_4B},
         planner::{
             SystemClock,
             fakes::{ScriptedModel, trace},
@@ -6606,6 +6652,100 @@ mod tests {
         assert_eq!(ended.result.message, format!("{MODEL_OFF} 1 step done."));
     }
 
+    #[test]
+    fn a_local_model_that_fails_to_load_for_an_answer_reports_the_steps_already_done() {
+        let mut rig = Rig::new();
+        let mut planned = task("fill the form");
+        let mut first = model(&[
+            &[
+                r#"{"step":1,"goal":"Name is Asha"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":1,"text":"Asha"}"#,
+            ],
+            &[r#"{"ask":"Which email?"}"#],
+        ]);
+        let asked = rig.run(&mut planned, &mut first, true, usize::MAX);
+        assert!(asked.asked && asked.result.executed_any);
+
+        planned.instruct("asha@example.com");
+        let missing = std::env::temp_dir().join(format!(
+            "howlpc-planner-no-local-model-{}",
+            std::process::id()
+        ));
+        let wanted = LocalModel::new(LocalModelConfig::new(
+            LocalInstall::new(missing),
+            QWEN3_5_4B,
+        ));
+        let shared = SharedModel::default();
+        let mut unready;
+        let mut loaded;
+        let model: &mut dyn Model = match ready_local(&shared, wanted, &|| false, &|_| {}) {
+            Ok(local) => {
+                loaded = local;
+                &mut *loaded
+            }
+            Err(failed) => {
+                unready = failed;
+                &mut unready
+            }
+        };
+        let ended = rig.run(&mut planned, model, true, usize::MAX);
+
+        assert_eq!(rig.actions(), ["type \"Asha\" into Name"]);
+        assert!(ended.result.executed_any);
+        assert!(
+            ended.result.message.ends_with("1 step done."),
+            "{}",
+            ended.result.message
+        );
+        assert_eq!(
+            ended.note.as_deref(),
+            Some("planner stopped: The model stopped with an error. 1 step done.")
+        );
+    }
+
+    #[test]
+    fn a_task_stopped_while_the_local_model_loads_reports_the_steps_already_done() {
+        let mut rig = Rig::new();
+        let mut planned = task("fill the form");
+        let mut first = model(&[
+            &[
+                r#"{"step":1,"goal":"Name is Asha"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":1,"text":"Asha"}"#,
+            ],
+            &[r#"{"ask":"Which email?"}"#],
+        ]);
+        rig.run(&mut planned, &mut first, true, usize::MAX);
+
+        planned.instruct("asha@example.com");
+        let shared = SharedModel::default();
+        let held = shared.clone();
+        let (busy, release) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+        let warming = std::thread::spawn(move || {
+            let root = std::env::temp_dir().join("howlpc-planner-held");
+            let model = LocalModel::new(LocalModelConfig::new(LocalInstall::new(root), QWEN3_5_4B));
+            let _guard = held.lock(model, &|| false, &|| {});
+            busy.0.send(()).unwrap();
+            release.1.recv().unwrap();
+        });
+        busy.1.recv().unwrap();
+        let wanted = LocalModel::new(LocalModelConfig::new(
+            LocalInstall::new(std::env::temp_dir().join("howlpc-planner-held")),
+            QWEN3_5_4B,
+        ));
+        rig.stop.set(true);
+        let stop = rig.stop.clone();
+        let Err(mut unready) = ready_local(&shared, wanted, &|| stop.get(), &|_| {}) else {
+            panic!("a stop ends the wait");
+        };
+        let ended = rig.run(&mut planned, &mut unready, true, usize::MAX);
+        release.0.send(()).unwrap();
+        warming.join().unwrap();
+
+        assert_eq!(ended.result.outcome, StepOutcome::Stopped);
+        assert!(ended.result.executed_any);
+        assert_eq!(ended.result.message, "Stopped. 1 step done.");
+    }
+
     /// Renews its sign-in before sending, and while it renews the user does `meanwhile`.
     struct RenewsFirst<F: FnMut()> {
         meanwhile: F,
@@ -9751,9 +9891,7 @@ mod tray {
             models::{self, SettingsFile},
         },
         commands::quick::{self, Quick},
-        llm::{
-            LocalInstall, LocalModel, LocalModelConfig, memory::system_memory, server::SharedModel,
-        },
+        llm::{LocalInstall, LocalModelConfig, memory::system_memory},
         planner::SystemClock,
         vision::windows::PhysicalPixels,
     };
@@ -9766,8 +9904,6 @@ mod tray {
         },
     };
 
-    /// Shown while the local model starts or reloads after an idle unload.
-    const LOADING_MODEL: &str = "Loading the local model...";
     const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
     const VERIFY_TIMEOUT: Duration = Duration::from_millis(750);
     const ANSWER_POLL: Duration = Duration::from_millis(15);
@@ -10586,6 +10722,7 @@ mod tray {
             };
             let mut cloud_model;
             let mut local_model;
+            let mut unready;
             let model: &mut dyn Model = match choice {
                 Choice::None(message) => return needs_model(&message),
                 Choice::Cloud(settings) => {
@@ -10605,26 +10742,16 @@ mod tray {
                         return needs_model(NOT_DOWNLOADED);
                     };
                     let wanted = LocalModel::new(LocalModelConfig::new(install, spec.clone()));
-                    let waiting = || status(LOADING_MODEL);
-                    let Some(mut local) = self.local.lock(wanted, people.stopped, &waiting) else {
-                        let (window, mut result, asked) = not_run("Stopped. 0 steps done.".into());
-                        result.outcome = StepOutcome::Stopped;
-                        return (window, result, asked);
-                    };
-                    if !local.is_loaded() {
-                        status(LOADING_MODEL);
+                    match ready_local(&self.local, wanted, people.stopped, status) {
+                        Ok(local) => {
+                            local_model = local;
+                            &mut *local_model
+                        }
+                        Err(failed) => {
+                            unready = failed;
+                            &mut unready
+                        }
                     }
-                    // Loading the model and reading the system prompt are not the task's
-                    // work, so they happen before its time limit starts.
-                    if let Err(error) = local.warm(&mut || !(people.stopped)()) {
-                        self.note = Some(
-                            "planner stopped: The model stopped with an error. 0 steps done."
-                                .into(),
-                        );
-                        return not_run(format!("{} {NOTHING_RUN}", sentence(&error.to_string())));
-                    }
-                    local_model = local;
-                    &mut *local_model
                 }
             };
             let scope = match target {
