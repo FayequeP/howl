@@ -1415,9 +1415,11 @@ impl State<'_, '_> {
                             Some(StepOutcome::Blocked),
                         )
                     }
-                    Err(PressRefused::Other(problem) | PressRefused::Interrupted(problem)) => {
-                        failed(problem)
-                    }
+                    Err(PressRefused::Other(problem)) => failed(problem),
+                    Err(PressRefused::Interrupted(problem)) => (
+                        Execution::Unfinished(problem),
+                        Some(StepOutcome::ActionFailed(ActionError::Unavailable)),
+                    ),
                 }
             }
             _ => (Execution::Failed("not a window action".into()), None),
@@ -1581,6 +1583,10 @@ impl State<'_, '_> {
             }
             StepOutcome::Stopped => Execution::Failed(STOPPED_BY_USER.into()),
             StepOutcome::Skipped => Execution::Failed(SKIPPED_BY_USER.into()),
+            StepOutcome::ActionFailed(ActionError::Interrupted) => Execution::Unfinished(format!(
+                "the action on \"{name}\" failed ({:?})",
+                ActionError::Interrupted
+            )),
             StepOutcome::ActionFailed(error) => {
                 Execution::Failed(format!("the action on \"{name}\" failed ({error:?})"))
             }
@@ -4920,6 +4926,98 @@ mod tests {
             "{}",
             ended.result.message
         );
+    }
+
+    #[test]
+    fn skipping_an_optional_click_in_preview_does_not_unconfirm_the_work_that_was_done() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Draft form",
+            &[(Role::Edit, "Name"), (Role::Button, "Preview")],
+            &rig.log,
+        );
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Name is Asha"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":1,"text":"Asha"}"#,
+                r#"{"step":2,"goal":"Optional preview is open"}"#,
+                r#"{"act":2,"step":2,"do":"click","control":2}"#,
+            ],
+            &[
+                r#"{"cancel":2}"#,
+                r#"{"done":"Entered Asha; skipped Preview."}"#,
+            ],
+        ]);
+        let logged = RefCell::new(Vec::new());
+        let mut presenter = SkipNth {
+            logged: &logged,
+            n: 2,
+            shown: 0,
+        };
+        let ended = run(
+            &mut task("enter Asha and optionally open Preview"),
+            &mut model,
+            &mut rig.desk,
+            People {
+                presenter: &mut presenter,
+                ask: &mut |_| Some(Answer::Approved),
+                log: &|_| {},
+                stopped: &|| false,
+                model_on: &|| true,
+            },
+            &SystemClock::default(),
+            Duration::from_millis(50),
+        );
+        assert_eq!(presenter.shown, 2);
+        assert_eq!(rig.actions(), [r#"type "Asha" into Name"#]);
+        assert!(model.prompts[1].user.contains("step 2 failed"));
+        assert_eq!(ended.result.message, "Done: Entered Asha; skipped Preview.");
+    }
+
+    #[test]
+    fn a_box_that_misses_the_clicked_point_does_not_show_its_result() {
+        for (name, area, done) in [
+            ("a box elsewhere", "[500,400,60,60]", false),
+            ("a box around the point", "[60,60,60,60]", true),
+        ] {
+            let mut rig = Rig::new();
+            rig.desk.canvas = Some(Canvas::blank(800, 600));
+            let inspect = format!(r#"{{"act":3,"step":3,"do":"inspect","box":{area}}}"#);
+            let mut model = model(&[
+                &[
+                    r#"{"step":1,"goal":"Find the square"}"#,
+                    r#"{"act":1,"step":1,"do":"inspect"}"#,
+                ],
+                &[
+                    r#"{"step":2,"goal":"Square is blue"}"#,
+                    r#"{"act":2,"step":2,"do":"click","at":[90,90],"what":"square"}"#,
+                    r#"{"step":3,"goal":"The box is shown"}"#,
+                    &inspect,
+                ],
+                &[r#"{"done":"Painted it blue."}"#],
+            ])
+            .seeing();
+            let ended = rig.run(
+                &mut task("paint the square blue"),
+                &mut model,
+                true,
+                usize::MAX,
+            );
+            assert!(pointed(&rig), "{name}");
+            assert!(
+                model.prompts[2]
+                    .image
+                    .as_ref()
+                    .is_some_and(|image| image.zoomed),
+                "{name}"
+            );
+            assert_eq!(
+                ended.result.message == "Done: Painted it blue.",
+                done,
+                "{name}: {}",
+                ended.result.message
+            );
+        }
     }
 
     #[test]

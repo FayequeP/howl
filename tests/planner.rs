@@ -2142,3 +2142,116 @@ fn typing_after_a_click_does_not_skip_the_look_at_what_the_click_led_to() {
             .contains("you said done before seeing the screen act 1 led to")
     );
 }
+
+#[test]
+fn a_local_cancel_that_releases_a_held_click_also_waits_for_a_look() {
+    use howlpc::planner::{Model, ModelError, Prompt};
+    struct Local(ScriptedModel);
+    impl Model for Local {
+        fn follows_grammar(&self) -> bool {
+            true
+        }
+
+        fn reply<'a>(
+            &'a mut self,
+            prompt: &Prompt,
+        ) -> Box<dyn Iterator<Item = Result<String, ModelError>> + 'a> {
+            self.0.reply(prompt)
+        }
+    }
+    let t = trace();
+    let mut model = Local(
+        ScriptedModel::new(&t)
+            .lines(&[
+                r#"{"step":1,"goal":"Name filled"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":14,"text":"Ada"}"#,
+                r#"{"step":2,"goal":"Refreshed"}"#,
+                r#"{"act":2,"step":2,"do":"click","control":21}"#,
+            ])
+            .lines(&[r#"{"cancel":1}"#, r#"{"done":"Refreshed."}"#])
+            .lines(&[r#"{"done":"Refreshed after looking."}"#]),
+    );
+    let screen = form(&t).ignore(14);
+    let outcome = task("try to enter Ada, then refresh").run(&mut Boundaries {
+        model: &mut model,
+        executor: &mut screen.clone(),
+        observer: &mut screen.clone(),
+        approver: &mut ScriptedApprover::new(&t, &[]),
+        inbox: &mut (),
+        clock: &FakeClock::default(),
+    });
+    assert_eq!(screen.invoked(), ["Refresh"]);
+    assert_eq!(model.0.prompts.len(), 3);
+    assert!(
+        model.0.prompts[2]
+            .user
+            .contains("before seeing the screen act 2 led to")
+    );
+    assert_eq!(outcome, Outcome::Done("Refreshed after looking.".into()));
+}
+
+#[test]
+fn an_approval_that_ends_in_another_window_drops_the_rest_of_the_reply() {
+    use howlpc::planner::{ApprovalRequest, Approver, Execution, Executor};
+    struct Approving(Rc<Cell<bool>>);
+    impl Approver for Approving {
+        fn approve(&mut self, _request: &ApprovalRequest) -> Approval {
+            self.0.set(true);
+            Approval::Approved
+        }
+    }
+    #[derive(Clone)]
+    struct Desk(FakeScreen, FakeScreen, Rc<Cell<bool>>);
+    impl Desk {
+        fn current(&mut self) -> &mut FakeScreen {
+            if self.2.get() {
+                &mut self.1
+            } else {
+                &mut self.0
+            }
+        }
+    }
+    impl Executor for Desk {
+        fn execute(&mut self, action: &Action, table: &Snapshot) -> Execution {
+            self.current().execute(action, table)
+        }
+    }
+    impl Observer for Desk {
+        fn snapshot(&mut self) -> Snapshot {
+            self.current().snapshot()
+        }
+        fn evidence(&mut self, action: &Action, before: &Snapshot) -> Evidence {
+            self.current().evidence(action, before)
+        }
+    }
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"The optional name is entered"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":14,"text":"Ada","confirm":"Include the name?"}"#,
+                r#"{"step":2,"goal":"The email is entered"}"#,
+                r#"{"act":2,"step":2,"do":"type","name":"Email","text":"ada@example.com"}"#,
+                r#"{"cancel":1}"#,
+                r#"{"done":"Filled in the contact form."}"#,
+            ])
+            .lines(&[r#"{"ask":"Sign in again?"}"#])
+    });
+    let approved = Rc::new(Cell::new(false));
+    let desk = Desk(
+        rig.screen.clone(),
+        FakeScreen::new(&rig.trace, "Session expired", &[(30, "edit", "Email")]),
+        approved.clone(),
+    );
+    let outcome =
+        task("Fill in Ada and ada@example.com on the contact form").run(&mut Boundaries {
+            model: &mut rig.model,
+            executor: &mut desk.clone(),
+            observer: &mut desk.clone(),
+            approver: &mut Approving(approved.clone()),
+            inbox: &mut (),
+            clock: &rig.clock,
+        });
+    assert!(approved.get());
+    assert_eq!(desk.1.value(30), "", "{:?}", rig.executed());
+    assert_eq!(outcome, Outcome::Asked("Sign in again?".into()));
+}

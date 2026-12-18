@@ -143,8 +143,12 @@ element or on a painted neighbour, or a point whose element Howl could not ident
 never makes it good. Whatever the action, a task whose last action Howl sent showed
 no change, or failed once sent (such as a key chord Windows took only part of, or a
 drag that moved nothing), ends as "Not confirmed", even if the model cancelled its
-step before saying done. So does a task whose latest point action no screenshot
-shown to the model has shown since: to see the result of a point action, inspect.
+step before saying done; an action the user skipped in Preview, or that Howl refused
+before sending, was not sent. So does a task whose latest point action no screenshot
+shown to the model has shown since. A screenshot shows it when it is of the whole
+window, or a box inspected on a whole-window screenshot of the same size as the one
+the point was chosen on, holding every point of the action: to see the result of a
+point action, inspect.
 
 Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
 `space`, `backspace`, `delete`, `insert`, `home`, `end`, `pageup`,
@@ -331,7 +335,8 @@ first.`
 
 The grammar ends a reply at such an action, so a model that follows it gets this
 turn only when an action held from an earlier reply, such as a click behind a step
-that was not confirmed, plays in the same reply as typing and a `done`.
+that was not confirmed, plays in a reply that also says `done`: after typing, or
+after a `cancel` that releases it.
 
 While a reply plays, each action plays only if the window and its set of controls
 are still those right before the previous action of the reply played; only the

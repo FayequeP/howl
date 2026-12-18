@@ -137,7 +137,11 @@ pub trait Model {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Execution {
     Performed,
+    /// Nothing was sent, or nothing shows it was.
     Failed(String),
+    /// Sent, but it did not finish, such as keys Windows took only part of or a drag
+    /// that moved nothing.
+    Unfinished(String),
 }
 
 pub trait Executor {

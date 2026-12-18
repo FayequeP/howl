@@ -167,8 +167,11 @@ pub struct Task {
     /// The latest action played since the reply being read was asked for that can
     /// change the screen: anything but typing.
     reply_moved: Option<ActId>,
-    /// The latest point action sent, until a prompt shows a screenshot taken after it.
+    /// The latest point action sent, until a prompt shows a screenshot taken after it
+    /// that holds the point.
     unseen_point: Option<ActId>,
+    /// The size of each look's screenshot that showed the whole window.
+    full_views: HashMap<u32, (u32, u32)>,
     /// The screen changed by itself while this reply played, so the rest of it is
     /// planned for a screen that is gone.
     replan: bool,
@@ -201,6 +204,7 @@ impl Task {
             reply_seen: None,
             reply_moved: None,
             unseen_point: None,
+            full_views: HashMap::new(),
             replan: false,
         }
     }
@@ -305,10 +309,19 @@ impl Task {
             let windows = hands.observer.windows();
             let vision = model.sees_images();
             let image = if vision { hands.observer.look() } else { None };
-            if image.is_some() {
-                self.unseen_point = None;
-            }
             self.looks += 1;
+            if let Some(image) = &image {
+                if !image.zoomed {
+                    self.full_views
+                        .insert(self.looks, (image.width, image.height));
+                }
+                if self
+                    .unseen_point
+                    .is_some_and(|point| self.shows(point, image))
+                {
+                    self.unseen_point = None;
+                }
+            }
             // An inspect counts once its screenshot is shown, which the request proves
             // only when the model answers it; until then the plan is kept as it was.
             let mut unshown = None;
@@ -629,6 +642,40 @@ impl Task {
         ))
     }
 
+    /// Whether `image`, shown now, shows where point action `point` acted: the whole
+    /// window, or an inspected box, chosen on a screenshot of the whole window of the same
+    /// size as the point was, that holds every point of it.
+    fn shows(&self, point: ActId, image: &Image) -> bool {
+        if !image.zoomed {
+            return true;
+        }
+        let Some(Op::Point { at, pointer, .. }) = self.queue.act(point).map(|act| &act.action.op)
+        else {
+            return false;
+        };
+        let ends = match pointer {
+            Pointer::Drag(to) => vec![*at, *to],
+            _ => vec![*at],
+        };
+        let view = |act: &ActId| {
+            self.pointed_in
+                .get(act)
+                .and_then(|look| self.full_views.get(look))
+        };
+        self.queue.acts().iter().any(|act| {
+            let Op::Inspect { area: Some(area) } = &act.action.op else {
+                return false;
+            };
+            act.state == ActState::Unverified
+                && view(&act.action.id).is_some()
+                && view(&act.action.id) == view(&point)
+                && ends.iter().all(|end| {
+                    (area.x..area.x + area.width).contains(&end.x)
+                        && (area.y..area.y + area.height).contains(&end.y)
+                })
+        })
+    }
+
     /// The latest point action whose result no screenshot shown to the model has
     /// shown since: a done after it is not confirmed.
     pub fn unseen_point(&self) -> Option<&Act> {
@@ -729,6 +776,7 @@ impl Task {
                 return Err(Interrupt::Stop(Outcome::Declined(request)));
             }
             let now = hands.observer.snapshot();
+            let moved = moved_on(&before, &now);
             if safety::describe(&action, &now) != request.description
                 || unusable_target(&action.op.controls(), &now).is_some()
                 || self
@@ -736,13 +784,15 @@ impl Task {
                     .get(&act)
                     .is_some_and(|planned| !same_window(planned, &now))
             {
-                self.queue.record(
-                    act,
-                    ActState::Failed("the screen changed while waiting for approval".into()),
-                );
+                let reason = "the screen changed while waiting for approval".to_owned();
+                self.queue.record(act, ActState::Failed(reason.clone()));
+                if moved {
+                    self.queue.replan(act, reason);
+                    self.replan = true;
+                }
                 return Ok(());
             }
-            if moved_on(&before, &now) {
+            if moved {
                 self.stop_for_new_plan(act);
                 return Ok(());
             }
@@ -752,19 +802,21 @@ impl Task {
         let (number, steps, goal) = self.progress(action.step);
         hands.executor.progress(number, steps, &goal);
         self.reply_seen = Some((act, before.clone()));
-        if !matches!(action.op, Op::Type { .. }) {
-            self.reply_moved = Some(act);
-        }
-        if matches!(action.op, Op::Point { .. }) {
-            self.unseen_point = Some(act);
-        }
-        self.queue.send(act);
         let execution = hands.executor.execute(&action, &before);
+        if !matches!(execution, Execution::Failed(_)) {
+            self.queue.send(act);
+            if !matches!(action.op, Op::Type { .. }) {
+                self.reply_moved = Some(act);
+            }
+            if matches!(action.op, Op::Point { .. }) {
+                self.unseen_point = Some(act);
+            }
+        }
         if let Some(aim) = hands.executor.aimed() {
             self.queue.aim_point(act, aim);
         }
         let state = match execution {
-            Execution::Failed(reason) => ActState::Failed(reason),
+            Execution::Failed(reason) | Execution::Unfinished(reason) => ActState::Failed(reason),
             Execution::Performed => match hands.observer.evidence(&action, &before) {
                 Evidence::Changed(seen) => ActState::Verified(seen),
                 Evidence::NoChange | Evidence::Unknown => ActState::Unverified,
