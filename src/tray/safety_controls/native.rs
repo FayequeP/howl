@@ -1007,8 +1007,35 @@ pub fn open_log(path: &Path) -> std::io::Result<()> {
         .map(drop)
 }
 
+/// Drives the input hooks' watch as the hooks do, for tests elsewhere in the tray.
+#[cfg(test)]
+pub(crate) mod hook_probe {
+    use super::*;
+
+    /// Tests that share the controls, the hooks' watch and the box's state.
+    pub(crate) static SERIAL: Mutex<()> = Mutex::new(());
+
+    /// Start watching, as the hooks do when a command starts acting.
+    pub(crate) fn watch() {
+        *WATCH.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(InputWatch::new(now_ms().wrapping_sub(60_000), Some((0, 0))));
+        PAUSE_POSTED.store(false, Ordering::SeqCst);
+    }
+
+    /// A pointer move the mouse hook sees, from Howl's own input (`tagged`) or not.
+    pub(crate) fn pointer_at((x, y): (i32, i32), tagged: bool) {
+        observe(Some(Input::MouseMove { x, y }), None, tagged, false, false);
+    }
+
+    pub(crate) fn stop_watching() {
+        *WATCH.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        PAUSE_POSTED.store(false, Ordering::SeqCst);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::hook_probe::SERIAL;
     use super::*;
     use crate::activity_log::ActivityLog;
     use windows::Win32::Graphics::Gdi::HBRUSH;
@@ -1019,8 +1046,6 @@ mod tests {
     static SEEN_PAUSED: AtomicBool = AtomicBool::new(false);
     static SEEN_RESUMED: AtomicBool = AtomicBool::new(false);
     static SEEN_STOPPED: AtomicBool = AtomicBool::new(false);
-    /// These tests share the controls, the hooks' watch and the box's state.
-    static SERIAL: Mutex<()> = Mutex::new(());
 
     unsafe extern "system" fn test_proc(
         hwnd: HWND,
