@@ -544,9 +544,11 @@ mod tests {
     }
 
     /// A desktop that waits for `release` before it even tries to start the program,
-    /// so a test can call the launch off while it is certainly pending.
+    /// so a test can call the launch off while it is certainly pending, and reports on
+    /// `done` once it has run.
     struct Held {
         release: mpsc::Receiver<()>,
+        done: mpsc::Sender<()>,
         desktop: Arc<Mutex<FixtureDesktop>>,
     }
 
@@ -560,7 +562,9 @@ mod tests {
             action: &DesktopAction,
         ) -> Result<DesktopReport, crate::actions::desktop::DesktopError> {
             let _ = self.release.recv();
-            self.desktop.lock().unwrap().execute(action)
+            let result = self.desktop.lock().unwrap().execute(action);
+            let _ = self.done.send(());
+            result
         }
     }
 
@@ -572,9 +576,11 @@ mod tests {
         fixture.gate = Some(gate.clone());
         let desktop = Arc::new(Mutex::new(fixture));
         let (release, held) = mpsc::channel();
+        let (done, _ran) = mpsc::channel();
         let mut early = EarlyOpen::start(
             Held {
                 release: held,
+                done,
                 desktop: desktop.clone(),
             },
             gate.clone(),
@@ -584,6 +590,44 @@ mod tests {
         assert_eq!(early.call_off(), None, "nothing had started");
         release.send(()).unwrap();
         assert_eq!(early.wait(), None, "the called-off launch opened nothing");
+        assert!(
+            desktop.lock().unwrap().windows.is_empty(),
+            "no window opened"
+        );
+
+        // The same for a final transcript that changed: the tray drops the early
+        // open, and dropping it calls the launch off.
+        let gate = Arc::new(LaunchGate::default());
+        let mut fixture =
+            FixtureDesktop::new([("notepad.exe".to_owned(), "Untitled - Notepad".to_owned())]);
+        fixture.gate = Some(gate.clone());
+        let desktop = Arc::new(Mutex::new(fixture));
+        let (release, held) = mpsc::channel();
+        let (done, ran) = mpsc::channel();
+        let early = EarlyOpen::start(
+            Held {
+                release: held,
+                done,
+                desktop: desktop.clone(),
+            },
+            gate.clone(),
+            "notepad".into(),
+            MS(500),
+        );
+        let mut start = start(MS(300));
+        start.hear("open notepad", MS(0));
+        assert_eq!(
+            start.hear("open notepad", MS(300)).as_deref(),
+            Some("notepad")
+        );
+        assert_eq!(
+            start.finish("open notepad, no, open paint"),
+            Early::Dropped("notepad".into())
+        );
+        drop(early);
+        assert!(!gate.start(), "a dropped early open can no longer start");
+        release.send(()).unwrap();
+        ran.recv_timeout(MS(1_000)).expect("the launch ended");
         assert!(
             desktop.lock().unwrap().windows.is_empty(),
             "no window opened"
