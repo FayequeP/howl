@@ -601,6 +601,8 @@ pub struct Rest {
     /// none of them asks. No step of the planner's is known to be any one saved step, so
     /// each asks as the steps left would on a replay.
     pub floor: Impact,
+    /// The window titles the steps name, as the instruction gives them.
+    pub windows: Vec<String>,
 }
 
 /// Replay `task`: control steps run through the shared instruction loop with `safety`,
@@ -724,7 +726,21 @@ fn rest_for_planner(task: &Task, outcome: &ReplayOutcome) -> Result<Option<Rest>
     );
     let fits = |text: &String| text.chars().count() <= INSTRUCTION_CHARS;
     match [whole, left].into_iter().find(fits) {
-        Some(instruction) => Ok(Some(Rest { instruction, floor })),
+        Some(instruction) => Ok(Some(Rest {
+            instruction,
+            floor,
+            windows: task
+                .steps
+                .iter()
+                .filter_map(|step| match step {
+                    TaskStep::SwitchTo(window) | TaskStep::WaitFor { window, .. } => {
+                        window.title.as_ref()
+                    }
+                    _ => None,
+                })
+                .map(|(TitleMatch::Exact(title) | TitleMatch::Contains(title))| title.to_string())
+                .collect(),
+        })),
         None => Err(
             "The steps left are too long to hand to the planner, so nothing more was run."
                 .to_owned(),

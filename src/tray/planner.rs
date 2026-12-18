@@ -1357,7 +1357,8 @@ pub fn task(instruction: &str) -> PlanTask {
 /// find: `rest` is what the replay left (see `session::ReplayReply::rest`), `typed` the
 /// text the replay typed, and `replayed` why it stopped. It is a fresh task, so no
 /// approval given during the replay carries over, and every action asks at least as the
-/// saved steps left would. The saved steps are Howl's words, never the user's.
+/// saved steps left would. The saved steps are Howl's words, never the user's, and the
+/// window titles they name count as seen, so the activity log never names an open by one.
 pub fn finish_replay(rest: &Rest, typed: Typed, replayed: &str) -> PlanTask {
     PlanTask {
         task: Task::resume(
@@ -1367,7 +1368,7 @@ pub fn finish_replay(rest: &Rest, typed: Typed, replayed: &str) -> PlanTask {
         ),
         ids: Ids::default(),
         typed,
-        seen_windows: Vec::new(),
+        seen_windows: rest.windows.clone(),
         replayed: Some(replayed.to_owned()),
     }
 }
@@ -5145,6 +5146,7 @@ mod tests {
             &howlpc::skills::session::Rest {
                 instruction: instruction.into(),
                 floor,
+                windows: Vec::new(),
             },
             Typed::default(),
             REPLAYED,
@@ -5240,6 +5242,7 @@ mod tests {
             &howlpc::skills::session::Rest {
                 instruction: HANDED.into(),
                 floor: ProductImpact::Routine,
+                windows: Vec::new(),
             },
             replayed,
             REPLAYED,
@@ -5765,6 +5768,136 @@ mod tests {
         );
         let lines = rig.log_lines();
         assert_hidden(&lines, "PrivateDraft");
+    }
+
+    /// A saved task recorded with a switch to a window by its title, saved, reloaded and
+    /// replayed until it hands over to the planner: the planner is told that title, and
+    /// a declined open of it is logged as a window, never by the title.
+    #[test]
+    fn a_saved_switchs_window_title_is_not_logged_when_the_planner_finishes_the_replay() {
+        use howlpc::actions::desktop::{DesktopAction, DesktopReport};
+        use howlpc::skills::{
+            FileSkills, TaskStore,
+            record::{Executed, JournalEntry, Outcome, record_task},
+            replay::Confirmation,
+            session::{ReplayDesktop, ReplayUi, replay},
+            task::WindowView,
+        };
+
+        struct ReplayDesk(Log);
+        impl ReplayDesktop for ReplayDesk {
+            fn windows(&mut self) -> Vec<WindowInfo> {
+                vec![notepad_window(1, "Untitled - Notepad")]
+            }
+            fn execute(&mut self, _: &DesktopAction) -> Result<DesktopReport, DesktopError> {
+                panic!("the replay stops before its window step")
+            }
+            fn attach(&mut self, _: &WindowInfo) -> Option<Box<dyn Scope>> {
+                Some(Box::new(Window::new(
+                    "Untitled - Notepad",
+                    &[(Role::Button, "Continue"), (Role::Button, "Continue")],
+                    &self.0,
+                )))
+            }
+        }
+        struct Watching;
+        impl ReplayUi for Watching {
+            fn stopped(&self) -> bool {
+                false
+            }
+            fn progress(&mut self, _: &str) {}
+            fn outline(&mut self, _: &Planned<'_>) -> Proceed {
+                Proceed::Act
+            }
+            fn announce_action(&mut self, _: &str) -> Proceed {
+                Proceed::Act
+            }
+            fn show_step(&mut self, _: &str, _: Option<howlpc::uia::contract::Bounds>) -> bool {
+                true
+            }
+            fn ask(&mut self, _: &Confirmation) -> bool {
+                false
+            }
+        }
+
+        let title = "PrivateRoster - Notes";
+        let mut rig = Rig::new();
+        let editor = WindowView {
+            title: "Untitled - Notepad".into(),
+            process: "notepad.exe".into(),
+            class: "Notepad".into(),
+        };
+        let before = Window::new(
+            "Untitled - Notepad",
+            &[(Role::Button, "Continue")],
+            &rig.log,
+        )
+        .snapshot();
+        let entry = |step| JournalEntry {
+            window: editor.clone(),
+            step,
+            outcome: Outcome::Verified,
+            impact: ProductImpact::Routine,
+        };
+        let journal = vec![
+            entry(Executed::Control {
+                action: howlpc::actions::contract::Action {
+                    target: before.elements[0].reference,
+                    operation: Operation::Invoke,
+                },
+                before: before.clone(),
+                after: before,
+            }),
+            entry(Executed::SwitchTo(WindowView {
+                title: title.into(),
+                process: String::new(),
+                class: "Notes".into(),
+            })),
+        ];
+        let recorded = record_task("roster", &journal, &[]).unwrap().task;
+        let dir = std::env::temp_dir().join(format!("howl-planner-switch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("skills.txt");
+        FileSkills::open(&path)
+            .unwrap()
+            .save_task(recorded)
+            .unwrap();
+        let saved = FileSkills::open(&path)
+            .unwrap()
+            .task("roster")
+            .unwrap()
+            .clone();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let replayed = replay(
+            &saved,
+            &mut ReplayDesk(rig.log.clone()),
+            &mut Watching,
+            &FixedPolicy,
+            Duration::from_millis(50),
+        );
+        let rest = replayed
+            .rest
+            .expect("two Continue buttons hand over to the planner");
+        rig.desk.lookup_fails = true;
+        let mut planned = finish_replay(&rest, Typed::default(), &replayed.reply.message);
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"The saved window is in front"}"#,
+            r#"{"act":1,"step":1,"do":"open","app":"PrivateRoster - Notes","confirm":"Open it?"}"#,
+        ]]);
+        rig.run(&mut planned, &mut model, false, usize::MAX);
+        assert!(
+            model.prompts[0]
+                .user
+                .contains(&format!("switch to \"{title}\""))
+        );
+        assert!(rig.actions().is_empty());
+        let lines = rig.log_lines();
+        assert!(
+            lines.iter().any(|line| line.contains("declined by you")),
+            "{lines:#?}"
+        );
+        assert_hidden(&lines, "PrivateRoster");
     }
 
     /// An open of a window the model saw on an earlier turn, which closed before the
