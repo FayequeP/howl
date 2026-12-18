@@ -219,6 +219,18 @@ pub fn is_shown(name: &str, shown: &str) -> bool {
             .any(|form| key(form) == name || key(form.trim_end_matches('…')) == name)
 }
 
+/// Whether `name` repeats `caption`, a window title or selector the planner was shown:
+/// [`is_shown`], or the start of it, with or without a leading "the".
+pub fn quotes_caption(name: &str, caption: &str) -> bool {
+    let start = key(&flat(caption));
+    let quotes = |name: &str| {
+        let name = key(&flat(name));
+        let name = name.trim_end_matches('…').trim_end();
+        is_shown(name, caption) || (!name.is_empty() && start.starts_with(name))
+    };
+    quotes(name) || without_the(name).is_some_and(quotes)
+}
+
 /// Open windows, front first, as a list for the planner names them: each by a selector
 /// [`running`] brings back that same window. That is [`listed`] where it does; otherwise
 /// the whole title with the window's id, as `Untitled - Notepad #1234`.

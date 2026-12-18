@@ -494,12 +494,23 @@ impl State<'_, '_> {
         self.element_of(op.control()?)
     }
 
+    /// Whether `app` repeats, or starts, a window title the model was shown: an open
+    /// window's or the one it read.
+    fn quotes_a_window(&self, app: &str) -> bool {
+        self.shown_windows
+            .iter()
+            .chain(self.last.as_ref().map(|read| &read.table.window))
+            .any(|caption| open::quotes_caption(app, caption))
+    }
+
     /// The activity log's instruction, control and action for `op`. The instruction is
     /// worded as [`safety::describe`] words it on the latest table, with each part that
     /// is not Howl's own wording written for the log in its own place: text to type and
-    /// a character key hidden, a control named as [`log_target`] names it, and an
-    /// option, app or window title without the text the task typed, this step's
-    /// included. Nothing else is searched.
+    /// a character key hidden, a control named as [`log_target`] names it, an option or
+    /// app without the text the task typed, this step's included, and the window as
+    /// "a window", never by its title. An open or switch to a window, or an open that
+    /// repeats a title the model was shown, names the window by its program or as
+    /// "a window". Nothing else is searched.
     fn log_words(&self, op: &Op) -> (String, String, String) {
         let mut typed = self.typed.clone();
         typed.note(loop_operation(op).as_ref());
@@ -509,7 +520,8 @@ impl State<'_, '_> {
                 .opens_window
                 .as_ref()
                 .filter(|(opened, _)| opened == app)
-                .map(|(_, program)| ("Open", program.as_deref())),
+                .map(|(_, program)| ("Open", program.as_deref()))
+                .or_else(|| self.quotes_a_window(app).then_some(("Open", None))),
             _ => None,
         };
         if let Some((verb, program)) = to_window {
@@ -2717,6 +2729,9 @@ mod tests {
         closed: Rc<RefCell<Vec<String>>>,
         /// Looking up what an open comes to fails.
         lookup_fails: bool,
+        /// When set, the open windows: opens resolve and the list names them as
+        /// [`open::running`] and [`open::selectors`] do.
+        selector_windows: Vec<WindowInfo>,
     }
 
     impl FakeDesk {
@@ -2739,6 +2754,11 @@ mod tests {
         }
 
         fn opening(&mut self, app: &str) -> Result<Opening, String> {
+            if !self.selector_windows.is_empty() {
+                return open::running(app, &self.selector_windows)
+                    .map(Opening::Switch)
+                    .map_err(|error| open::refusal(app, &error));
+            }
             if self.lookup_fails || self.closed.borrow().iter().any(|closed| closed == app) {
                 return Err(format!("No open window is \"{app}\"."));
             }
@@ -2809,6 +2829,9 @@ mod tests {
         }
 
         fn windows(&mut self) -> Vec<String> {
+            if !self.selector_windows.is_empty() {
+                return open::selectors(&self.selector_windows);
+            }
             if self.nothing_in_front {
                 return Vec::new();
             }
@@ -2927,6 +2950,7 @@ mod tests {
                 starts: Vec::new(),
                 closed: Rc::default(),
                 lookup_fails: false,
+                selector_windows: Vec::new(),
             };
             Self {
                 log,
@@ -5517,6 +5541,103 @@ mod tests {
         }
     }
 
+    fn notepad_window(handle: usize, title: &str) -> WindowInfo {
+        WindowInfo {
+            window: howlpc::actions::desktop::WindowRef {
+                handle,
+                process_id: handle as u32,
+                thread_id: 1,
+            },
+            title: title.to_owned(),
+            class: "Notepad".into(),
+            process: "notepad.exe".into(),
+            owner: None,
+        }
+    }
+
+    /// An open that names a caption two windows share resolves to neither, and is still
+    /// logged as a window, never by the caption.
+    #[test]
+    fn an_open_naming_a_caption_two_windows_share_never_logs_it() {
+        let mut rig = Rig::new();
+        let title = "PrivateDraft - Notepad";
+        rig.desk.windows[0].title = title.into();
+        rig.desk.windows[1].title = title.into();
+        rig.desk.selector_windows = vec![notepad_window(1, title), notepad_window(2, title)];
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"Open the draft"}"#,
+            r#"{"act":1,"step":1,"do":"open","app":"PrivateDraft - Notepad"}"#,
+        ]]);
+        rig.run(&mut task("Open my draft"), &mut model, false, usize::MAX);
+        assert!(model.prompts[0].user.contains(
+            "Window: PrivateDraft - Notepad\nOpen windows: \"PrivateDraft - Notepad #1\", \"PrivateDraft - Notepad #2\""
+        ));
+        let lines = rig.log_lines();
+        assert_hidden(&lines, "PrivateDraft");
+        assert!(
+            lines.iter().all(|line| line.contains("Open a window")),
+            "{lines:#?}"
+        );
+    }
+
+    /// An open that copies the cut caption of the prompt's Window line, longer than the
+    /// list's, matches no window and is still logged as a window.
+    #[test]
+    fn an_open_copying_the_prompts_cut_caption_never_logs_it() {
+        let mut rig = Rig::new();
+        let title = format!("PrivateDraft{} - Notepad", "xyz".repeat(35));
+        let shown = format!("{}…", &title[..100]);
+        rig.desk.selector_windows = vec![notepad_window(1, &title)];
+        rig.desk.windows[0].title = title.clone();
+        let app = format!(r#"{{"act":1,"step":1,"do":"open","app":"{shown}"}}"#);
+        let mut model = model(&[&[r#"{"step":1,"goal":"Open the draft"}"#, &app]]);
+        rig.run(&mut task("Open my draft"), &mut model, false, usize::MAX);
+        assert!(
+            model.prompts[0]
+                .user
+                .contains(&format!("Window: {shown}\n"))
+        );
+        assert_eq!(rig.questions.len(), 1);
+        let lines = rig.log_lines();
+        assert_hidden(&lines, "PrivateDraft");
+        assert!(
+            lines.iter().all(|line| line.contains("Open a window")),
+            "{lines:#?}"
+        );
+    }
+
+    /// An open that names a listed window as "the <caption>" is logged as a window even
+    /// when that window has closed before the open plays.
+    #[test]
+    fn an_open_naming_the_caption_of_a_closed_window_never_logs_it() {
+        let mut rig = Rig::new();
+        rig.desk.windows[1].title = "SyntheticPersonnelRoster - Notepad".into();
+        rig.desk.lookup_fails = true;
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"The window is in front"}"#,
+            r#"{"act":1,"step":1,"do":"open","app":"the SyntheticPersonnelRoster - Notepad"}"#,
+        ]]);
+        rig.run(
+            &mut task("Open the Notepad window"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        assert!(
+            model.prompts[0]
+                .user
+                .contains("SyntheticPersonnelRoster - Notepad")
+        );
+        let lines = rig.log_lines();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("result: could not act")),
+            "{lines:#?}"
+        );
+        assert_hidden(&lines, "SyntheticPersonnelRoster");
+    }
+
     /// The title is its own slot: a control renamed for the log never stops the typed
     /// text in the title from being hidden.
     #[test]
@@ -5729,8 +5850,8 @@ mod tests {
         assert_hidden(&lines, "4417");
     }
 
-    /// Typed text the window's title or a blocked button repeats is hidden there too,
-    /// in the stop note as well as on each step's line.
+    /// Typed text a blocked button repeats is hidden there too, in the stop note as well
+    /// as on each step's line, and the window's title, which repeats it, is not logged.
     #[test]
     fn a_planner_log_line_hides_typed_text_a_title_or_blocked_button_repeats() {
         let mut rig = Rig::new();
