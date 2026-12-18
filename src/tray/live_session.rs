@@ -7,7 +7,7 @@
 //! answered by voice. Turning it off puts the microphone and spoken-replies
 //! settings back exactly as they were.
 
-use crate::{activity_log::Entry, correction::CorrectionLine};
+use crate::{activity_log::Entry, correction::CorrectionLine, planner::ANSWER_WINDOW};
 use std::{
     collections::VecDeque,
     time::{Duration, Instant},
@@ -154,6 +154,14 @@ pub fn prompt(question: &str, hint: Option<&str>) -> String {
         Some(hint) => format!("{question}\r\n\r\n{hint}"),
         None => question.to_owned(),
     }
+}
+
+/// Whether a planner question asked at `asked` still blocks speech at `at`: only
+/// while the planner would still take an answer, which is its own answer window.
+/// A question the planner no longer accepts is not a reason to refuse every later
+/// spoken command for good.
+pub fn question_open(asked: Option<Instant>, at: Instant) -> bool {
+    asked.is_some_and(|asked| at.saturating_duration_since(asked) < ANSWER_WINDOW)
 }
 
 /// What an utterance heard while Live is on should do.
@@ -450,6 +458,42 @@ mod tests {
     fn live_idle_utterance_starts_a_task() {
         let idle = State::default();
         assert_eq!(idle.instruction(), Route::StartTask);
+    }
+
+    #[test]
+    fn an_expired_question_no_longer_blocks_live_speech() {
+        use crate::planner;
+        let asked = Instant::now();
+        let near = asked + ANSWER_WINDOW - Duration::from_secs(1);
+        let later = asked + ANSWER_WINDOW + Duration::from_secs(1);
+        let route = |open| {
+            State {
+                question: Waiting {
+                    planner_question: open,
+                    ..Waiting::default()
+                }
+                .open(),
+                ..State::default()
+            }
+            .instruction()
+        };
+        // While the planner would still take an answer, speech is never one:
+        assert!(question_open(Some(asked), near));
+        assert_eq!(
+            route(question_open(Some(asked), near)),
+            Route::AnswerOnScreen
+        );
+        // At 301 s the planner takes none, so idle speech starts a task again.
+        let mut waiting = planner::Asked::default();
+        waiting.keep(0, planner::task("rename the report"), asked);
+        assert!(
+            waiting.take(0, true, later).is_none(),
+            "the planner itself takes no answer after its window"
+        );
+        assert!(!question_open(Some(asked), later));
+        assert_eq!(route(question_open(Some(asked), later)), Route::StartTask);
+        // No question at all never blocks.
+        assert!(!question_open(None, near));
     }
 
     #[test]

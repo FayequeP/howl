@@ -116,6 +116,15 @@ const TAP_LIMIT: Duration = Duration::from_millis(350);
 const OPEN_MIC_POLL_MS: u32 = 250;
 /// Shown while the hands-free microphone is open and nothing else is.
 const OPEN_MIC_HINT: &str = "Mic open (hands-free). Speak, or press Esc twice to close it.";
+/// How long a Live notice stays on screen, even when the tray is idle.
+const NOTICE_LIMIT: Duration = Duration::from_secs(5);
+
+/// The desktop overlay, made on first use.
+fn new_overlay() -> Option<Box<dyn Overlay>> {
+    WindowsOverlay::new()
+        .ok()
+        .map(|overlay| Box::new(overlay) as Box<dyn Overlay>)
+}
 
 /// What the listener hears: only a running command can hear a stop, and only an idle
 /// open microphone hears instructions. Push-to-talk listening is neither, so saying
@@ -353,7 +362,7 @@ struct App {
     tray: NOTIFYICONDATAW,
     hotkey: bool,
     voice: Option<Worker>,
-    overlay: Option<WindowsOverlay>,
+    overlay: Option<Box<dyn Overlay>>,
     voice_status: Status,
     voice_hint_detail: Option<String>,
     hint_target: Option<TargetRect>,
@@ -363,6 +372,11 @@ struct App {
     /// the confirmation box is open.
     ended_wolf: WolfState,
     hide_hint_at: Option<Instant>,
+    /// Live ended with a microphone open before it, but the typed box held it: it
+    /// is opened when the box closes.
+    reopen_mic: bool,
+    /// A Live notice on screen until its few seconds pass, even when the tray is idle.
+    notice: Option<(&'static str, Instant)>,
     target: Option<TargetWindow>,
     pending_clarification: Option<(isize, PendingClarification)>,
     /// The planner's open question.
@@ -702,6 +716,8 @@ impl App {
                 hint_tour: None,
                 ended_wolf: WolfState::Idle,
                 hide_hint_at: None,
+                reopen_mic: false,
+                notice: None,
                 target: None,
                 pending_clarification: None,
                 question: OpenQuestion::default(),
@@ -932,6 +948,7 @@ impl App {
         self.hush();
         self.wolf = None;
         self.hide_hint_at = None;
+        self.notice = None;
         self.voice_hint_detail = None;
         self.hint_target = None;
         self.hint_tour = None;
@@ -1109,7 +1126,7 @@ impl App {
         self.clear_hint();
         self.typed = false;
         if self.overlay.is_none() {
-            self.overlay = WindowsOverlay::new().ok();
+            self.overlay = new_overlay();
         }
         self.render_voice_status();
 
@@ -1157,8 +1174,12 @@ impl App {
         if self.voice_status == Status::Typing && self.voice_status.update(Event::Dismissed) {
             self.render_voice_status();
         }
-        // The box no longer has the microphone: a Live session takes it back.
+        // The box no longer has the microphone: a Live session takes it back, or
+        // the one Live would have put back when it ended.
         self.open_for_live();
+        if std::mem::take(&mut self.reopen_mic) {
+            self.open_mic_when_free();
+        }
     }
 
     /// Open the command box to type a correction for the running task. Nothing is
@@ -1194,7 +1215,7 @@ impl App {
     /// command finish. Such a hint clears when the command does.
     fn show_hint(&mut self, text: &str, hide: Option<Duration>) {
         if self.overlay.is_none() {
-            self.overlay = WindowsOverlay::new().ok();
+            self.overlay = new_overlay();
         }
         self.voice_hint_detail = Some(text.to_owned());
         self.render_voice_status();
@@ -1298,7 +1319,7 @@ impl App {
         self.typed = true;
         unsafe { hand_back(self.command, target.as_ref()) };
         if self.overlay.is_none() {
-            self.overlay = WindowsOverlay::new().ok();
+            self.overlay = new_overlay();
         }
         self.render_voice_status();
         if !self.send(target, Job::Typed(text.to_string())) {
@@ -1312,6 +1333,9 @@ impl App {
         let _ = unsafe { KillTimer(Some(self.command), HINT_TIMER) };
         if self.hide_hint_at.take().is_none() {
             return;
+        }
+        if self.notice.take().is_some() {
+            self.voice_hint_detail = None;
         }
         if self.mic.is_open() {
             let _ = unsafe { SetTimer(Some(self.command), VOICE_TIMER, OPEN_MIC_POLL_MS, None) };
@@ -1730,6 +1754,22 @@ impl App {
         self.render_voice_status();
     }
 
+    /// Open a prompt that takes a spoken stop: the listener switches to the stop
+    /// watch a running task uses, so "stop" arrives as a Stop and never as an
+    /// instruction, and back when the prompt closes.
+    fn prompt_opened(&mut self) {
+        self.asking = true;
+        self.questions.opened(Instant::now());
+        self.render_voice_status();
+    }
+
+    fn prompt_closed(&mut self) {
+        self.questions.closed(Instant::now());
+        self.asking = false;
+        self.hush();
+        self.render_voice_status();
+    }
+
     /// Ask the saved-task delete question a spoken "forget" sent, watching Stop as
     /// the menu's delete prompt does, and hand the answer back to the command.
     fn answer_delete(&mut self, question: DeleteQuestion) {
@@ -1737,20 +1777,15 @@ impl App {
         self.voice_hint_detail = Some("Delete the saved task?".into());
         self.hint_target = None;
         self.hint_tour = None;
-        self.render_voice_status();
+        self.prompt_opened();
         let stop = self.controls.fresh_any_stop_check();
         let hint = self.live.is_on().then_some(live_session::ANSWER_ON_SCREEN);
         let text = live_session::prompt(&question.question, hint);
-        self.asking = true;
-        self.questions.opened(Instant::now());
         let approved =
             unsafe { safety::confirm_yes_no(self.command, &text, CONFIRM_TIMEOUT, &stop) };
-        self.questions.closed(Instant::now());
-        self.asking = false;
-        self.hush();
         self.wolf = None;
         self.voice_hint_detail = None;
-        self.render_voice_status();
+        self.prompt_closed();
         let answer = if approved {
             Answer::Approved
         } else if stop.stopped() {
@@ -1772,13 +1807,12 @@ impl App {
                 }
                 self.begin_reply();
                 self.watch_speech();
+                // The box counts as a question: a spoken stop is watched and answers
+                // No, as Esc twice does.
+                self.prompt_opened();
                 let stop = self.controls.fresh_any_stop_check();
                 let hint = self.live.is_on().then_some(live_session::ANSWER_ON_SCREEN);
                 let speech = &self.speech;
-                // The box counts as a question: a spoken stop is watched and answers
-                // No, as Esc twice does.
-                self.asking = true;
-                self.questions.opened(Instant::now());
                 let reply = saved::delete_asking(
                     Some(self.command),
                     &name,
@@ -1786,9 +1820,7 @@ impl App {
                     &|text| speech.reply(text),
                     &stop,
                 );
-                self.questions.closed(Instant::now());
-                self.asking = false;
-                self.hush();
+                self.prompt_closed();
                 if !self.begin_saved_task(None) {
                     unsafe { set_text(self.result, &reply.message) };
                     return;
@@ -1836,7 +1868,7 @@ impl App {
         self.typed = false;
         unsafe { hand_back(self.command, target) };
         if self.overlay.is_none() {
-            self.overlay = WindowsOverlay::new().ok();
+            self.overlay = new_overlay();
         }
         true
     }
@@ -1876,6 +1908,7 @@ impl App {
             self.voice_status == Status::Working,
             &self.controls.pause,
         );
+        let notice = self.held_notice();
         if let Some(overlay) = &mut self.overlay {
             if let Some(hint) = self.voice_status.hint(self.voice_hint_detail.as_deref()) {
                 let target = self.hint_target;
@@ -1896,6 +1929,15 @@ impl App {
                     }
                     None => overlay.show_wolf(shown, hint, target),
                 }
+            } else if let Some(notice) = notice {
+                overlay.show_wolf(
+                    WolfState::Idle,
+                    Hint {
+                        kind: HintKind::Result,
+                        text: notice,
+                    },
+                    None,
+                );
             } else if self.mic.is_open() {
                 overlay.show_wolf(
                     WolfState::Listening,
@@ -1996,6 +2038,13 @@ impl App {
             let Some(text) = self.mic.next(self.voice_status.stop_applies(self.asking)) else {
                 return;
             };
+            // A queued utterance was heard before the question on screen was
+            // asked: it is never the answer to it, even queued behind the task
+            // that asked.
+            if self.live.is_on() && self.question_open_at(Instant::now()) {
+                self.show_hint(live_session::ANSWER_ON_SCREEN, None);
+                continue;
+            }
             self.run_heard(text);
         }
     }
@@ -2014,7 +2063,7 @@ impl App {
         self.clear_hint();
         self.typed = false;
         if self.overlay.is_none() {
-            self.overlay = WindowsOverlay::new().ok();
+            self.overlay = new_overlay();
         }
         self.render_voice_status();
         if !self.send(target, Job::Heard(text)) {
@@ -2112,7 +2161,7 @@ impl App {
         self.set_tray_tip(tip);
         if self.mic.is_open() {
             if self.overlay.is_none() {
-                self.overlay = WindowsOverlay::new().ok();
+                self.overlay = new_overlay();
             }
             let _ = unsafe { SetTimer(Some(self.command), VOICE_TIMER, OPEN_MIC_POLL_MS, None) };
         } else if !self.voice_status.is_active() && self.hide_hint_at.is_none() {
@@ -2163,7 +2212,11 @@ impl App {
             .record(Entry::note(live_session::LIVE_OFF));
         self.apply_hands_free(before.mic, false);
         match reason {
-            LiveEnd::Off | LiveEnd::Quiet if before.mic_open => self.open_mic_when_free(),
+            LiveEnd::Off | LiveEnd::Quiet if before.mic_open => {
+                // The typed box may hold the microphone: it is opened when it closes.
+                self.reopen_mic = self.box_open();
+                self.open_mic_when_free();
+            }
             _ => self.close_mic(),
         }
         if reason == LiveEnd::Quiet {
@@ -2184,31 +2237,23 @@ impl App {
 
     /// Show a fixed Live notice where the user sees it, even with the tray idle: the
     /// status is often Hidden when a session ends, and a hidden hint shows nothing.
+    /// It stays for [`NOTICE_LIMIT`], so the first idle render does not hide it.
     fn show_live_notice(&mut self, notice: &'static str) {
         unsafe { set_text(self.result, notice) };
         self.voice_hint_detail = Some(notice.into());
-        self.render_voice_status();
-        if self
-            .voice_status
-            .hint(self.voice_hint_detail.as_deref())
-            .is_some()
-        {
-            return;
-        }
+        self.notice = Some((notice, Instant::now() + NOTICE_LIMIT));
         if self.overlay.is_none() {
-            self.overlay = WindowsOverlay::new().ok();
+            self.overlay = new_overlay();
         }
-        if let Some(overlay) = &mut self.overlay {
-            overlay.show_wolf(
-                WolfState::Idle,
-                Hint {
-                    kind: HintKind::Result,
-                    text: notice,
-                },
-                None,
-            );
-        }
-        self.schedule_hide(6);
+        self.render_voice_status();
+        self.schedule_hide(NOTICE_LIMIT.as_secs());
+    }
+
+    /// The Live notice still on screen, if any: it outlives the idle status.
+    fn held_notice(&self) -> Option<&'static str> {
+        self.notice
+            .filter(|(_, until)| Instant::now() < *until)
+            .map(|(notice, _)| notice)
     }
 
     /// Open the microphone for Live whenever it should be listening, or end Live when
@@ -2286,7 +2331,10 @@ impl App {
     fn question_open_at(&self, at: Instant) -> bool {
         live_session::Waiting {
             prompt: self.asking || self.controls.step.is_waiting(),
-            planner_question: self.question.asked.is_some(),
+            planner_question: live_session::question_open(
+                self.question.asked.map(|(_, at)| at),
+                at,
+            ),
             clarification: self.pending_clarification.is_some(),
             during: self.questions.blocks(at),
         }
@@ -2531,7 +2579,11 @@ impl App {
     unsafe fn control_event(&mut self, id: usize, param: isize) {
         unsafe {
             match id {
-                TALK if self.mic.is_open() => self.close_mic(),
+                TALK if self.mic.is_open() => {
+                    self.close_mic();
+                    // Live keeps listening: the microphone it had is opened again.
+                    self.open_for_live();
+                }
                 TALK => self.start_voice(HoldMode::Button),
                 RUN => self.submit_typed(),
                 STOP => self.stop_command(),
@@ -2732,7 +2784,7 @@ impl App {
                     self.clear_hint();
                     self.typed = false;
                     if self.overlay.is_none() {
-                        self.overlay = WindowsOverlay::new().ok();
+                        self.overlay = new_overlay();
                     }
                     self.render_voice_status();
                     if self.send(Some(target), Job::Demo) {
@@ -3662,6 +3714,12 @@ fn pending_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use howlpc::voice::{
+        DecodeUpdate, PcmCapture, SAMPLE_RATE, SpeechDecoder,
+        contract::VoiceUnavailable,
+        handsfree::{Listen, ListenEvent, StopDecoder, StopHearing},
+    };
+    use std::collections::VecDeque;
 
     /// The Esc-twice hook reads process-wide state, so the tests that use it run one
     /// at a time.
@@ -4156,6 +4214,230 @@ mod tests {
             "the spoken stop closed the prompt as No"
         );
         super::safety::take_pending();
+    }
+
+    /// `Result` in this module is the Windows one; the voice contract has its own error.
+    type VoiceResult<T> = std::result::Result<T, VoiceUnavailable>;
+
+    /// A microphone that hands out the frames it was given, one read each.
+    struct Frames(VecDeque<Vec<i16>>);
+
+    impl PcmCapture for Frames {
+        fn start(&mut self) -> VoiceResult<()> {
+            Ok(())
+        }
+        fn read(&mut self) -> VoiceResult<Option<Vec<i16>>> {
+            Ok(self.0.pop_front())
+        }
+        fn stop(&mut self) -> VoiceResult<()> {
+            Ok(())
+        }
+        fn discard(&mut self) {}
+    }
+
+    /// An instruction decoder that the stop watch never uses.
+    struct NoWords;
+
+    impl SpeechDecoder for NoWords {
+        fn start(&mut self) -> VoiceResult<()> {
+            Ok(())
+        }
+        fn accept(&mut self, _pcm: &[i16]) -> VoiceResult<DecodeUpdate> {
+            Ok(DecodeUpdate::Partial(String::new()))
+        }
+        fn finish(&mut self) -> VoiceResult<String> {
+            Ok(String::new())
+        }
+        fn discard(&mut self) {}
+    }
+
+    /// The stop check, with one scripted hearing per frame fed to it.
+    struct Script(VecDeque<Option<StopHearing>>);
+
+    impl StopDecoder for Script {
+        fn start(&mut self) -> VoiceResult<()> {
+            Ok(())
+        }
+        fn accept(&mut self, _pcm: &[i16]) -> VoiceResult<Option<StopHearing>> {
+            Ok(self.0.pop_front().flatten())
+        }
+        fn finish(&mut self) -> VoiceResult<Option<StopHearing>> {
+            Ok(None)
+        }
+        fn discard(&mut self) {}
+    }
+
+    /// Half a second of audio per frame, so a stop hold settles in a few frames.
+    fn half_second() -> Vec<i16> {
+        vec![0; SAMPLE_RATE as usize / 2]
+    }
+
+    fn stop_hearing(text: &str) -> Option<StopHearing> {
+        Some(StopHearing {
+            open: text.into(),
+            started_ms: Some(600),
+        })
+    }
+
+    fn listen_events(listen: &mut Listen<Frames, NoWords, Script>) -> Vec<ListenEvent> {
+        let mut events = Vec::new();
+        while let Ok(Some(event)) = listen.poll() {
+            events.push(event);
+        }
+        events
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn the_menu_delete_prompt_from_idle_listens_for_stop() {
+        let _stop = stop_test();
+        let mut app = test_app();
+        // Hands-free is on and its microphone is open; Live is idle.
+        app.mic.set_enabled(true);
+        app.mic.toggle();
+        app.render_voice_status();
+        assert_eq!(
+            app.listening_mode(),
+            ListenMode::Open,
+            "idle, the open microphone hears instructions"
+        );
+        // The tray menu's Delete prompt opens the way saved_task opens it.
+        app.prompt_opened();
+        assert_eq!(
+            app.listening_mode(),
+            ListenMode::Stop,
+            "the prompt listens for a stop, as a running task does"
+        );
+        // In that mode a "stop" is a Stop, never an instruction utterance.
+        let mut listen = Listen::new(
+            Frames(VecDeque::from([half_second(), half_second()])),
+            NoWords,
+            Script(VecDeque::from([stop_hearing("stop"), None])),
+        );
+        listen.set_mode(ListenMode::Stop);
+        assert_eq!(listen_events(&mut listen), [ListenEvent::Stop]);
+        app.prompt_closed();
+        assert_eq!(
+            app.listening_mode(),
+            ListenMode::Open,
+            "the microphone is back after the prompt"
+        );
+    }
+
+    /// Records what the tray asks the overlay to show, for a test that cannot see
+    /// the desktop.
+    #[derive(Clone, Default)]
+    struct Shown(std::rc::Rc<RefCell<Vec<String>>>);
+
+    impl Overlay for Shown {
+        fn show(&mut self, hint: Hint<'_>) {
+            self.0.borrow_mut().push(hint.text.to_owned());
+        }
+        fn hide(&mut self) {
+            self.0.borrow_mut().push("hide".into());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn the_live_ended_notice_stays_visible_when_idle() {
+        let _stop = stop_test();
+        let mut app = test_app();
+        let shown = Shown::default();
+        let seen = shown.0.clone();
+        app.overlay = Some(Box::new(shown));
+        // The tray is idle: a session ends by itself.
+        assert_eq!(app.voice_status, Status::Hidden);
+        app.live.start(Instant::now(), Session::default());
+        app.end_live(LiveEnd::Quiet);
+        let last = || seen.borrow().last().cloned();
+        assert_eq!(
+            last().as_deref(),
+            Some("Live ended."),
+            "the notice is on screen"
+        );
+        // The next idle render does not hide it before its few seconds are up.
+        app.render_voice_status();
+        assert_eq!(
+            last().as_deref(),
+            Some("Live ended."),
+            "it stays for its few seconds"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn unticking_live_with_the_box_open_restores_the_mic_when_it_closes() {
+        let _stop = stop_test();
+        let mut app = test_app();
+        // A hands-free microphone was open before Live.
+        app.mic.set_enabled(true);
+        app.mic.toggle();
+        app.live.start(
+            Instant::now(),
+            Session {
+                mic: true,
+                mic_open: true,
+                speak: false,
+            },
+        );
+        // The typed box opens, which closes the microphone...
+        app.open_typing(None);
+        assert!(!app.mic.is_open());
+        // ...and Live is unticked while it is open.
+        app.end_live(LiveEnd::Off);
+        assert!(!app.mic.is_open(), "the box still has the microphone");
+        // Closing the box puts back the microphone that was open before Live.
+        let _ = unsafe { ShowWindow(app.command, SW_HIDE) };
+        app.close_typing();
+        assert!(
+            app.mic.is_open(),
+            "the mic that was open before Live is back"
+        );
+        app.mic.stopped();
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn live_reopens_the_mic_after_the_tray_talk_item() {
+        let _stop = stop_test();
+        let mut app = test_app();
+        app.mic.set_enabled(true);
+        app.mic.toggle();
+        app.live.start(Instant::now(), Session::default());
+        app.render_voice_status();
+        assert!(app.mic.is_open(), "Live's microphone is open");
+        unsafe { app.control_event(TALK, 0) };
+        assert!(
+            app.mic.is_open(),
+            "Live takes the microphone back after Push to talk"
+        );
+        app.end_live(LiveEnd::Off);
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn a_queued_utterance_never_answers_a_new_question() {
+        let _stop = stop_test();
+        let mut app = test_app();
+        app.mic.set_enabled(true);
+        app.mic.toggle();
+        app.mic.queue("yes".into());
+        // The task that was running asked a question just now, and Live is on.
+        app.question.finished(true, None);
+        app.live.start(Instant::now(), Session::default());
+        let before = app.active_request;
+        app.run_waiting();
+        assert_eq!(
+            app.active_request, before,
+            "the queued words were not sent as the answer"
+        );
+        assert_eq!(
+            app.voice_hint_detail.as_deref(),
+            Some(live_session::ANSWER_ON_SCREEN),
+            "they are dropped with the hint"
+        );
+        app.end_live(LiveEnd::Off);
     }
 
     #[test]
