@@ -1525,7 +1525,11 @@ mod tests {
                 working_text(),
                 "the bar shows the command again"
             );
-            // The next touch pauses again, and Continue is there again.
+            // The next touch pauses again, and Continue is there again. A touch right
+            // after Continue is the clicking hand settling, so let that pass first.
+            std::thread::sleep(Duration::from_millis(
+                u64::from(crate::safety_controls::RESUME_GRACE_MS) + 50,
+            ));
             observe(Some(Input::MouseButton), None, false, false, false);
             pump();
             assert!(controls.pause.is_paused());
