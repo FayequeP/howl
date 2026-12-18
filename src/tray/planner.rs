@@ -12701,10 +12701,10 @@ mod tray {
     };
     use std::sync::mpsc::{self, RecvTimeoutError};
     use windows::Win32::{
-        Foundation::{HANDLE, HWND, POINT},
+        Foundation::{GlobalFree, HANDLE, HWND, POINT},
         System::{
             DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
-            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalFree, GlobalLock, GlobalUnlock},
+            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
             Ole::CF_DIB,
         },
         UI::WindowsAndMessaging::{
