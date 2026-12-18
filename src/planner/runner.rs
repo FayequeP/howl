@@ -10,7 +10,7 @@ use super::{
     reply::{LineError, Record, ReplyParser},
     safety::{self, ApprovalRequest, Impact},
 };
-use crate::commands;
+use crate::{commands, vision::Area};
 use std::{collections::HashMap, fmt, time::Duration};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,10 +168,8 @@ pub struct Task {
     /// change the screen: anything but typing.
     reply_moved: Option<ActId>,
     /// The latest point action sent, until a prompt shows a screenshot taken after it
-    /// that holds the point.
+    /// of the window it was aimed in that holds every end of it.
     unseen_point: Option<ActId>,
-    /// The size of each look's screenshot that showed the whole window.
-    full_views: HashMap<u32, (u32, u32)>,
     /// The screen changed by itself while this reply played, so the rest of it is
     /// planned for a screen that is gone.
     replan: bool,
@@ -204,7 +202,6 @@ impl Task {
             reply_seen: None,
             reply_moved: None,
             unseen_point: None,
-            full_views: HashMap::new(),
             replan: false,
         }
     }
@@ -310,17 +307,13 @@ impl Task {
             let vision = model.sees_images();
             let image = if vision { hands.observer.look() } else { None };
             self.looks += 1;
-            if let Some(image) = &image {
-                if !image.zoomed {
-                    self.full_views
-                        .insert(self.looks, (image.width, image.height));
-                }
-                if self
+            if image.is_some()
+                && let Some(shown) = hands.observer.shown()
+                && self
                     .unseen_point
-                    .is_some_and(|point| self.shows(point, image))
-                {
-                    self.unseen_point = None;
-                }
+                    .is_some_and(|point| self.shows(point, shown))
+            {
+                self.unseen_point = None;
             }
             // An inspect counts once its screenshot is shown, which the request proves
             // only when the model answers it; until then the plan is kept as it was.
@@ -642,38 +635,20 @@ impl Task {
         ))
     }
 
-    /// Whether `image`, shown now, shows where point action `point` acted: the whole
-    /// window, or an inspected box, chosen on a screenshot of the whole window of the same
-    /// size as the point was, that holds every point of it.
-    fn shows(&self, point: ActId, image: &Image) -> bool {
-        if !image.zoomed {
-            return true;
-        }
-        let Some(Op::Point { at, pointer, .. }) = self.queue.act(point).map(|act| &act.action.op)
-        else {
-            return false;
-        };
-        let ends = match pointer {
-            Pointer::Drag(to) => vec![*at, *to],
-            _ => vec![*at],
-        };
-        let view = |act: &ActId| {
-            self.pointed_in
-                .get(act)
-                .and_then(|look| self.full_views.get(look))
-        };
-        self.queue.acts().iter().any(|act| {
-            let Op::Inspect { area: Some(area) } = &act.action.op else {
-                return false;
-            };
-            act.state == ActState::Unverified
-                && view(&act.action.id).is_some()
-                && view(&act.action.id) == view(&point)
-                && ends.iter().all(|end| {
-                    (area.x..area.x + area.width).contains(&end.x)
-                        && (area.y..area.y + area.height).contains(&end.y)
-                })
-        })
+    /// Whether a screenshot showing `shown`, a window and part of its client area, shows
+    /// where point action `point` acted: the window it was aimed in, holding every end.
+    fn shows(&self, point: ActId, (window, area): (Option<u64>, Area)) -> bool {
+        self.queue
+            .act(point)
+            .and_then(|act| act.aim.as_ref())
+            .is_some_and(|aim| {
+                aim.window == window
+                    && !aim.ends.is_empty()
+                    && aim.ends.iter().all(|end| {
+                        (area.x..area.x + area.width).contains(&end.at.x)
+                            && (area.y..area.y + area.height).contains(&end.at.y)
+                    })
+            })
     }
 
     /// The latest point action whose result no screenshot shown to the model has

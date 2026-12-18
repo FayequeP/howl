@@ -159,7 +159,11 @@ pub trait Desk {
     /// Carry out what opening `app` came to. On success the scope is the window it
     /// opened, or the window it ended in, which is returned when there is one; `true`
     /// when that window was seen.
-    fn open(&mut self, app: &str, opening: &Opening) -> Result<(bool, Option<WindowView>), String>;
+    fn open(
+        &mut self,
+        app: &str,
+        opening: &Opening,
+    ) -> Result<(bool, Option<WindowView>), Unopened>;
     /// Bring the open window `window` names (see [`howlpc::actions::open::running`]) to
     /// the front, launching nothing. On success the scope is that window. Returns `true`
     /// once it is in front, and its program's image name for the activity log.
@@ -225,6 +229,23 @@ pub trait Desk {
         _stop: &dyn Fn() -> bool,
     ) -> Result<Option<PointEffect>, String> {
         Err("Howl cannot point in this window".into())
+    }
+}
+
+/// Why opening an app, folder, file, link or mail draft did not end in a window to act in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unopened {
+    /// Nothing was started.
+    Refused(String),
+    /// It was started, but its window was not found or could not be read.
+    NoWindow(String),
+}
+
+impl Unopened {
+    pub fn message(self) -> String {
+        match self {
+            Unopened::Refused(message) | Unopened::NoWindow(message) => message,
+        }
     }
 }
 
@@ -1357,7 +1378,11 @@ impl State<'_, '_> {
                         self.launched = window;
                         (Execution::Performed, Some(seen(opened)))
                     }
-                    Err(problem) => failed(problem),
+                    Err(Unopened::Refused(problem)) => failed(problem),
+                    Err(Unopened::NoWindow(problem)) => (
+                        Execution::Unfinished(problem),
+                        Some(StepOutcome::ActionFailed(ActionError::Unavailable)),
+                    ),
                 }
             }
             Op::Switch { window } => {
@@ -1707,6 +1732,12 @@ impl Observer for Bridge<'_, '_, '_> {
 
     fn look(&mut self) -> Option<Image> {
         self.0.borrow_mut().look()
+    }
+
+    fn shown(&mut self) -> Option<(Option<u64>, Area)> {
+        let state = self.0.borrow();
+        let shot = state.seeing.taken.as_ref()?;
+        Some((shot.window, shot.view.shows))
     }
 
     fn windows(&mut self) -> Vec<String> {
@@ -3182,6 +3213,10 @@ mod tests {
         refuses: Option<&'static str>,
         /// A drag fails this way instead of running.
         drag_fails: Option<GestureError>,
+        /// Its window handle, when the test tells windows apart by it.
+        handle: Option<u64>,
+        /// Its own pixels, captured instead of the desk's canvas.
+        pixels: Option<Frame>,
     }
 
     impl Window {
@@ -3208,6 +3243,8 @@ mod tests {
                 typing_fails_after_delivery: false,
                 refuses: None,
                 drag_fails: None,
+                handle: None,
+                pixels: None,
             }
         }
 
@@ -3288,6 +3325,10 @@ mod tests {
     }
 
     impl Scope for Window {
+        fn window_id(&mut self) -> Option<u64> {
+            self.handle
+        }
+
         fn execute(&mut self, action: &UiAction, _route: Route) -> Result<Receipt, ActionError> {
             let (_, _, name) = self
                 .at(action.target)
@@ -3444,6 +3485,8 @@ mod tests {
         /// When set, the open windows: opens resolve and the list names them as
         /// [`open::running`] and [`open::selectors`] do.
         selector_windows: Vec<WindowInfo>,
+        /// Opening this app starts it, but no window of it is found.
+        starts_without_window: Option<&'static str>,
     }
 
     /// A custom-drawn window: its pixels, what UI Automation finds at any point of it,
@@ -3551,13 +3594,18 @@ mod tests {
             &mut self,
             app: &str,
             _opening: &Opening,
-        ) -> Result<(bool, Option<WindowView>), String> {
+        ) -> Result<(bool, Option<WindowView>), Unopened> {
             self.log.borrow_mut().push(format!("open {app}"));
+            if self.starts_without_window == Some(app) {
+                return Err(Unopened::NoWindow(format!(
+                    "{app} started, but its window was not found"
+                )));
+            }
             let index = self
                 .windows
                 .iter()
                 .position(|window| window.title.contains(app))
-                .ok_or_else(|| format!("{app} is not installed"))?;
+                .ok_or_else(|| Unopened::Refused(format!("{app} is not installed")))?;
             self.current = index;
             self.nothing_in_front = false;
             Ok((
@@ -3657,6 +3705,9 @@ mod tests {
         fn capture(&mut self) -> Result<Frame, String> {
             if self.focused_password.get() {
                 return Err("a password field has the keyboard focus".into());
+            }
+            if let Some(pixels) = &self.window().pixels {
+                return Ok(pixels.clone());
             }
             let canvas = self.canvas.as_ref().ok_or("no pixels")?;
             self.log.borrow_mut().push("capture".into());
@@ -3781,6 +3832,7 @@ mod tests {
                 closed: Rc::default(),
                 lookup_fails: false,
                 selector_windows: Vec::new(),
+                starts_without_window: None,
             };
             Self {
                 log,
@@ -5105,6 +5157,132 @@ mod tests {
                 ended.result.message
             );
         }
+    }
+
+    #[test]
+    fn an_open_that_started_the_app_but_found_no_window_keeps_done_unconfirmed() {
+        let mut rig = Rig::new();
+        rig.desk.starts_without_window = Some("SlowEditor");
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"The SlowEditor window is visible"}"#,
+                r#"{"act":1,"step":1,"do":"open","app":"SlowEditor"}"#,
+            ],
+            &[r#"{"cancel":1}"#, r#"{"done":"SlowEditor is visible."}"#],
+        ]);
+        let ended = rig.run(&mut task("open SlowEditor"), &mut model, true, usize::MAX);
+        assert_eq!(rig.actions(), ["open SlowEditor"]);
+        assert!(
+            model.prompts[1]
+                .user
+                .contains("SlowEditor started, but its window was not found")
+        );
+        assert_eq!(
+            ended.result.message,
+            "Not confirmed: the open in step 1 did not finish. The model says: SlowEditor is visible."
+        );
+    }
+
+    #[test]
+    fn a_box_inspected_in_a_zoomed_view_shows_a_point_chosen_in_one() {
+        for (name, zoom, at, check) in [
+            (
+                "a box nested in the zoom",
+                "[60,60,60,60]",
+                "[120,120]",
+                "[80,80,120,120]",
+            ),
+            (
+                "a wider zoom",
+                "[50,50,200,200]",
+                "[160,160]",
+                "[120,120,160,160]",
+            ),
+        ] {
+            let mut rig = Rig::new();
+            rig.desk.canvas = Some(Canvas::blank(800, 600));
+            let zoom = format!(r#"{{"act":2,"step":2,"do":"inspect","box":{zoom}}}"#);
+            let click = format!(r#"{{"act":3,"step":3,"do":"click","at":{at},"what":"square"}}"#);
+            let check = format!(r#"{{"act":4,"step":4,"do":"inspect","box":{check}}}"#);
+            let mut model = model(&[
+                &[
+                    r#"{"step":1,"goal":"The canvas is shown"}"#,
+                    r#"{"act":1,"step":1,"do":"inspect"}"#,
+                ],
+                &[r#"{"step":2,"goal":"The square is shown closely"}"#, &zoom],
+                &[
+                    r#"{"step":3,"goal":"The square is red"}"#,
+                    &click,
+                    r#"{"step":4,"goal":"The square is shown again"}"#,
+                    &check,
+                ],
+                &[r#"{"done":"Painted the square red."}"#],
+            ])
+            .seeing();
+            let ended = rig.run(
+                &mut task("paint the square red"),
+                &mut model,
+                true,
+                usize::MAX,
+            );
+            assert!(pointed(&rig), "{name}");
+            assert_eq!(
+                pixel(rig.desk.canvas.as_ref().unwrap(), 90, 90),
+                [255, 0, 0],
+                "{name}"
+            );
+            assert!(
+                model.prompts[3]
+                    .image
+                    .as_ref()
+                    .is_some_and(|image| image.zoomed),
+                "{name}"
+            );
+            assert_eq!(
+                ended.result.message, "Done: Painted the square red.",
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_screenshot_of_another_window_does_not_show_a_point_s_result() {
+        let mut rig = Rig::new();
+        rig.desk.canvas = Some(Canvas::blank(800, 600));
+        rig.desk.windows[0].handle = Some(11);
+        let mut other = Window::new("Other editor", &[(Role::Document, "Notes")], &rig.log);
+        other.handle = Some(22);
+        other.pixels = Some(Canvas::blank(640, 480).frame);
+        rig.desk.windows[1] = other;
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Find the square"}"#,
+                r#"{"act":1,"step":1,"do":"inspect"}"#,
+            ],
+            &[
+                r#"{"step":2,"goal":"Square is blue"}"#,
+                r#"{"act":2,"step":2,"do":"click","at":[90,90],"what":"square"}"#,
+            ],
+            &[
+                r#"{"step":3,"goal":"Other editor in front"}"#,
+                r#"{"act":3,"step":3,"do":"switch","window":"Other editor"}"#,
+            ],
+            &[r#"{"done":"Painted the square blue and switched."}"#],
+        ])
+        .seeing();
+        let ended = rig.run(
+            &mut task("paint the square blue, then switch to Other editor"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        assert!(pointed(&rig));
+        assert!(model.prompts[3].user.contains("Window: Other editor"));
+        assert!(model.prompts[3].image.is_some());
+        assert_eq!(
+            ended.result.message,
+            "Not confirmed: the model saw no screenshot after the click in step 2. The model says: Painted the square blue and switched."
+        );
     }
 
     #[test]
@@ -10302,10 +10480,10 @@ mod tray {
         desktop: &mut NativeDesktop,
         app: &str,
         opening: &Opening,
-    ) -> Result<(Option<WindowInfo>, bool), String> {
+    ) -> Result<(Option<WindowInfo>, bool), Unopened> {
         let spec = match opening {
             Opening::Switch(window) => {
-                let front = bring_forward(desktop, window)?;
+                let front = bring_forward(desktop, window).map_err(Unopened::Refused)?;
                 return Ok((Some(window.clone()), front));
             }
             Opening::Launch { app, .. } => app.clone(),
@@ -10316,16 +10494,18 @@ mod tray {
                 app: spec,
                 timeout: OPEN_TIMEOUT,
             })
-            .map_err(|error| format!("could not open {app}: {error}"))?;
+            .map_err(|error| Unopened::Refused(format!("could not open {app}: {error}")))?;
         let DesktopReport::Opened(report) = report else {
-            return Err(format!("could not open {app}"));
+            return Err(Unopened::Refused(format!("could not open {app}")));
         };
         match report.window {
             Some((window, _)) => Ok((Some(window), true)),
             // A link or mail draft opened in an app that was already running shows no
             // new window to find; that is not a failure.
             None if shell => Ok((None, false)),
-            None => Err(format!("{app} started, but its window was not found")),
+            None => Err(Unopened::NoWindow(format!(
+                "{app} started, but its window was not found"
+            ))),
         }
     }
 
@@ -10350,7 +10530,7 @@ mod tray {
             name: &str,
             opening: &Opening,
         ) -> Result<(Option<WindowInfo>, bool), String> {
-            carry_out(&mut self.0, name, opening)
+            carry_out(&mut self.0, name, opening).map_err(Unopened::message)
         }
     }
 
@@ -10393,7 +10573,7 @@ mod tray {
             &mut self,
             app: &str,
             opening: &Opening,
-        ) -> Result<(bool, Option<WindowView>), String> {
+        ) -> Result<(bool, Option<WindowView>), Unopened> {
             let (window, seen) = carry_out(&mut self.desktop, app, opening)?;
             let Some(window) = window else {
                 return Ok((seen, None));
@@ -10403,7 +10583,7 @@ mod tray {
                 class: window.class.clone(),
                 process: window.process.clone(),
             };
-            self.attach(window)?;
+            self.attach(window).map_err(Unopened::NoWindow)?;
             Ok((seen, Some(view)))
         }
 

@@ -1,4 +1,5 @@
 use super::{
+    super::vision::Area,
     action::{Action, ControlId, Point},
     safety::ApprovalRequest,
 };
@@ -197,6 +198,12 @@ pub trait Observer {
     /// such as for a window whose controls UI Automation cannot read. Asked only for a
     /// model that sees images, once per turn, right after that turn's snapshot.
     fn look(&mut self) -> Option<Image> {
+        None
+    }
+
+    /// What the screenshot the latest [`Observer::look`] returned shows: the window it
+    /// is of and the part of its client area, in client-area pixels, when known.
+    fn shown(&mut self) -> Option<(Option<u64>, Area)> {
         None
     }
 
