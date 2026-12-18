@@ -958,6 +958,46 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_before_the_delete_question_does_not_skip_its_box() {
+        use crate::{
+            activity_log::{ActivityLog, Answer},
+            safety_controls::{CONFIRM_TIMEOUT, TaskControls, ask_timed},
+        };
+        let heard = Recorded::default();
+        let voice = ReplyVoice::new(true, heard.clone());
+        let controls = TaskControls::new(ActivityLog::new(None));
+        // An earlier Stop, such as Esc twice on a running command.
+        controls.note_asking_stop();
+        // The tray opens the delete question: its check forgets that Stop.
+        let stop = controls.fresh_any_stop_check();
+        voice.reply(DELETE_SAVED);
+        let shown = std::cell::Cell::new(false);
+        let answer = ask_timed(
+            &stop,
+            CONFIRM_TIMEOUT,
+            || {
+                shown.set(true);
+                (false, Duration::from_millis(300))
+            },
+            || {},
+        );
+        voice.stop();
+        assert!(shown.get(), "the box opens despite the earlier Stop");
+        assert_eq!(answer, Answer::Declined, "and is not a Stop of its own");
+        let heard = heard.take();
+        assert_eq!(
+            heard.get(..2),
+            Some(["stop".to_owned(), format!("say {DELETE_SAVED}")].as_slice()),
+            "the question is spoken"
+        );
+        assert_eq!(
+            heard.last().map(String::as_str),
+            Some("stop"),
+            "and stopped once the box closes"
+        );
+    }
+
+    #[test]
     fn switching_speech_off_releases_the_esc_watch() {
         let heard = Recorded::default();
         let voice = ReplyVoice::new(true, heard.clone());

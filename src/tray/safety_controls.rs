@@ -113,9 +113,11 @@ impl TaskControls {
         self.asking_stop.store(true, Ordering::SeqCst);
     }
 
-    /// The box is closed: a later one starts unstopped.
-    pub fn clear_asking_stop(&self) {
+    /// The check for a box with no request of its own, just as it opens: a Stop
+    /// taken before it is forgotten, so only one while it is open counts.
+    pub fn fresh_any_stop_check(&self) -> StopCheck {
         self.asking_stop.store(false, Ordering::SeqCst);
+        self.any_stop_check()
     }
 
     /// Stop the request the window thread last started, from wherever the stop arrives,

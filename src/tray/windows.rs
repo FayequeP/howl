@@ -1337,7 +1337,7 @@ impl App {
                     return;
                 }
                 self.watch_speech();
-                let stop = self.controls.any_stop_check();
+                let stop = self.controls.fresh_any_stop_check();
                 let speech = &self.speech;
                 let reply = saved::delete_asking(
                     Some(self.command),
@@ -1345,7 +1345,6 @@ impl App {
                     &|text| speech.reply(text),
                     &stop,
                 );
-                self.controls.clear_asking_stop();
                 self.hush();
                 if !self.begin_saved_task(None) {
                     unsafe { set_text(self.result, &reply.message) };
