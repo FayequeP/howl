@@ -140,7 +140,15 @@ but a container, such as a canvas, the retry must also be within 4 pixels of the
 point and have changed the held point's own pixel, compared from right before its
 press, with the pointer resting on it, to the capture that showed its change settled. A hover, a scroll, a key press, a click on another
 element or on a painted neighbour, or a point whose element Howl could not identify
-never makes it good.
+never makes it good. Whatever the action, a task whose last action Howl sent showed
+no change, or failed once sent (such as a key chord Windows took only part of, or a
+drag that moved nothing), ends as "Not confirmed", even if the model cancelled its
+step before saying done; an action the user skipped in Preview, or that Howl refused
+before sending, was not sent. So does a task whose latest point action no screenshot
+shown to the model has shown since. A screenshot shows it when it is of the whole
+window, or a box inspected on a whole-window screenshot of the same size as the one
+the point was chosen on, holding every point of the action: to see the result of a
+point action, inspect.
 
 Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
 `space`, `backspace`, `delete`, `insert`, `home`, `end`, `pageup`,
@@ -313,6 +321,37 @@ A refused `done` is not an invalid reply. The model is told:
 ```text
 Not done yet: step 3 "Email is priya@example.com" has no actions; step 4 "Phone is 98450 12345" is held. Finish or cancel these steps, then say done.
 ```
+
+A `done` in the same reply as an action that played and can change the screen
+(anything but `type`), even with typing after it, waits for one look: the reply's
+actions play, and the next turn shows the screen they led to with:
+
+```text
+Not done yet: you said done before seeing the screen act 4 led to. If this screen shows every step's goal, say done alone; if not, go on.
+```
+
+After a point action the message adds `Act 4 changed pixels: inspect to see them
+first.`
+
+The grammar ends a reply at such an action, so a model that follows it gets this
+turn only when an action held from an earlier reply, such as a click behind a step
+that was not confirmed, plays in a reply that also says `done`: after typing, or
+after a `cancel` that releases it.
+
+While a reply plays, each action plays only if the window and its set of controls
+are still those right before the previous action of the reply played; only the
+action right after its own screen-changing action, which opens the screen it was
+planned for, skips this check. A control that only renamed itself, such as a clock,
+is no change. The same check runs again on the screen read after the user approves
+an action. When the screen changed by itself, such as a dialog that popped up or a
+page that moved on, Howl:
+
+- holds that action's step as failed with `the screen changed by itself before act
+  4 played; plan again from this screen`, without sending it;
+- drops every queued action, all planned for a screen that is gone, and leaves the
+  steps behind it in the plan with no actions, so `done` is refused until the model
+  plans them again or cancels them;
+- stops reading the reply, and shows the new screen next turn.
 
 ## What the model sees each turn
 

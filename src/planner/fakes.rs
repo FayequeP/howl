@@ -2,7 +2,7 @@
 //! [`Trace`] so a test can check the order in which things happened.
 
 use super::{
-    action::{Action, ControlId, Op},
+    action::{ActId, Action, ControlId, Op},
     boundary::{
         Approval, Approver, Clock, Control, Evidence, Execution, Executor, Image, Inbox, Model,
         ModelError, Observer, Prompt, Snapshot,
@@ -195,6 +195,9 @@ struct Screen {
     reveals: Vec<(ControlId, Vec<Control>)>,
     /// The program the window belongs to, if the observer says.
     program: Option<String>,
+    /// Once this act has played, the window becomes this one with these controls, as
+    /// when a dialog pops up or the page moves on by itself.
+    pops_up: Option<(ActId, String, Vec<Control>)>,
 }
 
 /// A small simulated window. One clone is the executor and another the
@@ -224,6 +227,7 @@ impl FakeScreen {
                 still: false,
                 reveals: Vec::new(),
                 program: None,
+                pops_up: None,
             })),
             trace: trace.clone(),
             clock: None,
@@ -265,6 +269,14 @@ impl FakeScreen {
         self
     }
 
+    /// Once act `after` has played, the screen becomes `window` showing only
+    /// `controls` (id, role, name), whatever that act did: a dialog popped up, or the
+    /// window went to another page, by itself.
+    pub fn pops_up(self, after: ActId, window: &str, controls: &[(ControlId, &str, &str)]) -> Self {
+        self.screen.borrow_mut().pops_up = Some((after, window.into(), rows(controls)));
+        self
+    }
+
     /// The observer never reports which control has the focus.
     pub fn hide_focus(self) -> Self {
         self.screen.borrow_mut().reports_focus = false;
@@ -295,7 +307,25 @@ impl FakeScreen {
 }
 
 impl Executor for FakeScreen {
-    fn execute(&mut self, action: &Action, _table: &Snapshot) -> Execution {
+    fn execute(&mut self, action: &Action, table: &Snapshot) -> Execution {
+        let execution = self.perform(action, table);
+        let mut screen = self.screen.borrow_mut();
+        if screen
+            .pops_up
+            .as_ref()
+            .is_some_and(|(after, ..)| *after == action.id)
+        {
+            let (_, window, controls) = screen.pops_up.take().expect("checked above");
+            screen.window = window;
+            screen.controls = controls;
+            screen.version += 1;
+        }
+        execution
+    }
+}
+
+impl FakeScreen {
+    fn perform(&mut self, action: &Action, _table: &Snapshot) -> Execution {
         note(
             &self.trace,
             format!("exec act {}: {}", action.id, action.op.signature()),
