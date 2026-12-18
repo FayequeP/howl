@@ -109,9 +109,14 @@ pub enum Target<'a> {
     Invalid,
 }
 
+/// `text` without the spaces and quotes around it, as [`target`] reads it.
+fn operand(text: &str) -> &str {
+    text.trim().trim_matches('"').trim()
+}
+
 /// Tell what `text` names. Surrounding quotes are dropped.
 pub fn target(text: &str) -> Target<'_> {
-    let text = text.trim().trim_matches('"').trim();
+    let text = operand(text);
     if text.is_empty() || text.len() > MAX_TARGET || text.chars().any(char::is_control) {
         return Target::Invalid;
     }
@@ -217,6 +222,22 @@ pub fn is_shown(name: &str, shown: &str) -> bool {
         && [flat(shown), listed(shown)]
             .iter()
             .any(|form| key(form) == name || key(form.trim_end_matches('…')) == name)
+}
+
+/// Whether `name` repeats `caption`, a window title or selector the planner was shown:
+/// [`is_shown`], or the start of it, with or without a leading "the". Each of `name` and
+/// `caption` is compared as written and as [`target`] reads it.
+pub fn quotes_caption(name: &str, caption: &str) -> bool {
+    let quotes = |name: &str, caption: &str| {
+        let name = key(&flat(name));
+        let name = name.trim_end_matches('…').trim_end();
+        is_shown(name, caption) || (!name.is_empty() && key(&flat(caption)).starts_with(name))
+    };
+    [name, operand(name)].into_iter().any(|name| {
+        [caption, operand(caption)].into_iter().any(|caption| {
+            quotes(name, caption) || without_the(name).is_some_and(|rest| quotes(rest, caption))
+        })
+    })
 }
 
 /// Open windows, front first, as a list for the planner names them: each by a selector

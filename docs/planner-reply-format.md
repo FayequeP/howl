@@ -101,7 +101,7 @@ not confirmed; one Howl cannot capture for fails instead. The screenshot shows t
 window's client area alone, at most 1280 pixels on its long side, and is never
 taken while a password field has, or may have, the keyboard focus, or for a
 window that asks not to be captured. Each screenshot sent is listed in the
-activity log by window and size; no pixels are written. Whether a model sees
+activity log as "a window" and its size; no title or pixels are written. Whether a model sees
 is decided per model: only known image-reading Claude and OpenAI families do.
 
 A point action plays only into the screenshot it was written for, before the

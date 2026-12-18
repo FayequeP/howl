@@ -1249,10 +1249,10 @@ mod tests {
             poll: POLL,
             preview: None,
         };
-        presenter.step_done_naming("Click control (other) in \"Order\"", &report, "control");
+        presenter.step_done_naming("Click control (other) in a window", &report, "control");
         let log = std::fs::read_to_string(&path).unwrap();
         assert!(
-            log.contains("instruction: Click control (other) in \"Order\" | control: control | action: click | result: done"),
+            log.contains("instruction: Click control (other) in a window | control: control | action: click | result: done"),
             "{log}"
         );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());

@@ -589,6 +589,9 @@ struct State<'d, 'p> {
     opens_window: Option<(String, Option<String>)>,
     /// The window titles the model was last shown, which an open may name.
     shown_windows: Vec<String>,
+    /// Every window title the task listed or read, in this run and the task's earlier
+    /// ones, which the activity log never names an open by.
+    seen_windows: Vec<String>,
     seeing: Seeing,
 }
 
@@ -632,12 +635,29 @@ impl State<'_, '_> {
         self.element_of(op.control()?)
     }
 
+    /// Whether `app` repeats, or starts, a window title the task listed or read.
+    fn quotes_a_window(&self, app: &str) -> bool {
+        self.seen_windows
+            .iter()
+            .any(|caption| open::quotes_caption(app, caption))
+    }
+
+    fn saw_windows<'a>(&mut self, titles: impl IntoIterator<Item = &'a String>) {
+        for title in titles {
+            if !self.seen_windows.contains(title) {
+                self.seen_windows.push(title.clone());
+            }
+        }
+    }
+
     /// The activity log's instruction, control and action for `op`. The instruction is
     /// worded as [`safety::describe`] words it on the latest table, with each part that
     /// is not Howl's own wording written for the log in its own place: text to type and
-    /// a character key hidden, a control named as [`log_target`] names it, and an
-    /// option, app or window title without the text the task typed, this step's
-    /// included. Nothing else is searched.
+    /// a character key hidden, a control named as [`log_target`] names it, an option or
+    /// app without the text the task typed, this step's included, and the window as
+    /// "a window", never by its title. An open or switch to a window, or an open that
+    /// repeats a title the model was shown, names the window by its program or as
+    /// "a window". Nothing else is searched.
     fn log_words(&self, op: &Op) -> (String, String, String) {
         let mut typed = self.typed.clone();
         typed.note(loop_operation(op).as_ref());
@@ -647,7 +667,8 @@ impl State<'_, '_> {
                 .opens_window
                 .as_ref()
                 .filter(|(opened, _)| opened == app)
-                .map(|(_, program)| ("Open", program.as_deref())),
+                .map(|(_, program)| ("Open", program.as_deref()))
+                .or_else(|| self.quotes_a_window(app).then_some(("Open", None))),
             _ => None,
         };
         if let Some((verb, program)) = to_window {
@@ -680,10 +701,9 @@ impl State<'_, '_> {
                 {
                     op.control().map_or_else(|| "control".to_owned(), target)
                 }
+                Slot::Window(_) => activity_log::window_label(None, &typed),
                 Slot::App(text) => safety::quote(&typed.hide(&open::for_log(text)), 60),
-                Slot::Option(text) | Slot::Window(text) | Slot::Label(text) => {
-                    safety::quote(&typed.hide(text), 60)
-                }
+                Slot::Option(text) | Slot::Label(text) => safety::quote(&typed.hide(text), 60),
             }),
         };
         let action = match (op, loop_operation(op)) {
@@ -790,6 +810,7 @@ impl State<'_, '_> {
         let snapshot = scope.snapshot();
         let window = scope.title().unwrap_or_default();
         let window_id = scope.window_id();
+        self.saw_windows([&window]);
         let desk = &mut *self.desk;
         let rows = self
             .ids
@@ -1648,8 +1669,10 @@ impl Observer for Bridge<'_, '_, '_> {
 
     fn windows(&mut self) -> Vec<String> {
         let mut state = self.0.borrow_mut();
-        state.shown_windows = state.desk.windows();
-        state.shown_windows.clone()
+        let windows = state.desk.windows();
+        state.saw_windows(&windows);
+        state.shown_windows = windows.clone();
+        windows
     }
 
     fn evidence(&mut self, _action: &Action, _before: &Table) -> Evidence {
@@ -1731,8 +1754,8 @@ impl Model for Gate<'_, '_, '_, '_> {
         self.model.sees_images()
     }
 
-    /// Each screenshot that leaves is listed in the activity log by its window and size,
-    /// never its pixels, and becomes the one point actions refer to.
+    /// Each screenshot that leaves is listed in the activity log by its size, never its
+    /// window's title or its pixels, and becomes the one point actions refer to.
     fn reply<'a>(
         &'a mut self,
         prompt: &Prompt,
@@ -1754,12 +1777,7 @@ impl Model for Gate<'_, '_, '_, '_> {
             let taken = state.seeing.taken.take();
             state.seeing.sent = size.and(taken);
             if let Some((width, height)) = size {
-                let window = state
-                    .last
-                    .as_ref()
-                    .map(|read| read.table.window.clone())
-                    .unwrap_or_default();
-                let window = safety::quote(&state.typed.hide(&window), 60);
+                let window = activity_log::window_label(None, &state.typed);
                 (state.people.log)(Entry::screenshot(window, width, height));
             }
             true
@@ -1810,6 +1828,8 @@ pub struct PlanTask {
     typed: Typed,
     /// See [`State::pointed`].
     pointed: Vec<(Option<u64>, Point)>,
+    /// Every window title the task listed or read, kept in memory across its questions.
+    seen_windows: Vec<String>,
     /// For a task that finishes a saved task's replay: why the replay stopped, said
     /// first when the task itself runs nothing.
     replayed: Option<String>,
@@ -1834,6 +1854,7 @@ pub fn task(instruction: &str) -> PlanTask {
         ids: Ids::default(),
         typed: Typed::default(),
         pointed: Vec::new(),
+        seen_windows: Vec::new(),
         replayed: None,
     }
 }
@@ -1842,7 +1863,8 @@ pub fn task(instruction: &str) -> PlanTask {
 /// find: `rest` is what the replay left (see `session::ReplayReply::rest`), `typed` the
 /// text the replay typed, and `replayed` why it stopped. It is a fresh task, so no
 /// approval given during the replay carries over, and every action asks at least as the
-/// saved steps left would. The saved steps are Howl's words, never the user's.
+/// saved steps left would. The saved steps are Howl's words, never the user's, and the
+/// window titles they name count as seen, so the activity log never names an open by one.
 pub fn finish_replay(rest: &Rest, typed: Typed, replayed: &str) -> PlanTask {
     PlanTask {
         task: Task::resume(
@@ -1853,6 +1875,7 @@ pub fn finish_replay(rest: &Rest, typed: Typed, replayed: &str) -> PlanTask {
         ids: Ids::default(),
         typed,
         pointed: Vec::new(),
+        seen_windows: rest.windows.clone(),
         replayed: Some(replayed.to_owned()),
     }
 }
@@ -2316,6 +2339,7 @@ pub fn run(
         switched: None,
         opens_window: None,
         shown_windows: Vec::new(),
+        seen_windows: std::mem::take(&mut planned.seen_windows),
     });
     let task = &mut planned.task;
     let outcome = task.run(&mut Boundaries {
@@ -2336,6 +2360,7 @@ pub fn run(
     let words = state.words;
     planned.typed = state.typed;
     planned.pointed = state.pointed;
+    planned.seen_windows = state.seen_windows;
     let typed = &planned.typed;
     let target_of = |op: &Op| {
         let read = last.as_ref()?;
@@ -2982,6 +3007,8 @@ mod tests {
     /// each control also has an identity that stays with it.
     struct Window {
         title: String,
+        /// The title every read after the first shows, as when a dialog closes.
+        title_after_first_read: Option<String>,
         /// Identity, role and name of each control, in tree order.
         controls: Vec<(i32, Role, String)>,
         version: u64,
@@ -3016,6 +3043,7 @@ mod tests {
             let base = title.len() as i32 * 100;
             Self {
                 title: title.into(),
+                title_after_first_read: None,
                 controls: controls
                     .iter()
                     .enumerate()
@@ -3048,6 +3076,11 @@ mod tests {
     impl UiReader for Window {
         fn snapshot(&mut self) -> Snapshot {
             self.version += 1;
+            if self.version > 1
+                && let Some(title) = self.title_after_first_read.take()
+            {
+                self.title = title;
+            }
             if !self.cold.is_empty() {
                 return Snapshot {
                     version: self.version,
@@ -3262,6 +3295,9 @@ mod tests {
         closed: Rc<RefCell<Vec<String>>>,
         /// Looking up what an open comes to fails.
         lookup_fails: bool,
+        /// When set, the open windows: opens resolve and the list names them as
+        /// [`open::running`] and [`open::selectors`] do.
+        selector_windows: Vec<WindowInfo>,
     }
 
     /// A custom-drawn window: its pixels, what UI Automation finds at any point of it,
@@ -3325,6 +3361,11 @@ mod tests {
         }
 
         fn opening(&mut self, app: &str) -> Result<Opening, String> {
+            if !self.selector_windows.is_empty() {
+                return open::running(app, &self.selector_windows)
+                    .map(Opening::Switch)
+                    .map_err(|error| open::refusal(app, &error));
+            }
             if self.lookup_fails || self.closed.borrow().iter().any(|closed| closed == app) {
                 return Err(format!("No open window is \"{app}\"."));
             }
@@ -3395,6 +3436,9 @@ mod tests {
         }
 
         fn windows(&mut self) -> Vec<String> {
+            if !self.selector_windows.is_empty() {
+                return open::selectors(&self.selector_windows);
+            }
             if self.nothing_in_front {
                 return Vec::new();
             }
@@ -3590,6 +3634,7 @@ mod tests {
                 starts: Vec::new(),
                 closed: Rc::default(),
                 lookup_fails: false,
+                selector_windows: Vec::new(),
             };
             Self {
                 log,
@@ -3795,7 +3840,11 @@ mod tests {
             2,
             "one per request that carried one: {lines:#?}"
         );
-        assert!(sent[0].contains("instruction: window \"Untitled - Sketch\""));
+        assert!(sent[0].contains("instruction: a window"), "{}", sent[0]);
+        assert!(
+            lines.iter().all(|line| !line.contains("Untitled - Sketch")),
+            "{lines:#?}"
+        );
         assert!(sent[0].contains("result: 1280x720 pixels of this window only"));
         assert!(
             lines
@@ -7223,6 +7272,7 @@ mod tests {
             &howlpc::skills::session::Rest {
                 instruction: instruction.into(),
                 floor,
+                windows: Vec::new(),
             },
             Typed::default(),
             REPLAYED,
@@ -7318,6 +7368,7 @@ mod tests {
             &howlpc::skills::session::Rest {
                 instruction: HANDED.into(),
                 floor: ProductImpact::Routine,
+                windows: Vec::new(),
             },
             replayed,
             REPLAYED,
@@ -7511,7 +7562,7 @@ mod tests {
         assert_eq!(
             fields(&lines[0]),
             [
-                "instruction: Click edit box (edit) in \"Contact us - Example Shop\"",
+                "instruction: Click edit box (edit) in a window",
                 "control: edit box",
                 "action: click",
                 "result: done",
@@ -7521,7 +7572,7 @@ mod tests {
         assert_eq!(
             fields(&lines[1]),
             [
-                "instruction: Type \"[typed text hidden]\" into edit box (edit) in \"Contact us - Example Shop\"",
+                "instruction: Type \"[typed text hidden]\" into edit box (edit) in a window",
                 "control: edit box",
                 "action: type 21 characters (text not logged)",
                 "result: done",
@@ -7553,7 +7604,7 @@ mod tests {
         for line in &lines {
             assert_eq!(
                 fields(line)[0],
-                "instruction: Type \"[typed text hidden]\" into edit box (edit) in \"Contact us - Example Shop\"",
+                "instruction: Type \"[typed text hidden]\" into edit box (edit) in a window",
                 "{line}"
             );
         }
@@ -7628,6 +7679,414 @@ mod tests {
         for line in lines {
             assert!(!line.contains(value), "{value} leaked into {line}");
         }
+    }
+
+    /// A click and a write log the window neutrally: its caption can hold a private
+    /// document name or mailto data that the activity log never keeps.
+    #[test]
+    fn a_click_and_a_write_never_log_the_window_caption() {
+        let lines = logged_run(
+            "PrivateDraft - mailto:fake@example.invalid",
+            &[(Role::Button, "Search"), (Role::Edit, "Query")],
+            &[
+                r#"{"act":STEP,"step":STEP,"do":"click","control":1}"#,
+                r#"{"act":STEP,"step":STEP,"do":"type","name":"Query","text":"Lima"}"#,
+            ],
+            "Search for Lima",
+        );
+        assert_eq!(lines.len(), 2, "{lines:#?}");
+        for value in ["PrivateDraft", "mailto:", "fake@example.invalid", "Lima"] {
+            assert_hidden(&lines, value);
+        }
+    }
+
+    fn notepad_window(handle: usize, title: &str) -> WindowInfo {
+        WindowInfo {
+            window: howlpc::actions::desktop::WindowRef {
+                handle,
+                process_id: handle as u32,
+                thread_id: 1,
+            },
+            title: title.to_owned(),
+            class: "Notepad".into(),
+            process: "notepad.exe".into(),
+            owner: None,
+        }
+    }
+
+    /// An open that names a caption two windows share resolves to neither, and is still
+    /// logged as a window, never by the caption.
+    #[test]
+    fn an_open_naming_a_caption_two_windows_share_never_logs_it() {
+        let mut rig = Rig::new();
+        let title = "PrivateDraft - Notepad";
+        rig.desk.windows[0].title = title.into();
+        rig.desk.windows[1].title = title.into();
+        rig.desk.selector_windows = vec![notepad_window(1, title), notepad_window(2, title)];
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"Open the draft"}"#,
+            r#"{"act":1,"step":1,"do":"open","app":"PrivateDraft - Notepad"}"#,
+        ]]);
+        rig.run(&mut task("Open my draft"), &mut model, false, usize::MAX);
+        assert!(model.prompts[0].user.contains(
+            "Window: PrivateDraft - Notepad\nOpen windows: \"PrivateDraft - Notepad #1\", \"PrivateDraft - Notepad #2\""
+        ));
+        let lines = rig.log_lines();
+        assert_hidden(&lines, "PrivateDraft");
+        assert!(
+            lines.iter().all(|line| line.contains("Open a window")),
+            "{lines:#?}"
+        );
+    }
+
+    /// An open that copies the cut caption of the prompt's Window line, longer than the
+    /// list's, matches no window and is still logged as a window.
+    #[test]
+    fn an_open_copying_the_prompts_cut_caption_never_logs_it() {
+        let mut rig = Rig::new();
+        let title = format!("PrivateDraft{} - Notepad", "xyz".repeat(35));
+        let shown = format!("{}…", &title[..100]);
+        rig.desk.selector_windows = vec![notepad_window(1, &title)];
+        rig.desk.windows[0].title = title.clone();
+        let app = format!(r#"{{"act":1,"step":1,"do":"open","app":"{shown}"}}"#);
+        let mut model = model(&[&[r#"{"step":1,"goal":"Open the draft"}"#, &app]]);
+        rig.run(&mut task("Open my draft"), &mut model, false, usize::MAX);
+        assert!(
+            model.prompts[0]
+                .user
+                .contains(&format!("Window: {shown}\n"))
+        );
+        assert_eq!(rig.questions.len(), 1);
+        let lines = rig.log_lines();
+        assert_hidden(&lines, "PrivateDraft");
+        assert!(
+            lines.iter().all(|line| line.contains("Open a window")),
+            "{lines:#?}"
+        );
+    }
+
+    /// An open that names a listed window as "the <caption>" is logged as a window even
+    /// when that window has closed before the open plays.
+    #[test]
+    fn an_open_naming_the_caption_of_a_closed_window_never_logs_it() {
+        let mut rig = Rig::new();
+        rig.desk.windows[1].title = "SyntheticPersonnelRoster - Notepad".into();
+        rig.desk.lookup_fails = true;
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"The window is in front"}"#,
+            r#"{"act":1,"step":1,"do":"open","app":"the SyntheticPersonnelRoster - Notepad"}"#,
+        ]]);
+        rig.run(
+            &mut task("Open the Notepad window"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        assert!(
+            model.prompts[0]
+                .user
+                .contains("SyntheticPersonnelRoster - Notepad")
+        );
+        let lines = rig.log_lines();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("result: could not act")),
+            "{lines:#?}"
+        );
+        assert_hidden(&lines, "SyntheticPersonnelRoster");
+    }
+
+    /// An open that names a closed window's caption quoted, as the window list prints
+    /// it, or with spaces around it, is logged as a window, never by the caption.
+    #[test]
+    fn an_open_naming_a_quoted_or_padded_caption_never_logs_it() {
+        for app in [
+            "\"SyntheticPersonnelRoster - Notepad\"",
+            " the SyntheticPersonnelRoster - Notepad ",
+        ] {
+            let mut rig = Rig::new();
+            rig.desk.windows[1].title = "SyntheticPersonnelRoster - Notepad".into();
+            rig.desk.lookup_fails = true;
+            let act = format!(
+                r#"{{"act":1,"step":1,"do":"open","app":{}}}"#,
+                serde_json::to_string(app).unwrap()
+            );
+            let mut model = model(&[&[r#"{"step":1,"goal":"The roster is in front"}"#, &act]]);
+            rig.run(&mut task("Open my notes"), &mut model, true, usize::MAX);
+            let lines = rig.log_lines();
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("result: could not act")),
+                "{app:?}: {lines:#?}"
+            );
+            assert_hidden(&lines, "SyntheticPersonnelRoster");
+        }
+    }
+
+    /// An open after the user answers the model's question, of a window the model saw
+    /// before asking and that closed meanwhile, is logged as a window, never by its title.
+    #[test]
+    fn an_open_after_a_question_naming_a_window_seen_before_it_never_logs_it() {
+        let title = "PrivateRoster - Notepad";
+        let mut rig = Rig::new();
+        rig.desk.windows[1].title = title.into();
+        let mut planned = task("Bring the roster into view");
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"The roster is in front"}"#,
+                r#"{"ask":"Do you mean the listed roster?"}"#,
+            ],
+            &[
+                r#"{"act":1,"step":1,"do":"open","app":"PrivateRoster - Notepad","confirm":"Open the roster?"}"#,
+            ],
+        ]);
+        assert!(rig.run(&mut planned, &mut model, true, usize::MAX).asked);
+        assert!(model.prompts[0].user.contains(&format!("\"{title}\"")));
+        let mut asked = Asked::default();
+        let now = Instant::now();
+        asked.keep(1, planned, now);
+        rig.desk.closed.borrow_mut().push(title.into());
+        let mut planned = asked.take(1, true, now).expect("same task continues");
+        planned.instruct("Yes, that one");
+        rig.run(&mut planned, &mut model, true, usize::MAX);
+        assert!(
+            !model.prompts[1]
+                .user
+                .lines()
+                .any(|line| line.starts_with("Open windows:") && line.contains(title))
+        );
+        let lines = rig.log_lines();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("result: could not act")),
+            "{lines:#?}"
+        );
+        assert_hidden(&lines, "PrivateRoster");
+    }
+
+    /// A declined open that copies a title starting with a quote, from a dialog that
+    /// closed after the prompt, is logged as a window, never by the title.
+    #[test]
+    fn a_declined_open_copying_a_title_that_starts_with_a_quote_never_logs_it() {
+        let mut rig = Rig::new();
+        let title = "\"PrivateDraft\" - Properties";
+        rig.desk.windows[0].title = title.into();
+        rig.desk.windows[0].title_after_first_read = Some("Untitled - Notepad".into());
+        rig.desk.selector_windows = vec![notepad_window(2, "Untitled - Notepad")];
+        let act = format!(
+            r#"{{"act":1,"step":1,"do":"open","app":{}}}"#,
+            serde_json::to_string(title).unwrap()
+        );
+        let mut model = model(&[&[r#"{"step":1,"goal":"The properties are open"}"#, &act]]);
+        rig.run(
+            &mut task("Open the properties"),
+            &mut model,
+            false,
+            usize::MAX,
+        );
+        assert!(
+            model.prompts[0]
+                .user
+                .contains(&format!("Window: {title}\n"))
+        );
+        let lines = rig.log_lines();
+        assert_hidden(&lines, "PrivateDraft");
+    }
+
+    /// A saved task recorded with a switch to a window by its title, saved, reloaded and
+    /// replayed until it hands over to the planner: the planner is told that title, and
+    /// a declined open of it is logged as a window, never by the title.
+    #[test]
+    fn a_saved_switchs_window_title_is_not_logged_when_the_planner_finishes_the_replay() {
+        use howlpc::actions::desktop::{DesktopAction, DesktopReport};
+        use howlpc::skills::{
+            FileSkills, TaskStore,
+            record::{Executed, JournalEntry, Outcome, record_task},
+            replay::Confirmation,
+            session::{ReplayDesktop, ReplayUi, replay},
+            task::WindowView,
+        };
+
+        struct ReplayDesk(Log);
+        impl ReplayDesktop for ReplayDesk {
+            fn windows(&mut self) -> Vec<WindowInfo> {
+                vec![notepad_window(1, "Untitled - Notepad")]
+            }
+            fn execute(&mut self, _: &DesktopAction) -> Result<DesktopReport, DesktopError> {
+                panic!("the replay stops before its window step")
+            }
+            fn attach(&mut self, _: &WindowInfo) -> Option<Box<dyn Scope>> {
+                Some(Box::new(Window::new(
+                    "Untitled - Notepad",
+                    &[(Role::Button, "Continue"), (Role::Button, "Continue")],
+                    &self.0,
+                )))
+            }
+        }
+        struct Watching;
+        impl ReplayUi for Watching {
+            fn stopped(&self) -> bool {
+                false
+            }
+            fn progress(&mut self, _: &str) {}
+            fn outline(&mut self, _: &Planned<'_>) -> Proceed {
+                Proceed::Act
+            }
+            fn announce_action(&mut self, _: &str) -> Proceed {
+                Proceed::Act
+            }
+            fn show_step(&mut self, _: &str, _: Option<howlpc::uia::contract::Bounds>) -> bool {
+                true
+            }
+            fn ask(&mut self, _: &Confirmation) -> bool {
+                false
+            }
+        }
+
+        let title = "PrivateRoster - Notes";
+        let mut rig = Rig::new();
+        let editor = WindowView {
+            title: "Untitled - Notepad".into(),
+            process: "notepad.exe".into(),
+            class: "Notepad".into(),
+        };
+        let before = Window::new(
+            "Untitled - Notepad",
+            &[(Role::Button, "Continue")],
+            &rig.log,
+        )
+        .snapshot();
+        let entry = |step| JournalEntry {
+            window: editor.clone(),
+            step,
+            outcome: Outcome::Verified,
+            impact: ProductImpact::Routine,
+        };
+        let journal = vec![
+            entry(Executed::Control {
+                action: howlpc::actions::contract::Action {
+                    target: before.elements[0].reference,
+                    operation: Operation::Invoke,
+                },
+                before: before.clone(),
+                after: before,
+            }),
+            entry(Executed::SwitchTo(WindowView {
+                title: title.into(),
+                process: String::new(),
+                class: "Notes".into(),
+            })),
+        ];
+        let recorded = record_task("roster", &journal, &[]).unwrap().task;
+        let dir = std::env::temp_dir().join(format!("howl-planner-switch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("skills.txt");
+        FileSkills::open(&path)
+            .unwrap()
+            .save_task(recorded)
+            .unwrap();
+        let saved = FileSkills::open(&path)
+            .unwrap()
+            .task("roster")
+            .unwrap()
+            .clone();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let replayed = replay(
+            &saved,
+            &mut ReplayDesk(rig.log.clone()),
+            &mut Watching,
+            &FixedPolicy,
+            Duration::from_millis(50),
+        );
+        let rest = replayed
+            .rest
+            .expect("two Continue buttons hand over to the planner");
+        rig.desk.lookup_fails = true;
+        let mut planned = finish_replay(&rest, Typed::default(), &replayed.reply.message);
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"The saved window is in front"}"#,
+            r#"{"act":1,"step":1,"do":"open","app":"PrivateRoster - Notes","confirm":"Open it?"}"#,
+        ]]);
+        rig.run(&mut planned, &mut model, false, usize::MAX);
+        assert!(
+            model.prompts[0]
+                .user
+                .contains(&format!("switch to \"{title}\""))
+        );
+        assert!(rig.actions().is_empty());
+        let lines = rig.log_lines();
+        assert!(
+            lines.iter().any(|line| line.contains("declined by you")),
+            "{lines:#?}"
+        );
+        assert_hidden(&lines, "PrivateRoster");
+    }
+
+    /// An open of a window the model saw on an earlier turn, which closed before the
+    /// next prompt listed the windows, is logged as a window, never by its title.
+    #[test]
+    fn an_open_naming_a_window_seen_on_an_earlier_turn_never_logs_it() {
+        let title = "PrivateRoster - Notepad";
+        let mut rig = Rig::new();
+        rig.desk.windows[1].title = title.into();
+        rig.close_while_asked = Some(title);
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"The message is sent"}"#,
+                r#"{"step":2,"goal":"The roster is in front"}"#,
+                r#"{"act":1,"step":1,"do":"click","control":3,"confirm":"Check first"}"#,
+            ],
+            &[r#"{"act":2,"step":2,"do":"open","app":"PrivateRoster - Notepad"}"#],
+        ]);
+        let ended = rig.run(
+            &mut task("Send it, then open the roster"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        let lists = |user: &str| {
+            user.lines().any(|line| {
+                (line.starts_with("Window:") || line.starts_with("Open windows:"))
+                    && line.contains(title)
+            })
+        };
+        assert!(lists(&model.prompts[0].user));
+        assert!(!lists(&model.prompts.last().unwrap().user));
+        let mut lines = rig.log_lines();
+        lines.extend(ended.note);
+        assert_hidden(&lines, "PrivateRoster");
+    }
+
+    /// An open of a dialog whose title only the prompt's Window line showed, which
+    /// closed before the action's reread, is logged as a window, never by its title.
+    #[test]
+    fn an_open_naming_a_dialog_that_closed_after_the_prompt_never_logs_it() {
+        let mut rig = Rig::new();
+        let title = "PrivateDraft - Properties";
+        rig.desk.windows[0].title = title.into();
+        rig.desk.windows[0].title_after_first_read = Some("Untitled - Notepad".into());
+        rig.desk.selector_windows = vec![notepad_window(2, "Untitled - Notepad")];
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"The properties are open"}"#,
+            r#"{"act":1,"step":1,"do":"open","app":"PrivateDraft - Properties"}"#,
+        ]]);
+        rig.run(
+            &mut task("Open the properties"),
+            &mut model,
+            false,
+            usize::MAX,
+        );
+        assert!(
+            model.prompts[0].user.contains(
+                "Window: PrivateDraft - Properties\nOpen windows: \"Untitled - Notepad\"\n"
+            )
+        );
+        let lines = rig.log_lines();
+        assert_hidden(&lines, "PrivateDraft");
     }
 
     /// The title is its own slot: a control renamed for the log never stops the typed
@@ -7842,8 +8301,8 @@ mod tests {
         assert_hidden(&lines, "4417");
     }
 
-    /// Typed text the window's title or a blocked button repeats is hidden there too,
-    /// in the stop note as well as on each step's line.
+    /// Typed text a blocked button repeats is hidden there too, in the stop note as well
+    /// as on each step's line, and the window's title, which repeats it, is not logged.
     #[test]
     fn a_planner_log_line_hides_typed_text_a_title_or_blocked_button_repeats() {
         let mut rig = Rig::new();
@@ -7874,10 +8333,7 @@ mod tests {
         for line in &lines {
             assert!(!line.contains("4417"), "the typed text leaked into {line}");
         }
-        assert!(
-            lines[0].contains("in \"[typed text hidden] - Search\""),
-            "{lines:#?}"
-        );
+        assert!(lines[0].contains("in a window"), "{lines:#?}");
     }
 
     #[test]
@@ -7983,7 +8439,7 @@ mod tests {
                 "private-choice-418",
                 "choose the currently listed entry",
                 r#"{"act":1,"step":1,"do":"select","control":1,"option":"private-choice-418","confirm":"Check first"}"#,
-                "instruction: Choose control in control (other) in \"Order - Example Shop\"",
+                "instruction: Choose control in control (other) in a window",
                 "control: control",
             ),
             (
@@ -7991,7 +8447,7 @@ mod tests {
                 "12",
                 "scroll the quantity list",
                 r#"{"act":1,"step":1,"do":"scroll","control":1,"lines":12,"confirm":"Check first"}"#,
-                "instruction: Scroll control (other) by 12 lines in \"Order - Example Shop\"",
+                "instruction: Scroll control (other) by 12 lines in a window",
                 "control: control",
             ),
             (
@@ -7999,7 +8455,7 @@ mod tests {
                 "418",
                 "open the quantity list",
                 r#"{"act":1,"step":1,"do":"click","control":1,"confirm":"Check first"}"#,
-                "instruction: Click control (other) in \"Order 418\"",
+                "instruction: Click control (other) in a window",
                 "control: control",
             ),
             (
@@ -8008,7 +8464,7 @@ mod tests {
                 &long_instruction,
                 r#"{"act":1,"step":1,"do":"click","control":1,"confirm":"Check first"}"#,
                 "instruction: Click \"Number of boxes in this order, counted per carton at the dep…\" \
-                 (other) in \"Order - Example Shop\"",
+                 (other) in a window",
                 &long_control,
             ),
         ];
@@ -8221,7 +8677,7 @@ mod tests {
     #[test]
     fn each_answer_to_a_planner_step_question_is_logged_with_its_own_wording() {
         let asked = [
-            "instruction: Click \"Send message\" (button) in \"Contact us - Example Shop\"",
+            "instruction: Click \"Send message\" (button) in a window",
             "control: Send message",
             "action: click",
         ];
