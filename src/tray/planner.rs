@@ -5669,6 +5669,103 @@ mod tests {
         assert!(!lines.contains(path), "{lines}");
     }
     #[test]
+    fn astrah_named_and_note_only_siblings() {
+        for (instruction, path, visible) in [
+            (
+                r#"Compare the folders "C:\ProjectsArchive","C:\Reports" and list differences"#,
+                r"C:\Projects",
+                false,
+            ),
+            (
+                r#"Compare the folders "C:\ProjectsArchive";"C:\Reports" and list differences"#,
+                r"C:\Projects",
+                false,
+            ),
+            (
+                r#"Compare the folders "C:\ProjectsArchive";"C:\Reports" and list differences"#,
+                r"C:\ProjectsArchive",
+                true,
+            ),
+            (
+                r#"Compare the folders "C:\ProjectsArchive","C:\Reports" and list differences"#,
+                r"C:\Reports",
+                true,
+            ),
+            (
+                r#"Compare the folders "C:\Reports","C:\ProjectsArchive" and list differences"#,
+                r"C:\Projects,O'Brien",
+                false,
+            ),
+            (
+                r#"Compare the folders "C:\Projects,O'Brien","C:\Reports" and list differences"#,
+                r"C:\Projects,O'Brien",
+                true,
+            ),
+        ] {
+            let note = if path.contains("O'Brien") {
+                r"My project folder is C:\Projects,O'Brien"
+            } else {
+                r"My project folder is C:\Projects"
+            };
+            assert!(howlpc::commands::quick::parse(instruction).is_none());
+            let mut planned = task(instruction);
+            let mut context = Context::default();
+            context.notes.set_about(note);
+            planned.set_context(context);
+            let act = format!(
+                r#"{{"act":1,"step":1,"do":"open","app":{},"confirm":"Review this folder?"}}"#,
+                serde_json::to_string(path).unwrap()
+            );
+            let mut model = model(&[&[r#"{"step":1,"goal":"Review the folder"}"#, &act]]);
+            let mut rig = Rig::new();
+            rig.run(&mut planned, &mut model, false, usize::MAX);
+            assert!(model.prompts[0].user.contains(instruction));
+            if !note.is_empty() {
+                assert!(model.prompts[0].user.contains(note));
+            }
+            assert!(rig.actions().is_empty());
+            assert_eq!(rig.questions.len(), 1);
+            let lines = rig.log_lines().join("\n");
+            println!("{lines}");
+            assert!(lines.contains("declined by you"), "{lines}");
+            assert_eq!(
+                lines.matches(path).count(),
+                if visible { 2 } else { 0 },
+                "{lines}"
+            );
+        }
+    }
+    #[test]
+    fn a_quoted_folder_with_a_comma_or_semicolon_stays_in_the_audit_entry_under_a_parent_note() {
+        for path in [
+            r"C:\Cases\Smith,Jane",
+            r"C:\Cases\Smith, Jane",
+            r"C:\Cases\Smith; Jane",
+        ] {
+            for (open, close) in [('"', '"'), ('\u{201c}', '\u{201d}')] {
+                let instruction =
+                    format!("Review the folder {open}{path}{close} and list the reports");
+                let mut planned = task(&instruction);
+                let mut context = Context::default();
+                context.notes.set_about(r"My case files are in C:\Cases");
+                planned.set_context(context);
+                let act = format!(
+                    r#"{{"act":1,"step":1,"do":"open","app":{},"confirm":"Open this folder?"}}"#,
+                    serde_json::to_string(path).unwrap()
+                );
+                let mut model = model(&[&[r#"{"step":1,"goal":"Open the folder"}"#, &act]]);
+                let mut rig = Rig::new();
+                rig.run(&mut planned, &mut model, false, usize::MAX);
+                assert!(rig.actions().is_empty());
+                assert_eq!(rig.questions.len(), 1);
+                let lines = rig.log_lines().join("\n");
+                assert!(lines.contains("declined by you"), "{lines}");
+                assert_eq!(lines.matches(path).count(), 2, "{instruction}: {lines}");
+            }
+        }
+    }
+
+    #[test]
     fn a_longer_path_on_screen_does_not_make_a_notes_parent_folder_known() {
         let (path, nested) = (r"C:\R&D", r"C:\R&D\PrivatePlans");
         let mut planned = task("Open my usual project folder and review it");
