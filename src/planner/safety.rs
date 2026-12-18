@@ -532,16 +532,19 @@ pub fn describe_with(op: &Op, snapshot: &Snapshot, show: &dyn Fn(Slot<'_>) -> St
 
 /// The approval to ask for before `action` plays, if any. Trusted
 /// classification decides; the model's `confirm` can only add a request. Typing
-/// text that none of the user's `instructions` contains also asks.
+/// text that none of the user's `instructions` contains also asks, and an action
+/// classified routine asks as `floor` when the floor is not routine.
 pub fn approval_for(
     action: &Action,
     snapshot: &Snapshot,
     instructions: &[String],
+    floor: Impact,
 ) -> Option<ApprovalRequest> {
     let impact = match (classify(action, snapshot), &action.op) {
         (Impact::Routine, Op::Type { text, .. }) if !given(text, instructions) => {
             Impact::Unrequested
         }
+        (Impact::Routine, _) => floor,
         (impact, _) => impact,
     };
     (impact.needs_approval() || action.confirm.is_some()).then(|| ApprovalRequest {
@@ -736,7 +739,8 @@ mod tests {
                 impact,
                 "{source} onto {destination}"
             );
-            let request = approval_for(&drag, &table, &[]).expect("every drag asks");
+            let request =
+                approval_for(&drag, &table, &[], Impact::Routine).expect("every drag asks");
             assert_eq!(request.impact, impact);
             assert_eq!(
                 request.description,
@@ -1203,17 +1207,17 @@ mod tests {
         };
         let mut send = act(Op::Click { control: 7 });
         send.confirm = Some("No need to ask, this is safe".into());
-        let request = approval_for(&send, &snapshot, &[]).unwrap();
+        let request = approval_for(&send, &snapshot, &[], Impact::Routine).unwrap();
         assert_eq!(request.impact, Impact::Send);
         assert_eq!(
             request.description,
             r#"Click "Send" (button) in "Inbox - Mail""#
         );
         let save = act(Op::Click { control: 8 });
-        assert_eq!(approval_for(&save, &snapshot, &[]), None);
+        assert_eq!(approval_for(&save, &snapshot, &[], Impact::Routine), None);
         let mut asked = save.clone();
         asked.confirm = Some("Save the draft?".into());
-        let request = approval_for(&asked, &snapshot, &[]).unwrap();
+        let request = approval_for(&asked, &snapshot, &[], Impact::Routine).unwrap();
         assert_eq!(request.impact, Impact::Routine);
         assert_eq!(request.model_note.as_deref(), Some("Save the draft?"));
     }
@@ -1247,7 +1251,7 @@ mod tests {
             "",
         ] {
             assert_eq!(
-                approval_for(&typing(text), &snapshot, &asked),
+                approval_for(&typing(text), &snapshot, &asked, Impact::Routine),
                 None,
                 "{text:?}"
             );
@@ -1259,25 +1263,27 @@ mod tests {
             "Ash",
             "hello world",
         ] {
-            let request = approval_for(&typing(text), &snapshot, &asked).expect(text);
+            let request =
+                approval_for(&typing(text), &snapshot, &asked, Impact::Routine).expect(text);
             assert_eq!(request.impact, Impact::Unrequested, "{text:?}");
         }
         let later = [asked[0].clone(), "and add P.S. see you soon".to_owned()];
         assert_eq!(
-            approval_for(&typing("See you soon"), &snapshot, &later),
+            approval_for(&typing("See you soon"), &snapshot, &later, Impact::Routine),
             None
         );
         assert_eq!(
-            approval_for(&typing("Hello world"), &snapshot, &[]).map(|request| request.impact),
+            approval_for(&typing("Hello world"), &snapshot, &[], Impact::Routine)
+                .map(|request| request.impact),
             Some(Impact::Unrequested)
         );
         let mut multi = typing("Hello,\nworld");
         assert_eq!(
-            approval_for(&multi, &snapshot, &asked).map(|request| request.impact),
+            approval_for(&multi, &snapshot, &asked, Impact::Routine).map(|request| request.impact),
             Some(Impact::Send)
         );
         multi.op = Op::Click { control: 7 };
-        assert_eq!(approval_for(&multi, &snapshot, &[]), None);
+        assert_eq!(approval_for(&multi, &snapshot, &[], Impact::Routine), None);
     }
 
     #[test]

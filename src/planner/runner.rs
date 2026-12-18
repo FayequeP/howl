@@ -8,7 +8,7 @@ use super::{
     prompt::{self, TurnInput},
     queue::{ActState, Next, StepQueue, StepState},
     reply::{LineError, Record, ReplyParser},
-    safety::{self, ApprovalRequest},
+    safety::{self, ApprovalRequest, Impact},
 };
 use crate::{
     commands,
@@ -128,6 +128,12 @@ struct Hands<'h> {
 /// the steps already done.
 pub struct Task {
     instructions: Vec<String>,
+    /// How many of the first instructions Howl wrote itself, such as the steps of a
+    /// saved task it finishes. The model reads them; they are never the user's words.
+    howls: usize,
+    /// Every action asks at least as this does, such as the strictest step left of a
+    /// saved task it finishes.
+    floor: Impact,
     queue: StepQueue,
     limits: Limits,
     turns: u32,
@@ -162,6 +168,8 @@ impl Task {
     pub fn new(instruction: impl Into<String>, limits: Limits) -> Self {
         Self {
             instructions: vec![instruction.into()],
+            howls: 0,
+            floor: Impact::Routine,
             queue: StepQueue::default(),
             limits,
             turns: 0,
@@ -179,6 +187,26 @@ impl Task {
             planned_in: HashMap::new(),
             guesses: HashSet::new(),
         }
+    }
+
+    /// A task that finishes work Howl started, from `context` in Howl's own words, in
+    /// which every action asks at least as `floor` does.
+    pub fn resume(context: impl Into<String>, floor: Impact, limits: Limits) -> Self {
+        Self {
+            howls: 1,
+            floor,
+            ..Self::new(context, limits)
+        }
+    }
+
+    /// The instructions the user gave, without any Howl wrote itself.
+    pub fn user_instructions(&self) -> &[String] {
+        &self.instructions[self.howls..]
+    }
+
+    /// Whether the task finishes work Howl started.
+    pub fn resumes(&self) -> bool {
+        self.howls > 0
     }
 
     pub fn queue(&self) -> &StepQueue {
@@ -522,7 +550,9 @@ impl Task {
             })));
         }
 
-        if let Some(request) = safety::approval_for(&action, &before, &self.instructions) {
+        if let Some(request) =
+            safety::approval_for(&action, &before, self.user_instructions(), self.floor)
+        {
             if hands.approver.approve(&request) == Approval::Declined {
                 self.queue.record(act, ActState::Declined);
                 return Err(Interrupt::Stop(Outcome::Declined(request)));
