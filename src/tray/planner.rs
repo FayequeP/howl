@@ -6033,6 +6033,14 @@ mod tests {
             row(projects, request, r"C:\Reports", true);
             row("", request, r"C:\ProjectsArchive", true);
         }
+        let slashed = r"Compare the folders C:\ProjectsArchive,C:/Reports and list differences";
+        row(projects, slashed, r"C:\ProjectsArchive", false);
+        row(projects, slashed, "C:/Reports", true);
+        // Harper's: a possessive the note writes is part of its folder.
+        let harper = r#"My usual folder is "C:\Clients\Harper's""#;
+        let named_harper = r#"Review the folder "C:\Clients\Harper" and list the reports"#;
+        row(harper, named_harper, r"C:\Clients\Harper's", false);
+        row(harper, named_harper, r"C:\Clients\Harper", false);
         let usual = "Open my usual project folder and review it";
         row(projects, usual, r"C:\ProjectsArchive", false);
         row(projects, usual, r"C:\Projects", false);
