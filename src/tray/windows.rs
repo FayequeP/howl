@@ -3158,6 +3158,7 @@ mod tests {
     /// for a stop phrase, and this drives the real Esc-twice hook and finds that same
     /// message. The tray answers STOP_EVENT in one place, whatever posted it.
     #[test]
+    #[ignore = "requires a Windows message queue: the Windows CI job runs it with --ignored"]
     fn a_spoken_stop_matches_esc_twice() {
         let _stop = stop_test();
         unsafe {
