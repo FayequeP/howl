@@ -5742,6 +5742,45 @@ mod tests {
     }
 
     #[test]
+    fn history_never_keeps_a_typed_link_partly_unmasked() {
+        for (field, instruction, address) in [
+            (
+                "Homepage",
+                "Use https://example.test/SyntheticPrivate?view=1 as my homepage and review the form",
+                "https://example.test/SyntheticPrivate?view=1",
+            ),
+            (
+                "Address",
+                "Make a bookmark for https://example.test/private-project-72?view=fixture",
+                "https://example.test/private-project-72?view=fixture",
+            ),
+        ] {
+            let mut rig = Rig::new();
+            rig.desk.windows[0] = Window::new("New bookmark", &[(Role::Edit, field)], &rig.log);
+            let mut planned = task(instruction);
+            let act = format!(
+                r#"{{"act":1,"step":1,"do":"type","control":1,"text":{}}}"#,
+                serde_json::to_string(address).unwrap()
+            );
+            let mut model = model(&[&[
+                r#"{"step":1,"goal":"The address is entered"}"#,
+                &act,
+                r#"{"done":"Entered the address."}"#,
+            ]]);
+            let ended = rig.run(&mut planned, &mut model, true, usize::MAX);
+            assert_eq!(rig.actions(), [format!("type \"{address}\" into {field}")]);
+            let next = next_prompt(&planned, &ended);
+            assert!(next.contains("Recent task:"), "{next}");
+            assert!(
+                !next.contains("SyntheticPrivate")
+                    && !next.contains("private-project-72")
+                    && !next.contains("view="),
+                "{next}"
+            );
+        }
+    }
+
+    #[test]
     fn history_never_keeps_an_untyped_password_after_sign_me_in() {
         let mut rig = Rig::new();
         rig.desk.windows[0] = Window::new(
@@ -5902,6 +5941,16 @@ mod tests {
                 r"C:\Ann",
                 "Open the annual report folder and review it",
             ),
+            (
+                r"C:\ΠΕΤΡΟΣ",
+                r"C:\ΠΕΤΡΟΣ",
+                "Open my usual project folder and review it",
+            ),
+            (
+                r"C:\R&D",
+                r"C:\R&D",
+                "Open my usual project folder and review it",
+            ),
         ] {
             let mut planned = task(instruction);
             let mut context = Context::default();
@@ -5919,9 +5968,8 @@ mod tests {
             assert_eq!(rig.questions.len(), 1);
             let lines = rig.log_lines().join("\n");
             assert!(lines.contains("declined by you"), "{lines}");
-            for part in path.split('\\').skip(1) {
-                assert!(!lines.contains(part), "{path}: {lines}");
-            }
+            assert!(!lines.contains(path), "{path}: {lines}");
+            assert!(lines.contains(activity_log::NOTE_TEXT), "{path}: {lines}");
         }
     }
 

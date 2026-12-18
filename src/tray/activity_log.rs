@@ -436,25 +436,49 @@ pub fn remembered_instruction(clause: &str, typed: &Typed) -> String {
     if mentions_sign_in(clause) {
         return HIDDEN_INSTRUCTION.to_string();
     }
-    // The draft goes first, so a typed value that spells part of "mailto" cannot hide
-    // the mark that says where the draft starts.
-    let clause = open::for_log(clause.trim());
-    let clause = clause.as_str();
+    let clause = clause.trim();
     let (parts, words) = typed.split(None);
-    let hidden = hide(clause, &parts, &words);
-    let kept = hidden
-        .as_deref()
-        .unwrap_or(clause)
-        .replace(HIDDEN_TEXT, "\0");
+    // Where open::for_log starts hiding a draft or a query, found on the text as the
+    // user wrote it, as the typed values are matched, so neither masking breaks the
+    // other's match.
+    let logged = open::for_log(clause);
+    let private = ["[draft hidden]", "[query hidden]"]
+        .into_iter()
+        .find_map(|marker| logged.strip_suffix(marker).map(|head| (head.len(), marker)));
+    let (head, tail) = match private {
+        Some((cut, marker)) => {
+            // A typed value that runs past the cut is hidden from where it starts.
+            let crossing = clause[..cut].char_indices().map(|(at, _)| at).find(|&at| {
+                parts
+                    .iter()
+                    .filter_map(|part| prefix_match(&clause[at..], part))
+                    .chain(
+                        words
+                            .iter()
+                            .filter_map(|word| whole_match(clause, at, word, "")),
+                    )
+                    .any(|length| at + length > cut)
+            });
+            match crossing {
+                Some(at) => (&clause[..at], HIDDEN_TEXT),
+                None => (&clause[..cut], marker),
+            }
+        }
+        None => (clause, ""),
+    };
+    let hidden = hide(head, &parts, &words);
+    let kept = hidden.as_deref().unwrap_or(head).replace(HIDDEN_TEXT, "\0");
     let inside_a_word = words.iter().any(|word| {
         kept.char_indices()
             .any(|(at, _)| prefix_match(&kept[at..], word).is_some())
     });
     match hidden {
         _ if inside_a_word => HIDDEN_INSTRUCTION.to_string(),
-        Some(hidden) => hidden,
-        None if is_dictation(clause) || mentions_typing(clause) => HIDDEN_INSTRUCTION.to_string(),
-        None => clause.to_string(),
+        Some(hidden) => format!("{hidden}{tail}"),
+        None if tail != HIDDEN_TEXT && (is_dictation(clause) || mentions_typing(clause)) => {
+            HIDDEN_INSTRUCTION.to_string()
+        }
+        None => format!("{head}{tail}"),
     }
 }
 
@@ -690,25 +714,40 @@ fn mentions_typing(clause: &str) -> bool {
     words.iter().any(typing) || mentions_sign_in(clause)
 }
 
-/// `text`, which a model wrote, with every word of two or more letters or digits of
-/// `noted` (the user's notes and recent tasks) that `known` (the user's own words and
-/// the screen) does not also hold as a whole word replaced by [`NOTE_TEXT`], as a whole
-/// word, as [`Typed::hide`] hides a short typed value.
+/// `text` lowercased one character at a time, as [`prefix_match`] compares text, so
+/// both sides of a comparison fold alike (a final sigma included).
+fn fold(text: &str) -> String {
+    text.chars().flat_map(char::to_lowercase).collect()
+}
+
+/// `text`, a target or label a model wrote, or [`NOTE_TEXT`] in its place when any part
+/// of it may come only from `noted` (the user's notes and recent tasks): a word of two
+/// or more letters or digits of a note that `known` (the user's own words and the
+/// screen) does not hold as a whole word stands in it as a whole word, or the whole of
+/// it is in a note and some word of it, of any length, is not known.
 pub fn hide_noted(text: &str, noted: &[String], known: &str) -> String {
     let words_of = |text: &str| -> Vec<String> {
-        text.split(|c: char| !c.is_alphanumeric())
-            .filter(|word| word.chars().count() >= 2)
-            .map(str::to_lowercase)
+        fold(text)
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(str::to_owned)
             .collect()
     };
     let known = words_of(known);
-    let words: Vec<Vec<Glyph>> = noted
+    let from_notes: Vec<Vec<Glyph>> = noted
         .iter()
         .flat_map(|note| words_of(note))
-        .filter(|word| !known.contains(word))
+        .filter(|word| word.chars().count() >= 2 && !known.contains(word))
         .map(|word| self::known(&word))
         .collect();
-    hide_as(text, &[], &words, NOTE_TEXT).unwrap_or_else(|| text.to_string())
+    let whole = fold(text.trim());
+    let in_a_note = !whole.is_empty()
+        && noted.iter().any(|note| fold(note).contains(&whole))
+        && words_of(&whole).iter().any(|word| !known.contains(word));
+    match in_a_note || hide_as(text, &[], &from_notes, NOTE_TEXT).is_some() {
+        true => NOTE_TEXT.to_string(),
+        false => text.to_string(),
+    }
 }
 
 /// Whether `clause` names a sign-in or a secret, such as a password or PIN.
@@ -2655,7 +2694,7 @@ mod tests {
                 &noted,
                 "open my project folder"
             ),
-            format!(r"C:\{NOTE_TEXT}\{NOTE_TEXT}")
+            NOTE_TEXT
         );
         assert_eq!(
             hide_noted("Export button", &noted, "Export\nReport"),
@@ -2663,6 +2702,16 @@ mod tests {
         );
         assert_eq!(hide_noted("Reports", &noted, ""), "Reports");
         for (path, note, said) in [
+            (
+                r"C:\ΠΕΤΡΟΣ",
+                r"My folder is C:\ΠΕΤΡΟΣ",
+                "Open my usual project folder",
+            ),
+            (
+                r"C:\R&D",
+                r"My folder is C:\R&D",
+                "Open my usual project folder",
+            ),
             (
                 r"C:\HR\Q2",
                 r"My folder is C:\HR\Q2",
@@ -2676,10 +2725,16 @@ mod tests {
             (r"C:\Ann", r"C:\Ann", "Open the annual report folder"),
         ] {
             let hidden = hide_noted(path, &[note.to_owned()], said);
-            for part in path.split('\\').skip(1) {
-                assert!(!hidden.contains(part), "{path}: {hidden}");
-            }
+            assert_eq!(hidden, NOTE_TEXT, "{path}");
         }
+        assert_eq!(
+            hide_noted(
+                "Downloads",
+                &["Keep Downloads tidy".to_owned()],
+                "open Downloads"
+            ),
+            "Downloads"
+        );
     }
 
     #[test]
@@ -2730,6 +2785,25 @@ mod tests {
             &Typed::default(),
         );
         assert!(!kept.contains("SampleToken"), "{kept}");
+        for (typed_value, clause) in [
+            (
+                "https://example.test/SyntheticPrivate?view=1",
+                "Use https://example.test/SyntheticPrivate?view=1 as my homepage",
+            ),
+            (
+                "https://example.test/private-project-72?view=fixture",
+                "Make a bookmark for https://example.test/private-project-72?view=fixture",
+            ),
+        ] {
+            let mut typed = Typed::default();
+            typed.note(Some(&Operation::SetValue(typed_value.into())));
+            let kept = remembered_instruction(clause, &typed);
+            assert!(
+                !kept.contains("example.test") && !kept.contains("view="),
+                "{kept}"
+            );
+            assert!(kept.contains(HIDDEN_TEXT), "{kept}");
+        }
         for typed_value in ["mail", "mailto", "to"] {
             let mut typed = Typed::default();
             typed.note(Some(&Operation::SetValue(typed_value.into())));
