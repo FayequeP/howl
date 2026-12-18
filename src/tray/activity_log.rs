@@ -770,8 +770,9 @@ fn fold(text: &str) -> String {
 /// model was shown `noted` (the user's notes and recent tasks). Text is split into
 /// words before each word is folded with [`fold`], on both sides.
 /// - Kept whole when, without the quotes around it, the user's own words in `said`
-///   hold its whitespace-split tokens in a row, or it is the whole name or value of a
-///   control `shown` on screen.
+///   hold its tokens in a row, split at spaces, quotes, commas and semicolons and
+///   without a closing backslash, or it is the whole name or value of a control
+///   `shown` on screen.
 /// - Replaced whole by [`NOTE_TEXT`] when it holds a note's path or other word with
 ///   marks inside it, such as `C:\R&D`, that is neither a token of `said` nor a whole
 ///   `shown` name or value, or when all of it is in a note and some word of it is not
@@ -788,10 +789,15 @@ pub fn hide_noted(text: &str, noted: &[String], said: &str, shown: &[String]) ->
             .collect()
     };
     let path_tokens = |text: &str| -> Vec<String> {
-        text.split_whitespace()
+        text.split(|c: char| c.is_whitespace() || QUOTES.contains(c) || ",;".contains(c))
             .map(|token| {
-                fold(token.trim_matches(|c: char| QUOTES.contains(c) || ",.;:!?()".contains(c)))
+                fold(
+                    token
+                        .trim_matches(|c: char| ".:!?()".contains(c))
+                        .trim_end_matches('\\'),
+                )
             })
+            .filter(|token| !token.is_empty())
             .collect()
     };
     let tokens_of = |text: &str| -> Vec<String> {
@@ -3123,6 +3129,26 @@ mod tests {
             (
                 r"C:\ProjectsArchive",
                 r"Review the contents of C:\ProjectsArchive",
+            ),
+            (
+                r"C:\ProjectsArchive",
+                r#"Compare "C:\ProjectsArchive","C:\Reports" and list differences"#,
+            ),
+            (
+                r"C:\ProjectsArchive",
+                r#"Compare "C:\ProjectsArchive";"C:\Reports""#,
+            ),
+            (
+                r"C:\ProjectsArchive",
+                r"Compare C:\ProjectsArchive,C:\Reports",
+            ),
+            (
+                r"C:\ProjectsArchive",
+                r"How big is C:\ProjectsArchive's reports folder",
+            ),
+            (
+                r"C:\ProjectsArchive",
+                r"Review the contents of C:\ProjectsArchive\ and list the reports",
             ),
             (
                 r"C:\Projects\Plans",

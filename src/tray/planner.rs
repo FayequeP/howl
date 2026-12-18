@@ -4636,6 +4636,34 @@ mod tests {
         assert!(!lines.contains(path), "{lines}");
     }
     #[test]
+    fn a_folder_the_user_quoted_beside_another_stays_in_the_declined_audit_entry() {
+        let path = r"C:\ProjectsArchive";
+        let instruction =
+            r#"Compare the folders "C:\ProjectsArchive","C:\Reports" and list differences"#;
+        assert!(howlpc::commands::quick::parse(instruction).is_none());
+        for note in ["", r"My project folder is C:\Projects"] {
+            let mut planned = task(instruction);
+            let mut context = Context::default();
+            context.notes.set_about(note);
+            planned.set_context(context);
+            let mut model = model(&[&[
+                r#"{"step":1,"goal":"Review the folder"}"#,
+                r#"{"act":1,"step":1,"do":"open","app":"C:\\ProjectsArchive","confirm":"Review this folder?"}"#,
+            ]]);
+            let mut rig = Rig::new();
+            rig.run(&mut planned, &mut model, false, usize::MAX);
+            assert!(model.prompts[0].user.contains(instruction));
+            if !note.is_empty() {
+                assert!(model.prompts[0].user.contains(note));
+            }
+            assert!(rig.actions().is_empty());
+            assert_eq!(rig.questions.len(), 1);
+            let lines = rig.log_lines().join("\n");
+            assert!(lines.contains("declined by you"), "{lines}");
+            assert!(lines.contains(path), "{lines}");
+        }
+    }
+    #[test]
     fn a_longer_path_on_screen_does_not_make_a_notes_parent_folder_known() {
         let (path, nested) = (r"C:\R&D", r"C:\R&D\PrivatePlans");
         let mut planned = task("Open my usual project folder and review it");
