@@ -17,6 +17,7 @@ use std::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 /// What the box says when a command that has no planner is running: it reads no
@@ -25,18 +26,21 @@ pub const QUICK_COMMAND: &str = "Still running a quick command. Try again in a m
 
 /// Where a notice about a correction is shown: the tray's overlay hint, or a test's.
 pub trait Hints {
-    fn hint(&mut self, text: &str);
+    /// Show `text`, and hide it after `hide` when there is a deadline. While a command
+    /// runs there is none: its window's timer polls the request then, and a hint's
+    /// deadline would replace that timer and keep the tray from seeing it finish.
+    fn hint(&mut self, text: &str, hide: Option<Duration>);
 }
 
 /// A press of the talk shortcut while a command runs and no box is open: listen for a
 /// correction when the task takes one, or show why it cannot. Returns whether to
 /// listen. The command window is hidden while a command runs, so a refusal has to go to
-/// the overlay hint to be seen at all.
+/// the overlay hint to be seen at all, and it stays until the command finishes.
 pub fn pressed(takes: bool, hints: &mut dyn Hints) -> bool {
     if takes {
         return true;
     }
-    hints.hint(QUICK_COMMAND);
+    hints.hint(QUICK_COMMAND, None);
     false
 }
 
@@ -294,10 +298,10 @@ mod tests {
     #[test]
     fn the_quick_command_refusal_is_shown_as_a_hint() {
         #[derive(Default)]
-        struct Shown(Vec<String>);
+        struct Shown(Vec<(String, Option<Duration>)>);
         impl Hints for Shown {
-            fn hint(&mut self, text: &str) {
-                self.0.push(text.to_owned());
+            fn hint(&mut self, text: &str, hide: Option<Duration>) {
+                self.0.push((text.to_owned(), hide));
             }
         }
         let mut shown = Shown::default();
@@ -307,12 +311,46 @@ mod tests {
         );
         assert_eq!(
             shown.0,
-            ["Still running a quick command. Try again in a moment."],
+            [(
+                "Still running a quick command. Try again in a moment.".to_owned(),
+                None
+            )],
             "the user sees it on the overlay"
         );
         let mut shown = Shown::default();
         assert!(pressed(true, &mut shown), "a planner task listens");
         assert!(shown.0.is_empty(), "there is nothing to refuse");
+    }
+
+    /// A refusal while a quick command runs gets no hide deadline, so the command
+    /// window's timer keeps polling the request and its finish is still seen. (The
+    /// tray's window cannot run in a test here; this checks what the hint path is
+    /// given, and that the finish is the update that leaves Working.)
+    #[test]
+    fn a_quick_command_refusal_does_not_stop_the_command_finishing() {
+        #[derive(Default)]
+        struct Shown(Vec<(String, Option<Duration>)>);
+        impl Hints for Shown {
+            fn hint(&mut self, text: &str, hide: Option<Duration>) {
+                self.0.push((text.to_owned(), hide));
+            }
+        }
+        let mut shown = Shown::default();
+        assert!(!pressed(false, &mut shown));
+        assert_eq!(
+            shown.0,
+            [(
+                "Still running a quick command. Try again in a moment.".to_owned(),
+                None
+            )],
+            "no deadline: the poll timer is never replaced"
+        );
+        // Once the poll reads the worker's finish, Working is left: Dismissed is not
+        // what does it, which is what a stuck hide deadline would have sent.
+        let mut status = crate::push_to_talk::Status::Working;
+        assert!(!status.update(crate::push_to_talk::Event::Dismissed));
+        assert!(status.update(crate::push_to_talk::Event::Finished(None)));
+        assert_ne!(status, crate::push_to_talk::Status::Working);
     }
 
     #[test]

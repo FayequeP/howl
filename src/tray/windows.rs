@@ -154,8 +154,8 @@ struct TrayHints<'a> {
 }
 
 impl Hints for TrayHints<'_> {
-    fn hint(&mut self, text: &str) {
-        self.app.show_hint(text, 6);
+    fn hint(&mut self, text: &str, hide: Option<Duration>) {
+        self.app.show_hint(text, hide);
     }
 }
 
@@ -935,15 +935,20 @@ impl App {
         }
     }
 
-    /// Show `text` on the overlay hint for `seconds`, as the tray shows a status: the
-    /// user sees it even while the command window is hidden.
-    fn show_hint(&mut self, text: &str, seconds: u64) {
+    /// Show `text` on the overlay hint, as the tray shows a status: the user sees it
+    /// even while the command window is hidden. It is hidden after `hide` only when
+    /// there is a deadline: while a command runs, its window's timer polls the request,
+    /// and a hint must never replace that timer, or the tray would stop seeing the
+    /// command finish. Such a hint clears when the command does.
+    fn show_hint(&mut self, text: &str, hide: Option<Duration>) {
         if self.overlay.is_none() {
             self.overlay = WindowsOverlay::new().ok();
         }
         self.voice_hint_detail = Some(text.to_owned());
         self.render_voice_status();
-        self.schedule_hide(seconds);
+        if let Some(hide) = hide {
+            self.schedule_hide(hide.as_secs());
+        }
     }
 
     /// Let the command go on after a correction. Giving one is a touch of the
