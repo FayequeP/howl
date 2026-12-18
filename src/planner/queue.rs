@@ -83,6 +83,8 @@ pub struct StepQueue {
     open: Option<StepId>,
     /// Whether `cancel_guesses` dropped any action.
     guessed_away: bool,
+    /// Every action tried, in the order it was tried.
+    tried: Vec<ActId>,
 }
 
 impl StepQueue {
@@ -319,10 +321,12 @@ impl StepQueue {
     /// The last action Howl sent, an inspect aside, when it showed no change: whatever
     /// the plan said after it, nothing proves the screen it left.
     pub fn unproven_last(&self) -> Option<&Act> {
-        self.acts
+        self.tried
             .iter()
+            .rev()
+            .filter_map(|id| self.act(*id))
             .filter(|act| !matches!(act.action.op, Op::Inspect { .. }))
-            .rfind(|act| matches!(act.state, ActState::Verified(_) | ActState::Unverified))
+            .find(|act| matches!(act.state, ActState::Verified(_) | ActState::Unverified))
             .filter(|act| act.state == ActState::Unverified)
     }
 
@@ -401,6 +405,8 @@ impl StepQueue {
         };
         act.state = state.clone();
         let step = act.action.step;
+        self.tried.retain(|&tried| tried != id);
+        self.tried.push(id);
         let step_state = match state {
             ActState::Failed(reason) => StepState::Failed(reason),
             ActState::Unverified => StepState::Unverified,

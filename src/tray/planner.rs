@@ -4674,6 +4674,67 @@ mod tests {
     }
 
     #[test]
+    fn a_key_press_that_played_last_and_changed_nothing_keeps_a_cancelled_task_unconfirmed() {
+        let mut rig = Rig::new();
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Name is Ada"}"#,
+                r#"{"act":1,"step":1,"do":"type","name":"Full name","text":"Ada"}"#,
+                r#"{"step":2,"goal":"The focus moved"}"#,
+                r#"{"act":2,"step":2,"do":"press","keys":"tab"}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"Name is Ada"}"#,
+                r#"{"act":3,"step":1,"do":"type","control":1,"text":"Ada"}"#,
+            ],
+            &[
+                r#"{"cancel":2}"#,
+                r#"{"done":"Entered Ada and moved focus."}"#,
+            ],
+        ]);
+        let ended = rig.run(
+            &mut task("type Ada and press Tab"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        assert_eq!(rig.actions().len(), 2, "act 3, then the held act 2");
+        assert!(model.prompts[2].user.contains("act 2 showed no change"));
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Unknown),
+            "{}",
+            ended.result.message
+        );
+    }
+
+    #[test]
+    fn an_action_that_worked_after_a_cancelled_one_that_changed_nothing_ends_done() {
+        let mut rig = Rig::new();
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Name has focus"}"#,
+                r#"{"act":1,"step":1,"do":"type","name":"Full name","text":"Ada"}"#,
+                r#"{"step":2,"goal":"Name is Ada"}"#,
+                r#"{"act":2,"step":2,"do":"type","control":1,"text":"Ada"}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"Name has focus"}"#,
+                r#"{"act":3,"step":1,"do":"press","keys":"tab"}"#,
+            ],
+            &[r#"{"cancel":1}"#, r#"{"done":"Entered Ada."}"#],
+        ]);
+        let ended = rig.run(&mut task("enter Ada in Name"), &mut model, true, usize::MAX);
+        assert_eq!(rig.actions().len(), 2, "act 3, then the held act 2");
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified),
+            "{}",
+            ended.result.message
+        );
+    }
+
+    #[test]
     fn a_drag_between_two_elements_outside_the_table_asks_as_a_move() {
         let mut rig = split_rig(
             Some(found("Draft.txt", Role::Other, 100)),
