@@ -48,16 +48,40 @@ const COMMON_WORDS: &[&str] = &[
 /// Whether `c` is written in Chinese, Japanese or Korean, which put no space between
 /// words.
 fn is_cjk(c: char) -> bool {
+    // Hangul Jamo 1100-11FF; CJK Radicals Supplement 2E80-2EFF; Kangxi Radicals
+    // 2F00-2FDF; the ideographic letters of CJK Symbols and Punctuation (々〆〇,
+    // Hangzhou numerals, kana repeat marks, 〸〹〺〻〼); Hiragana and Katakana
+    // 3040-30FF; Hangul Compatibility Jamo 3130-318F; Kanbun 3190-319F; CJK Strokes
+    // 31C0-31EF; Katakana Phonetic Extensions 31F0-31FF; Enclosed CJK Letters and
+    // Months 3200-32FF; CJK Compatibility 3300-33FF; CJK Unified Ideographs
+    // Extension A 3400-4DBF; CJK Unified Ideographs 4E00-9FFF; Hangul Jamo
+    // Extended-A A960-A97F; Hangul Syllables AC00-D7AF; Hangul Jamo Extended-B
+    // D7B0-D7FF; CJK Compatibility Ideographs F900-FAFF; halfwidth Katakana and
+    // Hangul FF65-FFDC; Ideographic Symbols and Punctuation 16FE0-16FFF; Kana
+    // Extended-B 1AFF0-1AFFF; Kana Supplement 1B000-1B0FF; Kana Extended-A
+    // 1B100-1B12F; Small Kana Extension 1B130-1B16F; Enclosed Ideographic
+    // Supplement 1F200-1F2FF; the Supplementary and Tertiary Ideographic Planes
+    // 20000-3FFFF (Extensions B to J and CJK Compatibility Ideographs Supplement).
     matches!(
         c,
         '\u{1100}'..='\u{11ff}'
+            | '\u{2e80}'..='\u{2fdf}'
+            | '\u{3005}'..='\u{3007}'
+            | '\u{3021}'..='\u{3029}'
+            | '\u{3031}'..='\u{3035}'
+            | '\u{3038}'..='\u{303c}'
             | '\u{3040}'..='\u{30ff}'
-            | '\u{3400}'..='\u{4dbf}'
+            | '\u{3130}'..='\u{319f}'
+            | '\u{31c0}'..='\u{4dbf}'
             | '\u{4e00}'..='\u{9fff}'
-            | '\u{ac00}'..='\u{d7af}'
+            | '\u{a960}'..='\u{a97f}'
+            | '\u{ac00}'..='\u{d7ff}'
             | '\u{f900}'..='\u{faff}'
-            | '\u{ff65}'..='\u{ff9f}'
-            | '\u{20000}'..='\u{2ffff}'
+            | '\u{ff65}'..='\u{ffdc}'
+            | '\u{16fe0}'..='\u{16fff}'
+            | '\u{1aff0}'..='\u{1b16f}'
+            | '\u{1f200}'..='\u{1f2ff}'
+            | '\u{20000}'..='\u{3ffff}'
     )
 }
 
@@ -900,16 +924,34 @@ fn note_words(note: &str) -> Vec<String> {
             .find(|c: char| !c.is_alphanumeric())
             .unwrap_or(word_and_after.len());
         let (word, after) = word_and_after.split_at(end);
-        let drive =
-            word.chars().nth(1).is_none() && (after.starts_with(":\\") || after.starts_with(":/"));
-        let in_a_path = rest[..start].ends_with(['\\', '/']) || after.starts_with(['\\', '/']);
-        let common = COMMON_WORDS.contains(&word) && !in_a_path;
+        let drive = word.len() == 1
+            && word.as_bytes()[0].is_ascii_alphabetic()
+            && (after.starts_with(":\\") || after.starts_with(":/"));
+        let at = note.len() - word_and_after.len();
+        let common = COMMON_WORDS.contains(&word) && !in_a_path(note, at, at + end);
         if !drive && !common {
             words.push(word.to_owned());
         }
         rest = after;
     }
     words
+}
+
+/// Whether the word at `start..end` of `note` lies inside a path: its run of
+/// non-space characters holds a \\ or /, or such runs stand on both sides of it
+/// on the same line, as in a folder name with spaces.
+fn in_a_path(note: &str, start: usize, end: usize) -> bool {
+    let has_separator = |text: &str| text.contains(['\\', '/']);
+    let line_start = note[..start].rfind('\n').map_or(0, |at| at + 1);
+    let line_end = note[end..].find('\n').map_or(note.len(), |at| end + at);
+    let run_start = note[..start]
+        .trim_end_matches(|c: char| !c.is_whitespace())
+        .len();
+    let run_end = note[end..]
+        .find(char::is_whitespace)
+        .map_or(note.len(), |at| end + at);
+    has_separator(&note[run_start..run_end])
+        || (has_separator(&note[line_start..run_start]) && has_separator(&note[run_end..line_end]))
 }
 
 /// Whether `clause` names a sign-in or a secret, such as a password or PIN.

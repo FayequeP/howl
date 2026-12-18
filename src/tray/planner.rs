@@ -6212,6 +6212,80 @@ mod tests {
     }
 
     #[test]
+    fn words_inside_any_path_digit_colons_and_every_cjk_block_from_the_notes_stay_out_of_the_log() {
+        let mut wrong = Vec::new();
+        let mut rows: Vec<(String, String)> = [
+            (r"My home folder is C:\Users\nguyen.an", "an"),
+            (r"My case files are in C:\Clients\smith,do", "do"),
+            (r"My team folder is C:\Teams\london-it", "it"),
+            (r"My folder is C:\Work\Plans to do list\Q1", "do"),
+            ("My project shorthand is 7:/Lee and 8:/Patel", "7"),
+            (r"My project shorthand is 7:\Lee and 8:\Patel", "7"),
+        ]
+        .iter()
+        .map(|(note, piece)| (note.to_string(), piece.to_string()))
+        .collect();
+        for sample in [
+            '\u{2e9f}',
+            '\u{2f00}',
+            '\u{3005}',
+            '\u{3021}',
+            '\u{3031}',
+            '\u{3038}',
+            '\u{3148}',
+            '\u{319c}',
+            '\u{31c0}',
+            '\u{31f0}',
+            '\u{3260}',
+            '\u{3300}',
+            '\u{a960}',
+            '\u{d7b0}',
+            '\u{ffa1}',
+            '\u{16fe3}',
+            '\u{1aff0}',
+            '\u{1b000}',
+            '\u{1b100}',
+            '\u{1b150}',
+            '\u{1f202}',
+            '\u{30000}',
+        ] {
+            rows.push((
+                format!("My client code is x{sample}{sample}x"),
+                sample.to_string(),
+            ));
+        }
+        rows.push(("고객명은 ㅈㅅ입니다".into(), "ㅈㅅ".into()));
+        for (note, piece) in &rows {
+            let label = format!("{piece} stamp");
+            let path = format!(r"D:\Backup\{piece}");
+            for (surface, text, log) in [
+                ("point", &label, point_log(note, &label, &[])),
+                ("button", &label, button_log(note, &label, false)),
+                (
+                    "open",
+                    &path,
+                    open_log(note, "Review my folder", &path, false),
+                ),
+            ] {
+                if log.contains(text.as_str()) {
+                    wrong.push(format!("{surface}: {note} -> {text}: {log}"));
+                }
+            }
+        }
+        for note in [
+            "My files are in C:/Projects",
+            r"My files are in C:\Projects",
+        ] {
+            let path = r"D:\Archive\C";
+            let log = open_log(note, "Review my folder", path, false);
+            if log.matches(path).count() != 2 {
+                wrong.push(format!("unrelated {path}: {log}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
     fn history_entries_do_not_mask_later_log_lines() {
         let mut history = howlpc::planner::notes::History::default();
         let now = Instant::now();
