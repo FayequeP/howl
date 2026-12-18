@@ -16,4 +16,5 @@ pub mod safety;
 pub mod skills;
 pub mod uia;
 pub mod verification;
+pub mod vision;
 pub mod voice;

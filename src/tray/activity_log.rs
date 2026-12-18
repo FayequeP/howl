@@ -252,6 +252,19 @@ impl Entry {
         }
     }
 
+    /// A screenshot of one window sent to the cloud model with a planner request: the
+    /// window as [`window_label`] names it and the size only, never its title or pixels.
+    pub fn screenshot(window: String, width: u32, height: u32) -> Self {
+        Self {
+            at: SystemTime::now(),
+            instruction: window,
+            control: "-".into(),
+            action: "screenshot sent to the model".into(),
+            result: format!("{width}x{height} pixels of this window only"),
+            approval: "-".into(),
+        }
+    }
+
     /// A planner step question that Stop closed. The question's own words are left out,
     /// since they can quote text the model meant to type.
     pub fn stopped_step_question() -> Self {
@@ -881,7 +894,7 @@ fn field(text: &str) -> String {
 
 /// A field as [`field`] writes it, but whole: the result is always Howl's own words, such
 /// as why a task stopped, and is kept to the end.
-fn whole(text: &str) -> String {
+pub fn whole(text: &str) -> String {
     let clean: String = text
         .chars()
         .map(|c| if c.is_control() || c == '|' { ' ' } else { c })

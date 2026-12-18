@@ -1588,7 +1588,7 @@ fn cached_runtime_id(element: &IUIAutomationElement) -> Result<RuntimeId> {
     result
 }
 
-fn current_runtime_id(element: &IUIAutomationElement) -> Option<RuntimeId> {
+pub(crate) fn current_runtime_id(element: &IUIAutomationElement) -> Option<RuntimeId> {
     let array = unsafe { element.GetRuntimeId() }.ok()?;
     let id = read_runtime_id(array).ok();
     unsafe {

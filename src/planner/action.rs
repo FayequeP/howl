@@ -1,8 +1,29 @@
+use crate::vision::Area;
+
 /// Step and action ids are small whole numbers the model writes; control ids come
 /// from the controls table the observer produced for the current turn.
 pub type StepId = u32;
 pub type ActId = u32;
 pub type ControlId = u32;
+
+/// A pixel of the screenshot the model was shown this turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Point {
+    pub x: u32,
+    pub y: u32,
+}
+
+/// What the pointer does at a point of the screenshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pointer {
+    Click,
+    Double,
+    Hover,
+    /// Scroll by this many lines; negative scrolls up.
+    Scroll(i32),
+    /// Press at the point, move to this one and release.
+    Drag(Point),
+}
 
 /// The planner's own action vocabulary. It maps onto the executor's operations
 /// at the boundary, so the planner does not depend on any one executor.
@@ -42,6 +63,18 @@ pub enum Op {
         control: ControlId,
         onto: ControlId,
     },
+    /// Use the pointer at a point of the screenshot. `what` is the model's name for
+    /// what is there; it can make Howl ask, never keep it from asking.
+    Point {
+        at: Point,
+        pointer: Pointer,
+        what: String,
+    },
+    /// Show the model a fresh screenshot next turn: the whole window, or that part of
+    /// this turn's screenshot enlarged.
+    Inspect {
+        area: Option<Area>,
+    },
 }
 
 impl Op {
@@ -56,7 +89,20 @@ impl Op {
             Op::Open { .. } => "open",
             Op::Switch { .. } => "switch",
             Op::Drag { .. } => "drag",
+            Op::Point { pointer, .. } => match pointer {
+                Pointer::Click => "click",
+                Pointer::Double => "double",
+                Pointer::Hover => "hover",
+                Pointer::Scroll(_) => "scroll",
+                Pointer::Drag(_) => "drag",
+            },
+            Op::Inspect { .. } => "inspect",
         }
+    }
+
+    /// Whether the action needs a model that sees the screenshot.
+    pub fn sees(&self) -> bool {
+        matches!(self, Op::Point { .. } | Op::Inspect { .. })
     }
 
     pub fn control(&self) -> Option<ControlId> {
@@ -68,7 +114,7 @@ impl Op {
             | Op::Scroll { control, .. }
             | Op::Drag { control, .. } => Some(*control),
             Op::Press { control, .. } => *control,
-            Op::Open { .. } | Op::Switch { .. } => None,
+            Op::Open { .. } | Op::Switch { .. } | Op::Point { .. } | Op::Inspect { .. } => None,
         }
     }
 
@@ -98,6 +144,10 @@ impl Op {
             Op::Open { app } => format!("open {app:?}"),
             Op::Switch { window } => format!("switch {window:?}"),
             Op::Drag { control, onto } => format!("drag {control} {onto}"),
+            Op::Point { at, pointer, .. } => {
+                format!("{} at {},{} {pointer:?}", self.verb(), at.x, at.y)
+            }
+            Op::Inspect { area } => format!("inspect {area:?}"),
         }
     }
 }

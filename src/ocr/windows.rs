@@ -70,6 +70,44 @@ impl OcrReader for WindowsOcr {
     }
 }
 
+/// The text Windows OCR reads in an 8-bit grey image `width` by `height` pixels, one
+/// line per row of text, or empty when there is none. Unavailable when Windows has no
+/// OCR language for the user or the image is too large. Runs on this PC only.
+pub fn read_gray(
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+) -> std::result::Result<String, OcrUnavailable> {
+    if width == 0 || height == 0 {
+        return Ok(String::new());
+    }
+    thread::Builder::new()
+        .spawn(move || -> Result<String> {
+            let _apartment = Apartment::init()?;
+            let max = OcrEngine::MaxImageDimension()?;
+            if width > max || height > max {
+                return Err(E_FAIL.into());
+            }
+            let engine = OcrEngine::TryCreateFromUserProfileLanguages()?;
+            let crop = Region {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            };
+            let lines = recognize(&engine, crop, &pixels)?;
+            Ok(lines
+                .into_iter()
+                .map(|line| line.text)
+                .collect::<Vec<_>>()
+                .join("\n"))
+        })
+        .map_err(|_| OcrUnavailable)?
+        .join()
+        .map_err(|_| OcrUnavailable)?
+        .map_err(|_| OcrUnavailable)
+}
+
 struct Apartment;
 
 impl Apartment {

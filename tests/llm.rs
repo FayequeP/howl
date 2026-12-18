@@ -168,6 +168,7 @@ fn prompt() -> Prompt {
     Prompt {
         system: "You are the planner.".into(),
         user: "Instruction 1: Type Priya into First name".into(),
+        image: None,
         grammar: "root ::= \"x\"".into(),
     }
 }

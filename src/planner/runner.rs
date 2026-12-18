@@ -1,8 +1,8 @@
 use super::{
-    action::{ActId, Action, ControlId, Op, StepId},
+    action::{ActId, Action, ControlId, Op, Point, Pointer, StepId},
     boundary::{
-        Approval, Approver, Boundaries, Clock, Evidence, Execution, Executor, Inbox, ModelError,
-        Observer, Snapshot,
+        Approval, Approver, Boundaries, Clock, Evidence, Execution, Executor, Image, Inbox,
+        ModelError, Observer, Snapshot,
     },
     grammar::{ACTS_PER_REPLY, Blocked},
     prompt::{self, TurnInput},
@@ -152,6 +152,12 @@ pub struct Task {
     /// The window each key press without a control was planned in. A key press goes
     /// wherever the focus is, so it runs only in that window.
     planned_in: HashMap<ActId, (Option<u64>, String)>,
+    /// How many times the window was looked at for a prompt, whether or not it was
+    /// shown: each look replaces the screenshot of the one before.
+    looks: u32,
+    /// The look each act that points into a screenshot was chosen on: it plays only
+    /// before the next look, a model question's answer included.
+    pointed_in: HashMap<ActId, u32>,
     /// Actions planned after an action of the same reply that can change the screen,
     /// for the screen it would open, each with the last such action before it.
     guesses: HashMap<ActId, ActId>,
@@ -178,6 +184,8 @@ impl Task {
             writing: false,
             shown: None,
             planned_in: HashMap::new(),
+            pointed_in: HashMap::new(),
+            looks: 0,
             guesses: HashMap::new(),
         }
     }
@@ -280,6 +288,31 @@ impl Task {
             self.cancel_guesses();
             let table = hands.observer.snapshot();
             let windows = hands.observer.windows();
+            let vision = model.sees_images();
+            let image = if vision { hands.observer.look() } else { None };
+            self.looks += 1;
+            // An inspect counts once its screenshot is shown, which the request proves
+            // only when the model answers it; until then the plan is kept as it was.
+            let mut unshown = None;
+            if image.is_some() {
+                let inspected: Vec<ActId> = self
+                    .queue
+                    .acts()
+                    .iter()
+                    .filter(|act| {
+                        act.state == ActState::Unverified
+                            && matches!(act.action.op, Op::Inspect { .. })
+                    })
+                    .map(|act| act.action.id)
+                    .collect();
+                if !inspected.is_empty() {
+                    unshown = Some(self.queue.clone());
+                }
+                for act in inspected {
+                    self.queue.confirm(act, "the screenshot was shown".into());
+                }
+                self.queue.seal_all();
+            }
             let plan = self.queue.summary();
             let ids: Vec<ControlId> = table.controls.iter().map(|control| control.id).collect();
             let new_controls: Vec<ControlId> = match &self.shown {
@@ -320,9 +353,14 @@ impl Task {
                 retry_without_keys,
                 lookahead: !model.follows_grammar(),
                 windows: &windows,
+                vision,
+                image: image.as_ref(),
             });
             // Reading the screen can take a while: a stop during the read sends nothing.
             if hands.inbox.stopped() {
+                if let Some(queue) = unshown {
+                    self.queue = queue;
+                }
                 return Outcome::Stopped;
             }
             self.feedback = None;
@@ -387,7 +425,13 @@ impl Task {
                                 });
                                 break 'reading;
                             }
-                            if let Err(problem) = self.queue.apply(&record, &table) {
+                            let refused = match &record {
+                                Record::Act(action) => unseen(&action.op, vision, image.as_ref()),
+                                _ => None,
+                            };
+                            if let Err(problem) =
+                                refused.map_or_else(|| self.queue.apply(&record, &table), Err)
+                            {
                                 error = Some(LineError {
                                     line: parsed.line,
                                     problem,
@@ -404,6 +448,11 @@ impl Task {
                                 if !matches!(action.op, Op::Type { .. }) {
                                     opener = Some(action.id);
                                 }
+                            }
+                            if let Record::Act(action) = &record
+                                && points_into_screenshot(&action.op)
+                            {
+                                self.pointed_in.insert(action.id, self.looks);
                             }
                             if let Record::Act(action) = &record
                                 && matches!(action.op, Op::Press { control: None, .. })
@@ -428,12 +477,26 @@ impl Task {
                     break;
                 }
                 if hands.inbox.stopped() {
+                    if let Some(queue) = unshown.take() {
+                        self.queue = queue;
+                    }
                     return Outcome::Stopped;
                 }
                 match stream.next() {
-                    Some(Ok(chunk)) => parser.push(&chunk),
-                    Some(Err(ModelError(message))) => return Outcome::Stuck(Stuck::Model(message)),
+                    Some(Ok(chunk)) => {
+                        unshown = None;
+                        parser.push(&chunk);
+                    }
+                    Some(Err(ModelError(message))) => {
+                        if let Some(queue) = unshown.take() {
+                            self.queue = queue;
+                        }
+                        return Outcome::Stuck(Stuck::Model(message));
+                    }
                     None => {
+                        if let Some(queue) = unshown.take() {
+                            self.queue = queue;
+                        }
                         parser.finish();
                         stream_ended = true;
                     }
@@ -576,6 +639,20 @@ impl Task {
             return Ok(());
         }
 
+        if self
+            .pointed_in
+            .get(&act)
+            .is_some_and(|look| *look != self.looks)
+        {
+            self.queue.record(
+                act,
+                ActState::Failed(
+                    "it points into an earlier screenshot; point again into this one".into(),
+                ),
+            );
+            return Ok(());
+        }
+
         let attempt = (action.op.signature(), before.fingerprint());
         if self.attempts.get(&attempt).copied().unwrap_or_default() >= self.limits.max_repeats {
             return Err(Interrupt::Stop(Outcome::Stuck(Stuck::Repeated {
@@ -610,7 +687,11 @@ impl Task {
 
         let (number, steps, goal) = self.progress(action.step);
         hands.executor.progress(number, steps, &goal);
-        let state = match hands.executor.execute(&action, &before) {
+        let execution = hands.executor.execute(&action, &before);
+        if let Some(aim) = hands.executor.aimed() {
+            self.queue.aim_point(act, aim);
+        }
+        let state = match execution {
             Execution::Failed(reason) => ActState::Failed(reason),
             Execution::Performed => match hands.observer.evidence(&action, &before) {
                 Evidence::Changed(seen) => ActState::Verified(seen),
@@ -640,6 +721,50 @@ impl Task {
         let steps = (!self.writing).then_some(live.len());
         (index + 1, steps, goal)
     }
+}
+
+/// Whether `op` names pixels of the screenshot it was chosen on.
+fn points_into_screenshot(op: &Op) -> bool {
+    matches!(op, Op::Point { .. } | Op::Inspect { area: Some(_) })
+}
+
+/// Why a point or inspect action cannot be planned: the model does not see images, or
+/// the screenshot it points into was not shown this turn or does not hold the point.
+fn unseen(op: &Op, vision: bool, image: Option<&Image>) -> Option<String> {
+    if !op.sees() {
+        return None;
+    }
+    if !vision {
+        return Some(format!(
+            "\"{}\" needs a model that sees the screen",
+            op.verb()
+        ));
+    }
+    let points = match op {
+        Op::Point {
+            at,
+            pointer: Pointer::Drag(to),
+            ..
+        } => vec![*at, *to],
+        Op::Point { at, .. } => vec![*at],
+        Op::Inspect { area: Some(area) } => vec![Point {
+            x: area.x,
+            y: area.y,
+        }],
+        _ => return None,
+    };
+    let Some(image) = image else {
+        return Some("no screenshot was shown this turn; write inspect first".into());
+    };
+    points
+        .into_iter()
+        .find(|point| point.x >= image.width || point.y >= image.height)
+        .map(|point| {
+            format!(
+                "point {},{} is outside the {}x{} screenshot",
+                point.x, point.y, image.width, image.height
+            )
+        })
 }
 
 /// The one control on `table` named `name` among the controls `op` works on: a text

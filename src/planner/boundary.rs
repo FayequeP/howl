@@ -1,5 +1,5 @@
 use super::{
-    action::{Action, ControlId},
+    action::{Action, ControlId, Point},
     safety::ApprovalRequest,
 };
 use std::{
@@ -54,10 +54,30 @@ impl Snapshot {
     }
 }
 
+/// A screenshot of the target window only, as a PNG file kept in memory.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Image {
+    pub png: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    /// It shows part of the window enlarged, not the whole window.
+    pub zoomed: bool,
+}
+
+impl std::fmt::Debug for Image {
+    /// The size only: a screenshot never reaches a log or a panic message.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Image({}x{})", self.width, self.height)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Prompt {
     pub system: String,
     pub user: String,
+    /// A screenshot sent with the user message. Only a model that
+    /// [sees images](Model::sees_images) is ever given one.
+    pub image: Option<Image>,
     /// GBNF that every reply to this prompt fits, with `control` narrowed to
     /// this turn's ids. A model that can constrain its output, such as a
     /// local llama.cpp server, should use it; others may ignore it, since the
@@ -79,6 +99,12 @@ impl ModelError {
 /// JSON mode, and the grammar in the prompt is optional to honour. Dropping
 /// the stream cancels the reply.
 pub trait Model {
+    /// Whether the model takes a screenshot with a prompt: only a cloud model the user
+    /// switched on, of a kind known to read images.
+    fn sees_images(&self) -> bool {
+        false
+    }
+
     fn reply<'a>(
         &'a mut self,
         prompt: &Prompt,
@@ -123,6 +149,34 @@ pub trait Executor {
     /// or `None` while the model is still writing the plan. `goal` is the model's
     /// own words.
     fn progress(&mut self, _number: usize, _steps: Option<usize>, _goal: &str) {}
+
+    /// Where the point action [`Executor::execute`] last ran was aimed, once the
+    /// executor found it, whether or not it was then sent; taken, so asked once.
+    fn aimed(&mut self) -> Option<Aim> {
+        None
+    }
+}
+
+/// Where a point action was aimed, as the executor itself found it: the window and each
+/// end, and once it had a visible effect, which earlier point actions' own pixels in
+/// that window it changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Aim {
+    pub window: Option<u64>,
+    pub ends: Vec<AimEnd>,
+    /// The ends of earlier point actions in the same window, as they were aimed, whose
+    /// few pixels right around them this action changed.
+    pub changed: Vec<Point>,
+}
+
+/// One end of a point action: the pixel of the window's client area, and the runtime
+/// identity of the UI element there, when one was found, and whether that element is
+/// itself a click target, not a container such as a canvas or pane.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AimEnd {
+    pub at: Point,
+    pub element: Option<Vec<i32>>,
+    pub click_target: bool,
 }
 
 /// What the observer saw after an action. Only `Changed` counts as progress.
@@ -135,11 +189,19 @@ pub enum Evidence {
 
 pub trait Observer {
     fn snapshot(&mut self) -> Snapshot;
+    /// A screenshot of the window for this turn's prompt, when the model needs one,
+    /// such as for a window whose controls UI Automation cannot read. Asked only for a
+    /// model that sees images, once per turn, right after that turn's snapshot.
+    fn look(&mut self) -> Option<Image> {
+        None
+    }
+
     /// The open app windows, front first, each named as
     /// [`crate::actions::open::selectors`] names it, for switching between them.
     fn windows(&mut self) -> Vec<String> {
         Vec::new()
     }
+
     /// Wait a bounded time for the change `action` should cause, compared
     /// with `before`.
     fn evidence(&mut self, action: &Action, before: &Snapshot) -> Evidence;

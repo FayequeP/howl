@@ -71,6 +71,77 @@ once. Unknown keys are refused.
 | `switch` | `window` | | Bring an open window to the front; never starts an app |
 | `drag` | `control`, `onto` | | Drag `control` and drop it onto `onto`, such as a file onto a folder |
 
+### Point actions (a model that sees only)
+
+A cloud model the user switched on, of a kind known to read images (Anthropic,
+ChatGPT sign-in, or OpenAI's own API), can also point into a screenshot of the
+target window. Its system message gets the extra "Seeing the window" rules
+(`prompt::SEEING`); every other model gets the system message unchanged, and
+the parser's error for these verbs tells it they need a model that sees. The
+local model's grammar does not include them.
+
+| `do` | Needs | Optional | Effect |
+|---|---|---|---|
+| `click`, `double`, `hover` | `at`, `what` | | Click, double-click or rest the pointer at a pixel of this turn's screenshot |
+| `scroll` | `at`, `lines`, `what` | | Turn the wheel there |
+| `drag` | `at`, `to`, `what` | | Press at `at`, move to `to`, release |
+| `inspect` | | `box` | Show a fresh screenshot next turn; with `box` (`[x,y,width,height]`), that part enlarged, at most four times |
+
+`at` and `to` are `[x,y]` in pixels of the screenshot the model was shown
+this turn; a point outside it is rejected. `what` names what is there. The key
+order is `at`, `to`, `box`, then `lines`, then `what`, then `confirm`.
+
+A turn carries a screenshot only for a model that sees, only while the cloud
+model is switched on, and only when the controls table is thin (fewer than four
+controls, or UI Automation cannot read the window fully), or on the turn after
+the model wrote `inspect` in that same window, enlarged once for a box. An
+`inspect` counts only once the request carrying that screenshot was answered,
+never in the reply that wrote it nor when the task is stopped before an answer, and never makes good a point action that was
+not confirmed; one Howl cannot capture for fails instead. The screenshot shows the
+window's client area alone, at most 1280 pixels on its long side, and is never
+taken while a password field has, or may have, the keyboard focus, or for a
+window that asks not to be captured. Each screenshot sent is listed in the
+activity log as "a window" and its size; no title or pixels are written. Whether a model sees
+is decided per model: only known image-reading Claude and OpenAI families do.
+
+A point action plays only into the screenshot it was written for, before the
+next look at the window (a question's answer included), and only while the
+window, around each point, still shows what that screenshot showed, checked
+again right before sending; otherwise it fails and the model points again. Before it plays, Howl
+reads what UI Automation finds at each point now and judges by that: a named
+element gets every rule a click on it gets, and every point, whatever is named
+there, is also judged by the text Windows' own OCR reads around it on this PC, or
+asks when OCR cannot read there; a name and that text only add questions, one for
+every risk each names. The model's `what` gets the same rules and can only
+add a question, never take the place of a saved task's floor; every distinct
+risk asks once. A drag between two distinct
+elements always asks as a move, unless UI Automation finds a recycle bin at the drop,
+which asks as a delete; a bin OCR reads at the drop adds a delete; a drag within
+one surface does not ask. A drop needs a destination known not to be a password
+field, and an administrator action is never run. Right before sending, Howl
+brings the window forward, rests the pointer on the start and takes its
+baseline (for a hover, before the pointer moves); a click is not sent when the
+area around the point then differs from the screenshot in its shapes (edges that
+appear or vanish, such as a label or an icon of 8 pixels or more the pointer
+revealed, or a word moved onto the point) or in the words OCR reads there. A hover
+tint, which shifts colours but keeps outlines, still lets the click through, and so
+does a single caret Howl saw blink on its own before the pointer moved, a bar at
+most 3 pixels thick and 64 long; anything larger, or more than one bar, that flickers
+near the point then holds the click. It also refuses if the window changed size, another window covers a
+point, or what is at a point changed. The action counts only when the window's
+pixels change and the change is still there when they settle within 1.5 s;
+otherwise it is "sent, no change confirmed". A task with a point action that was
+held, or sent with no change confirmed, ends as "Not confirmed", not "Done", even
+if its step was cancelled, unless a later action of that step retried it with a
+confirmed effect: the same use of the pointer (a click or double click for either)
+that Howl found aimed into the same window, within 16 pixels of the window and at
+the same UI element, at both ends for a drag; where that element is no click target
+but a container, such as a canvas, the retry must also be within 4 pixels of the held
+point and have changed the held point's own pixel, compared from right before its
+press, with the pointer resting on it, to the capture that showed its change settled. A hover, a scroll, a key press, a click on another
+element or on a painted neighbour, or a point whose element Howl could not identify
+never makes it good.
+
 Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
 `space`, `backspace`, `delete`, `insert`, `home`, `end`, `pageup`,
 `pagedown`, `up`, `down`, `left`, `right`. Modifiers, before the key:

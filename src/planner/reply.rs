@@ -1,4 +1,5 @@
-use super::action::{ActId, Action, ControlId, Op, StepId, UNAIMED, valid_keys};
+use super::action::{ActId, Action, ControlId, Op, Point, Pointer, StepId, UNAIMED, valid_keys};
+use crate::vision::Area;
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::{Map, Value};
 use std::fmt;
@@ -256,10 +257,12 @@ fn parse_fields(fields: &Map<String, Value>) -> Result<Record, String> {
     Err("it must start with \"step\", \"act\", \"cancel\", \"ask\" or \"done\"".into())
 }
 
-const ACT_KEYS: [&str; 13] = [
-    "act", "step", "do", "control", "name", "onto", "text", "option", "keys", "lines", "app",
-    "window", "confirm",
+const ACT_KEYS: [&str; 17] = [
+    "act", "step", "do", "control", "name", "onto", "at", "to", "box", "text", "option", "keys",
+    "lines", "app", "window", "what", "confirm",
 ];
+/// Largest coordinate or size a point or box may name, in screenshot pixels.
+const MAX_PIXEL: u64 = 9999;
 const VERBS: &str = "click, type, toggle, select, press, scroll, open, switch, drag";
 
 struct Line<'a> {
@@ -308,7 +311,12 @@ impl Line<'_> {
         let id: ActId = self.id("act")?;
         let step: StepId = self.id("step")?;
         let verb = self.get("do")?.as_str().unwrap_or_default();
+        let pointed = self.fields.contains_key("at") || matches!(verb, "double" | "hover");
         let (needs, optional): (&[&str], &[&str]) = match verb {
+            "click" | "double" | "hover" if pointed => (&["at", "what"], &[]),
+            "drag" if pointed => (&["at", "to", "what"], &[]),
+            "scroll" if pointed => (&["at", "lines", "what"], &[]),
+            "inspect" => (&[], &["box"]),
             "click" | "toggle" => (&[], &["control", "name"]),
             "type" => (&["text"], &["control", "name"]),
             "select" => (&["control", "option"], &[]),
@@ -319,7 +327,7 @@ impl Line<'_> {
             "drag" => (&["control", "onto"], &[]),
             _ => return Err(format!("\"do\" must be one of {VERBS}")),
         };
-        let fields = &ACT_KEYS[3..12];
+        let fields = &ACT_KEYS[3..ACT_KEYS.len() - 1];
         if let Some(field) = fields.iter().find(|field| {
             self.fields.contains_key(**field) && !needs.contains(field) && !optional.contains(field)
         }) {
@@ -330,6 +338,29 @@ impl Line<'_> {
             .find(|field| !self.fields.contains_key(**field))
         {
             return Err(format!("\"{verb}\" needs \"{field}\""));
+        }
+        let lines = |line: &Self| match line.get("lines")?.as_i64() {
+            Some(lines @ -99..=99) if lines != 0 => Ok(lines as i32),
+            _ => Err("\"lines\" must be a whole number from -99 to 99, not 0".to_owned()),
+        };
+        if pointed {
+            let pointer = match verb {
+                "click" => Pointer::Click,
+                "double" => Pointer::Double,
+                "hover" => Pointer::Hover,
+                "scroll" => Pointer::Scroll(lines(self)?),
+                _ => Pointer::Drag(self.point("to")?),
+            };
+            return self.action(
+                id,
+                step,
+                Op::Point {
+                    at: self.point("at")?,
+                    pointer,
+                    what: self.text("what", MAX_NAME)?,
+                },
+                None,
+            );
         }
         let name = match (
             optional.contains(&"name"),
@@ -388,16 +419,17 @@ impl Line<'_> {
             }
             "scroll" => Op::Scroll {
                 control: control(self)?,
-                lines: match self.get("lines")?.as_i64() {
-                    Some(lines @ -99..=99) if lines != 0 => lines as i32,
-                    _ => {
-                        return Err("\"lines\" must be a whole number from -99 to 99, not 0".into());
-                    }
-                },
+                lines: lines(self)?,
             },
             "drag" => Op::Drag {
                 control: control(self)?,
                 onto: self.id("onto")?,
+            },
+            "inspect" => Op::Inspect {
+                area: match self.fields.contains_key("box") {
+                    true => Some(self.area()?),
+                    false => None,
+                },
             },
             "switch" => Op::Switch {
                 window: self.text("window", MAX_NAME)?,
@@ -406,6 +438,52 @@ impl Line<'_> {
                 app: self.text("app", MAX_APP)?,
             },
         };
+        self.action(id, step, op, name)
+    }
+
+    /// Whole numbers from 0 to 9999 in a list of exactly `count`.
+    fn pixels(&self, field: &str, count: usize) -> Result<Vec<u32>, String> {
+        let problem =
+            || format!("\"{field}\" must be a list of {count} whole numbers from 0 to 9999");
+        let list = self.get(field)?.as_array().ok_or_else(problem)?;
+        if list.len() != count {
+            return Err(problem());
+        }
+        list.iter()
+            .map(|value| match value.as_u64() {
+                Some(pixel @ 0..=MAX_PIXEL) => Ok(pixel as u32),
+                _ => Err(problem()),
+            })
+            .collect()
+    }
+
+    fn point(&self, field: &str) -> Result<Point, String> {
+        let xy = self.pixels(field, 2)?;
+        Ok(Point { x: xy[0], y: xy[1] })
+    }
+
+    fn area(&self) -> Result<Area, String> {
+        let [x, y, width, height] = self.pixels("box", 4)?[..] else {
+            unreachable!("four numbers were checked");
+        };
+        if width == 0 || height == 0 {
+            return Err("\"box\" must have a width and height of at least 1".into());
+        }
+        Ok(Area {
+            x,
+            y,
+            width,
+            height,
+        })
+    }
+
+    fn action(
+        &self,
+        id: ActId,
+        step: StepId,
+        op: Op,
+        name: Option<String>,
+    ) -> Result<Action, String> {
         let confirm = match self.fields.contains_key("confirm") {
             true => Some(self.text("confirm", MAX_TEXT)?),
             false => None,
@@ -546,6 +624,109 @@ mod tests {
             (
                 r#"{"act":4,"step":3,"do":"drag","control":12,"onto":0}"#,
                 "\"onto\" must be a whole number from 1 to 9999",
+            ),
+        ] {
+            assert_eq!(problem(line), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn point_actions_name_pixels_of_the_screenshot_and_what_is_there() {
+        let act = |line: &str| match parse_line(line) {
+            Ok(Record::Act(action)) => action.op,
+            other => panic!("{line}: {other:?}"),
+        };
+        let at = Point { x: 120, y: 340 };
+        let what = || "blue clip".to_owned();
+        assert_eq!(
+            act(r#"{"act":4,"step":2,"do":"click","at":[120,340],"what":"blue clip"}"#),
+            Op::Point {
+                at,
+                pointer: Pointer::Click,
+                what: what()
+            }
+        );
+        assert_eq!(
+            act(r#"{"act":4,"step":2,"do":"double","at":[120,340],"what":"blue clip"}"#),
+            Op::Point {
+                at,
+                pointer: Pointer::Double,
+                what: what()
+            }
+        );
+        assert_eq!(
+            act(r#"{"act":4,"step":2,"do":"hover","at":[120,340],"what":"blue clip"}"#),
+            Op::Point {
+                at,
+                pointer: Pointer::Hover,
+                what: what()
+            }
+        );
+        assert_eq!(
+            act(r#"{"act":4,"step":2,"do":"scroll","at":[120,340],"lines":-3,"what":"blue clip"}"#),
+            Op::Point {
+                at,
+                pointer: Pointer::Scroll(-3),
+                what: what()
+            }
+        );
+        assert_eq!(
+            act(
+                r#"{"act":4,"step":2,"do":"drag","at":[120,340],"to":[480,0],"what":"blue clip","confirm":"Move it?"}"#
+            ),
+            Op::Point {
+                at,
+                pointer: Pointer::Drag(Point { x: 480, y: 0 }),
+                what: what()
+            }
+        );
+        assert_eq!(
+            act(r#"{"act":4,"step":2,"do":"inspect"}"#),
+            Op::Inspect { area: None }
+        );
+        assert_eq!(
+            act(r#"{"act":4,"step":2,"do":"inspect","box":[10,20,300,200]}"#),
+            Op::Inspect {
+                area: Some(Area {
+                    x: 10,
+                    y: 20,
+                    width: 300,
+                    height: 200
+                })
+            }
+        );
+        for (line, expected) in [
+            (
+                r#"{"act":4,"step":2,"do":"click","at":[120,340]}"#,
+                r#""click" needs "what""#,
+            ),
+            (
+                r#"{"act":4,"step":2,"do":"hover","what":"x"}"#,
+                r#""hover" needs "at""#,
+            ),
+            (
+                r#"{"act":4,"step":2,"do":"drag","at":[1,2],"what":"x"}"#,
+                r#""drag" needs "to""#,
+            ),
+            (
+                r#"{"act":4,"step":2,"do":"click","control":3,"at":[1,2],"what":"x"}"#,
+                r#""click" does not take "control""#,
+            ),
+            (
+                r#"{"act":4,"step":2,"do":"click","at":[1],"what":"x"}"#,
+                r#""at" must be a list of 2 whole numbers from 0 to 9999"#,
+            ),
+            (
+                r#"{"act":4,"step":2,"do":"click","at":[-1,2],"what":"x"}"#,
+                r#""at" must be a list of 2 whole numbers from 0 to 9999"#,
+            ),
+            (
+                r#"{"act":4,"step":2,"do":"inspect","box":[1,2,0,5]}"#,
+                r#""box" must have a width and height of at least 1"#,
+            ),
+            (
+                r#"{"act":4,"step":2,"do":"click","what":"x","at":[1,2]}"#,
+                r#"keys must come in this order: "act", "step", "do", "at", "what""#,
             ),
         ] {
             assert_eq!(problem(line), expected, "{line}");

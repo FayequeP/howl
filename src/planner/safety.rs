@@ -1,5 +1,5 @@
 use super::{
-    action::{ActId, Action, ControlId, Op, StepId},
+    action::{ActId, Action, ControlId, Op, Pointer, StepId},
     boundary::{Control, Snapshot},
 };
 use crate::{
@@ -205,18 +205,39 @@ fn by_window(window: &str) -> Impact {
     }
 }
 
+/// The risk word lists, most serious first.
+const RISK_WORDS: [(&[&str], Impact); 5] = [
+    (INSTALL, Impact::Install),
+    (PERMISSIONS, Impact::Permissions),
+    (PAY, Impact::Pay),
+    (DELETE, Impact::Delete),
+    (SEND, Impact::Send),
+];
+
 fn by_own_words(text: &str) -> Impact {
     let words = words(text);
-    [
-        (INSTALL, Impact::Install),
-        (PERMISSIONS, Impact::Permissions),
-        (PAY, Impact::Pay),
-        (DELETE, Impact::Delete),
-        (SEND, Impact::Send),
-    ]
-    .into_iter()
-    .find(|(phrases, _)| mentions(&words, phrases))
-    .map_or(Impact::Routine, |(_, impact)| impact)
+    RISK_WORDS
+        .into_iter()
+        .find(|(phrases, _)| mentions(&words, phrases))
+        .map_or(Impact::Routine, |(_, impact)| impact)
+}
+
+/// Every risk `text` names, not just the most serious, as one label read at a point,
+/// such as OCR's lines around it, can name several: by the risk word lists over the
+/// whole text, and by the product's classifier on each line.
+fn every_named_risk(text: &str) -> Vec<Impact> {
+    let words = words(text);
+    RISK_WORDS
+        .into_iter()
+        .filter(|(phrases, _)| mentions(&words, phrases))
+        .map(|(_, impact)| impact)
+        .chain(text.lines().map(by_product_words))
+        .collect()
+}
+
+/// Whether a drop onto `name` deletes what is dropped, as onto a recycle bin or trash.
+pub fn drops_into_bin(name: &str) -> bool {
+    by_product(drop_impact(name)) == Impact::Delete
 }
 
 /// Keys whose effect does not depend on the control they reach.
@@ -555,6 +576,69 @@ pub fn classify(action: &Action, snapshot: &Snapshot) -> Impact {
         Op::Open { app } => open_impact(app),
         Op::Switch { .. } => Impact::Routine,
         Op::Drag { onto, .. } => drag_impact(target, snapshot.control(*onto), snapshot),
+        Op::Point { pointer, what, .. } => point_impacts(*pointer, what, &[], &[], false, snapshot)
+            .first()
+            .copied()
+            .unwrap_or(Impact::Routine),
+        Op::Inspect { .. } => Impact::Routine,
+    }
+}
+
+/// Every question a point action asks, each once: a point action that can activate
+/// something (a click, a double click, or a drag, which presses and releases) gets
+/// every rule a click on a control gets, by the model's own name for what is there,
+/// which can only add a question, and by each control Howl itself finds at the points,
+/// as in `hits`. A drop onto a recycle bin or trash, as Howl reads the destination in
+/// `onto`, deletes what is dropped,
+/// and any other drag between two distinct elements, `between`, moves something, so
+/// it asks as a move whatever else asks. Hovering and scrolling activate nothing.
+pub fn point_impacts(
+    pointer: Pointer,
+    what: &str,
+    hits: &[Control],
+    onto: &[Control],
+    between: bool,
+    screen: &Snapshot,
+) -> Vec<Impact> {
+    if matches!(pointer, Pointer::Hover | Pointer::Scroll(_)) {
+        return Vec::new();
+    }
+    let mut impacts = Vec::new();
+    let mut add = |impact: Impact| {
+        if impact.needs_approval() && !impacts.contains(&impact) {
+            impacts.push(impact);
+        }
+    };
+    for row in hits {
+        add(activation(row, screen));
+        every_named_risk(&row.name).into_iter().for_each(&mut add);
+    }
+    let deletes = onto.iter().any(|onto| drops_into_bin(&onto.name));
+    if deletes {
+        add(Impact::Delete);
+    } else if between {
+        add(Impact::Move);
+    }
+    add(activation(&named(what), screen));
+    every_named_risk(what).into_iter().for_each(add);
+    impacts
+}
+
+/// The name, of the model's label for what is at a point and the controls Howl finds
+/// there, that names an administrator action, which Howl never runs, by point or by id.
+pub fn point_blocked<'a>(what: &'a str, hits: &'a [Control]) -> Option<&'a str> {
+    std::iter::once(what)
+        .chain(hits.iter().map(|row| row.name.as_str()))
+        .find(|name| named_impact(name) == ProductImpact::AdminOrUac)
+}
+
+fn named(name: &str) -> Control {
+    Control {
+        id: 0,
+        role: "other".into(),
+        name: name.into(),
+        value: String::new(),
+        enabled: true,
     }
 }
 
@@ -605,6 +689,8 @@ pub enum Slot<'a> {
     App(&'a str),
     /// The window's title.
     Window(&'a str),
+    /// The model's name for what is at a point.
+    Label(&'a str),
 }
 
 /// Describe an action from Howl's own data, for the approval prompt.
@@ -613,7 +699,9 @@ pub fn describe(action: &Action, snapshot: &Snapshot) -> String {
         Slot::Text(text) => quote(text, 80),
         Slot::Keys(keys) => keys.to_owned(),
         Slot::Control(row) => quote(&row.name, 60),
-        Slot::Option(text) | Slot::App(text) | Slot::Window(text) => quote(text, 60),
+        Slot::Option(text) | Slot::App(text) | Slot::Window(text) | Slot::Label(text) => {
+            quote(text, 60)
+        }
     })
 }
 
@@ -655,6 +743,22 @@ pub fn describe_with(op: &Op, snapshot: &Snapshot, show: &dyn Fn(Slot<'_>) -> St
         Op::Drag { control: id, onto } => {
             format!("Drag {} onto {}", control(*id), control(*onto))
         }
+        Op::Point { at, pointer, what } => {
+            let what = show(Slot::Label(what));
+            let (x, y) = (at.x, at.y);
+            match pointer {
+                Pointer::Click => format!("Click {what} at {x},{y}"),
+                Pointer::Double => format!("Double-click {what} at {x},{y}"),
+                Pointer::Hover => format!("Point at {what} at {x},{y}"),
+                Pointer::Scroll(lines) => format!("Scroll {what} at {x},{y} by {lines} lines"),
+                Pointer::Drag(to) => format!("Drag {what} from {x},{y} to {},{}", to.x, to.y),
+            }
+        }
+        Op::Inspect { area: None } => "Look at the whole window".to_owned(),
+        Op::Inspect { area: Some(area) } => format!(
+            "Look closer at {}x{} pixels from {},{}",
+            area.width, area.height, area.x, area.y
+        ),
     };
     format!("{what} in {}", show(Slot::Window(&snapshot.window)))
 }
@@ -671,6 +775,10 @@ pub fn approval_for(
     floor: Impact,
 ) -> Option<ApprovalRequest> {
     let impact = match (classify(action, snapshot), &action.op) {
+        // A point is judged by its model's label alone until Howl reads what is there,
+        // and a label can only add a question: the floor's question comes first, and
+        // the executor asks the label's and what it finds after.
+        (_, Op::Point { .. }) if floor.needs_approval() => floor,
         (Impact::Routine, Op::Type { text, .. })
             if !given(text, instructions) || reads_as_keys(text) =>
         {
@@ -1656,6 +1764,182 @@ mod tests {
                 row.name
             );
         }
+    }
+
+    #[test]
+    fn a_point_action_asks_every_risk_it_carries_and_never_runs_an_administrator_action() {
+        let at = crate::planner::action::Point { x: 90, y: 50 };
+        let canvas = Snapshot {
+            version: 1,
+            window: "Documents".into(),
+            window_id: None,
+            controls: Vec::new(),
+            focus: None,
+        };
+        let impacts = |pointer, what: &str, hits: &[Control], onto: &[Control], between| {
+            point_impacts(pointer, what, hits, onto, between, &canvas)
+        };
+        let (send, delete, bin, folder) = (
+            control("Send"),
+            control("Delete"),
+            control("Recycle Bin"),
+            control("Archive"),
+        );
+        assert_eq!(
+            impacts(
+                Pointer::Click,
+                "Send",
+                std::slice::from_ref(&delete),
+                &[],
+                false
+            ),
+            [Impact::Delete, Impact::Send],
+            "a label adds a question and never replaces what Howl found"
+        );
+        assert_eq!(
+            impacts(
+                Pointer::Drag(at),
+                "item",
+                &[send.clone(), delete.clone()],
+                std::slice::from_ref(&delete),
+                true
+            ),
+            [Impact::Send, Impact::Delete, Impact::Move],
+            "a risky source does not hide a risky destination, nor the move"
+        );
+        assert_eq!(
+            impacts(
+                Pointer::Drag(at),
+                "Report.txt",
+                &[control("Report.txt"), bin.clone()],
+                std::slice::from_ref(&bin),
+                true
+            ),
+            [Impact::Delete]
+        );
+        assert_eq!(
+            impacts(
+                Pointer::Drag(at),
+                "Report.txt",
+                &[control("Report.txt"), folder.clone()],
+                std::slice::from_ref(&folder),
+                true
+            ),
+            [Impact::Move]
+        );
+        assert_eq!(
+            impacts(
+                Pointer::Drag(at),
+                "Send",
+                &[control("Report.txt"), folder.clone()],
+                std::slice::from_ref(&folder),
+                true
+            ),
+            [Impact::Move, Impact::Send],
+            "a label adds to the move and never takes its place"
+        );
+        assert_eq!(
+            impacts(Pointer::Drag(at), "stroke", &[], &[], false),
+            [],
+            "a drag within one surface moves nothing between elements"
+        );
+        assert_eq!(impacts(Pointer::Hover, "Send", &[send], &[], false), []);
+
+        let admin = [control("Run as administrator")];
+        assert_eq!(
+            point_blocked("blue button", &admin),
+            Some("Run as administrator")
+        );
+        assert_eq!(
+            point_blocked("Run as administrator", &[]),
+            Some("Run as administrator")
+        );
+        assert_eq!(point_blocked("blue button", &[folder]), None);
+    }
+
+    #[test]
+    fn a_point_action_asks_by_what_is_there_and_never_less_than_a_click_on_it() {
+        use crate::planner::action::Point;
+        let at = Point { x: 40, y: 50 };
+        let point = |pointer, what: &str| {
+            act(Op::Point {
+                at,
+                pointer,
+                what: what.into(),
+            })
+        };
+        let canvas = Snapshot {
+            version: 1,
+            window: "Untitled - Paint".into(),
+            window_id: None,
+            controls: Vec::new(),
+            focus: None,
+        };
+        for (pointer, what, impact) in [
+            (Pointer::Click, "red square", Impact::Routine),
+            (Pointer::Click, "Send button", Impact::Send),
+            (Pointer::Double, "Delete layer", Impact::Delete),
+            (Pointer::Drag(at), "Pay now", Impact::Pay),
+            (Pointer::Click, "Install update", Impact::Install),
+            (Pointer::Hover, "Send button", Impact::Routine),
+            (Pointer::Scroll(3), "Delete list", Impact::Routine),
+        ] {
+            assert_eq!(classify(&point(pointer, what), &canvas), impact, "{what}");
+        }
+        assert_eq!(
+            classify(&act(Op::Inspect { area: None }), &canvas),
+            Impact::Routine
+        );
+
+        let send = control("Send");
+        assert_eq!(
+            point_impacts(
+                Pointer::Click,
+                "blue square",
+                std::slice::from_ref(&send),
+                &[],
+                false,
+                &canvas
+            ),
+            [Impact::Send],
+            "the control Howl finds at the point counts whatever the model calls it"
+        );
+        let ok = control("OK");
+        let dialog = Snapshot {
+            window: "Delete file".into(),
+            ..canvas.clone()
+        };
+        assert_eq!(
+            point_impacts(Pointer::Click, "button", &[ok], &[], false, &dialog),
+            [Impact::Delete]
+        );
+        assert_eq!(
+            describe(
+                &point(Pointer::Drag(Point { x: 90, y: 50 }), "clip"),
+                &canvas
+            ),
+            "Drag \"clip\" from 40,50 to 90,50 in \"Untitled - Paint\""
+        );
+
+        for label in ["red square", "Install"] {
+            let request = approval_for(&point(Pointer::Click, label), &canvas, &[], Impact::Send)
+                .expect("a saved task's floor asks");
+            assert_eq!(
+                request.impact,
+                Impact::Send,
+                "a label never replaces the floor"
+            );
+        }
+
+        let mut asked = point(Pointer::Click, "red square");
+        asked.confirm = Some("Fill it?".into());
+        let request = approval_for(&asked, &canvas, &[], Impact::Routine)
+            .expect("the model's question adds one");
+        assert_eq!(request.impact, Impact::Routine);
+        assert_eq!(
+            request.description,
+            "Click \"red square\" at 40,50 in \"Untitled - Paint\""
+        );
     }
 
     #[test]

@@ -183,6 +183,9 @@ mod trial {
                     Err("that control does not support it".into())
                 }
                 Op::Open { app } => Err(format!("{app} is not installed")),
+                Op::Point { .. } | Op::Inspect { .. } => {
+                    Err("this trial's model does not see the screen".into())
+                }
                 Op::Switch { window } => Err(format!("no open window is {window}")),
             }
         }

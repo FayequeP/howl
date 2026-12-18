@@ -31,6 +31,8 @@ pub enum InputStep {
     Press(Held),
     Release(Held),
     Pause(Duration),
+    /// Turn the mouse wheel where the pointer is by this many lines; negative scrolls up.
+    Wheel(i32),
 }
 
 pub trait InputSink {
@@ -222,7 +224,7 @@ impl Holding<'_> {
                     self.send(step)?;
                     self.held.retain(|&other| other != input);
                 }
-                InputStep::MoveTo { .. } => self.send(step)?,
+                InputStep::MoveTo { .. } | InputStep::Wheel(_) => self.send(step)?,
             }
         }
         Ok(())
@@ -258,6 +260,7 @@ impl Holding<'_> {
                     InputStep::MoveTo { .. } => {
                         self.sink.send_cleanup(step);
                     }
+                    InputStep::Wheel(_) => {}
                 }
             }
         }
@@ -343,6 +346,15 @@ pub fn drag_steps(from: (i32, i32), to: (i32, i32)) -> Vec<InputStep> {
         InputStep::Release(Held::Mouse(Button::Left)),
     ]);
     steps
+}
+
+/// Move to a point and turn the wheel there.
+pub fn scroll_steps(at: (i32, i32), lines: i32) -> Vec<InputStep> {
+    vec![
+        InputStep::MoveTo { x: at.0, y: at.1 },
+        InputStep::Pause(Duration::from_millis(30)),
+        InputStep::Wheel(lines),
+    ]
 }
 
 /// Move to a point and click once or twice with one button.

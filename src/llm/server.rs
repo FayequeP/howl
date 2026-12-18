@@ -173,6 +173,7 @@ impl Server {
             let system_only = Prompt {
                 system: prompt.system.clone(),
                 user: String::new(),
+                image: None,
                 grammar: String::new(),
             };
             let mut body = request_body(1, &system_only);
@@ -797,6 +798,7 @@ mod tests {
         let prompt = Prompt {
             system: "sys".into(),
             user: "user".into(),
+            image: None,
             grammar: "root ::= \"x\"".into(),
         };
         let body = request_body(config().max_reply_tokens, &prompt);

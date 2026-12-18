@@ -4,7 +4,7 @@ pub mod contract;
 mod windows;
 
 #[cfg(windows)]
-pub use windows::WindowsOcr;
+pub use windows::{WindowsOcr, read_gray};
 
 use contract::{OcrReader, OcrUnavailable, Region, TextLine};
 
