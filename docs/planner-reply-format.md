@@ -52,7 +52,7 @@ after a step line (rule 1).
 | `cancel` | cancel | Step id |
 | `ask`, `done` | ask, done | Text, 1 to 300 characters |
 
-Text fields hold 1 to 300 characters, except `app`, `window` and `option` (1 to 100).
+Text fields hold 1 to 300 characters, except `window` and `option` (1 to 100) and `app` (1 to 900).
 Keys come in the order the examples and the grammar show, each at most
 once. Unknown keys are refused.
 
@@ -294,7 +294,7 @@ Cancel a step and ask:
 GBNF for llama.cpp. It forces the structure, the key order, the key names the
 parser accepts (modifiers in the order ctrl, alt, shift, win), and text that
 is not all blank and fits the parser's limits (300 characters, 100 for
-`option` and `app`). Text may start with up to 16 blanks, and then holds up
+`option` and `window`, 900 for `app`). Text may start with up to 16 blanks, and then holds up
 to 17 fewer characters. The parser still checks ids. Every reply must fit it.
 
 Each turn, `grammar::for_turn` sends the local model a stricter grammar built
@@ -332,7 +332,7 @@ toggle  ::= "\"toggle\",\"control\":" control
 select  ::= "\"select\",\"control\":" control ",\"option\":" name
 press   ::= "\"press\"" (",\"control\":" control)? ",\"keys\":" keys
 scroll  ::= "\"scroll\",\"control\":" control ",\"lines\":" lines
-open    ::= "\"open\",\"app\":" name
+open    ::= "\"open\",\"app\":" app
 switch  ::= "\"switch\",\"window\":" name
 drag    ::= "\"drag\",\"control\":" control ",\"onto\":" control
 confirm ::= ",\"confirm\":" text
@@ -346,6 +346,7 @@ keys    ::= "\"" "ctrl+"? "alt+"? "shift+"? "win+"? key "\""
 key     ::= [a-z0-9] | "f" ([1-9] | "1" [0-9] | "2" [0-4]) | "enter" | "tab" | "esc" | "space" | "backspace" | "delete" | "insert" | "home" | "end" | "pageup" | "pagedown" | "up" | "down" | "left" | "right"
 text    ::= "\"" (lead char{0,299} | blank{1,16} lead char{0,283}) "\""
 name    ::= "\"" (lead char{0,99} | blank{1,16} lead char{0,83}) "\""
+app     ::= "\"" (lead char{0,899} | blank{1,16} lead char{0,883}) "\""
 lead    ::= [^"\\\x00-\x20\x7F\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000] | "\\" ["\\/]
 blank   ::= [\x20\x85\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000] | "\\" [tnrf]
 char    ::= [^"\\\x00-\x1F] | "\\" (["\\/bfnrt] | "u" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F])
