@@ -796,6 +796,28 @@ fn path_tokens(text: &str) -> Vec<String> {
     .collect()
 }
 
+/// Whether `said` holds `name` exactly as written, outside double quotes, with only a
+/// space, an opening bracket or the start before it and a space, a sentence mark or the
+/// end after it.
+fn written_unquoted(said: &str, name: &str) -> bool {
+    let edge = |c: Option<char>| c.is_none_or(char::is_whitespace);
+    !name.is_empty()
+        && said.match_indices(name).any(|(at, _)| {
+            let opened = said[..at]
+                .chars()
+                .filter(|c| matches!(c, '"' | '\u{201c}' | '\u{201d}'))
+                .count();
+            let before = said[..at].chars().next_back();
+            let mut after = said[at + name.len()..].chars();
+            opened % 2 == 0
+                && (edge(before) || before == Some('('))
+                && match after.next() {
+                    Some(c) if ".,;:!?)".contains(c) => edge(after.next()),
+                    c => edge(c),
+                }
+        })
+}
+
 /// `text`, a target or label a model wrote, as the activity log may hold it when the
 /// model was shown `noted` (the user's notes and recent tasks). Text is split into
 /// words before each word is folded with [`fold`], on both sides.
@@ -836,17 +858,14 @@ pub fn hide_noted(text: &str, noted: &[String], said: &str, shown: &[String]) ->
     let whole = fold(bare);
     // Said only as whole tokens in a row and shown only as a control's whole name or
     // value, so C:\R&D is not known from C:\R&D\Plans, C:\R&D(2026) or C:\R&D Plans.
-    // The target is one name, which the request may hold quoted or not, so either of
-    // its readings counts: split as one double-quoted name, or as written.
-    let request = path_tokens(said);
-    let in_words = [path_tokens(&format!("\"{bare}\"")), path_tokens(bare)]
-        .iter()
-        .any(|target| {
-            !target.is_empty()
-                && request
-                    .windows(target.len())
-                    .any(|run| run == target.as_slice())
-        });
+    // The target is one name: said when it is a whole double-quoted operand of the
+    // request, or when the request writes it the same way outside quotes.
+    let target = path_tokens(&format!("\"{bare}\""));
+    let in_words = !target.is_empty()
+        && path_tokens(said)
+            .windows(target.len())
+            .any(|run| run == target.as_slice())
+        || written_unquoted(&fold(said), &whole);
     let on_screen = !whole.is_empty() && shown.iter().any(|shown| unquoted(shown) == whole);
     if in_words || on_screen {
         return text.to_string();

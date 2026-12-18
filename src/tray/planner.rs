@@ -5917,7 +5917,9 @@ mod tests {
 
     #[test]
     fn user_named_folders_stay_in_the_audit_under_a_parent_note() {
-        let mut rows: Vec<(String, &str, bool)> = Vec::new();
+        let parent = r"My case files are in C:\Cases";
+        let joined = r#"My usual folder is "C:\Cases\Smith,Jane""#;
+        let mut rows: Vec<(&str, String, &str, bool)> = Vec::new();
         for name in [
             r"C:\Cases\Smith, Jane",
             r"C:\Cases\Smith,Jane",
@@ -5925,32 +5927,37 @@ mod tests {
         ] {
             for (open, close) in [("\"", "\""), ("\u{201c}", "\u{201d}"), ("", "")] {
                 rows.push((
+                    parent,
                     format!("Review the folder {open}{name}{close} and list the reports"),
                     name,
                     true,
                 ));
             }
-            rows.push((format!("Open {name}"), name, true));
+            rows.push((parent, format!("Open {name}"), name, true));
         }
-        rows.push((
-            r#"Review the folder "C:\Cases\Smith,Jane" and list the reports"#.to_owned(),
-            r"C:\Cases\Smith",
-            false,
-        ));
-        rows.push((
-            r#"Compare the folders "C:\Cases\Smith","C:\Reports" and list differences"#.to_owned(),
-            r"C:\Cases\Smith",
-            true,
-        ));
-        rows.push((
-            r#"Compare the folders "C:\Cases\Smith","C:\Reports" and list differences"#.to_owned(),
-            r"C:\Reports",
-            true,
-        ));
-        for (instruction, target, logged) in rows {
+        let quoted_join = r#"Review the folder "C:\Cases\Smith,Jane" and list the reports"#;
+        let quoted_space = r#"Review the folder "C:\Cases\Smith Jane" and list the reports"#;
+        let unquoted_space = r"Review the folder C:\Cases\Smith Jane and list the reports";
+        let two_operands =
+            r#"Compare the folder "C:\Cases\Smith", "Jane's draft", and list their differences"#;
+        let p1 = r#"Compare the folders "C:\Cases\Smith","C:\Reports" and list differences"#;
+        for (note, instruction, target, logged) in [
+            (parent, quoted_join, r"C:\Cases\Smith", false),
+            (joined, quoted_space, r"C:\Cases\Smith Jane", true),
+            (joined, quoted_space, r"C:\Cases\Smith,Jane", false),
+            (joined, two_operands, r"C:\Cases\Smith", true),
+            (joined, two_operands, r"C:\Cases\Smith,Jane", false),
+            (joined, unquoted_space, r"C:\Cases\Smith,Jane", false),
+            (parent, p1, r"C:\Cases\Smith", true),
+            (parent, p1, r"C:\Reports", true),
+        ] {
+            rows.push((note, instruction.to_owned(), target, logged));
+        }
+        let mut wrong = Vec::new();
+        for (note, instruction, target, logged) in rows {
             let mut planned = task(&instruction);
             let mut context = Context::default();
-            context.notes.set_about(r"My case files are in C:\Cases");
+            context.notes.set_about(note);
             planned.set_context(context);
             let act = format!(
                 r#"{{"act":1,"step":1,"do":"open","app":{},"confirm":"Open this folder?"}}"#,
@@ -5963,12 +5970,11 @@ mod tests {
             assert_eq!(rig.questions.len(), 1, "{instruction}");
             let lines = rig.log_lines().join("\n");
             assert!(lines.contains("declined by you"), "{lines}");
-            assert_eq!(
-                lines.matches(target).count(),
-                if logged { 2 } else { 0 },
-                "{instruction} -> {target}: {lines}"
-            );
+            if lines.matches(target).count() != if logged { 2 } else { 0 } {
+                wrong.push(format!("{note} | {instruction} -> {target}: {lines}"));
+            }
         }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]
