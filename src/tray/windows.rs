@@ -905,6 +905,8 @@ impl App {
         }
         self.last_request += 1;
         self.active_request = self.last_request;
+        // A Stop kept the last request quiet; this one may answer aloud again.
+        self.speech.next_request();
         // Each request has its own line, so a correction never runs with the next one.
         self.corrections = CorrectionLine::default();
         self.controls
@@ -972,8 +974,11 @@ impl App {
         }
         if on {
             self.speech.set_enabled(true);
+            // Turning replies on is about no request, so a Stop of the last one
+            // does not keep it quiet.
+            self.speech.next_request();
             if announce {
-                self.say(reply_speech::REPLIES_ON);
+                self.speak(reply_speech::REPLIES_ON);
             }
         } else {
             self.speech.switched_off(&mut self.speech_window);
@@ -986,8 +991,23 @@ impl App {
 
     /// Say one fixed sentence and keep the Esc-twice watch on for as long as it may
     /// play. A reply is never spoken when the user turned spoken replies off.
+    /// Nothing is said for a request the user stopped, even when its end arrives before
+    /// the tray has handled the Stop itself.
     fn say(&mut self, text: &'static str) {
         if !self.speech.enabled() {
+            return;
+        }
+        if self.active_request != 0 && self.controls.stop_check(self.active_request).stopped() {
+            self.speech.stopped_by_user();
+            return;
+        }
+        self.speak(text);
+    }
+
+    /// Say one fixed sentence that belongs to no request, and keep the Esc-twice watch
+    /// on for as long as it may play.
+    fn speak(&mut self, text: &'static str) {
+        if !self.speech.enabled() || self.speech.hushed() {
             return;
         }
         self.begin_reply();
@@ -1089,6 +1109,11 @@ impl App {
     }
 
     fn start_voice(&mut self, hold_mode: HoldMode) {
+        // The user is about to speak: cut off a reply still playing, so it neither
+        // talks over them nor reaches the microphone.
+        if reply_speech::barge_in(&self.speech, &mut self.speech_window, Instant::now()) {
+            self.hush();
+        }
         if self.mic.is_open() {
             // Live owns the microphone: the shortcut does not close it under it.
             if !self.live.is_on() {
@@ -1644,6 +1669,7 @@ impl App {
         // explicit stop keeps it closed.
         self.reopen_mic = false;
         self.hush();
+        self.speech.stopped_by_user();
         self.question.clear();
         if let Some(capture) = self.correction_capture.take() {
             capture.cancel.store(true, Ordering::Relaxed);
@@ -1798,6 +1824,8 @@ impl App {
         let answer = if approved {
             Answer::Approved
         } else if stop.stopped() {
+            // Nothing more is said for the command the user stopped.
+            self.speech.stopped_by_user();
             Answer::Stopped
         } else {
             Answer::Declined
@@ -1814,6 +1842,7 @@ impl App {
                     unsafe { set_text(self.result, STILL_WORKING) };
                     return;
                 }
+                self.speech.next_request();
                 self.begin_reply();
                 self.watch_speech();
                 // The box counts as a question: a spoken stop is watched and answers
@@ -1830,6 +1859,9 @@ impl App {
                     &stop,
                 );
                 self.prompt_closed();
+                if stop.stopped() {
+                    self.speech.stopped_by_user();
+                }
                 if !self.begin_saved_task(None) {
                     unsafe { set_text(self.result, &reply.message) };
                     return;
@@ -2238,7 +2270,8 @@ impl App {
         if reason == LiveEnd::Quiet {
             // Said first: putting replies back can switch the voice off, and a
             // default install had them off before Live turned them on.
-            self.say(live_session::ENDED);
+            // About no request, so a Stop of an earlier one does not keep it quiet.
+            self.speak(live_session::ENDED);
             self.show_live_notice(live_session::ENDED);
             // The setting goes back without cutting the sentence just spoken.
             self.speech.set_offered(before.speak);
