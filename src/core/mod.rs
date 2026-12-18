@@ -95,9 +95,10 @@ impl Engine<'_> {
                 | StepOutcome::Skipped
                 | StepOutcome::PasswordField => SkillStop::Blocked,
                 StepOutcome::ActionFailed(error) => SkillStop::ActionFailed(error),
-                StepOutcome::Unmatched | StepOutcome::Ambiguous | StepOutcome::Shown => {
-                    SkillStop::Unresolved
-                }
+                StepOutcome::Unmatched
+                | StepOutcome::Ambiguous
+                | StepOutcome::Shown
+                | StepOutcome::UnreadWindow => SkillStop::Unresolved,
             };
             return stop(reason);
         }
@@ -243,13 +244,12 @@ impl InstructionLoop<'_> {
             report.outcome = outcome;
             return report;
         }
-        // The field may have filled in while the action was outlined.
-        let typing = match report.approved {
-            false => typing_impact(&proposal.action.operation, &mut *self.scope, target),
-            true => Impact::Routine,
-        };
-        if typing != Impact::Routine {
-            proposal.impact = with_typing(proposal.impact, typing);
+        // The field may have filled in while the action was outlined, which can add a
+        // question even to a step already approved as something else.
+        let typing = typing_impact(&proposal.action.operation, &mut *self.scope, target);
+        let impact = with_typing(proposal.impact, typing);
+        if impact != proposal.impact {
+            proposal.impact = impact;
             report.impact = Some(proposal.impact);
             if let Decision::Confirm(impact) = self.safety.assess(&proposal) {
                 let planned = Planned {
@@ -483,7 +483,7 @@ impl InstructionLoop<'_> {
             Gesture::Choose { menu, .. } => self.scope.bounds(menu.target()),
             _ => None,
         };
-        let foreground = self.settings.route == Route::ForegroundAllowed;
+        let foreground = self.settings.route.allows_foreground();
         let InstructionLoop {
             scope,
             safety,

@@ -15,15 +15,20 @@ end     ::= ask | done
 nl      ::= "\n"
 step    ::= "{\"step\":" id ",\"goal\":" text "}"
 act     ::= "{\"act\":" id ",\"step\":" id ",\"do\":" op confirm? "}"
-op      ::= click | type | toggle | select | press | scroll | open | drag
-click   ::= "\"click\",\"control\":" control
-type    ::= "\"type\",\"control\":" control ",\"text\":" text
-toggle  ::= "\"toggle\",\"control\":" control
+op      ::= click | type | toggle | select | press | scroll | open | switch | drag | double | focus | wait
+click   ::= "\"click\"," target
+type    ::= "\"type\"," target ",\"text\":" text
+toggle  ::= "\"toggle\"," target
 select  ::= "\"select\",\"control\":" control ",\"option\":" name
 press   ::= "\"press\"" (",\"control\":" control)? ",\"keys\":" keys
 scroll  ::= "\"scroll\",\"control\":" control ",\"lines\":" lines
-open    ::= "\"open\",\"app\":" name
+open    ::= "\"open\",\"app\":" app
+switch  ::= "\"switch\",\"window\":" name
 drag    ::= "\"drag\",\"control\":" control ",\"onto\":" control
+double  ::= "\"double\"," target
+focus   ::= "\"focus\"," target
+wait    ::= "\"wait\",\"ms\":" ms
+target  ::= "\"control\":" control | "\"name\":" name
 confirm ::= ",\"confirm\":" text
 cancel  ::= "{\"cancel\":" id "}"
 ask     ::= "{\"ask\":" text "}"
@@ -31,10 +36,12 @@ done    ::= "{\"done\":" text "}"
 control ::= id
 id      ::= [1-9] [0-9]? [0-9]? [0-9]?
 lines   ::= "-"? [1-9] [0-9]?
+ms      ::= [1-9] [0-9]? [0-9]? [0-9]? | "10000"
 keys    ::= "\"" "ctrl+"? "alt+"? "shift+"? "win+"? key "\""
 key     ::= [a-z0-9] | "f" ([1-9] | "1" [0-9] | "2" [0-4]) | "enter" | "tab" | "esc" | "space" | "backspace" | "delete" | "insert" | "home" | "end" | "pageup" | "pagedown" | "up" | "down" | "left" | "right"
 text    ::= "\"" (lead char{0,299} | blank{1,16} lead char{0,283}) "\""
 name    ::= "\"" (lead char{0,99} | blank{1,16} lead char{0,83}) "\""
+app     ::= "\"" (lead char{0,899} | blank{1,16} lead char{0,883}) "\""
 lead    ::= [^"\\\x00-\x20\x7F\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000] | "\\" ["\\/]
 blank   ::= [\x20\x85\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000] | "\\" [tnrf]
 char    ::= [^"\\\x00-\x1F] | "\\" (["\\/bfnrt] | "u" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F])
@@ -59,13 +66,13 @@ pub fn for_table(snapshot: &Snapshot) -> String {
 /// Rules of [`GRAMMAR`] that a turn's grammar keeps: the actions, the end records and
 /// the terminals. The turn's grammar writes its own `root`.
 const KEPT: &[&str] = &[
-    "nl", "click", "type", "toggle", "select", "press", "scroll", "open", "drag", "confirm",
-    "cancel", "ask", "done", "control", "id", "lines", "keys", "key", "text", "name", "lead",
-    "blank", "char",
+    "nl", "click", "type", "toggle", "select", "press", "scroll", "open", "switch", "drag",
+    "double", "focus", "wait", "confirm", "cancel", "ask", "done", "control", "id", "lines", "ms",
+    "keys", "key", "text", "name", "app", "lead", "blank", "char",
 ];
 
-/// Steps one reply may add, at most.
-pub const STEPS_PER_REPLY: u32 = 8;
+/// Actions one reply may hold, at most. A turn's grammar gives each step one action.
+pub const ACTS_PER_REPLY: u32 = 8;
 
 /// Where one turn's reply starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,9 +101,10 @@ pub enum Blocked {
 ///
 /// - Step and act ids are the next ones, in order, so none is reused or skipped.
 /// - Each step has one action, right after its step line.
+/// - Every action names its control by id from this turn's table.
 /// - Only typing may be followed by another step. A click, toggle, select, key press,
 ///   scroll or app opening can change the screen, so it ends the reply and the next
-///   turn shows the new controls. At most [`STEPS_PER_REPLY`] steps fit in a reply, so
+///   turn shows the new controls. At most [`ACTS_PER_REPLY`] steps fit in a reply, so
 ///   a model that repeats itself stops and sees the screen.
 /// - When a step holds the plan, the reply starts by retrying that step with one
 ///   action, cancelling it, or asking. A step left with no action, such as after its
@@ -119,7 +127,7 @@ pub fn for_turn(snapshot: &Snapshot, turn: Turn) -> String {
                 "p",
                 next_step,
                 next_act,
-                STEPS_PER_REPLY,
+                ACTS_PER_REPLY,
                 typing,
             );
         }
@@ -144,7 +152,7 @@ pub fn for_turn(snapshot: &Snapshot, turn: Turn) -> String {
                 "p",
                 next_step,
                 next_act,
-                STEPS_PER_REPLY,
+                ACTS_PER_REPLY,
                 typing,
             );
             chain(
@@ -152,7 +160,7 @@ pub fn for_turn(snapshot: &Snapshot, turn: Turn) -> String {
                 "q",
                 next_step,
                 next_act + 1,
-                STEPS_PER_REPLY - 1,
+                ACTS_PER_REPLY - 1,
                 typing,
             );
         }
@@ -189,7 +197,9 @@ struct Ops {
     rules: String,
 }
 
-const REPLACED: &[&str] = &["type", "toggle", "select", "press"];
+const REPLACED: &[&str] = &[
+    "click", "double", "focus", "type", "toggle", "select", "press",
+];
 
 impl Ops {
     fn of(snapshot: &Snapshot) -> Self {
@@ -224,7 +234,10 @@ impl Ops {
         let mut rules = String::new();
         let mut moves = Vec::new();
         if !snapshot.controls.is_empty() {
-            moves.push("click");
+            for op in ["click", "double", "focus"] {
+                moves.push(op);
+                let _ = writeln!(rules, r#"{op} ::= "\"{op}\",\"control\":" control"#);
+            }
         }
         if !fields.is_empty() {
             let _ = writeln!(
@@ -254,10 +267,14 @@ impl Ops {
             moves.push("scroll");
         }
         moves.push("open");
+        moves.push("switch");
         if snapshot.controls.len() > 1 {
             moves.push("drag");
         }
+        moves.push("wait");
         rules.push_str(r#"press ::= "\"press\",\"keys\":" keys"#);
+        rules.push('\n');
+        rules.push_str(r#"wait ::= "\"wait\",\"ms\":" ms"#);
         rules.push('\n');
         Self {
             moves,
@@ -307,7 +324,7 @@ mod tests {
     use crate::planner::{
         action::{MODIFIERS, NAMED_KEYS},
         boundary::Control,
-        reply::{MAX_NAME, MAX_TEXT},
+        reply::{MAX_APP, MAX_NAME, MAX_TEXT},
     };
 
     fn table() -> Snapshot {
@@ -352,9 +369,12 @@ mod tests {
                 .contains(r#"select ::= "\"select\",\"control\":" ("4,\"option\":\"Font...\"")"#)
         );
         assert!(grammar.contains(r#"press ::= "\"press\",\"keys\":" keys"#));
-        assert!(
-            grammar.contains("move ::= click | toggle | select | press | scroll | open | drag\n")
-        );
+        assert!(grammar.contains(r#"double ::= "\"double\",\"control\":" control"#));
+        assert!(grammar.contains(r#"focus ::= "\"focus\",\"control\":" control"#));
+        assert!(grammar.contains(r#"wait ::= "\"wait\",\"ms\":" ms"#));
+        assert!(grammar.contains(
+            "move ::= click | double | focus | toggle | select | press | scroll | open | switch | drag | wait\n"
+        ));
 
         let no_fields = Snapshot {
             controls: vec![control(5, "button", "OK")],
@@ -371,11 +391,12 @@ mod tests {
         );
         assert!(!grammar.contains("type"));
         assert!(
-            grammar.contains("move ::= click | toggle | press | scroll | open\n"),
+            grammar.contains(
+                "move ::= click | double | focus | toggle | press | scroll | open | switch | wait\n"
+            ),
             "a drag needs two controls"
         );
         assert!(!grammar.contains("select"));
-        assert!(grammar.contains("move ::= click | toggle | press | scroll | open\n"));
     }
 
     #[test]
@@ -395,7 +416,7 @@ mod tests {
                 "{modifier}"
             );
         }
-        for (field, max) in [("text", MAX_TEXT), ("name", MAX_NAME)] {
+        for (field, max) in [("text", MAX_TEXT), ("name", MAX_NAME), ("app", MAX_APP)] {
             let rule = rule(field);
             assert!(
                 rule.contains(&format!("(lead char{{0,{}}} ", max - 1)),
@@ -407,6 +428,84 @@ mod tests {
             );
         }
         assert!(rule("lead").starts_with(r#"lead    ::= [^"\\\x00-\x20"#));
+    }
+
+    #[test]
+    fn an_open_takes_an_app_as_long_as_the_parser_does_but_names_stay_short() {
+        let grammar = for_turn(
+            &table(),
+            Turn {
+                next_step: 1,
+                next_act: 1,
+                blocked: None,
+                retry_without_keys: false,
+            },
+        );
+        let rule = |name: &str| {
+            grammar
+                .lines()
+                .find(|line| line.split_whitespace().next() == Some(name))
+                .unwrap_or_else(|| panic!("no {name} rule in {grammar}"))
+                .to_owned()
+        };
+        assert_eq!(rule("open"), r#"open    ::= "\"open\",\"app\":" app"#);
+        assert_eq!(
+            rule("switch"),
+            r#"switch  ::= "\"switch\",\"window\":" name"#
+        );
+        assert!(rule("app").contains(&format!("lead char{{0,{}}}", MAX_APP - 1)));
+        assert!(rule("name").contains(&format!("lead char{{0,{}}}", MAX_NAME - 1)));
+        assert!(rule("select").contains(r#"\"option\":\"Font...\""#));
+    }
+
+    /// Runs the turn grammar through llama.cpp's own matcher. Set `GBNF_VALIDATOR` to
+    /// `test-gbnf-validator` built from the llama.cpp release Howl pins (b13335).
+    #[test]
+    #[ignore = "needs GBNF_VALIDATOR, a llama.cpp test-gbnf-validator build"]
+    fn llama_cpp_takes_long_links_to_open_but_not_long_windows_to_switch_to() {
+        let validator = std::env::var("GBNF_VALIDATOR").expect("GBNF_VALIDATOR");
+        let grammar = for_turn(
+            &table(),
+            Turn {
+                next_step: 1,
+                next_act: 1,
+                blocked: None,
+                retry_without_keys: false,
+            },
+        );
+        let dir = std::env::temp_dir().join(format!("howl-gbnf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch directory");
+        let grammar_file = dir.join("turn.gbnf");
+        std::fs::write(&grammar_file, &grammar).expect("grammar written");
+        let link = |len: usize| {
+            let mut link = String::from("https://example.test/");
+            link.extend(std::iter::repeat_n('a', len - link.len()));
+            link
+        };
+        let fits = |op: &str, key: &str, value: &str| {
+            let reply = format!(
+                r#"{{"step":1,"goal":"Go"}}{}{{"act":1,"step":1,"do":"{op}","{key}":"{value}"}}"#,
+                "\n"
+            );
+            let reply_file = dir.join("reply.jsonl");
+            std::fs::write(&reply_file, &reply).expect("reply written");
+            let out = std::process::Command::new(&validator)
+                .arg(&grammar_file)
+                .arg(&reply_file)
+                .output()
+                .expect("validator runs");
+            let verdict = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(verdict.contains("according to the grammar."), "{verdict}");
+            verdict.contains("Input string is valid according to the grammar.")
+        };
+        for len in [101, 235, MAX_APP] {
+            let line = format!(r#"{{"act":1,"step":1,"do":"open","app":"{}"}}"#, link(len));
+            assert!(crate::planner::reply::parse_line(&line).is_ok(), "{line}");
+            assert!(fits("open", "app", &link(len)), "open.app of {len}");
+        }
+        assert!(!fits("open", "app", &link(MAX_APP + 1)));
+        assert!(fits("switch", "window", &"W".repeat(MAX_NAME)));
+        assert!(!fits("switch", "window", &"W".repeat(MAX_NAME + 1)));
     }
 
     #[test]
@@ -447,17 +546,40 @@ mod tests {
                     retry_without_keys: false,
                 },
             );
-            assert!(grammar.contains("move ::= press | open\n"), "{grammar}");
+            assert!(
+                grammar.contains("move ::= press | open | switch | wait\n"),
+                "{grammar}"
+            );
             for rule in ["move", "retry", "p0", "q0"] {
                 let line = grammar
                     .lines()
                     .find(|line| line.starts_with(&format!("{rule} ::=")))
                     .unwrap_or_default();
-                for op in ["click", "scroll", "toggle", "select", "type"] {
+                for op in [
+                    "click", "double", "focus", "scroll", "toggle", "select", "type",
+                ] {
                     assert!(!line.contains(op), "{line}");
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_turn_grammar_names_controls_only_by_id() {
+        for blocked in [None, Some(Blocked::Held(2))] {
+            let grammar = for_turn(
+                &table(),
+                Turn {
+                    next_step: 4,
+                    next_act: 9,
+                    blocked,
+                    retry_without_keys: false,
+                },
+            );
+            assert!(!grammar.contains(r#"\"name\":"#), "{grammar}");
+            assert!(grammar.contains(r#"click ::= "\"click\",\"control\":" control"#));
+        }
+        assert!(GRAMMAR.contains(r#"target  ::= "\"control\":" control | "\"name\":" name"#));
     }
 
     #[test]
@@ -518,6 +640,10 @@ mod tests {
         assert!(
             grammar.contains(r#"(type confirm? "}" (nl q0 | nl end)? | unkeyed confirm? "}")"#)
         );
-        assert!(grammar.contains("unkeyed ::= click | toggle | select | scroll | open | drag\n"));
+        assert!(
+            grammar.contains(
+                "unkeyed ::= click | double | focus | toggle | select | scroll | open | switch | drag | wait\n"
+            )
+        );
     }
 }

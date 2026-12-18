@@ -5,6 +5,7 @@ use std::{
 
 use howlpc::{
     brain::models::{ModelSettings, SettingsFile, privacy_notice},
+    core::contract::StepOutcome,
     voice::{
         mic_check::{MicStatus, SPEECH_LEVEL_THRESHOLD},
         setup::{DownloadProgress, SetupError, VoiceInstallStatus},
@@ -36,6 +37,11 @@ pub const WOLF_ART: [i32; 4] = [472, 12, 64, 64];
 pub const BADGE: [i32; 4] = [24, 16, 440, 20];
 pub const HEADING: [i32; 4] = [24, 38, 440, 34];
 pub const WOLF_ART_FILE: &str = "app-icon.ico";
+
+/// The line the Try it demo types into its scratch note.
+pub const DEMO_LINE: &str = "Hello from Howl";
+/// What the Try it demo asks Howl's built-in rules to do in the scratch note.
+pub const DEMO_INSTRUCTION: &str = "type Hello from Howl";
 
 impl WizardStep {
     pub const ALL: [Self; 7] = [
@@ -101,10 +107,11 @@ impl WizardStep {
                 "and for downloads you agree to."
             ),
             Self::TryIt => concat!(
-                "1. Open Notepad.\r\n",
-                "2. Press Ctrl+Alt+Space and type: click File\r\n",
-                "3. Press Enter. The wolf outlines the File menu for one second, then opens it.\r\n\r\n",
-                "Once voice is set up, hold Ctrl+Alt+Space and say it instead."
+                "See Howl act in a scratch note it opens itself, ",
+                "with no AI model and no download.\r\n",
+                "Click Run demo, then Go on the Stop bar: Howl types one line into the note ",
+                "with its built-in rules. Nothing else changes, ",
+                "and the note closes when you leave this step."
             ),
             Self::QuickGuide => concat!(
                 "Before each action the wolf outlines the control for one second. ",
@@ -145,7 +152,7 @@ impl WizardStep {
 
     pub fn layout(self) -> StepLayout {
         match self {
-            Self::Welcome | Self::TryIt | Self::QuickGuide => StepLayout {
+            Self::Welcome | Self::QuickGuide => StepLayout {
                 body: [24, 80, 512, 190],
                 status: [24, 274, 512, 64],
                 primary: [24, 206, 150, 30],
@@ -155,7 +162,7 @@ impl WizardStep {
                 status: [24, 150, 512, 190],
                 primary: [118, 348, 200, 30],
             },
-            Self::VoiceModel | Self::MicCheck | Self::TryVoice => StepLayout {
+            Self::TryIt | Self::VoiceModel | Self::MicCheck | Self::TryVoice => StepLayout {
                 body: [24, 80, 512, 118],
                 status: [24, 274, 512, 64],
                 primary: [
@@ -167,6 +174,61 @@ impl WizardStep {
             },
         }
     }
+}
+
+/// Where the Try it demo's note of `width` by `height` goes, as its top-left corner:
+/// beside the `wizard` with a `gap`, on the right when that fits the `work` area, else
+/// on the left, and otherwise as far right as the work area allows. Rectangles are
+/// left, top, right, bottom.
+pub fn note_position(
+    wizard: [i32; 4],
+    (width, height): (i32, i32),
+    work: [i32; 4],
+    gap: i32,
+) -> (i32, i32) {
+    let [left, top, right, _] = wizard;
+    let [work_left, work_top, work_right, work_bottom] = work;
+    let x = if right + gap + width <= work_right {
+        right + gap
+    } else if left - gap - width >= work_left {
+        left - gap - width
+    } else {
+        work_right - width
+    };
+    let y = top.min(work_bottom - height).max(work_top);
+    (x.min(work_right - width).max(work_left), y)
+}
+
+/// Where the Try it demo's note goes on a desktop whose displays have `work_areas`, the
+/// primary display's first: beside the `wizard` (see [`note_position`]) in the work area
+/// of the display it is on, as Windows picks a window's display (the one it overlaps
+/// most, else the nearest), or at the primary's top left without a wizard.
+pub fn note_origin(
+    wizard: Option<[i32; 4]>,
+    size: (i32, i32),
+    work_areas: &[[i32; 4]],
+    gap: i32,
+) -> Option<(i32, i32)> {
+    let primary = *work_areas.first()?;
+    let Some(wizard) = wizard else {
+        let [left, top, ..] = primary;
+        return Some(note_position([left, top, left, top], size, primary, gap));
+    };
+    let [left, top, right, bottom] = wizard;
+    let closeness = |&[l, t, r, b]: &[i32; 4]| {
+        let overlap = i64::from((right.min(r) - left.max(l)).max(0))
+            * i64::from((bottom.min(b) - top.max(t)).max(0));
+        let gap_x = (l - right).max(left - r).max(0);
+        let gap_y = (t - bottom).max(top - b).max(0);
+        (overlap, -(i64::from(gap_x) + i64::from(gap_y)))
+    };
+    let area = work_areas
+        .iter()
+        .rev()
+        .max_by_key(|area| closeness(area))
+        .copied()
+        .unwrap_or(primary);
+    Some(note_position(wizard, size, area, gap))
 }
 
 /// The saved model choice; `None` when the settings file cannot be read, which
@@ -191,6 +253,35 @@ pub enum VoiceDownloadState {
     Failed(SetupError),
 }
 
+/// The Try it demo: Howl's built-in rules type [`DEMO_LINE`] into a scratch note
+/// Howl opened, in preview, so the step waits for the user's Go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DemoState {
+    Idle,
+    Running,
+    /// Howl typed the line and saw the note change.
+    Done,
+    /// The user stopped or skipped the step before it typed.
+    Stopped,
+    /// The step ran into something else and did not finish.
+    Failed,
+    /// Another request was still running, so the demo did not start.
+    Busy,
+}
+
+impl DemoState {
+    /// How a demo that ended with `outcome` went.
+    pub fn ended(outcome: Option<StepOutcome>) -> Self {
+        match outcome {
+            Some(StepOutcome::Completed(
+                howlpc::verification::contract::Verification::Verified,
+            )) => Self::Done,
+            Some(StepOutcome::Stopped | StepOutcome::Skipped) => Self::Stopped,
+            _ => Self::Failed,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PracticeState {
     Idle,
@@ -208,6 +299,7 @@ pub struct WizardState {
     pub mic_status: MicStatus,
     pub mic_test: MicTestOutcome,
     pub practice: PracticeState,
+    pub demo: DemoState,
     /// The saved model choice, read when the wizard opens. `None` when unreadable.
     pub models: Option<ModelSettings>,
 }
@@ -221,6 +313,7 @@ impl WizardState {
             mic_status,
             mic_test: MicTestOutcome::NotRun,
             practice: PracticeState::Idle,
+            demo: DemoState::Idle,
             models: Some(ModelSettings::Off),
         }
     }
@@ -228,6 +321,7 @@ impl WizardState {
     pub fn is_busy(&self) -> bool {
         matches!(self.download, VoiceDownloadState::Downloading(_))
             || matches!(self.mic_test, MicTestOutcome::Running { .. })
+            || self.demo == DemoState::Running
             || matches!(
                 self.practice,
                 PracticeState::Starting | PracticeState::Listening { .. }
@@ -249,10 +343,11 @@ impl WizardState {
                 MicTestOutcome::Running { .. } => "&Stop mic test",
                 _ => "&Test microphone",
             }),
-            WizardStep::Welcome
-            | WizardStep::TryIt
-            | WizardStep::QuickGuide
-            | WizardStep::Models => None,
+            WizardStep::TryIt => Some(match self.demo {
+                DemoState::Running => "&Stop demo",
+                _ => "&Run demo",
+            }),
+            WizardStep::Welcome | WizardStep::QuickGuide | WizardStep::Models => None,
             WizardStep::TryVoice => Some(match self.practice {
                 PracticeState::Starting => "&Cancel",
                 PracticeState::Listening { .. } => "&Stop && run",
@@ -268,10 +363,8 @@ impl WizardState {
                 self.mic_status.is_ready()
                     || matches!(self.mic_test, MicTestOutcome::Running { .. })
             }
-            WizardStep::Welcome
-            | WizardStep::TryIt
-            | WizardStep::QuickGuide
-            | WizardStep::Models => false,
+            WizardStep::TryIt => true,
+            WizardStep::Welcome | WizardStep::QuickGuide | WizardStep::Models => false,
             WizardStep::TryVoice => {
                 (self.voice_ready() && self.mic_status.is_ready())
                     || matches!(
@@ -369,9 +462,27 @@ impl WizardState {
                 "Click Next to try it. You can reopen this guide anytime from the Howl tray menu."
                     .into()
             }
-            WizardStep::TryIt => {
-                "In any app, the name of a button or menu you can see works the same way.".into()
+            WizardStep::TryIt => match self.demo {
+                DemoState::Idle => "Click Run demo to try it, or Next to skip it.",
+                DemoState::Running => {
+                    "Howl outlines the note and waits. Click Go on the Stop bar to let it type, or Stop to end the demo."
+                }
+                DemoState::Done => {
+                    return format!(
+                        "Done: Howl typed \"{DEMO_LINE}\" and saw the note change. In any app, the name of a button or box you can see works the same way."
+                    );
+                }
+                DemoState::Stopped => {
+                    "The demo stopped before it typed. Click Run demo to try again, or Next to skip it."
+                }
+                DemoState::Failed => {
+                    "The demo did not finish, and nothing else changed. Click Run demo to try again, or Next to skip it."
+                }
+                DemoState::Busy => {
+                    "Howl is still running another request. Stop it with Esc twice, then click Run demo."
+                }
             }
+            .into(),
             WizardStep::QuickGuide => {
                 "Tip: you can reopen this guide or set up voice anytime from the Howl tray menu."
                     .into()
@@ -664,7 +775,7 @@ mod tests {
     }
 
     #[test]
-    fn the_first_steps_introduce_the_wolf_and_a_typed_try_it() {
+    fn the_first_step_introduces_the_wolf() {
         let welcome = WizardStep::Welcome.body();
         assert!(welcome.contains("wolf"), "{welcome}");
         assert!(!welcome.contains("Nothing leaves"), "{welcome}");
@@ -673,12 +784,6 @@ mod tests {
             "{welcome}"
         );
         assert!(welcome.contains("downloads you agree to"), "{welcome}");
-        let try_it = WizardStep::TryIt.body();
-        assert!(
-            try_it.contains("Press Ctrl+Alt+Space and type: click File"),
-            "{try_it}"
-        );
-        assert!(try_it.contains("one second"), "{try_it}");
         let state = WizardState::new(VoiceInstallStatus::NotInstalled, MicStatus::NoMicrophone);
         for step in WizardStep::ALL {
             for text in [step.heading(), step.body()] {
@@ -686,6 +791,246 @@ mod tests {
             }
         }
         assert_eq!(state.primary_button_label(), None);
+    }
+
+    #[test]
+    fn try_it_offers_a_demo_that_needs_no_model_or_download_and_can_be_skipped() {
+        let mut state = WizardState::new(VoiceInstallStatus::NotInstalled, MicStatus::NoMicrophone);
+        state.step = WizardStep::TryIt;
+        let body = WizardStep::TryIt.body();
+        for promise in [
+            "no AI model",
+            "no download",
+            "scratch note it opens itself",
+            "Go on the Stop bar",
+            "Nothing else changes",
+            "the note closes when you leave this step",
+        ] {
+            assert!(body.contains(promise), "{promise}: {body}");
+        }
+        assert_eq!(state.primary_button_label(), Some("&Run demo"));
+        assert!(state.primary_button_enabled());
+        assert!(!state.is_busy(), "Next and Skip stay available");
+        assert!(state.status_text().contains("Next to skip it"));
+    }
+
+    #[test]
+    fn a_running_demo_offers_stop_and_holds_the_wizard_until_it_ends() {
+        let mut state = WizardState::new(VoiceInstallStatus::NotInstalled, MicStatus::NoMicrophone);
+        state.step = WizardStep::TryIt;
+        state.demo = DemoState::Running;
+        assert_eq!(state.primary_button_label(), Some("&Stop demo"));
+        assert!(state.primary_button_enabled());
+        assert!(state.is_busy());
+        assert!(state.status_text().contains("Click Go on the Stop bar"));
+
+        for ended in [
+            DemoState::Done,
+            DemoState::Stopped,
+            DemoState::Failed,
+            DemoState::Busy,
+        ] {
+            state.demo = ended;
+            assert_eq!(state.primary_button_label(), Some("&Run demo"), "{ended:?}");
+            assert!(!state.is_busy(), "{ended:?}");
+        }
+    }
+
+    #[test]
+    fn the_demo_says_how_it_ended() {
+        use howlpc::{safety::contract::Impact, verification::contract::Verification};
+        assert_eq!(
+            DemoState::ended(Some(StepOutcome::Completed(Verification::Verified))),
+            DemoState::Done
+        );
+        for stopped in [StepOutcome::Stopped, StepOutcome::Skipped] {
+            assert_eq!(DemoState::ended(Some(stopped)), DemoState::Stopped);
+        }
+        for failed in [
+            None,
+            Some(StepOutcome::Completed(Verification::Unknown)),
+            Some(StepOutcome::Unmatched),
+            Some(StepOutcome::NeedsConfirmation(Impact::Delete)),
+        ] {
+            assert_eq!(DemoState::ended(failed), DemoState::Failed, "{failed:?}");
+        }
+
+        let mut state = WizardState::new(VoiceInstallStatus::NotInstalled, MicStatus::NoMicrophone);
+        state.step = WizardStep::TryIt;
+        state.demo = DemoState::Done;
+        assert!(
+            state
+                .status_text()
+                .starts_with("Done: Howl typed \"Hello from Howl\"")
+        );
+        for retry in [DemoState::Stopped, DemoState::Failed, DemoState::Busy] {
+            state.demo = retry;
+            assert!(state.status_text().contains("Run demo"), "{retry:?}");
+            assert!(!state.status_text().starts_with("Done"), "{retry:?}");
+        }
+    }
+
+    /// The demo's instruction, run by the built-in rules on a note with one text box,
+    /// shows what it will type, then types exactly the demo line into that box.
+    #[test]
+    fn the_demo_instruction_types_its_line_into_the_notes_only_text_box() {
+        use crate::shell::{Presenter, Preview, execute_command_in_window};
+        use howlpc::{
+            actions::{
+                FixtureExecutor,
+                contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route},
+            },
+            core::contract::{Proceed, SplitScope},
+            uia::{
+                FixtureUi,
+                contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
+            },
+            verification::contract::Verification,
+        };
+        use std::time::Duration;
+
+        struct Recording(FixtureExecutor, Vec<Action>);
+        impl ActionExecutor for Recording {
+            fn is_simulated(&self) -> bool {
+                true
+            }
+            fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError> {
+                self.1.push(action.clone());
+                self.0.execute(action, route)
+            }
+        }
+        struct Shown(Vec<Preview>);
+        impl Presenter for Shown {
+            fn about_to_act(&mut self, preview: &Preview) -> Proceed {
+                self.0.push(preview.clone());
+                Proceed::Act
+            }
+            fn stopped(&self) -> bool {
+                false
+            }
+            fn paused(&self) -> bool {
+                false
+            }
+        }
+
+        let element = |id, role, name: &str| Element {
+            reference: ElementRef { snapshot: 1, id },
+            role,
+            name: name.into(),
+        };
+        let note = Snapshot {
+            version: 1,
+            quality: TreeQuality::Usable,
+            elements: vec![
+                element(1, Role::Other, "Scratch note"),
+                element(2, Role::Edit, "Scratch note"),
+            ],
+        };
+        let mut reader = FixtureUi::new(note.clone(), []);
+        let mut events = FixtureUi::new(note.clone(), []);
+        let mut actions = Recording(FixtureExecutor::new(note, events.event_sink()), Vec::new());
+        let mut shown = Shown(Vec::new());
+        let result = execute_command_in_window(
+            &mut SplitScope {
+                reader: &mut reader,
+                events: &mut events,
+                actions: &mut actions,
+            },
+            &mut shown,
+            DEMO_INSTRUCTION,
+            false,
+            None,
+            None,
+            None,
+            Duration::from_millis(200),
+        );
+        assert_eq!(
+            result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+        assert_eq!(result.confirmation, None, "typing into the note never asks");
+        assert_eq!(shown.0.len(), 1, "one step is shown before it runs");
+        let typed: Vec<_> = actions.1.iter().map(|action| &action.operation).collect();
+        assert!(
+            matches!(
+                typed.as_slice(),
+                [Operation::SetValue(text) | Operation::Append(text)] if text == DEMO_LINE
+            ),
+            "{typed:?}"
+        );
+        assert_eq!(actions.1[0].target, ElementRef { snapshot: 1, id: 2 });
+    }
+
+    #[test]
+    fn the_demo_note_sits_beside_the_wizard_inside_the_work_area() {
+        let work = [0, 0, 1920, 1040];
+        let size = (360, 200);
+        let inside = |(x, y): (i32, i32)| {
+            x >= work[0] && y >= work[1] && x + size.0 <= work[2] && y + size.1 <= work[3]
+        };
+        let off = |(x, _): (i32, i32), wizard: [i32; 4]| x >= wizard[2] || x + size.0 <= wizard[0];
+
+        let centred = [680, 300, 1240, 700];
+        let right = note_position(centred, size, work, 8);
+        assert_eq!(right, (1248, 300));
+        assert!(inside(right) && off(right, centred));
+
+        let at_right_edge = [1400, 900, 1920, 1300];
+        let left = note_position(at_right_edge, size, work, 8);
+        assert_eq!(left, (1032, 840), "left of it, raised into the work area");
+        assert!(inside(left) && off(left, at_right_edge));
+
+        let small_screen = [0, 0, 800, 600];
+        let wide = [100, 50, 700, 450];
+        let squeezed = note_position(wide, size, small_screen, 8);
+        assert_eq!(squeezed, (440, 50));
+        assert!(squeezed.0 + size.0 <= small_screen[2]);
+
+        let second_monitor = [-1920, 0, 0, 1040];
+        let there = note_position([-1240, 300, -680, 700], size, second_monitor, 8);
+        assert!(there.0 >= -1920 && there.0 + size.0 <= 0, "{there:?}");
+    }
+
+    #[test]
+    fn the_demo_note_opens_on_the_display_the_wizard_is_on() {
+        let size = (368, 108);
+        let primary = [0, 0, 1920, 1040];
+        let fully_on = |(x, y): (i32, i32), [l, t, r, b]: [i32; 4]| {
+            x >= l && y >= t && x + size.0 <= r && y + size.1 <= b
+        };
+        for (second, wizard) in [
+            ([1920, -1080, 3840, 0], [2800, -700, 3360, -300]),
+            ([0, -2160, 3840, 0], [2800, -1400, 3370, -960]),
+            ([-2560, 0, 0, 1400], [-1200, 500, -640, 900]),
+            ([1920, 0, 3840, 1040], [3300, 600, 3840, 1000]),
+        ] {
+            let note = note_origin(Some(wizard), size, &[primary, second], 8).unwrap();
+            assert!(fully_on(note, second), "{wizard:?} on {second:?}: {note:?}");
+            let [left, _, right, _] = wizard;
+            assert!(
+                note.0 >= right || note.0 + size.0 <= left,
+                "{note:?} off {wizard:?}"
+            );
+        }
+
+        let straddling = [1700, 100, 2260, 500];
+        let right = [1920, 0, 3840, 1040];
+        let note = note_origin(Some(straddling), size, &[primary, right], 8).unwrap();
+        assert!(
+            fully_on(note, right),
+            "most of the wizard is on the right display"
+        );
+
+        let lost = [5000, 3000, 5560, 3400];
+        let note = note_origin(Some(lost), size, &[primary, right], 8).unwrap();
+        assert!(
+            fully_on(note, right),
+            "nearest display to a wizard on none: {note:?}"
+        );
+
+        let alone = note_origin(None, size, &[primary, right], 8).unwrap();
+        assert!(fully_on(alone, primary), "without a wizard: {alone:?}");
+        assert_eq!(note_origin(None, size, &[], 8), None);
     }
 
     #[test]
@@ -770,6 +1115,22 @@ mod tests {
     #[test]
     fn every_step_text_fits_its_label_without_clipping() {
         let mut state = WizardState::new(VoiceInstallStatus::NotInstalled, MicStatus::NoMicrophone);
+        state.step = WizardStep::TryIt;
+        for demo in [
+            DemoState::Idle,
+            DemoState::Running,
+            DemoState::Done,
+            DemoState::Stopped,
+            DemoState::Failed,
+            DemoState::Busy,
+        ] {
+            state.demo = demo;
+            assert!(
+                fits(&state.status_text(), WizardStep::TryIt.layout().status),
+                "{demo:?}"
+            );
+        }
+        state.demo = DemoState::Idle;
         for step in WizardStep::ALL {
             state.step = step;
             let layout = step.layout();

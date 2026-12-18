@@ -28,6 +28,11 @@ voice CLI can also replay a saved multi-step skill.
 - Pressing **Esc twice** within a second stops a command that is listening or
   still outlined. Each Esc also reaches the app in front, so a single Esc does
   not stop anything.
+- **Speak replies** in the tray menu reads Howl's answers, questions and
+  outcomes aloud, off by default. It uses Windows' own offline voice and says
+  only Howl's fixed short sentences: never what you typed, a field's contents,
+  a window's caption or a mail draft. A new reply replaces the one being
+  spoken, Esc twice silences it, and speaking never takes the focus.
 - The result is **Done** only when a change was observed; otherwise the tray
   says the command was sent but no change was confirmed.
 - **Howl Jr** works on one multi-step goal in the background while you keep
@@ -77,16 +82,28 @@ from this repository's
 it. Setup installs Howl for the current user without administrator rights,
 adds **Howl** to the Start menu and offers **Start with Windows**.
 
+Or, in PowerShell, let a script download the installer, check its SHA-256
+against the release's `.sha256` file and run it only on a match:
+
+```powershell
+irm https://raw.githubusercontent.com/fayequep/zipline/main/packaging/install-howl.ps1 | iex
+```
+
 The installer is unsigned, so SmartScreen warns before it runs: choose **More
 info → Run anyway**, if offered. See
 [Installer and releases](docs/installer-and-releases.md) for each step, what
 uninstalling removes, and how to cut a release.
 
-**Howl** opens a 4-step first-run wizard: it downloads the CPU-only
-Vosk runtime and small English model (~54 MB, verified by SHA-256), checks
-your default microphone and its privacy permission, explains the shortcut,
-and lets you say **click save** against a built-in simulation that changes
-nothing on your desktop.
+**Howl** opens a 7-step first-run wizard. Its **Try it** step runs a real
+demo with no AI model and no download: **Run demo** opens a scratch note of
+Howl's own, shows the step, and after **Go** on the Stop bar types one line
+into it with the built-in rules; leaving the step closes the note. It saves no
+note or document; like any request, it adds the usual activity-log line, which
+leaves out the typed text. **Next** skips it. The wizard then explains the safety questions
+and the optional AI models, downloads the CPU-only Vosk runtime and small
+English model (~54 MB, verified by SHA-256), checks your default microphone
+and its privacy permission, and lets you say **click save** against a built-in
+simulation that changes nothing on your desktop.
 
 Afterwards, hold **Ctrl+Alt+Space** from any app to speak, or tap it to type.
 Reopen the wizard with **Setup guide & voice...** in the notification area menu or
@@ -121,6 +138,7 @@ there, and `howl-tray` only prints that it requires Windows.
 | `windows-tasks` | Windows | The live suite below passed, a guide's annotations let the mouse through and left the foreground window in front, and each annotated guide state of the overlay example changed the screen. Its `overlay-guide-screenshots` artifact holds the captures; nothing checks them by eye. |
 | `voice-capture-probe` | Windows | Only that the probe ran. It reports whether a tone played on the runner reaches Howl's microphone. It is not a voice test. |
 | `windows-voice` | Windows | Ten clips played through a virtual audio cable were captured by Howl's microphone code and transcribed by Vosk, and the clean "Click Save" clip produced the right action on a simulated button. Runs only when the probe finds working capture; otherwise GitHub shows it as **skipped**, which is not a pass. |
+| `packaging-scripts` | Windows | The Pester tests in `packaging/packaging.Tests.ps1` pass: the install script runs the installer only when its SHA-256 matches the release's `.sha256` file and deletes the download either way, `find-iscc.ps1` finds a per-user Inno Setup, and `test-installer.ps1` refuses to start where a Howl or Zipline install's folders exist. Downloads and Setup are stand-ins; nothing is fetched from GitHub. |
 | `windows-installer` | Windows | The installer builds and installs silently; the installed tray starts from the Start with Windows entry and is still running with its notification icon after 5 s; uninstalling stops it and removes the program files, Start menu entry, Start with Windows entry and Apps entry, and with `/PURGEDATA` the voice model, settings and saved sign-ins. Nothing checks the installer's windows or the icon by eye. |
 
 The voice job has no skip mode: when it runs it captures audio or fails. It
@@ -159,9 +177,13 @@ one and checks which got the dialog, refuses the desktop and taskbar as
 targets, and waits for windows that appear, close or never come. The same job
 runs the ignored `actions::native::desktop` unit tests, which check that a
 press is refused when the target cannot come to the front or loses it inside
-the lease. The tray's ignored tests include a Howl Jr job that types into a
-Windows Forms text box while another window has the focus, and check that the
-text changed and the focus did not move. The job uploads `windows-tasks-log`,
+the lease. It also runs the tray's ignored tests (`cargo test --bin howl-tray
+-- --ignored`), among them the wizard's Try it demo: Howl opens its scratch
+note without taking focus, the grammar types the demo line into it and sees
+the change, and closing the demo destroys the note. That test answers Go
+itself; nobody clicks the Stop bar. They also include a Howl Jr job that types
+into a Windows Forms text box while another window has the focus, and check
+that the text changed and the focus did not move. The job uploads `windows-tasks-log`,
 including on failure.
 
 ## Tray app
@@ -172,6 +194,14 @@ from the app you are using. Tap the shortcut instead to open a small box, type
 the command and press Enter; Esc closes the box. The command acts on the
 foreground window, or on the topmost app window when the foreground one cannot
 be used.
+
+While you are still speaking, Howl may start the one kind of step that cannot
+change data: opening or switching to an app your words already name, when the
+planner's trusted rules let it open without asking. Typing, clicking and any
+question wait for your final words. If the final words differ, the early launch
+is called off before it starts and nothing further runs on the app; an app that
+already opened stays open. Preview never starts anything early, and Stop calls
+off a pending launch and says whether an app had already opened.
 
 Each action is outlined on its control for one second before it runs. Press
 Esc twice within that second to stop it; Ctrl+Alt+Esc also stops a command
@@ -186,6 +216,18 @@ as a delete onto the Recycle Bin or a trash folder, and is **Done** only when th
 dragged item left its place; a drag that moved nothing says it could not act.
 "drag Volume to 40" sets a slider through UI Automation, without the pointer.
 The planner's `drag` action takes the same path.
+
+### Correcting a task while it runs
+
+While a multi-step task runs, tap **Ctrl+Alt+Space** to type a correction, or
+hold it and speak one. The task takes it on its next turn: the model can
+replace or cancel steps that have not played yet, and a step that already
+played is never undone. A correction never answers a question: while the task
+asks one, your text answers it as before, and saying "yes" cannot approve it.
+While a single quick command runs instead, the box says "Still running a quick
+command. Try again in a moment." **Esc twice** still stops everything. The
+activity log records each correction, with its text masked as any
+instruction's is.
 
 ### Preview
 
@@ -216,6 +258,25 @@ each step waits for Go, Skip or Stop. The activity log records each step as
 shown, skipped, or run after Go, with the same masking as other entries.
 **Preview first** resets when Howl restarts.
 
+### Drive mode
+
+Some apps accept text set through UI Automation and then ignore it, and some
+editors drop or repeat characters when text arrives as one burst of keys. Turn
+on **Drive mode: type in front, key by key** in the tray menu for those. A
+typed or spoken command then brings its window to the front and types text one
+character at a time, 15 ms apart, instead of setting the field's value. While
+it types, the Stop bar reads "Driving the screen." Stop ends the typing before
+its next character. Touching the mouse or keyboard, a single Esc, or another
+window coming to the front ends it too. A multi-step task then pauses until
+you pick Continue or Stop; a one-step command stops there. Esc twice stops the
+command. A pause that lands before the
+first character types nothing. One action types at most 1,000 characters,
+counting a space Howl adds before appended speech. Clicks and other actions are
+unchanged, saved-task replays and the planner finishing a replay never use it,
+and nothing goes through the clipboard. Every question still asks: typing over text
+asks as a delete, and password fields are refused. Drive mode is off at every
+start and resets when Howl restarts.
+
 Say "append next steps to Body" to add text without replacing what is there.
 Typing into a field or document that already holds text replaces that text, so
 it asks first as a delete; a field whose text cannot be read asks too. Typing
@@ -231,8 +292,12 @@ local model runs on this PC and is on by default with 8 GB of memory or more
 (off below); it downloads only when you press Download. No task data (your
 instructions or the window's controls) leaves the PC unless you switch on a
 cloud model, and ChatGPT sign-in contacts OpenAI only when you press it.
-The local model and the voice recogniser unload after five minutes without
-use and load again on the next request. To answer sooner after a start, Howl
+When the local model is the one tasks use, Howl starts it in the background
+when Howl starts, so the first task need not wait for it; a task that comes
+sooner waits with "Loading the local model...", and Esc still stops it. Loading
+the model and reading its fixed instructions do not count toward a task's
+180-second limit. The local model and the voice recogniser unload after five
+minutes without use and load again on the next request. To answer sooner after a start, Howl
 saves the model's reading of its own fixed instructions (no task data, about
 90-240 MB) in `%LOCALAPPDATA%\HowlPC\llm\prompt-state`; uninstalling with
 data removal deletes it with the rest.
@@ -355,7 +420,7 @@ different features: `core::Engine` (tests and benchmarks only),
 | Browser | `src/browser/` | Adapt CDP for a separate Edge or Chrome automation profile via `BrowserDriver`. Voice CLI only. |
 | Commands | `src/commands/` | Resolve common commands (click, type into, append, set, clear, toggle, select, scroll, bare button words) against the accessible UI via `CommandResolver` (`Grammar`) and assign trusted impact; no model, and no guessing between ambiguous matches. |
 | Planner | `src/planner/` | Turn a streamed model reply ([format](docs/planner-reply-format.md)) into a steerable queue of steps via `Task::run`: actions start before the reply ends, a step counts only on observer evidence, failures hold later steps, and trusted code decides what needs approval. The tray runs it for multi-step tasks, with the model chosen in the Models window. |
-| Skills | `src/skills/` | Saved tasks: the app and window a task runs in, control steps as role/name anchors, open/switch/key/wait-for-window steps, `{parameter}` text filled at replay, and the impact class recorded with each step. `record_task` turns an engine's journal of verified steps into a task, dropping failures and corrections; `replay_task` drives a `ReplayHost`, opening or switching to the app first, asking only for steps whose recorded or live class is not routine, and stopping at the first step it cannot find or confirm. The store reads version 1 and 2 files, writes version 1 while every task fits it, and lists, renames and deletes. The tray saves, lists, runs and deletes saved tasks ("remember this as <name>", "what have I saved", "<name>", "forget <name>", and the tray menu) in `%LOCALAPPDATA%\HowlPC\skills.txt`, replaying each control step through the shared instruction loop and asking for risky steps every time. The voice CLI still replays through the older skill path and records from tests only. |
+| Skills | `src/skills/` | Saved tasks: the app and window a task runs in, control steps as role/name anchors, open/switch/key/wait-for-window steps, `{parameter}` text filled at replay, and the impact class recorded with each step. `record_task` turns an engine's journal of verified steps into a task, dropping failures and corrections; `replay_task` drives a `ReplayHost`, opening or switching to the app first, asking only for steps whose recorded or live class is not routine, and stopping at the first step it cannot find or confirm. The store reads version 1 and 2 files, writes version 1 while every task fits it, and lists, renames and deletes. The tray saves, lists, runs and deletes saved tasks ("remember this as <name>", "what have I saved", "<name>", "forget <name>", and the tray menu) in `%LOCALAPPDATA%\HowlPC\skills.txt`, replaying each control step through the shared instruction loop and asking for risky steps every time. A multi-step planner task is saved the same way, with its control steps, key presses and app launches. When a replayed control step no longer resolves (gone, renamed or no longer unique), nothing was sent for it, so the planner gets the rest as a fresh task told how many steps are done and not to repeat them; it asks again at every risky step and every action asks at least as the saved steps left would, the saved steps never count as the user's words, and without a model the replay fails as before. The voice CLI still replays through the older skill path and records from tests only. |
 | Brain | `src/brain/` | Model settings, keys in Windows Credential Manager, ChatGPT sign-in and the cloud model for tray tasks via `brain::models`, which the Models window and the tray planner use. `Brain` gives the voice CLI's `--brain` one suggested action for an unmatched step; providers never dispatch actions. |
 | Voice | `src/voice/` | CPU-only push-to-talk transcription with Vosk via `VoiceInput`. |
 | Overlay | `src/overlay/` | Click-through target outline and cursor, and the wolf companion with its status pill at the top of the screen (draggable by the head), for progress, confirmation, and result hints via `Overlay`. `Overlay::show_guide` annotates a guide answer's steps: numbered badges (earlier steps dimmed), and for the current step a highlight ring, an arrow from the pill and a short note, all click-through and kept in the work area. |
@@ -419,8 +484,9 @@ planner needs a reply (once per instruction, and again after steps while a
 task runs): the planner's fixed rules, your instruction and any later
 corrections, and the controls table of the window being worked in (its
 title, and each control's id, role, name, current value and whether it is
-enabled), the plan so far and the last error. Screenshots, files and other
-windows are not sent. `models::privacy_notice` returns this text for the
+enabled), the titles of the open app windows (so it can switch between them),
+the plan so far and the last error. Screenshots, files and what other windows
+hold are not sent. `models::privacy_notice` returns this text for the
 chosen provider so the settings surface can show it before switching on.
 Immediately before each request the tray checks again that the task was not
 stopped and that its cloud model is still the one switched on; if not, the

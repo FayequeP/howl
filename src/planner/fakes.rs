@@ -2,9 +2,9 @@
 //! [`Trace`] so a test can check the order in which things happened.
 
 use super::{
-    action::{Action, ControlId, Op},
+    action::{ActId, Action, ControlId, Op},
     boundary::{
-        Approval, Approver, Clock, Control, Evidence, Execution, Executor, Inbox, Model,
+        Approval, Approver, Clock, Control, Evidence, Execution, Executor, Image, Inbox, Model,
         ModelError, Observer, Prompt, Snapshot,
     },
     safety::ApprovalRequest,
@@ -25,6 +25,19 @@ pub fn trace() -> Trace {
 
 fn note(trace: &Trace, line: String) {
     trace.borrow_mut().push(line);
+}
+
+fn rows(controls: &[(ControlId, &str, &str)]) -> Vec<Control> {
+    controls
+        .iter()
+        .map(|(id, role, name)| Control {
+            id: *id,
+            role: (*role).into(),
+            name: (*name).into(),
+            value: String::new(),
+            enabled: true,
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, Default)]
@@ -49,6 +62,7 @@ pub struct ScriptedModel {
     /// Every prompt the model was given, in order.
     pub prompts: Vec<Prompt>,
     trace: Trace,
+    seeing: bool,
 }
 
 impl ScriptedModel {
@@ -58,7 +72,14 @@ impl ScriptedModel {
             served: 0,
             prompts: Vec::new(),
             trace: trace.clone(),
+            seeing: false,
         }
+    }
+
+    /// The model sees images, as a cloud model that reads screenshots does.
+    pub fn seeing(mut self) -> Self {
+        self.seeing = true;
+        self
     }
 
     /// Add a reply streamed in the given chunks.
@@ -127,6 +148,10 @@ impl Drop for ScriptedStream {
 }
 
 impl Model for ScriptedModel {
+    fn sees_images(&self) -> bool {
+        self.seeing
+    }
+
     fn reply<'a>(
         &'a mut self,
         prompt: &Prompt,
@@ -134,8 +159,8 @@ impl Model for ScriptedModel {
         self.prompts.push(prompt.clone());
         self.served += 1;
         let Some(chunks) = self.replies.pop_front() else {
-            return Box::new(std::iter::once(Err(ModelError(
-                "no scripted reply left".into(),
+            return Box::new(std::iter::once(Err(ModelError::new(
+                "no scripted reply left",
             ))));
         };
         Box::new(ScriptedStream {
@@ -162,6 +187,15 @@ struct Screen {
     reports_focus: bool,
     /// Names of controls that were really invoked, by a click or a key.
     invoked: Vec<String>,
+    /// The size of the screenshot the observer offers, if it offers one.
+    canvas: Option<(u32, u32)>,
+    /// Point actions claim success and change nothing.
+    still: bool,
+    /// Controls a click on a control shows, such as a menu's items or a dialog.
+    reveals: Vec<(ControlId, Vec<Control>)>,
+    /// Once this act has played, the window becomes this one with these controls, as
+    /// when a dialog pops up or the page moves on by itself.
+    pops_up: Option<(ActId, String, Vec<Control>)>,
 }
 
 /// A small simulated window. One clone is the executor and another the
@@ -180,22 +214,17 @@ impl FakeScreen {
             screen: Rc::new(RefCell::new(Screen {
                 version: 1,
                 window: window.into(),
-                controls: controls
-                    .iter()
-                    .map(|(id, role, name)| Control {
-                        id: *id,
-                        role: (*role).into(),
-                        name: (*name).into(),
-                        value: String::new(),
-                        enabled: true,
-                    })
-                    .collect(),
+                controls: rows(controls),
                 ignored: Vec::new(),
                 changes: Vec::new(),
                 cost: Duration::ZERO,
                 focus: None,
                 reports_focus: true,
                 invoked: Vec::new(),
+                canvas: None,
+                still: false,
+                reveals: Vec::new(),
+                pops_up: None,
             })),
             trace: trace.clone(),
             clock: None,
@@ -205,6 +234,37 @@ impl FakeScreen {
     /// Actions on this control claim success and change nothing.
     pub fn ignore(self, control: ControlId) -> Self {
         self.screen.borrow_mut().ignored.push(control);
+        self
+    }
+
+    /// The observer offers a screenshot of this size every turn, and point actions
+    /// change what it shows.
+    pub fn canvas(self, width: u32, height: u32) -> Self {
+        self.screen.borrow_mut().canvas = Some((width, height));
+        self
+    }
+
+    /// Point actions claim success and change nothing.
+    pub fn still(self) -> Self {
+        self.screen.borrow_mut().still = true;
+        self
+    }
+
+    /// A click on `control` shows `controls` (id, role, name), as a menu shows its
+    /// items or a button opens a dialog.
+    pub fn reveals(self, control: ControlId, controls: &[(ControlId, &str, &str)]) -> Self {
+        self.screen
+            .borrow_mut()
+            .reveals
+            .push((control, rows(controls)));
+        self
+    }
+
+    /// Once act `after` has played, the screen becomes `window` showing only
+    /// `controls` (id, role, name), whatever that act did: a dialog popped up, or the
+    /// window went to another page, by itself.
+    pub fn pops_up(self, after: ActId, window: &str, controls: &[(ControlId, &str, &str)]) -> Self {
+        self.screen.borrow_mut().pops_up = Some((after, window.into(), rows(controls)));
         self
     }
 
@@ -238,7 +298,25 @@ impl FakeScreen {
 }
 
 impl Executor for FakeScreen {
-    fn execute(&mut self, action: &Action, _table: &Snapshot) -> Execution {
+    fn execute(&mut self, action: &Action, table: &Snapshot) -> Execution {
+        let execution = self.perform(action, table);
+        let mut screen = self.screen.borrow_mut();
+        if screen
+            .pops_up
+            .as_ref()
+            .is_some_and(|(after, ..)| *after == action.id)
+        {
+            let (_, window, controls) = screen.pops_up.take().expect("checked above");
+            screen.window = window;
+            screen.controls = controls;
+            screen.version += 1;
+        }
+        execution
+    }
+}
+
+impl FakeScreen {
+    fn perform(&mut self, action: &Action, _table: &Snapshot) -> Execution {
         note(
             &self.trace,
             format!("exec act {}: {}", action.id, action.op.signature()),
@@ -246,6 +324,13 @@ impl Executor for FakeScreen {
         let mut screen = self.screen.borrow_mut();
         if let Some(clock) = &self.clock {
             clock.advance(screen.cost);
+        }
+        if let Op::Wait { ms } = &action.op {
+            if let Some(clock) = &self.clock {
+                clock.advance(Duration::from_millis(u64::from(*ms)));
+            }
+            screen.changes.push((action.id, format!("waited {ms} ms")));
+            return Execution::Performed;
         }
         if action
             .op
@@ -256,6 +341,15 @@ impl Executor for FakeScreen {
         }
         if let Some(id) = action.op.control() {
             screen.focus = Some(id);
+        }
+        if action.op.sees() {
+            if screen.still && matches!(action.op, Op::Point { .. }) {
+                return Execution::Performed;
+            }
+            screen.version += 1;
+            let change = format!("the screenshot shows {}", action.op.signature());
+            screen.changes.push((action.id, change));
+            return Execution::Performed;
         }
         if let Op::Press { keys, .. } = &action.op {
             let change = press(&mut screen, keys);
@@ -281,14 +375,33 @@ impl Executor for FakeScreen {
                 format!("{} is {}", row.name, row.value)
             }
             (Op::Click { .. }, Some(row)) => format!("{} was invoked", row.name),
+            (Op::Double { .. }, Some(row)) => format!("{} was opened", row.name),
+            (Op::Focus { .. }, Some(row)) => format!("{} is focused", row.name),
             (Op::Scroll { .. }, Some(row)) => format!("{} scrolled", row.name),
             (Op::Open { app }, _) => format!("{app} is in front"),
+            (Op::Switch { window }, _) => format!("{window} is in front"),
             (Op::Drag { onto, .. }, Some(row)) => format!("{} was dropped onto {onto}", row.name),
-            (Op::Press { .. }, _) => unreachable!("presses are handled above"),
+            (
+                Op::Press { .. }
+                | Op::Point { .. }
+                | Op::Inspect { .. }
+                | Op::Copy { .. }
+                | Op::Wait { .. },
+                _,
+            ) => unreachable!("presses, waits and point actions are handled above"),
             (_, None) => return Execution::Failed("no such control".into()),
         };
         if let Some(name) = change.strip_suffix(" was invoked") {
             screen.invoked.push(name.to_owned());
+        }
+        if let Op::Click { control } = action.op {
+            let shown: Vec<Control> = screen
+                .reveals
+                .iter()
+                .filter(|(by, _)| *by == control)
+                .flat_map(|(_, rows)| rows.clone())
+                .collect();
+            screen.controls.extend(shown);
         }
         screen.version += 1;
         screen.changes.push((action.id, change));
@@ -345,6 +458,18 @@ impl Observer for FakeScreen {
             controls: screen.controls.clone(),
             focus: screen.focus.filter(|_| screen.reports_focus),
         }
+    }
+
+    fn look(&mut self) -> Option<Image> {
+        let screen = self.screen.borrow();
+        let (width, height) = screen.canvas?;
+        note(&self.trace, format!("look {width}x{height}"));
+        Some(Image {
+            png: screen.version.to_le_bytes().to_vec(),
+            width,
+            height,
+            zoomed: false,
+        })
     }
 
     fn evidence(&mut self, action: &Action, _before: &Snapshot) -> Evidence {

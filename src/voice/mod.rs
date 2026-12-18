@@ -3,6 +3,7 @@ pub mod contract;
 pub mod diag;
 #[cfg(windows)]
 pub(crate) mod file;
+pub mod handsfree;
 pub mod mic_check;
 pub mod pcm;
 pub mod setup;

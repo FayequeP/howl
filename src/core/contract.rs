@@ -31,6 +31,9 @@ pub enum StepOutcome {
     /// The user chose Skip when the step was shown before it ran: nothing ran, and the
     /// instruction goes on with its next step.
     Skipped,
+    /// The window could not be read, so nothing was attempted: not the same as a
+    /// Blocked step, which is an administrator refusal or a password field.
+    UnreadWindow,
 }
 
 pub struct Engine<'a> {

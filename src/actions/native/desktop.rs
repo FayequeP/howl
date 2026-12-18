@@ -1,10 +1,11 @@
 use super::{ForegroundLease, key, user_input_held};
 use crate::actions::desktop::{
     AppSpec, Chord, DesktopAction, DesktopError, DesktopExecutor, DesktopReport, KeyStroke,
-    MAX_WAIT, OpenReport, PressReport, SwitchReport, WaitCondition, WaitReport, WindowInfo,
-    WindowRef, WindowSelector, attribute_launch, check_wait, is_target_window, select_window,
-    window_changes,
+    LaunchGate, MAX_WAIT, OpenReport, PressReport, ShellWindow, SwitchReport, WaitCondition,
+    WaitReport, WindowInfo, WindowRef, WindowSelector, attribute_launch, attribute_opened,
+    check_wait, gate_passes, is_target_window, select_window, window_changes,
 };
+use crate::actions::open::{self, InstalledApp, KnownFolder, Opening, Places};
 use crate::{
     safety::{
         secret_field::{check_chord_into_focus, types_or_pastes},
@@ -18,23 +19,40 @@ use std::{
     ffi::c_void,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HWND, LPARAM},
+        Foundation::{CloseHandle, HWND, LPARAM, PROPERTYKEY},
         Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
         System::{
+            Com::{
+                COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree,
+                CoUninitialize, IBindCtx, StructuredStorage::PropVariantToStringAlloc,
+            },
             Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW},
             Threading::{
-                OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+                GetProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
                 QueryFullProcessImageNameW,
             },
         },
-        UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+        UI::{
+            Input::KeyboardAndMouse::*,
+            Shell::{
+                BHID_EnumItems, FOLDERID_AppsFolder, FOLDERID_Desktop, FOLDERID_Documents,
+                FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Videos,
+                IEnumShellItems, IShellItem, IShellItem2, KF_FLAG_DEFAULT,
+                PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
+                SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+                SHGetKnownFolderItem, SHGetKnownFolderPath, SIGDN_NORMALDISPLAY,
+                SIGDN_PARENTRELATIVEPARSING, ShellExecuteExW,
+            },
+            WindowsAndMessaging::*,
+        },
     },
-    core::{BOOL, HSTRING, PCWSTR, PWSTR},
+    core::{BOOL, HSTRING, PCWSTR, PWSTR, w},
 };
 
 /// How long a key press waits for a window-level change before reporting none.
@@ -48,11 +66,19 @@ const POLL: Duration = Duration::from_millis(25);
 /// Carries out [`DesktopAction`]s on the interactive Windows desktop with Win32 calls. It
 /// needs no UI Automation session; pair it with one through [`super::NativeExecutor::window`].
 #[derive(Debug, Default)]
-pub struct NativeDesktop;
+pub struct NativeDesktop {
+    gate: Option<Arc<LaunchGate>>,
+}
 
 impl NativeDesktop {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// A desktop whose launches can be called off through `gate` until their program
+    /// starts.
+    pub fn gated(gate: Arc<LaunchGate>) -> Self {
+        Self { gate: Some(gate) }
     }
 
     /// Visible application windows that actions may target, front first. Howl's own
@@ -60,6 +86,142 @@ impl NativeDesktop {
     pub fn windows(&self) -> Result<Vec<WindowInfo>, DesktopError> {
         windows()
     }
+
+    /// What opening `text` comes to on this PC, as [`open::resolve`] reads it: an open
+    /// window to switch to, or something to launch with [`DesktopAction::Open`].
+    pub fn opening(&self, text: &str) -> Result<Opening, DesktopError> {
+        open::resolve(text, &ThisPc)
+    }
+
+    /// The Start menu's app list (the shell's AppsFolder); empty when it cannot be read.
+    pub fn installed_apps(&self) -> Vec<InstalledApp> {
+        installed_apps()
+    }
+
+    /// Whether `program` is a file only an administrator could have put in place (see
+    /// [`super::protected::protected`]).
+    pub fn protected(&self, program: &str) -> bool {
+        super::protected::protected(program)
+    }
+}
+
+/// The places [`open::resolve`] looks in on this PC.
+struct ThisPc;
+
+impl Places for ThisPc {
+    fn windows(&self) -> Result<Vec<WindowInfo>, DesktopError> {
+        windows()
+    }
+
+    fn installed(&self) -> Vec<InstalledApp> {
+        installed_apps()
+    }
+
+    fn known_folder(&self, folder: KnownFolder) -> Option<PathBuf> {
+        let id = match folder {
+            KnownFolder::Desktop => FOLDERID_Desktop,
+            KnownFolder::Documents => FOLDERID_Documents,
+            KnownFolder::Downloads => FOLDERID_Downloads,
+            KnownFolder::Music => FOLDERID_Music,
+            KnownFolder::Pictures => FOLDERID_Pictures,
+            KnownFolder::Videos => FOLDERID_Videos,
+        };
+        let path = unsafe { SHGetKnownFolderPath(&id, KF_FLAG_DEFAULT, None) }.ok()?;
+        Some(PathBuf::from(take_text(path))).filter(|path| path.is_absolute())
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        Path::new(path).exists()
+    }
+
+    fn program(&self, name: &str) -> Result<PathBuf, DesktopError> {
+        AppSpec::Name(name.to_owned()).resolve(registered_app, &search_directories(), Path::is_file)
+    }
+
+    fn app_id(&self, window: &WindowInfo) -> Option<String> {
+        app_id(window)
+    }
+}
+
+/// `System.AppUserModel.ID`: the app a window belongs to, as the taskbar groups it.
+const APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
+    fmtid: windows::core::GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+    pid: 5,
+};
+/// `System.Link.TargetParsingPath`: the file a shortcut starts.
+const LINK_TARGET: PROPERTYKEY = PROPERTYKEY {
+    fmtid: windows::core::GUID::from_u128(0xb9b4b3fc_2b51_4a42_b5d8_324146afcf25),
+    pid: 2,
+};
+
+/// A window's app user model id, such as a Store app's frame has.
+fn app_id(window: &WindowInfo) -> Option<String> {
+    let _com = ShellCom::enter();
+    let store: IPropertyStore =
+        unsafe { SHGetPropertyStoreForWindow(handle(window.window)) }.ok()?;
+    let value = unsafe { store.GetValue(&APP_USER_MODEL_ID) }.ok()?;
+    let text = unsafe { PropVariantToStringAlloc(&value) }.ok()?;
+    Some(take_text(text)).filter(|id| !id.is_empty())
+}
+
+/// COM for one shell call on this thread, left as it was afterwards. A thread already in
+/// the multithreaded apartment keeps it.
+struct ShellCom(bool);
+
+impl ShellCom {
+    fn enter() -> Self {
+        Self(
+            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }
+                .is_ok(),
+        )
+    }
+}
+
+impl Drop for ShellCom {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+/// Text the shell allocated, freed once read.
+fn take_text(text: PWSTR) -> String {
+    let read = unsafe { text.to_string() }.unwrap_or_default();
+    unsafe { CoTaskMemFree(Some(text.0 as *const c_void)) };
+    read
+}
+
+fn installed_apps() -> Vec<InstalledApp> {
+    let _com = ShellCom::enter();
+    let read = || -> windows::core::Result<Vec<InstalledApp>> {
+        let folder: IShellItem =
+            unsafe { SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None) }?;
+        let items: IEnumShellItems =
+            unsafe { folder.BindToHandler(None::<&IBindCtx>, &BHID_EnumItems) }?;
+        let mut apps = Vec::new();
+        loop {
+            let mut item = [None];
+            let mut fetched = 0;
+            if unsafe { items.Next(&mut item, Some(&mut fetched)) }.is_err() || fetched == 0 {
+                return Ok(apps);
+            }
+            let Some(item) = item[0].take() else {
+                return Ok(apps);
+            };
+            let name = unsafe { item.GetDisplayName(SIGDN_NORMALDISPLAY) }.map(take_text);
+            let id = unsafe { item.GetDisplayName(SIGDN_PARENTRELATIVEPARSING) }.map(take_text);
+            let target = windows::core::Interface::cast::<IShellItem2>(&item)
+                .and_then(|item| unsafe { item.GetString(&LINK_TARGET) })
+                .map(take_text)
+                .ok()
+                .filter(|target| !target.is_empty());
+            if let (Ok(name), Ok(id)) = (name, id) {
+                apps.push(InstalledApp { name, id, target });
+            }
+        }
+    };
+    read().unwrap_or_default()
 }
 
 impl DesktopExecutor for NativeDesktop {
@@ -68,8 +230,17 @@ impl DesktopExecutor for NativeDesktop {
             DesktopAction::Press { target, chord } => {
                 press(target, chord).map(DesktopReport::Pressed)
             }
-            DesktopAction::Open { app, timeout } => open(app, *timeout).map(DesktopReport::Opened),
-            DesktopAction::SwitchTo(target) => switch_to(target).map(DesktopReport::Switched),
+            DesktopAction::Open {
+                app: AppSpec::Shell { target, window },
+                timeout,
+            } => shell_open(target, window, *timeout, self.gate.as_deref())
+                .map(DesktopReport::Opened),
+            DesktopAction::Open { app, timeout } => {
+                open(app, *timeout, self.gate.as_deref()).map(DesktopReport::Opened)
+            }
+            DesktopAction::SwitchTo(target) => {
+                switch_to(target, self.gate.as_deref()).map(DesktopReport::Switched)
+            }
             DesktopAction::Wait { condition, timeout } => {
                 wait(condition, *timeout).map(DesktopReport::Waited)
             }
@@ -380,19 +551,37 @@ fn search_directories() -> Vec<PathBuf> {
         .collect()
 }
 
-fn open(app: &AppSpec, timeout: Duration) -> Result<OpenReport, DesktopError> {
+fn open(
+    app: &AppSpec,
+    timeout: Duration,
+    gate: Option<&LaunchGate>,
+) -> Result<OpenReport, DesktopError> {
     if timeout > MAX_WAIT {
         return Err(DesktopError::TimeoutTooLong);
     }
     let program = app.resolve(registered_app, &search_directories(), Path::is_file)?;
     let before = windows()?;
-    let mut child = Command::new(&program)
+    if !gate_passes(gate) {
+        return Err(DesktopError::CalledOff);
+    }
+    let mut child = match Command::new(&program)
         .current_dir(program.parent().unwrap_or(Path::new(r"C:\")))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|error| DesktopError::LaunchFailed(error.to_string()))?;
+    {
+        Ok(child) => child,
+        Err(error) => {
+            if let Some(gate) = gate {
+                gate.failed();
+            }
+            return Err(DesktopError::LaunchFailed(error.to_string()));
+        }
+    };
+    if let Some(gate) = gate {
+        gate.started();
+    }
     let process_id = child.id();
     let name = program
         .file_name()
@@ -444,8 +633,90 @@ fn open(app: &AppSpec, timeout: Duration) -> Result<OpenReport, DesktopError> {
     })
 }
 
-fn switch_to(target: &WindowSelector) -> Result<SwitchReport, DesktopError> {
+/// Open what [`AppSpec::Shell`] names through the shell and look for its window: by the
+/// process the shell started, if any, else by a new window that `window` says is the one.
+/// With neither to go on, as for a link opened in a running browser, it reports no
+/// window at once.
+fn shell_open(
+    target: &str,
+    window: &ShellWindow,
+    timeout: Duration,
+    gate: Option<&LaunchGate>,
+) -> Result<OpenReport, DesktopError> {
+    if timeout > MAX_WAIT {
+        return Err(DesktopError::TimeoutTooLong);
+    }
+    let before = windows()?;
+    let file = HSTRING::from(target);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC,
+        lpVerb: w!("open"),
+        lpFile: PCWSTR(file.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    {
+        let _com = ShellCom::enter();
+        if !gate_passes(gate) {
+            return Err(DesktopError::CalledOff);
+        }
+        if let Err(error) = unsafe { ShellExecuteExW(&mut info) } {
+            if let Some(gate) = gate {
+                gate.failed();
+            }
+            return Err(DesktopError::LaunchFailed(error.message()));
+        }
+        if let Some(gate) = gate {
+            gate.started();
+        }
+    }
+    let process_id = match info.hProcess.is_invalid() {
+        true => 0,
+        false => unsafe {
+            let id = GetProcessId(info.hProcess);
+            let _ = CloseHandle(info.hProcess);
+            id
+        },
+    };
+    let start = Instant::now();
+    let mut after = before.clone();
+    let wanted = window;
+    let window = loop {
+        if let Ok(scan) = windows() {
+            after = scan;
+        }
+        let found = attribute_opened(&before, &after, process_id, wanted, &app_id);
+        let nothing_to_find = process_id == 0 && *wanted == ShellWindow::Unknown;
+        if found.is_some() || nothing_to_find || start.elapsed() >= timeout {
+            break found;
+        }
+        thread::sleep(POLL * 2);
+    };
+    let unattributed = match window {
+        Some(_) => Vec::new(),
+        None => after
+            .into_iter()
+            .filter(|window| !before.iter().any(|old| old.window == window.window))
+            .collect(),
+    };
+    Ok(OpenReport {
+        program: PathBuf::from(target),
+        process_id,
+        window,
+        unattributed,
+        exit_code: None,
+    })
+}
+
+fn switch_to(
+    target: &WindowSelector,
+    gate: Option<&LaunchGate>,
+) -> Result<SwitchReport, DesktopError> {
     let window = resolve(target)?;
+    if !gate_passes(gate) {
+        return Err(DesktopError::CalledOff);
+    }
     let hwnd = handle(window.window);
     let restored = unsafe { IsIconic(hwnd) }.as_bool();
     if restored {
@@ -466,6 +737,13 @@ fn switch_to(target: &WindowSelector) -> Result<SwitchReport, DesktopError> {
             foreground: foreground(),
         };
         if report.activated() || start.elapsed() >= SWITCH_SETTLE {
+            if let Some(gate) = gate {
+                if report.activated() {
+                    gate.started();
+                } else {
+                    gate.failed();
+                }
+            }
             return Ok(report);
         }
         thread::sleep(POLL);

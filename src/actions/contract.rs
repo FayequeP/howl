@@ -3,12 +3,18 @@ use crate::uia::contract::{ElementRef, UiEvent};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Operation {
     Invoke,
+    /// A double click on an element, to open it.
+    DoubleClick,
+    /// Put the keyboard focus on an element.
+    Focus,
     SetValue(String),
     Append(String),
     AppendSpoken(String),
     Toggle,
     Select,
-    Scroll { lines: i32 },
+    Scroll {
+        lines: i32,
+    },
     Explorer(ExplorerCommand),
 }
 
@@ -30,6 +36,17 @@ pub enum Route {
     BackgroundOnly,
     /// The executor must acquire a bounded foreground lease before using it.
     ForegroundAllowed,
+    /// As [`Route::ForegroundAllowed`], and text is typed in front one character at a
+    /// time instead of set through UI Automation, for apps that ignore a set value. The
+    /// user turns it on; it is never the default.
+    Drive,
+}
+
+impl Route {
+    /// Whether the executor may bring the window forward and send real input.
+    pub fn allows_foreground(self) -> bool {
+        self != Route::BackgroundOnly
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

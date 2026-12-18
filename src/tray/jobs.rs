@@ -8,7 +8,8 @@
 
 use crate::{
     activity_log::{Answer, Entry, Typed},
-    planner::{self, Desk, DeskRefused, People, Question},
+    correction::CorrectionLine,
+    planner::{self, Desk, People, PointEffect, PressRefused, Question, Spot, Unopened},
     shell::{self, Presenter, Preview},
 };
 use howlpc::{
@@ -16,10 +17,13 @@ use howlpc::{
         contract::{Action as UiAction, ActionError, Receipt, Route},
         desktop::Chord,
         gesture::GestureExecutor,
+        open::Opening,
     },
     core::contract::{Proceed, Report, Scope, StepOutcome},
-    planner::{Clock, Model},
+    planner::{Clock, Model, Point, Pointer},
+    skills::task::WindowView,
     uia::contract::{Bounds, Element, ElementRef, Snapshot, UiEvent, UiEvents, UiReader},
+    vision::Frame,
 };
 use std::{
     sync::{
@@ -32,6 +36,9 @@ use std::{
 
 /// How much of a goal a question or a refusal quotes.
 const GOAL_LIMIT: usize = 60;
+/// Why a job's desk refuses a step that needs the user's screen.
+const NEEDS_SCREEN: &str =
+    "a background job does not use the pointer, keyboard, focus or clipboard";
 
 /// The words that hand a goal to Howl Jr, in the order they are tried.
 const BACKGROUND_WORDS: &[&str] = &[
@@ -102,10 +109,11 @@ fn suffix_goal(text: &str) -> Option<&str> {
 
 /// A desk a background job acts through. Every control action runs with
 /// [`Route::BackgroundOnly`], whatever route the caller asked for, so an action with no
-/// UI Automation pattern fails as [`ActionError::NeedsForeground`] instead of moving
-/// the pointer, the keyboard focus or the clipboard. Opening an app and pressing keys
-/// always need the screen, and so do clicks, drags and menus, which have no gesture
-/// executor here. Reading the window is unchanged.
+/// UI Automation pattern or window message fails as [`ActionError::NeedsForeground`]
+/// instead of moving the pointer, the keyboard focus or the clipboard. Opening or
+/// switching windows, pressing keys, pointing and copying always need the screen, and
+/// so do clicks, drags and menus, which have no gesture executor here. Reading the
+/// window, its screenshot included, is unchanged.
 pub struct Background<'a> {
     desk: &'a mut dyn Desk,
 }
@@ -195,12 +203,70 @@ impl Desk for Background<'_> {
         self
     }
 
-    fn open(&mut self, _app: &str) -> Result<bool, DeskRefused> {
-        Err(DeskRefused::NeedsScreen)
+    // The planner refuses every step that needs the screen before it reaches these
+    // (see `takes_screen`); they refuse again, so nothing gets past by another route.
+    fn opening(&mut self, _app: &str) -> Result<Opening, String> {
+        Err(NEEDS_SCREEN.into())
     }
 
-    fn press(&mut self, _chord: &Chord) -> Result<bool, DeskRefused> {
-        Err(DeskRefused::NeedsScreen)
+    fn open(
+        &mut self,
+        _app: &str,
+        _opening: &Opening,
+    ) -> Result<(bool, Option<WindowView>), Unopened> {
+        Err(Unopened::Refused(NEEDS_SCREEN.into()))
+    }
+
+    fn switch(&mut self, _window: &str) -> Result<(bool, String), String> {
+        Err(NEEDS_SCREEN.into())
+    }
+
+    fn press(&mut self, _chord: &Chord) -> Result<bool, PressRefused> {
+        Err(PressRefused::Other(NEEDS_SCREEN.into()))
+    }
+
+    fn point(
+        &mut self,
+        _at: Point,
+        _pointer: Pointer,
+        _size: (u32, u32),
+        _spots: &[Spot],
+        _chosen: &Frame,
+        _stop: &dyn Fn() -> bool,
+    ) -> Result<Option<PointEffect>, String> {
+        Err(NEEDS_SCREEN.into())
+    }
+
+    fn copy_picture(&mut self, _picture: &Frame) -> Result<(), String> {
+        Err(NEEDS_SCREEN.into())
+    }
+
+    fn protected(&self, program: &str) -> bool {
+        self.desk.protected(program)
+    }
+
+    fn windows(&mut self) -> Vec<String> {
+        self.desk.windows()
+    }
+
+    fn window_in_front(&self) -> bool {
+        self.desk.window_in_front()
+    }
+
+    fn scope_window(&mut self) -> Option<(WindowView, usize)> {
+        self.desk.scope_window()
+    }
+
+    fn capture(&mut self) -> Result<Frame, String> {
+        self.desk.capture()
+    }
+
+    fn spot(&mut self, at: Point, size: (u32, u32)) -> Result<Spot, String> {
+        self.desk.spot(at, size)
+    }
+
+    fn text_at(&mut self, at: Point) -> Option<String> {
+        self.desk.text_at(at)
     }
 
     fn identity(&mut self, element: ElementRef) -> Option<Vec<i32>> {
@@ -314,8 +380,9 @@ impl JobEnd {
 
 /// The user's side of a job.
 pub struct JobPeople<'a> {
-    /// Ask a yes/no question, already worded with the job's goal.
-    pub ask: &'a mut dyn FnMut(&str) -> Option<Answer>,
+    /// Ask a yes/no question, already worded with the job's goal, with its fixed
+    /// reason.
+    pub ask: &'a mut dyn FnMut(&str, &'static str) -> Option<Answer>,
     /// Writes an activity-log entry; the job labels each one first.
     pub log: &'a dyn Fn(Entry),
     pub stopped: &'a dyn Fn() -> bool,
@@ -342,7 +409,9 @@ pub fn run_job(
     let log = |entry: Entry| log(entry.in_job(number));
     log(Entry::note("started"));
     let mut presenter = JobPresenter { log: &log, stopped };
-    let mut ask = |question: &Question| ask(&job_question(goal, question));
+    let mut ask = |question: &Question| ask(&job_question(goal, question), question.reason);
+    // Corrections the user types or says go to the foreground command, never to a job.
+    let corrections = CorrectionLine::default();
     let ended = planner::run(
         &mut planner::task(goal),
         model,
@@ -354,6 +423,8 @@ pub fn run_job(
             stopped,
             model_on,
         },
+        &mut corrections.clone(),
+        &corrections,
         clock,
         timeout,
     );

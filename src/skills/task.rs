@@ -214,13 +214,34 @@ pub enum AppRef {
     Name(String),
     /// An absolute path to the program.
     Path(PathBuf),
+    /// What the shell opens, as a Start menu entry (`shell:AppsFolder\<id>`), folder,
+    /// file or link is opened. `program` is the process its window shows up in, when
+    /// known: a replay takes it from the window the step expects, so the window is told
+    /// apart by the same evidence the recorded launch used.
+    Shell {
+        target: String,
+        program: Option<String>,
+    },
 }
 
 impl AppRef {
+    /// The app exactly as it opens, for the planner finishing a replay; never for a log,
+    /// a question or a notice, which use [`AppRef::label`].
+    pub fn operand(&self) -> String {
+        match self {
+            AppRef::Shell { target, .. } => target.clone(),
+            app => app.label(),
+        }
+    }
+
+    /// The app as people and the activity log are told it: a shell target with a mail
+    /// draft's recipients and words, or a link's query, hidden (see
+    /// [`crate::actions::open::for_log`]).
     pub fn label(&self) -> String {
         match self {
             AppRef::Name(name) => name.clone(),
             AppRef::Path(path) => path.display().to_string(),
+            AppRef::Shell { target, .. } => crate::actions::open::for_log(target),
         }
     }
 }
@@ -342,6 +363,8 @@ pub struct Place {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TaskOperation {
     Invoke,
+    DoubleClick,
+    Focus,
     Set(Template),
     Append(Template),
     AppendSpoken(Template),
@@ -359,6 +382,8 @@ impl TaskOperation {
         let text = |value: &str| Template::from_values(value, parameters);
         match operation {
             Operation::Invoke => TaskOperation::Invoke,
+            Operation::DoubleClick => TaskOperation::DoubleClick,
+            Operation::Focus => TaskOperation::Focus,
             Operation::SetValue(value) => TaskOperation::Set(text(value)),
             Operation::Append(value) => TaskOperation::Append(text(value)),
             Operation::AppendSpoken(value) => TaskOperation::AppendSpoken(text(value)),
@@ -382,6 +407,8 @@ impl TaskOperation {
     pub fn fill(&self, values: &Values) -> Result<Operation, MissingParameters> {
         Ok(match self {
             TaskOperation::Invoke => Operation::Invoke,
+            TaskOperation::DoubleClick => Operation::DoubleClick,
+            TaskOperation::Focus => Operation::Focus,
             TaskOperation::Set(value) => Operation::SetValue(value.fill(values)?),
             TaskOperation::Append(value) => Operation::Append(value.fill(values)?),
             TaskOperation::AppendSpoken(value) => Operation::AppendSpoken(value.fill(values)?),
@@ -414,6 +441,8 @@ impl TaskOperation {
                 folder: other,
             } => vec![item, other],
             TaskOperation::Invoke
+            | TaskOperation::DoubleClick
+            | TaskOperation::Focus
             | TaskOperation::Toggle
             | TaskOperation::Select
             | TaskOperation::Scroll { .. } => Vec::new(),
@@ -494,6 +523,10 @@ impl TaskStep {
                 };
                 match operation {
                     TaskOperation::Invoke => Description::default().words("press ").then(target),
+                    TaskOperation::DoubleClick => {
+                        Description::default().words("double-click ").then(target)
+                    }
+                    TaskOperation::Focus => Description::default().words("focus ").then(target),
                     TaskOperation::Set(value) => quoted("type", value.to_string())
                         .words(" into ")
                         .then(target),
@@ -531,6 +564,20 @@ impl TaskStep {
             TaskStep::WaitFor { window, .. } => Description::default()
                 .words("wait for window ")
                 .then(window.description()),
+        }
+    }
+}
+
+impl TaskStep {
+    /// The step as the planner is told it when it finishes a replay: as it is described,
+    /// but with what an open opens exactly, so a link's query or a draft's words survive.
+    pub fn for_planner(&self) -> String {
+        match self {
+            TaskStep::Open { app, .. } => Description::default()
+                .words("open ")
+                .given(app.operand())
+                .to_string(),
+            step => step.to_string(),
         }
     }
 }

@@ -1,7 +1,7 @@
 use super::*;
-use crate::planner::DeskRefused;
+use crate::planner::{PointEffect, PressRefused, Spot, Unopened};
 use howlpc::{
-    actions::contract::Operation,
+    actions::{contract::Operation, open::Opening},
     planner::{
         SystemClock,
         fakes::{ScriptedModel, trace},
@@ -130,14 +130,58 @@ impl Desk for Form {
         self
     }
 
-    fn open(&mut self, _app: &str) -> Result<bool, DeskRefused> {
-        assert!(self.foreground_allowed, "a job opened an app");
+    fn opening(&mut self, _app: &str) -> Result<Opening, String> {
+        assert!(self.foreground_allowed, "a job looked up an app to open");
+        Err("no app opens here".into())
+    }
+
+    fn open(
+        &mut self,
+        _app: &str,
+        _opening: &Opening,
+    ) -> Result<(bool, Option<WindowView>), Unopened> {
+        panic!("a job opened an app")
+    }
+
+    fn switch(&mut self, _window: &str) -> Result<(bool, String), String> {
+        panic!("a job switched windows")
+    }
+
+    fn press(&mut self, _chord: &Chord) -> Result<bool, PressRefused> {
+        assert!(self.foreground_allowed, "a job pressed keys");
         Ok(true)
     }
 
-    fn press(&mut self, _chord: &Chord) -> Result<bool, DeskRefused> {
-        assert!(self.foreground_allowed, "a job pressed keys");
-        Ok(true)
+    fn point(
+        &mut self,
+        _at: Point,
+        _pointer: Pointer,
+        _size: (u32, u32),
+        _spots: &[Spot],
+        _chosen: &Frame,
+        _stop: &dyn Fn() -> bool,
+    ) -> Result<Option<PointEffect>, String> {
+        panic!("a job moved the pointer")
+    }
+
+    fn copy_picture(&mut self, _picture: &Frame) -> Result<(), String> {
+        panic!("a job wrote the clipboard")
+    }
+
+    fn protected(&self, _program: &str) -> bool {
+        false
+    }
+
+    fn windows(&mut self) -> Vec<String> {
+        vec!["Contact us - Example Shop".into()]
+    }
+
+    fn window_in_front(&self) -> bool {
+        true
+    }
+
+    fn scope_window(&mut self) -> Option<(WindowView, usize)> {
+        None
     }
 
     fn identity(&mut self, element: ElementRef) -> Option<Vec<i32>> {
@@ -168,16 +212,27 @@ struct Run {
 }
 
 fn run(goal: &str, lines: &[&str], answer: Answer) -> Run {
+    run_replies(goal, &[lines], answer)
+}
+
+/// [`run`] with the model's replies in turns, as when it looks at the window between
+/// acting and saying it is done.
+fn run_replies(goal: &str, replies: &[&[&str]], answer: Answer) -> Run {
+    let model = &mut replies
+        .iter()
+        .fold(ScriptedModel::new(&trace()), |model, lines| {
+            model.lines(lines)
+        });
     let mut form = Form::new();
     let mut questions = Vec::new();
     let logged = RefCell::new(Vec::new());
     let end = run_job(
         1,
         goal,
-        &mut model(lines),
+        model,
         &mut form,
         JobPeople {
-            ask: &mut |question| {
+            ask: &mut |question, _reason| {
                 questions.push(question.to_owned());
                 Some(answer)
             },
@@ -337,6 +392,11 @@ fn every_step_that_needs_the_screen_pauses_the_job_and_names_the_step() {
             r#"{"act":1,"step":1,"do":"open","app":"Notepad"}"#,
             "Notepad",
         ),
+        (
+            "switching to another window, which the log does not name before it is in front",
+            r#"{"act":1,"step":1,"do":"switch","window":"Untitled - Notepad"}"#,
+            "switch to a window",
+        ),
     ];
     for (case, act, step) in cases {
         let run = run(
@@ -423,9 +483,19 @@ fn a_risky_step_asks_with_the_jobs_goal_and_a_no_stops_it() {
         declined.log
     );
 
-    let approved = run("send the contact form", lines, Answer::Approved);
+    let approved = run_replies(
+        "send the contact form",
+        &[&lines[..2], &lines[2..]],
+        Answer::Approved,
+    );
     assert_eq!(approved.acted, ["click Send message"]);
-    assert_eq!(approved.end.kind, EndKind::Finished);
+    assert_eq!(
+        approved.end.kind,
+        EndKind::Finished,
+        "{} {:#?}",
+        approved.end.message,
+        approved.log
+    );
 }
 
 #[test]
@@ -504,6 +574,8 @@ fn a_foreground_command_runs_to_the_end_while_a_job_is_held_open() {
             stopped: &|| false,
             model_on: &|| true,
         },
+        &mut crate::correction::CorrectionLine::default(),
+        &crate::correction::CorrectionLine::default(),
         &SystemClock::default(),
         TIMEOUT,
     );
@@ -704,7 +776,7 @@ fn a_job_stopped_during_its_run_ends_as_stopped_by_you() {
         ]),
         &mut form,
         JobPeople {
-            ask: &mut |_| Some(Answer::Approved),
+            ask: &mut |_, _| Some(Answer::Approved),
             log: &|entry| logged.borrow_mut().push(entry.line()),
             stopped: &|| true,
             model_on: &|| true,

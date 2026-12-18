@@ -22,6 +22,7 @@ use howlpc::{
         contract::{Impact, Proposal},
         secret_field,
     },
+    skills::{record::Executed, task::WindowView},
     uia::contract::{Bounds, Element, ElementRef, Role, Snapshot, TreeQuality},
     verification::{EventVerifier, contract::Verification},
 };
@@ -180,8 +181,17 @@ pub trait Presenter {
         self.step_done(clause, report, &Typed::default());
     }
 
+    /// A task acts in `window`, with its handle, from its next step on, whichever window
+    /// is in front; `None` when its window cannot be read.
+    fn acting_in(&mut self, _window: Option<(WindowView, usize)>) {}
+
     /// What the instruction loop reported for one step, with the scope it ran in.
     fn reported(&mut self, _scope: &mut dyn Scope, _report: &Report) {}
+
+    /// A task ran `step`, a key press or an app launch, outside the instruction loop.
+    /// `impact` is the class trusted code gave it before it ran, and `outcome` how it
+    /// ended.
+    fn desk_step(&mut self, _step: &Executed, _outcome: &StepOutcome, _impact: Impact) {}
 
     /// The user pressed the stop key. A drag checks this while it holds the button.
     /// Required, so a presenter that wraps another one cannot silently drop it.
@@ -190,6 +200,13 @@ pub trait Presenter {
     /// The command is paused because the user touched the mouse or keyboard. A drag in
     /// progress cancels on it. Required for the same reason as `stopped`.
     fn paused(&self) -> bool;
+
+    /// The user turned on Drive mode for this command: text is typed in front, one
+    /// character at a time. Off unless a presenter says otherwise; it never changes
+    /// what asks first.
+    fn drive(&self) -> bool {
+        false
+    }
 }
 
 /// Runs every action without showing it first.
@@ -509,7 +526,11 @@ fn open_guided_menu(
     };
     let mut result = action_result(report, OPEN_IT, &typed, "", Some(follow_up));
     if result.outcome == StepOutcome::Completed(Verification::Verified) {
-        let item_bounds = guide::opened_item(scope, &before, &item);
+        let item_bounds =
+            guide::opened_item(scope, &before, &item, timeout, &|| presenter.stopped());
+        if presenter.stopped() {
+            return result;
+        }
         result.message = if item_bounds.is_some() {
             format!("Opened {shown_menu}. \"{shown_item}\" is in this menu.")
         } else {
@@ -964,6 +985,10 @@ fn run_step(
     typed: &mut Typed,
     timeout: Duration,
 ) -> Report {
+    let drive = presenter.drive();
+    if let Some(caption) = scope.title() {
+        typed.see_window(&caption);
+    }
     let report = InstructionLoop {
         scope: &mut *scope,
         safety: &FixedPolicy,
@@ -976,7 +1001,7 @@ fn run_step(
                 .map(|approval| approval.approved.clone())
                 .unwrap_or_default(),
         },
-        settings: tray_settings(timeout),
+        settings: tray_settings(timeout, drive),
     }
     .run_on(snapshot, step);
     presenter.step_done(clause, &report, typed);
@@ -991,11 +1016,15 @@ fn typed_before(approved: Option<&ConfirmationDetail>) -> Typed {
     approved.map_or_else(Typed::default, |confirmed| confirmed.typed.clone())
 }
 
-/// The tray acts in the foreground and runs routine actions on a live window without
-/// asking, after showing them.
-fn tray_settings(timeout: Duration) -> Settings {
+/// The tray acts in the foreground, typing key by key when the user turned on Drive,
+/// and runs routine actions on a live window without asking, after showing them.
+pub(crate) fn tray_settings(timeout: Duration, drive: bool) -> Settings {
     Settings {
-        route: Route::ForegroundAllowed,
+        route: if drive {
+            Route::Drive
+        } else {
+            Route::ForegroundAllowed
+        },
         confirm_live: false,
         timeout,
     }
@@ -1039,6 +1068,9 @@ fn action_result(
         },
         StepOutcome::Shown => format!("Here is \"{shown_name}\"."),
         StepOutcome::ActionFailed(_) => format!("Could not act on \"{shown_name}\"."),
+        StepOutcome::UnreadWindow => {
+            "Howl could not read this window yet, so it did nothing. Try again.".to_string()
+        }
         StepOutcome::Completed(Verification::Verified) => match &report.gesture {
             Some(gesture) => gesture.done(&shown_name),
             None => verified_summary(&shown_name, &operation),
@@ -1144,6 +1176,8 @@ pub(crate) fn intent(target: &str, operation: &Operation) -> String {
     let shown = |text: &str| brief(text, PREVIEW_TEXT_LIMIT);
     match operation {
         Operation::Invoke => format!("Clicking \"{target}\""),
+        Operation::DoubleClick => format!("Double-clicking \"{target}\""),
+        Operation::Focus => format!("Focusing \"{target}\""),
         Operation::SetValue(text) if text.is_empty() => format!("Clearing \"{target}\""),
         Operation::SetValue(text) => format!("Typing \"{}\" into \"{target}\"", shown(text)),
         Operation::Append(text) | Operation::AppendSpoken(text) => {
@@ -1159,6 +1193,8 @@ pub(crate) fn intent(target: &str, operation: &Operation) -> String {
 fn verified_summary(target: &str, operation: &Operation) -> String {
     match operation {
         Operation::Invoke => format!("Done: clicked \"{target}\"."),
+        Operation::DoubleClick => format!("Done: double-clicked \"{target}\"."),
+        Operation::Focus => format!("Done: focused \"{target}\"."),
         Operation::SetValue(text) if text.is_empty() => format!("Done: cleared \"{target}\"."),
         Operation::SetValue(_) => format!("Done: updated \"{target}\"."),
         Operation::Append(_) | Operation::AppendSpoken(_) => {
@@ -1385,6 +1421,72 @@ mod tests {
                 }),
                 Seen::Acted(Operation::SetValue("quarterly report".into())),
             ]
+        );
+    }
+
+    #[test]
+    fn a_first_pass_command_types_in_front_only_when_the_user_turned_on_drive_and_still_asks_first()
+    {
+        struct Routes(FixtureExecutor, Rc<RefCell<Vec<Route>>>);
+        impl ActionExecutor for Routes {
+            fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError> {
+                self.1.borrow_mut().push(route);
+                self.0.execute(action, route)
+            }
+        }
+        struct Driving(bool);
+        impl Presenter for Driving {
+            fn stopped(&self) -> bool {
+                false
+            }
+            fn paused(&self) -> bool {
+                false
+            }
+            fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
+                Proceed::Act
+            }
+            fn drive(&self) -> bool {
+                self.0
+            }
+        }
+        let run = |command: &str, presenter: &mut dyn Presenter| {
+            let snapshot = form();
+            let routes = Rc::default();
+            let mut reader = PlacedUi(FixtureUi::new(snapshot.clone(), []));
+            let mut events = FixtureUi::new(snapshot.clone(), []);
+            let mut actions = Routes(
+                FixtureExecutor::new(snapshot, events.event_sink()),
+                Rc::clone(&routes),
+            );
+            let result = crate::planner::run_in_grammar(
+                &mut SplitScope {
+                    reader: &mut reader,
+                    events: &mut events,
+                    actions: &mut actions,
+                },
+                presenter,
+                command,
+                false,
+                None,
+                Duration::from_millis(200),
+                &mut || panic!("a first-pass match"),
+            );
+            (result.outcome, routes.take())
+        };
+        let typed = StepOutcome::Completed(Verification::Verified);
+        assert_eq!(
+            run("type Hello into Subject", &mut NoPresenter),
+            (typed, vec![Route::ForegroundAllowed]),
+            "Drive is off unless the user turns it on"
+        );
+        assert_eq!(
+            run("type Hello into Subject", &mut Driving(true)),
+            (typed, vec![Route::Drive])
+        );
+        assert_eq!(
+            run("type Hello into Notes", &mut Driving(true)),
+            (StepOutcome::NeedsConfirmation(Impact::Delete), vec![]),
+            "Drive still asks before replacing text"
         );
     }
 
@@ -1720,6 +1822,44 @@ mod tests {
         assert_eq!(
             stopped_at_question("Delete", false),
             "Stopped. Nothing was run."
+        );
+    }
+
+    #[test]
+    fn a_blocked_later_step_does_not_deny_the_earlier_one() {
+        let (result, _) = run_live(
+            "click Save then click Run as administrator",
+            usize::MAX,
+            None,
+        );
+        assert_eq!(result.outcome, StepOutcome::Blocked);
+        assert!(result.executed_any, "Save ran before the block: {result:?}");
+        let said = crate::reply_speech::sentence(
+            Some(result.outcome),
+            crate::reply_speech::step_outcome(result.outcome, result.executed_any),
+            false,
+        );
+        assert_eq!(said, crate::reply_speech::ADMIN_AFTER_RUN);
+        assert!(!said.contains("Nothing was run"), "{said}");
+    }
+
+    #[test]
+    fn a_typed_blocked_later_step_is_spoken_through_the_grammar_path() {
+        // The typed path delivers the step's sentence, then the task's reply, which
+        // the grammar path leaves empty: that empty reply must not wipe the sentence.
+        let said = |command: &str| {
+            let (result, _) = run_live(command, usize::MAX, None);
+            let step = crate::reply_speech::step_outcome(result.outcome, result.executed_any);
+            let delivered = crate::reply_speech::delivered(step, None);
+            crate::reply_speech::sentence(Some(result.outcome), delivered, false)
+        };
+        let chained = said("click Save then click Run as administrator");
+        assert_eq!(chained, crate::reply_speech::ADMIN_AFTER_RUN);
+        assert!(!chained.contains("Nothing was run"), "{chained}");
+        assert_eq!(
+            said("click Run as administrator"),
+            crate::reply_speech::ADMIN,
+            "a single administrator click says the administrator reason"
         );
     }
 
@@ -2271,7 +2411,7 @@ mod tests {
             safety: &FixedPolicy,
             verifier: &mut EventVerifier,
             operator: &mut howlpc::core::contract::NoOperator,
-            settings: tray_settings(Duration::from_millis(200)),
+            settings: tray_settings(Duration::from_millis(200), false),
         }
         .run(Step::command("click Clean up", &resolver));
         assert_eq!(report.outcome, result.outcome);

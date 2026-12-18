@@ -12,7 +12,9 @@ use libloading::os::windows::{
 use serde_json::Value;
 
 use super::super::{
-    DecodeUpdate, SAMPLE_RATE, SpeechDecoder, UNKNOWN_WORD, contract::VoiceUnavailable,
+    DecodeUpdate, SAMPLE_RATE, SpeechDecoder, UNKNOWN_WORD,
+    contract::VoiceUnavailable,
+    handsfree::{StopDecoder, StopHearing},
 };
 
 type NewModel = unsafe extern "C" fn(*const c_char) -> *mut c_void;
@@ -21,6 +23,7 @@ type NewPhraseRecognizer = unsafe extern "C" fn(*mut c_void, f32, *const c_char)
 type Free = unsafe extern "C" fn(*mut c_void);
 type Accept = unsafe extern "C" fn(*mut c_void, *const i16, c_int) -> c_int;
 type ResultJson = unsafe extern "C" fn(*mut c_void) -> *const c_char;
+type SetWords = unsafe extern "C" fn(*mut c_void, c_int);
 
 struct Api {
     _library: Library,
@@ -32,6 +35,9 @@ struct Api {
     partial: ResultJson,
     segment: ResultJson,
     finish: ResultJson,
+    /// Older Vosk releases have no word timings; the stop check then judges a
+    /// segment without them.
+    set_words: Option<SetWords>,
 }
 
 struct Model {
@@ -79,6 +85,10 @@ impl Vosk {
                 partial: *library.get(b"vosk_recognizer_partial_result\0")?,
                 segment: *library.get(b"vosk_recognizer_result\0")?,
                 finish: *library.get(b"vosk_recognizer_final_result\0")?,
+                set_words: library
+                    .get(b"vosk_recognizer_set_words\0")
+                    .ok()
+                    .map(|set| *set),
                 _library: library,
             };
             let handle = NonNull::new(model_new(model_path.as_ptr()))
@@ -103,6 +113,15 @@ impl Vosk {
             phrases: Some(CString::new(serde_json::to_string(&phrases)?)?),
         })
     }
+
+    /// A recognizer sharing this model with the model's whole vocabulary.
+    pub fn open_vocabulary(&self) -> Self {
+        Self {
+            model: Rc::clone(&self.model),
+            recognizer: None,
+            phrases: None,
+        }
+    }
 }
 
 impl SpeechDecoder for Vosk {
@@ -117,7 +136,11 @@ impl SpeechDecoder for Vosk {
                 None => (api.recognizer_new)(model, SAMPLE_RATE as f32),
             }
         };
-        self.recognizer = Some(NonNull::new(recognizer).ok_or(VoiceUnavailable)?);
+        let recognizer = NonNull::new(recognizer).ok_or(VoiceUnavailable)?;
+        if let Some(set_words) = self.model.api.set_words {
+            unsafe { set_words(recognizer.as_ptr(), 1) };
+        }
+        self.recognizer = Some(recognizer);
         Ok(())
     }
 
@@ -146,10 +169,92 @@ impl SpeechDecoder for Vosk {
     }
 }
 
+impl Vosk {
+    /// Accept audio; when a segment ends, its text and when its first word began.
+    fn accept_words(
+        &mut self,
+        pcm: &[i16],
+    ) -> Result<Option<(String, Option<u64>)>, VoiceUnavailable> {
+        let recognizer = self.recognizer.ok_or(VoiceUnavailable)?.as_ptr();
+        let len = c_int::try_from(pcm.len()).map_err(|_| VoiceUnavailable)?;
+        let api = &self.model.api;
+        unsafe {
+            match (api.accept)(recognizer, pcm.as_ptr(), len) {
+                0 => {
+                    text_field((api.partial)(recognizer), "partial")?;
+                    Ok(None)
+                }
+                1 => {
+                    let json = (api.segment)(recognizer);
+                    let text = text_field(json, "text")?;
+                    Ok(Some((text, last_word_ms(json))))
+                }
+                _ => Err(VoiceUnavailable),
+            }
+        }
+    }
+}
+
+/// The stop check on the loaded model: an open-vocabulary recognizer whose whole
+/// utterance must be a stop phrase. Word timings say when its last word began, so a
+/// segment that began inside the startup window is dropped.
+pub struct StopCheck {
+    open: Vosk,
+}
+
+impl StopCheck {
+    pub fn new(engine: &Vosk) -> Self {
+        Self {
+            open: engine.open_vocabulary(),
+        }
+    }
+}
+
+impl StopDecoder for StopCheck {
+    fn start(&mut self) -> Result<(), VoiceUnavailable> {
+        self.open.start()
+    }
+
+    fn accept(&mut self, pcm: &[i16]) -> Result<Option<StopHearing>, VoiceUnavailable> {
+        let Some((open, started_ms)) = self.open.accept_words(pcm)? else {
+            return Ok(None);
+        };
+        Ok(Some(StopHearing { open, started_ms }))
+    }
+
+    fn finish(&mut self) -> Result<Option<StopHearing>, VoiceUnavailable> {
+        let open = self.open.finish()?;
+        if open.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(StopHearing {
+            open,
+            started_ms: None,
+        }))
+    }
+
+    fn discard(&mut self) {
+        self.open.discard();
+    }
+}
+
 impl Drop for Vosk {
     fn drop(&mut self) {
         self.discard();
     }
+}
+
+/// When the first word of a Vosk result began, in ms.
+fn last_word_ms(json: *const c_char) -> Option<u64> {
+    if json.is_null() {
+        return None;
+    }
+    // Vosk owns the result until the next call.
+    let json = unsafe { CStr::from_ptr(json) };
+    let value: Value = serde_json::from_slice(json.to_bytes()).ok()?;
+    let words = value["result"].as_array()?;
+    let start = words.last()?["start"].as_f64()?;
+    Some((start * 1000.0).round() as u64)
 }
 
 unsafe fn text_field(json: *const c_char, key: &str) -> Result<String, VoiceUnavailable> {

@@ -36,7 +36,8 @@ pub fn finished(outcome: Option<StepOutcome>) -> WolfState {
             | StepOutcome::Skipped
             | StepOutcome::NeedsConfirmation(_)
             | StepOutcome::Unmatched
-            | StepOutcome::Ambiguous,
+            | StepOutcome::Ambiguous
+            | StepOutcome::UnreadWindow,
         )
         | None => WolfState::Idle,
     }

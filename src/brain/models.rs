@@ -14,7 +14,9 @@ mod sse;
 #[cfg(all(test, not(windows)))]
 mod tests;
 
-use std::{fmt, io::BufReader, sync::Arc, time::Duration};
+use std::{io::BufReader, sync::Arc, time::Duration};
+
+use base64::{Engine, prelude::BASE64_STANDARD};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -29,85 +31,8 @@ const MAX_BODY_BYTES: u64 = 1024 * 1024;
 const MAX_ERROR_BYTES: u64 = 16 * 1024;
 const ANTHROPIC_MAX_TOKENS: u32 = 4096;
 
-/// Why a model could not reply. [`ModelFailure::message`] is the text to show.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ModelFailure {
-    /// No ChatGPT sign-in is saved for the chosen account.
-    NotSignedIn,
-    /// The ChatGPT sign-in was rejected or could not be renewed.
-    SignInExpired,
-    /// Signed in, but the user has not allowed plan usage.
-    NoPlanPermission,
-    MissingKey,
-    WrongKey,
-    /// Quota, billing or rate limit.
-    Quota,
-    /// A cloud service could not be reached.
-    Network,
-    /// A server on this PC is not answering.
-    Unreachable,
-    /// The provider or the model declined the request.
-    Refused,
-    ModelNotFound,
-    ServiceError,
-    BadReply,
-    CutOff,
-    InvalidSettings,
-    CredentialStore,
-}
-
-impl ModelFailure {
-    pub fn message(self) -> &'static str {
-        match self {
-            Self::NotSignedIn => "You are not signed in with ChatGPT. Sign in from model settings.",
-            Self::SignInExpired => {
-                "Your ChatGPT sign-in has expired. Sign in again from model settings."
-            }
-            Self::NoPlanPermission => {
-                "Your ChatGPT sign-in does not allow Howl to use your plan. Sign in again and allow plan usage."
-            }
-            Self::MissingKey => "No API key is saved for this model. Add one in model settings.",
-            Self::WrongKey => "The API key was not accepted. Check it in model settings.",
-            Self::Quota => {
-                "The provider says your quota or rate limit is used up. Try again later, or check your plan and billing."
-            }
-            Self::Network => {
-                "Could not reach the model service. Check your internet connection and try again."
-            }
-            Self::Unreachable => {
-                "The model server on this PC is not answering. Check that it is running at the address in model settings."
-            }
-            Self::Refused => "The model service refused this request.",
-            Self::ModelNotFound => {
-                "The model name in model settings was not found. Check the name and your access to it."
-            }
-            Self::ServiceError => "The model service had a problem. Try again later.",
-            Self::BadReply => "The model sent a reply Howl could not read.",
-            Self::CutOff => "The model's reply was cut off before it finished.",
-            Self::InvalidSettings => {
-                "The model settings are not valid. Choose the model again in model settings."
-            }
-            Self::CredentialStore => {
-                "Could not read or save the key or sign-in in Windows Credential Manager."
-            }
-        }
-    }
-}
-
-impl fmt::Display for ModelFailure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.message())
-    }
-}
-
-impl std::error::Error for ModelFailure {}
-
-impl From<ModelFailure> for ModelError {
-    /// The planner adds its own full stop.
-    fn from(failure: ModelFailure) -> Self {
-        ModelError(failure.message().trim_end_matches('.').to_owned())
-    }
-}
+/// Why a model could not reply, as the planner's boundary defines it.
+pub use crate::planner::ModelFailure;
 
 fn sign_in_failure(error: BrainError) -> ModelFailure {
     match error {
@@ -317,22 +242,112 @@ pub fn open(
 /// What leaves the PC with this choice, in plain words, for the settings
 /// surface to show before the user switches a provider on.
 pub fn privacy_notice(settings: &ModelSettings) -> String {
-    const SENT: &str = "Each time the planner needs a reply (once per instruction and again after steps while a task runs) Howl sends your instruction and the controls table of the window you are working in: the window title, each control's role, name, current value and whether it is enabled, and the plan so far. It does not send screenshots, files or other windows.";
+    const TABLE: &str = "Each time the planner needs a reply (once per instruction and again after steps while a task runs) Howl sends your instruction, the controls table of the window you are working in (its title and each control's role, name, value and whether it is enabled), your open app windows' titles and the plan so far.";
+    let pictures = if sees_images(settings) {
+        "For a window it cannot read well, it also sends a screenshot of that window alone, listed in the activity log."
+    } else {
+        "It does not send screenshots, files or what other windows hold."
+    };
+    let sent = format!("{TABLE} {pictures}");
     match settings {
         ModelSettings::Off => "No model is on. Nothing is sent anywhere.".into(),
         ModelSettings::Local { url, .. } => format!(
-            "{SENT} It goes only to the server at {url} on this PC; nothing leaves this PC."
+            "{sent} It goes only to the server at {url} on this PC; nothing leaves this PC."
         ),
         ModelSettings::OpenAiCompatible { base_url, .. } => format!(
-            "{SENT} It goes to {base_url} with your API key. That service's terms and charges apply."
+            "{sent} It goes to {base_url} with your API key. That service's terms and charges apply."
         ),
         ModelSettings::Anthropic { .. } => format!(
-            "{SENT} It goes to Anthropic ({ANTHROPIC_BASE_URL}) with your API key. Anthropic's terms and charges apply."
+            "{sent} It goes to Anthropic ({ANTHROPIC_BASE_URL}) with your API key. Anthropic's terms and charges apply."
         ),
         ModelSettings::ChatGpt { .. } => format!(
-            "{SENT} It goes to OpenAI using your ChatGPT sign-in and counts toward your ChatGPT plan's usage."
+            "{sent} It goes to OpenAI using your ChatGPT sign-in and counts toward your ChatGPT plan's usage."
         ),
     }
+}
+
+/// Whether a model chosen with `settings` is sent screenshots: only a cloud model of a
+/// kind known to read images. A server on this PC, or another service's model whose
+/// image support Howl cannot know, gets text only.
+fn sees_images(settings: &ModelSettings) -> bool {
+    match settings {
+        ModelSettings::Anthropic { model } => claude_sees(model),
+        ModelSettings::ChatGpt { model, .. } => openai_sees(model),
+        ModelSettings::OpenAiCompatible { base_url, model } => {
+            settings::normalize_base(base_url).is_ok_and(|base| base == OPENAI_BASE_URL)
+                && openai_sees(model)
+        }
+        ModelSettings::Off | ModelSettings::Local { .. } => false,
+    }
+}
+
+/// A Claude model of a family known to read images: Claude 3 Opus, Sonnet and Haiku,
+/// 3.5 and 3.7 Sonnet, and Opus, Sonnet, Haiku or Fable 4 and later. Any other name is
+/// text only.
+fn claude_sees(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    let Some(name) = model.strip_prefix("claude-") else {
+        return false;
+    };
+    const CLAUDE_3: &[&str] = &["3-opus", "3-sonnet", "3-haiku", "3-5-sonnet", "3-7-sonnet"];
+    if CLAUDE_3
+        .iter()
+        .any(|family| name == *family || name.starts_with(&format!("{family}-")))
+    {
+        return true;
+    }
+    ["opus-", "sonnet-", "haiku-", "fable-"].iter().any(|tier| {
+        name.strip_prefix(tier)
+            .and_then(|rest| rest.split(['-', '.']).next())
+            .and_then(|major| major.parse::<u32>().ok())
+            .is_some_and(|major| major >= 4)
+    })
+}
+
+/// An OpenAI model of a family known to read images: GPT-4o, GPT-4.1, GPT-4.5,
+/// GPT-4 Turbo, GPT-5 and later, o1, o3 and o4-mini. Audio, realtime, speech,
+/// transcription, search and image-making models are text only here, as is any
+/// other name.
+fn openai_sees(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    const NOT_CHAT_IMAGES: &[&str] = &[
+        "audio",
+        "realtime",
+        "transcribe",
+        "tts",
+        "search",
+        "image",
+        "embedding",
+        "instruct",
+    ];
+    if NOT_CHAT_IMAGES.iter().any(|kind| model.contains(kind)) {
+        return false;
+    }
+    let family = |family: &str| model == family || model.starts_with(&format!("{family}-"));
+    const FAMILIES: &[&str] = &[
+        "gpt-4o",
+        "chatgpt-4o",
+        "gpt-4.1",
+        "gpt-4.5",
+        "gpt-4-turbo",
+        "o1",
+        "o3",
+        "o4-mini",
+    ];
+    if model.starts_with("o1-mini")
+        || model.starts_with("o1-preview")
+        || model.starts_with("o3-mini")
+    {
+        return false;
+    }
+    if FAMILIES.iter().any(|name| family(name)) {
+        return true;
+    }
+    model
+        .strip_prefix("gpt-")
+        .and_then(|rest| rest.split(['-', '.']).next())
+        .and_then(|major| major.parse::<u32>().ok())
+        .is_some_and(|major| major >= 5)
 }
 
 enum Backend {
@@ -383,6 +398,19 @@ impl PlannerModel {
         self.last_failure
     }
 
+    /// See [`sees_images`].
+    fn sees(&self) -> bool {
+        match &self.backend {
+            Backend::Anthropic { model, .. } => claude_sees(model),
+            Backend::ChatGpt { model, .. } => openai_sees(model),
+            Backend::OpenAiCompatible {
+                base_url,
+                key,
+                model,
+            } => *key && base_url == OPENAI_BASE_URL && openai_sees(model),
+        }
+    }
+
     /// Whether this provider sends data off this PC.
     pub fn is_remote(&self) -> bool {
         match &self.backend {
@@ -400,6 +428,12 @@ impl PlannerModel {
         may_send: &mut dyn FnMut() -> bool,
     ) -> Result<Option<(ureq::Body, Protocol, bool)>, ModelFailure> {
         let loopback = !self.is_remote();
+        let picture = prompt
+            .image
+            .as_ref()
+            .filter(|_| self.sees())
+            .map(|image| BASE64_STANDARD.encode(&image.png));
+        let data_url = |data: &str| format!("data:image/png;base64,{data}");
         let (url, headers, body, protocol) = match &self.backend {
             Backend::OpenAiCompatible {
                 base_url,
@@ -411,11 +445,18 @@ impl PlannerModel {
                     let key = load_key(&self.credentials, KeyProvider::OpenAiCompatible, base_url)?;
                     headers.push(("authorization", format!("Bearer {key}")));
                 }
+                let user = match &picture {
+                    Some(data) => json!([
+                        { "type": "text", "text": prompt.user },
+                        { "type": "image_url", "image_url": { "url": data_url(data) } },
+                    ]),
+                    None => json!(prompt.user),
+                };
                 let body = json!({
                     "model": model,
                     "messages": [
                         { "role": "system", "content": prompt.system },
-                        { "role": "user", "content": prompt.user },
+                        { "role": "user", "content": user },
                     ],
                     "stream": true,
                 });
@@ -432,10 +473,20 @@ impl PlannerModel {
                     ("x-api-key", key),
                     ("anthropic-version", "2023-06-01".to_owned()),
                 ];
+                let user = match &picture {
+                    Some(data) => json!([
+                        {
+                            "type": "image",
+                            "source": { "type": "base64", "media_type": "image/png", "data": data },
+                        },
+                        { "type": "text", "text": prompt.user },
+                    ]),
+                    None => json!(prompt.user),
+                };
                 let body = json!({
                     "model": model,
                     "system": prompt.system,
-                    "messages": [{ "role": "user", "content": prompt.user }],
+                    "messages": [{ "role": "user", "content": user }],
                     "max_tokens": ANTHROPIC_MAX_TOKENS,
                     "stream": true,
                 });
@@ -461,11 +512,18 @@ impl PlannerModel {
                     ("accept", "text/event-stream".to_owned()),
                     ("authorization", format!("Bearer {token}")),
                 ];
+                let user = match &picture {
+                    Some(data) => json!([
+                        { "type": "input_text", "text": prompt.user },
+                        { "type": "input_image", "image_url": data_url(data) },
+                    ]),
+                    None => json!(prompt.user),
+                };
                 let body = json!({
                     "model": model,
                     "input": [
                         { "role": "developer", "content": prompt.system },
-                        { "role": "user", "content": prompt.user },
+                        { "role": "user", "content": user },
                     ],
                     "store": false,
                     "stream": true,
@@ -510,6 +568,10 @@ impl PlannerModel {
 }
 
 impl Model for PlannerModel {
+    fn sees_images(&self) -> bool {
+        self.sees()
+    }
+
     fn reply<'a>(
         &'a mut self,
         prompt: &Prompt,
@@ -531,6 +593,7 @@ impl Model for PlannerModel {
                     events: sse::Events::new(BufReader::new(reader)),
                     parser: sse::Parser::new(protocol),
                     failure: &mut self.last_failure,
+                    server: server_on_this_pc(&self.backend),
                     loopback,
                     pending: None,
                     finished: false,
@@ -539,7 +602,10 @@ impl Model for PlannerModel {
             }
             Err(failure) => {
                 self.last_failure = Some(failure);
-                Box::new(std::iter::once(Err(failure.into())))
+                Box::new(std::iter::once(Err(model_error(
+                    failure,
+                    server_on_this_pc(&self.backend),
+                ))))
             }
         }
     }
@@ -549,6 +615,8 @@ struct Reply<'a> {
     events: sse::Events<BufReader<ureq::BodyReader<'static>>>,
     parser: sse::Parser,
     failure: &'a mut Option<ModelFailure>,
+    /// See [`server_on_this_pc`].
+    server: Option<&'a str>,
     loopback: bool,
     pending: Option<sse::End>,
     finished: bool,
@@ -562,7 +630,7 @@ impl Reply<'_> {
             sse::End::Done => None,
             sse::End::Failed(failure) => {
                 *self.failure = Some(failure);
-                Some(Err(failure.into()))
+                Some(Err(model_error(failure, self.server)))
             }
         }
     }
@@ -627,6 +695,38 @@ fn agent(local: bool) -> Agent {
         .timeout_global(Some(Duration::from_secs(180)))
         .build()
         .into()
+}
+
+/// The address of the model server on this PC that the user switched on, which needs no
+/// key, as opposed to a cloud model or any other server with a key.
+fn server_on_this_pc(backend: &Backend) -> Option<&str> {
+    match backend {
+        Backend::OpenAiCompatible {
+            base_url,
+            key: false,
+            ..
+        } => Some(base_url),
+        _ => None,
+    }
+}
+
+/// How the planner's error for a model server on this PC that does not answer begins,
+/// before its address.
+pub const SERVER_UNREACHABLE: &str = "Howl can't reach the model server at";
+
+/// What the planner is told when a reply fails. A model server on this PC that does not
+/// answer is named by its address, with the way back to the built-in model: that switch
+/// outranks the built-in model, and Howl never falls back to another model on its own.
+fn model_error(failure: ModelFailure, server: Option<&str>) -> ModelError {
+    match (failure, server) {
+        (ModelFailure::Unreachable, Some(address)) => ModelError {
+            text: format!(
+                "{SERVER_UNREACHABLE} {address}. Start it, or turn off \"A model server on this PC\" in Models to use the built-in model"
+            ),
+            failure: Some(failure),
+        },
+        _ => ModelError::from_failure(failure),
+    }
 }
 
 fn chat_url(base_url: &str) -> String {

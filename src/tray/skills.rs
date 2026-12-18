@@ -7,6 +7,9 @@
 
 use crate::{
     activity_log::{ActivityLog, Entry, Typed},
+    planner::{PlanTask, finish_replay},
+    reply_speech,
+    safety_controls::{CONFIRM_TIMEOUT, StopCheck, native::confirm_yes_no},
     shell::{NAME_LIMIT, Presenter, Preview, brief, intent},
     skills_confirm::ask_through,
     voice::{Finished, UpdateKind},
@@ -19,9 +22,12 @@ use howlpc::{
     app::driver::window::WindowScope,
     core::contract::{Planned, Proceed, Report, Scope, StepOutcome},
     overlay::contract::WolfState,
-    safety::{FixedPolicy, secret_field::touches_value, windows::is_password_field},
+    safety::{
+        FixedPolicy, contract::Impact, secret_field::touches_value, windows::is_password_field,
+    },
     skills::{
         FileSkills, TaskStore,
+        record::Executed,
         replay::Confirmation,
         session::{
             self, FieldReading, Journal, REPLAY_TIMEOUT, ReplayDesktop, ReplayEvent, ReplayUi,
@@ -123,10 +129,29 @@ pub(super) fn menu_choice(id: usize, names: &[String]) -> Option<MenuChoice> {
     })
 }
 
-/// Ask, then delete a saved task. Returns what to tell the person.
-pub(super) fn delete_asking(owner: Option<HWND>, name: &str) -> SkillReply {
+/// Say the delete question aloud, ask it, then delete a saved task if the answer is
+/// yes. `say` gets the fixed sentence; the answer is the box's, never speech. The box
+/// runs on the tray's own thread, so it takes the stop check itself: Esc twice while
+/// it is open closes it as No.
+pub(super) fn delete_asking(
+    owner: Option<HWND>,
+    name: &str,
+    say: &dyn Fn(&'static str),
+    stop: &StopCheck,
+) -> SkillReply {
+    delete_asking_with(name, say, &|question| unsafe {
+        confirm_yes_no(owner.unwrap_or_default(), question, CONFIRM_TIMEOUT, stop)
+    })
+}
+
+fn delete_asking_with(
+    name: &str,
+    say: &dyn Fn(&'static str),
+    ask: &dyn Fn(&str) -> bool,
+) -> SkillReply {
+    say(reply_speech::DELETE_SAVED);
     let question = format!("Delete the saved task \"{name}\"? This cannot be undone.");
-    if !ask_yes_no(owner, &question, w!("Howl · Delete saved task")) {
+    if !ask(&question) {
         return SkillReply {
             message: format!("Kept \"{name}\"."),
             wolf: WolfState::NotConfirmed,
@@ -159,7 +184,17 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
 
+/// What a replay says when it ends: a step that was not approved is a stop, not the
+/// "Kept it" of declining to delete a saved task.
+fn replay_finished(reply: SkillReply) -> Finished {
+    let speech = reply_speech::replay_reply(&reply);
+    let mut done = finished(reply);
+    done.speech = Some(speech);
+    done
+}
+
 pub(super) fn finished(reply: SkillReply) -> Finished {
+    let speech = Some(reply_speech::saved_reply(&reply));
     Finished {
         outcome: Some(if reply.done {
             StepOutcome::Completed(Verification::Verified)
@@ -167,6 +202,7 @@ pub(super) fn finished(reply: SkillReply) -> Finished {
             StepOutcome::Stopped
         }),
         detail: reply.message,
+        speech,
         clarification: None,
         confirmation: None,
         bounds: None,
@@ -180,6 +216,23 @@ pub(super) fn finished(reply: SkillReply) -> Finished {
     }
 }
 
+/// What a saved-task command finished with.
+pub(super) struct Ran {
+    pub finished: Finished,
+    /// For a replay that stopped at a step it could no longer find, and sent nothing for
+    /// it: the task the planner finishes it with.
+    pub rest: Option<PlanTask>,
+}
+
+impl From<Finished> for Ran {
+    fn from(finished: Finished) -> Self {
+        Self {
+            finished,
+            rest: None,
+        }
+    }
+}
+
 /// Run `text` as a saved-task command when it is one. Runs on the worker thread.
 pub(super) fn handle(
     text: &str,
@@ -189,7 +242,7 @@ pub(super) fn handle(
     log: &ActivityLog,
     post: &dyn Fn(UpdateKind),
     stopped: &dyn Fn() -> bool,
-) -> Option<Finished> {
+) -> Option<Ran> {
     let mut store = match open_store() {
         Ok(store) => store,
         Err(message) => {
@@ -199,15 +252,20 @@ pub(super) fn handle(
                     wolf: WolfState::Error,
                     done: false,
                 })
+                .into()
             });
         }
     };
     let command = parse_command(text, |name| session::is_saved(&store, name))?;
-    Some(finished(match command {
+    Some(Ran::from(finished(match command {
         SkillCommand::Save(name) => session::save(&mut store, journal, &name),
         SkillCommand::List => session::list(&store),
         SkillCommand::Delete(name) => match store.task(&name) {
-            Some(task) => delete_asking(None, &task.name.clone()),
+            Some(task) => delete_asking_with(
+                &task.name.clone(),
+                &|text| post(UpdateKind::Speech(text)),
+                &|question| ask_yes_no(None, question, w!("Howl · Delete saved task")),
+            ),
             None => SkillReply {
                 message: format!("No saved task is called \"{name}\"."),
                 wolf: WolfState::Error,
@@ -219,7 +277,7 @@ pub(super) fn handle(
                 &store, &name, preview, journal, presenter, log, post, stopped,
             ));
         }
-    }))
+    })))
 }
 
 /// Replay the saved task chosen in the tray menu. Runs on the worker thread.
@@ -231,7 +289,7 @@ pub(super) fn replay_by_name(
     log: &ActivityLog,
     post: &dyn Fn(UpdateKind),
     stopped: &dyn Fn() -> bool,
-) -> Finished {
+) -> Ran {
     match open_store() {
         Ok(store) => replay(
             &store, name, preview, journal, presenter, log, post, stopped,
@@ -240,12 +298,14 @@ pub(super) fn replay_by_name(
             message,
             wolf: WolfState::Error,
             done: false,
-        }),
+        })
+        .into(),
     }
 }
 
 /// Replay one saved task by name, after showing every step first when `preview` is
-/// set. Runs on the worker thread.
+/// set. Runs on the worker thread. A replay that stopped at a step it could no longer
+/// find comes back with the rest for the planner.
 #[allow(clippy::too_many_arguments)]
 fn replay(
     store: &dyn TaskStore,
@@ -256,13 +316,14 @@ fn replay(
     log: &ActivityLog,
     post: &dyn Fn(UpdateKind),
     stopped: &dyn Fn() -> bool,
-) -> Finished {
+) -> Ran {
     let Some(task) = store.task(name).cloned() else {
         return finished(SkillReply {
             message: format!("No saved task is called \"{name}\"."),
             wolf: WolfState::Error,
             done: false,
-        });
+        })
+        .into();
     };
     journal.clear();
     let mut desktop = NativeReplay(NativeDesktop::new());
@@ -277,11 +338,17 @@ fn replay(
     if preview {
         let previewed = session::preview(&task, &mut desktop, &mut ui);
         if previewed.ended {
-            return finished(previewed.reply);
+            return replay_finished(previewed.reply).into();
         }
     }
     let result = session::replay(&task, &mut desktop, &mut ui, &FixedPolicy, REPLAY_TIMEOUT);
-    finished(result.reply)
+    let rest = result
+        .rest
+        .map(|rest| finish_replay(&rest, ui.typed, &result.reply.message));
+    Ran {
+        finished: replay_finished(result.reply),
+        rest,
+    }
 }
 
 /// The live desktop: Win32 window actions and a UI Automation scope per window.
@@ -367,6 +434,10 @@ impl ReplayUi for TrayReplay<'_> {
         self.log
             .record(Entry::replay(self.task, &event, &mut self.typed));
     }
+
+    fn in_window(&mut self, caption: &str) {
+        self.typed.see_window(caption);
+    }
 }
 
 /// Notes each step the tray runs in the journal, with the window it ran in, so
@@ -374,8 +445,11 @@ impl ReplayUi for TrayReplay<'_> {
 pub(super) struct Recorder<'a> {
     pub inner: &'a mut dyn Presenter,
     pub journal: &'a mut Journal,
-    /// The window in front when the step was outlined, and its handle.
+    /// The window the step ran in, and its handle: the one in front when it was
+    /// outlined, unless a planner task said which window it acts in.
     window: Option<(WindowView, usize)>,
+    /// The window a planner task said it acts in, which need not be in front.
+    acting_in: Option<(WindowView, usize)>,
 }
 
 impl<'a> Recorder<'a> {
@@ -384,6 +458,7 @@ impl<'a> Recorder<'a> {
             inner,
             journal,
             window: None,
+            acting_in: None,
         }
     }
 }
@@ -397,22 +472,17 @@ impl Presenter for Recorder<'_> {
         self.inner.paused()
     }
 
+    fn drive(&self) -> bool {
+        self.inner.drive()
+    }
+
+    fn acting_in(&mut self, window: Option<(WindowView, usize)>) {
+        self.inner.acting_in(window.clone());
+        self.acting_in = window;
+    }
+
     fn about_to_act(&mut self, preview: &Preview) -> Proceed {
-        self.window = NativeDesktop::new()
-            .windows()
-            .ok()
-            .and_then(|windows| windows.into_iter().next())
-            .map(|front| {
-                let handle = front.window.handle;
-                (
-                    WindowView {
-                        title: front.title,
-                        class: front.class,
-                        process: front.process,
-                    },
-                    handle,
-                )
-            });
+        self.window = self.acting_in.clone().or_else(front_window);
         self.inner.about_to_act(preview)
     }
 
@@ -445,6 +515,32 @@ impl Presenter for Recorder<'_> {
         self.journal
             .note(window, report, after, is_password, Instant::now());
     }
+
+    fn desk_step(&mut self, step: &Executed, outcome: &StepOutcome, impact: Impact) {
+        self.inner.desk_step(step, outcome, impact);
+        let window = self.window.take().map(|(window, _)| window);
+        self.journal
+            .note_step(window, step.clone(), outcome, impact, Instant::now());
+    }
+}
+
+/// The window in front now, and its handle.
+fn front_window() -> Option<(WindowView, usize)> {
+    NativeDesktop::new()
+        .windows()
+        .ok()
+        .and_then(|windows| windows.into_iter().next())
+        .map(|front| {
+            let handle = front.window.handle;
+            (
+                WindowView {
+                    title: front.title,
+                    class: front.class,
+                    process: front.process,
+                },
+                handle,
+            )
+        })
 }
 
 /// Whether the control named `name` in `window` that text was typed into is a password
@@ -478,6 +574,37 @@ fn password_field(window: usize, name: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleting_a_saved_task_asks_aloud() {
+        let events = std::cell::RefCell::new(Vec::new());
+        let asked = std::cell::RefCell::new(Vec::new());
+        let reply = delete_asking_with(
+            "morning",
+            &|text| events.borrow_mut().push(format!("say {text}")),
+            &|question| {
+                // The question plays while the box is open: nothing hushed it.
+                assert!(
+                    !events.borrow().iter().any(|event| event == "stop"),
+                    "no stop arrives between the say and the box closing"
+                );
+                asked.borrow_mut().push(question.to_owned());
+                false
+            },
+        );
+        assert_eq!(
+            *events.borrow(),
+            [format!("say {}", reply_speech::DELETE_SAVED)],
+            "the question is said before the box opens"
+        );
+        assert_eq!(
+            *asked.borrow(),
+            ["Delete the saved task \"morning\"? This cannot be undone.".to_owned()]
+        );
+        assert_eq!(reply.message, "Kept \"morning\".");
+        assert_eq!(reply.wolf, WolfState::NotConfirmed);
+        assert!(!reply.done);
+    }
 
     #[test]
     fn each_saved_task_in_the_menu_has_its_own_run_and_delete() {
@@ -614,6 +741,80 @@ mod tests {
             Duration::from_millis(50),
         )
         .outcome
+    }
+
+    #[test]
+    fn a_command_run_through_the_recorder_drives_only_when_drive_is_on() {
+        struct Driving(bool);
+        impl Presenter for Driving {
+            fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
+                Proceed::Act
+            }
+            fn stopped(&self) -> bool {
+                false
+            }
+            fn paused(&self) -> bool {
+                false
+            }
+            fn drive(&self) -> bool {
+                self.0
+            }
+        }
+        struct Routes {
+            ui: FixtureUi,
+            routes: Vec<Route>,
+        }
+        impl UiReader for Routes {
+            fn snapshot(&mut self) -> Snapshot {
+                self.ui.snapshot()
+            }
+        }
+        impl UiEvents for Routes {
+            fn discard_pending(&mut self) {
+                self.ui.discard_pending();
+            }
+            fn next_event(&mut self, timeout: Duration) -> Option<UiEvent> {
+                self.ui.next_event(timeout)
+            }
+        }
+        impl Scope for Routes {
+            fn execute(&mut self, _action: &Action, route: Route) -> Result<Receipt, ActionError> {
+                self.routes.push(route);
+                Err(ActionError::Unavailable)
+            }
+        }
+        let routes = |drive| {
+            let mut scope = Routes {
+                ui: FixtureUi::new(
+                    Snapshot {
+                        version: 7,
+                        quality: TreeQuality::Usable,
+                        elements: vec![Element {
+                            reference: ElementRef { snapshot: 7, id: 0 },
+                            role: Role::Button,
+                            name: "Save".into(),
+                        }],
+                    },
+                    [],
+                ),
+                routes: Vec::new(),
+            };
+            let mut presenter = Driving(drive);
+            let mut journal = Journal::default();
+            execute_command_in_window(
+                &mut scope,
+                &mut Recorder::new(&mut presenter, &mut journal),
+                "click Save",
+                false,
+                None,
+                None,
+                None,
+                Duration::from_millis(50),
+            );
+            scope.routes
+        };
+        assert_eq!(routes(true), [Route::Drive]);
+        assert_eq!(routes(false), [Route::ForegroundAllowed]);
     }
 
     #[test]

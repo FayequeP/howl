@@ -72,6 +72,8 @@ jobs:
           if-no-files-found: error
       - name: Check guide annotations stay click-through and leave focus put
         run: cargo test --locked --lib "overlay::windows::" -- --ignored --test-threads=1 --nocapture
+      - name: Check window messages on an unlocked desktop
+        run: cargo test --locked --lib window_message -- --ignored --test-threads=1 --nocapture
       # Screenshots for a reviewer. Nobody has looked at them on a real desktop.
       - name: Capture the overlay example's annotated guide states
         shell: powershell
@@ -169,6 +171,17 @@ jobs:
           name: windows-voice-speed
           path: target/voice-speed.csv
           if-no-files-found: warn
+
+  packaging-scripts:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test the install, ISCC lookup and installer-test scripts
+        shell: pwsh
+        run: |
+          Import-Module Pester -MinimumVersion 5.0
+          Invoke-Pester -Path packaging -CI -Output Detailed
 
   windows-installer:
     runs-on: windows-latest

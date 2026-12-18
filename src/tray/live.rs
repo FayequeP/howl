@@ -6,6 +6,7 @@ use crate::{
 use howlpc::{
     app::{cli::DEFAULT_TIMEOUT_MS, driver::window::WindowScope},
     core::contract::StepOutcome,
+    uia::contract::UiReader,
 };
 use std::{mem, thread, time::Duration};
 use windows::Win32::{
@@ -156,6 +157,20 @@ pub fn run_on_window(
         &mut wait_for_tree,
     );
     (scope_window(&scope), result)
+}
+
+/// The names of the controls in `target`; none when it cannot be read.
+pub fn control_names(target: &TargetWindow) -> Vec<String> {
+    WindowScope::attach(HWND(target.hwnd as *mut _), target.title.clone())
+        .map(|mut scope| {
+            scope
+                .snapshot()
+                .elements
+                .into_iter()
+                .map(|element| element.name)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Who runs a new instruction in `target` (see [`crate::planner::route`]).

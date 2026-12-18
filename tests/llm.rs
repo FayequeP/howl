@@ -5,7 +5,7 @@ use howlpc::{
     llm::{
         LocalInstall, LocalModel, LocalModelConfig, LocalModelError, Memory, ModelSpec,
         catalog::{GIB, RUNTIME_FILES},
-        server::{API_KEY_ENV, Endpoint, llama_command},
+        server::{API_KEY_ENV, Endpoint, SharedModel, llama_command},
     },
     planner::{
         Boundaries, Clock, Limits, Model, ModelError, Outcome, Prompt, Stuck, Task,
@@ -168,6 +168,7 @@ fn prompt() -> Prompt {
     Prompt {
         system: "You are the planner.".into(),
         user: "Instruction 1: Type Priya into First name".into(),
+        image: None,
         grammar: "root ::= \"x\"".into(),
     }
 }
@@ -175,7 +176,7 @@ fn prompt() -> Prompt {
 fn reply(model: &mut LocalModel) -> Result<String, String> {
     let mut text = String::new();
     for chunk in model.reply(&prompt()) {
-        text.push_str(&chunk.map_err(|error| error.0)?);
+        text.push_str(&chunk.map_err(|error| error.text)?);
     }
     Ok(text)
 }
@@ -239,7 +240,7 @@ fn reply_to(model: &mut LocalModel, prompt: &Prompt) -> String {
     model
         .reply(prompt)
         .collect::<Result<String, _>>()
-        .map_err(|error| error.0)
+        .map_err(|error| error.text)
         .unwrap()
 }
 
@@ -554,7 +555,7 @@ fn a_crash_mid_reply_is_an_error_and_the_next_reply_restarts() {
         chunks.push(chunk);
     }
     assert!(chunks[0].is_ok());
-    let last = chunks.last().unwrap().clone().unwrap_err().0;
+    let last = chunks.last().unwrap().clone().unwrap_err().text;
     assert!(last.contains("stopped unexpectedly"), "{last}");
     assert!(!model.is_running());
 
@@ -616,7 +617,7 @@ fn local_model_failures_stop_the_task_without_acting() {
         let screen = FakeScreen::new(&trace, "Contact us", &[(14, "edit", "First name")]);
         match run_task(&mut model, &trace, &screen) {
             Outcome::Stuck(Stuck::Model(message)) => {
-                assert!(message.contains(expected), "{label}: {message}")
+                assert!(message.text.contains(expected), "{label}: {message}")
             }
             other => panic!("{label}: {other:?}"),
         }
@@ -627,6 +628,62 @@ fn local_model_failures_stop_the_task_without_acting() {
         );
         assert_eq!(screen.value(14), "");
     }
+}
+
+#[test]
+fn a_warm_up_reads_the_planners_system_prompt_so_the_task_reads_only_its_own_part() {
+    let rig = Rig::new("warm").installed();
+    let shared = SharedModel::default();
+    let warmed = shared.warm_in_background(rig.model("ok")).join().unwrap();
+    assert_eq!(warmed, Ok(true));
+    let state = rig.states().remove(0);
+    assert_eq!(
+        rig.lines("slots.txt"),
+        ["prime".to_owned(), format!("save {state}")]
+    );
+    assert!(rig.requests().is_empty(), "the warm-up sent no task");
+
+    let mut local = shared.lock(rig.model("ok"), &|| false, &|| {}).unwrap();
+    let trace = trace();
+    let screen = FakeScreen::new(&trace, "Contact us", &[(14, "edit", "First name")]);
+    assert_eq!(
+        run_task(&mut local, &trace, &screen),
+        Outcome::Done("Typed Priya into First name.".into())
+    );
+    assert_eq!(rig.ports().len(), 1, "the task used the warmed server");
+    assert_eq!(
+        rig.lines("slots.txt"),
+        ["prime".to_owned(), format!("save {state}")],
+        "the task's system prompt is the one the warm-up read"
+    );
+}
+
+#[test]
+fn a_task_waits_for_the_warm_up_and_a_stop_ends_the_wait() {
+    let rig = Rig::new("warm-wait").installed();
+    let shared = SharedModel::default();
+    let warming = shared.warm_in_background(rig.model("slow_load"));
+    assert!(wait_until(|| rig.ports().len() == 1), "the warm-up started");
+
+    let waited = std::cell::Cell::new(false);
+    let stopped = shared.lock(rig.model("slow_load"), &|| true, &|| waited.set(true));
+    assert!(stopped.is_none(), "a stop ends the wait");
+    assert!(waited.get(), "the task said it waits for the model");
+    drop(stopped);
+
+    let local = shared.lock(rig.model("slow_load"), &|| false, &|| {});
+    assert!(local.is_some());
+    assert_eq!(warming.join().unwrap(), Ok(true));
+    assert_eq!(rig.ports().len(), 1, "one server");
+}
+
+#[test]
+fn a_stop_before_a_warm_up_sends_nothing() {
+    let rig = Rig::new("warm-stop").installed();
+    let mut model = rig.model("ok");
+    assert_eq!(model.warm(&mut || false), Ok(false));
+    assert!(rig.lines("slots.txt").is_empty());
+    assert!(rig.requests().is_empty());
 }
 
 fn run_task(
@@ -753,7 +810,8 @@ fn serve(mut stream: TcpStream, mode: &str, key: &str, records: Records<'_>, sta
     };
     if request_line.starts_with("GET /health ") {
         let loading = mode == "never_healthy"
-            || (mode == "loading" && started.elapsed() < Duration::from_millis(300));
+            || (mode == "loading" && started.elapsed() < Duration::from_millis(300))
+            || (mode == "slow_load" && started.elapsed() < Duration::from_millis(1500));
         if loading {
             respond(
                 &mut stream,

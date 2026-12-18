@@ -303,6 +303,12 @@ pub fn record_task(
             Draft::WaitFor { window, timeout } => steps.push(TaskStep::WaitFor { window, timeout }),
         }
     }
+    // A run that only switched windows is a task that switches to that window.
+    if steps.is_empty()
+        && let Some(home) = home.take()
+    {
+        steps.push(TaskStep::SwitchTo(home.window));
+    }
     if steps.is_empty() {
         return Err(RecordError::NothingToSave);
     }
@@ -362,6 +368,10 @@ fn app_stem(app: &AppRef) -> String {
     match app {
         AppRef::Name(name) => process_stem(name),
         AppRef::Path(path) => process_stem(&path.to_string_lossy()),
+        AppRef::Shell { target, .. } => match crate::actions::open::shell_window(target) {
+            crate::actions::desktop::ShellWindow::Program(stem) => stem,
+            _ => String::new(),
+        },
     }
 }
 
@@ -469,6 +479,8 @@ fn draft_label(draft: &Draft) -> String {
 fn operation_verb(operation: &Operation) -> &'static str {
     match operation {
         Operation::Invoke => "press",
+        Operation::DoubleClick => "double-click",
+        Operation::Focus => "focus",
         Operation::SetValue(_) => "type into",
         Operation::Append(_) | Operation::AppendSpoken(_) => "add to",
         Operation::Toggle => "toggle",
