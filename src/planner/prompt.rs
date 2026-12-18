@@ -34,6 +34,8 @@ pub struct TurnInput<'a> {
     /// The open app windows, front first, named as [`crate::actions::open::selectors`] names them,
     /// when the observer can list them.
     pub windows: &'a [String],
+    /// The user's notes and recent tasks, fenced, from [`super::notes::Context::block`].
+    pub notes: Option<&'a str>,
 }
 
 /// The most open windows a prompt lists.
@@ -159,7 +161,11 @@ pub const INSTRUCTION_CHARS: usize = 500;
 /// Build one turn's prompt from the instruction, the controls table and the
 /// plan so far.
 pub fn build(input: &TurnInput<'_>) -> Prompt {
-    let mut user = Vec::new();
+    let mut user: Vec<String> = input
+        .notes
+        .iter()
+        .map(|notes| (*notes).to_owned())
+        .collect();
     for (index, text) in input.instructions.iter().enumerate() {
         let label = if index == 0 { "" } else { " (later)" };
         user.push(format!(
@@ -323,6 +329,7 @@ mod tests {
                 retry_without_keys: false,
                 lookahead: false,
                 windows: &[],
+                notes: None,
                 vision: true,
                 image,
             })
@@ -415,6 +422,7 @@ mod tests {
             blocked: None,
             retry_without_keys: false,
             windows: &windows,
+            notes: None,
             vision: false,
             image: None,
             lookahead: false,
@@ -496,6 +504,7 @@ mod tests {
             retry_without_keys: false,
             lookahead: false,
             windows: &[],
+            notes: None,
             vision: false,
             image: None,
         });

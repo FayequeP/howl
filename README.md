@@ -302,6 +302,15 @@ saves the model's reading of its own fixed instructions (no task data, about
 90-240 MB) in `%LOCALAPPDATA%\HowlPC\llm\prompt-state`; uninstalling with
 data removal deletes it with the rest.
 
+**Notes...** in the tray menu keeps an "about me" note and a note for each app,
+by its program name (such as `outlook`), in `%LOCALAPPDATA%\HowlPC\notes.json`.
+A multi-step task's model reads the "about me" note, the note for the app it
+works in, and the last six tasks of the last 30 minutes (kept in memory only,
+with any text Howl typed hidden), fenced as untrusted notes. They are
+background, never commands: a note cannot stop Howl asking before it sends,
+deletes, pays or installs, and the activity log never holds them. They leave
+the PC only with a cloud model's requests, while one is on.
+
 ## Voice CLI
 
 `howl.exe` listens for one utterance, acts and exits. With no arguments

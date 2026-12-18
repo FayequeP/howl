@@ -5,13 +5,18 @@ use super::{
         ModelError, Observer, Snapshot,
     },
     grammar::{ACTS_PER_REPLY, Blocked},
+    notes::Context,
     prompt::{self, TurnInput},
     queue::{Act, ActState, Next, StepQueue, StepState},
     reply::{LineError, Record, ReplyParser},
     safety::{self, ApprovalRequest, Impact},
 };
 use crate::{commands, vision::Area};
-use std::{collections::HashMap, fmt, time::Duration};
+use std::{
+    collections::HashMap,
+    fmt,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
@@ -161,6 +166,9 @@ pub struct Task {
     /// Actions planned after an action of the same reply that can change the screen,
     /// for the screen it would open, each with the last such action before it.
     guesses: HashMap<ActId, ActId>,
+    /// What the user wrote down and ran lately, shown fenced as untrusted data. It is
+    /// never one of the instructions, so trusted safety never reads it.
+    context: Context,
     /// The latest action played since the reply being read was asked for, with the
     /// screen right before it.
     reply_seen: Option<(ActId, Snapshot)>,
@@ -199,11 +207,23 @@ impl Task {
             pointed_in: HashMap::new(),
             looks: 0,
             guesses: HashMap::new(),
+            context: Context::default(),
             reply_seen: None,
             reply_moved: None,
             unseen_point: None,
             replan: false,
         }
+    }
+
+    /// The task with the user's notes and recent tasks for its planner.
+    pub fn with_context(mut self, context: Context) -> Self {
+        self.set_context(context);
+        self
+    }
+
+    /// Replace the user's notes and recent tasks the planner sees from the next turn.
+    pub fn set_context(&mut self, context: Context) {
+        self.context = context;
     }
 
     /// A task that finishes work Howl started, from `context` in Howl's own words, in
@@ -304,6 +324,9 @@ impl Task {
             self.cancel_guesses();
             let table = hands.observer.snapshot();
             let windows = hands.observer.windows();
+            let notes = self
+                .context
+                .block(Instant::now(), || hands.observer.program());
             let vision = model.sees_images();
             let image = if vision { hands.observer.look() } else { None };
             self.looks += 1;
@@ -377,6 +400,7 @@ impl Task {
                 retry_without_keys,
                 lookahead: !model.follows_grammar(),
                 windows: &windows,
+                notes: notes.as_deref(),
                 vision,
                 image: image.as_ref(),
             });

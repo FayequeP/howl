@@ -38,6 +38,57 @@ const ZIPLINE_HEADER: &str = "Zipline activity log. Text only: no screenshots, a
 pub const HIDDEN_TEXT: &str = "[typed text hidden]";
 /// The action of a key press that types a character, which could spell out text.
 pub const CHARACTER_KEY: &str = "press 1 character key (key not logged)";
+/// Words so common in a note that hiding them would garble every label; any other word
+/// of a note, whatever its length, is hidden.
+const COMMON_WORDS: &[&str] = &[
+    "a", "i", "an", "and", "am", "as", "at", "be", "by", "do", "for", "if", "in", "is", "it", "me",
+    "my", "no", "of", "on", "or", "so", "the", "to", "up", "us", "we",
+];
+
+/// Whether `c` is written in Chinese, Japanese or Korean, which put no space between
+/// words.
+fn is_cjk(c: char) -> bool {
+    // Hangul Jamo 1100-11FF; CJK Radicals Supplement 2E80-2EFF; Kangxi Radicals
+    // 2F00-2FDF; the ideographic letters of CJK Symbols and Punctuation (々〆〇,
+    // Hangzhou numerals, kana repeat marks, 〸〹〺〻〼); Hiragana and Katakana
+    // 3040-30FF; Hangul Compatibility Jamo 3130-318F; Kanbun 3190-319F; CJK Strokes
+    // 31C0-31EF; Katakana Phonetic Extensions 31F0-31FF; Enclosed CJK Letters and
+    // Months 3200-32FF; CJK Compatibility 3300-33FF; CJK Unified Ideographs
+    // Extension A 3400-4DBF; CJK Unified Ideographs 4E00-9FFF; Hangul Jamo
+    // Extended-A A960-A97F; Hangul Syllables AC00-D7AF; Hangul Jamo Extended-B
+    // D7B0-D7FF; CJK Compatibility Ideographs F900-FAFF; halfwidth Katakana and
+    // Hangul FF65-FFDC; Ideographic Symbols and Punctuation 16FE0-16FFF; Kana
+    // Extended-B 1AFF0-1AFFF; Kana Supplement 1B000-1B0FF; Kana Extended-A
+    // 1B100-1B12F; Small Kana Extension 1B130-1B16F; Enclosed Ideographic
+    // Supplement 1F200-1F2FF; the Supplementary and Tertiary Ideographic Planes
+    // 20000-3FFFF (Extensions B to J and CJK Compatibility Ideographs Supplement).
+    matches!(
+        c,
+        '\u{1100}'..='\u{11ff}'
+            | '\u{2e80}'..='\u{2fdf}'
+            | '\u{3005}'..='\u{3007}'
+            | '\u{3021}'..='\u{3029}'
+            | '\u{3031}'..='\u{3035}'
+            | '\u{3038}'..='\u{303c}'
+            | '\u{3040}'..='\u{30ff}'
+            | '\u{3130}'..='\u{319f}'
+            | '\u{31c0}'..='\u{4dbf}'
+            | '\u{4e00}'..='\u{9fff}'
+            | '\u{a960}'..='\u{a97f}'
+            | '\u{ac00}'..='\u{d7ff}'
+            | '\u{f900}'..='\u{faff}'
+            | '\u{ff65}'..='\u{ffdc}'
+            | '\u{16fe0}'..='\u{16fff}'
+            | '\u{1aff0}'..='\u{1b16f}'
+            | '\u{1f200}'..='\u{1f2ff}'
+            | '\u{20000}'..='\u{3ffff}'
+    )
+}
+
+/// Quote marks a model may put around a target or label.
+const QUOTES: &str = "\"'\u{2018}\u{2019}\u{201c}\u{201d}\u{ab}\u{bb}`";
+/// Shown in place of words that came from the user's notes or recent tasks.
+pub const NOTE_TEXT: &str = "[from your notes]";
 /// Shown in place of an instruction that may hold typed text Howl could not pick out.
 pub const HIDDEN_INSTRUCTION: &str = "[instruction hidden: it may contain typed text]";
 /// Shown in place of an instruction Howl did not understand. Any text in it, a
@@ -49,22 +100,12 @@ pub const GUIDE_QUESTION: &str = "[where-is question]";
 /// that resolved to a click or other action without typing is still hidden when it uses
 /// one, since the text in it cannot be told apart.
 const TYPING_WORDS: &[&str] = &[
-    "type",
-    "typed",
-    "types",
-    "typing",
-    "ty",
-    "enter",
-    "write",
-    "input",
-    "paste",
-    "fill",
-    "put",
-    "add",
-    "append",
-    "set",
-    "key",
-    "dictate",
+    "type", "typed", "types", "typing", "ty", "enter", "write", "input", "paste", "fill", "put",
+    "add", "append", "set", "key", "dictate",
+];
+/// Words that name a sign-in or a secret, whose text is hidden even where some typed
+/// value was picked out of the instruction.
+const SECRET_WORDS: &[&str] = &[
     "password",
     "passcode",
     "passphrase",
@@ -76,7 +117,16 @@ const TYPING_WORDS: &[&str] = &[
     "credentials",
 ];
 /// Two-word sign-in phrases, such as "log in as ... with ...".
-const SIGN_IN: &[(&str, &str)] = &[("log", "in"), ("log", "on"), ("sign", "in")];
+const SIGN_IN: &[(&str, &str)] = &[
+    ("log", "in"),
+    ("log", "on"),
+    ("log", "into"),
+    ("sign", "in"),
+    ("sign", "on"),
+    ("sign", "into"),
+];
+/// Words that may stand between the two words of a sign-in, as in "sign me in".
+const SIGN_IN_OBJECTS: &[&str] = &["me", "us", "him", "her", "them"];
 const FIELD_LIMIT: usize = 160;
 /// When the file grows past this, the oldest half is dropped.
 const MAX_BYTES: u64 = 512 * 1024;
@@ -447,6 +497,42 @@ fn typed_hidden(clause: &str, operation: Option<&Operation>, typed: &Typed) -> S
     }
 }
 
+/// An instruction as Howl may keep it in memory for the next task's model. It fails
+/// closed: it is hidden whole when it names a sign-in or a secret, and when, after every
+/// span is hidden, any value typed so far, or any four characters in a row of one, is
+/// still in it, or a short value inside a longer word. The spans are found on the
+/// instruction as the user wrote it and merged where they overlap, then hidden in one
+/// pass: each value in `typed` (one of three or more characters wherever it occurs, a
+/// shorter one as a whole word, as [`Typed::hide`] finds them), and a mail draft or a
+/// link's query from where [`open::for_log`] starts hiding it. One that asks to type
+/// and holds no typed value is hidden whole too, since its text cannot be told apart,
+/// whatever draft or query was hidden.
+pub fn remembered_instruction(clause: &str, typed: &Typed) -> String {
+    if mentions_sign_in(clause) {
+        return HIDDEN_INSTRUCTION.to_string();
+    }
+    let clause = clause.trim();
+    let (parts, words) = typed.split(None);
+    let (kept, typed_found) = hide(clause, &parts, &words);
+    let values: Vec<Vec<Glyph>> = parts.into_iter().chain(words).collect();
+    let rest = [HIDDEN_TEXT, open::DRAFT_HIDDEN, open::QUERY_HIDDEN]
+        .iter()
+        .fold(kept.clone(), |rest, mark| rest.replace(mark, "\0"));
+    let still_typed = leaks(&kept, &values)
+        || values.iter().any(|value| {
+            let found = |value: &[Glyph]| {
+                rest.char_indices()
+                    .any(|(at, _)| prefix_match(&rest[at..], value).is_some())
+            };
+            found(value) || value.len() >= 4 && value.windows(4).any(found)
+        });
+    match typed_found {
+        _ if still_typed => HIDDEN_INSTRUCTION.to_string(),
+        false if is_dictation(clause) || mentions_typing(clause) => HIDDEN_INSTRUCTION.to_string(),
+        _ => kept,
+    }
+}
+
 /// A control's name as it may be written down, beside `instruction` as it is written
 /// down. A text field (an edit box, document or editable combo box) is named by its
 /// kind, since its name can be what it holds. Any other control can be a read-only combo
@@ -703,12 +789,212 @@ fn mentions_typing(clause: &str) -> bool {
             .iter()
             .any(|typing| word.eq_ignore_ascii_case(typing))
     };
-    let signs_in = |pair: &[&str]| {
-        SIGN_IN
-            .iter()
-            .any(|(a, b)| pair[0].eq_ignore_ascii_case(a) && pair[1].eq_ignore_ascii_case(b))
+    words.iter().any(typing) || mentions_sign_in(clause)
+}
+
+/// `text` lowercased one character at a time, as [`prefix_match`] compares text, so
+/// both sides of a comparison fold alike (a final sigma included).
+fn fold(text: &str) -> String {
+    text.chars().flat_map(char::to_lowercase).collect()
+}
+
+/// The double quotes that open or close a quoted name.
+const DOUBLE_QUOTES: &str = "\"\u{201c}\u{201d}";
+
+/// `name` folded with [`fold`], without what is never part of a name: spaces, quotes
+/// and brackets around it, and a closing backslash, possessive 's or sentence mark.
+fn name_form(name: &str) -> String {
+    let mut name = fold(name);
+    loop {
+        let trimmed = name
+            .trim()
+            .trim_matches(|c: char| QUOTES.contains(c) || "()".contains(c))
+            .trim_end_matches(|c: char| ".,;:!?\\".contains(c));
+        let trimmed = ["'s", "\u{2019}s"]
+            .into_iter()
+            .find_map(|mark| trimmed.strip_suffix(mark))
+            .unwrap_or(trimmed);
+        if trimmed.len() == name.len() {
+            return name;
+        }
+        name = trimmed.to_owned();
+    }
+}
+
+/// The byte ranges of `text` from each double quote to the one that closes it, marks
+/// included; a last quote that nothing closes, such as the inch mark in 27", is text.
+fn quoted_spans(text: &str) -> Vec<(usize, usize)> {
+    let marks: Vec<(usize, usize)> = text
+        .char_indices()
+        .filter(|(_, c)| DOUBLE_QUOTES.contains(*c))
+        .map(|(at, c)| (at, at + c.len_utf8()))
+        .collect();
+    marks
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[open, close]| (open.0, close.1))
+        .collect()
+}
+
+/// The names `text` writes: each quoted span whole, and each run of the rest between
+/// spaces, all in [`name_form`].
+fn operands(text: &str) -> Vec<String> {
+    let text = fold(text);
+    let spans = quoted_spans(&text);
+    let mut names = Vec::new();
+    let mut at = 0;
+    for &(start, end) in spans.iter().chain([&(text.len(), text.len())]) {
+        names.extend(text[at..start].split_whitespace().map(name_form));
+        names.push(name_form(&text[start..end]));
+        at = end;
+    }
+    names.retain(|name| !name.is_empty());
+    names
+}
+
+/// `text`, a target or label a model wrote or a control's name, as the activity log
+/// may hold it when the model was shown `noted` (the user's About me and app notes).
+/// - Replaced whole by [`NOTE_TEXT`] when a note's path or name (see [`note_names`]) is
+///   inside it or it is inside one, whatever the user typed or the screen shows.
+/// - Otherwise each word of a note (see [`note_words`]) is replaced where it stands
+///   whole, and any Chinese, Japanese or Korean character of a note wherever it stands.
+pub fn hide_noted(text: &str, noted: &[String]) -> String {
+    // Privacy first: a target that shares a path or name with a note, either one
+    // inside the other, is never logged, even when the user typed it too or the
+    // screen shows it. A path is matched anywhere in the target, a name only as a
+    // whole word.
+    let target = name_form(text);
+    let inside = |outer: &str, inner: &str| {
+        if inner.contains(|c: char| c.is_ascii_punctuation()) {
+            outer.contains(inner)
+        } else {
+            let inner = self::known(inner);
+            outer
+                .char_indices()
+                .any(|(at, _)| whole_match(outer, at, &inner, "").is_some())
+        }
     };
-    words.iter().any(typing) || words.windows(2).any(signs_in)
+    let overlaps = !target.is_empty()
+        && noted
+            .iter()
+            .flat_map(|note| note_names(note))
+            .any(|name| inside(&target, &name) || inside(&name, &target));
+    if overlaps {
+        return NOTE_TEXT.to_string();
+    }
+    let note_words: Vec<Vec<Glyph>> = noted
+        .iter()
+        .flat_map(|note| note_words(note))
+        .map(|word| self::known(&word))
+        .collect();
+    // Chinese, Japanese and Korean text has no spaces between words, so every
+    // character of it counts as a word wherever it stands.
+    let note_chars: Vec<Vec<Glyph>> = noted
+        .iter()
+        .flat_map(|note| note.chars().filter(|c| is_cjk(*c)))
+        .map(|c| vec![Glyph::Known(c)])
+        .collect();
+    hide_as(text, &note_chars, &note_words, NOTE_TEXT).0
+}
+
+/// The paths and names `note` writes, as [`operands`] finds them. A [`COMMON_WORDS`]
+/// word counts too wherever the note capitalises it, as in "An Nguyen" or "Do".
+fn note_names(note: &str) -> Vec<String> {
+    let capitalised: Vec<String> = note
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| word.starts_with(char::is_uppercase))
+        .map(fold)
+        .collect();
+    operands(note)
+        .into_iter()
+        .filter(|name| !COMMON_WORDS.contains(&name.as_str()) || capitalised.contains(name))
+        .collect()
+}
+
+/// The words of `note`, split at every character that is not a letter or digit, but
+/// for a drive letter, as in C:\ or C:/, and a [`COMMON_WORDS`] word the note writes in
+/// lowercase outside a path.
+fn note_words(note: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut rest = note;
+    while let Some(start) = rest.find(char::is_alphanumeric) {
+        let word_and_after = &rest[start..];
+        let end = word_and_after
+            .find(|c: char| !c.is_alphanumeric())
+            .unwrap_or(word_and_after.len());
+        let (word, after) = word_and_after.split_at(end);
+        let drive = word.len() == 1
+            && word.as_bytes()[0].is_ascii_alphabetic()
+            && (after.starts_with(":\\") || after.starts_with(":/"));
+        let at = note.len() - word_and_after.len();
+        let common = COMMON_WORDS.contains(&word) && !in_a_path(note, at, at + end);
+        if !drive && !common {
+            words.push(word.to_owned());
+        }
+        rest = after;
+    }
+    words
+}
+
+/// Whether the word at `start..end` of `note` lies inside a path: inside a quoted
+/// span that holds a \ or /, or in or after a run holding one on its line.
+fn in_a_path(note: &str, start: usize, end: usize) -> bool {
+    let has_separator = |text: &str| text.contains(['\\', '/']);
+    let quoted = quoted_spans(note)
+        .into_iter()
+        .chain(single_quoted_spans(note))
+        .any(|(open, close)| open < start && end < close && has_separator(&note[open..close]));
+    let line_start = note[..start].rfind('\n').map_or(0, |at| at + 1);
+    let run_end = note[end..]
+        .find(char::is_whitespace)
+        .map_or(note.len(), |at| end + at);
+    quoted || has_separator(&note[line_start..run_end])
+}
+
+/// The byte ranges of `text` from each single quote that opens a run to the next one
+/// that closes a run, marks included.
+fn single_quoted_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut open = None;
+    let mut previous = ' ';
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        let next = chars.peek().map_or(' ', |&(_, next)| next);
+        match open {
+            None if "'\u{2018}".contains(c) && !previous.is_alphanumeric() => open = Some(at),
+            Some(from) if "'\u{2019}".contains(c) && !next.is_alphanumeric() => {
+                spans.push((from, at + c.len_utf8()));
+                open = None;
+            }
+            _ => {}
+        }
+        previous = c;
+    }
+    spans
+}
+
+/// Whether `clause` names a sign-in or a secret, such as a password or PIN.
+fn mentions_sign_in(clause: &str) -> bool {
+    let words: Vec<&str> = clause
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let secret = |word: &&str| {
+        SECRET_WORDS
+            .iter()
+            .any(|secret| word.eq_ignore_ascii_case(secret))
+    };
+    let is = |word: &str, wanted: &str| word.eq_ignore_ascii_case(wanted);
+    let signs_in = |at: usize| {
+        let next = |n: usize| words.get(at + n).copied().unwrap_or_default();
+        let (verb, then) = match SIGN_IN_OBJECTS.iter().any(|object| is(next(1), object)) {
+            true => (words[at], next(2)),
+            false => (words[at], next(1)),
+        };
+        SIGN_IN.iter().any(|(a, b)| is(verb, a) && is(then, b))
+    };
+    words.iter().any(secret) || (0..words.len()).any(signs_in)
 }
 
 /// Marks that join the letters or digits on either side into one word or number, as
@@ -763,35 +1049,51 @@ fn joined(edge: Option<&Glyph>, mut beside: impl Iterator<Item = char>, joiners:
 /// too. Also returns whether any typed value occurs, so the caller can hide the whole
 /// instruction when it does not.
 fn hide(clause: &str, parts: &[Vec<Glyph>], words: &[Vec<Glyph>]) -> (String, bool) {
+    hide_as(clause, parts, words, HIDDEN_TEXT)
+}
+
+/// [`hide`], with `marker` in place of each value.
+fn hide_as(
+    clause: &str,
+    parts: &[Vec<Glyph>],
+    words: &[Vec<Glyph>],
+    marker: &str,
+) -> (String, bool) {
     let private = open::private_part(clause);
     let cut = private.map_or(clause.len(), |(at, _)| at);
+    let mut spans: Vec<(usize, usize)> = clause
+        .char_indices()
+        .flat_map(|(at, _)| {
+            parts
+                .iter()
+                .filter_map(move |part| prefix_match(&clause[at..], part))
+                .chain(
+                    words
+                        .iter()
+                        .filter_map(move |word| whole_match(clause, at, word, "")),
+                )
+                .filter(|length| *length > 0)
+                .map(move |length| (at, at + length))
+        })
+        .collect();
+    let found = !spans.is_empty();
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in spans {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
     let mut hidden = String::with_capacity(clause.len());
-    let mut found = false;
     let mut at = 0;
-    while at < clause.len() {
-        let longest = parts
-            .iter()
-            .filter_map(|part| prefix_match(&clause[at..], part))
-            .chain(
-                words
-                    .iter()
-                    .filter_map(|word| whole_match(clause, at, word, "")),
-            )
-            .filter(|length| *length > 0)
-            .max();
-        if let Some(length) = longest {
-            if at < cut {
-                hidden.push_str(HIDDEN_TEXT);
-            }
-            at += length;
-            found = true;
-            continue;
-        }
-        let next = clause[at..].chars().next().map_or(1, char::len_utf8);
-        if at < cut {
-            hidden.push_str(&clause[at..at + next]);
-        }
-        at += next;
+    for (start, end) in merged.into_iter().take_while(|(start, _)| *start < cut) {
+        hidden.push_str(&clause[at..start]);
+        hidden.push_str(marker);
+        at = end;
+    }
+    if at < cut {
+        hidden.push_str(&clause[at..cut]);
     }
     if let Some((_, private)) = private {
         hidden.push_str(private);
@@ -2841,6 +3143,203 @@ mod tests {
         assert_eq!(
             timestamp(UNIX_EPOCH + Duration::from_secs(951_782_400)),
             "2000-02-29T00:00:00Z"
+        );
+    }
+
+    #[test]
+    fn a_note_name_is_split_at_spaces_and_quotes_but_never_at_a_comma() {
+        for quoted in [
+            r#"My folder is "C:\Cases\Smith,Jane""#,
+            "My folder is \u{201c}C:\\Cases\\Smith,Jane\u{201d}",
+            r"My folder is C:\Cases\Smith,Jane.",
+        ] {
+            assert_eq!(
+                operands(quoted),
+                ["my", "folder", "is", r"c:\cases\smith,jane"],
+                "{quoted}"
+            );
+        }
+        assert_eq!(
+            operands(r"Compare C:\Cases\Smith, C:\Reports"),
+            ["compare", r"c:\cases\smith", r"c:\reports"]
+        );
+    }
+
+    #[test]
+    fn a_typed_value_that_starts_inside_another_is_hidden_with_it() {
+        let mut typed = Typed::default();
+        typed.note(Some(&Operation::SetValue("BK2026-APR".into())));
+        typed.note(Some(&Operation::SetValue("APR007".into())));
+        assert_eq!(
+            typed.hide("Booking BK2026-APR007 saved"),
+            "Booking [typed text hidden] saved"
+        );
+    }
+
+    #[test]
+    fn a_label_sharing_a_notes_path_or_name_is_hidden_even_when_the_user_says_it() {
+        let noted = [
+            r"My project folder is C:\Projects\SyntheticOrchid".to_owned(),
+            "\"export report\" (done)".to_owned(),
+        ];
+        assert_eq!(
+            hide_noted(r"C:\Projects\SyntheticOrchid", &noted),
+            NOTE_TEXT
+        );
+        assert_eq!(
+            hide_noted("Export button", &noted),
+            format!("{NOTE_TEXT} button")
+        );
+        assert_eq!(hide_noted("Reports", &noted), "Reports");
+        for (path, note) in [
+            (r"C:\ΠΕΤΡΟΣ", r"My folder is C:\ΠΕΤΡΟΣ"),
+            (r"C:\R&D", r"My folder is C:\R&D"),
+            (r"C:\HR\Q2", r"My folder is C:\HR\Q2"),
+            (r"C:\Q7", r"My usual folder is C:\Q7"),
+            (r"C:\Ann", r"C:\Ann"),
+        ] {
+            let hidden = hide_noted(path, &[note.to_owned()]);
+            assert_eq!(hidden, NOTE_TEXT, "{path}");
+        }
+        assert_eq!(hide_noted("Ann stamp", &["Ann".to_owned()]), NOTE_TEXT);
+        let about = ["I live in Pune and sign emails as Fay".to_owned()];
+        assert_eq!(
+            hide_noted("logo in the top corner", &about),
+            "logo in the top corner"
+        );
+        assert_eq!(hide_noted("Fay logo", &about), NOTE_TEXT);
+        for (name, label) in [
+            ("FP", "FP stamp"),
+            ("QZ", "QZ stamp"),
+            ("张三", "张三 stamp"),
+            ("我叫张三", "张三的章"),
+            ("İŞ", "İŞ stamp"),
+        ] {
+            let hidden = hide_noted(label, &[name.to_owned()]);
+            assert!(hidden.contains(NOTE_TEXT), "{label}: {hidden}");
+            assert!(
+                !hidden.contains(name.trim_start_matches("我叫")),
+                "{label}: {hidden}"
+            );
+        }
+        assert_eq!(hide_noted("张三 stamp", &["张三".to_owned()]), NOTE_TEXT);
+        assert_eq!(hide_noted(r"C:\R&D", &[r"C:\R&D".to_owned()]), NOTE_TEXT);
+        for path in [r"C:\ProjectsArchive", r"C:\Projects\Plans"] {
+            let notes = [r"My project folder is C:\Projects".to_owned()];
+            assert_eq!(hide_noted(path, &notes), NOTE_TEXT);
+            assert_eq!(hide_noted(&format!("\"{path}\""), &notes), NOTE_TEXT);
+        }
+        assert_eq!(
+            hide_noted("Downloads", &["Keep Downloads tidy".to_owned()]),
+            NOTE_TEXT
+        );
+    }
+
+    #[test]
+    fn a_remembered_sign_in_is_hidden_whole_even_when_the_user_name_was_typed() {
+        let mut typed = Typed::default();
+        typed.note(Some(&Operation::SetValue("bob".into())));
+        for clause in [
+            "sign in as bob with password hunter2",
+            "log in as bob, PIN 4821",
+            "Sign me in as bob using SampleCredential",
+            "log me into the portal as bob with SampleCredential",
+            "sign us on as bob SampleCredential",
+        ] {
+            let kept = remembered_instruction(clause, &typed);
+            assert_eq!(kept, HIDDEN_INSTRUCTION);
+            assert!(!kept.contains("hunter2") && !kept.contains("4821"));
+        }
+    }
+
+    #[test]
+    fn a_remembered_instruction_holding_a_short_typed_value_inside_a_word_is_hidden_whole() {
+        let mut typed = Typed::default();
+        typed.note(Some(&Operation::SetValue("42".into())));
+        typed.note(Some(&Operation::SetValue("86".into())));
+        let kept = remembered_instruction(
+            "Split reference 4286 equally between Area and Number",
+            &typed,
+        );
+        assert_eq!(kept, HIDDEN_INSTRUCTION);
+        assert_eq!(
+            remembered_instruction("Set the quantity to 42", &typed),
+            format!("Set the quantity to {HIDDEN_TEXT}")
+        );
+    }
+
+    #[test]
+    fn a_remembered_instruction_keeps_no_mail_draft_or_link_query() {
+        let kept = remembered_instruction(
+            "Prepare a draft using mailto:qa@example.test?body=SampleDraft and review it",
+            &Typed::default(),
+        );
+        assert!(
+            !kept.contains("qa@") && !kept.contains("SampleDraft"),
+            "{kept}"
+        );
+        let kept = remembered_instruction(
+            "open https://example.test/reset?token=SampleToken",
+            &Typed::default(),
+        );
+        assert!(!kept.contains("SampleToken"), "{kept}");
+        for (typed_value, clause) in [
+            (
+                "https://example.test/SyntheticPrivate?view=1",
+                "Use https://example.test/SyntheticPrivate?view=1 as my homepage",
+            ),
+            (
+                "https://example.test/private-project-72?view=fixture",
+                "Make a bookmark for https://example.test/private-project-72?view=fixture",
+            ),
+        ] {
+            let mut typed = Typed::default();
+            typed.note(Some(&Operation::SetValue(typed_value.into())));
+            let kept = remembered_instruction(clause, &typed);
+            assert!(
+                !kept.contains("example.test") && !kept.contains("view="),
+                "{kept}"
+            );
+            assert!(kept.contains(HIDDEN_TEXT), "{kept}");
+        }
+        let mut typed = Typed::default();
+        typed.note(Some(&Operation::SetValue("2345".into())));
+        assert_eq!(
+            remembered_instruction(
+                "Write two three four five in Name then review https://example.test/plan?view=fixture",
+                &typed
+            ),
+            HIDDEN_INSTRUCTION
+        );
+        for typed_value in ["mail", "mailto", "to"] {
+            let mut typed = Typed::default();
+            typed.note(Some(&Operation::SetValue(typed_value.into())));
+            let kept = remembered_instruction(
+                "Search for mail then review mailto:sample@example.test?body=SolMailMarker",
+                &typed,
+            );
+            assert!(
+                !kept.contains("sample@") && !kept.contains("SolMailMarker"),
+                "{typed_value}: {kept}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_remembered_instruction_holds_no_text_howl_typed() {
+        let mut typed = Typed::default();
+        typed.note(Some(&Operation::SetValue("Priya Sharma".into())));
+        assert_eq!(
+            remembered_instruction("Fill in the name Priya Sharma", &typed),
+            format!("Fill in the name {HIDDEN_TEXT}")
+        );
+        assert_eq!(
+            remembered_instruction("type hunter2 in the box", &Typed::default()),
+            HIDDEN_INSTRUCTION
+        );
+        assert_eq!(
+            remembered_instruction(" rename report-1.txt to report-2.txt ", &Typed::default()),
+            "rename report-1.txt to report-2.txt"
         );
     }
 }
