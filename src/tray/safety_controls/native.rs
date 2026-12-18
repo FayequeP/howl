@@ -42,7 +42,8 @@ use windows::{
                 GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS,
                 KEYBDINPUT, KEYEVENTF_KEYUP, MOUSE_EVENT_FLAGS, MOUSEEVENTF_LEFTUP,
                 MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTUP, MOUSEINPUT, SendInput, VIRTUAL_KEY,
-                VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+                VK_CONTROL, VK_LBUTTON, VK_LCONTROL, VK_LMENU, VK_MBUTTON, VK_MENU, VK_RBUTTON,
+                VK_RCONTROL, VK_RMENU, VK_SPACE,
             },
             WindowsAndMessaging::*,
         },
@@ -169,6 +170,25 @@ pub fn handle_message(message: u32) -> bool {
         return false;
     }
     true
+}
+
+/// Continue as the bar's button does, from anywhere: the owner window's loop resumes
+/// the pause, shows it, and lets the next touch pause again. False when there is no
+/// window to take it, so the caller can resume directly.
+pub fn continue_command() -> bool {
+    let owner = OWNER.load(Ordering::SeqCst);
+    if owner == 0 {
+        return false;
+    }
+    unsafe {
+        PostMessageW(
+            Some(HWND(owner as *mut _)),
+            RESUME_EVENT,
+            WPARAM(0),
+            LPARAM(0),
+        )
+        .is_ok()
+    }
 }
 
 fn set_bar_paused(paused: bool) {
@@ -378,6 +398,7 @@ impl Drop for SafetyControls {
         self.bar = None;
         howlpc::actions::input::set_drive_control(None);
         OWNER.store(0, Ordering::SeqCst);
+        SHORTCUT_DOWN.store(0, Ordering::SeqCst);
         CONTROLS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -430,6 +451,9 @@ fn observe(
     to_howl: bool,
 ) {
     if let Some((key, down)) = held {
+        if let Held::Key(key) = key {
+            shortcut_key(u16::try_from(key).unwrap_or_default(), down);
+        }
         // Only keys and buttons Howl itself pressed are ever released by Howl.
         HELD.lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -449,7 +473,8 @@ fn observe(
     let ours = to_howl
         || howl_input(tagged, injected, || {
             controls().is_some_and(|controls| controls.dispatch.covers(Instant::now()))
-        });
+        })
+        || howl_shortcut(input);
     let touched = WATCH
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -461,6 +486,67 @@ fn observe(
     if touched {
         post_pause();
     }
+}
+
+const SHORTCUT_CTRL: u32 = 1;
+const SHORTCUT_ALT: u32 = 2;
+
+/// The talk shortcut's Ctrl and Alt, as the hook has seen them go down and up. The hook
+/// learns of a keydown before Windows updates that key's async state, so Space's own
+/// press cannot be read there; the keys pressed before it can.
+static SHORTCUT_DOWN: AtomicU32 = AtomicU32::new(0);
+
+fn shortcut_bit(key: u16) -> u32 {
+    match key {
+        k if k == VK_CONTROL.0 || k == VK_LCONTROL.0 || k == VK_RCONTROL.0 => SHORTCUT_CTRL,
+        k if k == VK_MENU.0 || k == VK_LMENU.0 || k == VK_RMENU.0 => SHORTCUT_ALT,
+        _ => 0,
+    }
+}
+
+/// Keep track of the talk shortcut's modifiers as the hook sees each key.
+fn shortcut_key(key: u16, down: bool) {
+    let bit = shortcut_bit(key);
+    if bit == 0 {
+        return;
+    }
+    if down {
+        SHORTCUT_DOWN.fetch_or(bit, Ordering::SeqCst);
+    } else {
+        SHORTCUT_DOWN.fetch_and(!bit, Ordering::SeqCst);
+    }
+}
+
+fn shortcut_held() -> bool {
+    let tracked = SHORTCUT_DOWN.load(Ordering::SeqCst);
+    let down = |modifier: u16, bit: u32| {
+        tracked & bit != 0 || unsafe { GetAsyncKeyState(modifier.into()) }.is_negative()
+    };
+    down(VK_CONTROL.0, SHORTCUT_CTRL) && down(VK_MENU.0, SHORTCUT_ALT)
+}
+
+/// Whether `input` is a key of Howl's talk shortcut (Ctrl+Alt+Space), which the user
+/// presses to give a command or a correction, never to take a running one back. A
+/// modifier alone is no reach for the controls either.
+fn howl_shortcut(input: Input) -> bool {
+    let Input::KeyDown(key) = input else {
+        return false;
+    };
+    let key = u16::try_from(key).unwrap_or_default();
+    let modifiers = [
+        VK_CONTROL,
+        VK_MENU,
+        VK_LCONTROL,
+        VK_RCONTROL,
+        VK_LMENU,
+        VK_RMENU,
+    ];
+    if modifiers.iter().any(|modifier| modifier.0 == key) {
+        return true;
+    }
+    // Space is the key being reported, so it is down; Ctrl and Alt were pressed
+    // before it.
+    key == VK_SPACE.0 && shortcut_held()
 }
 
 /// Pause the command as for any touch: the latch at once, so typing in front halts
@@ -1340,6 +1426,7 @@ mod tests {
             // The command has been acting for a while, well past its settling time.
             *WATCH.lock().unwrap_or_else(PoisonError::into_inner) =
                 Some(InputWatch::new(now_ms().wrapping_sub(60_000), Some((0, 0))));
+            SHORTCUT_DOWN.store(0, Ordering::SeqCst);
             pump();
             (window, controls, safety)
         }
@@ -1392,6 +1479,110 @@ mod tests {
                 assert_eq!(bar_text(), PAUSED_TEXT, "{input:?}");
                 done(window, &controls, safety);
             }
+        }
+    }
+
+    #[test]
+    fn the_talk_shortcut_keys_do_not_pause_the_command_they_correct() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        unsafe {
+            let (window, controls, safety) = acting(11);
+            for input in [
+                Input::KeyDown(VK_CONTROL.0 as u32),
+                Input::KeyDown(VK_MENU.0 as u32),
+            ] {
+                observe(Some(input), None, false, false, false);
+                pump();
+                assert!(
+                    !controls.pause.is_paused(),
+                    "{input:?} is Howl's own shortcut"
+                );
+            }
+            observe(Some(Input::KeyDown(0x41)), None, false, false, false);
+            pump();
+            assert!(controls.pause.is_paused(), "any other key still pauses");
+            done(window, &controls, safety);
+        }
+    }
+
+    /// A correction resumes the pause it took through the Continue path, so the bar
+    /// hears of it and the next touch pauses again with Continue shown.
+    #[test]
+    fn the_pause_after_a_correction_still_shows_continue() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        unsafe {
+            let (window, controls, safety) = acting(12);
+            observe(Some(Input::MouseButton), None, false, false, false);
+            pump();
+            assert!(controls.pause.is_paused());
+            assert_eq!(bar_text(), PAUSED_TEXT, "the bar offers Continue");
+            // The correction box gives its pause back as the bar's button does.
+            assert!(continue_command(), "the owner window takes Continue");
+            pump();
+            assert!(!controls.pause.is_paused());
+            assert_eq!(
+                bar_text(),
+                working_text(),
+                "the bar shows the command again"
+            );
+            // The next touch pauses again, and Continue is there again. A touch right
+            // after Continue is the clicking hand settling, so let that pass first.
+            std::thread::sleep(Duration::from_millis(
+                u64::from(crate::safety_controls::RESUME_GRACE_MS) + 50,
+            ));
+            observe(Some(Input::MouseButton), None, false, false, false);
+            pump();
+            assert!(controls.pause.is_paused());
+            assert_eq!(bar_text(), PAUSED_TEXT, "the bar offers Continue again");
+            done(window, &controls, safety);
+        }
+    }
+
+    /// The Space of Ctrl+Alt+Space, the key being reported, does not pause: the hook
+    /// sees Space before Windows updates its async state, so the keys before it are
+    /// what tells the shortcut from a plain Space.
+    #[test]
+    fn the_space_of_the_talk_shortcut_does_not_pause_the_task() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        unsafe {
+            let (window, controls, safety) = acting(13);
+            let keys = [VK_CONTROL.0, VK_MENU.0, VK_SPACE.0];
+            for key in keys {
+                let input = Input::KeyDown(key as u32);
+                observe(
+                    Some(input),
+                    Some((Held::Key(key as u32), true)),
+                    false,
+                    false,
+                    false,
+                );
+                pump();
+                assert!(
+                    !controls.pause.is_paused(),
+                    "{input:?} is Howl's own shortcut"
+                );
+            }
+            for key in keys {
+                observe(
+                    None,
+                    Some((Held::Key(key as u32), false)),
+                    false,
+                    false,
+                    false,
+                );
+            }
+            pump();
+            // With the modifiers let go, a Space is an ordinary key again.
+            observe(
+                Some(Input::KeyDown(VK_SPACE.0 as u32)),
+                Some((Held::Key(VK_SPACE.0 as u32), true)),
+                false,
+                false,
+                false,
+            );
+            pump();
+            assert!(controls.pause.is_paused(), "a plain Space still pauses");
+            done(window, &controls, safety);
         }
     }
 
@@ -1586,6 +1777,7 @@ mod tests {
             // The command has been acting for a while, well past its settling time.
             *WATCH.lock().unwrap_or_else(PoisonError::into_inner) =
                 Some(InputWatch::new(now_ms().wrapping_sub(60_000), Some((0, 0))));
+            SHORTCUT_DOWN.store(0, Ordering::SeqCst);
             let timer = SetTimer(None, 0, 60, Some(answer_tick));
             assert_ne!(timer, 0);
             confirm_timed(

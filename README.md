@@ -197,6 +197,18 @@ dragged item left its place; a drag that moved nothing says it could not act.
 "drag Volume to 40" sets a slider through UI Automation, without the pointer.
 The planner's `drag` action takes the same path.
 
+### Correcting a task while it runs
+
+While a multi-step task runs, tap **Ctrl+Alt+Space** to type a correction, or
+hold it and speak one. The task takes it on its next turn: the model can
+replace or cancel steps that have not played yet, and a step that already
+played is never undone. A correction never answers a question: while the task
+asks one, your text answers it as before, and saying "yes" cannot approve it.
+While a single quick command runs instead, the box says "Still running a quick
+command. Try again in a moment." **Esc twice** still stops everything. The
+activity log records each correction, with its text masked as any
+instruction's is.
+
 ### Preview
 
 Turn on **Preview first** in the tray menu, or start a request with "show me
