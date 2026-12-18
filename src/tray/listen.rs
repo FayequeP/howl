@@ -45,6 +45,9 @@ pub enum Heard {
         text: String,
         began: Instant,
     },
+    /// Words heard while a command runs that were not a stop phrase, and when their
+    /// sound began: a hands-free session may hand them to the task as a correction.
+    Spoken { text: String, began: Instant },
     /// The open microphone heard nothing for its idle limit.
     Idle,
     /// The microphone or the voice engine could not be used.
@@ -117,6 +120,7 @@ fn shared_mode(shared: &AtomicU8) -> Mode {
     match shared.load(Ordering::Relaxed) {
         value if value == Mode::Open as u8 => Mode::Open,
         value if value == Mode::Stop as u8 => Mode::Stop,
+        value if value == Mode::Live as u8 => Mode::Live,
         _ => Mode::Off,
     }
 }
@@ -280,6 +284,12 @@ impl Engine {
                             windows::Win32::Foundation::LPARAM(0),
                         );
                     },
+                    Ok(Some(ListenEvent::Spoken { text, began })) => {
+                        let _ = heard.send(Heard::Spoken {
+                            text,
+                            began: stream_started + began,
+                        });
+                    }
                     Ok(Some(ListenEvent::Idle)) => {
                         let _ = heard.send(Heard::Idle);
                     }

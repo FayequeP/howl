@@ -33,6 +33,13 @@ voice CLI can also replay a saved multi-step skill.
   only Howl's fixed short sentences: never what you typed, a field's contents,
   a window's caption or a mail draft. A new reply replaces the one being
   spoken, Esc twice silences it, and speaking never takes the focus.
+- **Live** in the tray menu gives one always-on hands-free session: it opens
+  the microphone and speaks replies, starts a task from what you say while
+  Howl is idle, and while a task runs it takes what you say as a correction to
+  that task (an exact stop phrase still just stops it). It never answers a
+  question by voice, it ignores its own spoken replies, and it ends after ten
+  minutes without an accepted utterance. Turning it off puts the microphone
+  and spoken-replies settings back exactly as they were.
 - The result is **Done** only when a change was observed; otherwise the tray
   says the command was sent but no change was confirmed.
 - **Preview first** in the tray menu, or "show me what you would do" before a
