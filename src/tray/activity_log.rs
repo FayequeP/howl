@@ -773,62 +773,122 @@ fn fold(text: &str) -> String {
     text.chars().flat_map(char::to_lowercase).collect()
 }
 
-/// `text` split into tokens, each folded with [`fold`], without the sentence marks
-/// around it or a closing backslash: at spaces and quotes, and at commas and
-/// semicolons outside double quotes, so a quoted name such as "C:\Cases\Smith,Jane"
-/// stays whole.
-fn path_tokens(text: &str) -> Vec<String> {
-    let mut quoted = false;
-    text.split(|c: char| {
-        if matches!(c, '"' | '\u{201c}' | '\u{201d}') {
-            quoted = !quoted;
+/// The double quotes that open or close a quoted name.
+const DOUBLE_QUOTES: &str = "\"\u{201c}\u{201d}";
+
+/// `name` folded with [`fold`], without what is never part of a name: spaces, quotes
+/// and brackets around it, and a closing backslash, possessive 's or sentence mark.
+fn name_form(name: &str) -> String {
+    let mut name = fold(name);
+    loop {
+        let trimmed = name
+            .trim()
+            .trim_matches(|c: char| QUOTES.contains(c) || "()".contains(c))
+            .trim_end_matches(|c: char| ".,;:!?\\".contains(c));
+        let trimmed = ["'s", "\u{2019}s"]
+            .into_iter()
+            .find_map(|mark| trimmed.strip_suffix(mark))
+            .unwrap_or(trimmed);
+        if trimmed.len() == name.len() {
+            return name;
         }
-        c.is_whitespace() || QUOTES.contains(c) || !quoted && ",;".contains(c)
-    })
-    .map(|token| {
-        fold(
-            token
-                .trim_matches(|c: char| ".:!?()".contains(c))
-                .trim_end_matches('\\'),
-        )
-    })
-    .filter(|token| !token.is_empty())
-    .collect()
+        name = trimmed.to_owned();
+    }
 }
 
-/// Whether `said` holds `name` exactly as written, outside double quotes, with only a
-/// space, an opening bracket or the start before it and a space, a sentence mark or the
-/// end after it.
-fn written_unquoted(said: &str, name: &str) -> bool {
-    let edge = |c: Option<char>| c.is_none_or(char::is_whitespace);
+/// The byte ranges of `text` from each double quote to the one that closes it, marks
+/// included; a last quote that nothing closes, such as the inch mark in 27", is text.
+fn quoted_spans(text: &str) -> Vec<(usize, usize)> {
+    let marks: Vec<(usize, usize)> = text
+        .char_indices()
+        .filter(|(_, c)| DOUBLE_QUOTES.contains(*c))
+        .map(|(at, c)| (at, at + c.len_utf8()))
+        .collect();
+    marks
+        .chunks_exact(2)
+        .map(|pair| (pair[0].0, pair[1].1))
+        .collect()
+}
+
+/// The names `text` writes: each quoted span whole, and each run of the rest between
+/// spaces, all in [`name_form`].
+fn operands(text: &str) -> Vec<String> {
+    let text = fold(text);
+    let spans = quoted_spans(&text);
+    let mut names = Vec::new();
+    let mut at = 0;
+    for &(start, end) in spans.iter().chain([&(text.len(), text.len())]) {
+        names.extend(text[at..start].split_whitespace().map(name_form));
+        names.push(name_form(&text[start..end]));
+        at = end;
+    }
+    names.retain(|name| !name.is_empty());
+    names
+}
+
+/// Whether `text` names `name`, both in [`name_form`]: as a whole quoted span, or
+/// written the same way outside quotes with nothing joined to either end. Before it
+/// may stand a space, an opening bracket or, before a path, a list's comma or
+/// semicolon; after it a closing backslash, a possessive 's and closing marks, then a
+/// space, the end, or, after a comma or semicolon, the next path or quoted name of a
+/// list. So "C:\Cases\Smith,Jane" names neither C:\Cases\Smith nor
+/// Jane, while C:\ProjectsArchive,C:\Reports names both.
+fn names_whole(text: &str, name: &str) -> bool {
+    let name = name_form(name);
+    let text = fold(text);
+    let spans = quoted_spans(&text);
     !name.is_empty()
-        && said.match_indices(name).any(|(at, _)| {
-            let opened = said[..at]
-                .chars()
-                .filter(|c| matches!(c, '"' | '\u{201c}' | '\u{201d}'))
-                .count();
-            let before = said[..at].chars().next_back();
-            let mut after = said[at + name.len()..].chars();
-            opened % 2 == 0
-                && (edge(before) || before == Some('('))
-                && match after.next() {
-                    Some(c) if ".,;:!?)".contains(c) => edge(after.next()),
-                    c => edge(c),
-                }
-        })
+        && (spans
+            .iter()
+            .any(|&(start, end)| name_form(&text[start..end]) == name)
+            || text.match_indices(&name).any(|(at, _)| {
+                let end = at + name.len();
+                !spans
+                    .iter()
+                    .any(|&(start, close)| at < close && end > start)
+                    && text[..at].chars().next_back().is_none_or(|c| {
+                        c.is_whitespace()
+                            || "([\u{2018}'".contains(c)
+                            || ",;".contains(c) && starts_a_path(&name)
+                    })
+                    && ends_a_name(&text[end..])
+            }))
+}
+
+/// Whether `after`, the text right after a name, leaves nothing joined to its end.
+fn ends_a_name(after: &str) -> bool {
+    let after = after.strip_prefix('\\').unwrap_or(after);
+    let after = ["'s", "\u{2019}s"]
+        .into_iter()
+        .find_map(|mark| after.strip_prefix(mark))
+        .unwrap_or(after);
+    let rest = after.trim_start_matches(|c: char| ".,;:!?)]'\u{2019}".contains(c));
+    let marks = &after[..after.len() - rest.len()];
+    rest.chars().next().is_none_or(char::is_whitespace)
+        || marks.ends_with([',', ';'])
+            && (rest.starts_with(|c: char| DOUBLE_QUOTES.contains(c)) || starts_a_path(rest))
+}
+
+/// Whether `text` starts with a drive or network path, as the next name of a list does.
+fn starts_a_path(text: &str) -> bool {
+    let mut chars = text.chars();
+    match (chars.next(), chars.next(), chars.next()) {
+        (Some('\\'), Some('\\'), _) => true,
+        (Some(drive), Some(':'), Some('\\')) => drive.is_alphabetic(),
+        _ => false,
+    }
 }
 
 /// `text`, a target or label a model wrote, as the activity log may hold it when the
 /// model was shown `noted` (the user's notes and recent tasks). Text is split into
 /// words before each word is folded with [`fold`], on both sides.
-/// - Kept whole when, without the quotes around it, the user's own words in `said`
-///   hold its tokens in a row, split at spaces, quotes, commas and semicolons and
-///   without a closing backslash, or it is the whole name or value of a control
-///   `shown` on screen.
-/// - Replaced whole by [`NOTE_TEXT`] when it holds a note's path or other word with
-///   marks inside it, such as `C:\R&D`, that is neither a token of `said` nor a whole
-///   `shown` name or value, or when all of it is in a note and some word of it is not
-///   known from `said` or `shown`.
+/// - Kept whole when the user's own words in `said` name it (see [`names_whole`]), or it is
+///   the whole name or value of a control `shown` on screen.
+/// - Replaced whole by [`NOTE_TEXT`] when it holds a path or other name with marks
+///   inside it, such as `C:\R&D`, as a note writes it (see [`operands`]), that `said`
+///   does not name and no control shows whole, or when a note names all of it and
+///   `said` does not, or when all of it is in a note and some word of it is not known
+///   from `said` or `shown`.
 /// - Otherwise each word of a note that is not known as a whole word, whatever
 ///   its length, but for a few [`COMMON_WORDS`], is replaced where it stands whole, and
 ///   any two Chinese, Japanese or Korean characters in a row of a note wherever they
@@ -838,12 +898,6 @@ pub fn hide_noted(text: &str, noted: &[String], said: &str, shown: &[String]) ->
         text.split(|c: char| !c.is_alphanumeric())
             .filter(|word| !word.is_empty())
             .map(|word| (word.to_owned(), fold(word)))
-            .collect()
-    };
-    let tokens_of = |text: &str| -> Vec<String> {
-        path_tokens(text)
-            .into_iter()
-            .filter(|token| token.chars().count() >= 2)
             .collect()
     };
     let unquoted = |text: &str| {
@@ -856,18 +910,11 @@ pub fn hide_noted(text: &str, noted: &[String], said: &str, shown: &[String]) ->
         .trim()
         .trim_matches(|c: char| QUOTES.contains(c) || c.is_whitespace());
     let whole = fold(bare);
-    // Said only as whole tokens in a row and shown only as a control's whole name or
-    // value, so C:\R&D is not known from C:\R&D\Plans, C:\R&D(2026) or C:\R&D Plans.
-    // The target is one name: said when it is a whole double-quoted operand of the
-    // request, or when the request writes it the same way outside quotes.
-    let target = path_tokens(&format!("\"{bare}\""));
-    let in_words = !target.is_empty()
-        && path_tokens(said)
-            .windows(target.len())
-            .any(|run| run == target.as_slice())
-        || written_unquoted(&fold(said), &whole);
+    // Said only as a whole name of the request (see [`names_whole`]) and shown only as a
+    // control's whole name or value, so C:\R&D is not known from C:\R&D\Plans,
+    // C:\R&D(2026) or C:\R&D Plans.
     let on_screen = !whole.is_empty() && shown.iter().any(|shown| unquoted(shown) == whole);
-    if in_words || on_screen {
+    if names_whole(said, bare) || on_screen {
         return text.to_string();
     }
     let known = shown
@@ -875,21 +922,27 @@ pub fn hide_noted(text: &str, noted: &[String], said: &str, shown: &[String]) ->
         .fold(said.to_owned(), |known, shown| known + "\n" + shown);
     let folded_known = fold(&known);
     let known_words: Vec<String> = words_of(&known).into_iter().map(|(_, word)| word).collect();
-    let known_tokens: Vec<String> = tokens_of(said)
-        .into_iter()
-        .chain(shown.iter().map(|shown| unquoted(shown)))
-        .collect();
     let folded = fold(text);
+    // A note's paths are judged as the note writes them, never as pieces split at a
+    // comma, so a separator only the note supplies is never logged.
     let note_paths = noted
         .iter()
-        .flat_map(|note| tokens_of(note))
-        .filter(|token| token.contains(|c: char| c.is_ascii_punctuation()))
-        .any(|token| !known_tokens.contains(&token) && folded.contains(&token));
+        .flat_map(|note| operands(note))
+        .filter(|name| name.chars().count() >= 2)
+        .filter(|name| name.contains(|c: char| c.is_ascii_punctuation() && c != '\''))
+        .any(|name| {
+            folded.contains(&name)
+                && !names_whole(said, &name)
+                && !shown.iter().any(|shown| name_form(shown) == name)
+        });
     let in_a_note = !whole.is_empty()
-        && noted.iter().any(|note| fold(note).contains(&whole))
-        && words_of(bare)
-            .iter()
-            .any(|(_, word)| !known_words.contains(word));
+        && noted.iter().any(|note| {
+            names_whole(note, bare)
+                || fold(note).contains(&whole)
+                    && words_of(bare)
+                        .iter()
+                        .any(|(_, word)| !known_words.contains(word))
+        });
     if note_paths || in_a_note {
         return NOTE_TEXT.to_string();
     }
@@ -3078,15 +3131,18 @@ mod tests {
     #[test]
     fn a_comma_splits_names_only_outside_double_quotes() {
         for quoted in [
-            r#""C:\Cases\Smith,Jane""#,
-            "\u{201c}C:\\Cases\\Smith,Jane\u{201d}",
+            r#"Review "C:\Cases\Smith,Jane""#,
+            "Review \u{201c}C:\\Cases\\Smith,Jane\u{201d}",
         ] {
-            assert_eq!(path_tokens(quoted), [r"c:\cases\smith,jane"], "{quoted}");
+            assert!(names_whole(quoted, r"C:\Cases\Smith,Jane"), "{quoted}");
+            assert!(!names_whole(quoted, r"C:\Cases\Smith"), "{quoted}");
         }
-        assert_eq!(
-            path_tokens(r"C:\Cases\Smith,C:\Reports"),
-            [r"c:\cases\smith", r"c:\reports"]
-        );
+        for name in [r"C:\Cases\Smith", r"C:\Reports"] {
+            assert!(
+                names_whole(r"Compare C:\Cases\Smith,C:\Reports", name),
+                "{name}"
+            );
+        }
     }
 
     #[test]

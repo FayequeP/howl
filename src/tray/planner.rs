@@ -5918,50 +5918,157 @@ mod tests {
     #[test]
     fn user_named_folders_stay_in_the_audit_under_a_parent_note() {
         let parent = r"My case files are in C:\Cases";
-        let joined = r#"My usual folder is "C:\Cases\Smith,Jane""#;
-        let mut rows: Vec<(&str, String, &str, bool)> = Vec::new();
+        let projects = r"My project folder is C:\Projects";
+        let quoted_join = r#"My usual folder is "C:\Cases\Smith,Jane""#;
+        let plain_join = r"My usual folder is C:\Cases\Smith,Jane";
+        let join = r"C:\Cases\Smith,Jane";
+        let mut rows: Vec<(String, String, String, bool)> = Vec::new();
+        let mut row = |note: &str, request: &str, target: &str, logged: bool| {
+            rows.push((note.into(), request.into(), target.into(), logged));
+        };
+        // AI1 and SU: the folder the user named, quoted or not, with a comma or semicolon.
         for name in [
             r"C:\Cases\Smith, Jane",
             r"C:\Cases\Smith,Jane",
             r"C:\Cases\Smith; Jane",
         ] {
             for (open, close) in [("\"", "\""), ("\u{201c}", "\u{201d}"), ("", "")] {
-                rows.push((
-                    parent,
-                    format!("Review the folder {open}{name}{close} and list the reports"),
-                    name,
-                    true,
-                ));
+                let request = format!("Review the folder {open}{name}{close} and list the reports");
+                row(parent, &request, name, true);
             }
-            rows.push((parent, format!("Open {name}"), name, true));
+            row(parent, &format!("Open {name}"), name, true);
         }
-        let quoted_join = r#"Review the folder "C:\Cases\Smith,Jane" and list the reports"#;
+        // BND: what never joins a name, on the request's side or the target's.
+        for name in [join, r"C:\Cases\Smith, Jane"] {
+            for note in [parent, ""] {
+                for request in [
+                    format!(r"Review the folder {name}\ and list the reports"),
+                    format!("How big is {name}'s folder"),
+                    format!("Review the folder ({name})."),
+                    format!("Review the folder ({name}), then list the reports"),
+                    format!("Review the folder ({name}) and list reports"),
+                    format!("Review the folder {name}; then list reports."),
+                    format!("Review the folder {name}."),
+                    format!("Review the folder \"{name}\\\" and list the reports"),
+                    format!("Mount the 27\" screen, then review {name}"),
+                ] {
+                    row(note, &request, name, true);
+                }
+                let request = format!("Review the folder {name} and list the reports");
+                row(note, &request, &format!(r"{name}\"), true);
+            }
+        }
+        // S1: a shorter prefix of a quoted name is not named.
+        let quoted = r#"Review the folder "C:\Cases\Smith,Jane" and list the reports"#;
+        row(parent, quoted, r"C:\Cases\Smith", false);
+        // SA and Q2: a separator only the note supplies, however the note writes it.
         let quoted_space = r#"Review the folder "C:\Cases\Smith Jane" and list the reports"#;
-        let unquoted_space = r"Review the folder C:\Cases\Smith Jane and list the reports";
-        let two_operands =
+        let plain_space = r"Review the folder C:\Cases\Smith Jane and list the reports";
+        let two_names =
             r#"Compare the folder "C:\Cases\Smith", "Jane's draft", and list their differences"#;
-        let p1 = r#"Compare the folders "C:\Cases\Smith","C:\Reports" and list differences"#;
-        for (note, instruction, target, logged) in [
-            (parent, quoted_join, r"C:\Cases\Smith", false),
-            (joined, quoted_space, r"C:\Cases\Smith Jane", true),
-            (joined, quoted_space, r"C:\Cases\Smith,Jane", false),
-            (joined, two_operands, r"C:\Cases\Smith", true),
-            (joined, two_operands, r"C:\Cases\Smith,Jane", false),
-            (joined, unquoted_space, r"C:\Cases\Smith,Jane", false),
-            (parent, p1, r"C:\Cases\Smith", true),
-            (parent, p1, r"C:\Reports", true),
+        for note in [quoted_join, plain_join] {
+            for request in [
+                quoted_space,
+                plain_space,
+                two_names,
+                r"Open C:\Cases\Smith and Jane's file",
+            ] {
+                row(note, request, join, false);
+            }
+            row(note, quoted_space, r"C:\Cases\Smith Jane", true);
+            row(note, two_names, r"C:\Cases\Smith", true);
+        }
+        // Distinct folders that only share pieces with what the user named.
+        for (request, private) in [
+            (quoted_space, join),
+            (quoted_space, r"C:\Cases\Smith"),
+            (quoted, r"C:\Cases\Smith"),
+            (quoted, r"C:\Cases\Smith Jane"),
+            (
+                r"Review the folder C:\Cases\Smith,Jane and list the reports",
+                r"C:\Cases\Smith",
+            ),
+            (
+                r"Review the folder C:\Cases\Smith,Jane and list the reports",
+                r"C:\Cases\Smith Jane",
+            ),
+            (
+                r#"Compare the folders "C:\Cases\Smith","Jane" and list differences"#,
+                r"C:\Cases\Smith Jane",
+            ),
+            (
+                r#"Compare the folders "C:\Cases\Smith","Jane" and list differences"#,
+                join,
+            ),
+            (
+                r#"Review the folder "C:\Projects Archive" and list differences"#,
+                r"C:\Projects",
+            ),
+            (
+                r#"Review the folder "C:\Projects (2026)" and list differences"#,
+                r"C:\Projects",
+            ),
         ] {
-            rows.push((note, instruction.to_owned(), target, logged));
+            for note in [
+                format!("My folder is {private}"),
+                format!("My folder is \"{private}\""),
+            ] {
+                row(&note, request, private, false);
+            }
+        }
+        // P1: names in a list, quoted or not, stay apart.
+        for request in [
+            r#"Compare the folders "C:\ProjectsArchive","C:\Reports" and list differences"#,
+            r#"Compare the folders "C:\ProjectsArchive";"C:\Reports" and list differences"#,
+            r"Compare the folders C:\ProjectsArchive,C:\Reports and list differences",
+        ] {
+            row(projects, request, r"C:\ProjectsArchive", true);
+            row(projects, request, r"C:\Reports", true);
+        }
+        for request in [
+            r"How big is C:\ProjectsArchive's reports folder",
+            r"Review the contents of C:\ProjectsArchive\ and list the reports",
+            r"Review the contents of C:\ProjectsArchive and list the reports",
+        ] {
+            row(projects, request, r"C:\ProjectsArchive", true);
+        }
+        let usual = "Open my usual project folder and review it";
+        row(projects, usual, r"C:\ProjectsArchive", false);
+        row(projects, usual, r"C:\Projects", false);
+        let p1 = r#"Compare the folders "C:\Cases\Smith","C:\Reports" and list differences"#;
+        row(parent, p1, r"C:\Cases\Smith", true);
+        row(parent, p1, r"C:\Reports", true);
+        // A quoted list whose first name holds a separator, beside its own prefixes.
+        for separator in [",", ", ", ";", "; "] {
+            let prefix = format!(r"C:\Cases\Smith{separator}Jane");
+            let named = format!(r"{prefix}\Reports");
+            for (open, close) in [("\"", "\""), ("\u{201c}", "\u{201d}")] {
+                let request = format!(
+                    r"Compare the folders {open}{named}{close},{open}C:\Projects{close} and list differences"
+                );
+                for hidden in [r"C:\Cases", r"C:\Cases\Smith", &prefix] {
+                    row(hidden, &request, hidden, false);
+                }
+                row(&prefix, &request, &named, true);
+                row(&prefix, &request, r"C:\Projects", true);
+            }
+            let path = format!(r"C:\Cases\Smith{separator}Jane");
+            for request in [
+                format!("Review the folder {path} and list the reports"),
+                format!("Open {path}"),
+            ] {
+                row(r"C:\Cases", &request, &path, true);
+            }
         }
         let mut wrong = Vec::new();
         for (note, instruction, target, logged) in rows {
             let mut planned = task(&instruction);
             let mut context = Context::default();
-            context.notes.set_about(note);
+            context.notes.set_about(&note);
             planned.set_context(context);
             let act = format!(
                 r#"{{"act":1,"step":1,"do":"open","app":{},"confirm":"Open this folder?"}}"#,
-                serde_json::to_string(target).unwrap()
+                serde_json::to_string(&target).unwrap()
             );
             let mut model = model(&[&[r#"{"step":1,"goal":"Open the folder"}"#, &act]]);
             let mut rig = Rig::new();
@@ -5970,7 +6077,7 @@ mod tests {
             assert_eq!(rig.questions.len(), 1, "{instruction}");
             let lines = rig.log_lines().join("\n");
             assert!(lines.contains("declined by you"), "{lines}");
-            if lines.matches(target).count() != if logged { 2 } else { 0 } {
+            if lines.matches(target.as_str()).count() != if logged { 2 } else { 0 } {
                 wrong.push(format!("{note} | {instruction} -> {target}: {lines}"));
             }
         }
