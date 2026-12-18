@@ -66,6 +66,17 @@ impl OpenMic {
         self.waiting.pop_front()
     }
 
+    /// The microphone failed on its own. With a command running the failure is that
+    /// command's business; otherwise the microphone closes and this is what the tray
+    /// says about it.
+    pub fn failed(&mut self, command_active: bool) -> Option<&'static str> {
+        if command_active || !self.open {
+            return None;
+        }
+        self.stopped();
+        Some("The microphone stopped. Hands-free is off.")
+    }
+
     /// Whether Esc twice is watched: while a command can be stopped, or while the
     /// microphone is open on its own.
     pub fn watches_stop(&self, stop_applies: bool) -> bool {
@@ -157,6 +168,20 @@ mod tests {
         assert!(mic.watches_stop(true));
         mic.stopped();
         assert!(!mic.is_open());
+    }
+
+    #[test]
+    fn a_failed_microphone_closes_the_mic_and_says_so() {
+        let mut mic = OpenMic::new(true);
+        mic.toggle();
+        assert_eq!(
+            mic.failed(false),
+            Some("The microphone stopped. Hands-free is off.")
+        );
+        assert!(!mic.is_open(), "the failed mic is closed");
+        mic.toggle();
+        assert_eq!(mic.failed(true), None, "a running command owns the failure");
+        assert!(mic.is_open(), "and the mic stays open for it");
     }
 
     #[test]

@@ -1469,12 +1469,11 @@ impl App {
     fn mic_failed(&mut self) {
         // A stop watch that could not start is not the user's business; the command
         // runs on without a spoken stop.
-        if self.voice_status.is_active() || !self.mic.is_open() {
-            return;
+        if let Some(notice) = self.mic.failed(self.voice_status.is_active()) {
+            // The microphone failed on its own: say so in the tray and take no focus.
+            self.mic_changed();
+            self.tray_notice(notice);
         }
-        // The microphone failed on its own: say so in the tray and take no focus.
-        self.close_mic();
-        self.tray_notice("The microphone stopped. Hands-free is off.");
     }
 
     /// A tray notice from the icon: no window, no focus, and it goes away by itself.
@@ -2801,14 +2800,6 @@ fn pending_for(
 mod tests {
     use super::*;
 
-    /// The tray is one window class per process, so the tests that start it run one
-    /// at a time.
-    static TRAY_TEST: Mutex<()> = Mutex::new(());
-
-    fn tray_test() -> std::sync::MutexGuard<'static, ()> {
-        TRAY_TEST.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     #[test]
     fn a_tap_that_becomes_the_typed_box_keeps_the_planners_question_for_the_typed_answer() {
         let notepad = TargetWindow {
@@ -2954,7 +2945,6 @@ mod tests {
     #[test]
     #[ignore = "requires an interactive Windows desktop"]
     fn leaving_the_try_it_step_by_esc_or_a_setup_step_ends_the_demo() {
-        let _tray = tray_test();
         let mut app = unsafe {
             App::new(LaunchOptions {
                 open_setup: true,
@@ -3130,37 +3120,6 @@ mod tests {
         assert_eq!(listening_mode(true, false, true), ListenMode::Stop);
     }
 
-    /// A microphone that fails after the mic was opened says so in the tray, closes the
-    /// mic, and opens nothing: no typed box, no focus taken from the app in front.
-    #[test]
-    #[ignore = "requires an interactive Windows desktop"]
-    fn a_late_mic_failure_closes_the_mic_and_opens_no_box() {
-        let _tray = tray_test();
-        let mut app = unsafe {
-            App::new(LaunchOptions {
-                open_setup: false,
-                setup_step: None,
-            })
-        }
-        .expect("start the tray");
-        app.mic.set_enabled(true);
-        app.mic.toggle();
-        assert!(app.mic.is_open());
-        let showing = unsafe { IsWindowVisible(app.command).as_bool() };
-        app.mic_failed();
-        assert!(!app.mic.is_open(), "the failed mic is closed");
-        assert!(app.mic.enabled(), "the setting stays on");
-        assert_eq!(
-            unsafe { IsWindowVisible(app.command).as_bool() },
-            showing,
-            "no box is opened or closed"
-        );
-        assert_eq!(
-            app.mic.tooltip(app.hotkey),
-            "Howl · Ctrl+Alt+Space: tap to type, hold to talk"
-        );
-    }
-
     /// Two Esc taps, as the low-level keyboard hook sees them.
     unsafe fn double_escape() {
         let key = |time: u32| KBDLLHOOKSTRUCT {
@@ -3186,60 +3145,59 @@ mod tests {
         }
     }
 
-    /// A spoken stop and Esc twice cancel the same way and show the same "Stopped": the
-    /// listener posts STOP_EVENT for a stop phrase, and the Esc-twice hook posts that
-    /// same message. Both routes are driven here and must leave the tray alike.
+    /// A spoken stop and Esc twice cancel the same way: the listener posts STOP_EVENT
+    /// for a stop phrase, and this drives the real Esc-twice hook and finds that same
+    /// message. The tray answers STOP_EVENT in one place, whatever posted it.
     #[test]
-    #[ignore = "requires an interactive Windows desktop"]
     fn a_spoken_stop_matches_esc_twice() {
-        let _tray = tray_test();
-        let mut app = unsafe {
-            App::new(LaunchOptions {
-                open_setup: false,
-                setup_step: None,
-            })
-        }
-        .expect("start the tray");
-        app.mic.set_enabled(true);
-        app.mic.toggle();
-        assert!(app.mic.is_open());
-        let mut outcomes = Vec::new();
-        for spoken in [true, false] {
-            app.voice_status = Status::Listening;
-            app.render_voice_status();
-            unsafe {
-                if spoken {
-                    // What the listener does when it hears a stop phrase.
-                    let _ = PostMessageW(Some(app.command), STOP_EVENT, WPARAM(0), LPARAM(0));
-                } else {
-                    double_escape();
-                }
-            }
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while app.voice_status.is_active() {
-                assert!(
-                    Instant::now() < deadline,
-                    "the stop landed, spoken: {spoken}"
-                );
-                unsafe {
-                    let mut msg = MSG::default();
-                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                        let _ = TranslateMessage(&msg);
-                        DispatchMessageW(&msg);
-                    }
-                }
-                app.show_safety_changes();
-                thread::sleep(Duration::from_millis(10));
-            }
-            let text = unsafe { window_text(app.result) };
-            assert_eq!(text, "Stopped. Nothing was run.", "spoken: {spoken}");
+        unsafe {
+            let instance = GetModuleHandleW(None).expect("the test module");
+            let class = w!("Howl stop test");
+            let registered = WNDCLASSW {
+                lpfnWndProc: Some(plain_window),
+                hInstance: HINSTANCE(instance.0),
+                lpszClassName: class,
+                ..Default::default()
+            };
+            RegisterClassW(&registered);
+            let window = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                class,
+                w!("Howl stop test"),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(HINSTANCE(instance.0)),
+                None,
+            )
+            .expect("a test window");
+
+            *STOP_TAP.lock().unwrap_or_else(PoisonError::into_inner) = DoubleTap::new();
+            STOP_WINDOW.store(window.0 as isize, Ordering::Relaxed);
+            double_escape();
+            STOP_WINDOW.store(0, Ordering::Relaxed);
+
+            let mut msg = MSG::default();
+            let posted =
+                PeekMessageW(&mut msg, Some(window), STOP_EVENT, STOP_EVENT, PM_REMOVE).as_bool();
+            assert!(posted, "Esc twice posted the stop message");
+            assert_eq!(msg.message, STOP_EVENT);
+
+            // The listener posts the very same message for a spoken stop.
+            let _ = PostMessageW(Some(window), STOP_EVENT, WPARAM(0), LPARAM(0));
+            let mut msg = MSG::default();
             assert!(
-                !app.mic.is_open(),
-                "the stop closed the mic, spoken: {spoken}"
+                PeekMessageW(&mut msg, Some(window), STOP_EVENT, STOP_EVENT, PM_REMOVE).as_bool()
             );
-            outcomes.push((text, app.mic.is_open()));
+            assert_eq!(msg.message, STOP_EVENT);
+
+            let _ = DestroyWindow(window);
+            let _ = UnregisterClassW(class, Some(HINSTANCE(instance.0)));
         }
-        assert_eq!(outcomes[0], outcomes[1]);
     }
 
     #[test]
