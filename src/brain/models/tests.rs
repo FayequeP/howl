@@ -138,7 +138,7 @@ fn collect(model: &mut PlannerModel) -> (String, Option<ModelFailure>) {
     let failure = model.last_failure();
     assert_eq!(
         error.map(|ModelError(text)| text),
-        failure.map(|f| ModelError::from(f).0)
+        failure.map(|f| model_error(f, server_on_this_pc(&model.backend)).0)
     );
     (text, failure)
 }
@@ -591,6 +591,41 @@ fn local_server_gets_no_key_and_reports_its_own_failures() {
     .unwrap()
     .unwrap();
     assert_eq!(collect(&mut gone).1, Some(ModelFailure::Unreachable));
+}
+
+#[test]
+fn an_unreachable_model_server_on_this_pc_is_named_with_its_address_and_the_way_out() {
+    let url = closed_port_url();
+    let mut gone = open(
+        &ModelSettings::Local {
+            url: url.clone(),
+            model: "tiny".into(),
+        },
+        CredentialStore::default(),
+    )
+    .unwrap()
+    .unwrap();
+    let error = gone.reply(&prompt()).find_map(Result::err).unwrap();
+    assert_eq!(gone.last_failure(), Some(ModelFailure::Unreachable));
+    assert_eq!(
+        error.0,
+        format!(
+            "Howl can't reach the model server at {url}. Start it, or turn off \"A model server on this PC\" in Models to use the built-in model"
+        )
+    );
+    let shown = Stuck::Model(error.0).to_string();
+    assert!(
+        shown.ends_with("built-in model.") && !shown.ends_with(".."),
+        "{shown}"
+    );
+
+    let (mut keyed_local, _) = keyed(&closed_port_url());
+    let error = keyed_local.reply(&prompt()).find_map(Result::err).unwrap();
+    assert_eq!(
+        error,
+        ModelFailure::Unreachable.into(),
+        "only that switch is named"
+    );
 }
 
 fn anthropic(server: &FakeServer) -> PlannerModel {

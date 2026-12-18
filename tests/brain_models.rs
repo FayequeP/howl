@@ -177,7 +177,7 @@ fn a_stopped_local_server_is_reported_in_plain_words() {
     let url = format!("http://{}", listener.local_addr().unwrap());
     drop(listener);
     let settings = ModelSettings::Local {
-        url,
+        url: url.clone(),
         model: "tiny".into(),
     };
     let mut model = models::open(&settings, CredentialStore::default())
@@ -186,9 +186,9 @@ fn a_stopped_local_server_is_reported_in_plain_words() {
     let items: Vec<_> = model.reply(&prompt()).collect();
     assert_eq!(
         items,
-        vec![Err(ModelError(
-            "The model server on this PC is not answering. Check that it is running at the address in model settings".into()
-        ))]
+        vec![Err(ModelError(format!(
+            "Howl can't reach the model server at {url}. Start it, or turn off \"A model server on this PC\" in Models to use the built-in model"
+        )))]
     );
     assert_eq!(model.last_failure(), Some(ModelFailure::Unreachable));
 }
