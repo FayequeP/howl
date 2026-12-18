@@ -357,7 +357,7 @@ impl Line<'_> {
             },
             "type" => Op::Type {
                 control: control(self)?,
-                text: not_a_key(self.text("text", MAX_TEXT)?)?,
+                text: self.text("text", MAX_TEXT)?,
             },
             "select" => Op::Select {
                 control: control(self)?,
@@ -410,18 +410,6 @@ impl Line<'_> {
             name,
         })
     }
-}
-
-/// Text to type, refusing a key or chord such as "ctrl+a" or "enter": typed, it would
-/// replace the field's contents with the key's name. A single letter or digit is text.
-fn not_a_key(text: String) -> Result<String, String> {
-    let keys = text.trim().to_lowercase();
-    if keys.chars().count() > 1 && valid_keys(&keys) {
-        return Err(format!(
-            "{text:?} is a key, not text to type; use press for keys"
-        ));
-    }
-    Ok(text)
 }
 
 #[cfg(test)]
@@ -550,36 +538,6 @@ mod tests {
             ),
         ] {
             assert_eq!(problem(line), expected, "{line}");
-        }
-    }
-
-    #[test]
-    fn typing_a_key_or_chord_is_refused_with_a_pointer_to_press() {
-        for text in [
-            "ctrl+a",
-            "Ctrl+Shift+S",
-            "enter",
-            "tab",
-            "delete",
-            "f5",
-            " esc ",
-        ] {
-            let line = format!(r#"{{"act":2,"step":1,"do":"type","control":3,"text":"{text}"}}"#);
-            assert_eq!(
-                problem(&line),
-                format!("{text:?} is a key, not text to type; use press for keys"),
-                "{line}"
-            );
-        }
-        for text in [
-            "a",
-            "5",
-            "Delete the old draft",
-            "Tab B",
-            "ctrl+a is select all",
-        ] {
-            let line = format!(r#"{{"act":2,"step":1,"do":"type","control":3,"text":"{text}"}}"#);
-            assert!(parse_line(&line).is_ok(), "{line}");
         }
     }
 

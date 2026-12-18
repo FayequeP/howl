@@ -118,23 +118,26 @@ Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
   model replaces or cancels it. A reply that is cut off or rejected leaves
   the step it was writing open for the next reply.
 - **Named controls.** An action with `name` is aimed when it plays, on the
-  screen read just before it, with the command grammar's name matching: the
-  name must equal one control's name, ignoring case, spacing, an access-key
-  `&` and a trailing `...` or `:`, among the controls the action works on
-  (a button or other control for `click`, a text field or document for
-  `type`, a checkbox for `toggle`). When no control or more than one has
-  that name the action fails without playing (`no control named "<name>" is
-  on screen`, `<n> controls are named "<name>"; use the id of the one you
-  mean`), so its step holds like any failed step. Safety, proof and holds
-  then apply to the control found, as for any action.
+  screen read just before it: the name must equal a control's whole name,
+  ignoring case, spacing, an access-key `&` and trailing `.`, `!`, `?`, `…`
+  or `:`, among the controls the action works on (a text field or document
+  for `type`, a checkbox for `toggle`, any other control for `click`). Words
+  such as "tab" or "button" are part of the name. When no control or more
+  than one has that name the action fails without playing (`no control named
+  "<name>" is on screen`, `<n> controls are named "<name>"; use the id of the
+  one you mean`), so its step holds like any failed step. Safety, proof and
+  holds then apply to the control found, as for any action.
 - **Guesses.** An action written after an action of the same reply that can
   change the screen (anything but `type`) is planned for a screen the model
-  has not seen. Before the next turn, Howl cancels each step behind a held
-  step whose every action is such a guess, since the screen it was planned
-  for did not come. Other steps behind a held step stay held.
+  has not seen. When a step holds, Howl drops every such action still queued
+  behind it, since the screen it was planned for did not come: at the end of
+  each reply, before a `done` is judged, and before a line that replaces or
+  cancels the held step lets the plan move again. A step left with no actions
+  is cancelled; its other actions stay held.
 - **Done.** `done` is accepted only when every step is done or cancelled and
-  nothing is queued. Otherwise Howl refuses it and tells the model which
-  steps are open.
+  nothing is queued, and, once Howl has dropped a guess, only when some
+  action of the task was confirmed. Otherwise Howl refuses it and tells the
+  model which steps are open, or that nothing was confirmed.
 - **Ask.** `ask` pauses the task and shows the question. Queued steps stay
   queued, and the user's answer arrives as a new instruction.
 - **Corrections.** When the user speaks while the task runs ("actually, use
@@ -219,7 +222,7 @@ Problems, in the words Howl uses (`<...>` is filled in):
 | `"<do>" needs "<field>"` | e.g. `type` without `text` |
 | `"<do>" does not take "<field>"` | e.g. `click` with `text` |
 | `"<keys>" is not a key or chord like "enter" or "ctrl+s"` | Bad `keys` |
-| `"<text>" is a key, not text to type; use press for keys` | `type` whose whole text is a key name or chord, such as `ctrl+a` or `enter` (a single letter or digit is text) |
+| `"<text>" is a key, not text to type; use press for keys` | `type` whose whole text reads as a key or chord, such as `ctrl+a`, `Ctrl - A`, `control a`, `^a`, `{ENTER}`, `Escape` or `Page Up`, unless the user's instruction holds that text (one character is text) |
 | `nothing may follow "<ask or done>"` | A line after `ask` or `done` |
 | `step <n> is not in the plan; write its step line first` | act for an undeclared step |
 | `step <n> is not in the plan` | cancel for an undeclared step |

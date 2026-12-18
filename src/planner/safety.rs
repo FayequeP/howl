@@ -580,6 +580,16 @@ fn given(text: &str, instructions: &[String]) -> bool {
     })
 }
 
+/// Whether `text` appears word for word in one of the user's `instructions`, ignoring
+/// case and spacing.
+pub fn written(text: &str, instructions: &[String]) -> bool {
+    let text = loose(text);
+    !text.is_empty()
+        && instructions
+            .iter()
+            .any(|line| whole_run(&loose(line), &text))
+}
+
 const QUOTES: &str = "\"'`()[]{}“”‘’«»";
 const SENTENCE: &str = ".,;:!?";
 

@@ -1,5 +1,5 @@
 use super::{
-    action::{ActId, ControlId, Op, StepId},
+    action::{ActId, Action, ControlId, Op, StepId},
     boundary::{
         Approval, Approver, Boundaries, Clock, Evidence, Execution, Executor, Inbox, ModelError,
         Observer, Snapshot,
@@ -11,8 +11,8 @@ use super::{
     safety::{self, ApprovalRequest, Impact},
 };
 use crate::{
+    actions::desktop::{Chord, ChordError},
     commands,
-    uia::contract::{Element, ElementRef, Role, Snapshot as Screen, TreeQuality},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -377,6 +377,25 @@ impl Task {
                             if new_step && self.new_steps >= self.limits.max_steps {
                                 return Outcome::Stuck(Stuck::StepLimit(self.limits.max_steps));
                             }
+                            if let Record::Act(Action {
+                                op: Op::Type { text, .. },
+                                ..
+                            }) = &record
+                                && reads_as_keys(text)
+                                && !safety::written(text, self.user_instructions())
+                            {
+                                error = Some(LineError {
+                                    line: parsed.line,
+                                    problem: format!(
+                                        "{text:?} is a key, not text to type; use press for keys"
+                                    ),
+                                });
+                                break 'reading;
+                            }
+                            if matches!(record, Record::Step { id, .. } | Record::Cancel(id) if self.queue.holds(id))
+                            {
+                                self.queue.cancel_guesses(&self.guesses);
+                            }
                             if let Err(problem) = self.queue.apply(&record, &table) {
                                 error = Some(LineError {
                                     line: parsed.line,
@@ -460,6 +479,7 @@ impl Task {
                 Err(Interrupt::Correction) => continue,
             }
             self.queue.seal_all();
+            self.queue.cancel_guesses(&self.guesses);
             if let Some(End::Done(summary)) = end {
                 match self.queue.done_refusal() {
                     None => return Outcome::Done(summary),
@@ -609,45 +629,78 @@ impl Task {
     }
 }
 
-/// The one control on `table` that `name` names for `op`, found as the command grammar
-/// finds a control the user names: among the roles its click, toggle or typing works
-/// on, by exact name, ignoring case, spacing, access keys and a trailing ellipsis.
+/// The one control on `table` named `name` among the controls `op` works on: a text
+/// field or document for typing, a checkbox for a toggle, any other control for a
+/// click. The name must match exactly, ignoring case, spacing, an access-key `&` and
+/// trailing punctuation; no or several matches is an error.
 fn named(op: &Op, name: &str, table: &Snapshot) -> Result<ControlId, String> {
-    let roles: &[Role] = match op {
-        Op::Type { .. } => &[Role::Edit, Role::Document],
-        Op::Toggle { .. } => &[Role::Checkbox],
-        _ => &[Role::Button, Role::Other],
+    let works_on = |role: &str| match op {
+        Op::Type { .. } => matches!(role, "edit" | "document"),
+        Op::Toggle { .. } => role == "checkbox",
+        _ => !matches!(role, "edit" | "document" | "checkbox"),
     };
-    let screen = Screen {
-        version: table.version,
-        quality: TreeQuality::Usable,
-        elements: table
-            .controls
-            .iter()
-            .map(|row| Element {
-                reference: ElementRef {
-                    snapshot: table.version,
-                    id: row.id.into(),
-                },
-                role: match row.role.as_str() {
-                    "button" => Role::Button,
-                    "edit" => Role::Edit,
-                    "checkbox" => Role::Checkbox,
-                    "document" => Role::Document,
-                    _ => Role::Other,
-                },
-                name: row.name.clone(),
-            })
-            .collect(),
-    };
-    match commands::find_named(&screen, name, roles) {
-        Ok(element) => Ok(element.reference.id as ControlId),
-        Err(found) if found.is_empty() => Err(format!("no control named {name:?} is on screen")),
-        Err(found) => Err(format!(
+    let found: Vec<ControlId> = table
+        .controls
+        .iter()
+        .filter(|row| works_on(&row.role) && commands::same_name(&row.name, name))
+        .map(|row| row.id)
+        .collect();
+    match found.as_slice() {
+        [control] => Ok(*control),
+        [] => Err(format!("no control named {name:?} is on screen")),
+        found => Err(format!(
             "{} controls are named {name:?}; use the id of the one you mean",
             found.len()
         )),
     }
+}
+
+/// Whether typing `text` would send a key's name where the model meant the key: the
+/// whole text reads as a key or chord in a common spelling, such as `Ctrl+A`,
+/// `Ctrl - A`, `control a`, `^a`, `{ENTER}`, `Escape` or `Page Up`. One character is text.
+fn reads_as_keys(text: &str) -> bool {
+    let mut rest = text.trim();
+    if rest.chars().count() < 2 {
+        return false;
+    }
+    let mut spelled = String::new();
+    while let Some(modifier) = match rest.chars().next() {
+        Some('^') => Some("ctrl+"),
+        Some('%') => Some("alt+"),
+        Some('+') if rest.len() > 1 => Some("shift+"),
+        _ => None,
+    } {
+        spelled.push_str(modifier);
+        rest = &rest[1..];
+    }
+    let rest = rest
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+        .unwrap_or(rest);
+    spelled.push_str(rest);
+    let words: Vec<&str> = spelled.split_whitespace().collect();
+    [dashed(&spelled), dashed(&words.concat()), words.join("+")]
+        .iter()
+        .any(|keys| matches!(keys.parse::<Chord>(), Ok(_) | Err(ChordError::SystemWide)))
+}
+
+/// `text` with each `-` between two letters or digits read as the `+` of a chord.
+fn dashed(text: &str) -> String {
+    let characters: Vec<char> = text.chars().collect();
+    let joins = |at: Option<usize>| {
+        at.and_then(|at| characters.get(at))
+            .is_some_and(|c| c.is_alphanumeric())
+    };
+    characters
+        .iter()
+        .enumerate()
+        .map(
+            |(at, &c)| match c == '-' && joins(at.checked_sub(1)) && joins(Some(at + 1)) {
+                true => '+',
+                false => c,
+            },
+        )
+        .collect()
 }
 
 fn unusable_target(controls: &[u32], snapshot: &Snapshot) -> Option<String> {

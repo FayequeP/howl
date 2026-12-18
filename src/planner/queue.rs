@@ -80,6 +80,8 @@ pub struct StepQueue {
     /// it, so it does not count as complete and holds the steps behind it
     /// until the reply moves past it.
     open: Option<StepId>,
+    /// Whether `cancel_guesses` dropped any action.
+    guessed_away: bool,
 }
 
 impl StepQueue {
@@ -292,31 +294,43 @@ impl StepQueue {
         }
     }
 
-    /// Cancel the steps behind a step that holds the plan whose every action is one of
+    /// Drop the queued actions behind a step that holds the plan that are among
     /// `guesses`, the actions planned for a screen an earlier action would open: that
-    /// screen did not come. Other steps stay held.
+    /// screen did not come. A step left with no actions is cancelled; other steps stay
+    /// held.
     pub fn cancel_guesses(&mut self, guesses: &HashSet<ActId>) {
         let Some(held) = self.steps.iter().position(|step| step.state.holds()) else {
             return;
         };
-        let guesses: Vec<StepId> = self.steps[held + 1..]
-            .iter()
-            .filter(|step| {
-                step.state == StepState::Queued
-                    && !step.acts.is_empty()
-                    && step.acts.iter().all(|id| {
-                        guesses.contains(id)
-                            && self
-                                .act(*id)
-                                .is_some_and(|act| act.state == ActState::Queued)
-                    })
-            })
-            .map(|step| step.id)
-            .collect();
-        for id in guesses {
-            self.drop_queued(id);
-            self.step_mut(id).expect("step exists").state = StepState::Cancelled;
+        for index in held + 1..self.steps.len() {
+            if self.steps[index].state != StepState::Queued {
+                continue;
+            }
+            let (dropped, kept): (Vec<ActId>, Vec<ActId>) =
+                self.steps[index].acts.iter().partition(|id| {
+                    guesses.contains(id)
+                        && self
+                            .act(**id)
+                            .is_some_and(|act| act.state == ActState::Queued)
+                });
+            if dropped.is_empty() {
+                continue;
+            }
+            self.guessed_away = true;
+            for id in dropped {
+                self.act_mut(id).expect("act exists").state = ActState::Dropped;
+            }
+            let step = &mut self.steps[index];
+            step.acts = kept;
+            if step.acts.is_empty() {
+                step.state = StepState::Cancelled;
+            }
         }
+    }
+
+    /// Whether `step` holds the steps behind it.
+    pub fn holds(&self, step: StepId) -> bool {
+        self.step(step).is_some_and(|step| step.state.holds())
     }
 
     /// Aim an action that names its control at the control found by that name.
@@ -344,8 +358,8 @@ impl StepQueue {
         }
     }
 
-    /// Why `done` cannot be accepted yet, or `None` when every step is done
-    /// or cancelled.
+    /// Why `done` cannot be accepted yet, or `None` when every step is done or
+    /// cancelled and, if guesses were dropped, some action was confirmed.
     pub fn done_refusal(&self) -> Option<String> {
         let mut blocked = false;
         let mut open = Vec::new();
@@ -364,11 +378,20 @@ impl StepQueue {
             blocked |= step.state.holds() || step.acts.is_empty();
             open.push(format!("step {} {:?} {status}", step.id, step.goal));
         }
-        (!open.is_empty()).then(|| {
-            format!(
+        if !open.is_empty() {
+            return Some(format!(
                 "Not done yet: {}. Finish or cancel these steps, then say done.",
                 open.join("; ")
-            )
+            ));
+        }
+        (self.guessed_away
+            && !self
+                .acts
+                .iter()
+                .any(|act| matches!(act.state, ActState::Verified(_))))
+        .then(|| {
+            "Not done yet: no action was confirmed, and the actions planned for a screen that did not come were dropped. Act again, or ask the user."
+                .to_owned()
         })
     }
 
