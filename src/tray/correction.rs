@@ -23,6 +23,12 @@ use std::{
 /// corrections, so the text cannot go to it.
 pub const QUICK_COMMAND: &str = "Still running a quick command. Try again in a moment.";
 
+/// What a press of the talk shortcut does while a command runs and no box is open:
+/// say why a correction cannot be taken, or `None` to listen for one.
+pub fn press(takes: bool) -> Option<&'static str> {
+    (!takes).then_some(QUICK_COMMAND)
+}
+
 /// The correction line of one request, shared between the tray window and its task.
 #[derive(Clone, Default)]
 pub struct CorrectionLine(Arc<Inner>);
@@ -104,6 +110,26 @@ impl CorrectionLine {
             Ok(_) => CorrectionEnd::Silent,
             Err(problem) => CorrectionEnd::Failed(problem),
         }
+    }
+
+    /// Whether a correction waits to be read, without taking it.
+    pub fn waiting(&self) -> bool {
+        !self
+            .0
+            .queued
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    }
+
+    /// What a capture heard, unless it was cancelled for the typed box: a tap never
+    /// submits speech, so nothing goes to the task without Enter.
+    pub fn captured(
+        &self,
+        cancelled: bool,
+        heard: Result<Option<String>, String>,
+    ) -> Option<CorrectionEnd> {
+        (!cancelled).then(|| self.heard(heard))
     }
 
     /// The next correction for the task to read.
@@ -230,6 +256,37 @@ mod tests {
         );
         assert_eq!(line.next(), None);
         assert!(QUICK_COMMAND.contains("quick command"));
+    }
+
+    /// A tap that opens the typed box cancels the capture: what the microphone
+    /// decoded meanwhile is never queued as a correction without Enter.
+    #[test]
+    fn a_tap_to_type_never_submits_speech() {
+        let line = CorrectionLine::default();
+        line.begin();
+        assert_eq!(
+            line.captured(true, Ok(Some("blue".into()))),
+            None,
+            "a tap submits nothing"
+        );
+        assert_eq!(line.next(), None, "nothing was queued without Enter");
+        assert_eq!(
+            line.captured(false, Ok(Some("blue".into()))),
+            Some(CorrectionEnd::Took),
+            "a hold submits what it heard"
+        );
+        assert_eq!(line.next().as_deref(), Some("blue"));
+    }
+
+    /// During a quick command the shortcut says exactly why it cannot correct.
+    #[test]
+    fn the_shortcut_during_a_quick_command_shows_the_refusal() {
+        assert_eq!(press(true), None, "a planner task takes the correction");
+        assert_eq!(
+            press(false),
+            Some("Still running a quick command. Try again in a moment."),
+            "a quick command reads no corrections, and says so"
+        );
     }
 
     #[test]

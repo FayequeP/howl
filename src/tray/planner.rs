@@ -6,6 +6,7 @@
 
 use crate::{
     activity_log::{self, Answer, Entry, Typed},
+    correction::CorrectionLine,
     safety_controls::CONFIRM_TIMEOUT,
     shell::{self, Presenter, Preview, StepResult},
 };
@@ -49,7 +50,7 @@ use howlpc::{
     vision::{self, Area, Frame, View},
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     time::{Duration, Instant},
 };
@@ -703,6 +704,12 @@ struct State<'d, 'p> {
     /// Text is typed in front, key by key: the user turned on Drive mode, and the task
     /// is not finishing a saved task's replay, which never drives.
     drive: bool,
+    /// The line the task's corrections come on, read before an outlined action runs:
+    /// a correction given while it was outlined replaces it.
+    corrections: CorrectionLine,
+    /// The outline that just ran was given up for a correction, not stopped by the
+    /// user: the action stays queued for the model's next turn.
+    corrected: Cell<bool>,
     seeing: Seeing,
 }
 
@@ -989,11 +996,18 @@ impl State<'_, '_> {
         if self.stopped() {
             return Proceed::Stop;
         }
-        self.people.presenter.about_to_act(&Preview {
+        let shown = self.people.presenter.about_to_act(&Preview {
             text,
             bounds,
             approved,
-        })
+        });
+        // The user may have paused while it was outlined to correct it: the action
+        // then waits for the model's next turn instead of running on the old plan.
+        if shown == Proceed::Act && self.corrections.waiting() {
+            self.corrected.set(true);
+            return Proceed::Stop;
+        }
+        shown
     }
 
     /// A screenshot of the window for this turn's prompt, while the cloud model is on:
@@ -1588,11 +1602,15 @@ impl State<'_, '_> {
             progress,
             timeout,
             drive,
+            corrections,
+            corrected,
             ..
         } = self;
         let mut operator = TaskOperator {
             people,
             progress,
+            corrections,
+            corrected,
             approved,
             description,
             log_description,
@@ -1614,8 +1632,10 @@ impl State<'_, '_> {
             Step::new(move |_: &Snapshot| resolved.clone()),
         );
         // A step that waited for an approval it did not get never ran: the answer's own
-        // entry records it, or the stop's.
-        if !matches!(report.outcome, StepOutcome::NeedsConfirmation(_)) {
+        // entry records it, or the stop's. A step given up for a correction is not
+        // logged as stopped: the correction's own line records it.
+        let corrected = corrected.get();
+        if !corrected && !matches!(report.outcome, StepOutcome::NeedsConfirmation(_)) {
             // A yes the user gave through the planner, such as to a question the model
             // added to a routine step, is the step's approval too.
             report.approved |= approved_by_you;
@@ -1703,6 +1723,10 @@ impl State<'_, '_> {
 struct TaskOperator<'a, 'p> {
     people: &'a mut People<'p>,
     progress: &'a str,
+    /// The line the task's corrections come on (see [`State::show_at`]).
+    corrections: &'a CorrectionLine,
+    /// Set when this outline is given up for a correction (see [`State::corrected`]).
+    corrected: &'a Cell<bool>,
     approved: Option<Impact>,
     description: String,
     /// `description` as the activity log writes it: without the text it types or the
@@ -1759,11 +1783,17 @@ impl Operator for TaskOperator<'_, '_> {
         if (self.people.stopped)() {
             return Proceed::Stop;
         }
-        self.people.presenter.about_to_act(&Preview {
+        let shown = self.people.presenter.about_to_act(&Preview {
             text: format!("{}: {}", self.progress, shell::planned_text(planned)),
             bounds: planned.bounds,
             approved: planned.approved,
-        })
+        });
+        // As in [`State::show_at`]: a correction given while it was outlined wins.
+        if shown == Proceed::Act && self.corrections.waiting() {
+            self.corrected.set(true);
+            return Proceed::Stop;
+        }
+        shown
     }
 }
 
@@ -1784,6 +1814,10 @@ impl Executor for Bridge<'_, '_, '_> {
 
     fn aimed(&mut self) -> Option<Aim> {
         self.0.borrow_mut().aimed.take()
+    }
+
+    fn corrected(&mut self) -> bool {
+        self.0.borrow().corrected.replace(false)
     }
 }
 
@@ -1872,7 +1906,7 @@ impl Inbox for LoggedInbox<'_, '_, '_, '_> {
     fn poll(&mut self) -> Option<String> {
         let text = self.inner.poll()?;
         let state = self.state.borrow();
-        (state.people.log)(Entry::correction(&text, &state.typed));
+        (state.people.log)(Entry::correction());
         Some(text)
     }
 
@@ -2543,21 +2577,28 @@ impl Presenter for HoldMisses<'_> {
     }
 }
 
-/// Run `planned` until it is done or needs the user.
+/// Run `planned` until it is done or needs the user. While it runs, the tray hands it
+/// what the user types or says as a correction, through `corrections`.
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     planned: &mut PlanTask,
     model: &mut dyn Model,
     desk: &mut dyn Desk,
     people: People<'_>,
     inbox: &mut dyn Inbox,
+    corrections: &CorrectionLine,
     clock: &dyn Clock,
     timeout: Duration,
 ) -> Ended {
+    // While this task runs, the tray hands it what the user types or says.
+    let _taking = corrections.taking();
     let drive = people.presenter.drive() && planned.replayed.is_none();
     let state = RefCell::new(State {
         desk,
         people,
         drive,
+        corrections: corrections.clone(),
+        corrected: Cell::default(),
         ids: std::mem::take(&mut planned.ids),
         version: 0,
         last: None,
@@ -3983,10 +4024,18 @@ mod tests {
             answer: Answer,
             stop_after: usize,
         ) -> Ended {
-            self.run_inbox(task, model, answer, stop_after, &mut ())
+            self.run_inbox(
+                task,
+                model,
+                answer,
+                stop_after,
+                &mut (),
+                &CorrectionLine::default(),
+            )
         }
 
-        /// [`Rig::run_answering`], with `inbox` delivering corrections while the task runs.
+        /// [`Rig::run_answering`], with `inbox` delivering corrections while the task
+        /// runs, and `line` the same correction line the tray shares with it.
         fn run_inbox(
             &mut self,
             task: &mut PlanTask,
@@ -3994,6 +4043,7 @@ mod tests {
             answer: Answer,
             stop_after: usize,
             inbox: &mut dyn Inbox,
+            line: &CorrectionLine,
         ) -> Ended {
             let shown = Cell::new(0);
             let stop = self.stop.clone();
@@ -4037,6 +4087,7 @@ mod tests {
                     model_on: &*self.model_on,
                 },
                 inbox,
+                line,
                 &SystemClock::default(),
                 Duration::from_millis(50),
             )
@@ -4120,7 +4171,7 @@ mod tests {
     #[test]
     fn typed_text_during_a_task_becomes_a_correction() {
         let mut rig = Rig::new();
-        let mut line = CorrectionLine::default();
+        let line = CorrectionLine::default();
         line.begin();
         let mut planned = task("fill in the form and send it");
         let mut model = model(&[
@@ -4135,14 +4186,16 @@ mod tests {
                 r#"{"done":"Filled in the name; nothing was sent."}"#,
             ],
         ]);
-        // The correction comes while the task works.
-        rig.correction = Some((line.clone(), 1, "actually, use the Clear button".into()));
+        // The correction comes while the task works: after the first step played,
+        // before the second.
+        rig.correction = Some((line.clone(), 2, "actually, use the Clear button".into()));
         let ended = rig.run_inbox(
             &mut planned,
             &mut model,
             Answer::Approved,
             usize::MAX,
-            &mut line,
+            &mut line.clone(),
+            &line,
         );
 
         assert!(
@@ -4153,10 +4206,17 @@ mod tests {
             model.prompts[1].user
         );
         assert!(
-            rig.log_lines().iter().any(
-                |logged| logged.contains("Correction received: actually, use the Clear button")
-            ),
+            rig.log_lines()
+                .iter()
+                .any(|logged| logged.contains("Correction received")),
             "{:?}",
+            rig.log_lines()
+        );
+        assert!(
+            !rig.log_lines()
+                .iter()
+                .any(|logged| logged.contains("Clear button")),
+            "the correction's words are never logged: {:?}",
             rig.log_lines()
         );
         assert_eq!(
@@ -4172,7 +4232,7 @@ mod tests {
     #[test]
     fn a_correction_replaces_steps_not_yet_played_and_keeps_played_ones() {
         let mut rig = Rig::new();
-        let mut line = CorrectionLine::default();
+        let line = CorrectionLine::default();
         line.begin();
         let mut planned = task("fill in the form and send it");
         let mut model = model(&[
@@ -4190,13 +4250,14 @@ mod tests {
             ],
         ]);
         // The correction comes after act 1 played, before act 2.
-        rig.correction = Some((line.clone(), 1, "actually, use my work email".into()));
+        rig.correction = Some((line.clone(), 2, "actually, use my work email".into()));
         let ended = rig.run_inbox(
             &mut planned,
             &mut model,
             Answer::Approved,
             usize::MAX,
-            &mut line,
+            &mut line.clone(),
+            &line,
         );
 
         let actions = rig.actions();
@@ -4228,14 +4289,15 @@ mod tests {
         let mut rig = Rig::new();
         let mut planned = task("email Asha");
         let mut asking = model(&[&[r#"{"ask":"Which Asha: work or home?"}"#]]);
-        let mut line = CorrectionLine::default();
+        let line = CorrectionLine::default();
         line.begin();
         let asked = rig.run_inbox(
             &mut planned,
             &mut asking,
             Answer::Approved,
             usize::MAX,
-            &mut line,
+            &mut line.clone(),
+            &line,
         );
         assert!(asked.asked, "{}", asked.result.message);
         // The request is over while the question waits, so its line ends.
@@ -4265,7 +4327,7 @@ mod tests {
     #[test]
     fn a_correction_saying_yes_does_not_approve_a_pending_question() {
         let mut rig = Rig::new();
-        let mut line = CorrectionLine::default();
+        let line = CorrectionLine::default();
         line.begin();
         rig.correct_on_ask = Some(line.clone());
         let mut planned = task("send the message");
@@ -4278,7 +4340,8 @@ mod tests {
             &mut model,
             Answer::Declined,
             usize::MAX,
-            &mut line,
+            &mut line.clone(),
+            &line,
         );
 
         assert_eq!(rig.questions.len(), 1, "the question was still asked");
@@ -4332,6 +4395,7 @@ mod tests {
             Answer::Approved,
             usize::MAX,
             &mut inbox,
+            &CorrectionLine::default(),
         );
 
         assert_eq!(ended.result.outcome, StepOutcome::Stopped);
@@ -4340,6 +4404,306 @@ mod tests {
             "{}",
             ended.result.message
         );
+    }
+
+    /// A model that pushes a correction into the task's line just before its reply,
+    /// as a correction given while the model writes arrives.
+    struct CorrectingModel {
+        inner: ScriptedModel,
+        line: CorrectionLine,
+        text: String,
+        push_on_reply: usize,
+    }
+
+    impl Model for CorrectingModel {
+        fn sees_images(&self) -> bool {
+            self.inner.sees_images()
+        }
+
+        fn follows_grammar(&self) -> bool {
+            self.inner.follows_grammar()
+        }
+
+        fn reply<'a>(
+            &'a mut self,
+            prompt: &Prompt,
+        ) -> Box<dyn Iterator<Item = Result<String, ModelError>> + 'a> {
+            if self.push_on_reply > 0 {
+                self.push_on_reply -= 1;
+                self.line.push(&self.text);
+            }
+            self.inner.reply(prompt)
+        }
+    }
+
+    /// A correction given while an action is outlined stops that action from playing:
+    /// the model's next turn decides what happens instead.
+    #[test]
+    fn a_correction_at_an_outline_stops_that_action_from_playing() {
+        let mut rig = Rig::new();
+        let line = CorrectionLine::default();
+        let mut planned = task("fill in the form");
+        let mut typing = model(&[
+            &[
+                r#"{"step":1,"goal":"The name is filled"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":1,"text":"Asha"}"#,
+            ],
+            &[r#"{"cancel":1}"#, r#"{"done":"Left the name empty."}"#],
+        ]);
+        // "Don't type anything" comes while the type action is outlined.
+        rig.correction = Some((line.clone(), 1, "don't type anything".into()));
+        rig.run_inbox(
+            &mut planned,
+            &mut typing,
+            Answer::Approved,
+            usize::MAX,
+            &mut line.clone(),
+            &line,
+        );
+
+        assert!(
+            rig.actions().is_empty(),
+            "the outlined action did not play: {:?}",
+            rig.actions()
+        );
+        assert!(
+            typing.prompts[1].user.contains("don't type anything"),
+            "{}",
+            typing.prompts[1].user
+        );
+
+        // The same for a key press, which the window-level path outlines.
+        let mut rig = Rig::new();
+        let line = CorrectionLine::default();
+        let mut planned = task("press the keys");
+        let mut pressing = model(&[
+            &[
+                r#"{"step":1,"goal":"The keys are pressed"}"#,
+                r#"{"act":1,"step":1,"do":"press","keys":"ctrl+a"}"#,
+            ],
+            &[r#"{"cancel":1}"#, r#"{"done":"Pressed nothing."}"#],
+        ]);
+        rig.correction = Some((line.clone(), 1, "don't press anything".into()));
+        rig.run_inbox(
+            &mut planned,
+            &mut pressing,
+            Answer::Approved,
+            usize::MAX,
+            &mut line.clone(),
+            &line,
+        );
+
+        assert!(
+            rig.actions().is_empty(),
+            "the outlined key press did not run: {:?}",
+            rig.actions()
+        );
+    }
+
+    /// A correction given during the reply before an ask is kept for the turn after
+    /// the answer, never lost at the boundary and never answering the question.
+    #[test]
+    fn a_correction_before_an_ask_reaches_the_turn_after_the_answer() {
+        let mut rig = Rig::new();
+        let line = CorrectionLine::default();
+        let mut planned = task("email Asha");
+        let mut correcting = CorrectingModel {
+            inner: model(&[
+                &[r#"{"ask":"Which Asha: work or home?"}"#],
+                &[r#"{"done":"Emailed her."}"#],
+            ]),
+            line: line.clone(),
+            text: "actually, her work address".into(),
+            push_on_reply: 1,
+        };
+        let asked = rig.run_inbox(
+            &mut planned,
+            &mut correcting,
+            Answer::Approved,
+            usize::MAX,
+            &mut line.clone(),
+            &line,
+        );
+        assert!(asked.asked, "{}", asked.result.message);
+        // The user answers; the kept task runs again with the correction too.
+        planned.task.instruct("work");
+        rig.run_inbox(
+            &mut planned,
+            &mut correcting,
+            Answer::Approved,
+            usize::MAX,
+            &mut line.clone(),
+            &line,
+        );
+
+        let next = &correcting.inner.prompts[1].user;
+        assert!(next.contains("actually, her work address"), "{next}");
+        assert!(next.contains("work"), "{next}");
+        assert!(
+            rig.log_lines()
+                .iter()
+                .any(|logged| logged.contains("Correction received")),
+            "{:?}",
+            rig.log_lines()
+        );
+    }
+
+    /// A correction given during the reply before done gets the model one more turn
+    /// with it, instead of the task finishing and dropping it.
+    #[test]
+    fn a_correction_before_done_gets_one_more_turn() {
+        let mut rig = Rig::new();
+        let line = CorrectionLine::default();
+        let mut planned = task("tidy the desk");
+        let mut correcting = CorrectingModel {
+            inner: model(&[
+                &[r#"{"done":"Tidied."}"#],
+                &[r#"{"done":"Tidied, with the correction."}"#],
+            ]),
+            line: line.clone(),
+            text: "actually, use the second shelf".into(),
+            push_on_reply: 1,
+        };
+        let ended = rig.run_inbox(
+            &mut planned,
+            &mut correcting,
+            Answer::Approved,
+            usize::MAX,
+            &mut line.clone(),
+            &line,
+        );
+
+        assert_eq!(
+            correcting.inner.prompts.len(),
+            2,
+            "the model was asked again"
+        );
+        assert!(
+            correcting.inner.prompts[1]
+                .user
+                .contains("actually, use the second shelf"),
+            "{}",
+            correcting.inner.prompts[1].user
+        );
+        assert!(
+            rig.log_lines()
+                .iter()
+                .any(|logged| logged.contains("Correction received")),
+            "{:?}",
+            rig.log_lines()
+        );
+        assert!(!ended.asked);
+    }
+
+    /// The correction's log line never holds a window caption the planner has seen.
+    #[test]
+    fn the_correction_log_line_holds_no_private_caption() {
+        let caption = "Invoice 2026 - Private Bank";
+        let mut rig = Rig::new();
+        rig.desk.windows[0].title = caption.into();
+        let line = CorrectionLine::default();
+        let mut planned = task("pay the invoice");
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"The name is filled"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":1,"text":"Asha"}"#,
+            ],
+            &[r#"{"done":"Filled in the name."}"#],
+        ]);
+        rig.correction = Some((line.clone(), 1, format!("actually use {caption}")));
+        rig.run_inbox(
+            &mut planned,
+            &mut model,
+            Answer::Approved,
+            usize::MAX,
+            &mut line.clone(),
+            &line,
+        );
+
+        for logged in rig.log_lines() {
+            assert!(!logged.contains(caption), "{logged}");
+        }
+        assert!(
+            rig.log_lines()
+                .iter()
+                .any(|logged| logged.contains("Correction received")),
+            "the correction was delivered: {:?}",
+            rig.log_lines()
+        );
+    }
+
+    /// The correction's log line never holds text the task types only afterwards: the
+    /// line is written when it is delivered, so a later type cannot hide it.
+    #[test]
+    fn the_correction_log_line_holds_no_value_the_task_types_next() {
+        let typed = "rene@work.example";
+        let mut rig = Rig::new();
+        let line = CorrectionLine::default();
+        let mut planned = task("fill in the form");
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"The name is filled"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":1,"text":"Asha"}"#,
+            ],
+            &[
+                r#"{"cancel":1}"#,
+                r#"{"step":2,"goal":"The email is filled"}"#,
+                r#"{"act":2,"step":2,"do":"type","control":2,"text":"rene@work.example"}"#,
+            ],
+            &[r#"{"done":"Filled in the email."}"#],
+        ]);
+        rig.correction = Some((line.clone(), 1, format!("actually use {typed}")));
+        rig.run_inbox(
+            &mut planned,
+            &mut model,
+            Answer::Approved,
+            usize::MAX,
+            &mut line.clone(),
+            &line,
+        );
+
+        assert!(
+            rig.actions()
+                .iter()
+                .any(|action| action.contains("into Email")),
+            "the task typed it: {:?}",
+            rig.actions()
+        );
+        for logged in rig.log_lines() {
+            assert!(!logged.contains(typed), "{logged}");
+        }
+    }
+
+    /// The correction's log line never holds a value a field already held, which the
+    /// typed record does not know.
+    #[test]
+    fn the_correction_log_line_holds_no_existing_field_value() {
+        let value = "Halvorsen 48291375";
+        let mut rig = Rig::new();
+        let name = rig.desk.windows[0].controls[0].0;
+        rig.desk.windows[0].texts = vec![(name, value.into())];
+        let line = CorrectionLine::default();
+        let mut planned = task("check the account");
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"The name is filled"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":1,"text":"Asha"}"#,
+            ],
+            &[r#"{"done":"Checked."}"#],
+        ]);
+        rig.correction = Some((line.clone(), 1, format!("the account is {value}")));
+        rig.run_inbox(
+            &mut planned,
+            &mut model,
+            Answer::Approved,
+            usize::MAX,
+            &mut line.clone(),
+            &line,
+        );
+
+        for logged in rig.log_lines() {
+            assert!(!logged.contains(value), "{logged}");
+        }
     }
 
     /// A window that draws its own canvas: UI Automation finds no controls in it, and
@@ -5474,6 +5838,7 @@ mod tests {
                 model_on: &|| true,
             },
             &mut (),
+            &CorrectionLine::default(),
             &SystemClock::default(),
             Duration::from_millis(50),
         );
@@ -6930,6 +7295,7 @@ mod tests {
                 model_on: &|| true,
             },
             &mut (),
+            &CorrectionLine::default(),
             &SystemClock::default(),
             Duration::from_millis(50),
         );
@@ -7044,6 +7410,7 @@ mod tests {
                     model_on: &|| true,
                 },
                 &mut (),
+                &CorrectionLine::default(),
                 &SystemClock::default(),
                 Duration::from_millis(50),
             );
@@ -8403,6 +8770,7 @@ mod tests {
                 model_on: &|| true,
             },
             &mut (),
+            &CorrectionLine::default(),
             &SystemClock::default(),
             Duration::from_millis(50),
         );
@@ -8475,6 +8843,7 @@ mod tests {
                 model_on: &|| true,
             },
             &mut (),
+            &CorrectionLine::default(),
             &SystemClock::default(),
             Duration::from_millis(50),
         );
@@ -8546,6 +8915,7 @@ mod tests {
                 model_on: &|| true,
             },
             &mut (),
+            &CorrectionLine::default(),
             &SystemClock::default(),
             Duration::from_millis(50),
         );
@@ -9040,6 +9410,7 @@ mod tests {
                 model_on: &|| true,
             },
             &mut (),
+            &CorrectionLine::default(),
             &SystemClock::default(),
             Duration::from_millis(50),
         );
@@ -9104,6 +9475,7 @@ mod tests {
                 model_on: &|| true,
             },
             &mut (),
+            &CorrectionLine::default(),
             &SystemClock::default(),
             Duration::from_millis(50),
         );
@@ -12695,8 +13067,6 @@ mod tray {
             status: &dyn Fn(&str),
             corrections: &CorrectionLine,
         ) -> (Option<TargetWindow>, StepResult, bool) {
-            // While this task runs, the tray hands it what the user types or says.
-            let _taking = corrections.taking();
             let replayed = task.replayed.clone();
             let not_run = |message: String| {
                 let mut result = grammar.clone().unwrap_or_else(|| StepResult {
@@ -12790,6 +13160,7 @@ mod tray {
                     model_on: &model_on,
                 },
                 &mut inbox,
+                corrections,
                 &SystemClock::default(),
                 VERIFY_TIMEOUT,
             );
@@ -13169,6 +13540,7 @@ mod tray {
                     model_on: &|| true,
                 },
                 &mut (),
+                &CorrectionLine::default(),
                 &SystemClock::default(),
                 VERIFY_TIMEOUT,
             );
@@ -13253,6 +13625,7 @@ mod tray {
                     model_on: &|| true,
                 },
                 &mut (),
+                &CorrectionLine::default(),
                 &SystemClock::default(),
                 VERIFY_TIMEOUT,
             );
@@ -13508,6 +13881,7 @@ mod tray {
                     model_on: &|| true,
                 },
                 &mut (),
+                &CorrectionLine::default(),
                 &SystemClock::default(),
                 VERIFY_TIMEOUT,
             );

@@ -1,6 +1,6 @@
 use crate::{
     activity_log::{ActivityLog, Answer, Entry},
-    correction::{CorrectionEnd, CorrectionLine, QUICK_COMMAND},
+    correction::{self, CorrectionEnd, CorrectionLine, QUICK_COMMAND},
     demo_note::DemoNote,
     guide::Tour,
     instance::Instance,
@@ -8,7 +8,7 @@ use crate::{
     models_window, planner,
     push_to_talk::{DoubleTap, Event, Status},
     safety_controls::{
-        CONFIRM_TIMEOUT, PAUSED_HINT, StopCheck, TaskControls,
+        CONFIRM_TIMEOUT, PAUSED_HINT, PauseHold, StopCheck, TaskControls,
         native::{self as safety, SafetyControls},
     },
     shell::{self, ConfirmationDetail, PendingClarification},
@@ -309,6 +309,8 @@ struct App {
     corrections: CorrectionLine,
     /// The command box is open to type a correction to the running task.
     correcting: bool,
+    /// The pause the correction box took when it opened, which alone it resumes.
+    pause_hold: PauseHold,
     /// A push-to-talk capture for a correction, from the press until it is let go.
     correction_capture: Option<CorrectionCapture>,
     stop_keys: Option<StopKeys>,
@@ -617,6 +619,7 @@ impl App {
                 typed: false,
                 corrections: CorrectionLine::default(),
                 correcting: false,
+                pause_hold: PauseHold::default(),
                 correction_capture: None,
                 stop_keys: None,
                 asking: false,
@@ -824,9 +827,12 @@ impl App {
                 && !self.correcting
                 && !self.asking
                 && !self.controls.step.is_waiting()
-                && self.corrections.takes()
             {
-                self.start_correction_capture();
+                // A task takes the correction; a quick command says why it cannot.
+                match correction::press(self.corrections.takes()) {
+                    Some(refusal) => unsafe { set_text(self.result, refusal) },
+                    None => self.start_correction_capture(),
+                }
             }
             return;
         }
@@ -898,8 +904,9 @@ impl App {
         }
         self.correcting = true;
         // The task waits while the box is open: its next key press must not take the
-        // box's focus, and the box's text must not go to the task's window.
-        let _ = self.controls.pause.touched();
+        // box's focus, and the box's text must not go to the task's window. A pause
+        // the user made before the box opened is not the box's to resume.
+        self.pause_hold.took(&self.controls.pause);
         unsafe {
             set_text(self.result, note.unwrap_or(CORRECTION_PROMPT));
             set_text(self.command_edit, "");
@@ -915,10 +922,15 @@ impl App {
 
     /// Let the command go on after a correction. Giving one is a touch of the
     /// keyboard, which pauses a command that acts, but the user meant to correct it,
-    /// not to stop it. The log keeps both lines.
+    /// not to stop it. Only a pause the box took is resumed, through the same native
+    /// Continue path the bar's button uses, so the bar shows it and the next touch can
+    /// pause again. The log keeps both lines.
     fn resume_after_correction(&mut self) {
-        if self.controls.pause.resume() {
+        if self.pause_hold.mine() {
             self.controls.log.record(Entry::note("continued by you"));
+            if !safety::continue_command() {
+                self.controls.pause.resume();
+            }
         }
     }
 
@@ -950,9 +962,10 @@ impl App {
         thread::spawn(move || {
             let heard =
                 listen_until_released(&paths.dll, &paths.model, &release, &cancel, || {}, |_| {});
-            // After Stop the result already says what happened.
-            if !cancel.load(Ordering::Relaxed) {
-                let _ = tx.send(WorkerEvent::CorrectionFinished(line.heard(heard)));
+            // After Stop, or a tap for the typed box, the result already says what
+            // happened: nothing is submitted.
+            if let Some(end) = line.captured(cancel.load(Ordering::Relaxed), heard) {
+                let _ = tx.send(WorkerEvent::CorrectionFinished(end));
             }
             post_worker_event(notify_hwnd);
         });
@@ -1013,12 +1026,13 @@ impl App {
     fn poll_voice(&mut self) {
         if self.correction_capture.is_some() && !voice::shortcut_held() {
             let capture = self.correction_capture.take().expect("just checked");
-            capture.release.store(true, Ordering::Relaxed);
-            // A tap asks for the box instead; the capture heard nothing to keep, and
-            // the box keeps the task waiting until it is sent or closed.
+            // A tap asks for the box instead: what was heard is cancelled, not
+            // submitted, and the box keeps the task waiting until it is sent or closed.
             if capture.pressed_at.elapsed() < TAP_LIMIT && self.corrections.takes() {
+                capture.cancel.store(true, Ordering::Relaxed);
                 self.open_correction(None);
             } else {
+                capture.release.store(true, Ordering::Relaxed);
                 self.resume_after_correction();
             }
         }

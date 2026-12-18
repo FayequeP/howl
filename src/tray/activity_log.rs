@@ -287,16 +287,11 @@ impl Entry {
         }
     }
 
-    /// A correction the user gave a running task, typed or spoken. It is masked as an
-    /// instruction is: text the task typed before is hidden, and a line that may hold
-    /// typed text Howl cannot pick out is hidden whole.
-    pub fn correction(text: &str, typed: &Typed) -> Self {
-        let text = if typed.names_a_window(text) || is_dictation(text) || mentions_typing(text) {
-            HIDDEN_INSTRUCTION.to_owned()
-        } else {
-            typed.hide(text)
-        };
-        Self::note(&format!("Correction received: {text}"))
+    /// A correction the user gave a running task, typed or spoken. None of its words
+    /// are kept: it can quote a window's caption, a field's contents or text the task
+    /// is about to type, which the log never holds.
+    pub fn correction() -> Self {
+        Self::note("Correction received")
     }
 
     /// Something the user did to a running command, such as stopping or pausing it.
@@ -2785,49 +2780,15 @@ mod tests {
         }
     }
 
+    /// The line a correction writes holds none of its words: it can quote a secret the
+    /// task typed (SECRET-7731), a window's caption, a field's contents or text the
+    /// task is about to type, and the log keeps none of those. The rig tests prove the
+    /// whole log stays free of them during a run.
     #[test]
     fn a_correction_never_puts_the_secret_a_task_typed_in_the_log() {
-        let mut typed = Typed::default();
-        typed.note(Some(&Operation::SetValue("SECRET-7731".into())));
-        let entry = Entry::correction("actually, SECRET-7731 goes in the other field", &typed);
-        let line = entry.line();
+        let line = Entry::correction().line();
+        assert!(line.contains("result: Correction received |"), "{line}");
         assert!(!line.contains("SECRET-7731"), "{line}");
-        assert!(line.contains("Correction received:"), "{line}");
-    }
-
-    #[test]
-    fn a_correction_never_names_the_window_the_task_acted_in() {
-        let mut typed = Typed::default();
-        typed.see_window("Invoice 2026 - Private Bank");
-        let entry = Entry::correction("click Save in Invoice 2026 - Private Bank", &typed);
-        assert!(!entry.line().contains("Private Bank"), "{}", entry.line());
-    }
-
-    #[test]
-    fn a_correction_is_logged_masked_as_an_instruction() {
-        let mut typed = Typed::default();
-        typed.note(Some(&Operation::SetValue("hunter 2".into())));
-        let entry = Entry::correction("actually, hunter 2 goes in the message box", &typed);
-        let line = entry.line();
-        assert!(!line.to_lowercase().contains("hunter"), "{line}");
-        assert!(
-            line.contains("Correction received: actually, [typed text hidden] goes"),
-            "{line}"
-        );
-
-        let about_typing = Entry::correction("type it in the other box", &typed);
-        assert!(
-            about_typing.line().contains(HIDDEN_INSTRUCTION),
-            "a line about typing may hold text Howl typed: {}",
-            about_typing.line()
-        );
-
-        let draft = Entry::correction("send it to mailto:asha@example.com instead", &typed);
-        assert!(
-            !draft.line().contains("asha@example.com"),
-            "a mail draft is hidden like any instruction: {}",
-            draft.line()
-        );
     }
 
     #[test]
