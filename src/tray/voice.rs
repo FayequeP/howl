@@ -100,6 +100,8 @@ pub(super) enum UpdateKind {
     Ask(planner::Ask),
     /// Say this fixed sentence aloud, from [`crate::reply_speech`].
     Speech(&'static str),
+    /// Stop the reply being spoken.
+    Hush,
     Finished(Box<Finished>),
 }
 
@@ -171,9 +173,10 @@ impl Finished {
         }
     }
 
-    /// Say `speech` aloud instead of the outcome's own sentence.
+    /// Say `speech` aloud instead of the outcome's own sentence. A reply that says
+    /// nothing never clears a sentence the step already set.
     fn with_speech(mut self, speech: Option<&'static str>) -> Self {
-        self.speech = speech;
+        self.speech = reply_speech::delivered(self.speech, speech);
         self
     }
 }

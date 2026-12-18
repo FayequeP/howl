@@ -1837,6 +1837,26 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_blocked_later_step_is_spoken_through_the_grammar_path() {
+        // The typed path delivers the step's sentence, then the task's reply, which
+        // the grammar path leaves empty: that empty reply must not wipe the sentence.
+        let said = |command: &str| {
+            let (result, _) = run_live(command, usize::MAX, None);
+            let step = crate::reply_speech::step_outcome(result.outcome, result.executed_any);
+            let delivered = crate::reply_speech::delivered(step, None);
+            crate::reply_speech::sentence(Some(result.outcome), delivered, false)
+        };
+        let chained = said("click Save then click Run as administrator");
+        assert_eq!(chained, crate::reply_speech::ADMIN_AFTER_RUN);
+        assert!(!chained.contains("Nothing was run"), "{chained}");
+        assert_eq!(
+            said("click Run as administrator"),
+            crate::reply_speech::ADMIN,
+            "a single administrator click says the administrator reason"
+        );
+    }
+
+    #[test]
     fn stopping_while_an_action_is_only_shown_means_it_never_runs() {
         let (stopped, seen) = run_live("click Save", 0, None);
         assert_eq!(stopped.outcome, StepOutcome::Stopped);

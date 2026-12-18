@@ -137,8 +137,8 @@ fn collect(model: &mut PlannerModel) -> (String, Option<ModelFailure>) {
     }
     let failure = model.last_failure();
     assert_eq!(
-        error.map(|ModelError(text)| text),
-        failure.map(|f| model_error(f, server_on_this_pc(&model.backend)).0)
+        error.map(|error| error.text),
+        failure.map(|f| model_error(f, server_on_this_pc(&model.backend)).text)
     );
     (text, failure)
 }
@@ -198,7 +198,7 @@ fn every_failure_has_plain_words_and_reaches_the_planner_without_a_double_stop()
         let text = failure.message();
         assert!(text.ends_with('.') && text.len() < 140, "{text}");
         assert!(!text.contains("HTTP") && !text.contains("40"), "{text}");
-        let shown = Stuck::Model(ModelError::from(failure).0).to_string();
+        let shown = Stuck::Model(ModelError::from_failure(failure)).to_string();
         assert!(shown.ends_with('.') && !shown.ends_with(".."), "{shown}");
     }
 }
@@ -608,12 +608,12 @@ fn an_unreachable_model_server_on_this_pc_is_named_with_its_address_and_the_way_
     let error = gone.reply(&prompt()).find_map(Result::err).unwrap();
     assert_eq!(gone.last_failure(), Some(ModelFailure::Unreachable));
     assert_eq!(
-        error.0,
+        error.text,
         format!(
             "Howl can't reach the model server at {url}. Start it, or turn off \"A model server on this PC\" in Models to use the built-in model"
         )
     );
-    let shown = Stuck::Model(error.0).to_string();
+    let shown = Stuck::Model(error).to_string();
     assert!(
         shown.ends_with("built-in model.") && !shown.ends_with(".."),
         "{shown}"
@@ -623,7 +623,7 @@ fn an_unreachable_model_server_on_this_pc_is_named_with_its_address_and_the_way_
     let error = keyed_local.reply(&prompt()).find_map(Result::err).unwrap();
     assert_eq!(
         error,
-        ModelFailure::Unreachable.into(),
+        ModelError::from_failure(ModelFailure::Unreachable),
         "only that switch is named"
     );
 }
@@ -1012,7 +1012,7 @@ fn a_failed_reply_stops_the_task_with_its_words_and_runs_nothing() {
     });
     assert_eq!(
         outcome,
-        Outcome::Stuck(Stuck::Model(ModelError::from(ModelFailure::Quota).0))
+        Outcome::Stuck(Stuck::Model(ModelError::from_failure(ModelFailure::Quota)))
     );
     assert!(screen.invoked().is_empty());
     assert!(!trace.borrow().iter().any(|line| line.starts_with("exec ")));

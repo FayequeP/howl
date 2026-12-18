@@ -18,7 +18,7 @@ use howlpc::{
     commands::guide,
     core::contract::{Proceed, Report, Scope, StepOutcome},
     overlay::contract::WolfState,
-    planner::Stuck,
+    planner::{ModelError, Stuck},
     safety::contract::Impact,
     skills::{record::Executed, session::SkillReply, task::WindowView},
     verification::contract::Verification,
@@ -75,6 +75,13 @@ impl ReplyVoice {
         let mut speaker = self.speaker.lock().unwrap_or_else(PoisonError::into_inner);
         speaker.stop();
         speaker.say(text);
+    }
+
+    /// Turn spoken replies off: stop the reply being spoken and release the
+    /// Esc-twice watch it set, so a later Esc twice is not taken as a Stop.
+    pub fn switched_off(&self, window: &mut SpeakingWindow) {
+        self.set_enabled(false);
+        window.silenced();
     }
 
     /// Silence the reply being spoken, and any waiting behind it. Works even when
@@ -221,6 +228,13 @@ pub fn sentence(
     })
 }
 
+/// What a task delivers: its own reply, when it has one, replaces the sentence the
+/// step already set. A reply that says nothing never clears one, so a grammar path
+/// that leaves the task's reply empty keeps the step's true sentence.
+pub fn delivered(step: Option<&'static str>, task: Option<&'static str>) -> Option<&'static str> {
+    task.or(step)
+}
+
 /// The short sentence for how a request ended, always true of that outcome whatever
 /// caused it: it never names an administrator refusal, a missing control or a model
 /// error the outcome does not distinguish.
@@ -299,8 +313,14 @@ pub fn stuck(stuck: &Stuck) -> &'static str {
         Stuck::TimeLimit(_) => TIME_LIMIT,
         Stuck::Repeated { .. } => REPEATED,
         Stuck::InvalidReplies(_) => INVALID_REPLIES,
-        Stuck::Model(_) => MODEL_ERROR,
+        Stuck::Model(error) => model_error(error),
     }
+}
+
+/// What a model error says: its provider kind's own fixed sentence when the
+/// provider knew it, else only that the model could not answer.
+pub fn model_error(error: &ModelError) -> &'static str {
+    error.failure.map(model_failure).unwrap_or(MODEL_ERROR)
 }
 
 /// How long a short reply may take to finish, so Esc twice is watched while it plays
@@ -336,6 +356,12 @@ impl SpeakingWindow {
         let left = self.until?.saturating_duration_since(now);
         (!left.is_zero()).then_some(left)
     }
+}
+
+/// Whether Esc twice is a Stop now: while a command runs, or a reply may still play.
+/// Outside both, the keys are not watched, so Esc twice cannot clear a pending answer.
+pub fn watches_stop(window: &SpeakingWindow, stop_applies: bool, now: Instant) -> bool {
+    stop_applies || window.speaking(now)
 }
 
 /// What a microphone failure says now: nothing while the shortcut press may still be a
@@ -736,103 +762,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_failure_with_no_target_is_spoken() {
-        // The real guide parser decides which no-window case this is.
-        let guide = "where is Word Wrap in Notepad";
-        let shown = crate::planner::without_window(guide).expect("a guide question");
-        assert_eq!(shown.outcome, StepOutcome::Unmatched);
-        assert!(shown.message.contains("No app window"));
-        let said = no_window(guide);
-        assert_eq!(said, NO_WINDOW_GUIDE);
-        assert!(said.contains("window"), "{said}");
-        assert_ne!(said, outcome_sentence(None), "not the generic failure");
-
-        let ordinary = "open the file and rename it";
-        assert!(crate::planner::without_window(ordinary).is_none());
-        assert_eq!(no_window(ordinary), NO_WINDOW);
-    }
-
-    #[test]
-    fn each_known_failure_speaks_its_own_reason() {
-        use howlpc::planner::Stuck;
-        let cloud = Ok(ModelSettings::Off);
-        let cases = [
-            (
-                not_started(crate::planner::NEEDS_MODEL, true, &cloud),
-                "a task with no model",
-            ),
-            (
-                not_started(crate::planner::NEEDS_MODEL, false, &cloud),
-                "a task with no window and no model",
-            ),
-            (
-                not_started(crate::planner::NOT_DOWNLOADED, true, &cloud),
-                "the local model is not downloaded",
-            ),
-            (
-                not_started("x", true, &Err(ModelFailure::MissingKey)),
-                "a missing key",
-            ),
-            (
-                not_started("x", true, &Err(ModelFailure::WrongKey)),
-                "a wrong key",
-            ),
-            (
-                not_started("x", true, &Err(ModelFailure::Network)),
-                "no network",
-            ),
-            (
-                not_started("x", true, &Err(ModelFailure::Quota)),
-                "used-up quota",
-            ),
-            (
-                not_started("x", true, &Err(ModelFailure::Unreachable)),
-                "an unreachable local server",
-            ),
-            (stuck(&Stuck::TurnLimit(8)), "the turn limit"),
-            (stuck(&Stuck::StepLimit(16)), "the step limit"),
-            (stuck(&Stuck::ActionLimit(48)), "the action limit"),
-            (
-                stuck(&Stuck::TimeLimit(Duration::from_secs(180))),
-                "the time limit",
-            ),
-            (
-                stuck(&Stuck::InvalidReplies("bad".into())),
-                "invalid replies",
-            ),
-            (
-                stuck(&Stuck::Repeated {
-                    act: 1,
-                    description: "click".into(),
-                }),
-                "a repeated action",
-            ),
-        ];
-        let mut heard: Vec<&str> = Vec::new();
-        for (said, case) in cases {
-            assert_ne!(said, FAILED, "{case} has its own reason");
-            assert_ne!(said, ADMIN, "{case} is not an administrator block");
-            assert!(
-                !heard.contains(&said),
-                "{case} repeats another reason: {said}"
-            );
-            heard.push(said);
-        }
-        assert_eq!(
-            not_started("x", true, &Err(ModelFailure::MissingKey)),
-            model_failure(ModelFailure::MissingKey)
-        );
-        assert_eq!(
-            not_started("x", true, &Err(ModelFailure::Unreachable)),
-            model_failure(ModelFailure::Unreachable)
-        );
-        assert_eq!(
-            model_failure(ModelFailure::BadReply),
-            "The model sent a reply Howl couldn't read."
-        );
-    }
-
     #[derive(Clone, Default)]
     struct Recorded(Arc<Mutex<Vec<String>>>);
 
@@ -971,6 +900,49 @@ mod tests {
         let voice = ReplyVoice::new(false, heard.clone());
         voice.reply(DONE);
         assert!(heard.take().is_empty(), "and says nothing");
+    }
+
+    #[test]
+    fn switching_speech_off_releases_the_esc_watch() {
+        let heard = Recorded::default();
+        let voice = ReplyVoice::new(true, heard.clone());
+        let start = Instant::now();
+        let mut window = SpeakingWindow::default();
+        voice.reply(DELETE_SAVED);
+        window.started(start, true);
+        assert!(
+            watches_stop(&window, false, start),
+            "Esc twice is watched while a reply plays"
+        );
+
+        // What the tray's "Speak replies" off does.
+        voice.switched_off(&mut window);
+
+        assert_eq!(
+            heard.take(),
+            [
+                "stop".to_owned(),
+                format!("say {DELETE_SAVED}"),
+                "stop".to_owned()
+            ],
+            "the reply is stopped"
+        );
+        assert!(
+            !watches_stop(&window, false, start),
+            "the watch is released, so Esc twice is no longer a Stop"
+        );
+        // A Stop is what clears a pending answer, so with the keys unwatched the
+        // answer a question waits for survives an Esc twice afterwards.
+        let mut pending_answer = true;
+        if watches_stop(&window, false, Instant::now()) {
+            pending_answer = false;
+        }
+        assert!(
+            pending_answer,
+            "Esc twice does not clear the pending answer"
+        );
+        voice.reply(DONE);
+        assert!(heard.take().is_empty(), "and nothing more is said");
     }
 
     #[test]

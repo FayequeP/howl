@@ -176,7 +176,7 @@ fn prompt() -> Prompt {
 fn reply(model: &mut LocalModel) -> Result<String, String> {
     let mut text = String::new();
     for chunk in model.reply(&prompt()) {
-        text.push_str(&chunk.map_err(|error| error.0)?);
+        text.push_str(&chunk.map_err(|error| error.text)?);
     }
     Ok(text)
 }
@@ -240,7 +240,7 @@ fn reply_to(model: &mut LocalModel, prompt: &Prompt) -> String {
     model
         .reply(prompt)
         .collect::<Result<String, _>>()
-        .map_err(|error| error.0)
+        .map_err(|error| error.text)
         .unwrap()
 }
 
@@ -555,7 +555,7 @@ fn a_crash_mid_reply_is_an_error_and_the_next_reply_restarts() {
         chunks.push(chunk);
     }
     assert!(chunks[0].is_ok());
-    let last = chunks.last().unwrap().clone().unwrap_err().0;
+    let last = chunks.last().unwrap().clone().unwrap_err().text;
     assert!(last.contains("stopped unexpectedly"), "{last}");
     assert!(!model.is_running());
 
@@ -617,7 +617,7 @@ fn local_model_failures_stop_the_task_without_acting() {
         let screen = FakeScreen::new(&trace, "Contact us", &[(14, "edit", "First name")]);
         match run_task(&mut model, &trace, &screen) {
             Outcome::Stuck(Stuck::Model(message)) => {
-                assert!(message.contains(expected), "{label}: {message}")
+                assert!(message.text.contains(expected), "{label}: {message}")
             }
             other => panic!("{label}: {other:?}"),
         }

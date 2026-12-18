@@ -806,10 +806,14 @@ impl App {
     /// Turning them on says so; turning them off stops the reply being spoken.
     fn toggle_speak_replies(&mut self) {
         let on = !self.speech.enabled();
-        self.speech.set_enabled(on);
         let _ = self.speak_setting.save(on);
         if on {
+            self.speech.set_enabled(true);
             self.say(reply_speech::REPLIES_ON);
+        } else {
+            self.speech.switched_off(&mut self.speech_window);
+            let _ = unsafe { KillTimer(Some(self.command), SPEECH_TIMER) };
+            self.render_voice_status();
         }
     }
 
@@ -1052,6 +1056,7 @@ impl App {
                 UpdateKind::Confirm(question) => self.confirm_saved_step(*question),
                 UpdateKind::Ask(ask) => self.answer_step(ask),
                 UpdateKind::Speech(text) => self.say(text),
+                UpdateKind::Hush => self.hush(),
                 UpdateKind::Finished(mut finished) => {
                     let demo = update.id == self.demo_request;
                     if demo {
@@ -1333,9 +1338,13 @@ impl App {
                     return;
                 }
                 self.watch_speech();
-                let reply = saved::delete_asking(Some(self.command), &name, &|text| {
-                    self.speech.reply(text);
-                });
+                let speech = &self.speech;
+                let reply = saved::delete_asking(
+                    Some(self.command),
+                    &name,
+                    &|text| speech.reply(text),
+                    &|| speech.stop(),
+                );
                 if !self.begin_saved_task(None) {
                     unsafe { set_text(self.result, &reply.message) };
                     return;
@@ -1412,7 +1421,11 @@ impl App {
         };
         unsafe { set_text(self.talk_button, button_label) };
         let stop_applies = self.voice_status.stop_applies(self.asking);
-        self.set_stop_keys(stop_applies || self.speech_window.speaking(Instant::now()));
+        self.set_stop_keys(reply_speech::watches_stop(
+            &self.speech_window,
+            stop_applies,
+            Instant::now(),
+        ));
         self.safety.sync(
             stop_applies,
             self.voice_status == Status::Working,

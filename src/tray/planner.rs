@@ -2846,7 +2846,7 @@ fn stop_note(
             reply_problem(problem)
         ),
         (Outcome::Stuck(Stuck::Model(error)), None)
-            if error.starts_with(models::SERVER_UNREACHABLE) =>
+            if error.text.starts_with(models::SERVER_UNREACHABLE) =>
         {
             "Howl can't reach the model server on this PC.".to_owned()
         }
@@ -3023,13 +3023,13 @@ fn ended(
         ),
         (Outcome::Stuck(Stuck::Model(error)), None) if !executed_any => (
             StepOutcome::Unmatched,
-            format!("{} {NOTHING_RUN}", sentence(&error)),
+            format!("{} {NOTHING_RUN}", sentence(&error.text)),
             false,
-            Some(reply_speech::MODEL_ERROR),
+            Some(reply_speech::model_error(&error)),
         ),
         (Outcome::Stuck(Stuck::Model(error)), None) => stop(
-            format!("{} {progress}", sentence(&error)),
-            Some(reply_speech::MODEL_ERROR),
+            format!("{} {progress}", sentence(&error.text)),
+            Some(reply_speech::model_error(&error)),
         ),
         (Outcome::Stuck(stuck), None) => stop(
             format!("Stopped: {stuck} {progress}"),
@@ -5182,6 +5182,71 @@ mod tests {
     }
 
     #[test]
+    fn each_ended_reason_is_spoken_as_itself() {
+        let planned = task("fill the form");
+        let no_target = |_: &Op| None;
+        let said = |outcome, halt, stopped| {
+            ended(&planned.task, outcome, halt, stopped, &no_target)
+                .reply
+                .expect("every reason is spoken")
+        };
+        let cases = [
+            (
+                Outcome::Stuck(Stuck::Model(ModelError::new("the model stopped"))),
+                None,
+                false,
+                "a model error",
+            ),
+            (
+                Outcome::Done("Filled in.".into()),
+                Some(Halt::ModelOff),
+                false,
+                "the model switched off",
+            ),
+            (Outcome::Stopped, None, true, "the user's Stop"),
+            (
+                Outcome::Stuck(Stuck::StepLimit(16)),
+                None,
+                false,
+                "the step limit",
+            ),
+            (
+                Outcome::Stuck(Stuck::ActionLimit(48)),
+                None,
+                false,
+                "the action limit",
+            ),
+            (
+                Outcome::Stuck(Stuck::TimeLimit(Duration::from_secs(180))),
+                None,
+                false,
+                "the time limit",
+            ),
+            (
+                Outcome::Stuck(Stuck::InvalidReplies("bad".into())),
+                None,
+                false,
+                "invalid replies",
+            ),
+        ];
+        let mut heard: Vec<&str> = Vec::new();
+        for (outcome, halt, stopped, case) in cases {
+            let said = said(outcome, halt, stopped);
+            assert_ne!(
+                said,
+                reply_speech::ADMIN,
+                "{case} is not an administrator block"
+            );
+            assert_ne!(said, reply_speech::FAILED, "{case} has its own reason");
+            assert!(
+                !heard.contains(&said),
+                "{case} repeats another reason: {said}"
+            );
+            heard.push(said);
+        }
+    }
+
+    #[test]
     fn a_done_after_cancelling_a_last_click_that_changed_nothing_is_not_confirmed() {
         let mut rig = Rig::new();
         rig.desk.windows[0].silent = true;
@@ -6319,8 +6384,8 @@ mod tests {
             ) -> Box<dyn Iterator<Item = Result<String, ModelError>> + 'a> {
                 self.calls += 1;
                 if prompt.image.is_some() {
-                    return Box::new(std::iter::once(Err(ModelError(
-                        "Provider unavailable".into(),
+                    return Box::new(std::iter::once(Err(ModelError::new(
+                        "Provider unavailable",
                     ))));
                 }
                 assert!(may_send());
@@ -11701,7 +11766,7 @@ mod tests {
             &'a mut self,
             _prompt: &Prompt,
         ) -> Box<dyn Iterator<Item = Result<String, ModelError>> + 'a> {
-            Box::new(std::iter::once(Err(self.0.into())))
+            Box::new(std::iter::once(Err(ModelError::from_failure(self.0))))
         }
     }
 
@@ -11721,6 +11786,38 @@ mod tests {
             ended.result.message,
             "No API key is saved for this model. Add one in model settings. Nothing was run."
         );
+    }
+
+    #[test]
+    fn each_cloud_model_failure_speaks_its_own_reason() {
+        let mut rig = Rig::new();
+        let mut heard: Vec<&str> = Vec::new();
+        for (failure, case) in [
+            (ModelFailure::MissingKey, "a missing key"),
+            (ModelFailure::WrongKey, "a wrong key"),
+            (ModelFailure::Network, "no network"),
+            (ModelFailure::Quota, "used-up quota"),
+            (ModelFailure::Unreachable, "an unreachable local server"),
+        ] {
+            let ended = rig.run(
+                &mut task("fill the form"),
+                &mut Failing(failure),
+                true,
+                usize::MAX,
+            );
+            let said = ended.reply.expect("a model failure is spoken");
+            assert_ne!(said, reply_speech::MODEL_ERROR, "{case} has its own reason");
+            assert_ne!(
+                said,
+                reply_speech::ADMIN,
+                "{case} is not an administrator block"
+            );
+            assert!(
+                !heard.contains(&said),
+                "{case} repeats another reason: {said}"
+            );
+            heard.push(said);
+        }
     }
 
     #[test]
@@ -14175,6 +14272,30 @@ mod tray {
                 result.message.starts_with("No app window is in front"),
                 "{}",
                 result.message
+            );
+        }
+
+        #[test]
+        fn a_guide_question_with_no_window_is_spoken() {
+            let mut tasks = Tasks::default();
+            let (window, result, asked) = tasks.run(
+                None,
+                "where is Word Wrap in Notepad",
+                false,
+                None,
+                false,
+                &mut NoPresenter,
+                &mut |_| None,
+                &|_| {},
+                &|| false,
+                &|_| {},
+            );
+            assert_eq!((window, asked), (None, false));
+            assert_eq!(result.outcome, StepOutcome::Unmatched);
+            assert_eq!(
+                tasks.take_reply(),
+                Some(reply_speech::NO_WINDOW_GUIDE),
+                "the no-window failure is delivered to the speaker, not lost"
             );
         }
     }
