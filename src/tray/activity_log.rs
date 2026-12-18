@@ -287,6 +287,18 @@ impl Entry {
         }
     }
 
+    /// A correction the user gave a running task, typed or spoken. It is masked as an
+    /// instruction is: text the task typed before is hidden, and a line that may hold
+    /// typed text Howl cannot pick out is hidden whole.
+    pub fn correction(text: &str, typed: &Typed) -> Self {
+        let text = if is_dictation(text) || mentions_typing(text) {
+            HIDDEN_INSTRUCTION.to_owned()
+        } else {
+            typed.hide(text)
+        };
+        Self::note(&format!("Correction received: {text}"))
+    }
+
     /// Something the user did to a running command, such as stopping or pausing it.
     pub fn note(result: &str) -> Self {
         Self {
@@ -2771,6 +2783,43 @@ mod tests {
             );
             assert_eq!(lines.len(), 5, "{lines:#?}");
         }
+    }
+
+    #[test]
+    fn a_correction_never_puts_the_secret_a_task_typed_in_the_log() {
+        let mut typed = Typed::default();
+        typed.note(Some(&Operation::SetValue("SECRET-7731".into())));
+        let entry = Entry::correction("actually, SECRET-7731 goes in the other field", &typed);
+        let line = entry.line();
+        assert!(!line.contains("SECRET-7731"), "{line}");
+        assert!(line.contains("Correction received:"), "{line}");
+    }
+
+    #[test]
+    fn a_correction_is_logged_masked_as_an_instruction() {
+        let mut typed = Typed::default();
+        typed.note(Some(&Operation::SetValue("hunter 2".into())));
+        let entry = Entry::correction("actually, hunter 2 goes in the message box", &typed);
+        let line = entry.line();
+        assert!(!line.to_lowercase().contains("hunter"), "{line}");
+        assert!(
+            line.contains("Correction received: actually, [typed text hidden] goes"),
+            "{line}"
+        );
+
+        let about_typing = Entry::correction("type it in the other box", &typed);
+        assert!(
+            about_typing.line().contains(HIDDEN_INSTRUCTION),
+            "a line about typing may hold text Howl typed: {}",
+            about_typing.line()
+        );
+
+        let draft = Entry::correction("send it to mailto:asha@example.com instead", &typed);
+        assert!(
+            !draft.line().contains("asha@example.com"),
+            "a mail draft is hidden like any instruction: {}",
+            draft.line()
+        );
     }
 
     #[test]

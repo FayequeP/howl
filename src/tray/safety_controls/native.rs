@@ -42,7 +42,8 @@ use windows::{
                 GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS,
                 KEYBDINPUT, KEYEVENTF_KEYUP, MOUSE_EVENT_FLAGS, MOUSEEVENTF_LEFTUP,
                 MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTUP, MOUSEINPUT, SendInput, VIRTUAL_KEY,
-                VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+                VK_CONTROL, VK_LBUTTON, VK_LCONTROL, VK_LMENU, VK_MBUTTON, VK_MENU, VK_RBUTTON,
+                VK_RCONTROL, VK_RMENU, VK_SPACE,
             },
             WindowsAndMessaging::*,
         },
@@ -449,7 +450,8 @@ fn observe(
     let ours = to_howl
         || howl_input(tagged, injected, || {
             controls().is_some_and(|controls| controls.dispatch.covers(Instant::now()))
-        });
+        })
+        || howl_shortcut(input);
     let touched = WATCH
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -461,6 +463,26 @@ fn observe(
     if touched {
         post_pause();
     }
+}
+
+/// Whether `input` is a key of Howl's talk shortcut (Ctrl+Alt+Space), which the user
+/// presses to give a command or a correction, never to take a running one back. A
+/// modifier alone is no reach for the controls either.
+fn howl_shortcut(input: Input) -> bool {
+    let Input::KeyDown(key) = input else {
+        return false;
+    };
+    let key = u16::try_from(key).unwrap_or_default();
+    let modifiers = [
+        VK_CONTROL,
+        VK_MENU,
+        VK_LCONTROL,
+        VK_RCONTROL,
+        VK_LMENU,
+        VK_RMENU,
+    ];
+    modifiers.iter().any(|modifier| modifier.0 == key)
+        || (key == VK_SPACE.0 && crate::voice::shortcut_held())
 }
 
 /// Pause the command as for any touch: the latch at once, so typing in front halts
@@ -1392,6 +1414,29 @@ mod tests {
                 assert_eq!(bar_text(), PAUSED_TEXT, "{input:?}");
                 done(window, &controls, safety);
             }
+        }
+    }
+
+    #[test]
+    fn the_talk_shortcut_keys_do_not_pause_the_command_they_correct() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        unsafe {
+            let (window, controls, safety) = acting(11);
+            for input in [
+                Input::KeyDown(VK_CONTROL.0 as u32),
+                Input::KeyDown(VK_MENU.0 as u32),
+            ] {
+                observe(Some(input), None, false, false, false);
+                pump();
+                assert!(
+                    !controls.pause.is_paused(),
+                    "{input:?} is Howl's own shortcut"
+                );
+            }
+            observe(Some(Input::KeyDown(0x41)), None, false, false, false);
+            pump();
+            assert!(controls.pause.is_paused(), "any other key still pauses");
+            done(window, &controls, safety);
         }
     }
 
