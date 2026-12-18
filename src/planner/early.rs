@@ -297,7 +297,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_first_clause_that_opens_a_safe_app_can_start_early() {
+    fn only_open_switch_and_focus_start_early() {
         let cases: &[(&str, Option<&str>)] = &[
             ("open notepad", Some("notepad")),
             ("Open Notepad.", Some("notepad")),
@@ -312,6 +312,8 @@ mod tests {
             ("open notepad then click save", Some("notepad")),
             ("open notepad, type hello", Some("notepad")),
             ("open notepad? no", Some("notepad")),
+            // Opening, switching (which focuses the running app) start early.
+            ("switch to notepad", Some("notepad")),
             // Typing, clicking and anything else waits for the final words.
             ("", None),
             ("open", None),
@@ -319,7 +321,11 @@ mod tests {
             ("type hello", None),
             ("click save", None),
             ("click send", None),
+            ("pay the invoice", None),
             ("press enter", None),
+            // A question, or an answer to one, is never an early open.
+            ("yes", None),
+            ("what should i do", None),
             ("type hello and open notepad", None),
             ("switch notepad", None),
             ("start", None),
@@ -397,7 +403,7 @@ mod tests {
     }
 
     #[test]
-    fn a_correction_anywhere_in_the_final_words_drops_the_early_open() {
+    fn a_spoken_correction_after_a_clause_break_drops_the_early_step() {
         let cases = [
             ("open excel", "open word", Early::Dropped("excel".into())),
             (
@@ -418,6 +424,11 @@ mod tests {
                 "open excel",
                 "open excel and actually wait open word instead",
                 Early::Dropped("excel".into()),
+            ),
+            (
+                "open notepad",
+                "open notepad, no, open paint",
+                Early::Dropped("notepad".into()),
             ),
             (
                 "open excel",
@@ -466,9 +477,13 @@ mod tests {
             ),
         ];
         for (partial, last, expected) in cases {
+            let started = early_open(partial).expect(partial);
             let mut early = start(MS(300));
             early.hear(partial, MS(0));
-            assert_eq!(early.hear(partial, MS(300)).as_deref(), Some("excel"));
+            assert_eq!(
+                early.hear(partial, MS(300)).as_deref(),
+                Some(started.as_str())
+            );
             assert_eq!(early.finish(last), expected, "{last:?}");
         }
     }
@@ -550,7 +565,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pending_early_launch_is_called_off_before_it_starts() {
+    fn stop_cancels_a_pending_early_launch() {
         let programs = [("notepad.exe".to_owned(), "Untitled - Notepad".to_owned())];
         let gate = Arc::new(LaunchGate::default());
         let mut fixture = FixtureDesktop::new(programs);
@@ -576,14 +591,108 @@ mod tests {
     }
 
     #[test]
-    fn an_early_open_that_started_is_reported_to_stop() {
+    fn stop_after_an_early_open_reports_the_open() {
         let programs = [("notepad.exe".to_owned(), "Untitled - Notepad".to_owned())];
         let gate = Arc::new(LaunchGate::default());
         let mut fixture = FixtureDesktop::new(programs);
         fixture.gate = Some(gate.clone());
         let mut early = EarlyOpen::start(fixture, gate, "notepad".into(), MS(500));
         assert!(early.wait().is_some(), "the app opened");
+        let opened = early.call_off();
+        assert_eq!(opened, Some("notepad"));
+        let said = stopped(opened);
+        assert!(said.contains("notepad"), "{said}");
+        assert!(!said.contains("Nothing was run"), "{said}");
+    }
+
+    /// A desktop shared with the test, so it can see what the early thread opened.
+    #[derive(Clone)]
+    struct Shared(Arc<Mutex<FixtureDesktop>>);
+
+    impl DesktopExecutor for Shared {
+        fn is_simulated(&self) -> bool {
+            true
+        }
+
+        fn execute(&mut self, action: &DesktopAction) -> Result<DesktopReport, DesktopError> {
+            self.0.lock().unwrap().execute(action)
+        }
+    }
+
+    #[test]
+    fn a_changed_final_transcript_leaves_the_opened_app_alone() {
+        let programs = [
+            ("notepad.exe".to_owned(), "Untitled - Notepad".to_owned()),
+            ("paint.exe".to_owned(), "Untitled - Paint".to_owned()),
+        ];
+        let gate = Arc::new(LaunchGate::default());
+        let mut fixture = FixtureDesktop::new(programs);
+        fixture.gate = Some(gate.clone());
+        let desktop = Arc::new(Mutex::new(fixture));
+        let mut early = EarlyOpen::start(Shared(desktop.clone()), gate, "notepad".into(), MS(500));
+        assert!(early.wait().is_some(), "the early app opened");
+
+        let mut start = start(MS(300));
+        start.hear("open notepad", MS(0));
+        assert_eq!(
+            start.hear("open notepad", MS(300)).as_deref(),
+            Some("notepad")
+        );
+        // The user corrected it after a clause break, so the early open is dropped.
+        assert_eq!(
+            start.finish("open notepad, no, open paint"),
+            Early::Dropped("notepad".into())
+        );
+        // The tray calls the launch off; an app that already opened stays open.
         assert_eq!(early.call_off(), Some("notepad"));
+        drop(early);
+        let windows = desktop.lock().unwrap().windows.clone();
+        assert_eq!(windows.len(), 1, "the opened app stays open");
+        assert_eq!(windows[0].process, "notepad.exe");
+
+        // Nothing more runs on it: the corrected request opens Paint instead. The
+        // one-shot gate belonged to the early launch, so it is gone now.
+        desktop.lock().unwrap().gate = None;
+        let opened = open(&mut Shared(desktop.clone()), "paint", MS(500)).expect("paint");
+        assert_eq!(opened.process, "paint.exe");
+        let windows = desktop.lock().unwrap().windows.clone();
+        assert_eq!(windows.len(), 2);
+        assert!(windows.iter().any(|window| window.process == "notepad.exe"));
+    }
+
+    #[test]
+    fn partial_words_never_reach_the_activity_log() {
+        // The early path has no log sink: it returns only an app name to open and,
+        // for Stop, a sentence naming that app. The activity log lives in the tray
+        // binary and receives only the final instruction. Feed the secret through
+        // the words and check every value the feature can emit.
+        const SECRET: &str = "SECRET-7731";
+        let mut said = vec![stopped(None)];
+        for words in [
+            "type SECRET-7731",
+            "open SECRET-7731",
+            "click SECRET-7731",
+            "open notepad and type SECRET-7731",
+        ] {
+            let mut start = start(MS(300));
+            for at in (0..2_000).step_by(15) {
+                if let Some(app) = start.hear(words, MS(at)) {
+                    said.push(app.clone());
+                    said.push(stopped(Some(&app)));
+                }
+            }
+            match start.finish(words) {
+                Early::None => {}
+                Early::Kept(app) | Early::Dropped(app) => {
+                    said.push(app.clone());
+                    said.push(stopped(Some(&app)));
+                }
+            }
+        }
+        for value in said {
+            assert!(!value.contains(SECRET), "{value}");
+            assert!(!value.contains("7731"), "{value}");
+        }
     }
 
     #[test]

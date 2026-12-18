@@ -622,7 +622,7 @@ mod speed_tests {
     }
 
     #[test]
-    fn nothing_but_a_safe_open_reaches_the_operator_before_the_final_words() {
+    fn early_steps_are_seen_by_the_operator() {
         // The early path is typed as a desktop executor: it can open an app, never
         // act on a control. Every call it makes would still be recorded by the
         // operator, so a changed early decision fails here.
@@ -666,6 +666,26 @@ mod speed_tests {
                 .collect();
             assert_eq!(early_calls, *expected, "{id}");
         }
+    }
+
+    #[test]
+    fn preview_never_opens_an_app_before_go() {
+        let (_, handled) = settled(
+            "open word",
+            early::Request {
+                preview: true,
+                ..early::Request::default()
+            },
+        );
+        assert_eq!(handled.early, Early::None);
+        assert!(
+            handled
+                .calls
+                .iter()
+                .all(|(at, _)| *at >= handled.transcribed),
+            "nothing reached the operator before the final words: {:?}",
+            handled.calls
+        );
     }
 
     #[test]
