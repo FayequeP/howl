@@ -2,7 +2,9 @@ use super::{
     SYNTHETIC_INPUT_TAG,
     contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route},
     input::{self, Held, InputStep, TYPE_GAP, Unplayed},
-    is_letter_or_digit, receipt_for, spoken_append_needs_separator,
+    is_letter_or_digit,
+    messages::{MessagedControl, WindowMessage, window_message},
+    receipt_for, spoken_append_needs_separator,
 };
 use crate::{
     safety::{
@@ -22,7 +24,10 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{E_NOINTERFACE, HWND, POINT},
+        Foundation::{
+            E_NOINTERFACE, ERROR_SUCCESS, ERROR_TIMEOUT, GetLastError, HWND, LPARAM, POINT,
+            SetLastError, WPARAM,
+        },
         UI::{Accessibility::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
     core::{BSTR, Error, HRESULT, Interface},
@@ -34,6 +39,9 @@ mod protected;
 pub use desktop::NativeDesktop;
 
 const LEASE_DURATION: Duration = Duration::from_millis(250);
+/// How long a control gets to answer a sent window message before Howl reports that
+/// it may have acted anyway.
+const MESSAGE_TIMEOUT: u32 = 1_000;
 const MAX_SCROLL_LINES: u32 = 32;
 const MAX_FALLBACK_TEXT: usize = 2_048;
 const MAX_APPEND_DOCUMENT: i32 = 65_536;
@@ -182,20 +190,27 @@ impl NativeExecutor {
         } else {
             dispatch(&element, &action.operation)
         };
-        match dispatched {
-            Ok(true) => {
-                if let Some(evidence) = invoke_evidence {
-                    self.session.watch_invoke(evidence);
-                }
+        let acted = match dispatched {
+            Ok(true) => true,
+            Ok(false) if !filename && !(route == Route::Drive && typing) => {
+                self.message(&element, &action.operation)?
             }
-            Ok(false) if route.allows_foreground() => self.foreground(
+            Ok(false) => false,
+            Err(error) => return Err(error),
+        };
+        if acted {
+            if let Some(evidence) = invoke_evidence {
+                self.session.watch_invoke(evidence);
+            }
+        } else if route.allows_foreground() {
+            self.foreground(
                 &element,
                 &action.operation,
                 receipt.expected,
                 route == Route::Drive,
-            )?,
-            Ok(false) => return Err(ActionError::Unavailable),
-            Err(error) => return Err(error),
+            )?;
+        } else {
+            return Err(ActionError::Unavailable);
         }
         Ok(receipt)
     }
@@ -348,7 +363,112 @@ fn background(element: &IUIAutomationElement, operation: &Operation) -> Result<b
     Ok(true)
 }
 
+/// The classic control a UI Automation element is, when a window message can stand
+/// in for its missing pattern.
+fn classic_control(control: UIA_CONTROLTYPE_ID) -> Option<MessagedControl> {
+    #[allow(non_upper_case_globals)]
+    match control {
+        UIA_ButtonControlTypeId => Some(MessagedControl::Button),
+        UIA_CheckBoxControlTypeId => Some(MessagedControl::CheckBox),
+        UIA_EditControlTypeId => Some(MessagedControl::Edit),
+        _ => None,
+    }
+}
+
+/// Whether `handle` is a control of the target window: a child of it whose owning
+/// process is the target's, described by an element of that same process. A top-level
+/// window, a child of another window, or a control of another process never is.
+fn is_target_control(
+    window: HWND,
+    target_process: Option<u32>,
+    element_process: Option<u32>,
+    handle: HWND,
+) -> bool {
+    if handle.is_invalid() || handle == window || !unsafe { IsChild(window, handle) }.as_bool() {
+        return false;
+    }
+    let mut owner = 0;
+    let thread = unsafe { GetWindowThreadProcessId(handle, Some(&mut owner)) };
+    thread != 0 && target_process == Some(owner) && element_process == Some(owner)
+}
+
+/// Sends one window message to `handle`. `Ok(false)` when it was not taken, and
+/// [`ActionError::Interrupted`] for a sent message that timed out, since the control
+/// may still act on it.
+fn send_control_message(handle: HWND, message: &WindowMessage) -> Result<bool, ActionError> {
+    match message {
+        WindowMessage::Click => {
+            Ok(unsafe { PostMessageW(Some(handle), BM_CLICK, WPARAM(0), LPARAM(0)) }.is_ok())
+        }
+        WindowMessage::SetText(text) => set_control_text(handle, text),
+    }
+}
+
+/// `WM_SETTEXT` is sent, not posted: the system copies the string into the target
+/// process only for the SendMessage family. It sets the control's text without
+/// activating its window or taking focus. A password edit is never written, even
+/// when the caller's password check did not see it.
+fn set_control_text(handle: HWND, text: &str) -> Result<bool, ActionError> {
+    if unsafe { GetWindowLongW(handle, GWL_STYLE) } & ES_PASSWORD != 0 {
+        return Ok(false);
+    }
+    let mut value: Vec<u16> = text.encode_utf16().collect();
+    value.push(0);
+    let mut result = 0;
+    unsafe { SetLastError(ERROR_SUCCESS) };
+    let sent = unsafe {
+        SendMessageTimeoutW(
+            handle,
+            WM_SETTEXT,
+            WPARAM(0),
+            LPARAM(value.as_ptr() as isize),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            MESSAGE_TIMEOUT,
+            Some(&mut result),
+        )
+    };
+    if sent.0 == 0 {
+        return if unsafe { GetLastError() } == ERROR_TIMEOUT {
+            Err(ActionError::Interrupted)
+        } else {
+            Ok(false)
+        };
+    }
+    Ok(result != 0)
+}
+
 impl NativeExecutor {
+    /// Sends a window message to a classic control of the target window when UI
+    /// Automation offers no pattern for the operation. The pointer never moves and
+    /// focus is never taken. `Ok(false)` when no message applies or the control is
+    /// not the target's.
+    fn message(
+        &self,
+        element: &IUIAutomationElement,
+        operation: &Operation,
+    ) -> Result<bool, ActionError> {
+        let control = unsafe { element.CurrentControlType() }.map_err(action_error)?;
+        let Some(control) = classic_control(control) else {
+            return Ok(false);
+        };
+        let Some(message) = window_message(control, operation) else {
+            return Ok(false);
+        };
+        let handle = unsafe { element.CurrentNativeWindowHandle() }.map_err(action_error)?;
+        let element_process = unsafe { element.CurrentProcessId() }
+            .ok()
+            .and_then(|process| u32::try_from(process).ok());
+        if !is_target_control(
+            self.session.window,
+            self.session.process_id(),
+            element_process,
+            handle,
+        ) {
+            return Ok(false);
+        }
+        send_control_message(handle, &message)
+    }
+
     fn foreground(
         &self,
         element: &IUIAutomationElement,

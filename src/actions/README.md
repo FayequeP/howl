@@ -3,8 +3,9 @@
 Two executors carry out actions:
 
 - [`ActionExecutor`](contract.rs) acts on one UI Automation element: invoke, set or
-  append text, toggle, select, scroll. It uses the element's pattern first and real
-  input only under a 250 ms foreground lease. On `Route::Drive`, which the user
+  append text, toggle, select, scroll. It uses the element's pattern first, then a
+  window message for a classic control that has none, and real input only under a
+  250 ms foreground lease. On `Route::Drive`, which the user
   turns on, text skips the pattern and is typed in front one character per
   `SendInput` call, `input::TYPE_GAP` (15 ms) apart, at most 1,000 characters. The
   lease then lasts as long as the typing. `input::drive` checks before every key,
@@ -12,6 +13,16 @@ Two executors carry out actions:
   `input::DriveControl` (the tray's Stop and pause) has not halted the command;
   held keys are let go, and an early end the user did not ask for pauses the
   command.
+- A window message stands in for a missing pattern on a classic control:
+  `BM_CLICK` for invoke or toggle on a button or check box, `WM_SETTEXT` for a
+  value on an edit. It goes only to a child window of the target window, owned by
+  the target's process, and the element must be of that process too. The pointer
+  never moves and focus is never taken, and no key is ever sent this way, so a
+  shortcut with modifiers cannot be posted. `BM_CLICK` is posted; `WM_SETTEXT` is
+  sent, since the system copies a string across processes only for the
+  `SendMessage` family, with a 1 s timeout whose expiry is reported as
+  interrupted because the control may still act. The usual event check then
+  decides whether the effect was seen.
 - [`GestureExecutor`](gesture.rs) clicks (left, right, double), drags from one
   control to another, and opens menus to choose an item. Run gestures through
   `gesture::run`, never the executor directly: see [Gestures and menus](#gestures-and-menus).

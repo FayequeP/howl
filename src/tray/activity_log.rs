@@ -1277,6 +1277,28 @@ mod tests {
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
+    /// A value typed through a window message (`WM_SETTEXT`) is typed text like any
+    /// other: the log remembers and hides it, and never holds it.
+    #[test]
+    fn a_window_message_typed_value_never_reaches_the_log() {
+        let (log, path) = temp_log("window-message");
+        let secret = "SECRET-7731";
+        let typed = report(
+            StepOutcome::Completed(Verification::Verified),
+            Role::Edit,
+            "Notes",
+            Operation::SetValue(secret.into()),
+            false,
+        );
+        log.append(&Entry::step(&format!("type {secret} into Notes"), &typed))
+            .unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains(secret), "{secret} leaked into:\n{text}");
+        assert!(text.contains("action: type 11 characters (text not logged)"));
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
     /// Some edit and combo boxes report what they hold as their name, so the typed text
     /// or the field's content would come back through the control column.
     #[test]
