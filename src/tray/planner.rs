@@ -15066,6 +15066,7 @@ mod tray {
                 &|_| {},
                 &|| false,
                 &|_| {},
+                &CorrectionLine::default(),
             );
             assert_eq!((window, asked), (None, false));
             assert_eq!(result.outcome, StepOutcome::Unmatched);
