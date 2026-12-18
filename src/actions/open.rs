@@ -225,17 +225,19 @@ pub fn is_shown(name: &str, shown: &str) -> bool {
 }
 
 /// Whether `name` repeats `caption`, a window title or selector the planner was shown:
-/// [`is_shown`], or the start of it, with or without a leading "the", once read as
-/// [`target`] reads it.
+/// [`is_shown`], or the start of it, with or without a leading "the". Each of `name` and
+/// `caption` is compared as written and as [`target`] reads it.
 pub fn quotes_caption(name: &str, caption: &str) -> bool {
-    let name = operand(name);
-    let start = key(&flat(caption));
-    let quotes = |name: &str| {
+    let quotes = |name: &str, caption: &str| {
         let name = key(&flat(name));
         let name = name.trim_end_matches('…').trim_end();
-        is_shown(name, caption) || (!name.is_empty() && start.starts_with(name))
+        is_shown(name, caption) || (!name.is_empty() && key(&flat(caption)).starts_with(name))
     };
-    quotes(name) || without_the(name).is_some_and(quotes)
+    [name, operand(name)].into_iter().any(|name| {
+        [caption, operand(caption)].into_iter().any(|caption| {
+            quotes(name, caption) || without_the(name).is_some_and(|rest| quotes(rest, caption))
+        })
+    })
 }
 
 /// Open windows, front first, as a list for the planner names them: each by a selector

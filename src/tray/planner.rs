@@ -472,8 +472,8 @@ struct State<'d, 'p> {
     opens_window: Option<(String, Option<String>)>,
     /// The window titles the model was last shown, which an open may name.
     shown_windows: Vec<String>,
-    /// Every window title the task listed or read, which the activity log never names
-    /// an open by.
+    /// Every window title the task listed or read, in this run and the task's earlier
+    /// ones, which the activity log never names an open by.
     seen_windows: Vec<String>,
 }
 
@@ -1319,6 +1319,8 @@ pub struct PlanTask {
     task: Task,
     ids: Ids,
     typed: Typed,
+    /// Every window title the task listed or read, kept in memory across its questions.
+    seen_windows: Vec<String>,
     /// For a task that finishes a saved task's replay: why the replay stopped, said
     /// first when the task itself runs nothing.
     replayed: Option<String>,
@@ -1342,6 +1344,7 @@ pub fn task(instruction: &str) -> PlanTask {
         task: Task::new(instruction, Limits::default()),
         ids: Ids::default(),
         typed: Typed::default(),
+        seen_windows: Vec::new(),
         replayed: None,
     }
 }
@@ -1360,6 +1363,7 @@ pub fn finish_replay(rest: &Rest, typed: Typed, replayed: &str) -> PlanTask {
         ),
         ids: Ids::default(),
         typed,
+        seen_windows: Vec::new(),
         replayed: Some(replayed.to_owned()),
     }
 }
@@ -1820,7 +1824,7 @@ pub fn run(
         switched: None,
         opens_window: None,
         shown_windows: Vec::new(),
-        seen_windows: Vec::new(),
+        seen_windows: std::mem::take(&mut planned.seen_windows),
     });
     let task = &mut planned.task;
     let outcome = task.run(&mut Boundaries {
@@ -1840,6 +1844,7 @@ pub fn run(
     let last = state.last;
     let words = state.words;
     planned.typed = state.typed;
+    planned.seen_windows = state.seen_windows;
     let typed = &planned.typed;
     let target_of = |op: &Op| {
         let read = last.as_ref()?;
@@ -5685,6 +5690,77 @@ mod tests {
             );
             assert_hidden(&lines, "SyntheticPersonnelRoster");
         }
+    }
+
+    /// An open after the user answers the model's question, of a window the model saw
+    /// before asking and that closed meanwhile, is logged as a window, never by its title.
+    #[test]
+    fn an_open_after_a_question_naming_a_window_seen_before_it_never_logs_it() {
+        let title = "PrivateRoster - Notepad";
+        let mut rig = Rig::new();
+        rig.desk.windows[1].title = title.into();
+        let mut planned = task("Bring the roster into view");
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"The roster is in front"}"#,
+                r#"{"ask":"Do you mean the listed roster?"}"#,
+            ],
+            &[
+                r#"{"act":1,"step":1,"do":"open","app":"PrivateRoster - Notepad","confirm":"Open the roster?"}"#,
+            ],
+        ]);
+        assert!(rig.run(&mut planned, &mut model, true, usize::MAX).asked);
+        assert!(model.prompts[0].user.contains(&format!("\"{title}\"")));
+        let mut asked = Asked::default();
+        let now = Instant::now();
+        asked.keep(1, planned, now);
+        rig.desk.closed.borrow_mut().push(title.into());
+        let mut planned = asked.take(1, true, now).expect("same task continues");
+        planned.instruct("Yes, that one");
+        rig.run(&mut planned, &mut model, true, usize::MAX);
+        assert!(
+            !model.prompts[1]
+                .user
+                .lines()
+                .any(|line| line.starts_with("Open windows:") && line.contains(title))
+        );
+        let lines = rig.log_lines();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("result: could not act")),
+            "{lines:#?}"
+        );
+        assert_hidden(&lines, "PrivateRoster");
+    }
+
+    /// A declined open that copies a title starting with a quote, from a dialog that
+    /// closed after the prompt, is logged as a window, never by the title.
+    #[test]
+    fn a_declined_open_copying_a_title_that_starts_with_a_quote_never_logs_it() {
+        let mut rig = Rig::new();
+        let title = "\"PrivateDraft\" - Properties";
+        rig.desk.windows[0].title = title.into();
+        rig.desk.windows[0].title_after_first_read = Some("Untitled - Notepad".into());
+        rig.desk.selector_windows = vec![notepad_window(2, "Untitled - Notepad")];
+        let act = format!(
+            r#"{{"act":1,"step":1,"do":"open","app":{}}}"#,
+            serde_json::to_string(title).unwrap()
+        );
+        let mut model = model(&[&[r#"{"step":1,"goal":"The properties are open"}"#, &act]]);
+        rig.run(
+            &mut task("Open the properties"),
+            &mut model,
+            false,
+            usize::MAX,
+        );
+        assert!(
+            model.prompts[0]
+                .user
+                .contains(&format!("Window: {title}\n"))
+        );
+        let lines = rig.log_lines();
+        assert_hidden(&lines, "PrivateDraft");
     }
 
     /// An open of a window the model saw on an earlier turn, which closed before the
