@@ -1413,7 +1413,7 @@ impl App {
             self.hands_free = HandsFree::start(self.command, STOP_EVENT).ok();
         }
         if let Some(hands_free) = &self.hands_free {
-            hands_free.set_mode(mode);
+            hands_free.set_mode(mode, self.mic.session());
         }
     }
 
@@ -1426,9 +1426,11 @@ impl App {
                 _ => return,
             };
             match heard {
-                Heard::Utterance(text) => {
-                    self.mic.queue(text);
-                    self.run_waiting();
+                Heard::Utterance { session, text } => {
+                    if self.mic.accepts(session) {
+                        self.mic.queue(text);
+                        self.run_waiting();
+                    }
                 }
                 Heard::Idle => self.close_mic(),
                 Heard::Failed => self.mic_failed(),
@@ -1439,7 +1441,10 @@ impl App {
     /// Run the utterances that waited: one at a time, while the microphone is open
     /// and no command runs.
     fn run_waiting(&mut self) {
-        while let Some(text) = self.mic.next(self.voice_status.stop_applies(self.asking)) {
+        while self.mic.is_open() {
+            let Some(text) = self.mic.next(self.voice_status.stop_applies(self.asking)) else {
+                return;
+            };
             self.run_heard(text);
         }
     }

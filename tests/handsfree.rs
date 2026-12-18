@@ -4,7 +4,7 @@
 use howlpc::voice::{
     DecodeUpdate, PcmCapture, SAMPLE_RATE, SpeechDecoder,
     contract::VoiceUnavailable,
-    handsfree::{FRAME, IDLE_SECONDS, Listen, ListenEvent, Mode},
+    handsfree::{FRAME, IDLE_SECONDS, Listen, ListenEvent, Mode, StopDecoder, StopHearing},
 };
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
@@ -49,6 +49,8 @@ impl PcmCapture for Capture {
 #[derive(Default)]
 struct Decoder {
     updates: VecDeque<DecodeUpdate>,
+    /// Where the first word of each segment began, handed out one per segment.
+    begins: VecDeque<Option<u64>>,
     final_text: String,
     started: usize,
     finished: usize,
@@ -79,6 +81,14 @@ impl Decoder {
             ..Self::default()
         }
     }
+
+    /// Where the words of its segments began, in ms of the stop stream.
+    fn starting_at(self, begins: impl IntoIterator<Item = Option<u64>>) -> Self {
+        Self {
+            begins: begins.into_iter().collect(),
+            ..self
+        }
+    }
 }
 
 impl SpeechDecoder for Decoder {
@@ -106,6 +116,33 @@ impl SpeechDecoder for Decoder {
 
     fn discard(&mut self) {
         self.discarded += 1;
+    }
+}
+
+/// The stop check with one recognizer: what the constrained grammar heard is also
+/// what the open recognizer heard, and the segment's words began where the test says.
+impl StopDecoder for Decoder {
+    fn start(&mut self) -> Result<(), VoiceUnavailable> {
+        SpeechDecoder::start(self)
+    }
+
+    fn accept(&mut self, pcm: &[i16]) -> Result<Option<StopHearing>, VoiceUnavailable> {
+        match SpeechDecoder::accept(self, pcm)? {
+            DecodeUpdate::Segment(text) => Ok(Some(StopHearing {
+                open: text.clone(),
+                constrained: text,
+                started_ms: self.begins.pop_front().flatten(),
+            })),
+            DecodeUpdate::Partial(_) => Ok(None),
+        }
+    }
+
+    fn finish(&mut self) -> Result<Option<StopHearing>, VoiceUnavailable> {
+        SpeechDecoder::finish(self).map(|_| None)
+    }
+
+    fn discard(&mut self) {
+        SpeechDecoder::discard(self)
     }
 }
 
@@ -228,7 +265,9 @@ fn a_segment_cut_by_the_tail_discard_is_dropped_whole() {
     let stop = Decoder::answering((0..6).map(|n| match n {
         4 | 5 => DecodeUpdate::Segment("stop".into()),
         _ => DecodeUpdate::Partial(String::new()),
-    }));
+    }))
+    // The first segment's words began inside the discarded window, the second's after it.
+    .starting_at([Some(0), Some(2000)]);
     let capture = Capture::default();
     let mut listen = Listen::new(capture.clone(), Decoder::default(), stop);
     listen.start().unwrap();
@@ -354,23 +393,12 @@ mod real_vosk {
     use super::*;
     use howlpc::voice::{
         pcm::{AudioFormat, PcmResampler, parse_wave_format},
-        windows::Vosk,
+        windows::{StopCheck, Vosk},
     };
     use std::{env, path::PathBuf, process::Command};
 
     fn path(key: &str) -> PathBuf {
         PathBuf::from(env::var_os(key).unwrap_or_else(|| panic!("missing {key}")))
-    }
-
-    /// The PCM of a WAV written by espeak-ng, resampled to the microphone's rate.
-    fn speech(text: &str) -> Vec<i16> {
-        let wav = Command::new("espeak-ng")
-            .args(["-v", "en-us", "-s", "150", "--stdout", text])
-            .output()
-            .expect("espeak-ng is installed")
-            .stdout;
-        let (format, data) = wav_pcm(&wav).expect("a WAV from espeak-ng");
-        PcmResampler::new(format, SAMPLE_RATE).convert_bytes(data)
     }
 
     fn wav_pcm(wav: &[u8]) -> Option<(AudioFormat, &[u8])> {
@@ -403,29 +431,138 @@ mod real_vosk {
         None
     }
 
+    /// Speech for `text` from espeak-ng, resampled to the microphone's rate.
+    fn speech_in(voice: &str, speed: &str, text: &str) -> Vec<i16> {
+        let wav = Command::new("espeak-ng")
+            .args(["-v", voice, "-s", speed, "--stdout", text])
+            .output()
+            .expect("espeak-ng is installed")
+            .stdout;
+        let (format, data) = wav_pcm(&wav).expect("a WAV from espeak-ng");
+        PcmResampler::new(format, SAMPLE_RATE).convert_bytes(data)
+    }
+
+    /// The speech with silence around it, as the microphone would deliver it.
+    fn padded(audio: Vec<i16>) -> Vec<i16> {
+        let silence = vec![0; SAMPLE_RATE as usize];
+        silence
+            .iter()
+            .chain(&audio)
+            .chain(&silence)
+            .chain(&silence)
+            .copied()
+            .collect()
+    }
+
+    /// Room noise at about `dbfs` below full scale, from a fixed seed so a run repeats.
+    fn room_noise(samples: usize, dbfs: i32) -> Vec<i16> {
+        let amplitude = 32767.0 * 10f64.powi(dbfs / 20) * 3f64.sqrt();
+        let mut seed = 7u64;
+        (0..samples)
+            .map(|_| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let x = (seed >> 33) as f64 / (1u64 << 31) as f64;
+                ((x * 2.0 - 1.0) * amplitude) as i16
+            })
+            .collect()
+    }
+
+    fn over_room_noise(mut audio: Vec<i16>, dbfs: i32) -> Vec<i16> {
+        let noise = room_noise(audio.len(), dbfs);
+        for (sample, noise) in audio.iter_mut().zip(noise) {
+            *sample = sample.saturating_add(noise);
+        }
+        audio
+    }
+
+    /// A 10 ms click at 100 ms, as a key press or a startup sound makes.
+    fn with_click(mut audio: Vec<i16>) -> Vec<i16> {
+        let at = SAMPLE_RATE as usize / 10;
+        for (n, sample) in audio
+            .iter_mut()
+            .enumerate()
+            .skip(at)
+            .take(SAMPLE_RATE as usize / 100)
+        {
+            *sample = sample.saturating_add(if (n / 8) % 2 == 0 { 200 } else { -200 });
+        }
+        audio
+    }
+
+    /// Whether the real stop check hears a stop in `audio`.
+    fn stopped(open: &Vosk, audio: Vec<i16>) -> bool {
+        let stop = StopCheck::new(open).unwrap();
+        let capture = Capture::with(audio.chunks(FRAME).map(<[i16]>::to_vec));
+        let mut listen = Listen::new(capture, open.open_vocabulary(), stop);
+        listen.start().unwrap();
+        listen.set_mode(Mode::Stop);
+        let mut events = Vec::new();
+        while let Some(event) = listen.poll().unwrap() {
+            events.push(event);
+        }
+        events.contains(&ListenEvent::Stop)
+    }
+
     #[test]
     #[ignore = "requires the local Vosk runtime and model (VOSK_DLL, VOSK_MODEL) and espeak-ng"]
     fn the_real_recognizer_only_stops_on_a_whole_stop_phrase() {
         let open = Vosk::load(&path("VOSK_DLL"), &path("VOSK_MODEL")).unwrap();
-        let silence = vec![0; SAMPLE_RATE as usize];
-        for (text, stops) in [("stop", true), ("stop the music", false)] {
-            let mut audio = silence.clone();
-            audio.extend(speech(text));
-            audio.extend(&silence);
-            audio.extend(&silence);
-            let capture = Capture::with(audio.chunks(FRAME).map(<[i16]>::to_vec));
-            let mut listen = Listen::new(capture, open.open_vocabulary(), open.open_vocabulary());
-            listen.start().unwrap();
-            listen.set_mode(Mode::Stop);
-            let mut events = Vec::new();
-            while let Some(event) = listen.poll().unwrap() {
-                events.push(event);
+        let mut counts = std::collections::BTreeMap::new();
+        for text in [
+            "stop",
+            "cancel",
+            "stop it",
+            "howl stop",
+            "stop howl",
+            "don't stop",
+            "stop and save",
+            "stop this",
+            "shop",
+        ] {
+            for voice in ["en-us", "en", "en-us+f3"] {
+                for speed in ["150", "175"] {
+                    let stopped = stopped(&open, padded(speech_in(voice, speed, text)));
+                    println!(
+                        "{voice} {speed} {text:?} -> {}",
+                        if stopped { "STOP" } else { "-" }
+                    );
+                    *counts.entry(text).or_insert(0) += usize::from(stopped);
+                }
             }
-            assert_eq!(
-                events.contains(&ListenEvent::Stop),
-                stops,
-                "{text:?} -> {events:?}"
-            );
         }
+        for text in ["stop", "cancel", "stop it", "howl stop", "stop howl"] {
+            assert!(counts[text] >= 5, "{text:?} stopped {} of 6", counts[text]);
+        }
+        for text in ["don't stop", "stop and save", "stop this", "shop"] {
+            assert_eq!(counts[text], 0, "{text:?} stopped {} of 6", counts[text]);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the local Vosk runtime and model (VOSK_DLL, VOSK_MODEL) and espeak-ng"]
+    fn a_stop_after_startup_noise_still_stops() {
+        let open = Vosk::load(&path("VOSK_DLL"), &path("VOSK_MODEL")).unwrap();
+        for onset_ms in [750, 1500, 3000] {
+            let mut audio = vec![0; SAMPLE_RATE as usize * onset_ms / 1000];
+            audio.extend(speech_in("en-us", "150", "stop"));
+            audio.extend(vec![0; SAMPLE_RATE as usize * 2]);
+            let audio = with_click(over_room_noise(audio, -50));
+            assert!(stopped(&open, audio), "a stop at {onset_ms} ms");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the local Vosk runtime and model (VOSK_DLL, VOSK_MODEL) and espeak-ng"]
+    fn the_first_stop_of_a_task_is_heard_over_room_noise() {
+        let open = Vosk::load(&path("VOSK_DLL"), &path("VOSK_MODEL")).unwrap();
+        let mut audio = vec![0; SAMPLE_RATE as usize / 2];
+        audio.extend(speech_in("en-us", "150", "stop"));
+        audio.extend(vec![0; SAMPLE_RATE as usize * 2]);
+        assert!(
+            stopped(&open, over_room_noise(audio, -50)),
+            "the first stop of the task"
+        );
     }
 }

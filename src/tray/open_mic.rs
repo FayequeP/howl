@@ -9,6 +9,9 @@ use std::collections::VecDeque;
 pub struct OpenMic {
     enabled: bool,
     open: bool,
+    /// Which open-mic session this is: it changes each time the mic opens, so speech
+    /// the listener heard before a close can be told from speech of a later session.
+    session: u64,
     /// Utterances heard but not run yet, oldest first.
     waiting: VecDeque<String>,
 }
@@ -18,6 +21,7 @@ impl OpenMic {
         Self {
             enabled,
             open: false,
+            session: 0,
             waiting: VecDeque::new(),
         }
     }
@@ -43,7 +47,21 @@ impl OpenMic {
     pub fn toggle(&mut self) {
         if self.enabled {
             self.open = !self.open;
+            if self.open {
+                self.session += 1;
+            }
         }
+    }
+
+    /// The open session's number, stamped on what the listener hears from now on.
+    pub fn session(&self) -> u64 {
+        self.session
+    }
+
+    /// Whether an utterance stamped `session` still belongs to the open microphone.
+    /// Speech heard before a close is never run, even if it is read after a reopen.
+    pub fn accepts(&self, session: u64) -> bool {
+        self.open && session == self.session
     }
 
     /// Esc twice, the Stop bar or a spoken stop: the microphone closes, what it heard
@@ -182,6 +200,34 @@ mod tests {
         mic.toggle();
         assert_eq!(mic.failed(true), None, "a running command owns the failure");
         assert!(mic.is_open(), "and the mic stays open for it");
+    }
+
+    #[test]
+    fn an_utterance_sent_before_esc_twice_never_runs() {
+        let mut mic = OpenMic::new(true);
+        mic.toggle();
+        // The listener heard this while the mic was open, but the tray reads it only
+        // after Esc twice closed the mic and a push-to-talk command started.
+        let heard = mic.session();
+        mic.stopped();
+        assert!(!mic.accepts(heard), "a closed mic takes nothing");
+        // Even a quick reopen is a new session, and the old speech is not in it.
+        mic.toggle();
+        assert!(!mic.accepts(heard));
+        assert!(
+            mic.accepts(mic.session()),
+            "the new session takes its own speech"
+        );
+    }
+
+    #[test]
+    fn idle_then_utterance_in_one_drain_never_runs() {
+        let mut mic = OpenMic::new(true);
+        mic.toggle();
+        let heard = mic.session();
+        // Idle closes the mic; the utterance that follows in the same drain is stale.
+        mic.stopped();
+        assert!(!mic.accepts(heard));
     }
 
     #[test]

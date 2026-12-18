@@ -29,7 +29,7 @@ use super::{
     streaming::MAX_SECONDS,
 };
 pub use mic::{Microphone, probe_microphone, test_microphone_levels};
-pub use vosk::Vosk;
+pub use vosk::{StopCheck, Vosk};
 
 const RELEASE_POLL_MS: u32 = 15;
 

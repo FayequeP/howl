@@ -9,13 +9,13 @@ use howlpc::{
     voice::{
         PhraseBiased,
         handsfree::{Listen, ListenEvent, Mode},
-        windows::{Microphone, Vosk},
+        windows::{Microphone, StopCheck, Vosk},
     },
 };
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender, TryRecvError},
     },
     thread::{self, JoinHandle},
@@ -37,8 +37,9 @@ const DRAIN: usize = 32;
 /// What the listener heard that the tray must act on.
 #[derive(Debug)]
 pub enum Heard {
-    /// A hands-free instruction, ready to run like a spoken push-to-talk one.
-    Utterance(String),
+    /// A hands-free instruction, ready to run like a spoken push-to-talk one, and the
+    /// open-mic session that heard it.
+    Utterance { session: u64, text: String },
     /// The open microphone heard nothing for its idle limit.
     Idle,
     /// The microphone or the voice engine could not be used.
@@ -48,6 +49,7 @@ pub enum Heard {
 /// The tray's handle on the listener thread. Dropping it closes the thread.
 pub struct HandsFree {
     mode: Arc<AtomicU8>,
+    session: Arc<AtomicU64>,
     quit: Arc<AtomicBool>,
     heard: Receiver<Heard>,
     thread: Option<JoinHandle<()>>,
@@ -58,15 +60,18 @@ impl HandsFree {
     /// heard, the same message Esc twice posts.
     pub fn start(window: HWND, stop_message: u32) -> std::io::Result<Self> {
         let mode = Arc::new(AtomicU8::new(Mode::Off as u8));
+        let session = Arc::new(AtomicU64::new(0));
         let quit = Arc::new(AtomicBool::new(false));
         let (sender, heard) = mpsc::channel();
         let (thread_mode, thread_quit) = (Arc::clone(&mode), Arc::clone(&quit));
+        let thread_session = Arc::clone(&session);
         let window = window.0 as isize;
         let thread = thread::Builder::new()
             .name("howl-hands-free".into())
             .spawn(move || {
                 listen(
                     thread_mode,
+                    thread_session,
                     thread_quit,
                     sender,
                     HWND(window as *mut _),
@@ -75,14 +80,17 @@ impl HandsFree {
             })?;
         Ok(Self {
             mode,
+            session,
             quit,
             heard,
             thread: Some(thread),
         })
     }
 
-    /// What to listen for from now on. The microphone opens for anything but Off.
-    pub fn set_mode(&self, mode: Mode) {
+    /// What to listen for from now on, and the open-mic session that stamps what it
+    /// hears. The microphone opens for anything but Off.
+    pub fn set_mode(&self, mode: Mode, session: u64) {
+        self.session.store(session, Ordering::Relaxed);
         self.mode.store(mode as u8, Ordering::Relaxed);
     }
 
@@ -110,6 +118,7 @@ fn shared_mode(shared: &AtomicU8) -> Mode {
 
 fn listen(
     shared: Arc<AtomicU8>,
+    session: Arc<AtomicU64>,
     quit: Arc<AtomicBool>,
     heard: Sender<Heard>,
     window: HWND,
@@ -151,10 +160,13 @@ fn listen(
                         }
                     }
                 }
-                let result = engine
-                    .as_mut()
-                    .expect("the engine was just loaded")
-                    .run(wanted, &shared, &quit, &heard);
+                let result = engine.as_mut().expect("the engine was just loaded").run(
+                    wanted,
+                    &shared,
+                    session.load(Ordering::Relaxed),
+                    &quit,
+                    &heard,
+                );
                 if let Err(detail) = result {
                     failed = Some(wanted);
                     report(&heard, wanted, detail);
@@ -176,7 +188,7 @@ fn report(heard: &Sender<Heard>, mode: Mode, detail: String) {
 }
 
 struct Engine {
-    listen: Listen<Microphone, PhraseBiased<Vosk, Vosk>, Vosk>,
+    listen: Listen<Microphone, PhraseBiased<Vosk, Vosk>, StopCheck>,
     event: HANDLE,
     window: HWND,
     stop_message: u32,
@@ -192,9 +204,10 @@ impl Engine {
         });
         let engine = Vosk::load(&dll, &model)
             .map_err(|error| format!("Could not load the offline voice engine: {error}"))?;
-        // The stop check reads an open-vocabulary transcript: a recognizer limited to
-        // the stop phrases would force "don't stop" or "shop" into one of them.
-        let stop = engine.open_vocabulary();
+        // The stop check pairs the stop grammar with an open-vocabulary transcript:
+        // the grammar can only propose a stop phrase, and the open one vetoes it.
+        let stop = StopCheck::new(&engine)
+            .map_err(|error| format!("Could not load the offline voice engine: {error}"))?;
         let phrases = engine
             .with_phrases(&vocabulary)
             .map_err(|error| format!("Could not load the offline voice engine: {error}"))?;
@@ -220,6 +233,7 @@ impl Engine {
         &mut self,
         mode: Mode,
         shared: &AtomicU8,
+        session: u64,
         quit: &AtomicBool,
         heard: &Sender<Heard>,
     ) -> Result<(), String> {
@@ -244,7 +258,7 @@ impl Engine {
             for _ in 0..DRAIN {
                 match self.listen.poll() {
                     Ok(Some(ListenEvent::Utterance(text))) => {
-                        let _ = heard.send(Heard::Utterance(text));
+                        let _ = heard.send(Heard::Utterance { session, text });
                     }
                     Ok(Some(ListenEvent::Stop)) => unsafe {
                         let _ = PostMessageW(
