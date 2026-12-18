@@ -284,6 +284,9 @@ impl Task {
             let vision = model.sees_images();
             let image = if vision { hands.observer.look() } else { None };
             self.looks += 1;
+            // An inspect counts once its screenshot is shown, which the request proves
+            // only when the model answers it; until then the plan is kept as it was.
+            let mut unshown = None;
             if image.is_some() {
                 let inspected: Vec<ActId> = self
                     .queue
@@ -295,6 +298,9 @@ impl Task {
                     })
                     .map(|act| act.action.id)
                     .collect();
+                if !inspected.is_empty() {
+                    unshown = Some(self.queue.clone());
+                }
                 for act in inspected {
                     self.queue.confirm(act, "the screenshot was shown".into());
                 }
@@ -425,9 +431,20 @@ impl Task {
                     return Outcome::Stopped;
                 }
                 match stream.next() {
-                    Some(Ok(chunk)) => parser.push(&chunk),
-                    Some(Err(ModelError(message))) => return Outcome::Stuck(Stuck::Model(message)),
+                    Some(Ok(chunk)) => {
+                        unshown = None;
+                        parser.push(&chunk);
+                    }
+                    Some(Err(ModelError(message))) => {
+                        if let Some(queue) = unshown.take() {
+                            self.queue = queue;
+                        }
+                        return Outcome::Stuck(Stuck::Model(message));
+                    }
                     None => {
+                        if let Some(queue) = unshown.take() {
+                            self.queue = queue;
+                        }
                         parser.finish();
                         stream_ended = true;
                     }

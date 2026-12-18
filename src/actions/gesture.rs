@@ -427,10 +427,11 @@ pub struct Found {
     pub identity: Option<Vec<i32>>,
     /// `IsPassword`, when it can be read.
     pub password: Option<bool>,
-    /// A generic container or drawing surface rather than a control: a pane, document,
-    /// custom element, group, image or window, whose name says nothing of what is
-    /// painted on it.
-    pub surface: bool,
+    /// A real click target whose name says what a click on it does: a button, menu
+    /// item, link, check box, radio button, tab, split button or combo box, or a list,
+    /// tree or grid item that can be invoked or selected. Anything else, such as text,
+    /// a list, a toolbar, a pane or a custom element, may have anything painted on it.
+    pub click_target: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

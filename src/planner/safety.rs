@@ -624,6 +624,10 @@ pub fn approval_for(
     floor: Impact,
 ) -> Option<ApprovalRequest> {
     let impact = match (classify(action, snapshot), &action.op) {
+        // A point is judged by its model's label alone until Howl reads what is there,
+        // and a label can only add a question: the floor's question comes first, and
+        // the executor asks the label's and what it finds after.
+        (_, Op::Point { .. }) if floor.needs_approval() => floor,
         (Impact::Routine, Op::Type { text, .. }) if !given(text, instructions) => {
             Impact::Unrequested
         }
@@ -1426,6 +1430,16 @@ mod tests {
             ),
             "Drag \"clip\" from 40,50 to 90,50 in \"Untitled - Paint\""
         );
+
+        for label in ["red square", "Install"] {
+            let request = approval_for(&point(Pointer::Click, label), &canvas, &[], Impact::Send)
+                .expect("a saved task's floor asks");
+            assert_eq!(
+                request.impact,
+                Impact::Send,
+                "a label never replaces the floor"
+            );
+        }
 
         let mut asked = point(Pointer::Click, "red square");
         asked.confirm = Some("Fill it?".into());

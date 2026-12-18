@@ -1,5 +1,5 @@
 use super::{
-    action::{ActId, Action, StepId},
+    action::{ActId, Action, Op, StepId},
     boundary::Snapshot,
     reply::Record,
 };
@@ -233,6 +233,9 @@ impl StepQueue {
     fn complete(&self, step: &Step) -> bool {
         step.state == StepState::Queued
             && self.open != Some(step.id)
+            && !self
+                .unconfirmed_points()
+                .any(|act| act.action.step == step.id)
             && !step.acts.is_empty()
             && step.acts.iter().all(|id| {
                 matches!(
@@ -290,6 +293,22 @@ impl StepQueue {
         }
     }
 
+    /// Point actions sent with no change seen that nothing has made good since: no later
+    /// action of the same step had a confirmed effect. Showing a screenshot is no
+    /// effect, so an inspect never makes one good.
+    pub fn unconfirmed_points(&self) -> impl Iterator<Item = &Act> {
+        self.acts.iter().filter(|act| {
+            act.state == ActState::Unverified
+                && matches!(act.action.op, Op::Point { .. })
+                && !self.acts.iter().any(|later| {
+                    later.action.step == act.action.step
+                        && later.action.id > act.action.id
+                        && matches!(later.state, ActState::Verified(_))
+                        && !matches!(later.action.op, Op::Inspect { .. })
+                })
+        })
+    }
+
     /// Confirm an action Howl could see only later, such as an inspect once its
     /// screenshot was shown: its step continues as if it had been confirmed at once.
     pub fn confirm(&mut self, id: ActId, seen: String) {
@@ -336,9 +355,13 @@ impl StepQueue {
             if step.state.finished() {
                 continue;
             }
+            let unconfirmed = self
+                .unconfirmed_points()
+                .any(|act| act.action.step == step.id);
             let status = match &step.state {
                 StepState::Failed(_) => "failed",
                 StepState::Unverified => "was not confirmed",
+                _ if unconfirmed => "has a point action that was not confirmed",
                 StepState::Declined => "was declined",
                 _ if step.acts.is_empty() => "has no actions",
                 _ if blocked => "is held",

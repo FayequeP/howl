@@ -473,20 +473,28 @@ fn in_window(window: HWND, (x, y): (i32, i32)) -> bool {
     unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) == window }
 }
 
-/// See [`Found::surface`].
+/// See [`Found::click_target`].
 #[allow(non_upper_case_globals)]
-fn is_surface(element: &IUIAutomationElement) -> bool {
-    matches!(
-        control_type(element),
+fn is_click_target(element: &IUIAutomationElement) -> bool {
+    match control_type(element) {
         Some(
-            UIA_PaneControlTypeId
-                | UIA_DocumentControlTypeId
-                | UIA_CustomControlTypeId
-                | UIA_GroupControlTypeId
-                | UIA_ImageControlTypeId
-                | UIA_WindowControlTypeId
-        )
-    )
+            UIA_ButtonControlTypeId
+            | UIA_MenuItemControlTypeId
+            | UIA_HyperlinkControlTypeId
+            | UIA_CheckBoxControlTypeId
+            | UIA_RadioButtonControlTypeId
+            | UIA_TabItemControlTypeId
+            | UIA_SplitButtonControlTypeId
+            | UIA_ComboBoxControlTypeId,
+        ) => true,
+        Some(UIA_ListItemControlTypeId | UIA_TreeItemControlTypeId | UIA_DataItemControlTypeId) => {
+            pattern::<IUIAutomationInvokePattern>(element, UIA_InvokePatternId)
+                .is_ok_and(|invoke| invoke.is_some())
+                || pattern::<IUIAutomationSelectionItemPattern>(element, UIA_SelectionItemPatternId)
+                    .is_ok_and(|select| select.is_some())
+        }
+        _ => false,
+    }
 }
 
 #[allow(non_upper_case_globals)]
@@ -519,7 +527,7 @@ impl GestureExecutor for NativeExecutor {
             role: found_role(&element),
             identity: current_runtime_id(&element),
             password: is_password_field(&element),
-            surface: is_surface(&element),
+            click_target: is_click_target(&element),
         })
     }
 
