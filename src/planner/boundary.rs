@@ -4,6 +4,7 @@ use super::{
     safety::ApprovalRequest,
 };
 use std::{
+    fmt,
     hash::{DefaultHasher, Hash, Hasher},
     time::{Duration, Instant},
 };
@@ -86,13 +87,113 @@ pub struct Prompt {
     pub grammar: String,
 }
 
+/// Why a model could not reply. [`ModelFailure::message`] is the text to show, and
+/// the kind lets a caller pick its own fixed words for it without reading that text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelFailure {
+    /// No ChatGPT sign-in is saved for the chosen account.
+    NotSignedIn,
+    /// The ChatGPT sign-in was rejected or could not be renewed.
+    SignInExpired,
+    /// Signed in, but the user has not allowed plan usage.
+    NoPlanPermission,
+    MissingKey,
+    WrongKey,
+    /// Quota, billing or rate limit.
+    Quota,
+    /// A cloud service could not be reached.
+    Network,
+    /// A server on this PC is not answering.
+    Unreachable,
+    /// The provider or the model declined the request.
+    Refused,
+    ModelNotFound,
+    ServiceError,
+    BadReply,
+    CutOff,
+    InvalidSettings,
+    CredentialStore,
+}
+
+impl ModelFailure {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::NotSignedIn => "You are not signed in with ChatGPT. Sign in from model settings.",
+            Self::SignInExpired => {
+                "Your ChatGPT sign-in has expired. Sign in again from model settings."
+            }
+            Self::NoPlanPermission => {
+                "Your ChatGPT sign-in does not allow Howl to use your plan. Sign in again and allow plan usage."
+            }
+            Self::MissingKey => "No API key is saved for this model. Add one in model settings.",
+            Self::WrongKey => "The API key was not accepted. Check it in model settings.",
+            Self::Quota => {
+                "The provider says your quota or rate limit is used up. Try again later, or check your plan and billing."
+            }
+            Self::Network => {
+                "Could not reach the model service. Check your internet connection and try again."
+            }
+            Self::Unreachable => {
+                "The model server on this PC is not answering. Check that it is running at the address in model settings."
+            }
+            Self::Refused => "The model service refused this request.",
+            Self::ModelNotFound => {
+                "The model name in model settings was not found. Check the name and your access to it."
+            }
+            Self::ServiceError => "The model service had a problem. Try again later.",
+            Self::BadReply => "The model sent a reply Howl could not read.",
+            Self::CutOff => "The model's reply was cut off before it finished.",
+            Self::InvalidSettings => {
+                "The model settings are not valid. Choose the model again in model settings."
+            }
+            Self::CredentialStore => {
+                "Could not read or save the key or sign-in in Windows Credential Manager."
+            }
+        }
+    }
+}
+
+impl fmt::Display for ModelFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for ModelFailure {}
+
+/// A failure to get a reply from a model: the text to show, and the fixed kind when
+/// the provider knows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ModelError(pub String);
+pub struct ModelError {
+    pub text: String,
+    pub failure: Option<ModelFailure>,
+}
 
 impl ModelError {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            failure: None,
+        }
+    }
+
     /// The reply to a request that was withheld before it was sent.
     pub fn not_sent() -> Self {
-        Self("the request was not sent".into())
+        Self::new("the request was not sent")
+    }
+
+    /// A provider failure, with the planner's own full stop left to its message.
+    pub fn from_failure(failure: ModelFailure) -> Self {
+        Self {
+            text: failure.message().trim_end_matches('.').to_owned(),
+            failure: Some(failure),
+        }
+    }
+}
+
+impl fmt::Display for ModelError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
     }
 }
 

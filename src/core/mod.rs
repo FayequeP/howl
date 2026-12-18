@@ -95,9 +95,10 @@ impl Engine<'_> {
                 | StepOutcome::Skipped
                 | StepOutcome::PasswordField => SkillStop::Blocked,
                 StepOutcome::ActionFailed(error) => SkillStop::ActionFailed(error),
-                StepOutcome::Unmatched | StepOutcome::Ambiguous | StepOutcome::Shown => {
-                    SkillStop::Unresolved
-                }
+                StepOutcome::Unmatched
+                | StepOutcome::Ambiguous
+                | StepOutcome::Shown
+                | StepOutcome::UnreadWindow => SkillStop::Unresolved,
             };
             return stop(reason);
         }

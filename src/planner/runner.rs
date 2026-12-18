@@ -54,7 +54,7 @@ pub enum Stuck {
     TimeLimit(Duration),
     Repeated { act: ActId, description: String },
     InvalidReplies(String),
-    Model(String),
+    Model(ModelError),
 }
 
 impl fmt::Display for Stuck {
@@ -539,11 +539,11 @@ impl Task {
                         unshown = None;
                         parser.push(&chunk);
                     }
-                    Some(Err(ModelError(message))) => {
+                    Some(Err(error)) => {
                         if let Some(queue) = unshown.take() {
                             self.queue = queue;
                         }
-                        return Outcome::Stuck(Stuck::Model(message));
+                        return Outcome::Stuck(Stuck::Model(error));
                     }
                     None => {
                         if let Some(queue) = unshown.take() {

@@ -124,6 +124,6 @@ impl std::error::Error for LocalModelError {}
 
 impl From<LocalModelError> for ModelError {
     fn from(error: LocalModelError) -> Self {
-        ModelError(error.to_string())
+        ModelError::new(error.to_string())
     }
 }
