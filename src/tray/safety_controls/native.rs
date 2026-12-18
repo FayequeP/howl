@@ -458,22 +458,45 @@ fn observe(
     // While Howl types in front, the user's Esc pauses the command too; Esc twice stops it.
     let touched =
         touched || (!ours && input == Input::KeyDown(VK_ESCAPE) && DRIVING.load(Ordering::SeqCst));
-    if touched && let Some(controls) = controls() {
+    if touched {
+        post_pause();
+    }
+}
+
+/// Pause the command as for any touch: the latch at once, so typing in front halts
+/// before its next key, and the bar once the owner window runs the posted message.
+fn post_pause() {
+    if let Some(controls) = controls() {
         controls.pause.touched();
     }
-    if touched && !PAUSE_POSTED.swap(true, Ordering::SeqCst) {
-        let owner = OWNER.load(Ordering::SeqCst);
-        if owner != 0 {
-            unsafe {
-                let _ = PostMessageW(
-                    Some(HWND(owner as *mut _)),
-                    PAUSE_EVENT,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
-            }
+    if PAUSE_POSTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let owner = OWNER.load(Ordering::SeqCst);
+    if owner != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(owner as *mut _)),
+                PAUSE_EVENT,
+                WPARAM(0),
+                LPARAM(0),
+            );
         }
     }
+}
+
+/// See [`InputWatch::moved_off`]. When the pointer moved off, the command pauses as
+/// for any touch.
+pub fn pointer_moved_off() -> bool {
+    let moved_off = WATCH
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .is_some_and(InputWatch::moved_off);
+    if moved_off {
+        post_pause();
+    }
+    moved_off
 }
 
 /// Sees every mouse event and always passes it on.
@@ -1042,8 +1065,35 @@ pub fn open_log(path: &Path) -> std::io::Result<()> {
         .map(drop)
 }
 
+/// Drives the input hooks' watch as the hooks do, for tests elsewhere in the tray.
+#[cfg(test)]
+pub(crate) mod hook_probe {
+    use super::*;
+
+    /// Tests that share the controls, the hooks' watch and the box's state.
+    pub(crate) static SERIAL: Mutex<()> = Mutex::new(());
+
+    /// Start watching, as the hooks do when a command starts acting.
+    pub(crate) fn watch() {
+        *WATCH.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(InputWatch::new(now_ms().wrapping_sub(60_000), Some((0, 0))));
+        PAUSE_POSTED.store(false, Ordering::SeqCst);
+    }
+
+    /// A pointer move the mouse hook sees, from Howl's own input (`tagged`) or not.
+    pub(crate) fn pointer_at((x, y): (i32, i32), tagged: bool) {
+        observe(Some(Input::MouseMove { x, y }), None, tagged, false, false);
+    }
+
+    pub(crate) fn stop_watching() {
+        *WATCH.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        PAUSE_POSTED.store(false, Ordering::SeqCst);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::hook_probe::SERIAL;
     use super::*;
     use crate::{
         activity_log::ActivityLog,
@@ -1059,8 +1109,6 @@ mod tests {
     static SEEN_PAUSED: AtomicBool = AtomicBool::new(false);
     static SEEN_RESUMED: AtomicBool = AtomicBool::new(false);
     static SEEN_STOPPED: AtomicBool = AtomicBool::new(false);
-    /// These tests share the controls, the hooks' watch and the box's state.
-    static SERIAL: Mutex<()> = Mutex::new(());
 
     unsafe extern "system" fn test_proc(
         hwnd: HWND,

@@ -171,6 +171,17 @@ impl Drop for Playing {
 }
 
 thread_local! {
+    /// Set while `stop` is asked whether Howl may let go of a mouse button.
+    static RELEASING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the steps on this thread are about to let go of a mouse button, while they
+/// ask whether to stop: where the pointer is now is where a drag drops.
+pub fn releasing() -> bool {
+    RELEASING.with(std::cell::Cell::get)
+}
+
+thread_local! {
     /// Releases the system refused, retried before the next input on this thread. An
     /// executor sends all its input from the one thread its UI Automation objects live on.
     static UNRELEASED: RefCell<Vec<Held>> = const { RefCell::new(Vec::new()) };
@@ -261,7 +272,11 @@ impl Holding<'_> {
         deadline: Instant,
     ) -> Result<(), PlayError> {
         for &step in steps {
-            if stop() {
+            let releasing = matches!(step, InputStep::Release(Held::Mouse(_)));
+            RELEASING.with(|flag| flag.set(releasing));
+            let stopped = stop();
+            RELEASING.with(|flag| flag.set(false));
+            if stopped {
                 return Err(PlayError::Stopped);
             }
             if Instant::now() >= deadline {
