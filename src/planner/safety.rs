@@ -448,10 +448,12 @@ pub fn open_impact(text: &str) -> Impact {
 
 /// Opening `name` as it resolved, judged by what really starts: an app opens without a
 /// question only when what it starts is known to be ordinary, so an installer, script,
-/// terminal or unfamiliar program behind a friendly Start menu name asks. The name can
+/// terminal or unfamiliar program behind a friendly Start menu name asks. A program is
+/// ordinary only when `protected` confirms, from the PC itself, that no user could have
+/// put it there (see [`crate::actions::NativeDesktop::protected`]). The name can
 /// only add a question. A link, draft, folder or path starts what it names. Switching
 /// to an open window launches nothing, so it does not ask.
-pub fn launch_impact(name: &str, opening: &Opening) -> Impact {
+pub fn launch_impact(name: &str, opening: &Opening, protected: &dyn Fn(&str) -> bool) -> Impact {
     let Opening::Launch { runs, .. } = opening else {
         return Impact::Routine;
     };
@@ -462,7 +464,7 @@ pub fn launch_impact(name: &str, opening: &Opening) -> Impact {
         Target::Web(_) | Target::Mail(_) | Target::Folder(_) => open_impact(runs),
         Target::App(id) if id.contains('!') => packaged_impact(id),
         _ => match file_impact(runs) {
-            Impact::Unknown if runs.to_lowercase().ends_with(".exe") && in_system_folder(runs) => {
+            Impact::Unknown if runs.to_lowercase().ends_with(".exe") && protected(runs) => {
                 app_impact(runs.rsplit(['\\', '/']).next().unwrap_or_default())
             }
             impact => impact,
@@ -498,39 +500,6 @@ fn packaged_impact(id: &str) -> Impact {
         true => Impact::Routine,
         false => Impact::Unknown,
     }
-}
-
-/// Known folders that only an administrator can change, as a shell path starts with
-/// them: System, SystemX86, Windows, Program Files, Program Files (x86) and its x64 view.
-const SYSTEM_FOLDER_IDS: &[&str] = &[
-    "{1ac14e77-02e7-4e5d-b744-2eb1ae5198b7}",
-    "{d65231b0-b2f1-4857-a4ce-a8e7c6ea7d27}",
-    "{f38bf404-1d43-42f2-9305-67de0b28fc23}",
-    "{905e63b6-c1bf-494e-b29c-65b732d3d21a}",
-    "{7c5a40ef-a0fb-4bfc-874a-c0f2e0b9fa8e}",
-    "{6d809377-6af0-444b-8957-a3773f02200e}",
-];
-/// The same folders by path, after the drive.
-const SYSTEM_FOLDERS: &[&str] = &[r"\windows\", r"\program files\", r"\program files (x86)\"];
-
-/// Whether `path` is a file in a folder only an administrator can change, so a program
-/// there is the one its name says rather than one a download or another user planted.
-fn in_system_folder(path: &str) -> bool {
-    let lower = path.to_lowercase().replace('/', "\\");
-    if lower.split('\\').any(|part| part == "..") {
-        return false;
-    }
-    let bytes = lower.as_bytes();
-    let on_drive = bytes.len() > 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
-    (on_drive
-        && SYSTEM_FOLDERS
-            .iter()
-            .any(|folder| lower[2..].starts_with(folder)))
-        || SYSTEM_FOLDER_IDS.iter().any(|id| {
-            lower
-                .strip_prefix(id)
-                .is_some_and(|rest| rest.starts_with('\\'))
-        })
 }
 
 fn first_sensitive(impacts: impl IntoIterator<Item = Impact>) -> Impact {
@@ -778,6 +747,57 @@ fn whole_run(line: &str, run: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// The program files this test PC confirms only an administrator could have put in
+    /// place, as [`crate::actions::NativeDesktop::protected`] reads a real PC.
+    fn confirmed(program: &str) -> bool {
+        [
+            r"C:\Windows\notepad.exe",
+            r"C:\Windows\System32\notepad.exe",
+            r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\notepad.exe",
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE",
+            r"C:\Program Files (x86)\Microsoft Office\root\Office16\WINWORD.EXE",
+        ]
+        .contains(&program)
+    }
+
+    #[test]
+    fn a_program_opens_without_asking_only_when_the_pc_confirms_no_user_could_have_placed_it() {
+        use crate::actions::desktop::AppSpec;
+        let launch = |runs: &str| Opening::Launch {
+            app: AppSpec::Path(runs.into()),
+            runs: runs.into(),
+        };
+        for (name, runs) in [
+            ("Paint", r"C:\Windows\Temp\mspaint.exe"),
+            ("Paint", r"C:\Windows\Tasks\mspaint.exe"),
+            (
+                "Paint",
+                r"C:\Windows\System32\spool\drivers\color\mspaint.exe",
+            ),
+            ("Chrome", r"D:\Windows\chrome.exe"),
+            ("Chrome", r"E:\Program Files\Google\chrome.exe"),
+            ("Chrome", r"C:\Program Files\Vendor\chrome.exe"),
+        ] {
+            assert!(
+                launch_impact(name, &launch(runs), &|_| false).needs_approval(),
+                "{runs} unconfirmed asks"
+            );
+            assert_eq!(
+                launch_impact(name, &launch(runs), &|program| program == runs),
+                Impact::Routine,
+                "{runs} confirmed by the PC opens"
+            );
+        }
+        assert_eq!(
+            launch_impact("Terminal", &launch(r"C:\Windows\System32\cmd.exe"), &|_| {
+                true
+            }),
+            Impact::Permissions,
+            "a confirmed shell still asks as one"
+        );
+    }
+
     fn control(name: &str) -> Control {
         Control {
             id: 7,
@@ -1008,7 +1028,7 @@ mod tests {
             ("Downloads", r"C:\Users\me\Downloads", Impact::Routine),
         ] {
             assert_eq!(
-                launch_impact(name, &launch(runs)),
+                launch_impact(name, &launch(runs), &confirmed),
                 impact,
                 "{name} runs {runs}"
             );
@@ -1052,7 +1072,7 @@ mod tests {
             ("Notepad", r"C:\Windows\notepad.exe", Impact::Routine),
         ] {
             assert_eq!(
-                launch_impact(name, &launch(runs)),
+                launch_impact(name, &launch(runs), &confirmed),
                 impact,
                 "{name} runs {runs}"
             );
@@ -1081,7 +1101,7 @@ mod tests {
             ("Paint", "Microsoft.Paint_abc123!App"),
         ] {
             assert!(
-                launch_impact(name, &launch(runs)).needs_approval(),
+                launch_impact(name, &launch(runs), &confirmed).needs_approval(),
                 "{name} runs {runs}"
             );
         }
@@ -1106,7 +1126,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                launch_impact(name, &launch(runs)),
+                launch_impact(name, &launch(runs), &confirmed),
                 Impact::Routine,
                 "{name} runs {runs}"
             );

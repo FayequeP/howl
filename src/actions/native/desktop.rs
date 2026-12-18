@@ -88,6 +88,12 @@ impl NativeDesktop {
     pub fn installed_apps(&self) -> Vec<InstalledApp> {
         installed_apps()
     }
+
+    /// Whether `program` is a file only an administrator could have put in place (see
+    /// [`super::protected::protected`]).
+    pub fn protected(&self, program: &str) -> bool {
+        super::protected::protected(program)
+    }
 }
 
 /// The places [`open::resolve`] looks in on this PC.

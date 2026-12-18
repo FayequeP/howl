@@ -1005,6 +1005,10 @@ impl ReplayHost for LoopHost<'_> {
                     app: match app {
                         AppRef::Name(name) => AppSpec::Name(name.clone()),
                         AppRef::Path(path) => AppSpec::Path(path.clone()),
+                        AppRef::Shell(target) => AppSpec::Shell {
+                            target: target.clone(),
+                            window: crate::actions::open::shell_window(target),
+                        },
                     },
                     timeout: OPEN_TIMEOUT.min(MAX_WAIT),
                 }

@@ -29,6 +29,7 @@ use windows::{
 
 mod desktop;
 mod gesture;
+mod protected;
 pub use desktop::NativeDesktop;
 
 const LEASE_DURATION: Duration = Duration::from_millis(250);

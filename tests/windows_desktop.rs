@@ -1333,3 +1333,28 @@ fn open_downloads_shows_the_downloads_folder() {
     assert_eq!(attribution, Attribution::Title, "{window:?}");
     assert!(window.title.contains("Downloads"), "{window:?}");
 }
+
+#[test]
+fn only_a_system_program_no_user_can_change_counts_as_protected() {
+    let desktop = NativeDesktop::new();
+    let system = PathBuf::from(env::var("SystemRoot").expect("SystemRoot")).join("System32");
+    let notepad = system.join("notepad.exe");
+    assert!(
+        desktop.protected(&notepad.to_string_lossy()),
+        "{} is protected",
+        notepad.display()
+    );
+    assert!(
+        desktop.protected(r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\notepad.exe"),
+        "System32's known-folder form is read from the PC"
+    );
+    let planted = env::temp_dir().join(format!("howl-protected-{}", std::process::id()));
+    fs::create_dir_all(&planted).unwrap();
+    let copy = planted.join("mspaint.exe");
+    fs::copy(&notepad, &copy).unwrap();
+    let protected = desktop.protected(&copy.to_string_lossy());
+    fs::remove_dir_all(&planted).unwrap();
+    assert!(!protected, "a program the user can write is not protected");
+    assert!(!desktop.protected(r"C:\Windows\no-such-program.exe"));
+    assert!(!desktop.protected(r"Z:\Windows\notepad.exe"));
+}

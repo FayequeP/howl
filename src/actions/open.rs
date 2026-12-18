@@ -209,6 +209,16 @@ pub fn listed(title: &str) -> String {
     }
 }
 
+/// Whether `name` is `shown`, a window title or selector a list showed, as the switch
+/// resolver compares them: ignoring case, spacing, quotes and a cut.
+pub fn is_shown(name: &str, shown: &str) -> bool {
+    let name = key(&flat(name));
+    !name.is_empty()
+        && [flat(shown), listed(shown)]
+            .iter()
+            .any(|form| key(form) == name || key(form.trim_end_matches('…')) == name)
+}
+
 /// Open windows, front first, as a list for the planner names them: each by a selector
 /// [`running`] brings back that same window. That is [`listed`] where it does; otherwise
 /// the whole title with the window's id, as `Untitled - Notepad #1234`.
@@ -300,6 +310,27 @@ pub fn running(name: &str, windows: &[WindowInfo]) -> Result<WindowInfo, Desktop
     match (found(name), without_the(name)) {
         (Err(DesktopError::NoMatch), Some(rest)) => found(rest),
         (result, _) => result,
+    }
+}
+
+/// How the window a saved shell target opens is told apart: a Start menu entry by the
+/// program it starts or its app id, and a folder or file by its name.
+pub fn shell_window(target: &str) -> ShellWindow {
+    if let Some(id) = target
+        .get(..17)
+        .filter(|start| start.eq_ignore_ascii_case(r"shell:AppsFolder\"))
+        .map(|_| &target[17..])
+    {
+        return InstalledApp {
+            name: String::new(),
+            id: id.to_owned(),
+            target: None,
+        }
+        .window();
+    }
+    match self::target(target) {
+        Target::Path(path) => ShellWindow::Named(file_name(&path).to_owned()),
+        _ => ShellWindow::Unknown,
     }
 }
 

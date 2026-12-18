@@ -226,7 +226,7 @@ impl ReplayHost for Desktop {
                     .ok_or("not installed")?;
                 self.windows.insert(0, opened.clone());
             }
-            DesktopOperation::Open(AppRef::Path(_)) => return Err("not installed".into()),
+            DesktopOperation::Open(_) => return Err("not installed".into()),
             DesktopOperation::SwitchTo(target) => {
                 let index = self
                     .windows
@@ -3164,4 +3164,31 @@ mod tray_skills {
         assert_eq!(*desk.log.borrow(), ["Invoke Save"]);
         std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
     }
+}
+
+#[test]
+fn a_saved_start_menu_open_keeps_its_route_and_class_and_says_why_it_cannot_open() {
+    let paint = AppRef::Shell(r"shell:AppsFolder\Microsoft.Paint_8wekyb3d8bbwe!App".into());
+    let task = Task {
+        name: "draw".into(),
+        home: None,
+        steps: vec![TaskStep::Open {
+            app: paint.clone(),
+            window: WindowMatch::process("mspaint"),
+            impact: Impact::Install,
+        }],
+    };
+    let tasks = vec![task.clone()];
+    assert_eq!(decode_tasks(&encode_tasks(&tasks)), Ok(tasks));
+
+    let mut desktop = Desktop::new(vec![browser()]);
+    let outcome = replay_task(&task, &[], &mut desktop, TIMEOUT);
+    assert_eq!(desktop.asked.len(), 1, "a saved installer asks again");
+    assert_eq!(desktop.asked[0].impact, Impact::Install);
+    assert_eq!(desktop.desktop, [DesktopOperation::Open(paint)]);
+    let said = outcome.to_string();
+    assert!(
+        said.contains("Stopped at step 1") && said.contains("not installed"),
+        "{said}"
+    );
 }

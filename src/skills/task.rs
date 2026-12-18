@@ -214,6 +214,9 @@ pub enum AppRef {
     Name(String),
     /// An absolute path to the program.
     Path(PathBuf),
+    /// What the shell opens, as a Start menu entry (`shell:AppsFolder\<id>`), folder,
+    /// file or link is opened.
+    Shell(String),
 }
 
 impl AppRef {
@@ -221,6 +224,7 @@ impl AppRef {
         match self {
             AppRef::Name(name) => name.clone(),
             AppRef::Path(path) => path.display().to_string(),
+            AppRef::Shell(target) => target.clone(),
         }
     }
 }

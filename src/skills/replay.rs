@@ -549,10 +549,10 @@ pub fn classify_control(name: &str, operation: &Operation, window: Option<&Windo
 }
 
 /// Class a program launch. Shells, admin tools, installers and programs given only by
-/// path are not routine.
+/// path or shell target are not routine; the class it was saved with still applies.
 pub fn classify_open(app: &AppRef) -> Impact {
     match app {
-        AppRef::Path(_) => Impact::Unknown,
+        AppRef::Path(_) | AppRef::Shell(_) => Impact::Unknown,
         AppRef::Name(name) => {
             let stem = process_stem(name);
             if SHELLS.contains(&stem.as_str()) || ADMIN_TOOLS.contains(&stem.as_str()) {

@@ -36,6 +36,7 @@ use howlpc::{
     },
     skills::{
         record::Executed,
+        replay::stricter,
         session::Rest,
         task::{AppRef, WindowView},
     },
@@ -154,6 +155,9 @@ pub trait Desk {
     /// the front, launching nothing. On success the scope is that window. Returns `true`
     /// once it is in front, and its program's image name for the activity log.
     fn switch(&mut self, window: &str) -> Result<(bool, String), String>;
+    /// Whether `program` is a file only an administrator could have put in place, as
+    /// the PC itself says (see [`howlpc::actions::NativeDesktop::protected`]).
+    fn protected(&self, program: &str) -> bool;
     /// The open app windows, front first, named as [`open::selectors`] names them.
     fn windows(&mut self) -> Vec<String>;
     /// Whether an app window is in front for the desk to act in.
@@ -349,6 +353,18 @@ fn role_name(role: Role) -> &'static str {
     }
 }
 
+/// How a saved task reopens what `app` opened: through the shell route it took, or by
+/// the name, which a replay resolves the same way.
+fn saved_route(app: &str, opening: &Opening) -> AppRef {
+    match opening {
+        Opening::Launch {
+            app: howlpc::actions::desktop::AppSpec::Shell { target, .. },
+            ..
+        } => AppRef::Shell(target.clone()),
+        _ => AppRef::Name(app.to_owned()),
+    }
+}
+
 fn product_impact(impact: Impact) -> ProductImpact {
     match impact {
         Impact::Routine => ProductImpact::Routine,
@@ -436,6 +452,9 @@ struct State<'d, 'p> {
     seen: Option<String>,
     /// The window the latest app launch produced, for the step hook.
     launched: Option<WindowView>,
+    /// How the last open was resolved, as a saved task reopens it, and the class its
+    /// launch was judged at.
+    opened: Option<(AppRef, Impact)>,
     halt: Option<Halt>,
     timeout: Duration,
     /// The user's own instructions, which alone show whether they named a control.
@@ -595,7 +614,7 @@ impl State<'_, '_> {
         let caption = self
             .shown_windows
             .iter()
-            .any(|title| title == app || open::listed(title) == app);
+            .any(|shown| open::is_shown(app, shown));
         let noted = match opening {
             Some(Opening::Switch(window)) => Some((app.to_owned(), Some(window.process.clone()))),
             _ if caption => Some((app.to_owned(), None)),
@@ -693,15 +712,31 @@ impl State<'_, '_> {
                     {
                         launched.map(Executed::SwitchTo)
                     }
-                    Op::Open { app } => Some(Executed::Open {
-                        app: AppRef::Name(app.clone()),
-                        window: launched,
-                    }),
+                    Op::Open { app } => self
+                        .opened
+                        .clone()
+                        .map(|(route, _)| Executed::Open {
+                            app: route,
+                            window: launched,
+                        })
+                        .or_else(|| {
+                            Some(Executed::Open {
+                                app: AppRef::Name(app.clone()),
+                                window: None,
+                            })
+                        }),
                     Op::Switch { .. } => launched.map(Executed::SwitchTo),
                     _ => None,
                 };
                 if let (Some(step), Some(outcome)) = (step, &ran) {
-                    let impact = product_impact(safety::classify(action, table));
+                    let launch = self
+                        .opened
+                        .take()
+                        .map_or(Impact::Routine, |(_, impact)| impact);
+                    let impact = stricter(
+                        product_impact(safety::classify(action, table)),
+                        product_impact(launch),
+                    );
                     self.people.presenter.desk_step(&step, outcome, impact);
                 }
                 if let Some(outcome) = ran {
@@ -760,7 +795,10 @@ impl State<'_, '_> {
                     Ok(opening) => opening,
                     Err(problem) => return failed(problem),
                 };
-                let impact = safety::launch_impact(app, &opening);
+                let desk = &*self.desk;
+                let impact =
+                    safety::launch_impact(app, &opening, &|program| desk.protected(program));
+                self.opened = Some((saved_route(app, &opening), impact));
                 if impact.needs_approval() && *approved != Some(impact) {
                     if !self.confirm_launch(op, app, impact) {
                         return (Execution::Failed(DECLINED_BY_USER.into()), None);
@@ -1418,6 +1456,9 @@ pub trait OpenDesk {
         name: &str,
         opening: &Opening,
     ) -> Result<(Option<WindowInfo>, bool), String>;
+    /// Whether `program` is a file only an administrator could have put in place, as
+    /// the PC itself says (see [`howlpc::actions::NativeDesktop::protected`]).
+    fn protected(&self, program: &str) -> bool;
 }
 
 /// How a no-model open or switch ended.
@@ -1569,7 +1610,7 @@ pub fn quick_carry_out(
         Opening::Launch { .. } => (
             "open",
             "Opening",
-            safety::launch_impact(name, opening),
+            safety::launch_impact(name, opening, &|program| desk.protected(program)),
             safety::quote(&open::for_log(name), 60),
         ),
     };
@@ -1743,6 +1784,7 @@ pub fn run(
         progress: "Step 1".into(),
         seen: None,
         launched: None,
+        opened: None,
         halt: None,
         timeout,
         words: planned.task.user_instructions().join("\n"),
@@ -2021,9 +2063,18 @@ mod quick_tests {
         stop_during_lookup: Option<Rc<Cell<bool>>>,
     }
 
+    /// The programs a test PC says only an administrator could have put in place.
+    fn system_program(program: &str) -> bool {
+        program.starts_with(r"C:\Windows\System32\") || program.starts_with(r"C:\Program Files\")
+    }
+
     impl OpenDesk for Pc {
         fn windows(&mut self) -> Result<Vec<WindowInfo>, DesktopError> {
             Ok(self.windows.clone())
+        }
+
+        fn protected(&self, program: &str) -> bool {
+            system_program(program)
         }
 
         fn opening(&mut self, text: &str) -> Result<Opening, DesktopError> {
@@ -2671,6 +2722,11 @@ mod tests {
     }
 
     impl Desk for FakeDesk {
+        fn protected(&self, program: &str) -> bool {
+            program.starts_with(r"C:\Windows\System32\")
+                || program.starts_with(r"C:\Program Files\")
+        }
+
         fn scope(&mut self) -> &mut dyn Scope {
             if self.nothing_in_front {
                 return &mut self.nowhere;
@@ -2704,10 +2760,14 @@ mod tests {
                     || format!(r"C:\Program Files\{app}\{app}.exe"),
                     |(_, runs)| runs.to_string(),
                 );
-            Ok(Opening::Launch {
-                app: howlpc::actions::desktop::AppSpec::Name(app.into()),
-                runs,
-            })
+            let spec = match runs.contains('!') {
+                true => howlpc::actions::desktop::AppSpec::Shell {
+                    target: format!(r"shell:AppsFolder\{runs}"),
+                    window: howlpc::actions::desktop::ShellWindow::App(runs.clone()),
+                },
+                false => howlpc::actions::desktop::AppSpec::Name(app.into()),
+            };
+            Ok(Opening::Launch { app: spec, runs })
         }
 
         fn open(
@@ -2768,10 +2828,11 @@ mod tests {
         fn scope_window(&mut self) -> Option<(WindowView, usize)> {
             (!self.nothing_in_front).then(|| {
                 let window = &self.windows[self.current];
+                let program = window.title.rsplit(" - ").next().unwrap_or_default();
                 let view = WindowView {
                     title: window.title.clone(),
                     class: String::new(),
-                    process: String::new(),
+                    process: format!("{program}.exe"),
                 };
                 (view, self.current)
             })
@@ -4691,6 +4752,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_caption_the_model_cases_differently_is_never_logged() {
+        let title = "Personnel SyntheticTitle - Notepad";
+        for asked in [
+            "personnel synthetictitle - notepad",
+            "PERSONNEL  SYNTHETICTITLE - NOTEPAD",
+        ] {
+            let mut rig = Rig::new();
+            rig.desk.windows[1].title = title.into();
+            rig.desk.lookup_fails = true;
+            let reply = format!(r#"{{"act":1,"step":1,"do":"open","app":"{asked}"}}"#);
+            let mut declined = model(&[&[r#"{"step":1,"goal":"Notepad is in front"}"#, &reply]]);
+            rig.run(&mut task("open Notepad"), &mut declined, false, usize::MAX);
+            let lines = rig.log_lines();
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("action: open a window")),
+                "{lines:?}"
+            );
+            assert!(
+                !lines
+                    .iter()
+                    .any(|line| line.to_lowercase().contains("synthetictitle")),
+                "{lines:?}"
+            );
+        }
+    }
+
     /// The fields of an activity-log line after its time stamp.
     fn fields(line: &str) -> Vec<&str> {
         line.split(" | ").skip(1).collect()
@@ -4827,6 +4917,125 @@ mod tests {
             }
         ));
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// Runs `replies` with every question approved, noting the steps in a saved-task
+    /// journal, then saves it as "my saved task". Returns the save's result and the saved task.
+    fn plan_and_save(
+        rig: &mut Rig,
+        replies: &[&[&str]],
+    ) -> (
+        howlpc::skills::session::SkillReply,
+        Option<howlpc::skills::task::Task>,
+    ) {
+        let mut presenter = Journaling {
+            journal: Default::default(),
+            acting_in: None,
+        };
+        run(
+            &mut task("do it"),
+            &mut model(replies),
+            &mut rig.desk,
+            People {
+                presenter: &mut presenter,
+                ask: &mut |_: &Question| Some(Answer::Approved),
+                log: &|_| {},
+                stopped: &|| false,
+                model_on: &|| true,
+            },
+            &SystemClock::default(),
+            Duration::from_millis(50),
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "howl-planner-save-{}-{}",
+            std::process::id(),
+            rig.log.borrow().len()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("skills-{:?}.txt", std::thread::current().id()));
+        let mut store = howlpc::skills::FileSkills::open(&path).unwrap();
+        let saved =
+            howlpc::skills::session::save(&mut store, &mut presenter.journal, "my saved task");
+        let task = howlpc::skills::TaskStore::task(&store, "my saved task").cloned();
+        let _ = std::fs::remove_file(&path);
+        (saved, task)
+    }
+
+    #[test]
+    fn a_saved_open_keeps_the_class_its_launch_asked_as() {
+        let mut rig = Rig::new();
+        rig.desk.starts = vec![("Notepad", r"C:\Users\me\Downloads\ExampleSetup.exe")];
+        let (saved, task) = plan_and_save(
+            &mut rig,
+            &[
+                &[
+                    r#"{"step":1,"goal":"Notepad is open"}"#,
+                    r#"{"act":1,"step":1,"do":"open","app":"Notepad"}"#,
+                ],
+                &[r#"{"done":"Opened."}"#],
+            ],
+        );
+        assert!(saved.done, "{}", saved.message);
+        let task = task.expect("saved");
+        assert!(
+            matches!(
+                task.steps[0],
+                howlpc::skills::task::TaskStep::Open {
+                    impact: ProductImpact::Install,
+                    ..
+                }
+            ),
+            "{:?}",
+            task.steps
+        );
+    }
+
+    #[test]
+    fn a_saved_open_keeps_the_start_menu_route_it_opened_by() {
+        let mut rig = Rig::new();
+        rig.desk.starts = vec![("Notepad", "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App")];
+        let (saved, task) = plan_and_save(
+            &mut rig,
+            &[
+                &[
+                    r#"{"step":1,"goal":"Notepad is open"}"#,
+                    r#"{"act":1,"step":1,"do":"open","app":"Notepad"}"#,
+                ],
+                &[r#"{"done":"Opened."}"#],
+            ],
+        );
+        assert!(saved.done, "{}", saved.message);
+        let task = task.expect("saved");
+        let howlpc::skills::task::TaskStep::Open { app, .. } = &task.steps[0] else {
+            panic!("{:?}", task.steps);
+        };
+        assert_eq!(
+            *app,
+            AppRef::Shell(r"shell:AppsFolder\Microsoft.WindowsNotepad_8wekyb3d8bbwe!App".into())
+        );
+    }
+
+    #[test]
+    fn a_planner_run_that_only_switched_saves_as_a_switch_to_that_program() {
+        let mut rig = Rig::new();
+        let (saved, task) = plan_and_save(
+            &mut rig,
+            &[
+                &[
+                    r#"{"step":1,"goal":"Notepad is in front"}"#,
+                    r#"{"act":1,"step":1,"do":"switch","window":"Untitled - Notepad"}"#,
+                ],
+                &[r#"{"done":"Notepad is in front."}"#],
+            ],
+        );
+        assert!(saved.done, "{}", saved.message);
+        let task = task.expect("saved");
+        assert_eq!(
+            task.steps,
+            [howlpc::skills::task::TaskStep::SwitchTo(
+                howlpc::skills::task::WindowMatch::process("notepad")
+            )]
+        );
     }
 
     #[test]
@@ -6794,6 +7003,10 @@ mod tray {
     struct NativeOpen(NativeDesktop);
 
     impl OpenDesk for NativeOpen {
+        fn protected(&self, program: &str) -> bool {
+            self.0.protected(program)
+        }
+
         fn windows(&mut self) -> Result<Vec<WindowInfo>, DesktopError> {
             self.0.windows()
         }
@@ -6829,6 +7042,10 @@ mod tray {
     }
 
     impl Desk for LiveDesk {
+        fn protected(&self, program: &str) -> bool {
+            self.desktop.protected(program)
+        }
+
         fn scope(&mut self) -> &mut dyn Scope {
             match &mut self.scope {
                 Some(scope) => scope,
