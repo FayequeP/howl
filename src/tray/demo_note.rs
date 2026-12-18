@@ -1,10 +1,16 @@
-//! The Try it demo's scratch note: a small window of Howl's own with one single-line text
-//! box, whose value UI Automation sets in the background, so the demo never takes focus.
-//! The demo acts only on this note, and closing it leaves nothing behind: no file is
-//! written.
+//! The Try it demo's scratch note: a small window with one single-line text box, shown
+//! by a second Howl process that does nothing else. Howl acts on it across processes,
+//! as on any app: a focus change UI Automation makes while setting a value in Howl's
+//! own process would bring the note to the front. The demo acts only on this note,
+//! and closing it ends that process and leaves nothing behind: no file is written.
 
 use crate::{live::TargetWindow, wizard};
-use std::sync::OnceLock;
+use std::{
+    env, io,
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
@@ -12,9 +18,12 @@ use windows::{
         System::LibraryLoader::GetModuleHandleW,
         UI::{HiDpi::GetDpiForSystem, WindowsAndMessaging::*},
     },
-    core::{Error, PCWSTR, Result, w},
+    core::{PCWSTR, w},
 };
 
+/// Set on the note's process: the wizard's window rectangle as "left,top,right,bottom",
+/// or empty to open the note at the work area's top left.
+const PLACE: &str = "HOWLPC_DEMO_NOTE";
 const CLASS: PCWSTR = w!("HowlPCDemoNote");
 pub const TITLE: &str = "Howl demo note";
 const FRAME: WINDOW_STYLE = WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0);
@@ -23,6 +32,31 @@ const WIDTH: i32 = 360;
 const HEIGHT: i32 = 76;
 const GAP: i32 = 8;
 const ES_AUTOHSCROLL: u32 = 0x0080;
+const STARTUP: Duration = Duration::from_secs(5);
+
+/// Whether this process was started to show the demo note, and where.
+pub fn requested() -> Option<String> {
+    env::var(PLACE).ok()
+}
+
+/// Show the note and run until it closes. The process does nothing else.
+pub fn serve(place: &str) {
+    let beside = place
+        .split(',')
+        .map(|part| part.trim().parse::<i32>().ok())
+        .collect::<Option<Vec<_>>>()
+        .and_then(|parts| <[i32; 4]>::try_from(parts).ok());
+    if unsafe { create(beside) }.is_err() {
+        return;
+    }
+    unsafe {
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
 
 unsafe extern "system" fn note_proc(
     window: HWND,
@@ -30,133 +64,167 @@ unsafe extern "system" fn note_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    unsafe { DefWindowProcW(window, message, wparam, lparam) }
+    unsafe {
+        if message == WM_DESTROY {
+            PostQuitMessage(0);
+        }
+        DefWindowProcW(window, message, wparam, lparam)
+    }
 }
 
-pub struct DemoNote {
-    window: HWND,
-    #[cfg_attr(not(test), allow(dead_code))]
-    edit: HWND,
-}
-
-impl DemoNote {
-    /// Open an empty note beside `wizard` (or at the work area's top left), shown without
-    /// taking focus. Call on a thread that pumps messages; the note belongs to it.
-    pub fn open(wizard: Option<HWND>) -> Result<Self> {
-        unsafe {
-            let instance = GetModuleHandleW(None)?.into();
-            static REGISTERED: OnceLock<bool> = OnceLock::new();
-            let registered = *REGISTERED.get_or_init(|| {
-                RegisterClassW(&WNDCLASSW {
-                    lpfnWndProc: Some(note_proc),
-                    hInstance: instance,
-                    hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-                    hbrBackground: GetSysColorBrush(COLOR_WINDOW),
-                    lpszClassName: CLASS,
-                    ..Default::default()
-                }) != 0
-            });
-            if !registered {
-                return Err(Error::from_thread());
-            }
-            let dpi = GetDpiForSystem() as i32;
-            let scale = |value: i32| (value * dpi + 48) / 96;
-            let mut frame = RECT {
-                right: scale(WIDTH),
-                bottom: scale(HEIGHT),
-                ..Default::default()
-            };
-            AdjustWindowRectEx(&mut frame, FRAME, false, WINDOW_EX_STYLE(0))?;
-            let size = (frame.right - frame.left, frame.bottom - frame.top);
-            let mut work = RECT::default();
-            SystemParametersInfoW(
-                SPI_GETWORKAREA,
-                0,
-                Some((&raw mut work).cast()),
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            )?;
-            let mut beside = RECT {
-                left: work.left,
-                top: work.top,
-                right: work.left,
-                bottom: work.top,
-            };
-            if let Some(wizard) = wizard {
-                GetWindowRect(wizard, &mut beside)?;
-            }
-            let (x, y) = wizard::note_position(
-                [beside.left, beside.top, beside.right, beside.bottom],
-                size,
-                [work.left, work.top, work.right, work.bottom],
-                scale(GAP),
-            );
-            let title: Vec<u16> = TITLE.encode_utf16().chain([0]).collect();
-            let window = CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                CLASS,
-                PCWSTR(title.as_ptr()),
-                FRAME,
-                x,
-                y,
-                size.0,
-                size.1,
-                None,
+/// Create the note beside `beside`, a window rectangle, and show it without taking focus.
+unsafe fn create(beside: Option<[i32; 4]>) -> windows::core::Result<HWND> {
+    unsafe {
+        let instance = GetModuleHandleW(None)?.into();
+        if RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(note_proc),
+            hInstance: instance,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: GetSysColorBrush(COLOR_WINDOW),
+            lpszClassName: CLASS,
+            ..Default::default()
+        }) == 0
+        {
+            return Err(windows::core::Error::from_thread());
+        }
+        let dpi = GetDpiForSystem() as i32;
+        let scale = |value: i32| (value * dpi + 48) / 96;
+        let mut frame = RECT {
+            right: scale(WIDTH),
+            bottom: scale(HEIGHT),
+            ..Default::default()
+        };
+        AdjustWindowRectEx(&mut frame, FRAME, false, WINDOW_EX_STYLE(0))?;
+        let size = (frame.right - frame.left, frame.bottom - frame.top);
+        let mut work = RECT::default();
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some((&raw mut work).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )?;
+        let (x, y) = wizard::note_position(
+            beside.unwrap_or([work.left, work.top, work.left, work.top]),
+            size,
+            [work.left, work.top, work.right, work.bottom],
+            scale(GAP),
+        );
+        let title: Vec<u16> = TITLE.encode_utf16().chain([0]).collect();
+        let window = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            CLASS,
+            PCWSTR(title.as_ptr()),
+            FRAME,
+            x,
+            y,
+            size.0,
+            size.1,
+            None,
+            None,
+            Some(instance),
+            None,
+        )?;
+        let font = WPARAM(GetStockObject(DEFAULT_GUI_FONT).0 as usize);
+        let child = |class: PCWSTR,
+                     text: PCWSTR,
+                     style: u32,
+                     ex: WINDOW_EX_STYLE,
+                     top: i32,
+                     height: i32| {
+            CreateWindowExW(
+                ex,
+                class,
+                text,
+                WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | style),
+                scale(12),
+                scale(top),
+                scale(WIDTH - 24),
+                scale(height),
+                Some(window),
                 None,
                 Some(instance),
                 None,
-            )?;
-            let font = LPARAM(GetStockObject(DEFAULT_GUI_FONT).0 as isize);
-            let child =
-                |class: PCWSTR, text: PCWSTR, style: u32, ex: WINDOW_EX_STYLE, rect: [i32; 4]| {
-                    CreateWindowExW(
-                        ex,
-                        class,
-                        text,
-                        WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | style),
-                        scale(rect[0]),
-                        scale(rect[1]),
-                        scale(rect[2]),
-                        scale(rect[3]),
-                        Some(window),
-                        None,
-                        Some(instance),
-                        None,
-                    )
-                    .inspect(|control| {
-                        SendMessageW(
-                            *control,
-                            WM_SETFONT,
-                            Some(WPARAM(font.0 as usize)),
-                            Some(LPARAM(1)),
-                        );
-                    })
-                };
-            let made = child(
-                w!("STATIC"),
-                w!("Scratch note. Howl closes it when you leave the Try it step."),
-                0,
-                WINDOW_EX_STYLE(0),
-                [12, 10, WIDTH - 24, 20],
             )
-            .and_then(|_| {
-                child(
-                    w!("EDIT"),
-                    w!(""),
-                    WS_TABSTOP.0 | ES_AUTOHSCROLL,
-                    WS_EX_CLIENTEDGE,
-                    [12, 38, WIDTH - 24, 24],
-                )
-            });
-            let edit = match made {
-                Ok(edit) => edit,
-                Err(error) => {
-                    let _ = DestroyWindow(window);
-                    return Err(error);
-                }
-            };
-            let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
-            Ok(Self { window, edit })
+            .inspect(|control| {
+                SendMessageW(*control, WM_SETFONT, Some(font), Some(LPARAM(1)));
+            })
+        };
+        child(
+            w!("STATIC"),
+            w!("Scratch note. Howl closes it when you leave the Try it step."),
+            0,
+            WINDOW_EX_STYLE(0),
+            10,
+            20,
+        )?;
+        child(
+            w!("EDIT"),
+            w!(""),
+            WS_TABSTOP.0 | ES_AUTOHSCROLL,
+            WS_EX_CLIENTEDGE,
+            38,
+            24,
+        )?;
+        let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+        Ok(window)
+    }
+}
+
+/// The note's process and window. Dropping it ends the process.
+pub struct DemoNote {
+    process: Child,
+    window: HWND,
+}
+
+impl DemoNote {
+    /// Start a second Howl that shows an empty note beside `wizard`, without focus.
+    pub fn open(wizard: Option<HWND>) -> io::Result<Self> {
+        Self::open_with(Command::new(env::current_exe()?), wizard)
+    }
+
+    fn open_with(mut command: Command, wizard: Option<HWND>) -> io::Result<Self> {
+        let mut place = String::new();
+        let mut rect = RECT::default();
+        if let Some(wizard) = wizard
+            && unsafe { GetWindowRect(wizard, &mut rect) }.is_ok()
+        {
+            place = format!("{},{},{},{}", rect.left, rect.top, rect.right, rect.bottom);
         }
+        let process = command
+            .env(PLACE, place)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut note = Self {
+            process,
+            window: HWND::default(),
+        };
+        let deadline = Instant::now() + STARTUP;
+        loop {
+            if let Some(window) = note.find_window() {
+                note.window = window;
+                return Ok(note);
+            }
+            if note.process.try_wait()?.is_some() || Instant::now() >= deadline {
+                return Err(io::Error::other("the demo note did not open"));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The note window of this note's process.
+    fn find_window(&self) -> Option<HWND> {
+        let mut after = None;
+        while let Ok(window) = unsafe { FindWindowExW(None, after, CLASS, None) } {
+            let mut owner = 0;
+            unsafe { GetWindowThreadProcessId(window, Some(&mut owner)) };
+            if owner == self.process.id() && unsafe { IsWindowVisible(window) }.as_bool() {
+                return Some(window);
+            }
+            after = Some(window);
+        }
+        None
     }
 
     pub fn target(&self) -> TargetWindow {
@@ -165,22 +233,12 @@ impl DemoNote {
             title: TITLE.into(),
         }
     }
-
-    #[cfg(test)]
-    fn text(&self) -> String {
-        let mut buffer = [0u16; 256];
-        let len = unsafe { GetWindowTextW(self.edit, &mut buffer) };
-        String::from_utf16_lossy(&buffer[..len.max(0) as usize])
-    }
 }
 
 impl Drop for DemoNote {
     fn drop(&mut self) {
-        unsafe {
-            if IsWindow(Some(self.window)).as_bool() {
-                let _ = DestroyWindow(self.window);
-            }
-        }
+        let _ = self.process.kill();
+        let _ = self.process.wait();
     }
 }
 
@@ -189,109 +247,52 @@ mod tests {
     use super::*;
     use crate::{live, shell::NoPresenter};
     use howlpc::{core::contract::StepOutcome, verification::contract::Verification};
-    use std::{
-        sync::mpsc,
-        thread,
-        time::{Duration, Instant},
-    };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GetForegroundWindow, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
-    /// The note on a thread of its own that pumps its messages, as the tray's window
-    /// thread does, until `close` says to drop it. Reports the note, then its text and
-    /// whether its window outlived it.
-    fn note_thread(
-        opened: mpsc::Sender<(isize, isize)>,
-        close: mpsc::Receiver<()>,
-    ) -> thread::JoinHandle<(String, bool)> {
-        thread::spawn(move || {
-            let note = DemoNote::open(None).expect("open the demo note");
-            let foreground = unsafe { GetForegroundWindow() }.0 as isize;
-            opened.send((note.target().hwnd, foreground)).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(60);
-            while close.try_recv().is_err() && Instant::now() < deadline {
-                unsafe {
-                    let mut msg = MSG::default();
-                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                        let _ = TranslateMessage(&msg);
-                        DispatchMessageW(&msg);
-                    }
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            let text = note.text();
-            let window = note.window;
-            drop(note);
-            (text, unsafe { IsWindow(Some(window)) }.as_bool())
-        })
+    /// The note's process in the live test below: this test binary, running only this.
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn serve_the_note_when_asked() {
+        if let Some(place) = requested() {
+            serve(&place);
+        }
     }
 
-    fn probe_value_pattern(hwnd: isize) {
-        use windows::Win32::{
-            System::Com::{
-                CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-            },
-            UI::Accessibility::*,
+    fn text(window: HWND) -> String {
+        let Ok(edit) = (unsafe { FindWindowExW(Some(window), None, w!("Edit"), None) }) else {
+            return String::new();
         };
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let automation: IUIAutomation =
-                CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).unwrap();
-            let root = automation.ElementFromHandle(HWND(hwnd as *mut _)).unwrap();
-            let all = root
-                .FindAll(
-                    TreeScope_Descendants,
-                    &automation.CreateTrueCondition().unwrap(),
-                )
-                .unwrap();
-            for index in 0..all.Length().unwrap() {
-                let element = all.GetElement(index).unwrap();
-                let value = element.GetCurrentPattern(UIA_ValuePatternId);
-                println!(
-                    "  probe: type {:?} name {:?} class {:?} value pattern {:?} focusable {:?}",
-                    element.CurrentControlType().map(|id| id.0),
-                    element.CurrentName().map(|name| name.to_string()),
-                    element.CurrentClassName().map(|name| name.to_string()),
-                    value.as_ref().map(|_| "yes").map_err(|error| error.code()),
-                    element.CurrentIsKeyboardFocusable(),
-                );
-                if element.CurrentControlType().map(|id| id.0) == Ok(50004) {
-                    let pattern: IUIAutomationValuePattern =
-                        element.GetCurrentPatternAs(UIA_ValuePatternId).unwrap();
-                    let before = GetForegroundWindow().0 as isize;
-                    pattern
-                        .SetValue(&windows::core::BSTR::from("probe"))
-                        .unwrap();
-                    std::thread::sleep(std::time::Duration::from_millis(300));
-                    let after = GetForegroundWindow().0 as isize;
-                    pattern.SetValue(&windows::core::BSTR::from("")).unwrap();
-                    println!("  probe: direct SetValue foreground {before} -> {after}");
-                }
-            }
-        }
+        let mut buffer = [0u16; 256];
+        let len = unsafe {
+            SendMessageW(
+                edit,
+                WM_GETTEXT,
+                Some(WPARAM(buffer.len())),
+                Some(LPARAM(buffer.as_mut_ptr() as isize)),
+            )
+        };
+        String::from_utf16_lossy(&buffer[..len.0.max(0) as usize])
     }
 
     #[test]
     #[ignore = "requires an interactive Windows desktop"]
     fn the_demo_types_its_line_into_the_note_without_focus_and_closing_leaves_nothing() {
-        let (opened_tx, opened) = mpsc::channel();
-        let (close, close_rx) = mpsc::channel();
-        let ui = note_thread(opened_tx, close_rx);
-        let (hwnd, shown_over) = opened.recv().unwrap();
-        thread::sleep(Duration::from_millis(500));
         let before = unsafe { GetForegroundWindow() }.0 as isize;
-        println!("  note {hwnd}; in front when shown: {shown_over}; after settling: {before}");
-        assert_ne!(shown_over, hwnd, "the note opens without taking focus");
-        assert_ne!(before, hwnd, "the note does not take focus after it opens");
-        probe_value_pattern(hwnd);
-        let target = TargetWindow {
-            hwnd,
-            title: TITLE.into(),
-        };
+        let mut command = Command::new(env::current_exe().unwrap());
+        command.args([
+            "demo_note::tests::serve_the_note_when_asked",
+            "--exact",
+            "--ignored",
+        ]);
+        let note = DemoNote::open_with(command, None).expect("open the demo note");
+        let hwnd = note.target().hwnd;
+        thread::sleep(Duration::from_millis(500));
+        let shown = unsafe { GetForegroundWindow() }.0 as isize;
+        println!("  note {hwnd}; in front before: {before}; after it opened: {shown}");
+        assert_ne!(shown, hwnd, "the note opens without taking focus");
 
         let (_, result) = live::run_on_window(
-            &target,
+            &note.target(),
             wizard::DEMO_INSTRUCTION,
             false,
             None,
@@ -306,14 +307,20 @@ mod tests {
         assert_eq!(result.confirmation, None);
         assert_eq!(
             unsafe { GetForegroundWindow() }.0 as isize,
-            before,
+            shown,
             "typing left focus where it was"
         );
+        assert_eq!(text(note.window), wizard::DEMO_LINE);
 
-        close.send(()).unwrap();
-        let (text, outlived) = ui.join().unwrap();
-        assert_eq!(text, wizard::DEMO_LINE);
-        assert!(!outlived, "closing the demo destroys its note");
-        println!("  the demo typed {text:?} into its own note and closed it");
+        let window = note.window;
+        drop(note);
+        assert!(
+            !unsafe { IsWindow(Some(window)) }.as_bool(),
+            "closing the demo ends its note"
+        );
+        println!(
+            "  the demo typed {:?} into its own note and closed it",
+            wizard::DEMO_LINE
+        );
     }
 }

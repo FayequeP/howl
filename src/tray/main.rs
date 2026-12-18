@@ -55,6 +55,10 @@ mod wolf;
 
 #[cfg(windows)]
 fn main() {
+    if let Some(place) = demo_note::requested() {
+        demo_note::serve(&place);
+        return;
+    }
     windows::run();
 }
 
