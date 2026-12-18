@@ -660,14 +660,8 @@ fn work(
                         // starting a second one, and call off anything else.
                         let kept = early
                             .is_some_and(|early| matches!(early.finish(&heard), Early::Kept(_)));
-                        let mut opened_step = None;
-                        if kept && let Some(open) = opened.as_mut() {
-                            let step = open.step().clone();
-                            open.wait();
-                            if open.started() {
-                                opened_step = Some(step);
-                            }
-                        }
+                        let opened_step =
+                            opened.as_mut().and_then(|open| early::settle(kept, open));
                         drop(opened);
                         let text = previewed(&heard, &mut presenter);
                         let finished = instruct(

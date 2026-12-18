@@ -233,11 +233,14 @@ impl DesktopExecutor for NativeDesktop {
             DesktopAction::Open {
                 app: AppSpec::Shell { target, window },
                 timeout,
-            } => shell_open(target, window, *timeout).map(DesktopReport::Opened),
+            } => shell_open(target, window, *timeout, self.gate.as_deref())
+                .map(DesktopReport::Opened),
             DesktopAction::Open { app, timeout } => {
                 open(app, *timeout, self.gate.as_deref()).map(DesktopReport::Opened)
             }
-            DesktopAction::SwitchTo(target) => switch_to(target).map(DesktopReport::Switched),
+            DesktopAction::SwitchTo(target) => {
+                switch_to(target, self.gate.as_deref()).map(DesktopReport::Switched)
+            }
             DesktopAction::Wait { condition, timeout } => {
                 wait(condition, *timeout).map(DesktopReport::Waited)
             }
@@ -638,6 +641,7 @@ fn shell_open(
     target: &str,
     window: &ShellWindow,
     timeout: Duration,
+    gate: Option<&LaunchGate>,
 ) -> Result<OpenReport, DesktopError> {
     if timeout > MAX_WAIT {
         return Err(DesktopError::TimeoutTooLong);
@@ -654,8 +658,18 @@ fn shell_open(
     };
     {
         let _com = ShellCom::enter();
-        unsafe { ShellExecuteExW(&mut info) }
-            .map_err(|error| DesktopError::LaunchFailed(error.message()))?;
+        if !gate_passes(gate) {
+            return Err(DesktopError::CalledOff);
+        }
+        if let Err(error) = unsafe { ShellExecuteExW(&mut info) } {
+            if let Some(gate) = gate {
+                gate.failed();
+            }
+            return Err(DesktopError::LaunchFailed(error.message()));
+        }
+        if let Some(gate) = gate {
+            gate.started();
+        }
     }
     let process_id = match info.hProcess.is_invalid() {
         true => 0,
@@ -695,8 +709,14 @@ fn shell_open(
     })
 }
 
-fn switch_to(target: &WindowSelector) -> Result<SwitchReport, DesktopError> {
+fn switch_to(
+    target: &WindowSelector,
+    gate: Option<&LaunchGate>,
+) -> Result<SwitchReport, DesktopError> {
     let window = resolve(target)?;
+    if !gate_passes(gate) {
+        return Err(DesktopError::CalledOff);
+    }
     let hwnd = handle(window.window);
     let restored = unsafe { IsIconic(hwnd) }.as_bool();
     if restored {
@@ -717,6 +737,13 @@ fn switch_to(target: &WindowSelector) -> Result<SwitchReport, DesktopError> {
             foreground: foreground(),
         };
         if report.activated() || start.elapsed() >= SWITCH_SETTLE {
+            if let Some(gate) = gate {
+                if report.activated() {
+                    gate.started();
+                } else {
+                    gate.failed();
+                }
+            }
             return Ok(report);
         }
         thread::sleep(POLL);

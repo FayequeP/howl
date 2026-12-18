@@ -289,7 +289,7 @@ pub fn open(
     };
     match desktop.execute(&action) {
         Ok(DesktopReport::Opened(report)) => report.window.map(|(window, _)| window),
-        Ok(DesktopReport::Switched(report)) => Some(report.window),
+        Ok(DesktopReport::Switched(report)) => report.activated().then_some(report.window),
         _ => None,
     }
 }
@@ -301,7 +301,7 @@ pub fn open(
 pub struct EarlyOpen {
     step: Step,
     gate: Arc<LaunchGate>,
-    worker: Option<JoinHandle<(bool, Option<WindowInfo>)>>,
+    worker: Option<JoinHandle<Option<WindowInfo>>>,
 }
 
 impl EarlyOpen {
@@ -312,12 +312,9 @@ impl EarlyOpen {
         D: DesktopExecutor + Send + 'static,
     {
         let run = step.clone();
-        let worker_gate = gate.clone();
         let worker = thread::spawn(move || {
             let mut desktop = desktop;
-            let window = open(&mut desktop, &run, timeout);
-            let ran = window.is_some() || worker_gate.started_yet();
-            (ran, window)
+            open(&mut desktop, &run, timeout)
         });
         Self {
             step,
@@ -341,15 +338,21 @@ impl EarlyOpen {
         self.gate.started_yet()
     }
 
-    /// Waits for the early step to end and returns the window it opened, if any. A
-    /// completed step counts as started from then on, a switch included.
+    /// Waits for the early step to end and returns the window it opened, if any.
     pub fn wait(&mut self) -> Option<WindowInfo> {
-        let (ran, window) = self.worker.take()?.join().ok()?;
-        if ran {
-            self.gate.completed();
-        }
-        window
+        self.worker.take()?.join().ok()?
     }
+}
+
+/// Settles the early step once the final words are known: a kept step is waited for,
+/// anything else is called off, and the step is returned when it had already run so
+/// Stop can report it even though the final words dropped it.
+pub fn settle(kept: bool, open: &mut EarlyOpen) -> Option<Step> {
+    let step = open.step().clone();
+    if kept {
+        open.wait();
+    }
+    open.call_off().map(|_| step)
 }
 
 impl Drop for EarlyOpen {
@@ -439,7 +442,7 @@ mod tests {
     use crate::actions::{
         desktop::{
             AppSpec, DesktopError, DesktopExecutor, DesktopReport, FixtureDesktop, LaunchGate,
-            WindowInfo, WindowRef,
+            ShellWindow, WindowInfo, WindowRef,
         },
         open::{self, InstalledApp, KnownFolder, Places},
     };
@@ -939,6 +942,160 @@ mod tests {
         stopped.store(true, Ordering::Relaxed);
         assert_eq!(launches.call_off(7), None, "the launch had not started");
         assert!(!gate.start(), "a called-off launch never starts");
+    }
+
+    /// A desktop that reports on `done` once an action has finished, so a test can
+    /// look at the gate right after the action without joining the early thread.
+    struct Signalled {
+        desktop: FixtureDesktop,
+        done: mpsc::Sender<()>,
+    }
+
+    impl DesktopExecutor for Signalled {
+        fn is_simulated(&self) -> bool {
+            true
+        }
+
+        fn execute(&mut self, action: &DesktopAction) -> Result<DesktopReport, DesktopError> {
+            let result = self.desktop.execute(action);
+            let _ = self.done.send(());
+            result
+        }
+    }
+
+    /// A Start-menu launch, as the early rule emits for a packaged app.
+    fn shell_step(name: &str) -> Step {
+        Step::Launch {
+            name: name.into(),
+            opening: Opening::Launch {
+                app: AppSpec::Shell {
+                    target: format!(r"shell:AppsFolder\{name}"),
+                    window: ShellWindow::Program(name.into()),
+                },
+                runs: format!("{name}.exe"),
+            },
+        }
+    }
+
+    #[test]
+    fn stop_while_speaking_after_an_early_shell_open_reports_it() {
+        let launches = EarlyLaunches::default();
+        let step = shell_step("notepad");
+        let (gate, may_start) = launches.register(7, &step, &|| false);
+        assert!(may_start);
+        let mut fixture =
+            FixtureDesktop::new([("notepad.exe".to_owned(), "Untitled - Notepad".to_owned())]);
+        fixture.gate = Some(gate.clone());
+        let (done, ran) = mpsc::channel();
+        let open = EarlyOpen::start(
+            Signalled {
+                desktop: fixture,
+                done,
+            },
+            gate,
+            step,
+            MS(500),
+        );
+        ran.recv_timeout(MS(1_000)).expect("the shell launch ran");
+        // Listening Stop never joins the worker; the shared gate must already know.
+        let stopped_step = launches.call_off(7).expect("the shell open is reported");
+        let said = stopped(Some(&stopped_step));
+        assert_eq!(said, "Stopped. Opened notepad.");
+        assert!(!said.contains("Nothing was run"));
+        drop(open);
+    }
+
+    #[test]
+    fn stop_after_an_early_switch_reports_it() {
+        let running = window(4_100, "Untitled - Notepad", "notepad.exe");
+        let launches = EarlyLaunches::default();
+        let step = Step::Switch {
+            name: "notepad".into(),
+            window: running.clone(),
+        };
+        let (gate, may_start) = launches.register(8, &step, &|| false);
+        assert!(may_start);
+        let mut fixture = FixtureDesktop::new([]);
+        fixture.windows = vec![running];
+        fixture.gate = Some(gate.clone());
+        let (done, ran) = mpsc::channel();
+        let open = EarlyOpen::start(
+            Signalled {
+                desktop: fixture,
+                done,
+            },
+            gate,
+            step,
+            MS(500),
+        );
+        ran.recv_timeout(MS(1_000)).expect("the switch ran");
+        let stopped_step = launches
+            .call_off(8)
+            .expect("a completed switch is reported");
+        assert_eq!(
+            stopped(Some(&stopped_step)),
+            "Stopped. Switched to notepad."
+        );
+        drop(open);
+    }
+
+    #[test]
+    fn stop_after_release_cancels_a_pending_shell_launch() {
+        let launches = EarlyLaunches::default();
+        let step = shell_step("notepad");
+        let (gate, may_start) = launches.register(9, &step, &|| false);
+        assert!(may_start);
+        let mut fixture =
+            FixtureDesktop::new([("notepad.exe".to_owned(), "Untitled - Notepad".to_owned())]);
+        fixture.gate = Some(gate.clone());
+        let desktop = Arc::new(Mutex::new(fixture));
+        let (release, held) = mpsc::channel();
+        let (done, _ran) = mpsc::channel();
+        let mut open = EarlyOpen::start(
+            Held {
+                release: held,
+                done,
+                desktop: desktop.clone(),
+            },
+            gate,
+            step,
+            MS(500),
+        );
+        assert_eq!(launches.call_off(9), None, "nothing had started");
+        release.send(()).unwrap();
+        assert_eq!(
+            open.wait(),
+            None,
+            "the called-off shell launch opened nothing"
+        );
+        assert!(
+            desktop.lock().unwrap().windows.is_empty(),
+            "no window opened"
+        );
+    }
+
+    #[test]
+    fn stop_after_a_changed_final_still_reports_the_early_open() {
+        let gate = Arc::new(LaunchGate::default());
+        let mut fixture =
+            FixtureDesktop::new([("notepad.exe".to_owned(), "Untitled - Notepad".to_owned())]);
+        fixture.gate = Some(gate.clone());
+        let mut open = EarlyOpen::start(fixture, gate, launch_step("notepad"), MS(500));
+        for _ in 0..200 {
+            if open.started() {
+                break;
+            }
+            std::thread::sleep(MS(5));
+        }
+        assert!(open.started(), "the early app opened");
+        // The final words changed ("open notepad" then "open paint"), so the early
+        // open is dropped; Stop must still count it.
+        let step = settle(false, &mut open).expect("the completed open is reported");
+        assert_eq!(
+            stop_result(Some(StepOutcome::Stopped), false, Some(&step)).as_deref(),
+            Some("Stopped. Opened notepad.")
+        );
+        drop(open);
     }
 
     #[test]

@@ -51,13 +51,6 @@ impl LaunchGate {
         );
     }
 
-    /// The step completed without a gated program launch, such as a window switch.
-    pub fn completed(&self) {
-        let _ =
-            self.0
-                .compare_exchange(GATE_OPEN, GATE_STARTED, Ordering::AcqRel, Ordering::Acquire);
-    }
-
     /// The program could not start, so nothing ran.
     pub fn failed(&self) {
         let _ = self.0.compare_exchange(
@@ -1278,6 +1271,12 @@ impl DesktopExecutor for FixtureDesktop {
             }
             DesktopAction::SwitchTo(selector) => {
                 let window = select_window(&self.windows, selector)?;
+                if !gate_passes(self.gate.as_deref()) {
+                    return Err(DesktopError::CalledOff);
+                }
+                if let Some(gate) = self.gate.as_deref() {
+                    gate.started();
+                }
                 self.windows.retain(|other| other.window != window.window);
                 self.windows.insert(0, window.clone());
                 Ok(DesktopReport::Switched(SwitchReport {
