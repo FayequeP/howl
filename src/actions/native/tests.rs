@@ -11,7 +11,11 @@ use crate::{
 };
 use std::{
     process::{Child, Command, Stdio},
-    sync::{Mutex, MutexGuard, PoisonError, mpsc},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     thread,
 };
 use windows::{
@@ -481,6 +485,41 @@ fn a_window_message_check_box_toggle_keeps_the_users_focus() {
 }
 
 #[test]
+fn manual_checkbox_changed_late_is_not_clicked_again() {
+    let fixture = ManualCheckBox::open(ManualAnswer::ToggleLate);
+    assert_eq!(check_state(fixture.check), BST_UNCHECKED.0 as isize);
+    let foreground = unsafe { GetForegroundWindow() };
+    assert_eq!(
+        send_control_message(fixture.host, fixture.check, &WindowMessage::Click),
+        Err(ActionError::Interrupted),
+        "sent but not confirmed"
+    );
+    assert_eq!(fixture.clicks(), 1, "one notification");
+    assert_eq!(
+        unsafe { GetForegroundWindow() },
+        foreground,
+        "no foreground input"
+    );
+    wait_until("the app changes the box late", || {
+        check_state(fixture.check) == BST_CHECKED.0 as isize
+    });
+    assert_eq!(fixture.clicks(), 1, "no second click after the late change");
+}
+
+#[test]
+fn manual_checkbox_ignored_click_is_not_reported_unsent() {
+    let fixture = ManualCheckBox::open(ManualAnswer::Ignore);
+    assert_eq!(
+        send_control_message(fixture.host, fixture.check, &WindowMessage::Click),
+        Err(ActionError::Interrupted),
+        "neither verified nor nothing sent"
+    );
+    assert_eq!(fixture.clicks(), 1);
+    assert_eq!(window_title(fixture.host), "handled");
+    assert_eq!(check_state(fixture.check), BST_UNCHECKED.0 as isize);
+}
+
+#[test]
 fn a_message_goes_only_to_a_control_of_the_target_window() {
     let desktop = Desktop::open();
     let mut owner = 0;
@@ -656,11 +695,6 @@ fn a_click_notification_to_a_parent_in_another_process_is_refused() {
     let desktop = Desktop::open();
     let (_foreign, host) = foreign_window(desktop.target);
     assert_eq!(window_title(host), "Howl foreign child");
-    println!(
-        "DEBUG before ischild={} parent_host={:?}",
-        unsafe { IsChild(desktop.target, host) }.as_bool(),
-        unsafe { GetParent(host) }
-    );
     // A button of the target's process inside a host of another process: the button
     // passes the control gate, but the notification would go to the foreign host.
     let button = unsafe {
@@ -680,12 +714,6 @@ fn a_click_notification_to_a_parent_in_another_process_is_refused() {
         )
     }
     .expect("create a button in the foreign host");
-    println!(
-        "DEBUG after ischild={} parent_host={:?} parent_button={:?}",
-        unsafe { IsChild(desktop.target, host) }.as_bool(),
-        unsafe { GetParent(host) },
-        unsafe { GetParent(button) }
-    );
     assert_eq!(unsafe { GetParent(button) }.unwrap(), host);
     assert!(unsafe { IsChild(desktop.target, host) }.as_bool());
     assert_eq!(
@@ -701,37 +729,82 @@ fn a_click_notification_to_a_parent_in_another_process_is_refused() {
     unsafe { DestroyWindow(button) }.expect("destroy the button");
 }
 
-/// The window procedure of the manual check box's host: it toggles the box when it
-/// handles the notification, as a manual check box requires.
+/// How a [`ManualCheckBox`] host answers a click notification.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ManualAnswer {
+    /// Toggle the box at once, as the canonical manual handler does.
+    Toggle,
+    /// Toggle the box 1.5 s later, as an app that confirms first would.
+    ToggleLate,
+    /// Handle the click without changing the box.
+    Ignore,
+}
+
+/// What the host of a [`ManualCheckBox`] needs in its window procedure.
+struct ManualHost {
+    check: HWND,
+    clicks: Arc<AtomicUsize>,
+    answer: ManualAnswer,
+}
+
+fn toggle_check(check: HWND) {
+    let state = unsafe { SendMessageW(check, BM_GETCHECK, None, None) }.0;
+    let next = if state == BST_CHECKED.0 as isize {
+        BST_UNCHECKED.0 as isize
+    } else {
+        BST_CHECKED.0 as isize
+    };
+    unsafe { SendMessageW(check, BM_SETCHECK, Some(WPARAM(next as usize)), None) };
+}
+
+/// The window procedure of the manual check box's host: it records the notification
+/// and answers it as the fixture asked.
 unsafe extern "system" fn manual_check_proc(
     window: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if message == WM_COMMAND && (wparam.0 >> 16) as u32 == BN_CLICKED {
-        let check = HWND(lparam.0 as _);
-        let state = unsafe { SendMessageW(check, BM_GETCHECK, None, None) }.0;
-        let next = if state == BST_CHECKED.0 as isize {
-            BST_UNCHECKED.0 as isize
-        } else {
-            BST_CHECKED.0 as isize
-        };
-        unsafe { SendMessageW(check, BM_SETCHECK, Some(WPARAM(next as usize)), None) };
+    let host = unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) } as *mut ManualHost;
+    match message {
+        WM_COMMAND if (wparam.0 >> 16) as u32 == BN_CLICKED && !host.is_null() => {
+            let host = unsafe { &*host };
+            host.clicks.fetch_add(1, Ordering::SeqCst);
+            let _ = unsafe { SetWindowTextW(window, w!("handled")) };
+            match host.answer {
+                ManualAnswer::Toggle => toggle_check(host.check),
+                ManualAnswer::ToggleLate => {
+                    unsafe { SetTimer(Some(window), 1, 1_500, None) };
+                }
+                ManualAnswer::Ignore => {}
+            }
+        }
+        WM_TIMER if !host.is_null() => {
+            let _ = unsafe { KillTimer(Some(window), 1) };
+            toggle_check(unsafe { &*host }.check);
+        }
+        WM_NCDESTROY if !host.is_null() => {
+            unsafe { SetWindowLongPtrW(window, GWLP_USERDATA, 0) };
+            drop(unsafe { Box::from_raw(host) });
+        }
+        _ => {}
     }
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }
 
-/// A manual check box whose host toggles it in the notification handler, on a thread
-/// with a message loop.
+/// A manual check box whose host answers the notification as [`ManualAnswer`] says,
+/// on a thread with a message loop, and counts the notifications it gets.
 struct ManualCheckBox {
     host: HWND,
     check: HWND,
+    clicks: Arc<AtomicUsize>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
 impl ManualCheckBox {
-    fn open() -> Self {
+    fn open(answer: ManualAnswer) -> Self {
+        let clicks = Arc::new(AtomicUsize::new(0));
+        let host_clicks = clicks.clone();
         let (tx, rx) = mpsc::channel();
         let thread = thread::spawn(move || {
             let instance = HINSTANCE(unsafe { GetModuleHandleW(None) }.expect("module").0);
@@ -747,7 +820,7 @@ impl ManualCheckBox {
                     WS_EX_TOPMOST,
                     w!("HowlManualCheckTest"),
                     w!("Howl manual check host"),
-                    WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                    WS_OVERLAPPED,
                     700,
                     100,
                     300,
@@ -764,7 +837,7 @@ impl ManualCheckBox {
                     WINDOW_EX_STYLE(0),
                     w!("BUTTON"),
                     w!("Manual"),
-                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_CHECKBOX as u32),
+                    WS_CHILD | WS_TABSTOP | WINDOW_STYLE(BS_CHECKBOX as u32),
                     20,
                     20,
                     120,
@@ -776,6 +849,12 @@ impl ManualCheckBox {
                 )
             }
             .expect("create the manual check box");
+            let state = Box::into_raw(Box::new(ManualHost {
+                check,
+                clicks: host_clicks,
+                answer,
+            }));
+            unsafe { SetWindowLongPtrW(host, GWLP_USERDATA, state as isize) };
             tx.send([host, check].map(|window| window.0 as usize))
                 .unwrap();
             let mut msg = MSG::default();
@@ -798,8 +877,13 @@ impl ManualCheckBox {
         Self {
             host: HWND(host as _),
             check: HWND(check as _),
+            clicks,
             thread: Some(thread),
         }
+    }
+
+    fn clicks(&self) -> usize {
+        self.clicks.load(Ordering::SeqCst)
     }
 }
 
@@ -812,7 +896,7 @@ impl Drop for ManualCheckBox {
 
 #[test]
 fn a_manual_check_box_toggles_once_by_window_message() {
-    let fixture = ManualCheckBox::open();
+    let fixture = ManualCheckBox::open(ManualAnswer::Toggle);
     assert_eq!(check_state(fixture.check), BST_UNCHECKED.0 as isize);
     assert_eq!(
         send_control_message(fixture.host, fixture.check, &WindowMessage::Click),
@@ -847,8 +931,8 @@ fn an_unchanged_check_box_is_not_reported_as_acted() {
     assert_eq!(check_state(check), BST_UNCHECKED.0 as isize);
     assert_eq!(
         send_control_message(desktop.target, check, &WindowMessage::Click),
-        Ok(false),
-        "a check box that did not change was not acted on"
+        Err(ActionError::Interrupted),
+        "a check box that did not change is sent but not acted on"
     );
     assert_eq!(check_state(check), BST_UNCHECKED.0 as isize);
     unsafe { DestroyWindow(check) }.expect("destroy the check box");

@@ -496,7 +496,13 @@ fn click_control(
     if !notify_click(parent, handle) {
         return Ok(false);
     }
-    check_state_changed(handle, before)
+    if check_state_changed(handle, before)? {
+        return Ok(true);
+    }
+    // The app has the notification and may still change the box: saying "not acted"
+    // would let another route click it a second time, and saying "nothing sent" would
+    // be false.
+    Err(ActionError::Interrupted)
 }
 
 /// Waits at most [`MESSAGE_TIMEOUT`] for the check state to leave `before`: an app
