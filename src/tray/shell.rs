@@ -519,7 +519,7 @@ fn open_guided_menu(
     };
     let mut result = action_result(report, OPEN_IT, &typed, "", Some(follow_up));
     if result.outcome == StepOutcome::Completed(Verification::Verified) {
-        let item_bounds = guide::opened_item(scope, &before, &item);
+        let item_bounds = guide::opened_item(scope, &before, &item, timeout);
         result.message = if item_bounds.is_some() {
             format!("Opened {shown_menu}. \"{shown_item}\" is in this menu.")
         } else {

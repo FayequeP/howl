@@ -12,6 +12,10 @@ use howlpc::{
     safety::contract::Proposal,
     uia::contract::{Bounds, Element, Snapshot},
 };
+use std::{
+    thread,
+    time::{Duration, Instant},
+};
 
 /// What a guide answer waits for from the user next.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -162,23 +166,42 @@ fn answer(scope: &mut dyn Scope, command: &str, spoken: bool, request: GuideRequ
 }
 
 /// Where `item` is in the menu that just opened: among the controls that were not in
-/// the window `before` it opened, the one named `item`, shortcut aside. `None` when the
+/// the window `before` it opened, the one named `item`, shortcut aside. A menu can show
+/// before its items are listed, as a Windows 11 flyout fills in after it opens, so the
+/// window is read again until it lists the item or `wait` runs out. `None` when the
 /// menu does not list it, so step 2 never points at another control.
-pub(crate) fn opened_item(scope: &mut dyn Scope, before: &Snapshot, item: &str) -> Option<Bounds> {
-    let after = scope.snapshot();
-    let shown: Vec<&Element> = after
-        .elements
-        .iter()
-        .filter(|element| {
-            !before
-                .elements
-                .iter()
-                .any(|old| old.role == element.role && old.name == element.name)
-        })
-        .collect();
-    let found = guide::find_in_menu(item, &shown)?.reference;
-    scope.bounds(found)
+pub(crate) fn opened_item(
+    scope: &mut dyn Scope,
+    before: &Snapshot,
+    item: &str,
+    wait: Duration,
+) -> Option<Bounds> {
+    let start = Instant::now();
+    loop {
+        let after = scope.snapshot();
+        let shown: Vec<&Element> = after
+            .elements
+            .iter()
+            .filter(|element| {
+                !before
+                    .elements
+                    .iter()
+                    .any(|old| old.role == element.role && old.name == element.name)
+            })
+            .collect();
+        let found = guide::find_in_menu(item, &shown).map(|found| found.reference);
+        if let Some(bounds) = found.and_then(|found| scope.bounds(found)) {
+            return Some(bounds);
+        }
+        if start.elapsed() >= wait {
+            return None;
+        }
+        thread::sleep(MENU_POLL);
+    }
 }
+
+/// How often [`opened_item`] reads the window again while the menu fills in.
+const MENU_POLL: Duration = Duration::from_millis(20);
 
 /// The steps after the menu `menu` at `menu_bounds` opened: its opener, done, then
 /// `item`, at `item_bounds` when the open menu lists it.
@@ -334,7 +357,7 @@ mod tests {
         },
         verification::contract::Verification,
     };
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     const FILE: u64 = 1;
     const SETTINGS: u64 = 5;
@@ -361,7 +384,13 @@ mod tests {
         event: Option<UiEvent>,
         /// Controls that appear once something is clicked, such as a menu's items.
         revealed: Vec<(u64, Role, &'static str)>,
+        /// Controls the tree lists only [`LISTED_LATE`] after something is clicked, as a
+        /// Windows 11 menu flyout fills in after it opens.
+        late: Vec<(u64, Role, &'static str)>,
+        clicked_at: Option<Instant>,
     }
+
+    const LISTED_LATE: Duration = Duration::from_millis(30);
 
     impl Default for Window {
         fn default() -> Self {
@@ -389,6 +418,8 @@ mod tests {
                 executed: Vec::new(),
                 event: None,
                 revealed: Vec::new(),
+                late: Vec::new(),
+                clicked_at: None,
             }
         }
 
@@ -399,6 +430,12 @@ mod tests {
 
     impl UiReader for Window {
         fn snapshot(&mut self) -> Snapshot {
+            if self
+                .clicked_at
+                .is_some_and(|at| at.elapsed() >= LISTED_LATE)
+            {
+                self.controls.append(&mut self.late);
+            }
             Snapshot {
                 version: 1,
                 quality: TreeQuality::Usable,
@@ -439,6 +476,7 @@ mod tests {
         fn execute(&mut self, action: &Action, _route: Route) -> Result<Receipt, ActionError> {
             self.executed.push(action.clone());
             self.controls.append(&mut self.revealed);
+            self.clicked_at = Some(Instant::now());
             let expected = UiEvent {
                 source: action.target,
                 kind: ChangeKind::Invoked,
@@ -1021,6 +1059,18 @@ mod tests {
         let tour = opened.tour.expect("the opened menu has steps");
         assert_eq!(tour.current, 1);
         (tour.steps[1].bounds, opened.message)
+    }
+
+    #[test]
+    fn open_it_points_at_a_menu_item_the_tree_lists_only_after_the_menu_opened() {
+        let mut window = Window::default();
+        let first = run(&mut window, "where is Save as", None);
+        window.revealed.push((7, Role::Other, "Popup"));
+        window.late.push((8, Role::Other, "Save as"));
+        let opened = run(&mut window, "open it", first.clarification.as_ref());
+        assert_eq!(clicked(&window), [FILE]);
+        assert_eq!(opened.message, "Opened File. \"Save as\" is in this menu.");
+        assert_eq!(opened.tour.unwrap().steps[1].bounds, Some(place(8)));
     }
 
     #[test]
