@@ -1,5 +1,6 @@
 use crate::{
     activity_log::{ActivityLog, Answer, Entry},
+    demo_note::DemoNote,
     guide::Tour,
     instance::Instance,
     live::{self, TargetWindow},
@@ -14,8 +15,8 @@ use crate::{
     skills_confirm::SavedStepQuestion,
     voice::{self, Finished, HoldMode, Job, Request, UpdateKind, Worker},
     wizard::{
-        self, LaunchOptions, MicTestOutcome, PracticeState, VoiceDownloadState, WizardState,
-        WizardStep,
+        self, DemoState, LaunchOptions, MicTestOutcome, PracticeState, VoiceDownloadState,
+        WizardState, WizardStep,
     },
     wolf,
 };
@@ -308,6 +309,10 @@ struct App {
     drive_mode: bool,
     /// The last request ran in preview, so its approval or answer runs in preview too.
     last_preview: bool,
+    /// The Try it demo's scratch note, open from Run demo until the user leaves the step.
+    demo_note: Option<DemoNote>,
+    /// The request running the Try it demo; 0 when none is.
+    demo_request: u64,
     _fonts: Fonts,
 }
 
@@ -559,7 +564,7 @@ impl App {
             let first_run_marker = wizard::first_run_marker_path();
             let (worker_tx, worker_rx) = mpsc::channel();
 
-            let app = Self {
+            let mut app = Self {
                 command,
                 wizard_ui,
                 target_label,
@@ -593,6 +598,8 @@ impl App {
                 preview_first: false,
                 drive_mode: false,
                 last_preview: false,
+                demo_note: None,
+                demo_request: 0,
                 _fonts: fonts,
                 first_run_marker,
                 voice_root,
@@ -735,7 +742,8 @@ impl App {
             .question
             .take_for(target.as_ref(), matches!(job, Job::Listen(_)));
         let follows_up = pending.is_some() || answer || matches!(job, Job::Approved(_));
-        let preview = self.preview_first || (self.last_preview && follows_up);
+        let preview =
+            matches!(job, Job::Demo) || self.preview_first || (self.last_preview && follows_up);
         let timer = unsafe { SetTimer(Some(self.command), VOICE_TIMER, 15, None) } != 0;
         timer
             && self.voice.as_ref().is_some_and(|worker| {
@@ -946,8 +954,21 @@ impl App {
                 }
                 UpdateKind::Confirm(question) => self.confirm_saved_step(*question),
                 UpdateKind::Ask(ask) => self.answer_step(ask),
-                UpdateKind::Finished(finished) => {
+                UpdateKind::Finished(mut finished) => {
+                    let demo = update.id == self.demo_request;
+                    if demo {
+                        self.demo_request = 0;
+                        // A demo the user left stays left.
+                        if self.demo_note.is_some() {
+                            self.wizard.borrow_mut().demo = DemoState::ended(finished.outcome);
+                        }
+                        // Later requests never aim at the demo's note.
+                        finished.target = None;
+                    }
                     self.finish(*finished);
+                    if demo {
+                        unsafe { self.render_wizard() };
+                    }
                     return;
                 }
             }
@@ -1318,11 +1339,7 @@ impl App {
             }
             if msg.message == WM_KEYDOWN {
                 if msg.wParam.0 == VK_ESCAPE.0 as usize {
-                    self.stop_active_audio();
-                    if foreground == self.command {
-                        self.close_typing();
-                    }
-                    let _ = ShowWindow(foreground, SW_HIDE);
+                    self.escape(foreground);
                     return true;
                 }
                 if foreground == self.wizard_ui.window
@@ -1356,6 +1373,20 @@ impl App {
                 }
             }
             IsDialogMessageW(foreground, msg).as_bool()
+        }
+    }
+
+    /// Esc in the typed box or the wizard hides it; hiding the wizard ends the demo.
+    unsafe fn escape(&mut self, window: HWND) {
+        unsafe {
+            self.stop_active_audio();
+            if window == self.command {
+                self.close_typing();
+            }
+            if window == self.wizard_ui.window {
+                self.leave_demo();
+            }
+            let _ = ShowWindow(window, SW_HIDE);
         }
     }
 
@@ -1447,6 +1478,9 @@ impl App {
                 WIZ_SKIP => self.finish_wizard(true),
                 WIZ_NEXT => self.wizard_next(),
                 WINDOW_CLOSED => {
+                    if !IsWindowVisible(self.wizard_ui.window).as_bool() {
+                        self.leave_demo();
+                    }
                     self.stop_active_audio();
                     if !IsWindowVisible(self.command).as_bool() {
                         self.close_typing();
@@ -1500,8 +1534,11 @@ impl App {
         }
     }
 
-    unsafe fn open_wizard(&self, step: Option<WizardStep>) {
+    unsafe fn open_wizard(&mut self, step: Option<WizardStep>) {
         unsafe {
+            if step.is_some_and(|step| step != self.wizard.borrow().step) {
+                self.leave_demo();
+            }
             self.refresh_voice_status();
             {
                 let mut wiz = self.wizard.borrow_mut();
@@ -1520,7 +1557,7 @@ impl App {
         models_window::open();
     }
 
-    unsafe fn wizard_primary_action(&self) {
+    unsafe fn wizard_primary_action(&mut self) {
         unsafe {
             let step = self.wizard.borrow().step;
             match step {
@@ -1535,10 +1572,14 @@ impl App {
                         self.start_mic_test();
                     }
                 }
-                WizardStep::Welcome
-                | WizardStep::TryIt
-                | WizardStep::QuickGuide
-                | WizardStep::Models => {}
+                WizardStep::TryIt => {
+                    if self.wizard.borrow().demo == DemoState::Running {
+                        self.stop_command();
+                    } else {
+                        self.start_demo();
+                    }
+                }
+                WizardStep::Welcome | WizardStep::QuickGuide | WizardStep::Models => {}
                 WizardStep::TryVoice => {
                     let (is_starting, is_listening) = {
                         let wiz = self.wizard.borrow();
@@ -1591,8 +1632,58 @@ impl App {
         }
     }
 
-    unsafe fn wizard_back(&self) {
+    /// Run the Try it demo: open a scratch note and have the built-in rules type a line
+    /// into it, in preview, so the step waits for the user's Go on the Stop bar.
+    fn start_demo(&mut self) {
+        self.demo_note = None;
+        let state = if self.voice_status.is_active() {
+            DemoState::Busy
+        } else {
+            match DemoNote::open(Some(self.wizard_ui.window)) {
+                Err(_) => DemoState::Failed,
+                Ok(note) => {
+                    let target = note.target();
+                    self.demo_note = Some(note);
+                    self.abandon_request();
+                    self.voice_status.update(Event::TypingOpened);
+                    self.voice_status.update(Event::Submitted);
+                    self.clear_hint();
+                    self.typed = false;
+                    if self.overlay.is_none() {
+                        self.overlay = WindowsOverlay::new().ok();
+                    }
+                    self.render_voice_status();
+                    if self.send(Some(target), Job::Demo) {
+                        self.demo_request = self.active_request;
+                        DemoState::Running
+                    } else {
+                        self.finish_unstarted();
+                        self.demo_note = None;
+                        DemoState::Failed
+                    }
+                }
+            }
+        };
+        self.wizard.borrow_mut().demo = state;
+        unsafe { self.render_wizard() };
+    }
+
+    /// Leaving the Try it step or the wizard ends the demo and closes its note. A demo
+    /// still waiting for Go is stopped; its request stays known until it finishes, so
+    /// its end never leaves the note as the target of later requests.
+    fn leave_demo(&mut self) {
+        if self.demo_request != 0
+            && let Some(voice) = &self.voice
+        {
+            voice.stop(self.demo_request);
+        }
+        self.demo_note = None;
+        self.wizard.borrow_mut().demo = DemoState::Idle;
+    }
+
+    unsafe fn wizard_back(&mut self) {
         unsafe {
+            self.leave_demo();
             self.stop_active_audio();
             if self.wizard.borrow_mut().go_back() {
                 self.render_wizard();
@@ -1600,8 +1691,9 @@ impl App {
         }
     }
 
-    unsafe fn wizard_next(&self) {
+    unsafe fn wizard_next(&mut self) {
         unsafe {
+            self.leave_demo();
             self.stop_active_audio();
             let advanced = {
                 let mut wiz = self.wizard.borrow_mut();
@@ -1619,8 +1711,9 @@ impl App {
         }
     }
 
-    unsafe fn finish_wizard(&self, _skipped: bool) {
+    unsafe fn finish_wizard(&mut self, _skipped: bool) {
         unsafe {
+            self.leave_demo();
             self.stop_active_audio();
             if let Some(marker) = self.first_run_marker.as_deref() {
                 let _ = wizard::mark_first_run_complete(marker);
@@ -2575,6 +2668,79 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// Pump the test thread's messages and the tray's updates until `done`.
+    fn settle(app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done(app) {
+            assert!(Instant::now() < deadline, "timed out: {what}");
+            unsafe {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            app.poll_voice();
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// One Esc in the wizard and a `--setup-step` that moves the open wizard to another
+    /// step both leave the Try it step: the note closes, the step waiting for Go is
+    /// stopped without typing, and the note is never the target of a later request.
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn leaving_the_try_it_step_by_esc_or_a_setup_step_ends_the_demo() {
+        let mut app = unsafe {
+            App::new(LaunchOptions {
+                open_setup: true,
+                setup_step: Some(WizardStep::TryIt),
+            })
+        }
+        .expect("start the tray");
+        for route in ["Esc", "--setup-step 3"] {
+            unsafe { app.open_wizard(Some(WizardStep::TryIt)) };
+            unsafe { app.wizard_primary_action() };
+            assert_eq!(app.wizard.borrow().demo, DemoState::Running, "{route}");
+            let note = app
+                .demo_note
+                .as_ref()
+                .expect("the demo opened its note")
+                .target();
+            settle(&mut app, "the demo waits for Go", |app| {
+                app.controls.step.is_waiting()
+            });
+
+            unsafe {
+                match route {
+                    "Esc" => app.escape(app.wizard_ui.window),
+                    _ => app.control_event(SETUP, encode_setup_step(WizardStep::from_one_based(3))),
+                }
+            }
+            assert!(
+                !unsafe { IsWindow(Some(HWND(note.hwnd as *mut _))) }.as_bool(),
+                "{route} closes the note"
+            );
+            assert_eq!(app.wizard.borrow().demo, DemoState::Idle, "{route}");
+            settle(&mut app, "the demo's request ends", |app| {
+                !app.voice_status.is_active()
+            });
+            assert!(
+                !app.controls.step.is_waiting(),
+                "{route} stopped the wait for Go"
+            );
+            assert_eq!(app.wizard.borrow().demo, DemoState::Idle, "{route}");
+            assert_eq!(app.demo_request, 0, "{route}");
+            assert_ne!(
+                app.target.as_ref().map(|target| target.hwnd),
+                Some(note.hwnd),
+                "{route} leaves no request aimed at the note"
+            );
+            println!("  {route} closed the note and stopped the demo before it typed");
+        }
+        assert_eq!(app.wizard.borrow().step, WizardStep::QuickGuide);
     }
 
     #[test]

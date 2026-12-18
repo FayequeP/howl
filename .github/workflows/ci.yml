@@ -170,6 +170,17 @@ jobs:
           path: target/voice-speed.csv
           if-no-files-found: warn
 
+  packaging-scripts:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test the install, ISCC lookup and installer-test scripts
+        shell: pwsh
+        run: |
+          Import-Module Pester -MinimumVersion 5.0
+          Invoke-Pester -Path packaging -CI -Output Detailed
+
   windows-installer:
     runs-on: windows-latest
     timeout-minutes: 30

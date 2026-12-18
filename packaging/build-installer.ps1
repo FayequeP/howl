@@ -23,11 +23,16 @@ try {
     if (@($metadata.packages).Count -ne 1) { throw 'Expected exactly one Cargo package.' }
     $version = $metadata.packages[0].version
 
-    $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
-    if (!(Test-Path -LiteralPath $iscc)) {
-        if (!$env:GITHUB_ACTIONS) { throw "Install Inno Setup 6 first; $iscc was not found." }
+    $findIscc = Join-Path $PSScriptRoot 'find-iscc.ps1'
+    $iscc = & $findIscc
+    if (!$iscc) {
+        if (!$env:GITHUB_ACTIONS) {
+            throw 'Install Inno Setup 6 first (winget install --id JRSoftware.InnoSetup -e); ISCC.exe was not found in Program Files, %LOCALAPPDATA%\Programs or PATH.'
+        }
         choco install innosetup --version $innoVersion -y --no-progress
         if ($LASTEXITCODE -ne 0) { throw "Installing Inno Setup failed with exit code $LASTEXITCODE." }
+        $iscc = & $findIscc
+        if (!$iscc) { throw 'Inno Setup was installed but ISCC.exe was not found.' }
     }
     & $iscc /Qp "/DAppVersion=$version" (Join-Path $PSScriptRoot 'howlpc.iss')
     if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE." }
