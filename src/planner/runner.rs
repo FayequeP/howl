@@ -554,6 +554,11 @@ impl Task {
             self.queue.close();
             if let Some(End::Ask(question)) = end {
                 self.queue.seal_all();
+                // A correction given during the reply is kept as an instruction, so
+                // the turn after the answer carries it: it never answers the question.
+                if let Some(text) = hands.inbox.poll() {
+                    self.add_instruction(text);
+                }
                 return Outcome::Asked(question);
             }
             self.hold = false;
@@ -565,6 +570,12 @@ impl Task {
             self.queue.seal_all();
             self.cancel_guesses();
             if let Some(End::Done(summary)) = end {
+                // A correction given during the reply gets the model one more turn
+                // with it before the task can finish.
+                if let Some(text) = hands.inbox.poll() {
+                    self.add_instruction(text);
+                    continue;
+                }
                 match self.queue.done_refusal().or_else(|| self.unseen_result()) {
                     None => return Outcome::Done(summary),
                     Some(refusal) => self.feedback = Some(refusal),
@@ -778,6 +789,11 @@ impl Task {
         hands.executor.progress(number, steps, &goal);
         self.reply_seen = Some((act, before.clone()));
         let execution = hands.executor.execute(&action, &before);
+        // A correction given while the action was outlined wins: it does not run on
+        // the old plan, and stays queued for the model's next turn.
+        if hands.executor.corrected() {
+            return Err(Interrupt::Correction);
+        }
         if !matches!(execution, Execution::Failed(_)) {
             self.queue.send(act);
             if !matches!(action.op, Op::Type { .. }) {

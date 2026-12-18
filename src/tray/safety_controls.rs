@@ -253,6 +253,26 @@ impl PauseLatch {
     }
 }
 
+/// The pause a correction box took when it opened, so it resumes only that one: a
+/// pause the user made before it opened stays until they choose Continue.
+#[derive(Debug, Default)]
+pub struct PauseHold(bool);
+
+impl PauseHold {
+    /// The box opened: pause the command unless it is paused already, and remember
+    /// whether this took the pause.
+    pub fn took(&mut self, pause: &PauseLatch) -> bool {
+        self.0 = pause.touched();
+        self.0
+    }
+
+    /// The box closed, was sent, or its talk key was let go: whether the pause to
+    /// resume now is the box's own. It is given back once.
+    pub fn mine(&mut self) -> bool {
+        std::mem::take(&mut self.0)
+    }
+}
+
 const IDLE: u8 = 0;
 const WAITING: u8 = 1;
 const GO: u8 = 2;
@@ -769,6 +789,31 @@ mod tests {
         assert!(latch.is_armed());
         latch.disarm();
         assert!(!latch.resume());
+    }
+
+    /// The correction box resumes only the pause it took itself: Esc, a submit and
+    /// letting the talk key go all go through the same release, and a pause the user
+    /// made before the box opened survives all three, with no "continued by you".
+    #[test]
+    fn a_user_pause_survives_the_correction_box() {
+        for path in ["Esc", "submit", "release"] {
+            let pause = PauseLatch::default();
+            pause.arm();
+            assert!(pause.touched(), "{path}: the user paused the command");
+            let mut hold = PauseHold::default();
+            assert!(!hold.took(&pause), "{path}: the box took no pause");
+            assert!(!hold.mine(), "{path}: it has nothing to resume");
+            assert!(pause.is_paused(), "{path}: the user's pause stays");
+        }
+        // Opened while running, the box takes the pause, and gives it back once.
+        let pause = PauseLatch::default();
+        pause.arm();
+        let mut hold = PauseHold::default();
+        assert!(hold.took(&pause));
+        assert!(pause.is_paused());
+        assert!(hold.mine());
+        assert!(pause.resume(), "the Continue path resumes it");
+        assert!(!hold.mine(), "a second release does nothing");
     }
 
     #[test]
