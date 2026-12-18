@@ -489,6 +489,10 @@ impl ActionExecutor for CdpBrowser {
         let mut result = self.click_approved(object, &approved, action.target.id, body, arguments);
         if double && clicked(&result) {
             result = self.click_approved(object, &approved, action.target.id, body, Vec::new());
+            if clicked(&result) {
+                result =
+                    self.click_approved(object, &approved, action.target.id, DBLCLICK, Vec::new());
+            }
         }
         let _ = self.send(
             "Runtime.releaseObject",
@@ -586,6 +590,12 @@ fn clicked(result: &Result<Json, ActionError>) -> bool {
 const CLICK: &str = r#"
             if (typeof this.click !== 'function' || this.matches(':disabled')) return false;
             this.click();
+            return true;
+        "#;
+
+/// The event a double click ends with, after its two clicks, on the same target.
+const DBLCLICK: &str = r#"
+            this.dispatchEvent(new this.ownerDocument.defaultView.MouseEvent('dblclick', { bubbles: true }));
             return true;
         "#;
 

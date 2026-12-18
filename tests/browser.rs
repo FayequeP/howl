@@ -949,6 +949,63 @@ fn a_browser_double_click_clicks_exactly_twice() {
 
 #[test]
 #[ignore = "requires locally installed Chrome"]
+fn a_browser_double_click_fires_two_clicks_and_one_dblclick() {
+    let Some((mut browser, _chrome)) = headless_chrome() else {
+        return;
+    };
+    let (url, _server) = serve_page(
+        r#"<script>let clicks = 0, dblclicks = 0;
+let count = () => document.title = clicks + ' clicks, ' + dblclicks + ' dblclicks';</script>
+<button onclick="clicks += 1; count()" ondblclick="dblclicks += 1; count()">Count</button>
+<button ondblclick="this.textContent = 'Opened'">Folder</button>"#,
+    );
+    browser.navigate(&url).unwrap();
+    let button = browser
+        .snapshot()
+        .elements
+        .into_iter()
+        .find(|element| element.role == Role::Button && element.name == "Count")
+        .expect("the counter button");
+    browser
+        .execute(
+            &Action {
+                target: button.reference,
+                operation: Operation::DoubleClick,
+            },
+            Route::BackgroundOnly,
+        )
+        .unwrap();
+    assert_eq!(
+        name_of(&mut browser, Role::Document).as_deref(),
+        Some("2 clicks, 1 dblclicks")
+    );
+    let folder = browser
+        .snapshot()
+        .elements
+        .into_iter()
+        .find(|element| element.role == Role::Button && element.name == "Folder")
+        .expect("the folder button");
+    browser
+        .execute(
+            &Action {
+                target: folder.reference,
+                operation: Operation::DoubleClick,
+            },
+            Route::BackgroundOnly,
+        )
+        .unwrap();
+    assert!(
+        browser
+            .snapshot()
+            .elements
+            .iter()
+            .any(|element| element.name == "Opened"),
+        "an ondblclick-only item is opened"
+    );
+}
+
+#[test]
+#[ignore = "requires locally installed Chrome"]
 fn a_browser_double_click_stops_if_the_control_changes_after_the_first_click() {
     let Some((mut browser, _chrome)) = headless_chrome() else {
         return;
