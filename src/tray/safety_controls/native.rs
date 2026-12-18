@@ -404,19 +404,41 @@ fn observe(
         .unwrap_or_else(PoisonError::into_inner)
         .as_mut()
         .is_some_and(|watch| watch.touched(input, now_ms(), ours));
-    if touched && !PAUSE_POSTED.swap(true, Ordering::SeqCst) {
-        let owner = OWNER.load(Ordering::SeqCst);
-        if owner != 0 {
-            unsafe {
-                let _ = PostMessageW(
-                    Some(HWND(owner as *mut _)),
-                    PAUSE_EVENT,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
-            }
+    if touched {
+        post_pause();
+    }
+}
+
+/// Pause the command as for any touch, once.
+fn post_pause() {
+    if PAUSE_POSTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let owner = OWNER.load(Ordering::SeqCst);
+    if owner != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(owner as *mut _)),
+                PAUSE_EVENT,
+                WPARAM(0),
+                LPARAM(0),
+            );
         }
     }
+}
+
+/// See [`InputWatch::moved_off`]. When the pointer moved off, the command pauses as
+/// for any touch.
+pub fn pointer_moved_off() -> bool {
+    let moved_off = WATCH
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .is_some_and(InputWatch::moved_off);
+    if moved_off {
+        post_pause();
+    }
+    moved_off
 }
 
 /// Sees every mouse event and always passes it on.
