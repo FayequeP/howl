@@ -134,7 +134,7 @@ pub fn handle_message(message: u32) -> bool {
         release_held();
         PENDING.fetch_or(PENDING_STOP, Ordering::SeqCst);
     } else if message == PAUSE_EVENT {
-        if controls.pause.touched() {
+        if controls.pause.touched() || controls.pause.is_paused() {
             release_held();
             set_bar_paused(true);
             PENDING.fetch_or(PENDING_PAUSE, Ordering::SeqCst);
@@ -458,6 +458,9 @@ fn observe(
     // While Howl types in front, the user's Esc pauses the command too; Esc twice stops it.
     let touched =
         touched || (!ours && input == Input::KeyDown(VK_ESCAPE) && DRIVING.load(Ordering::SeqCst));
+    if touched && let Some(controls) = controls() {
+        controls.pause.touched();
+    }
     if touched && !PAUSE_POSTED.swap(true, Ordering::SeqCst) {
         let owner = OWNER.load(Ordering::SeqCst);
         if owner != 0 {
@@ -1320,6 +1323,27 @@ mod tests {
             assert!(!type_in_front(&mut keys, &|| true));
             assert_eq!(keys.typed(), "a", "nothing went out after Stop");
             done(window, &controls, safety);
+        }
+    }
+
+    #[test]
+    fn a_touch_or_esc_while_typing_halts_the_next_key_before_the_bar_updates() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        for input in [Input::MouseButton, Input::KeyDown(VK_ESCAPE)] {
+            unsafe {
+                let (window, controls, safety) = acting(10);
+                let hand = || observe(Some(input), None, false, false, false);
+                let mut keys = Keys {
+                    sent: Vec::new(),
+                    between: &hand,
+                };
+                assert!(!type_in_front(&mut keys, &|| true));
+                assert_eq!(keys.typed(), "a", "{input:?}: the busy tray ran no message");
+                assert!(controls.pause.is_paused());
+                pump();
+                assert_eq!(bar_text(), PAUSED_TEXT, "{input:?}");
+                done(window, &controls, safety);
+            }
         }
     }
 

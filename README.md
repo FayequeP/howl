@@ -217,8 +217,9 @@ typed or spoken command then brings its window to the front and types text one
 character at a time, 15 ms apart, instead of setting the field's value. While
 it types, the Stop bar reads "Driving the screen." Stop ends the typing before
 its next character. Touching the mouse or keyboard, a single Esc, or another
-window coming to the front ends it too and pauses the command until you pick
-Continue or Stop; Esc twice stops the command. A pause that lands before the
+window coming to the front ends it too. A multi-step task then pauses until
+you pick Continue or Stop; a one-step command stops there. Esc twice stops the
+command. A pause that lands before the
 first character types nothing. One action types at most 1,000 characters,
 counting a space Howl adds before appended speech. Clicks and other actions are
 unchanged, saved-task replays and the planner finishing a replay never use it,
