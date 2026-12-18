@@ -11,6 +11,7 @@
 
 pub mod action;
 pub mod boundary;
+pub mod early;
 pub mod fakes;
 pub mod grammar;
 pub mod notes;

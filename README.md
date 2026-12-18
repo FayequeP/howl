@@ -183,6 +183,14 @@ the command and press Enter; Esc closes the box. The command acts on the
 foreground window, or on the topmost app window when the foreground one cannot
 be used.
 
+While you are still speaking, Howl may start the one kind of step that cannot
+change data: opening or switching to an app your words already name, when the
+planner's trusted rules let it open without asking. Typing, clicking and any
+question wait for your final words. If the final words differ, the early launch
+is called off before it starts and nothing further runs on the app; an app that
+already opened stays open. Preview never starts anything early, and Stop calls
+off a pending launch and says whether an app had already opened.
+
 Each action is outlined on its control for one second before it runs. Press
 Esc twice within that second to stop it; Ctrl+Alt+Esc also stops a command
 while the shortcut is still held. Routine actions then run. Send, delete, pay,
@@ -196,6 +204,18 @@ as a delete onto the Recycle Bin or a trash folder, and is **Done** only when th
 dragged item left its place; a drag that moved nothing says it could not act.
 "drag Volume to 40" sets a slider through UI Automation, without the pointer.
 The planner's `drag` action takes the same path.
+
+### Correcting a task while it runs
+
+While a multi-step task runs, tap **Ctrl+Alt+Space** to type a correction, or
+hold it and speak one. The task takes it on its next turn: the model can
+replace or cancel steps that have not played yet, and a step that already
+played is never undone. A correction never answers a question: while the task
+asks one, your text answers it as before, and saying "yes" cannot approve it.
+While a single quick command runs instead, the box says "Still running a quick
+command. Try again in a moment." **Esc twice** still stops everything. The
+activity log records each correction, with its text masked as any
+instruction's is.
 
 ### Preview
 

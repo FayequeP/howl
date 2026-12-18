@@ -3,6 +3,10 @@ use howlpc::{
     core::contract::{Proceed, StepOutcome},
     llm::server::{IDLE_UNLOAD, SharedModel},
     overlay::contract::WolfState,
+    planner::{
+        Clock, SystemClock,
+        early::{self, Early, EarlyLaunches, EarlyStart},
+    },
     skills::session::Journal,
     uia::contract::{Bounds, Snapshot, TreeQuality},
     voice::{contract::VoiceUnavailable, diag, windows::DesktopVoice},
@@ -25,6 +29,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use crate::{
     activity_log::{Answer, Entry},
     again::{Again, Last},
+    correction::CorrectionLine,
     guide::Tour,
     live::{self, TargetWindow},
     planner::{self, Question},
@@ -60,6 +65,9 @@ pub(super) enum Job {
 
 pub(super) struct Request {
     pub id: u64,
+    /// The line the user can correct this request on while it runs, shared with the
+    /// window that shows the box.
+    pub corrections: CorrectionLine,
     pub target: Option<TargetWindow>,
     pub pending: Option<PendingClarification>,
     /// The instruction answers the planner's open question in this window.
@@ -161,6 +169,19 @@ impl Finished {
             ..Self::from_step(target, result)
         }
     }
+
+    /// Names an app an early step opened, or may still, when this result stopped
+    /// before doing anything else, so Stop never says nothing ran after an open.
+    fn noting_early_open(self, found: &early::Found) -> Self {
+        match early::stop_result(self.outcome, self.executed_any, found) {
+            Some(detail) => Self {
+                executed_any: true,
+                detail,
+                ..self
+            },
+            None => self,
+        }
+    }
 }
 
 enum WorkerMessage {
@@ -176,6 +197,7 @@ pub(super) struct Worker {
     stopping: Arc<AtomicBool>,
     release_button: Arc<AtomicBool>,
     stopped_through: Arc<AtomicU64>,
+    early_launches: Arc<EarlyLaunches>,
 }
 
 impl Worker {
@@ -185,14 +207,16 @@ impl Worker {
         let stopping = Arc::new(AtomicBool::new(false));
         let release_button = Arc::new(AtomicBool::new(false));
         let stopped_through = controls.stopped_through.clone();
+        let early_launches = Arc::new(EarlyLaunches::default());
         let stop = stopping.clone();
         let release = release_button.clone();
         let stopped = stopped_through.clone();
+        let early = early_launches.clone();
         thread::Builder::new()
             .name("howl-tray-voice".into())
             .spawn(move || {
                 work(
-                    requests, sender, &stop, &release, &stopped, &controls, local,
+                    requests, sender, &stop, &release, &stopped, &early, &controls, local,
                 )
             })?;
         Ok(Self {
@@ -201,6 +225,7 @@ impl Worker {
             stopping,
             release_button,
             stopped_through,
+            early_launches,
         })
     }
 
@@ -218,6 +243,18 @@ impl Worker {
     /// Stop the request with this id, and any earlier one, before its next action.
     pub fn stop(&self, id: u64) {
         self.stopped_through.fetch_max(id, Ordering::Relaxed);
+    }
+
+    /// Call off an app that the spoken request with this id, or an earlier one,
+    /// started opening early, and say what it had done. A launch already in flight
+    /// is waited for, so the answer is true rather than "nothing ran".
+    pub fn call_off_early(&self, id: u64) -> early::Found {
+        self.early_launches.call_off(id)
+    }
+
+    /// Forget the early launch of request `id`, once its result is shown or moot.
+    pub fn clear_early(&self, id: u64) {
+        self.early_launches.clear(id);
     }
 
     pub fn unload(&self) {
@@ -375,12 +412,14 @@ pub(super) fn shortcut_held() -> bool {
         .all(|key| unsafe { GetAsyncKeyState(key.0.into()) }.is_negative())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn work(
     requests: Receiver<WorkerMessage>,
     updates: Sender<Update>,
     stopping: &AtomicBool,
     release_button: &AtomicBool,
     stopped_through: &AtomicU64,
+    early_launches: &EarlyLaunches,
     controls: &TaskControls,
     local: SharedModel,
 ) {
@@ -388,6 +427,7 @@ fn work(
     let mut journal = Journal::default();
     let mut tasks = planner::Tasks::new(local);
     let mut again = Again::default();
+    let clock = SystemClock::default();
     loop {
         let message = match voice.wait(Instant::now()) {
             Some(left) => match requests.recv_timeout(left) {
@@ -457,7 +497,16 @@ fn work(
                         &post_skill,
                         &stopped,
                     );
-                    return finish_replay(ran, tasks, presenter, &mut ask, &log, &stopped, &status);
+                    return finish_replay(
+                        ran,
+                        tasks,
+                        presenter,
+                        &mut ask,
+                        &log,
+                        &stopped,
+                        &status,
+                        &request.corrections,
+                    );
                 }
                 Some(Err(nothing)) => return Finished::without_action(target.clone(), nothing),
             };
@@ -470,7 +519,16 @@ fn work(
                 &post_skill,
                 &stopped,
             ) {
-                return finish_replay(ran, tasks, presenter, &mut ask, &log, &stopped, &status);
+                return finish_replay(
+                    ran,
+                    tasks,
+                    presenter,
+                    &mut ask,
+                    &log,
+                    &stopped,
+                    &status,
+                    &request.corrections,
+                );
             }
             journal.begin(Instant::now());
             let (target, result, question) = tasks.run(
@@ -484,6 +542,7 @@ fn work(
                 &log,
                 &stopped,
                 &status,
+                &request.corrections,
             );
             if let Some(note) = tasks.take_note() {
                 controls.log.record(Entry::note(&note));
@@ -545,6 +604,7 @@ fn work(
                     &log,
                     &stopped,
                     &status,
+                    &request.corrections,
                 )
             }
             Job::Listen(hold_mode) => {
@@ -571,10 +631,36 @@ fn work(
                             HoldMode::Button => !release_button.load(Ordering::Relaxed),
                         }
                 };
+                // Only a new instruction may start early: an answer to a question and
+                // anything in preview wait for the final words.
+                let mut early = EarlyStart::for_request(
+                    early::Request {
+                        answers_a_question: request.pending.is_some() || request.answer,
+                        preview: request.preview,
+                    },
+                    early::SETTLE,
+                );
+                let mut opened: Option<early::EarlyOpen> = None;
                 let heard = listener.listen_while_held(
                     held,
                     || {
                         let _ = post(UpdateKind::CaptureStarted);
+                    },
+                    |words| {
+                        let Some(early) = early.as_mut() else {
+                            return;
+                        };
+                        let resolve =
+                            |name: &str, switch_only: bool| planner::early_step(name, switch_only);
+                        let Some(step) = early.hear(words, clock.now(), &resolve) else {
+                            return;
+                        };
+                        // Register before the thread starts: a Stop that lands first
+                        // finds the gate and calls it off.
+                        let (gate, may_start) = early_launches.register(id, &step, &stopped);
+                        if may_start {
+                            opened = Some(planner::open_early(step, gate));
+                        }
                     },
                     || {
                         let _ = post(UpdateKind::Released);
@@ -582,20 +668,43 @@ fn work(
                 );
                 voice.listened(Instant::now());
                 match heard {
-                    _ if stopped() => Finished {
-                        outcome: Some(StepOutcome::Stopped),
-                        ..Finished::without_action(target, "Stopped. Nothing was run.")
-                    },
+                    _ if stopped() => {
+                        // The worker, not the tray, waits for a launch in flight, so
+                        // the answer it reports is true.
+                        let found = opened
+                            .as_mut()
+                            .map(|open| open.call_off())
+                            .unwrap_or(early::Found::Nothing);
+                        Finished {
+                            outcome: Some(StepOutcome::Stopped),
+                            executed_any: matches!(found, early::Found::Started(_)),
+                            ..Finished::without_action(target, early::stop_detail(&found))
+                        }
+                    }
                     Ok(Some(heard)) => {
+                        // The early open stands only when the whole final words keep it.
+                        // Wait for it so the final open finds its window instead of
+                        // starting a second one, and call off anything else.
+                        let kept = early
+                            .is_some_and(|early| matches!(early.finish(&heard), Early::Kept(_)));
+                        let found = opened
+                            .as_mut()
+                            .map(|open| early::settle(kept, open))
+                            .unwrap_or(early::Found::Nothing);
+                        drop(opened);
                         let text = previewed(&heard, &mut presenter);
-                        instruct(
+                        let finished = instruct(
                             text,
                             true,
                             &mut presenter,
                             &mut journal,
                             &mut tasks,
                             &mut again,
-                        )
+                        );
+                        match &found {
+                            early::Found::Nothing => finished,
+                            found => finished.noting_early_open(found),
+                        }
                     }
                     Ok(None) => Finished::without_action(
                         target,
@@ -632,13 +741,22 @@ fn finish_replay(
     log: &dyn Fn(Entry),
     stopped: &dyn Fn() -> bool,
     status: &dyn Fn(&str),
+    corrections: &CorrectionLine,
 ) -> Finished {
     let Some(rest) = ran.rest else {
         return ran.finished;
     };
     let target = live::find_target_window(std::process::id());
-    let (target, result, question) =
-        tasks.finish_replay(target.as_ref(), rest, presenter, ask, log, stopped, status);
+    let (target, result, question) = tasks.finish_replay(
+        target.as_ref(),
+        rest,
+        presenter,
+        ask,
+        log,
+        stopped,
+        status,
+        corrections,
+    );
     if let Some(note) = tasks.take_note() {
         log(Entry::note(&note));
     }
@@ -667,6 +785,7 @@ mod tests {
     fn only_the_try_it_demo_never_drives_even_with_drive_mode_on() {
         let request = |job, drive| Request {
             id: 1,
+            corrections: CorrectionLine::default(),
             target: None,
             pending: None,
             answer: false,

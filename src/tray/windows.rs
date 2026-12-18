@@ -1,5 +1,6 @@
 use crate::{
     activity_log::{ActivityLog, Answer, Entry},
+    correction::{self, CorrectionEnd, CorrectionLine, Hints, QUICK_COMMAND},
     demo_note::DemoNote,
     guide::Tour,
     instance::Instance,
@@ -7,7 +8,7 @@ use crate::{
     models_window, notes_window, planner,
     push_to_talk::{DoubleTap, Event, Status},
     safety_controls::{
-        CONFIRM_TIMEOUT, PAUSED_HINT, StopCheck, TaskControls,
+        CONFIRM_TIMEOUT, PAUSED_HINT, PauseHold, StopCheck, TaskControls,
         native::{self as safety, SafetyControls},
     },
     shell::{self, ConfirmationDetail, PendingClarification},
@@ -104,6 +105,9 @@ const STOP_WHILE_HELD_HOTKEY: i32 = 3;
 /// being treated as push to talk.
 const TAP_LIMIT: Duration = Duration::from_millis(350);
 const STILL_WORKING: &str = "Still working on the last command. Press Esc twice to stop it.";
+const CORRECTION_PROMPT: &str =
+    "Type a correction for the running task, then press Enter. Esc closes this box.";
+const LISTENING_FOR_CORRECTION: &str = "Listening for a correction...";
 const TYPING_PROMPT: &str = "Type what to do, then press Enter. Esc closes this box.";
 const VOICE_TIMER: usize = 1;
 const SETTINGS: usize = 102;
@@ -133,6 +137,8 @@ const FRAME_EX: WINDOW_EX_STYLE = WS_EX_TOOLWINDOW;
 static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
 
 enum WorkerEvent {
+    /// A correction capture ended and what came of it.
+    CorrectionFinished(CorrectionEnd),
     DownloadProgress(DownloadProgress),
     DownloadFinished(std::result::Result<VoicePaths, SetupError>),
     MicLevel(u8),
@@ -140,6 +146,27 @@ enum WorkerEvent {
     PracticeStarted,
     PracticePartial(String),
     PracticeFinished(std::result::Result<Option<String>, String>),
+}
+
+/// Shows a notice about a correction as the overlay's hint, where the user sees it
+/// even while the command window is hidden.
+struct TrayHints<'a> {
+    app: &'a mut App,
+}
+
+impl Hints for TrayHints<'_> {
+    fn hint(&mut self, text: &str, hide: Option<Duration>) {
+        self.app.show_hint(text, hide);
+    }
+}
+
+/// A push-to-talk capture for a correction, from the press until it is let go.
+struct CorrectionCapture {
+    pressed_at: Instant,
+    /// Set when the shortcut is let go.
+    release: Arc<AtomicBool>,
+    /// Set when the capture is no longer wanted, such as after Stop.
+    cancel: Arc<AtomicBool>,
 }
 
 pub fn run() {
@@ -291,6 +318,14 @@ struct App {
     voice_note: Option<String>,
     /// The command that is running or just finished was typed.
     typed: bool,
+    /// The correction line of the request running now, shared with its task.
+    corrections: CorrectionLine,
+    /// The command box is open to type a correction to the running task.
+    correcting: bool,
+    /// The pause the correction box took when it opened, which alone it resumes.
+    pause_hold: PauseHold,
+    /// A push-to-talk capture for a correction, from the press until it is let go.
+    correction_capture: Option<CorrectionCapture>,
     stop_keys: Option<StopKeys>,
     /// A finished command's step question is open, so Stop still applies to it.
     asking: bool,
@@ -595,6 +630,10 @@ impl App {
                 shortcut_pressed_at: None,
                 voice_note: None,
                 typed: false,
+                corrections: CorrectionLine::default(),
+                correcting: false,
+                pause_hold: PauseHold::default(),
+                correction_capture: None,
                 stop_keys: None,
                 asking: false,
                 safety: SafetyControls::new(command, STOP_EVENT, controls.clone()),
@@ -737,8 +776,13 @@ impl App {
         if self.voice.is_none() {
             self.voice = Worker::new(self.controls.clone(), self.local.clone()).ok();
         }
+        if let Some(voice) = &self.voice {
+            voice.clear_early(self.active_request);
+        }
         self.last_request += 1;
         self.active_request = self.last_request;
+        // Each request has its own line, so a correction never runs with the next one.
+        self.corrections = CorrectionLine::default();
         self.controls
             .active
             .store(self.active_request, Ordering::SeqCst);
@@ -756,6 +800,7 @@ impl App {
             && self.voice.as_ref().is_some_and(|worker| {
                 worker.start(Request {
                     id: self.active_request,
+                    corrections: self.corrections.clone(),
                     target,
                     pending,
                     answer,
@@ -770,7 +815,9 @@ impl App {
     fn abandon_request(&mut self) {
         if let Some(voice) = &self.voice {
             voice.stop(self.active_request);
+            voice.clear_early(self.active_request);
         }
+        self.corrections.end();
         self.active_request = 0;
         self.shortcut_pressed_at = None;
         self.voice_note = None;
@@ -792,6 +839,21 @@ impl App {
             return;
         }
         if !self.voice_status.update(Event::Pressed) {
+            if hold_mode == HoldMode::Hotkey
+                && self.voice_status == Status::Working
+                && !self.correcting
+                && !self.asking
+                && !self.controls.step.is_waiting()
+            {
+                // A task takes the correction; a quick command says why it cannot, as
+                // a hint on the overlay: the command window is hidden while a command
+                // runs, so a label there would never be seen.
+                let takes = self.corrections.takes();
+                let mut hints = TrayHints { app: self };
+                if correction::pressed(takes, &mut hints) {
+                    hints.app.start_correction_capture();
+                }
+            }
             return;
         }
         let target = if hold_mode == HoldMode::Hotkey {
@@ -852,19 +914,134 @@ impl App {
         }
     }
 
+    /// Open the command box to type a correction for the running task. Nothing is
+    /// abandoned, Esc only closes the box, and the task waits while it is open.
+    fn open_correction(&mut self, note: Option<&str>) {
+        // A question, an approval or a preview step decides first: the text answers
+        // it, so it is never taken as a correction.
+        if !self.corrections.takes() || self.asking || self.controls.step.is_waiting() {
+            return;
+        }
+        self.correcting = true;
+        // The task waits while the box is open: its next key press must not take the
+        // box's focus, and the box's text must not go to the task's window. A pause
+        // the user made before the box opened is not the box's to resume.
+        self.pause_hold.took(&self.controls.pause);
+        unsafe {
+            set_text(self.result, note.unwrap_or(CORRECTION_PROMPT));
+            set_text(self.command_edit, "");
+            SendMessageW(
+                self.command_edit,
+                EM_SETSEL,
+                Some(WPARAM(0)),
+                Some(LPARAM(-1)),
+            );
+            show(self.command, self.command_edit);
+        }
+    }
+
+    /// Show `text` on the overlay hint, as the tray shows a status: the user sees it
+    /// even while the command window is hidden. It is hidden after `hide` only when
+    /// there is a deadline: while a command runs, its window's timer polls the request,
+    /// and a hint must never replace that timer, or the tray would stop seeing the
+    /// command finish. Such a hint clears when the command does.
+    fn show_hint(&mut self, text: &str, hide: Option<Duration>) {
+        if self.overlay.is_none() {
+            self.overlay = WindowsOverlay::new().ok();
+        }
+        self.voice_hint_detail = Some(text.to_owned());
+        self.render_voice_status();
+        if let Some(hide) = hide {
+            self.schedule_hide(hide.as_secs());
+        }
+    }
+
+    /// Let the command go on after a correction. Giving one is a touch of the
+    /// keyboard, which pauses a command that acts, but the user meant to correct it,
+    /// not to stop it. Only a pause the box took is resumed, through the same native
+    /// Continue path the bar's button uses, so the bar shows it and the next touch can
+    /// pause again. The log keeps both lines.
+    fn resume_after_correction(&mut self) {
+        if self.pause_hold.mine() {
+            self.controls.log.record(Entry::note("continued by you"));
+            if !safety::continue_command() {
+                self.controls.pause.resume();
+            }
+        }
+    }
+
+    /// Listen for a spoken correction to the running task. The capture runs on its own
+    /// thread, since the task is using the command thread; what it hears goes to the
+    /// task's correction line.
+    fn start_correction_capture(&mut self) {
+        if self.correction_capture.is_some() {
+            return;
+        }
+        let paths = match detect_configured_voice_install(self.voice_root.as_deref()) {
+            VoiceInstallStatus::Ready(paths) => paths,
+            _ => {
+                self.open_correction(Some("Voice is not set up. Type the correction instead."));
+                return;
+            }
+        };
+        let release = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.correction_capture = Some(CorrectionCapture {
+            pressed_at: Instant::now(),
+            release: Arc::clone(&release),
+            cancel: Arc::clone(&cancel),
+        });
+        unsafe { set_text(self.result, LISTENING_FOR_CORRECTION) };
+        let line = self.corrections.clone();
+        let tx = self.worker_tx.clone();
+        let notify_hwnd = self.command.0 as usize;
+        thread::spawn(move || {
+            let heard =
+                listen_until_released(&paths.dll, &paths.model, &release, &cancel, || {}, |_| {});
+            // After Stop, or a tap for the typed box, the result already says what
+            // happened: nothing is submitted.
+            if let Some(end) = line.captured(cancel.load(Ordering::Relaxed), heard) {
+                let _ = tx.send(WorkerEvent::CorrectionFinished(end));
+            }
+            post_worker_event(notify_hwnd);
+        });
+    }
+
     fn submit_typed(&mut self) {
         let text = unsafe { window_text(self.command_edit) };
         let text = text.trim();
         if text.is_empty() {
             return;
         }
-        if self.voice_status != Status::Typing && !self.voice_status.update(Event::TypingOpened) {
+        if self.correcting {
+            let sent = self.corrections.push(text);
+            self.correcting = false;
+            let target = self.target.clone().filter(TargetWindow::is_alive);
             unsafe {
+                hand_back(self.command, target.as_ref());
                 set_text(
                     self.result,
-                    "Still working on the last command. Press Esc twice to stop it.",
-                )
+                    if sent {
+                        "Correction sent. The task takes it on its next turn."
+                    } else {
+                        "The task has finished. Nothing was sent."
+                    },
+                );
+            }
+            self.resume_after_correction();
+            if sent {
+                self.voice_hint_detail = Some("Correction sent.".into());
+                self.render_voice_status();
+            }
+            return;
+        }
+        if self.voice_status != Status::Typing && !self.voice_status.update(Event::TypingOpened) {
+            let refused = if self.corrections.takes() {
+                STILL_WORKING
+            } else {
+                QUICK_COMMAND
             };
+            unsafe { set_text(self.result, refused) };
             return;
         }
         let target = self.user_window();
@@ -883,6 +1060,18 @@ impl App {
     }
 
     fn poll_voice(&mut self) {
+        if self.correction_capture.is_some() && !voice::shortcut_held() {
+            let capture = self.correction_capture.take().expect("just checked");
+            // A tap asks for the box instead: what was heard is cancelled, not
+            // submitted, and the box keeps the task waiting until it is sent or closed.
+            if capture.pressed_at.elapsed() < TAP_LIMIT && self.corrections.takes() {
+                capture.cancel.store(true, Ordering::Relaxed);
+                self.open_correction(None);
+            } else {
+                capture.release.store(true, Ordering::Relaxed);
+                self.resume_after_correction();
+            }
+        }
         if let Some(deadline) = self.hide_hint_at {
             if Instant::now() >= deadline {
                 self.hide_hint_at = None;
@@ -973,6 +1162,9 @@ impl App {
                         finished.target = None;
                     }
                     self.finish(*finished);
+                    if let Some(voice) = &self.voice {
+                        voice.clear_early(update.id);
+                    }
                     if demo {
                         unsafe { self.render_wizard() };
                     }
@@ -983,6 +1175,18 @@ impl App {
     }
 
     fn finish(&mut self, finished: Finished) {
+        self.corrections.end();
+        if self.correcting {
+            self.correcting = false;
+            self.resume_after_correction();
+            // The box stays for a question the task asked: it answers it as before.
+            if !finished.question {
+                let _ = unsafe { ShowWindow(self.command, SW_HIDE) };
+            }
+        }
+        if let Some(capture) = self.correction_capture.take() {
+            capture.cancel.store(true, Ordering::Relaxed);
+        }
         if finished.voice_unavailable {
             // A tap asks for the typed box, so it needs no word about the microphone.
             if self.shortcut_pressed_at.is_some() {
@@ -1108,18 +1312,28 @@ impl App {
     /// working reports back what it had done, so the result shown stays true.
     fn stop_command(&mut self) {
         self.question.clear();
+        if let Some(capture) = self.correction_capture.take() {
+            capture.cancel.store(true, Ordering::Relaxed);
+        }
         if self.voice_status.is_active() {
             self.safety.stopping();
             self.controls.log.record(Entry::note("stopped by you"));
         }
         match self.voice_status {
             Status::Starting | Status::Listening => {
+                // An app the words started opening early is called off; if it had
+                // already opened, or may still, the result says so.
+                let found = self
+                    .voice
+                    .as_ref()
+                    .map(|voice| voice.call_off_early(self.active_request))
+                    .unwrap_or(howlpc::planner::early::Found::Nothing);
                 self.abandon_request();
                 self.voice_status.update(Event::Stopped);
                 self.ended_wolf = WolfState::Stopped;
-                let detail = "Stopped. Nothing was run.";
-                unsafe { set_text(self.result, detail) };
-                self.voice_hint_detail = Some(detail.into());
+                let detail = howlpc::planner::early::stop_detail(&found);
+                unsafe { set_text(self.result, &detail) };
+                self.voice_hint_detail = Some(detail);
                 self.hint_target = None;
                 self.hint_tour = None;
                 self.render_voice_status();
@@ -1127,6 +1341,8 @@ impl App {
             }
             Status::Working => {
                 if let Some(voice) = &self.voice {
+                    // A launch still pending when the key was released is called off too.
+                    voice.call_off_early(self.active_request);
                     voice.stop(self.active_request);
                 }
                 self.voice_hint_detail = Some("Stopping...".into());
@@ -1388,7 +1604,12 @@ impl App {
         unsafe {
             self.stop_active_audio();
             if window == self.command {
-                self.close_typing();
+                if self.correcting {
+                    self.correcting = false;
+                    self.resume_after_correction();
+                } else {
+                    self.close_typing();
+                }
             }
             if window == self.wizard_ui.window {
                 self.leave_demo();
@@ -1492,6 +1713,10 @@ impl App {
                     }
                     self.stop_active_audio();
                     if !IsWindowVisible(self.command).as_bool() {
+                        if self.correcting {
+                            self.correcting = false;
+                            self.resume_after_correction();
+                        }
                         self.close_typing();
                     }
                 }
@@ -1508,7 +1733,11 @@ impl App {
     unsafe fn open_command(&mut self) {
         unsafe {
             if self.voice_status.is_active() {
-                show(self.command, self.command_edit);
+                if self.corrections.takes() {
+                    self.open_correction(None);
+                } else {
+                    show(self.command, self.command_edit);
+                }
                 return;
             }
             self.capture_target();
@@ -1850,6 +2079,22 @@ impl App {
             let mut wizard_dirty = false;
             while let Ok(event) = self.worker_rx.try_recv() {
                 match event {
+                    WorkerEvent::CorrectionFinished(end) => {
+                        let text = match end {
+                            CorrectionEnd::Took => "Correction sent to the task.".to_owned(),
+                            CorrectionEnd::Silent => "No correction was heard.".to_owned(),
+                            CorrectionEnd::Late => {
+                                "The task ended before your correction was heard.".to_owned()
+                            }
+                            CorrectionEnd::Failed(problem) => {
+                                format!("Could not listen for a correction: {problem}")
+                            }
+                        };
+                        // The box's own prompt stays while it is open.
+                        if !self.correcting {
+                            set_text(self.result, &text);
+                        }
+                    }
                     WorkerEvent::DownloadProgress(progress) => {
                         self.wizard.borrow_mut().download =
                             VoiceDownloadState::Downloading(progress);
