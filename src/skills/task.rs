@@ -215,8 +215,13 @@ pub enum AppRef {
     /// An absolute path to the program.
     Path(PathBuf),
     /// What the shell opens, as a Start menu entry (`shell:AppsFolder\<id>`), folder,
-    /// file or link is opened.
-    Shell(String),
+    /// file or link is opened. `program` is the process its window shows up in, when
+    /// known: a replay takes it from the window the step expects, so the window is told
+    /// apart by the same evidence the recorded launch used.
+    Shell {
+        target: String,
+        program: Option<String>,
+    },
 }
 
 impl AppRef {
@@ -224,7 +229,7 @@ impl AppRef {
         match self {
             AppRef::Name(name) => name.clone(),
             AppRef::Path(path) => path.display().to_string(),
-            AppRef::Shell(target) => target.clone(),
+            AppRef::Shell { target, .. } => target.clone(),
         }
     }
 }

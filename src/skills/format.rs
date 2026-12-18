@@ -196,7 +196,7 @@ fn encode_app(app: &AppRef) -> (&'static str, String) {
     match app {
         AppRef::Name(name) => ("name", escape(name)),
         AppRef::Path(path) => ("path", escape(&path.to_string_lossy())),
-        AppRef::Shell(target) => ("shell", escape(target)),
+        AppRef::Shell { target, .. } => ("shell", escape(target)),
     }
 }
 
@@ -204,7 +204,10 @@ fn decode_app(kind: &str, app: &str) -> Option<AppRef> {
     match kind {
         "name" if !app.trim().is_empty() => Some(AppRef::Name(app.to_owned())),
         "path" if !app.trim().is_empty() => Some(AppRef::Path(PathBuf::from(app))),
-        "shell" if !app.trim().is_empty() => Some(AppRef::Shell(app.to_owned())),
+        "shell" if !app.trim().is_empty() => Some(AppRef::Shell {
+            target: app.to_owned(),
+            program: None,
+        }),
         _ => None,
     }
 }

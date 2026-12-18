@@ -360,7 +360,10 @@ fn saved_route(app: &str, opening: &Opening) -> AppRef {
         Opening::Launch {
             app: howlpc::actions::desktop::AppSpec::Shell { target, .. },
             ..
-        } => AppRef::Shell(target.clone()),
+        } => AppRef::Shell {
+            target: target.clone(),
+            program: None,
+        },
         _ => AppRef::Name(app.to_owned()),
     }
 }
@@ -5011,7 +5014,10 @@ mod tests {
         };
         assert_eq!(
             *app,
-            AppRef::Shell(r"shell:AppsFolder\Microsoft.WindowsNotepad_8wekyb3d8bbwe!App".into())
+            AppRef::Shell {
+                target: r"shell:AppsFolder\Microsoft.WindowsNotepad_8wekyb3d8bbwe!App".into(),
+                program: None,
+            }
         );
     }
 

@@ -3168,12 +3168,15 @@ mod tray_skills {
 
 #[test]
 fn a_saved_start_menu_open_keeps_its_route_and_class_and_says_why_it_cannot_open() {
-    let paint = AppRef::Shell(r"shell:AppsFolder\Microsoft.Paint_8wekyb3d8bbwe!App".into());
+    let paint = AppRef::Shell {
+        target: r"shell:AppsFolder\Microsoft.Paint_8wekyb3d8bbwe!App".into(),
+        program: None,
+    };
     let task = Task {
         name: "draw".into(),
         home: None,
         steps: vec![TaskStep::Open {
-            app: paint.clone(),
+            app: paint,
             window: WindowMatch::process("mspaint"),
             impact: Impact::Install,
         }],
@@ -3185,10 +3188,56 @@ fn a_saved_start_menu_open_keeps_its_route_and_class_and_says_why_it_cannot_open
     let outcome = replay_task(&task, &[], &mut desktop, TIMEOUT);
     assert_eq!(desktop.asked.len(), 1, "a saved installer asks again");
     assert_eq!(desktop.asked[0].impact, Impact::Install);
-    assert_eq!(desktop.desktop, [DesktopOperation::Open(paint)]);
+    assert_eq!(
+        desktop.desktop,
+        [DesktopOperation::Open(AppRef::Shell {
+            target: r"shell:AppsFolder\Microsoft.Paint_8wekyb3d8bbwe!App".into(),
+            program: Some("mspaint".into()),
+        })]
+    );
     let said = outcome.to_string();
     assert!(
         said.contains("Stopped at step 1") && said.contains("not installed"),
         "{said}"
+    );
+}
+
+#[test]
+fn a_saved_start_menu_open_finds_its_window_by_the_program_the_recording_saw() {
+    use howlpc::actions::desktop::{AppSpec, WindowInfo, WindowRef, attribute_opened};
+    let task = Task {
+        name: "write".into(),
+        home: None,
+        steps: vec![TaskStep::Open {
+            app: AppRef::Shell {
+                target: r"shell:AppsFolder\Microsoft.Office.WINWORD.EXE.15".into(),
+                program: None,
+            },
+            window: WindowMatch::process("winword"),
+            impact: Impact::Routine,
+        }],
+    };
+    let mut desktop = Desktop::new(vec![browser()]);
+    replay_task(&task, &[], &mut desktop, TIMEOUT);
+    let [DesktopOperation::Open(app)] = desktop.desktop.as_slice() else {
+        panic!("{:?}", desktop.desktop);
+    };
+    let AppSpec::Shell { window, .. } = howlpc::skills::session::open_spec(app) else {
+        panic!("{app:?}");
+    };
+    let word = WindowInfo {
+        window: WindowRef {
+            handle: 7,
+            process_id: 70,
+            thread_id: 71,
+        },
+        title: "Document1 - Word".into(),
+        class: "OpusApp".into(),
+        process: "WINWORD.EXE".into(),
+        owner: None,
+    };
+    assert!(
+        attribute_opened(&[], std::slice::from_ref(&word), 0, &window, &|_| None).is_some(),
+        "with no process handle or app id, Word's window is still found: {window:?}"
     );
 }

@@ -839,6 +839,25 @@ fn target_now(
     }
 }
 
+/// How the action layer opens `app`. A shell target's window is told apart by its
+/// program when that is known, else as [`crate::actions::open::shell_window`] reads the
+/// target.
+pub fn open_spec(app: &AppRef) -> AppSpec {
+    match app {
+        AppRef::Name(name) => AppSpec::Name(name.clone()),
+        AppRef::Path(path) => AppSpec::Path(path.clone()),
+        AppRef::Shell { target, program } => AppSpec::Shell {
+            target: target.clone(),
+            window: match program {
+                Some(program) if !program.is_empty() => {
+                    crate::actions::desktop::ShellWindow::Program(program.clone())
+                }
+                _ => crate::actions::open::shell_window(target),
+            },
+        },
+    }
+}
+
 struct LoopHost<'a> {
     desktop: &'a mut dyn ReplayDesktop,
     ui: &'a mut dyn ReplayUi,
@@ -1002,14 +1021,7 @@ impl ReplayHost for LoopHost<'_> {
             DesktopOperation::Open(app) => {
                 self.shown(&format!("Opening {}", app.label()))?;
                 DesktopAction::Open {
-                    app: match app {
-                        AppRef::Name(name) => AppSpec::Name(name.clone()),
-                        AppRef::Path(path) => AppSpec::Path(path.clone()),
-                        AppRef::Shell(target) => AppSpec::Shell {
-                            target: target.clone(),
-                            window: crate::actions::open::shell_window(target),
-                        },
-                    },
+                    app: open_spec(app),
                     timeout: OPEN_TIMEOUT.min(MAX_WAIT),
                 }
             }

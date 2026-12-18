@@ -368,7 +368,7 @@ fn app_stem(app: &AppRef) -> String {
     match app {
         AppRef::Name(name) => process_stem(name),
         AppRef::Path(path) => process_stem(&path.to_string_lossy()),
-        AppRef::Shell(target) => match crate::actions::open::shell_window(target) {
+        AppRef::Shell { target, .. } => match crate::actions::open::shell_window(target) {
             crate::actions::desktop::ShellWindow::Program(stem) => stem,
             _ => String::new(),
         },
