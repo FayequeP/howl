@@ -176,6 +176,30 @@ fn a_double_click_focus_and_wait_each_play_and_are_proven() {
 }
 
 #[test]
+fn wait_then_done_in_one_reply_gets_a_fresh_look() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"The page has loaded"}"#,
+                r#"{"act":1,"step":1,"do":"wait","ms":5}"#,
+                r#"{"done":"The page has loaded."}"#,
+            ])
+            .lines(&[r#"{"done":"The page has loaded."}"#])
+    });
+    let mut task = task("wait for the page");
+
+    assert_eq!(
+        rig.run(&mut task),
+        Outcome::Done("The page has loaded.".into())
+    );
+    assert_eq!(
+        rig.model.prompts.len(),
+        2,
+        "the model must see the screen again after the wait"
+    );
+}
+
+#[test]
 fn focus_by_name_finds_a_text_field() {
     let mut rig = Rig::new(|model| {
         model

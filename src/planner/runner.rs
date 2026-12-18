@@ -780,7 +780,7 @@ impl Task {
         let execution = hands.executor.execute(&action, &before);
         if !matches!(execution, Execution::Failed(_)) {
             self.queue.send(act);
-            if !matches!(action.op, Op::Type { .. } | Op::Wait { .. }) {
+            if !matches!(action.op, Op::Type { .. }) {
                 self.reply_moved = Some(act);
             }
             if matches!(action.op, Op::Point { .. }) {
@@ -824,7 +824,10 @@ impl Task {
 
 /// Whether `op` names pixels of the screenshot it was chosen on.
 fn points_into_screenshot(op: &Op) -> bool {
-    matches!(op, Op::Point { .. } | Op::Inspect { area: Some(_) })
+    matches!(
+        op,
+        Op::Point { .. } | Op::Inspect { area: Some(_) } | Op::Copy { .. }
+    )
 }
 
 /// Why a point or inspect action cannot be planned: the model does not see images, or
@@ -846,7 +849,7 @@ fn unseen(op: &Op, vision: bool, image: Option<&Image>) -> Option<String> {
             ..
         } => vec![*at, *to],
         Op::Point { at, .. } => vec![*at],
-        Op::Inspect { area: Some(area) } => vec![Point {
+        Op::Inspect { area: Some(area) } | Op::Copy { area } => vec![Point {
             x: area.x,
             y: area.y,
         }],

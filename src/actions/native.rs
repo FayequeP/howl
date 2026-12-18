@@ -132,7 +132,7 @@ impl NativeExecutor {
         }
         let receipt = receipt_for(action);
         let save_button = self.session.save_dialog_button();
-        let watch_close = action.operation == Operation::Invoke
+        let watch_close = matches!(action.operation, Operation::Invoke | Operation::DoubleClick)
             && save_button.is_some_and(|button| {
                 unsafe { element.CurrentNativeWindowHandle() }.ok() == Some(button)
             });
@@ -162,7 +162,9 @@ impl NativeExecutor {
                 is_notepad_save_dialog(self.session.window),
             );
         }
-        let invoke_evidence = if !watch_close && action.operation == Operation::Invoke {
+        let invoke_evidence = if !watch_close
+            && matches!(action.operation, Operation::Invoke | Operation::DoubleClick)
+        {
             self.session
                 .prepare_invoke_evidence(&element, receipt.expected)
         } else if let Operation::SetValue(text) = &action.operation

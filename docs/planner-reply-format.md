@@ -90,6 +90,7 @@ local model's grammar does not include them.
 | `scroll` | `at`, `lines`, `what` | | Turn the wheel there |
 | `drag` | `at`, `to`, `what` | | Press at `at`, move to `to`, release |
 | `inspect` | | `box` | Show a fresh screenshot next turn; with `box` (`[x,y,width,height]`), that part enlarged, at most four times |
+| `copy` | `box` | | Put that part of the screen on the clipboard as a picture, only when the request asks to copy |
 
 `at` and `to` are `[x,y]` in pixels of the screenshot the model was shown
 this turn; a point outside it is rejected. `what` names what is there. The key

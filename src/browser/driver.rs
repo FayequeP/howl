@@ -442,8 +442,12 @@ impl UiEvents for CdpBrowser {
 }
 
 impl ActionExecutor for CdpBrowser {
-    fn execute(&mut self, action: &Action, _route: Route) -> Result<Receipt, ActionError> {
+    fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError> {
         if self.session.is_none() {
+            return Err(ActionError::Unavailable);
+        }
+        // Focus needs the keyboard focus, which only the foreground path may take.
+        if matches!(action.operation, Operation::Focus) && !route.allows_foreground() {
             return Err(ActionError::Unavailable);
         }
         if action.target.snapshot != self.version {
@@ -481,41 +485,12 @@ impl ActionExecutor for CdpBrowser {
             .and_then(Json::str)
             .ok_or(ActionError::Unavailable)?;
         let (kind, body, arguments) = script(&action.operation);
-        let current = self.send(
-            "Accessibility.getPartialAXTree",
-            Json::object([
-                ("objectId", object.into()),
-                ("fetchRelatives", Json::Bool(false)),
-            ]),
-        );
-        let still_approved = current
-            .ok()
-            .as_ref()
-            .and_then(|result| result.get("nodes"))
-            .and_then(Json::array)
-            .is_some_and(|nodes| match nodes {
-                [node] => Target::from_ax_node(node).as_ref() == Some(&approved),
-                _ => false,
-            })
-            && self.targets.get(&action.target.id) == Some(&approved);
-        let result = if still_approved {
-            let function = format!(
-                "function(value, append = false, separate = false) {{ if (!this.isConnected) return null; {body} }}"
-            );
-            self.send(
-                "Runtime.callFunctionOn",
-                Json::object([
-                    ("objectId", object.into()),
-                    ("functionDeclaration", Json::String(function)),
-                    ("arguments", Json::Array(arguments)),
-                    ("returnByValue", Json::Bool(true)),
-                    ("userGesture", Json::Bool(false)),
-                ]),
-            )
-            .map_err(|_| ActionError::Unavailable)
-        } else {
-            Err(ActionError::StaleTarget)
-        };
+        let double = matches!(action.operation, Operation::DoubleClick);
+        let first = if double { FIRST_CLICK } else { body };
+        let mut result = self.click_approved(object, &approved, action.target.id, first, arguments);
+        if double && clicked(&result) {
+            result = self.click_approved(object, &approved, action.target.id, body, Vec::new());
+        }
         let _ = self.send(
             "Runtime.releaseObject",
             Json::object([("objectId", object.into())]),
@@ -548,19 +523,78 @@ impl ActionExecutor for CdpBrowser {
     }
 }
 
+impl CdpBrowser {
+    /// Runs `body` on `object` only when its accessibility node still says what was
+    /// approved, so a click never lands on a control an earlier click replaced.
+    fn click_approved(
+        &mut self,
+        object: &str,
+        approved: &Target,
+        id: u64,
+        body: &str,
+        arguments: Vec<Json>,
+    ) -> Result<Json, ActionError> {
+        let current = self.send(
+            "Accessibility.getPartialAXTree",
+            Json::object([
+                ("objectId", object.into()),
+                ("fetchRelatives", Json::Bool(false)),
+            ]),
+        );
+        let still_approved = current
+            .ok()
+            .as_ref()
+            .and_then(|result| result.get("nodes"))
+            .and_then(Json::array)
+            .is_some_and(|nodes| match nodes {
+                [node] => Target::from_ax_node(node).as_ref() == Some(approved),
+                _ => false,
+            })
+            && self.targets.get(&id) == Some(approved);
+        if !still_approved {
+            return Err(ActionError::StaleTarget);
+        }
+        let function = format!(
+            "function(value, append = false, separate = false) {{ if (!this.isConnected) return null; {body} }}"
+        );
+        self.send(
+            "Runtime.callFunctionOn",
+            Json::object([
+                ("objectId", object.into()),
+                ("functionDeclaration", Json::String(function)),
+                ("arguments", Json::Array(arguments)),
+                ("returnByValue", Json::Bool(true)),
+                ("userGesture", Json::Bool(false)),
+            ]),
+        )
+        .map_err(|_| ActionError::Unavailable)
+    }
+}
+
+/// True when a click script reported that it clicked.
+fn clicked(result: &Result<Json, ActionError>) -> bool {
+    matches!(
+        result
+            .as_ref()
+            .ok()
+            .and_then(|result| result.get("result"))
+            .and_then(|result| result.get("value")),
+        Some(Json::Bool(true))
+    )
+}
+
+/// The first click of a double click: the second one only runs if the target is unchanged.
+const FIRST_CLICK: &str = r#"
+            if (typeof this.click !== 'function' || this.matches(':disabled')) return false;
+            this.click();
+            return true;
+        "#;
+
 fn script(operation: &Operation) -> (ChangeKind, &'static str, Vec<Json>) {
     let argument = |value| vec![Json::object([("value", value)])];
     match operation {
         Operation::Explorer(_) => (ChangeKind::StructureChanged, "return false;", vec![]),
-        Operation::Invoke => (
-            ChangeKind::Invoked,
-            r#"
-            if (typeof this.click !== 'function' || this.matches(':disabled')) return false;
-            this.click();
-            return true;
-        "#,
-            vec![],
-        ),
+        Operation::Invoke => (ChangeKind::Invoked, FIRST_CLICK, vec![]),
         Operation::DoubleClick => (
             ChangeKind::Invoked,
             r#"

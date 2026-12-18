@@ -97,6 +97,7 @@ pub const SEEING: &str = r#"Seeing the window:
 - A point is a pixel of this turn's screenshot: "at":[x,y]. "what" names what is there in a few words, such as "red square" or "Export button".
 - Point actions, with "at" and "what": click; double, to double-click; hover, to rest the pointer there; scroll, with "lines"; drag, with "to":[x,y] where it is released.
 - inspect: {"act":N,"step":N,"do":"inspect"} shows a fresh screenshot of the window next turn. With "box":[x,y,width,height] it shows that part of this screenshot enlarged instead.
+- copy: {"act":N,"step":N,"do":"copy","box":[x,y,width,height]} puts that part of the screen on the clipboard as a picture, replacing what was there. Only write it when the user asked to copy.
 - When the user names something the Controls table does not have and no screenshot is attached, inspect first.
 - A point action or inspect changes what you see, so it is the last line of your reply. Howl compares the window before and after a point action; one that changed nothing is not confirmed.
 - Howl asks the user before a point action on anything that sends, deletes, pays or installs, whatever you write.

@@ -412,6 +412,44 @@ fn the_scope_goes_back_to_the_window_when_a_followed_dialog_closes() {
     );
 }
 
+/// A double click opens a dialog the same way a click does: the dialog is followed.
+#[test]
+fn a_double_click_that_opens_a_dialog_is_followed_like_click() {
+    use howlpc::{app::driver::window::WindowScope, core::contract::Scope};
+    use windows::{Win32::UI::WindowsAndMessaging::FindWindowW, core::HSTRING};
+
+    let _session = one_session();
+    let _window = launch(DIALOG_FIXTURE);
+    let owner_title = "Howl dialog owner fixture";
+    let owner = until("the fixture window opens", || {
+        unsafe { FindWindowW(None, &HSTRING::from(owner_title)) }.ok()
+    });
+    let mut scope = WindowScope::attach(owner, owner_title.into()).expect("attach");
+    let element = until("Open dialog", || {
+        scope
+            .snapshot()
+            .elements
+            .into_iter()
+            .find(|element| element.role == Role::Button && element.name == "Open dialog")
+    });
+    let action = Action {
+        target: element.reference,
+        operation: Operation::DoubleClick,
+    };
+    scope.before_action(&action, &element);
+    scope
+        .execute(&action, Route::BackgroundOnly)
+        .expect("dispatch the double click");
+    until("the dialog opens", || {
+        (!howlpc::app::driver::window::dialogs_of(owner).is_empty()).then_some(())
+    });
+    assert_eq!(
+        scope.follow_dialog().as_deref(),
+        Some("Howl fixture dialog"),
+        "a double click's dialog is followed like a click's"
+    );
+}
+
 /// Ctrl+A in an editor changes only its selection, and Delete only its text: neither
 /// changes the window. The focused control's text state is how a planner key press is
 /// seen to work.

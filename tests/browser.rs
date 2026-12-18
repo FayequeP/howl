@@ -13,6 +13,7 @@ use howlpc::{
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
+    sync::{Arc, Mutex},
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -683,4 +684,150 @@ fn websocket_accept(client_key: &str) -> String {
     output.push(capacity[((buffer << (6 - bits)) & 63) as usize] as char);
     output.push('=');
     output
+}
+
+/// A page with one button that renames itself Review, Send, Sent as it is clicked,
+/// recording each click so a test can tell how many landed.
+fn mock_button_page(clicks: Arc<Mutex<Vec<String>>>) -> (CdpBrowser, JoinHandle<()>) {
+    fn serve(mut stream: BufReader<TcpStream>, clicks: Arc<Mutex<Vec<String>>>) {
+        let enable = [
+            "Page.enable",
+            "DOM.enable",
+            "Accessibility.enable",
+            "Network.enable",
+            "Runtime.enable",
+        ];
+        let names = ["Review", "Send", "Sent"];
+        let mut commands = 0;
+        while let Some((opcode, data)) = read_frame(&mut stream) {
+            assert_eq!(opcode, 1);
+            let command = String::from_utf8(data).unwrap();
+            let id = command
+                .split_once(r#""id":"#)
+                .unwrap()
+                .1
+                .split(',')
+                .next()
+                .unwrap();
+            let method = command
+                .split_once(r#""method":""#)
+                .unwrap()
+                .1
+                .split('"')
+                .next()
+                .unwrap();
+            if commands < enable.len() {
+                assert_eq!(method, enable[commands]);
+            }
+            commands += 1;
+            let result = match method {
+                "Page.enable"
+                | "DOM.enable"
+                | "Accessibility.enable"
+                | "Network.enable"
+                | "Runtime.enable" => "{}".to_owned(),
+                "Page.getFrameTree" => {
+                    r#"{"frameTree":{"frame":{"id":"main","url":"about:blank"}}}"#.to_owned()
+                }
+                "Accessibility.getFullAXTree" | "Accessibility.getPartialAXTree" => {
+                    let name = names[clicks.lock().unwrap().len().min(names.len() - 1)];
+                    format!(
+                        r#"{{"nodes":[{{"backendDOMNodeId":41,"role":{{"value":"button"}},"name":{{"value":"{name}"}}}}]}}"#
+                    )
+                }
+                "DOM.resolveNode" => r#"{"object":{"objectId":"resolved-id"}}"#.to_owned(),
+                "Runtime.callFunctionOn" => {
+                    clicks.lock().unwrap().push(command.clone());
+                    r#"{"result":{"type":"boolean","value":true}}"#.to_owned()
+                }
+                "Runtime.releaseObject" => "{}".to_owned(),
+                _ => panic!("unexpected command {command}"),
+            };
+            let response = format!(r#"{{"id":{id},"result":{result}}}"#);
+            send_frame(stream.get_mut(), 0x81, response.as_bytes());
+        }
+    }
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let target = format!(
+            r#"{{"type":"page","webSocketDebuggerUrl":"ws://{address}/devtools/page/test"}}"#
+        );
+        let mut list = accept(&listener);
+        assert_eq!(request(&mut list)[0], "GET /json/list HTTP/1.1");
+        respond(list.get_mut(), &format!("[{target}]"));
+        let mut websocket = accept(&listener);
+        let headers = request(&mut websocket);
+        assert_eq!(headers[0], "GET /devtools/page/test HTTP/1.1");
+        let key = headers
+            .iter()
+            .find_map(|header| header.strip_prefix("Sec-WebSocket-Key: "))
+            .unwrap();
+        let accept_key = websocket_accept(key);
+        write!(websocket.get_mut(), "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept_key}\r\n\r\n").unwrap();
+        serve(websocket, clicks);
+    });
+    let browser = CdpBrowser::connect_http_endpoint(&format!("http://{address}")).unwrap();
+    (browser, server)
+}
+
+#[test]
+fn a_browser_double_click_stops_if_the_control_changes_after_the_first_click() {
+    let clicks = Arc::new(Mutex::new(Vec::new()));
+    let (mut browser, server) = mock_button_page(clicks.clone());
+    let snapshot = browser.snapshot();
+    assert_eq!(snapshot.elements[0].name, "Review");
+    let target = snapshot.elements[0].reference;
+    assert_eq!(
+        browser.execute(
+            &Action {
+                target,
+                operation: Operation::DoubleClick,
+            },
+            Route::BackgroundOnly,
+        ),
+        Err(ActionError::StaleTarget)
+    );
+    assert_eq!(
+        clicks.lock().unwrap().len(),
+        1,
+        "the second click must not land on the changed control"
+    );
+    assert_eq!(browser.snapshot().elements[0].name, "Send");
+    drop(browser);
+    server.join().unwrap();
+}
+
+#[test]
+fn browser_focus_is_refused_on_a_background_only_route() {
+    let clicks = Arc::new(Mutex::new(Vec::new()));
+    let (mut browser, server) = mock_button_page(clicks.clone());
+    let target = browser.snapshot().elements[0].reference;
+    assert_eq!(
+        browser.execute(
+            &Action {
+                target,
+                operation: Operation::Focus,
+            },
+            Route::BackgroundOnly,
+        ),
+        Err(ActionError::Unavailable)
+    );
+    assert!(
+        clicks.lock().unwrap().is_empty(),
+        "focus must not reach the page in the background"
+    );
+    browser
+        .execute(
+            &Action {
+                target,
+                operation: Operation::Focus,
+            },
+            Route::ForegroundAllowed,
+        )
+        .unwrap();
+    assert_eq!(clicks.lock().unwrap().len(), 1);
+    drop(browser);
+    server.join().unwrap();
 }

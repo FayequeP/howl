@@ -87,6 +87,11 @@ pub enum Op {
     Inspect {
         area: Option<Area>,
     },
+    /// Put a picture of `area` of the screenshot on the clipboard, for the user to
+    /// paste, only when the user asked to copy.
+    Copy {
+        area: Area,
+    },
 }
 
 impl Op {
@@ -112,12 +117,16 @@ impl Op {
                 Pointer::Drag(_) => "drag",
             },
             Op::Inspect { .. } => "inspect",
+            Op::Copy { .. } => "copy",
         }
     }
 
     /// Whether the action needs a model that sees the screenshot.
     pub fn sees(&self) -> bool {
-        matches!(self, Op::Point { .. } | Op::Inspect { .. })
+        matches!(
+            self,
+            Op::Point { .. } | Op::Inspect { .. } | Op::Copy { .. }
+        )
     }
 
     pub fn control(&self) -> Option<ControlId> {
@@ -135,7 +144,8 @@ impl Op {
             | Op::Switch { .. }
             | Op::Wait { .. }
             | Op::Point { .. }
-            | Op::Inspect { .. } => None,
+            | Op::Inspect { .. }
+            | Op::Copy { .. } => None,
         }
     }
 
@@ -178,6 +188,7 @@ impl Op {
                 format!("{} at {},{} {pointer:?}", self.verb(), at.x, at.y)
             }
             Op::Inspect { area } => format!("inspect {area:?}"),
+            Op::Copy { area } => format!("copy {area:?}"),
         }
     }
 }

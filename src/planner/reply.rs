@@ -321,6 +321,7 @@ impl Line<'_> {
             "drag" if pointed => (&["at", "to", "what"], &[]),
             "scroll" if pointed => (&["at", "lines", "what"], &[]),
             "inspect" => (&[], &["box"]),
+            "copy" => (&["box"], &[]),
             "click" | "double" | "focus" | "toggle" => (&[], &["control", "name"]),
             "type" => (&["text"], &["control", "name"]),
             "select" => (&["control", "option"], &[]),
@@ -443,6 +444,7 @@ impl Line<'_> {
                     false => None,
                 },
             },
+            "copy" => Op::Copy { area: self.area()? },
             "switch" => Op::Switch {
                 window: self.text("window", MAX_NAME)?,
             },

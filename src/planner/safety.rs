@@ -583,7 +583,7 @@ pub fn classify(action: &Action, snapshot: &Snapshot) -> Impact {
             .first()
             .copied()
             .unwrap_or(Impact::Routine),
-        Op::Inspect { .. } => Impact::Routine,
+        Op::Inspect { .. } | Op::Copy { .. } => Impact::Routine,
     }
 }
 
@@ -760,6 +760,7 @@ pub fn describe_with(op: &Op, snapshot: &Snapshot, show: &dyn Fn(Slot<'_>) -> St
                 Pointer::Drag(to) => format!("Drag {what} from {x},{y} to {},{}", to.x, to.y),
             }
         }
+        Op::Copy { .. } => return "Copy".to_owned(),
         Op::Inspect { area: None } => "Look at the whole window".to_owned(),
         Op::Inspect { area: Some(area) } => format!(
             "Look closer at {}x{} pixels from {},{}",

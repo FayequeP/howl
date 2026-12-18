@@ -44,6 +44,14 @@ pub struct Frame {
     pub bgra: Vec<u8>,
 }
 
+impl Frame {
+    /// The part of the frame in `area`, cut to the frame; `None` when nothing is.
+    pub fn part(&self, area: Area) -> Option<Self> {
+        let area = area.clipped(Area::of(self))?;
+        Some(crop(self, (area.x, area.y, area.width, area.height)))
+    }
+}
+
 impl std::fmt::Debug for Frame {
     /// The size only: a frame's pixels never reach a log or a panic message.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
