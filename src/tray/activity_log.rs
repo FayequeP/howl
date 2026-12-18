@@ -836,12 +836,17 @@ pub fn hide_noted(text: &str, noted: &[String], said: &str, shown: &[String]) ->
     let whole = fold(bare);
     // Said only as whole tokens in a row and shown only as a control's whole name or
     // value, so C:\R&D is not known from C:\R&D\Plans, C:\R&D(2026) or C:\R&D Plans.
-    // The target is one name, so it is split as a double-quoted operand of the request.
-    let target = path_tokens(&format!("\"{bare}\""));
-    let in_words = !target.is_empty()
-        && path_tokens(said)
-            .windows(target.len())
-            .any(|run| run == target.as_slice());
+    // The target is one name, which the request may hold quoted or not, so either of
+    // its readings counts: split as one double-quoted name, or as written.
+    let request = path_tokens(said);
+    let in_words = [path_tokens(&format!("\"{bare}\"")), path_tokens(bare)]
+        .iter()
+        .any(|target| {
+            !target.is_empty()
+                && request
+                    .windows(target.len())
+                    .any(|run| run == target.as_slice())
+        });
     let on_screen = !whole.is_empty() && shown.iter().any(|shown| unquoted(shown) == whole);
     if in_words || on_screen {
         return text.to_string();

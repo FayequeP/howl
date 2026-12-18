@@ -5916,6 +5916,62 @@ mod tests {
     }
 
     #[test]
+    fn user_named_folders_stay_in_the_audit_under_a_parent_note() {
+        let mut rows: Vec<(String, &str, bool)> = Vec::new();
+        for name in [
+            r"C:\Cases\Smith, Jane",
+            r"C:\Cases\Smith,Jane",
+            r"C:\Cases\Smith; Jane",
+        ] {
+            for (open, close) in [("\"", "\""), ("\u{201c}", "\u{201d}"), ("", "")] {
+                rows.push((
+                    format!("Review the folder {open}{name}{close} and list the reports"),
+                    name,
+                    true,
+                ));
+            }
+            rows.push((format!("Open {name}"), name, true));
+        }
+        rows.push((
+            r#"Review the folder "C:\Cases\Smith,Jane" and list the reports"#.to_owned(),
+            r"C:\Cases\Smith",
+            false,
+        ));
+        rows.push((
+            r#"Compare the folders "C:\Cases\Smith","C:\Reports" and list differences"#.to_owned(),
+            r"C:\Cases\Smith",
+            true,
+        ));
+        rows.push((
+            r#"Compare the folders "C:\Cases\Smith","C:\Reports" and list differences"#.to_owned(),
+            r"C:\Reports",
+            true,
+        ));
+        for (instruction, target, logged) in rows {
+            let mut planned = task(&instruction);
+            let mut context = Context::default();
+            context.notes.set_about(r"My case files are in C:\Cases");
+            planned.set_context(context);
+            let act = format!(
+                r#"{{"act":1,"step":1,"do":"open","app":{},"confirm":"Open this folder?"}}"#,
+                serde_json::to_string(target).unwrap()
+            );
+            let mut model = model(&[&[r#"{"step":1,"goal":"Open the folder"}"#, &act]]);
+            let mut rig = Rig::new();
+            rig.run(&mut planned, &mut model, false, usize::MAX);
+            assert!(rig.actions().is_empty(), "{instruction}");
+            assert_eq!(rig.questions.len(), 1, "{instruction}");
+            let lines = rig.log_lines().join("\n");
+            assert!(lines.contains("declined by you"), "{lines}");
+            assert_eq!(
+                lines.matches(target).count(),
+                if logged { 2 } else { 0 },
+                "{instruction} -> {target}: {lines}"
+            );
+        }
+    }
+
+    #[test]
     fn a_longer_path_on_screen_does_not_make_a_notes_parent_folder_known() {
         let (path, nested) = (r"C:\R&D", r"C:\R&D\PrivatePlans");
         let mut planned = task("Open my usual project folder and review it");
