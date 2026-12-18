@@ -6,6 +6,7 @@ use crate::{
     live::{self, TargetWindow},
     models_window, planner,
     push_to_talk::{DoubleTap, Event, Status},
+    reply_speech::{self, ReplyVoice, SpeakSetting},
     safety_controls::{
         CONFIRM_TIMEOUT, PAUSED_HINT, StopCheck, TaskControls,
         native::{self as safety, SafetyControls},
@@ -118,6 +119,7 @@ const ACTIVITY_LOG: usize = 112;
 const CLEAR_LOG: usize = 113;
 const PREVIEW_FIRST: usize = 114;
 const DRIVE_MODE: usize = 115;
+const SPEAK_REPLIES: usize = 120;
 const WIZ_PRIMARY: usize = 201;
 const WIZ_SECONDARY: usize = 202;
 const WIZ_SETTINGS: usize = 203;
@@ -310,6 +312,10 @@ struct App {
     /// "Drive mode" in the tray menu: commands type text in front, one character at a
     /// time. Off at every start.
     drive_mode: bool,
+    /// Spoken replies, off unless the user turned them on in the tray menu.
+    speech: ReplyVoice,
+    /// Where the spoken-replies switch is saved.
+    speak_setting: SpeakSetting,
     /// The last request ran in preview, so its approval or answer runs in preview too.
     last_preview: bool,
     /// The Try it demo's scratch note, open from Run demo until the user leaves the step.
@@ -360,6 +366,9 @@ impl App {
             let controls = Arc::new(TaskControls::new(ActivityLog::new(
                 ActivityLog::default_path(),
             )));
+            let speak_setting = SpeakSetting::default_location();
+            let speech =
+                ReplyVoice::new(speak_setting.load(), howlpc::voice::windows::Speech::new());
             let local = SharedModel::default();
             planner::warm_up(&local);
             let hotkey = RegisterHotKey(
@@ -603,6 +612,8 @@ impl App {
                 menu_tasks: Vec::new(),
                 preview_first: false,
                 drive_mode: false,
+                speech,
+                speak_setting,
                 last_preview: false,
                 demo_note: None,
                 demo_request: 0,
@@ -776,11 +787,23 @@ impl App {
     }
 
     fn clear_hint(&mut self) {
+        self.speech.stop();
         self.wolf = None;
         self.hide_hint_at = None;
         self.voice_hint_detail = None;
         self.hint_target = None;
         self.hint_tour = None;
+    }
+
+    /// The tray menu's "Speak replies": turn spoken replies on or off and remember it.
+    /// Turning them on says so; turning them off stops the reply being spoken.
+    fn toggle_speak_replies(&mut self) {
+        let on = !self.speech.enabled();
+        self.speech.set_enabled(on);
+        let _ = self.speak_setting.save(on);
+        if on {
+            self.speech.reply(reply_speech::REPLIES_ON);
+        }
     }
 
     fn start_voice(&mut self, hold_mode: HoldMode) {
@@ -890,8 +913,10 @@ impl App {
                     self.voice_hint_detail = None;
                     self.hint_target = None;
                     self.hint_tour = None;
-                    self.render_voice_status();
                 }
+                // Render even when the status had already moved on, so the stop keys
+                // watched for the reply are released.
+                self.render_voice_status();
             }
             return;
         }
@@ -960,6 +985,7 @@ impl App {
                 }
                 UpdateKind::Confirm(question) => self.confirm_saved_step(*question),
                 UpdateKind::Ask(ask) => self.answer_step(ask),
+                UpdateKind::Speech(text) => self.speech.reply(text),
                 UpdateKind::Finished(mut finished) => {
                     let demo = update.id == self.demo_request;
                     if demo {
@@ -987,6 +1013,7 @@ impl App {
             if self.shortcut_pressed_at.is_some() {
                 self.voice_note = Some(finished.detail);
             } else {
+                self.speech.reply(reply_speech::VOICE_UNAVAILABLE);
                 self.open_typing_on(Event::VoiceFailed, Some(&finished.detail));
             }
             return;
@@ -1020,6 +1047,7 @@ impl App {
             let stop = self.controls.stop_check(self.active_request);
             let answer = unsafe { confirm(self.command, &target.title, &detail, &stop) };
             self.asking = false;
+            self.speech.stop();
             self.controls
                 .log
                 .record(Entry::answer(&detail, answer, CONFIRM_TIMEOUT.as_secs()));
@@ -1047,6 +1075,11 @@ impl App {
                     WolfState::NotConfirmed
                 };
                 self.render_voice_status();
+                self.speech.reply(match answer {
+                    Answer::TimedOut => reply_speech::NO_ANSWER,
+                    Answer::Stopped => reply_speech::STOPPED,
+                    _ => reply_speech::CANCELED,
+                });
                 self.schedule_hide(4);
             }
             return;
@@ -1057,10 +1090,16 @@ impl App {
                 Some(StepOutcome::Unmatched | StepOutcome::Ambiguous)
             );
         if retype {
+            // The box takes over from the hint, so open it first: opening clears any
+            // reply being spoken.
             self.open_typing(Some(&finished.detail));
+            self.speech
+                .reply(reply_speech::sentence(finished.outcome, finished.speech));
             return;
         }
         self.voice_hint_detail = Some(finished.detail);
+        self.speech
+            .reply(reply_speech::sentence(finished.outcome, finished.speech));
         self.render_voice_status();
         self.schedule_hide(if self.voice_status == Status::Done {
             3
@@ -1073,12 +1112,14 @@ impl App {
     fn answer_step(&mut self, ask: planner::Ask) {
         self.voice_hint_detail = Some("Waiting for your answer".into());
         self.render_voice_status();
+        self.speech.reply(&reply_speech::step_question(ask.reason));
         let stop = self.controls.stop_check(self.active_request);
         let answer = unsafe {
             safety::confirm_timed(self.command, &ask.question, CONFIRM_TIMEOUT, &stop, || {
                 await_second_escape(&stop)
             })
         };
+        self.speech.stop();
         if answer == Answer::Stopped {
             self.controls.log.record(Entry::stopped_step_question());
         }
@@ -1087,6 +1128,9 @@ impl App {
 
     fn schedule_hide(&mut self, seconds: u64) {
         self.hide_hint_at = Some(Instant::now() + Duration::from_secs(seconds));
+        // Esc twice can still silence the reply being spoken, so keep watching the stop
+        // keys until the hint hides.
+        self.set_stop_keys(true);
         let _ = unsafe { SetTimer(Some(self.command), VOICE_TIMER, seconds as u32 * 1000, None) };
     }
 
@@ -1106,6 +1150,7 @@ impl App {
     /// The stop key: cancel what is listening or running. A command that is already
     /// working reports back what it had done, so the result shown stays true.
     fn stop_command(&mut self) {
+        self.speech.stop();
         self.question.clear();
         if self.voice_status.is_active() {
             self.safety.stopping();
@@ -1187,6 +1232,8 @@ impl App {
         self.hint_target = None;
         self.hint_tour = None;
         self.render_voice_status();
+        self.speech
+            .reply(reply_speech::approval(question.request.impact));
         let stop = self.controls.stop_check(self.active_request);
         let answer = unsafe {
             self.safety.confirm_replay_step(
@@ -1197,6 +1244,7 @@ impl App {
                 || await_second_escape(&stop),
             )
         };
+        self.speech.stop();
         self.controls
             .log
             .record(question.entry(answer, CONFIRM_TIMEOUT.as_secs()));
@@ -1215,7 +1263,9 @@ impl App {
                     unsafe { set_text(self.result, STILL_WORKING) };
                     return;
                 }
-                let reply = saved::delete_asking(Some(self.command), &name);
+                let reply = saved::delete_asking(Some(self.command), &name, &|text| {
+                    self.speech.reply(text);
+                });
                 if !self.begin_saved_task(None) {
                     unsafe { set_text(self.result, &reply.message) };
                     return;
@@ -1279,6 +1329,7 @@ impl App {
             self.hint_target = None;
             self.hint_tour = None;
             self.render_voice_status();
+            self.speech.reply(reply_speech::NOT_STARTED);
             self.schedule_hide(6);
         }
     }
@@ -1290,7 +1341,8 @@ impl App {
             _ => "&Push to talk (hold Ctrl+Alt+Space)",
         };
         unsafe { set_text(self.talk_button, button_label) };
-        let stop_applies = self.voice_status.stop_applies(self.asking);
+        let stop_applies =
+            self.voice_status.stop_applies(self.asking) || self.hide_hint_at.is_some();
         self.set_stop_keys(stop_applies);
         self.safety.sync(
             stop_applies,
@@ -1423,6 +1475,12 @@ impl App {
                     DRIVE_MODE,
                     w!("Drive mode: type in front, key by key"),
                 )?;
+                let speak_state = if self.speech.enabled() {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING
+                };
+                AppendMenuW(menu, speak_state, SPEAK_REPLIES, w!("Speak replies"))?;
                 AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
                 let stop_state = if self.voice_status.is_active() {
                     MF_STRING
@@ -1473,6 +1531,7 @@ impl App {
                 ACTIVITY_LOG => self.open_activity_log(),
                 PREVIEW_FIRST => self.preview_first = !self.preview_first,
                 DRIVE_MODE => self.drive_mode = !self.drive_mode,
+                SPEAK_REPLIES => self.toggle_speak_replies(),
                 CLEAR_LOG => self.clear_activity_log(),
                 OPEN => self.open_command(),
                 SETTINGS => self.open_settings(),

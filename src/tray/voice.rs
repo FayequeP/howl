@@ -29,6 +29,8 @@ use crate::{
     live::{self, TargetWindow},
     planner::{self, Question},
     push_to_talk::IdleVoice,
+    reply_speech,
+    reply_speech::Speaking,
     safety_controls::{GuardedPresenter, PREVIEW_DWELL, PREVIEW_LIMIT, TaskControls},
     shell::{ConfirmationDetail, PendingClarification, Presenter, Preview, StepResult},
     skills::{self, Recorder},
@@ -96,6 +98,8 @@ pub(super) enum UpdateKind {
     Confirm(Box<SavedStepQuestion>),
     /// A step of a multi-step task waits for the user's yes or no.
     Ask(planner::Ask),
+    /// Say this fixed sentence aloud, from [`crate::reply_speech`].
+    Speech(&'static str),
     Finished(Box<Finished>),
 }
 
@@ -118,6 +122,9 @@ pub(super) struct Finished {
     pub tour: Option<Tour>,
     /// The request ran in preview, so an approval or answer that follows it does too.
     pub preview: bool,
+    /// What to say aloud instead of the outcome's own sentence: a fixed sentence from
+    /// [`crate::reply_speech`], never text from a window, model or instruction.
+    pub speech: Option<&'static str>,
 }
 
 impl Finished {
@@ -135,6 +142,7 @@ impl Finished {
             executed_any: false,
             tour: None,
             preview: false,
+            speech: None,
         }
     }
 
@@ -152,6 +160,7 @@ impl Finished {
             question: false,
             tour: result.tour,
             preview: false,
+            speech: None,
         }
     }
 
@@ -160,6 +169,12 @@ impl Finished {
             question,
             ..Self::from_step(target, result)
         }
+    }
+
+    /// Say `speech` aloud instead of the outcome's own sentence.
+    fn with_speech(mut self, speech: Option<&'static str>) -> Self {
+        self.speech = speech;
+        self
     }
 }
 
@@ -457,7 +472,10 @@ fn work(
                         &post_skill,
                         &stopped,
                     );
-                    return finish_replay(ran, tasks, presenter, &mut ask, &log, &stopped, &status);
+                    let say = |text: &'static str| post_skill(UpdateKind::Speech(text));
+                    return finish_replay(
+                        ran, tasks, presenter, &say, &mut ask, &log, &stopped, &status,
+                    );
                 }
                 Some(Err(nothing)) => return Finished::without_action(target.clone(), nothing),
             };
@@ -470,25 +488,32 @@ fn work(
                 &post_skill,
                 &stopped,
             ) {
-                return finish_replay(ran, tasks, presenter, &mut ask, &log, &stopped, &status);
+                let say = |text: &'static str| post_skill(UpdateKind::Speech(text));
+                return finish_replay(
+                    ran, tasks, presenter, &say, &mut ask, &log, &stopped, &status,
+                );
             }
             journal.begin(Instant::now());
-            let (target, result, question) = tasks.run(
-                target.as_ref(),
-                &text,
-                spoken,
-                request.pending.as_ref(),
-                request.answer,
-                &mut Recorder::new(presenter, journal),
-                &mut ask,
-                &log,
-                &stopped,
-                &status,
-            );
+            let say = |text: &'static str| post_skill(UpdateKind::Speech(text));
+            let (target, result, question) = {
+                let mut speaking = Speaking::new(presenter, &say);
+                tasks.run(
+                    target.as_ref(),
+                    &text,
+                    spoken,
+                    request.pending.as_ref(),
+                    request.answer,
+                    &mut Recorder::new(&mut speaking, journal),
+                    &mut ask,
+                    &log,
+                    &stopped,
+                    &status,
+                )
+            };
             if let Some(note) = tasks.take_note() {
                 controls.log.record(Entry::note(&note));
             }
-            Finished::from_task(target, result, question)
+            Finished::from_task(target, result, question).with_speech(tasks.take_reply())
         };
         let finished = match request.job {
             Job::Typed(typed) => {
@@ -504,27 +529,37 @@ fn work(
             }
             Job::Approved(confirmed) => match target {
                 Some(target) => {
+                    let say = |text: &'static str| {
+                        let _ = post(UpdateKind::Speech(text));
+                    };
+                    let mut speaking = Speaking::new(&mut presenter, &say);
                     let (target, result) = live::run_approved(
                         &target,
                         &confirmed,
-                        &mut Recorder::new(&mut presenter, &mut journal),
+                        &mut Recorder::new(&mut speaking, &mut journal),
                     );
                     Finished::from_step(Some(target), result)
                 }
-                None => Finished::without_action(None, NO_TARGET),
+                None => Finished::without_action(None, NO_TARGET)
+                    .with_speech(Some(reply_speech::NO_TARGET)),
             },
             Job::Demo => match target {
                 Some(target) => {
+                    let say = |text: &'static str| {
+                        let _ = post(UpdateKind::Speech(text));
+                    };
+                    let mut speaking = Speaking::new(&mut presenter, &say);
                     let (target, result) = live::run_on_window(
                         &target,
                         crate::wizard::DEMO_INSTRUCTION,
                         false,
                         None,
-                        &mut presenter,
+                        &mut speaking,
                     );
                     Finished::from_step(Some(target), result)
                 }
-                None => Finished::without_action(None, NO_TARGET),
+                None => Finished::without_action(None, NO_TARGET)
+                    .with_speech(Some(reply_speech::NO_TARGET)),
             },
             Job::Replay(name) => {
                 again.replayed(&name);
@@ -537,10 +572,14 @@ fn work(
                     &post_skill,
                     &stopped,
                 );
+                let say = |text: &'static str| {
+                    let _ = post(UpdateKind::Speech(text));
+                };
                 finish_replay(
                     ran,
                     &mut tasks,
                     &mut presenter,
+                    &say,
                     &mut ask,
                     &log,
                     &stopped,
@@ -600,7 +639,8 @@ fn work(
                     Ok(None) => Finished::without_action(
                         target,
                         "No speech captured. Hold Ctrl+Alt+Space until you finish speaking.",
-                    ),
+                    )
+                    .with_speech(Some(reply_speech::NO_SPEECH)),
                     Err(error) => Finished {
                         voice_unavailable: true,
                         ..Finished::without_action(target, microphone_unavailable(error.as_ref()))
@@ -628,6 +668,7 @@ fn finish_replay(
     ran: skills::Ran,
     tasks: &mut planner::Tasks,
     presenter: &mut LivePresenter<'_>,
+    say: &dyn Fn(&'static str),
     ask: &mut dyn FnMut(&Question) -> Option<Answer>,
     log: &dyn Fn(Entry),
     stopped: &dyn Fn() -> bool,
@@ -637,14 +678,24 @@ fn finish_replay(
         return ran.finished;
     };
     let target = live::find_target_window(std::process::id());
-    let (target, result, question) =
-        tasks.finish_replay(target.as_ref(), rest, presenter, ask, log, stopped, status);
+    let (target, result, question) = {
+        let mut speaking = Speaking::new(presenter, say);
+        tasks.finish_replay(
+            target.as_ref(),
+            rest,
+            &mut speaking,
+            ask,
+            log,
+            stopped,
+            status,
+        )
+    };
     if let Some(note) = tasks.take_note() {
         log(Entry::note(&note));
     }
     Finished {
         wolf: ran.finished.wolf.filter(|_| !result.executed_any),
-        ..Finished::from_task(target, result, question)
+        ..Finished::from_task(target, result, question).with_speech(tasks.take_reply())
     }
 }
 

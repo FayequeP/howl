@@ -6,6 +6,7 @@
 
 use crate::{
     activity_log::{self, Answer, Entry, Typed},
+    reply_speech,
     safety_controls::CONFIRM_TIMEOUT,
     shell::{self, Presenter, Preview, StepResult},
 };
@@ -1952,6 +1953,9 @@ pub struct Ended {
     /// Why a task stopped on its own, in full for the activity log, as the pill may cut
     /// it short. It never holds text Howl typed.
     pub note: Option<String>,
+    /// What to say aloud instead of the outcome's own sentence, from
+    /// [`crate::reply_speech`]'s fixed wording. It never holds text Howl typed.
+    pub reply: Option<&'static str>,
 }
 
 /// A task and the control ids its model has seen. The ids stay with the task, so
@@ -2754,8 +2758,10 @@ fn ended(
     };
     let note = stop_note(task, &outcome, halt.as_ref(), stopped, target_of)
         .map(|reason| format!("planner stopped: {reason} {progress}"));
-    let stop = |message: String| (StepOutcome::Stopped, message, false);
-    let (outcome, message, asked) = match (outcome, halt) {
+    let stop = |message: String, reply: Option<&'static str>| {
+        (StepOutcome::Stopped, message, false, reply)
+    };
+    let (outcome, message, asked, reply) = match (outcome, halt) {
         (_, Some(Halt::Blocked { name, .. })) => (
             StepOutcome::Blocked,
             format!(
@@ -2763,30 +2769,44 @@ fn ended(
                 shell::brief(&name, 32)
             ),
             false,
+            Some(reply_speech::ADMIN),
         ),
         (_, Some(Halt::Password)) => (
             StepOutcome::Blocked,
             format!("{} {progress}", secret_field::PASSWORD_REFUSAL),
             false,
+            Some(reply_speech::PASSWORD),
         ),
-        (_, Some(Halt::ModelOff)) => stop(format!("{MODEL_OFF} {progress}")),
+        (_, Some(Halt::ModelOff)) => stop(
+            format!("{MODEL_OFF} {progress}"),
+            Some(reply_speech::MODEL_OFF),
+        ),
         // Stop closes an open step question as a no; the user stopped, not declined.
-        _ if stopped => stop(format!("Stopped. {progress}")),
-        (_, Some(Halt::NoAnswer(description))) => stop(format!(
-            "Stopped: no answer in {} s, so Howl did not {}. {progress}",
-            CONFIRM_TIMEOUT.as_secs(),
-            shell::brief(&lowercase_first(&description), SUMMARY_LIMIT)
-        )),
+        _ if stopped => stop(format!("Stopped. {progress}"), Some(reply_speech::STOPPED)),
+        (_, Some(Halt::NoAnswer(description))) => stop(
+            format!(
+                "Stopped: no answer in {} s, so Howl did not {}. {progress}",
+                CONFIRM_TIMEOUT.as_secs(),
+                shell::brief(&lowercase_first(&description), SUMMARY_LIMIT)
+            ),
+            Some(reply_speech::NO_ANSWER_STOP),
+        ),
         (_, Some(Halt::Declined(description)))
-        | (Outcome::Declined(ApprovalRequest { description, .. }), None) => stop(format!(
-            "Stopped: you declined to {}. {progress}",
-            shell::brief(&lowercase_first(&description), SUMMARY_LIMIT)
-        )),
-        (Outcome::Stopped, None) => stop(format!("Stopped. {progress}")),
+        | (Outcome::Declined(ApprovalRequest { description, .. }), None) => stop(
+            format!(
+                "Stopped: you declined to {}. {progress}",
+                shell::brief(&lowercase_first(&description), SUMMARY_LIMIT)
+            ),
+            Some(reply_speech::DECLINED),
+        ),
+        (Outcome::Stopped, None) => {
+            stop(format!("Stopped. {progress}"), Some(reply_speech::STOPPED))
+        }
         (Outcome::Done(summary), None) if unconfirmed.is_empty() => (
             StepOutcome::Completed(Verification::Verified),
             format!("Done: {}", shell::brief(summary.trim(), SUMMARY_LIMIT)),
             false,
+            None,
         ),
         (Outcome::Done(summary), None) => (
             StepOutcome::Completed(Verification::Unknown),
@@ -2796,6 +2816,7 @@ fn ended(
                 shell::brief(summary.trim(), SUMMARY_LIMIT)
             ),
             false,
+            Some(reply_speech::UNCONFIRMED),
         ),
         (Outcome::Asked(question), None) => (
             StepOutcome::Ambiguous,
@@ -2804,16 +2825,22 @@ fn ended(
                 shell::brief(question.trim(), SUMMARY_LIMIT)
             ),
             true,
+            Some(reply_speech::ASKED),
         ),
         (Outcome::Stuck(Stuck::Model(error)), None) if !executed_any => (
             StepOutcome::Unmatched,
             format!("{} {NOTHING_RUN}", sentence(&error)),
             false,
+            Some(reply_speech::MODEL_ERROR),
         ),
-        (Outcome::Stuck(Stuck::Model(error)), None) => {
-            stop(format!("{} {progress}", sentence(&error)))
-        }
-        (Outcome::Stuck(stuck), None) => stop(format!("Stopped: {stuck} {progress}")),
+        (Outcome::Stuck(Stuck::Model(error)), None) => stop(
+            format!("{} {progress}", sentence(&error)),
+            Some(reply_speech::MODEL_ERROR),
+        ),
+        (Outcome::Stuck(stuck), None) => stop(
+            format!("Stopped: {stuck} {progress}"),
+            Some(reply_speech::STUCK),
+        ),
     };
     Ended {
         result: StepResult {
@@ -2829,6 +2856,7 @@ fn ended(
         },
         asked,
         note,
+        reply,
     }
 }
 
@@ -6496,6 +6524,7 @@ mod tests {
             "{}",
             ended.result.message
         );
+        assert_eq!(ended.reply, Some(reply_speech::DECLINED));
 
         let mut rig = Rig::new();
         let ended = rig.run(
@@ -9586,6 +9615,7 @@ mod tests {
         let ended = rig.run(&mut task("run the tool"), &mut model, true, usize::MAX);
         assert_eq!(ended.result.outcome, StepOutcome::Blocked);
         assert!(rig.actions().is_empty());
+        assert_eq!(ended.reply, Some(reply_speech::ADMIN));
         let mut lines = rig.log_lines();
         let note = ended.note.expect("a block leaves a note");
         assert!(note.contains("administrator"), "{note}");
@@ -10845,6 +10875,7 @@ mod tests {
                 .starts_with("Stopped: no answer in 30 s, so Howl did not click \"Send message\""),
             "{message}"
         );
+        assert_eq!(ended.reply, Some(reply_speech::NO_ANSWER_STOP));
         assert!(!message.contains("declined"), "{message}");
         assert_eq!(
             ended.note.as_deref(),
@@ -10983,6 +11014,11 @@ mod tests {
                 .message
                 .starts_with(secret_field::PASSWORD_REFUSAL)
         );
+        assert_eq!(
+            ended.reply,
+            Some(reply_speech::PASSWORD),
+            "the reply names the password refusal, not another block"
+        );
 
         let mut rig = Rig::new();
         rig.desk.focused_password.set(true);
@@ -10998,6 +11034,11 @@ mod tests {
                 .result
                 .message
                 .starts_with(secret_field::PASSWORD_REFUSAL)
+        );
+        assert_eq!(
+            ended.reply,
+            Some(reply_speech::PASSWORD),
+            "the reply names the password refusal, not another block"
         );
     }
 
@@ -11349,6 +11390,11 @@ mod tests {
                 .starts_with(secret_field::PASSWORD_REFUSAL)
         );
         assert_eq!(
+            ended.reply,
+            Some(reply_speech::PASSWORD),
+            "the reply names the password refusal, not another block"
+        );
+        assert_eq!(
             press_check(&"ctrl+v".parse().unwrap(), false, Some(false)),
             Err(PressRefused::Other(
                 "the keyboard focus is not in the window".into()
@@ -11438,6 +11484,7 @@ mod tests {
             ended.result.message,
             "Which email should I use? Type your answer to continue."
         );
+        assert_eq!(ended.reply, Some(reply_speech::ASKED));
         task.instruct("asha@example.com");
         let ended = rig.run(&mut task, &mut model, false, usize::MAX);
         assert!(!ended.asked);
@@ -11619,6 +11666,9 @@ mod tray {
     /// A question the worker waits on while the tray window shows it.
     pub struct Ask {
         pub question: String,
+        /// The fixed reason for the question, from [`Impact::reason`], which is safe to
+        /// say aloud: the question itself can quote what the model meant to type.
+        pub reason: &'static str,
         answer: mpsc::SyncSender<Answer>,
     }
 
@@ -11638,6 +11688,7 @@ mod tray {
         let (answer, answered) = mpsc::sync_channel(1);
         if !post(Ask {
             question: question.text(),
+            reason: question.reason,
             answer,
         }) {
             return None;
@@ -12183,6 +12234,8 @@ mod tray {
         local: SharedModel,
         /// See [`Ended::note`].
         note: Option<String>,
+        /// See [`Ended::reply`].
+        reply: Option<&'static str>,
         /// The "Which one?" question a no-model open asked, until it is answered.
         choosing: Option<Choosing>,
     }
@@ -12221,6 +12274,7 @@ mod tray {
             status: &dyn Fn(&str),
         ) -> (Option<TargetWindow>, StepResult, bool) {
             self.note = None;
+            self.reply = None;
             let waiting = self.asked.take(
                 target.map_or(0, |target| target.hwnd),
                 answer,
@@ -12382,6 +12436,11 @@ mod tray {
             self.note.take()
         }
 
+        /// What to say aloud for the last task (see [`Ended::reply`]).
+        pub fn take_reply(&mut self) -> Option<&'static str> {
+            self.reply.take()
+        }
+
         #[allow(clippy::too_many_arguments)]
         fn plan(
             &mut self,
@@ -12487,6 +12546,7 @@ mod tray {
             );
             let window = desk.window();
             self.note = ended.note;
+            self.reply = ended.reply;
             if ended.asked {
                 self.asked.keep(
                     window.as_ref().map_or(0, |window| window.hwnd),

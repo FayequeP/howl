@@ -1,4 +1,5 @@
 mod mic;
+mod tts;
 mod vosk;
 
 use std::{
@@ -29,6 +30,7 @@ use super::{
     streaming::MAX_SECONDS,
 };
 pub use mic::{Microphone, probe_microphone, test_microphone_levels};
+pub use tts::Speech;
 pub use vosk::Vosk;
 
 const RELEASE_POLL_MS: u32 = 15;

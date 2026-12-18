@@ -28,6 +28,11 @@ voice CLI can also replay a saved multi-step skill.
 - Pressing **Esc twice** within a second stops a command that is listening or
   still outlined. Each Esc also reaches the app in front, so a single Esc does
   not stop anything.
+- **Speak replies** in the tray menu reads Howl's answers, questions and
+  outcomes aloud, off by default. It uses Windows' own offline voice and says
+  only Howl's fixed short sentences: never what you typed, a field's contents,
+  a window's caption or a mail draft. A new reply replaces the one being
+  spoken, Esc twice silences it, and speaking never takes the focus.
 - The result is **Done** only when a change was observed; otherwise the tray
   says the command was sent but no change was confirmed.
 - **Preview first** in the tray menu, or "show me what you would do" before a

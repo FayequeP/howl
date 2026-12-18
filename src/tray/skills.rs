@@ -8,6 +8,7 @@
 use crate::{
     activity_log::{ActivityLog, Entry, Typed},
     planner::{PlanTask, finish_replay},
+    reply_speech,
     shell::{NAME_LIMIT, Presenter, Preview, brief, intent},
     skills_confirm::ask_through,
     voice::{Finished, UpdateKind},
@@ -127,10 +128,26 @@ pub(super) fn menu_choice(id: usize, names: &[String]) -> Option<MenuChoice> {
     })
 }
 
-/// Ask, then delete a saved task. Returns what to tell the person.
-pub(super) fn delete_asking(owner: Option<HWND>, name: &str) -> SkillReply {
+/// Say the delete question aloud, ask it, then delete a saved task if the answer is
+/// yes. `say` gets the fixed sentence; the answer is the box's, never speech.
+pub(super) fn delete_asking(
+    owner: Option<HWND>,
+    name: &str,
+    say: &dyn Fn(&'static str),
+) -> SkillReply {
+    delete_asking_with(name, say, &|question| {
+        ask_yes_no(owner, question, w!("Howl · Delete saved task"))
+    })
+}
+
+fn delete_asking_with(
+    name: &str,
+    say: &dyn Fn(&'static str),
+    ask: &dyn Fn(&str) -> bool,
+) -> SkillReply {
+    say(reply_speech::DELETE_SAVED);
     let question = format!("Delete the saved task \"{name}\"? This cannot be undone.");
-    if !ask_yes_no(owner, &question, w!("Howl · Delete saved task")) {
+    if !ask(&question) {
         return SkillReply {
             message: format!("Kept \"{name}\"."),
             wolf: WolfState::NotConfirmed,
@@ -164,6 +181,12 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 pub(super) fn finished(reply: SkillReply) -> Finished {
+    let speech = match reply.wolf {
+        WolfState::Done => Some(reply_speech::DONE),
+        WolfState::NotConfirmed => Some(reply_speech::KEPT),
+        WolfState::Error => Some(reply_speech::FAILED),
+        _ => None,
+    };
     Finished {
         outcome: Some(if reply.done {
             StepOutcome::Completed(Verification::Verified)
@@ -171,6 +194,7 @@ pub(super) fn finished(reply: SkillReply) -> Finished {
             StepOutcome::Stopped
         }),
         detail: reply.message,
+        speech,
         clarification: None,
         confirmation: None,
         bounds: None,
@@ -229,7 +253,9 @@ pub(super) fn handle(
         SkillCommand::Save(name) => session::save(&mut store, journal, &name),
         SkillCommand::List => session::list(&store),
         SkillCommand::Delete(name) => match store.task(&name) {
-            Some(task) => delete_asking(None, &task.name.clone()),
+            Some(task) => delete_asking(None, &task.name.clone(), &|text| {
+                post(UpdateKind::Speech(text));
+            }),
             None => SkillReply {
                 message: format!("No saved task is called \"{name}\"."),
                 wolf: WolfState::Error,
@@ -538,6 +564,32 @@ fn password_field(window: usize, name: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleting_a_saved_task_asks_aloud() {
+        let said = std::cell::RefCell::new(Vec::new());
+        let asked = std::cell::RefCell::new(Vec::new());
+        let reply = delete_asking_with(
+            "morning",
+            &|text| said.borrow_mut().push(text),
+            &|question| {
+                asked.borrow_mut().push(question.to_owned());
+                false
+            },
+        );
+        assert_eq!(
+            *said.borrow(),
+            [reply_speech::DELETE_SAVED],
+            "the question is said before the box opens"
+        );
+        assert_eq!(
+            *asked.borrow(),
+            ["Delete the saved task \"morning\"? This cannot be undone.".to_owned()]
+        );
+        assert_eq!(reply.message, "Kept \"morning\".");
+        assert_eq!(reply.wolf, WolfState::NotConfirmed);
+        assert!(!reply.done);
+    }
 
     #[test]
     fn each_saved_task_in_the_menu_has_its_own_run_and_delete() {
