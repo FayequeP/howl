@@ -316,12 +316,11 @@ impl Context {
         ))
     }
 
-    /// Every text the planner may be shown from the notes and recent tasks, for the
-    /// activity log to keep out.
+    /// About me and every app note, for the activity log to keep out. Recent tasks are
+    /// not among them: they come from the activity log itself.
     pub fn texts(&self) -> Vec<String> {
         std::iter::once(self.notes.about.clone())
             .chain(self.notes.apps.values().cloned())
-            .chain(self.recent.iter().map(|recent| recent.task.clone()))
             .filter(|text| !text.is_empty())
             .collect()
     }

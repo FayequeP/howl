@@ -622,7 +622,14 @@ fn loop_operation(op: &Op) -> Option<Operation> {
 /// `words`, the user's own instructions: Howl's description always quotes the name, so
 /// it cannot show whether the user said it. Text in `typed`, which the task typed
 /// before, is left out of it.
-fn log_target(element: &Element, op: &Op, words: &str, typed: &Typed, seen: &[String]) -> String {
+fn log_target(
+    element: &Element,
+    op: &Op,
+    words: &str,
+    typed: &Typed,
+    seen: &[String],
+    noted: &[String],
+) -> String {
     let operation = loop_operation(op);
     log_label(log_control(
         &element.name,
@@ -631,6 +638,7 @@ fn log_target(element: &Element, op: &Op, words: &str, typed: &Typed, seen: &[St
         typed,
         words,
         seen,
+        noted,
     ))
 }
 
@@ -644,12 +652,17 @@ fn log_control(
     typed: &Typed,
     words: &str,
     seen: &[String],
+    noted: &[String],
 ) -> String {
     if activity_log::names_a_window(seen, name) {
         return activity_log::window_label(None, typed);
     }
+    let name = match noted {
+        [] => name.to_owned(),
+        noted => activity_log::hide_noted(name, noted),
+    };
     unless_a_window(
-        activity_log::control_text(name, role, operation, typed, words),
+        activity_log::control_text(&name, role, operation, typed, words),
         typed,
         seen,
     )
@@ -797,6 +810,7 @@ impl State<'_, '_> {
             &self.typed,
             &self.words,
             &self.seen_windows,
+            &self.noted,
         )
     }
 
@@ -823,17 +837,7 @@ impl State<'_, '_> {
         if self.noted.is_empty() {
             return text.to_owned();
         }
-        let shown: Vec<String> = self
-            .last
-            .iter()
-            .flat_map(|read| {
-                read.table
-                    .controls
-                    .iter()
-                    .flat_map(|control| [control.name.clone(), control.value.clone()])
-            })
-            .collect();
-        activity_log::hide_noted(text, &self.noted, &self.words, &shown)
+        activity_log::hide_noted(text, &self.noted)
     }
 
     fn log_words(&self, op: &Op) -> (String, String, String) {
@@ -860,7 +864,16 @@ impl State<'_, '_> {
         let target = |id| {
             self.element_of(id).map_or_else(
                 || "control".to_owned(),
-                |element| log_target(element, op, &self.words, &self.typed, &self.seen_windows),
+                |element| {
+                    log_target(
+                        element,
+                        op,
+                        &self.words,
+                        &self.typed,
+                        &self.seen_windows,
+                        &self.noted,
+                    )
+                },
             )
         };
         let instruction = match &self.last {
@@ -3026,7 +3039,7 @@ pub fn run(
             .elements
             .iter()
             .find(|element| element.reference == *reference)
-            .map(|element| log_target(element, op, &words, typed, seen))
+            .map(|element| log_target(element, op, &words, typed, seen, &planned.noted))
     };
     let mut ended = ended(&planned.task, outcome, state.halt, stopped, &target_of);
     if !ended.result.executed_any {
@@ -5919,6 +5932,181 @@ mod tests {
         }
     }
 
+    fn point_log(note: &str, label: &str, screen: &[(Role, &'static str)]) -> String {
+        let mut rig = canvas_rig();
+        rig.desk.canvas = Some(Canvas::blank(320, 200));
+        if !screen.is_empty() {
+            rig.desk.windows[0] = Window::new("Untitled - Sketch", screen, &rig.log);
+        }
+        let mut planned = task("stamp the page");
+        let mut context = Context::default();
+        context.notes.set_about(note);
+        planned.set_context(context);
+        let click = format!(
+            r#"{{"act":1,"step":1,"do":"click","at":[100,100],"what":{}}}"#,
+            serde_json::to_string(label).unwrap()
+        );
+        let mut model = model(&[&[r#"{"step":1,"goal":"The page is stamped"}"#, &click]]).seeing();
+        rig.run(&mut planned, &mut model, true, usize::MAX);
+        assert!(model.prompts[0].user.contains(note));
+        let log = rig.log_lines().join("\n");
+        assert!(log.contains("click at 100,100"), "{log}");
+        log
+    }
+
+    fn button_log(note: &str, name: &str, approve: bool) -> String {
+        let mut rig = Rig::new();
+        let name: &'static str = Box::leak(name.to_owned().into_boxed_str());
+        rig.desk.windows[0] = Window::new("Projects", &[(Role::Button, name)], &rig.log);
+        let mut planned = task("click the stamp button");
+        let mut context = Context::default();
+        context.notes.set_about(note);
+        planned.set_context(context);
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"The page is stamped"}"#,
+                r#"{"act":1,"step":1,"do":"click","control":1,"confirm":"Stamp the page?"}"#,
+            ],
+            &[r#"{"done":"Stamped."}"#],
+        ]);
+        rig.run(&mut planned, &mut model, approve, usize::MAX);
+        assert!(model.prompts[0].user.contains(&format!("1|button|{name}")));
+        assert_eq!(rig.questions.len(), 1);
+        rig.log_lines().join("\n")
+    }
+
+    fn open_log(note: &str, instruction: &str, target: &str, shown: bool) -> String {
+        let mut planned = task(instruction);
+        let mut context = Context::default();
+        context.notes.set_about(note);
+        planned.set_context(context);
+        let mut rig = Rig::new();
+        if shown {
+            let target: &'static str = Box::leak(target.to_owned().into_boxed_str());
+            rig.desk.windows[0] = Window::new("Projects", &[(Role::Edit, target)], &rig.log);
+        }
+        let act = format!(
+            r#"{{"act":1,"step":1,"do":"open","app":{},"confirm":"Open this folder?"}}"#,
+            serde_json::to_string(target).unwrap()
+        );
+        let mut model = model(&[&[r#"{"step":1,"goal":"Review the folder"}"#, &act]]);
+        rig.run(&mut planned, &mut model, false, usize::MAX);
+        assert!(rig.actions().is_empty());
+        let log = rig.log_lines().join("\n");
+        assert!(log.contains("declined by you"), "{log}");
+        log
+    }
+
+    #[test]
+    fn nothing_from_the_notes_reaches_the_log_through_a_label_control_or_echo() {
+        let mut wrong = Vec::new();
+        for name in ["Fay", "An", "Do", "AM"] {
+            for label in [format!("{name} seal"), format!("{name} stamp")] {
+                let log = point_log(&format!("My name is {name}"), &label, &[]);
+                if log.contains(&label) {
+                    wrong.push(format!("point {label}: {log}"));
+                }
+            }
+        }
+        for (note, label) in [
+            ("My name is Ann", "annual report"),
+            ("My name is Fay", "logo in the top corner"),
+            ("Do not send before noon", "do seal"),
+            (r"My folder is C:\Cases\Orchid765", "Bluejay174 seal"),
+        ] {
+            let log = point_log(note, label, &[]);
+            if !log.contains(label) {
+                wrong.push(format!("unrelated {label}: {log}"));
+            }
+        }
+        for note in [
+            r"My project is C:\Cases\Orchid765",
+            "My project is Orchid765",
+        ] {
+            let log = point_log(note, "Orchid765 seal", &[(Role::Edit, "Orchid765 seal")]);
+            if log.contains("Orchid765") {
+                wrong.push(format!("echo: {log}"));
+            }
+        }
+        let private = "My private stamp name is SyntheticOrchid";
+        let log = button_log(private, "SyntheticOrchid", false);
+        if log.contains("SyntheticOrchid") || !log.contains("declined by you") {
+            wrong.push(format!("declined button: {log}"));
+        }
+        for (note, logged) in [
+            ("My project is Bluejay174", true),
+            ("My project is Orchid765", false),
+        ] {
+            let log = button_log(note, "Orchid765", true);
+            if log.contains("Orchid765") != logged {
+                wrong.push(format!("approved button, {note}: {log}"));
+            }
+        }
+        for (note, target, secret) in [
+            (
+                r"My folder is C:\Cases\Orchid765",
+                r"C:\Cases\Orchid765",
+                "Orchid765",
+            ),
+            (
+                r"My folder is C:\Cases\Smith,Orchid765",
+                r"D:\Archive\Orchid765",
+                "Orchid765",
+            ),
+            (
+                r"My folder is C:\Cases\Orchid765",
+                r"D:\Archive\Orchid765",
+                "Orchid765",
+            ),
+            ("My name is An", r"D:\Archive\An", r"\An"),
+        ] {
+            for (said, shown) in [(false, false), (true, false), (false, true)] {
+                let instruction = if said {
+                    format!("Review the folder {target} and list files")
+                } else {
+                    "Review my folder".to_owned()
+                };
+                let log = open_log(note, &instruction, target, shown);
+                if log.contains(secret) {
+                    wrong.push(format!("{note}, {said}/{shown}: {log}"));
+                }
+            }
+        }
+        let unrelated = open_log(
+            r"My folder is C:\Cases\Smith,Orchid765",
+            r"Review the folder D:\Archive\Bluejay174 and list files",
+            r"D:\Archive\Bluejay174",
+            false,
+        );
+        if unrelated.matches(r"D:\Archive\Bluejay174").count() != 2 {
+            wrong.push(format!("unrelated folder: {unrelated}"));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn history_entries_do_not_mask_later_log_lines() {
+        let mut history = howlpc::planner::notes::History::default();
+        let now = Instant::now();
+        history.push(now, "\"open notepad\" (done)");
+        let mut planned = task("open notepad");
+        planned.set_context(Context {
+            recent: history.recent(now),
+            ..Context::default()
+        });
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"Notepad is open"}"#,
+            r#"{"act":1,"step":1,"do":"open","app":"notepad","confirm":"Open Notepad?"}"#,
+        ]]);
+        let mut rig = Rig::new();
+        rig.run(&mut planned, &mut model, false, usize::MAX);
+        assert!(model.prompts[0].user.contains("\"open notepad\" (done)"));
+        let log = rig.log_lines().join("\n");
+        assert!(log.contains("declined by you"), "{log}");
+        assert!(!log.contains(activity_log::NOTE_TEXT), "{log}");
+        assert!(log.contains("open notepad"), "{log}");
+    }
+
     #[test]
     fn a_declined_folder_is_logged_only_when_it_shares_no_path_or_name_with_the_notes() {
         let parent = r"My case files are in C:\Cases";
@@ -5975,7 +6163,7 @@ mod tests {
             ] {
                 row(note, request, join, false);
             }
-            row(note, quoted_space, r"C:\Cases\Smith Jane", true);
+            row(note, quoted_space, r"C:\Cases\Smith Jane", false);
             row(note, two_names, r"C:\Cases\Smith", false);
         }
         // Harper's and Astra's leaks: distinct folders that share pieces with a note.
@@ -6082,8 +6270,7 @@ mod tests {
             let expected = if logged {
                 lines.matches(target.as_str()).count() == 2
             } else {
-                !lines.contains(target.as_str())
-                    && lines.matches(activity_log::NOTE_TEXT).count() == 2
+                !lines.contains(target.as_str()) && lines.contains(activity_log::NOTE_TEXT)
             };
             if !expected {
                 wrong.push(format!("{note} | {instruction} -> {target}: {lines}"));
