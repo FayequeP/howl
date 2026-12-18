@@ -227,6 +227,39 @@ mod tests {
         })
     }
 
+    fn probe_value_pattern(hwnd: isize) {
+        use windows::Win32::{
+            System::Com::{
+                CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+            },
+            UI::Accessibility::*,
+        };
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let automation: IUIAutomation =
+                CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).unwrap();
+            let root = automation.ElementFromHandle(HWND(hwnd as *mut _)).unwrap();
+            let all = root
+                .FindAll(
+                    TreeScope_Descendants,
+                    &automation.CreateTrueCondition().unwrap(),
+                )
+                .unwrap();
+            for index in 0..all.Length().unwrap() {
+                let element = all.GetElement(index).unwrap();
+                let value = element.GetCurrentPattern(UIA_ValuePatternId);
+                println!(
+                    "  probe: type {:?} name {:?} class {:?} value pattern {:?} focusable {:?}",
+                    element.CurrentControlType().map(|id| id.0),
+                    element.CurrentName().map(|name| name.to_string()),
+                    element.CurrentClassName().map(|name| name.to_string()),
+                    value.as_ref().map(|_| "yes").map_err(|error| error.code()),
+                    element.CurrentIsKeyboardFocusable(),
+                );
+            }
+        }
+    }
+
     #[test]
     #[ignore = "requires an interactive Windows desktop"]
     fn the_demo_types_its_line_into_the_note_without_focus_and_closing_leaves_nothing() {
@@ -239,6 +272,7 @@ mod tests {
         println!("  note {hwnd}; in front when shown: {shown_over}; after settling: {before}");
         assert_ne!(shown_over, hwnd, "the note opens without taking focus");
         assert_ne!(before, hwnd, "the note does not take focus after it opens");
+        probe_value_pattern(hwnd);
         let target = TargetWindow {
             hwnd,
             title: TITLE.into(),
