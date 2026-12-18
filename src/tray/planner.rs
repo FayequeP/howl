@@ -17,7 +17,7 @@ use howlpc::{
         open::{self, Opening},
     },
     brain::models::{self, ModelFailure, ModelSettings},
-    commands::guide,
+    commands::{guide, instant::Instant as InstantKey},
     core::contract::{
         InstructionLoop, Operator, Planned, Proceed, Report, Resolved, Scope, Step, StepOutcome,
     },
@@ -38,7 +38,7 @@ use howlpc::{
     },
     skills::{
         record::Executed,
-        replay::stricter,
+        replay::{classify_press, stricter},
         session::Rest,
         task::{AppRef, WindowView},
     },
@@ -2374,6 +2374,115 @@ pub fn quick_carry_out(
         approved,
     ));
     (quick_result(outcome, message), window)
+}
+
+/// What the tray says when an instant command has no app window to press in.
+const NO_WINDOW_TO_PRESS: &str = "No active app window found. Click an app window and try again.";
+
+/// Run an instant key command, as a typed command runs: it is shown first, so Preview,
+/// Skip and Stop apply; it asks first when trusted safety says so, judged from the chord
+/// and the live window, and a close always asks; and Stop is honoured up to the moment a
+/// key is sent. The class trusted code gives the command can only be made stricter by
+/// the window. The activity log keeps one line and no text the user typed.
+pub fn instant_carry_out(
+    desk: &mut dyn Desk,
+    people: &mut People<'_>,
+    instant: InstantKey,
+) -> StepResult {
+    let stopped = |people: &People<'_>| (people.stopped)() || people.presenter.stopped();
+    let stop = || quick_result(StepOutcome::Stopped, "Stopped. Nothing was pressed.");
+    if stopped(people) {
+        return stop();
+    }
+    let Some((window, _)) = desk.scope_window() else {
+        return quick_result(StepOutcome::Unmatched, NO_WINDOW_TO_PRESS);
+    };
+    let Ok(chord) = instant.chord().parse::<Chord>() else {
+        return quick_result(
+            StepOutcome::ActionFailed(ActionError::Unavailable),
+            format!("Howl cannot press {}.", instant.chord()),
+        );
+    };
+    let impact = stricter(instant.impact(), classify_press(instant.chord(), &window));
+    let approved = impact != ProductImpact::Routine;
+    let instruction = match instant {
+        InstantKey::CloseTab => "Close the tab".to_owned(),
+        _ => format!("Press {} where the focus is", instant.chord()),
+    };
+    let action = format!("press {}", instant.chord());
+    if approved {
+        let description = match instant {
+            InstantKey::CloseTab => "Close the tab".to_owned(),
+            _ => format!("Press {chord}"),
+        };
+        let reason = match instant {
+            InstantKey::CloseTab => "This may close something with unsaved work.",
+            _ => planner_impact(impact).reason(),
+        };
+        let answer = (people.ask)(&Question {
+            description,
+            reason,
+            model_note: None,
+        });
+        // Stop logs its own line where it closed the question.
+        if let Some(answer) = answer.filter(|answer| *answer != Answer::Stopped) {
+            (people.log)(Entry::answered(
+                instruction.clone(),
+                "-".into(),
+                action.clone(),
+                answer,
+                CONFIRM_TIMEOUT.as_secs(),
+            ));
+        }
+        match answer {
+            Some(Answer::Approved) => {}
+            Some(Answer::Stopped) => return stop(),
+            _ => return quick_result(StepOutcome::Unmatched, "Nothing was pressed."),
+        }
+    }
+    if stopped(people) {
+        return stop();
+    }
+    let preview = Preview {
+        text: format!("Pressing {chord}"),
+        bounds: None,
+        approved,
+    };
+    match people.presenter.about_to_act(&preview) {
+        Proceed::Act => {}
+        Proceed::Skip => {
+            return quick_result(StepOutcome::Skipped, "Skipped. Nothing was pressed.");
+        }
+        Proceed::Stop => return stop(),
+    }
+    if stopped(people) {
+        return stop();
+    }
+    let (outcome, message) = match desk.press(&chord) {
+        Ok(true) => (
+            StepOutcome::Completed(Verification::Verified),
+            format!("Pressed {chord}."),
+        ),
+        Ok(false) => (
+            StepOutcome::Completed(Verification::Unknown),
+            format!("Pressed {chord}, but no change was confirmed."),
+        ),
+        Err(PressRefused::Password) => (
+            StepOutcome::PasswordField,
+            secret_field::PASSWORD_REFUSAL.to_owned(),
+        ),
+        Err(PressRefused::Other(problem) | PressRefused::Interrupted(problem)) => {
+            (StepOutcome::ActionFailed(ActionError::Unavailable), problem)
+        }
+    };
+    (people.log)(Entry::window_step(
+        instruction,
+        "-".into(),
+        action,
+        outcome,
+        approved,
+    ));
+    quick_result(outcome, message)
 }
 
 /// Whether "open `name`" opens the app: unless the window has a control with exactly
@@ -11558,6 +11667,229 @@ mod tests {
             "only the chosen model is checked on disk"
         );
     }
+
+    struct ShownPress {
+        previews: Vec<String>,
+        proceed: Proceed,
+    }
+
+    impl Presenter for ShownPress {
+        fn about_to_act(&mut self, preview: &Preview) -> Proceed {
+            self.previews.push(preview.text.clone());
+            self.proceed
+        }
+
+        fn stopped(&self) -> bool {
+            false
+        }
+
+        fn paused(&self) -> bool {
+            false
+        }
+    }
+
+    /// Run `act` with a presenter that answers `proceed` and questions answered
+    /// `answer`: the result, the outlines, the questions and the activity-log lines.
+    fn run_press(
+        desk: &mut FakeDesk,
+        proceed: Proceed,
+        answer: Answer,
+        stopped: &dyn Fn() -> bool,
+        act: impl FnOnce(&mut FakeDesk, &mut People<'_>) -> StepResult,
+    ) -> (StepResult, Vec<String>, Vec<Question>, Vec<String>) {
+        let mut shown = ShownPress {
+            previews: Vec::new(),
+            proceed,
+        };
+        let mut questions = Vec::new();
+        let logged = RefCell::new(Vec::new());
+        let result = {
+            let mut ask = |question: &Question| {
+                questions.push(question.clone());
+                Some(answer)
+            };
+            let log = |entry: Entry| logged.borrow_mut().push(entry.line());
+            let mut people = People {
+                presenter: &mut shown,
+                ask: &mut ask,
+                log: &log,
+                stopped,
+                model_on: &|| false,
+            };
+            act(desk, &mut people)
+        };
+        (result, shown.previews, questions, logged.into_inner())
+    }
+
+    fn instant_run(
+        instant: InstantKey,
+    ) -> (
+        StepResult,
+        Vec<String>,
+        Vec<Question>,
+        Vec<String>,
+        Vec<String>,
+    ) {
+        let mut rig = Rig::new();
+        let (result, previews, questions, logged) = run_press(
+            &mut rig.desk,
+            Proceed::Act,
+            Answer::Approved,
+            &|| false,
+            |desk, people| instant_carry_out(desk, people, instant),
+        );
+        (result, previews, questions, logged, rig.actions())
+    }
+
+    /// One phrase presses one chord with no model and no question.
+    fn assert_presses_without_asking(instant: InstantKey, chord: &str) {
+        let (result, previews, questions, logged, actions) = instant_run(instant);
+        assert!(questions.is_empty(), "{questions:?}");
+        assert_eq!(previews, [format!("Pressing {chord}")]);
+        assert_eq!(actions, [format!("press {chord}")]);
+        assert_eq!(
+            result.outcome,
+            StepOutcome::Completed(Verification::Unknown),
+            "a key press with no event seen is sent but unconfirmed"
+        );
+        let fields = fields(&logged[0]);
+        assert_eq!(
+            fields[0],
+            format!("instruction: Press {} where the focus is", instant.chord())
+        );
+        assert_eq!(fields[1], "control: -");
+        assert_eq!(fields[2], format!("action: press {}", instant.chord()));
+        assert_eq!(fields[3], "result: sent, no change confirmed");
+        assert_eq!(fields[4], "approval: not needed");
+    }
+
+    #[test]
+    fn next_tab_works_with_no_model() {
+        assert_presses_without_asking(InstantKey::NextTab, "Ctrl+Tab");
+    }
+
+    #[test]
+    fn previous_tab_works_with_no_model() {
+        assert_presses_without_asking(InstantKey::PreviousTab, "Ctrl+Shift+Tab");
+    }
+
+    #[test]
+    fn new_tab_works_with_no_model() {
+        assert_presses_without_asking(InstantKey::NewTab, "Ctrl+T");
+    }
+
+    #[test]
+    fn zoom_in_works_with_no_model() {
+        assert_presses_without_asking(InstantKey::ZoomIn, "Ctrl+Plus");
+    }
+
+    #[test]
+    fn zoom_out_works_with_no_model() {
+        assert_presses_without_asking(InstantKey::ZoomOut, "Ctrl+Minus");
+    }
+
+    #[test]
+    fn close_tab_still_asks_when_safety_says_so() {
+        for (answer, pressed) in [(Answer::Declined, false), (Answer::Approved, true)] {
+            let mut rig = Rig::new();
+            let (_, _, questions, logged) = run_press(
+                &mut rig.desk,
+                Proceed::Act,
+                answer,
+                &|| false,
+                |desk, people| instant_carry_out(desk, people, InstantKey::CloseTab),
+            );
+            assert_eq!(questions.len(), 1, "{answer:?}");
+            assert_eq!(questions[0].description, "Close the tab");
+            assert_eq!(
+                questions[0].reason,
+                "This may close something with unsaved work."
+            );
+            assert_eq!(rig.actions().len(), usize::from(pressed), "{answer:?}");
+            assert!(
+                logged
+                    .iter()
+                    .any(|line| line.contains("approval: approved by you"))
+                    == pressed,
+                "{logged:?}"
+            );
+            assert!(
+                logged
+                    .iter()
+                    .any(|line| line.contains("instruction: Close the tab")),
+                "{logged:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_instant_press_keeps_the_window_caption_out_of_the_log() {
+        let mut rig = Rig::new();
+        rig.desk.windows[rig.desk.current].title = "SECRET-7731 - Notepad".into();
+        let (_, previews, questions, logged) = run_press(
+            &mut rig.desk,
+            Proceed::Act,
+            Answer::Approved,
+            &|| false,
+            |desk, people| instant_carry_out(desk, people, InstantKey::CloseTab),
+        );
+        assert!(!logged.join(" ").contains("SECRET-7731"), "{logged:?}");
+        assert!(!previews.join(" ").contains("SECRET-7731"), "{previews:?}");
+        assert!(
+            !questions
+                .iter()
+                .any(|question| question.description.contains("SECRET-7731")),
+            "{questions:?}"
+        );
+    }
+
+    #[test]
+    fn a_stop_before_the_press_sends_nothing() {
+        let mut rig = Rig::new();
+        let (result, previews, questions, logged) = run_press(
+            &mut rig.desk,
+            Proceed::Act,
+            Answer::Approved,
+            &|| true,
+            |desk, people| instant_carry_out(desk, people, InstantKey::NextTab),
+        );
+        assert_eq!(result.outcome, StepOutcome::Stopped);
+        assert!(rig.actions().is_empty() && previews.is_empty() && questions.is_empty());
+        assert!(logged.is_empty(), "{logged:?}");
+    }
+
+    #[test]
+    fn a_skip_in_preview_presses_nothing() {
+        let mut rig = Rig::new();
+        let (result, previews, _, _) = run_press(
+            &mut rig.desk,
+            Proceed::Skip,
+            Answer::Approved,
+            &|| false,
+            |desk, people| instant_carry_out(desk, people, InstantKey::ZoomIn),
+        );
+        assert_eq!(result.outcome, StepOutcome::Skipped);
+        assert_eq!(previews, ["Pressing Ctrl+Plus"]);
+        assert!(rig.actions().is_empty());
+    }
+
+    #[test]
+    fn a_press_refused_because_the_focus_left_the_window_is_reported() {
+        let mut rig = Rig::new();
+        rig.desk.focus_outside_for = Some("ctrl+tab");
+        let (result, _, _, _) = run_press(
+            &mut rig.desk,
+            Proceed::Act,
+            Answer::Approved,
+            &|| false,
+            |desk, people| instant_carry_out(desk, people, InstantKey::NextTab),
+        );
+        assert_eq!(
+            result.outcome,
+            StepOutcome::ActionFailed(ActionError::Unavailable)
+        );
+        assert!(rig.actions().is_empty());
+    }
 }
 
 #[cfg(windows)]
@@ -11588,7 +11920,10 @@ mod tray {
             CredentialStore,
             models::{self, SettingsFile},
         },
-        commands::quick::{self, Quick},
+        commands::{
+            instant,
+            quick::{self, Quick},
+        },
         llm::{LocalInstall, LocalModelConfig, memory::system_memory},
         planner::SystemClock,
         vision::windows::PhysicalPixels,
@@ -12311,6 +12646,31 @@ mod tray {
                 };
                 return self.plan(None, task, None, people, status);
             };
+            // An instant key command presses one standard Windows shortcut with no
+            // model: tab switching, a new or closed tab, or zoom. It runs before the
+            // grammar so "next tab" is the tab shortcut even in a window with a control
+            // named that; a phrase with more words is not one, so chains still go to
+            // the planner.
+            if fresh
+                && let Some(instant) = instant::parse(text)
+                && let Ok(scope) =
+                    WindowScope::attach(HWND(target.hwnd as *mut _), target.title.clone())
+            {
+                let mut desk = LiveDesk {
+                    scope: Some(scope),
+                    nowhere: NoWindow,
+                    desktop: NativeDesktop::new(),
+                };
+                let mut people = People {
+                    presenter,
+                    ask,
+                    log,
+                    stopped,
+                    model_on: &|| false,
+                };
+                let result = instant_carry_out(&mut desk, &mut people, instant);
+                return (Some(target.clone()), result, false);
+            }
             if waiting.is_none() {
                 match live::route(target, text, pending) {
                     Handler::Planner => {
