@@ -47,10 +47,9 @@ Reply with JSON Lines only: one JSON object per line, no other text. Each line i
 
 Rules:
 - Do only what the instruction asks, nothing more. Never add a step to save, send, submit or close unless the instruction says so.
-- Write a step line, then its one action, then the next step. Keep each step small: one field or one click. A reply holds at most 8 actions.
+- Write a step line, then its one action, then the next step. Keep each step small: one field or one click.
+- A click, toggle, select, press, scroll, open or drag can change the screen. A press is the last line of your reply. After any other, you may go on with steps for the screen it opens: give a click, type or toggle "name" with the control's exact visible name instead of "control"; Howl finds it when the action plays. Stop where you cannot tell what the screen will show.
 - Use only control ids from the Controls table. A row leaves out an empty value and enabled yes. Role "other" covers menus, menu items, links, tabs and labels.
-- A key press is the last line of your reply.
-- A click, toggle, select, scroll, open or drag can change the screen. After one, you may go on with steps for the screen it opens: give a click, type or toggle "name" with the control's exact visible name instead of "control". Howl finds it by name when the action plays, after the action before it worked. Stop the reply where you cannot tell what the screen will show; the next turn shows it.
 - A menu's items are not in the table until the menu is open. To choose one, click the menu, then click the item by its name.
 - A key press goes where the keyboard focus is, such as ctrl+a to select all text in the focused field and delete to delete the selection. Howl sees it work when the window, or the focused text or selection, changes.
 - Use the next ids given. Act ids are never reused.
@@ -68,14 +67,11 @@ Example 1. Instruction: Fill in name Ravi and city Pune. Controls: 3|edit|Name, 
 {"act":2,"step":2,"do":"type","control":4,"text":"Pune"}
 {"done":"Filled in name and city."}
 
-Example 2. Instruction: Open File, Save As and name it report. Controls: 2|other|File and 3|document|Text editor. Reply:
-{"step":1,"goal":"The File menu is open"}
-{"act":1,"step":1,"do":"click","control":2}
-{"step":2,"goal":"The Save As dialog is open"}
-{"act":2,"step":2,"do":"click","name":"Save As..."}
-{"step":3,"goal":"The file name is report"}
-{"act":3,"step":3,"do":"type","name":"File name","text":"report"}
-{"done":"The Save As dialog names the file report."}"#;
+Example 2. Instruction: Open the View menu and choose Zoom. Controls: 6|other|View. Reply:
+{"step":1,"goal":"The View menu is open"}
+{"act":1,"step":1,"do":"click","control":6}
+{"step":2,"goal":"Zoom is chosen"}
+{"act":2,"step":2,"do":"click","name":"Zoom"}"#;
 
 const NAME_CHARS: usize = 60;
 const VALUE_CHARS: usize = 40;
@@ -183,15 +179,14 @@ mod tests {
             .lines()
             .filter(|line| line.starts_with('{'))
             .collect();
-        assert_eq!(example.len(), 12);
+        assert_eq!(example.len(), 9);
         let fill = parse_reply(&example[..5].join("\n")).unwrap();
         assert!(matches!(fill[4].record, Record::Done(_)));
-        let save_as = parse_reply(&example[5..].join("\n")).unwrap();
+        let menu = parse_reply(&example[5..].join("\n")).unwrap();
         assert!(matches!(
-            &save_as[3].record,
-            Record::Act(action) if action.name.as_deref() == Some("Save As...")
+            &menu[3].record,
+            Record::Act(action) if action.name.as_deref() == Some("Zoom")
         ));
-        assert!(matches!(save_as[6].record, Record::Done(_)));
     }
 
     #[test]

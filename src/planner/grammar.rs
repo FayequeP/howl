@@ -175,9 +175,6 @@ pub fn for_turn(snapshot: &Snapshot, turn: Turn) -> String {
     grammar.push_str("end ::= ask | done\n");
     let _ = writeln!(grammar, "move ::= {}", ops.moves.join(" | "));
     grammar.push_str(NAMED);
-    if typing {
-        grammar.push_str("typed ::= type | ntype\n");
-    }
     grammar.push_str(&ops.rules);
     for line in for_table(snapshot).lines() {
         let name = line.split_whitespace().next().unwrap_or_default();
@@ -202,7 +199,7 @@ struct Ops {
 const REPLACED: &[&str] = &["click", "type", "toggle", "select", "press"];
 
 /// Actions that name their control, for a screen an earlier action of the reply opens.
-const NAMED: &str = r#"later ::= move | nclick | ntoggle
+const NAMED: &str = r#"later ::= nclick | ntoggle
 nclick ::= "\"click\",\"name\":" name
 ntype ::= "\"type\",\"name\":" name ",\"text\":" text
 ntoggle ::= "\"toggle\",\"name\":" name
@@ -326,7 +323,7 @@ fn chain(grammar: &mut String, prefix: &str, step: StepId, act: ActId, count: u3
                         typed: next.as_deref(),
                         moved: next.as_deref(),
                     },
-                    Some(if typing { "typed" } else { "ntype" }),
+                    Some("ntype"),
                     "later",
                     true,
                 )
@@ -562,23 +559,27 @@ mod tests {
         ));
         assert!(
             rule("p1n2").ends_with(
-                r#"(typed confirm? "}" (nl p2n1 | nl end)? | later confirm? "}" (nl p2n1)? | press confirm? "}")"#
+                r#"(ntype confirm? "}" (nl p2n1 | nl end)? | later confirm? "}" (nl p2n1)? | press confirm? "}")"#
             ),
             "{}",
             rule("p1n2")
         );
         assert!(
             rule("p2n1").ends_with(
-                r#"(typed confirm? "}" (nl end)? | later confirm? "}" | press confirm? "}")"#
+                r#"(ntype confirm? "}" (nl end)? | later confirm? "}" | press confirm? "}")"#
             ),
             "at most {LOOKAHEAD} steps follow a screen change: {}",
             rule("p2n1")
         );
         assert!(rule("p7n2").ends_with(
-            r#"(typed confirm? "}" (nl end)? | later confirm? "}" | press confirm? "}")"#
+            r#"(ntype confirm? "}" (nl end)? | later confirm? "}" | press confirm? "}")"#
         ));
-        assert_eq!(rule("later"), "later ::= move | nclick | ntoggle");
-        assert_eq!(rule("typed"), "typed ::= type | ntype");
+        assert_eq!(
+            rule("later"),
+            "later ::= nclick | ntoggle",
+            "a control on a screen not seen yet has no id"
+        );
+        assert!(!grammar.contains("typed ::="));
         assert_eq!(rule("nclick"), r#"nclick ::= "\"click\",\"name\":" name"#);
         assert_eq!(
             rule("ntype"),
@@ -631,7 +632,7 @@ mod tests {
             r#"p0 ::= "{\"step\":4,\"goal\":" text "}" nl "{\"act\":9,\"step\":4,\"do\":" (type confirm? "}" (nl p1 | nl end)? | move confirm? "}" (nl p1n2)? | press confirm? "}")"#
         ));
         assert!(grammar.contains(
-            r#"p7n2 ::= "{\"step\":11,\"goal\":" text "}" nl "{\"act\":16,\"step\":11,\"do\":" (typed confirm? "}" (nl end)? | later confirm? "}" | press confirm? "}")"#
+            r#"p7n2 ::= "{\"step\":11,\"goal\":" text "}" nl "{\"act\":16,\"step\":11,\"do\":" (ntype confirm? "}" (nl end)? | later confirm? "}" | press confirm? "}")"#
         ));
         assert!(!grammar.contains("p8"));
         assert!(grammar.contains(r#"control ::= "3" | "4" | "5""#));

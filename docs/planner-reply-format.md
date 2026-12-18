@@ -346,9 +346,11 @@ limit with nothing done):
   action, right after its step line.
 - Actions on the current screen name their control by id. A click, toggle,
   select, scroll, app opening or drag can change the screen, so the steps
-  after it may also give a click, typing or toggle's control by `name`. At
-  most 2 steps follow such an action: given more, Qwen3.5-4B repeated its last
-  named click until the reply was full. A reply holds at most 8 steps.
+  after it are a click, typing or toggle that gives its control by `name`, or
+  a key press: a control on a screen not seen yet has no id (given ids there,
+  Qwen3.5-4B typed into the editor behind the dialog). At most 2 steps follow
+  such an action: given more, Qwen3.5-4B repeated its last named click until
+  the reply was full. A reply holds at most 8 steps.
 - A key press ends the reply. Howl often cannot see what a key did, and an
   unconfirmed action holds everything behind it: given room, Qwen3.5-4B
   planned Delete and Enter behind an unconfirmed Ctrl+A.
