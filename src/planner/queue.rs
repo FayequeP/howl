@@ -83,8 +83,8 @@ pub struct StepQueue {
     open: Option<StepId>,
     /// Whether `cancel_guesses` dropped any action.
     guessed_away: bool,
-    /// Every action tried, in the order it was tried.
-    tried: Vec<ActId>,
+    /// Every action handed to the executor, in the order it was sent.
+    sent: Vec<ActId>,
 }
 
 impl StepQueue {
@@ -318,16 +318,48 @@ impl StepQueue {
         })
     }
 
-    /// The last action Howl sent, an inspect aside, when it showed no change: whatever
-    /// the plan said after it, nothing proves the screen it left.
+    /// The last action Howl sent, an inspect aside, when it showed no change or failed
+    /// once sent: whatever the plan said after it, nothing proves the screen it left.
     pub fn unproven_last(&self) -> Option<&Act> {
-        self.tried
+        self.sent
             .iter()
             .rev()
             .filter_map(|id| self.act(*id))
-            .filter(|act| !matches!(act.action.op, Op::Inspect { .. }))
-            .find(|act| matches!(act.state, ActState::Verified(_) | ActState::Unverified))
-            .filter(|act| act.state == ActState::Unverified)
+            .find(|act| !matches!(act.action.op, Op::Inspect { .. }))
+            .filter(|act| !matches!(act.state, ActState::Verified(_)))
+    }
+
+    /// Note that action `id` is being handed to the executor.
+    pub fn send(&mut self, id: ActId) {
+        self.sent.retain(|&sent| sent != id);
+        self.sent.push(id);
+    }
+
+    /// The screen changed by itself before action `at` played: drop it and every other
+    /// queued action, all planned for a screen that is gone, and hold its step for
+    /// `reason`. Steps behind it stay in the plan with no actions, for the model to plan
+    /// again or cancel.
+    pub fn replan(&mut self, at: ActId, reason: String) {
+        let Some(held) = self.act(at).map(|act| act.action.step) else {
+            return;
+        };
+        let stale: Vec<ActId> = self
+            .acts
+            .iter()
+            .filter(|act| act.state == ActState::Queued)
+            .map(|act| act.action.id)
+            .collect();
+        for act in &mut self.acts {
+            if stale.contains(&act.action.id) {
+                act.state = ActState::Dropped;
+            }
+        }
+        for step in &mut self.steps {
+            step.acts.retain(|act| !stale.contains(act));
+            if step.id == held {
+                step.state = StepState::Failed(reason.clone());
+            }
+        }
     }
 
     /// Confirm an action Howl could see only later, such as an inspect once its
@@ -405,8 +437,6 @@ impl StepQueue {
         };
         act.state = state.clone();
         let step = act.action.step;
-        self.tried.retain(|&tried| tried != id);
-        self.tried.push(id);
         let step_state = match state {
             ActState::Failed(reason) => StepState::Failed(reason),
             ActState::Unverified => StepState::Unverified,

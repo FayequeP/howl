@@ -6,7 +6,7 @@ use super::{
     },
     grammar::{ACTS_PER_REPLY, Blocked},
     prompt::{self, TurnInput},
-    queue::{ActState, Next, StepQueue, StepState},
+    queue::{Act, ActState, Next, StepQueue, StepState},
     reply::{LineError, Record, ReplyParser},
     safety::{self, ApprovalRequest, Impact},
 };
@@ -164,6 +164,11 @@ pub struct Task {
     /// The latest action played since the reply being read was asked for, with the
     /// screen right before it.
     reply_seen: Option<(ActId, Snapshot)>,
+    /// The latest action played since the reply being read was asked for that can
+    /// change the screen: anything but typing.
+    reply_moved: Option<ActId>,
+    /// The latest point action sent, until a prompt shows a screenshot taken after it.
+    unseen_point: Option<ActId>,
     /// The screen changed by itself while this reply played, so the rest of it is
     /// planned for a screen that is gone.
     replan: bool,
@@ -194,6 +199,8 @@ impl Task {
             looks: 0,
             guesses: HashMap::new(),
             reply_seen: None,
+            reply_moved: None,
+            unseen_point: None,
             replan: false,
         }
     }
@@ -298,6 +305,9 @@ impl Task {
             let windows = hands.observer.windows();
             let vision = model.sees_images();
             let image = if vision { hands.observer.look() } else { None };
+            if image.is_some() {
+                self.unseen_point = None;
+            }
             self.looks += 1;
             // An inspect counts once its screenshot is shown, which the request proves
             // only when the model answers it; until then the plan is kept as it was.
@@ -374,6 +384,7 @@ impl Task {
             self.feedback = None;
             self.turns += 1;
             self.reply_seen = None;
+            self.reply_moved = None;
             self.replan = false;
 
             let mut parser = ReplyParser::new();
@@ -607,14 +618,32 @@ impl Task {
     /// Why a done must wait for a look at the screen: the last action this reply played
     /// can change the screen, so the model wrote done before it saw what that action led to.
     fn unseen_result(&self) -> Option<String> {
-        let (act, _) = self.reply_seen.as_ref()?;
-        let last = self.queue.act(*act)?;
-        (!matches!(last.action.op, Op::Type { .. })).then(|| {
+        let act = self.reply_moved?;
+        let pixels = if self.unseen_point == Some(act) {
+            format!(" Act {act} changed pixels: inspect to see them first.")
+        } else {
+            String::new()
+        };
+        Some(format!(
+            "Not done yet: you said done before seeing the screen act {act} led to. If this screen shows every step's goal, say done alone; if not, go on.{pixels}"
+        ))
+    }
+
+    /// The latest point action whose result no screenshot shown to the model has
+    /// shown since: a done after it is not confirmed.
+    pub fn unseen_point(&self) -> Option<&Act> {
+        self.queue.act(self.unseen_point?)
+    }
+
+    /// The screen changed by itself before `act` played: stop the rest of the reply.
+    fn stop_for_new_plan(&mut self, act: ActId) {
+        self.queue.replan(
+            act,
             format!(
-                "Not done yet: you said done before seeing the screen act {} led to. If this screen shows every step's goal, say done alone; if not, go on.",
-                last.action.id
-            )
-        })
+                "the screen changed by itself before act {act} played; plan again from this screen"
+            ),
+        );
+        self.replan = true;
     }
 
     /// Drop the guesses held behind a step that did not work.
@@ -632,30 +661,11 @@ impl Task {
             .clone();
         self.queue.seal_before(action.step);
         let mut before = hands.observer.snapshot();
-        if !self.guesses.contains_key(&act)
-            && self
-                .reply_seen
-                .as_ref()
-                .is_some_and(|(_, seen)| moved_on(seen, &before))
+        if let Some((previous, seen)) = &self.reply_seen
+            && self.guesses.get(&act) != Some(previous)
+            && moved_on(seen, &before)
         {
-            self.queue.record(
-                act,
-                ActState::Failed(
-                    "the screen changed by itself before it played; plan again from this screen"
-                        .into(),
-                ),
-            );
-            let stale: Vec<ActId> = self
-                .queue
-                .acts()
-                .iter()
-                .filter(|act| act.state == ActState::Queued)
-                .map(|act| act.action.id)
-                .collect();
-            for act in stale {
-                self.queue.drop_guess(act);
-            }
-            self.replan = true;
+            self.stop_for_new_plan(act);
             return Ok(());
         }
         if let Some(name) = &action.name {
@@ -732,12 +742,23 @@ impl Task {
                 );
                 return Ok(());
             }
+            if moved_on(&before, &now) {
+                self.stop_for_new_plan(act);
+                return Ok(());
+            }
             before = now;
         }
 
         let (number, steps, goal) = self.progress(action.step);
         hands.executor.progress(number, steps, &goal);
         self.reply_seen = Some((act, before.clone()));
+        if !matches!(action.op, Op::Type { .. }) {
+            self.reply_moved = Some(act);
+        }
+        if matches!(action.op, Op::Point { .. }) {
+            self.unseen_point = Some(act);
+        }
+        self.queue.send(act);
         let execution = hands.executor.execute(&action, &before);
         if let Some(aim) = hands.executor.aimed() {
             self.queue.aim_point(act, aim);

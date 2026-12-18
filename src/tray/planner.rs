@@ -2527,23 +2527,34 @@ fn ended(
         .any(|act| matches!(act.state, ActState::Verified(_) | ActState::Unverified));
     // A point action sent with no change seen, or held and never sent, stays unconfirmed,
     // even if its step was cancelled afterwards, unless a later action of its step had a
-    // confirmed effect. So does the last action sent, of any kind, when it showed no change.
-    let unproven_last = queue.unproven_last().filter(|last| {
-        queue
-            .unconfirmed_points()
-            .all(|act| act.action.id != last.action.id)
-    });
-    let unconfirmed: Vec<String> = queue
-        .unconfirmed_points()
-        .chain(unproven_last)
-        .map(|act| {
-            let (verb, step) = (act.action.op.verb(), act.action.step);
-            match act.state {
-                ActState::Failed(_) => format!("Howl did not send the {verb} in step {step}"),
-                _ => format!("Howl saw no change after the {verb} in step {step}"),
+    // confirmed effect. So does the last action sent, of any kind, when it showed no change
+    // or failed once sent, and a point action no screenshot shown to the model showed since.
+    let mut named = Vec::new();
+    let mut unconfirmed = Vec::new();
+    for act in queue.unconfirmed_points().chain(queue.unproven_last()) {
+        if named.contains(&act.action.id) {
+            continue;
+        }
+        named.push(act.action.id);
+        let (verb, step) = (act.action.op.verb(), act.action.step);
+        unconfirmed.push(match (&act.state, &act.action.op) {
+            (ActState::Failed(_), Op::Point { .. }) => {
+                format!("Howl did not send the {verb} in step {step}")
             }
-        })
-        .collect();
+            (ActState::Failed(_), _) => format!("the {verb} in step {step} did not finish"),
+            _ => format!("Howl saw no change after the {verb} in step {step}"),
+        });
+    }
+    if let Some(act) = task
+        .unseen_point()
+        .filter(|act| !named.contains(&act.action.id))
+    {
+        unconfirmed.push(format!(
+            "the model saw no screenshot after the {} in step {}",
+            act.action.op.verb(),
+            act.action.step
+        ));
+    }
     let progress = match done {
         1 => "1 step done.".to_owned(),
         done => format!("{done} steps done."),
@@ -4726,6 +4737,183 @@ mod tests {
         ]);
         let ended = rig.run(&mut task("enter Ada in Name"), &mut model, true, usize::MAX);
         assert_eq!(rig.actions().len(), 2, "act 3, then the held act 2");
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified),
+            "{}",
+            ended.result.message
+        );
+    }
+
+    #[test]
+    fn a_cancelled_drag_that_moved_nothing_keeps_done_unconfirmed() {
+        let mut rig = explorer_rig();
+        rig.desk.windows[0].silent = true;
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"The report is in Archive"}"#,
+                r#"{"act":1,"step":1,"do":"drag","control":1,"onto":2}"#,
+            ],
+            &[r#"{"cancel":1}"#, r#"{"done":"Moved the report."}"#],
+        ]);
+        let ended = rig.run(
+            &mut task("move Report.txt into Archive"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        assert_eq!(rig.actions(), ["drag Report.txt onto Archive"]);
+        assert!(model.prompts[1].user.contains("step 1 failed"));
+        assert_eq!(
+            ended.result.message,
+            "Not confirmed: the drag in step 1 did not finish. The model says: Moved the report."
+        );
+    }
+
+    #[test]
+    fn a_cancelled_key_press_windows_took_only_part_of_keeps_done_unconfirmed() {
+        let mut rig = Rig::new();
+        rig.desk.fails_after_delivery = Some("ctrl+s");
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Document is saved"}"#,
+                r#"{"act":1,"step":1,"do":"press","keys":"ctrl+s"}"#,
+            ],
+            &[r#"{"cancel":1}"#, r#"{"done":"Saved."}"#],
+        ]);
+        let ended = rig.run(
+            &mut task("press Ctrl+S to save"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        assert_eq!(rig.actions().len(), 1);
+        assert!(model.prompts[1].user.contains("Windows took only part"));
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Unknown),
+            "{}",
+            ended.result.message
+        );
+    }
+
+    #[test]
+    fn a_point_whose_result_no_screenshot_showed_the_model_is_not_confirmed() {
+        let mut rig = Rig::new();
+        rig.desk.canvas = Some(Canvas::blank(800, 600));
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Find the square"}"#,
+                r#"{"act":1,"step":1,"do":"inspect"}"#,
+            ],
+            &[
+                r#"{"step":2,"goal":"Square is blue"}"#,
+                r#"{"act":2,"step":2,"do":"click","at":[90,90],"what":"square"}"#,
+                r#"{"done":"Painted it blue."}"#,
+            ],
+            &[r#"{"done":"Painted it blue."}"#],
+        ])
+        .seeing();
+        let ended = rig.run(
+            &mut task("paint the square blue"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        assert!(pointed(&rig));
+        assert!(model.prompts[1].image.is_some());
+        assert!(model.prompts[2].image.is_none());
+        assert!(
+            model.prompts[2]
+                .user
+                .contains("Act 2 changed pixels: inspect to see them first."),
+            "{}",
+            model.prompts[2].user
+        );
+        assert_eq!(
+            ended.result.message,
+            "Not confirmed: the model saw no screenshot after the click in step 2. The model says: Painted it blue."
+        );
+    }
+
+    #[test]
+    fn a_point_whose_result_the_model_inspected_ends_done() {
+        let mut rig = Rig::new();
+        rig.desk.canvas = Some(Canvas::blank(800, 600));
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Find the square"}"#,
+                r#"{"act":1,"step":1,"do":"inspect"}"#,
+            ],
+            &[
+                r#"{"step":2,"goal":"Square is blue"}"#,
+                r#"{"act":2,"step":2,"do":"click","at":[90,90],"what":"square"}"#,
+                r#"{"done":"Painted it blue."}"#,
+            ],
+            &[
+                r#"{"step":3,"goal":"The square is shown"}"#,
+                r#"{"act":3,"step":3,"do":"inspect"}"#,
+            ],
+            &[r#"{"done":"Painted it blue."}"#],
+        ])
+        .seeing();
+        let ended = rig.run(
+            &mut task("paint the square blue"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        assert!(model.prompts[3].image.is_some());
+        assert_eq!(ended.result.message, "Done: Painted it blue.");
+    }
+
+    #[test]
+    fn a_fresh_retry_closes_a_point_the_screen_check_never_sent() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Sketch test",
+            &[(Role::Other, "Suggestions"), (Role::Edit, "Name")],
+            &rig.log,
+        );
+        rig.desk.windows[0].remove_first_after_action = true;
+        rig.desk.canvas = Some(Canvas {
+            found: Some(found("blue button", Role::Button, 999)),
+            ..Canvas::blank(800, 600)
+        });
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Name is Asha"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":2,"text":"Asha"}"#,
+                r#"{"step":2,"goal":"The blue button is pressed"}"#,
+                r#"{"act":2,"step":2,"do":"click","at":[90,90],"what":"blue button"}"#,
+            ],
+            &[
+                r#"{"step":2,"goal":"The blue button is pressed"}"#,
+                r#"{"act":3,"step":2,"do":"click","at":[90,90],"what":"blue button"}"#,
+            ],
+            &[r#"{"done":"Entered the name and pressed the button."}"#],
+        ])
+        .seeing();
+        let ended = rig.run(
+            &mut task("type Asha and press the blue button"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        assert!(
+            model.prompts[1]
+                .user
+                .contains("the screen changed by itself before act 2 played")
+        );
+        assert_eq!(
+            rig.actions()
+                .iter()
+                .filter(|action| action.starts_with("point"))
+                .count(),
+            1,
+            "{:?}",
+            rig.actions()
+        );
         assert_eq!(
             ended.result.outcome,
             StepOutcome::Completed(Verification::Verified),
@@ -7793,7 +7981,8 @@ mod tests {
             r#"{"step":2,"goal":"The email is filled in"}"#,
             &format!(r#"{{"act":2,"step":2,"do":"type","control":2,"text":"{secret}"}}"#),
             r#"{"done":"Filled in the form."}"#,
-        ]]);
+        ]])
+        .lines(&[r#"{"done":"Filled in the form."}"#]);
         let ended = rig.run(
             &mut task(&format!("put {secret} in the email box")),
             &mut model,
@@ -7917,7 +8106,8 @@ mod tests {
         }
         script.push(r#"{"done":"Done."}"#.to_owned());
         let script: Vec<&str> = script.iter().map(String::as_str).collect();
-        let ended = rig.run(&mut task(words), &mut model(&[&script]), true, usize::MAX);
+        let mut model = model(&[&script, &[r#"{"done":"Done."}"#]]);
+        let ended = rig.run(&mut task(words), &mut model, true, usize::MAX);
         let mut lines = rig.log_lines();
         lines.extend(ended.note);
         lines
