@@ -9593,7 +9593,7 @@ mod tests {
 }
 
 #[cfg(windows)]
-pub(super) use tray::{Ask, Tasks, ask_on_ui};
+pub(super) use tray::{Ask, Tasks, ask_on_ui, warm_up};
 
 /// The tray's live side: the window and desktop, the chosen model, the question box,
 /// and the task kept while the model waits for the user's answer.
@@ -9621,7 +9621,9 @@ mod tray {
             models::{self, SettingsFile},
         },
         commands::quick::{self, Quick},
-        llm::{LocalInstall, LocalModel, LocalModelConfig, memory::system_memory},
+        llm::{
+            LocalInstall, LocalModel, LocalModelConfig, memory::system_memory, server::SharedModel,
+        },
         planner::SystemClock,
         vision::windows::PhysicalPixels,
     };
@@ -10178,12 +10180,41 @@ mod tray {
         Ok(last)
     }
 
+    /// The model a task would use now, from the saved settings and the local install.
+    fn saved_choice(
+        cloud: Result<ModelSettings, ModelFailure>,
+        install: Option<&LocalInstall>,
+    ) -> Choice {
+        let total = system_memory().map(|memory| memory.total);
+        let local = saved_local(LocalSettingsFile::default_location().as_ref(), total);
+        choose(cloud, local, |spec| match install {
+            Some(install) => install.check(spec).map(drop),
+            None => Err(LocalModelError::NotDownloaded {
+                item: spec.name.to_owned(),
+            }),
+        })
+    }
+
+    /// When the local model is the one a task would use, start it and read its system
+    /// prompt in the background, so the first task does not wait for either.
+    pub fn warm_up(local: &SharedModel) {
+        let cloud =
+            SettingsFile::default_location().map_or(Ok(ModelSettings::Off), |file| file.load());
+        let install = LocalInstall::default_root().map(LocalInstall::new);
+        if let (Choice::Local(spec), Some(install)) =
+            (saved_choice(cloud, install.as_ref()), install)
+        {
+            let model = LocalModel::new(LocalModelConfig::new(install, spec.clone()));
+            drop(local.warm_in_background(model));
+        }
+    }
+
     /// The tray's multi-step tasks. Kept on the worker thread between requests.
     #[derive(Default)]
     pub struct Tasks {
         asked: Asked,
-        /// The local model stays loaded between tasks.
-        local: Option<LocalModel>,
+        /// The local model stays loaded between tasks, and the tray warms it up.
+        local: SharedModel,
         /// See [`Ended::note`].
         note: Option<String>,
         /// The "Which one?" question a no-model open asked, until it is answered.
@@ -10191,6 +10222,13 @@ mod tray {
     }
 
     impl Tasks {
+        pub fn new(local: SharedModel) -> Self {
+            Self {
+                local,
+                ..Self::default()
+            }
+        }
+
         /// Run a typed or spoken instruction. The fixed grammar runs it first, so a
         /// single command always runs as itself, unless it chains clauses the grammar
         /// cannot all carry out: then the planner gets the whole sentence before
@@ -10409,14 +10447,7 @@ mod tray {
                 SettingsFile::default_location().map_or(Ok(ModelSettings::Off), |file| file.load())
             };
             let install = LocalInstall::default_root().map(LocalInstall::new);
-            let total = system_memory().map(|memory| memory.total);
-            let local = saved_local(LocalSettingsFile::default_location().as_ref(), total);
-            let choice = choose(saved_cloud(), local, |spec| match &install {
-                Some(install) => install.check(spec).map(drop),
-                None => Err(LocalModelError::NotDownloaded {
-                    item: spec.name.to_owned(),
-                }),
-            });
+            let choice = saved_choice(saved_cloud(), install.as_ref());
             // The settings are read again before each request, so switching the cloud
             // model off in the Models window stops a running task.
             let model_on = {
@@ -10424,6 +10455,7 @@ mod tray {
                 move || choice.still_on(saved_cloud())
             };
             let mut cloud_model;
+            let mut local_model;
             let model: &mut dyn Model = match choice {
                 Choice::None(message) => return needs_model(&message),
                 Choice::Cloud(settings) => {
@@ -10442,19 +10474,23 @@ mod tray {
                     let Some(install) = install else {
                         return needs_model(NOT_DOWNLOADED);
                     };
-                    let config = LocalModelConfig::new(install, spec.clone());
-                    if self
-                        .local
-                        .as_ref()
-                        .is_none_or(|model| *model.config() != config)
-                    {
-                        self.local = Some(LocalModel::new(config));
-                    }
-                    let local = self.local.as_mut().expect("just set");
+                    let wanted = LocalModel::new(LocalModelConfig::new(install, spec.clone()));
+                    let waiting = || status(LOADING_MODEL);
+                    let Some(mut local) = self.local.lock(wanted, people.stopped, &waiting) else {
+                        let (window, mut result, asked) = not_run("Stopped. 0 steps done.".into());
+                        result.outcome = StepOutcome::Stopped;
+                        return (window, result, asked);
+                    };
                     if !local.is_loaded() {
                         status(LOADING_MODEL);
                     }
-                    local
+                    // Loading the model and reading the system prompt are not the task's
+                    // work, so they happen before its time limit starts.
+                    if let Err(error) = local.warm(&mut || !(people.stopped)()) {
+                        return not_run(format!("{} {NOTHING_RUN}", sentence(&error.to_string())));
+                    }
+                    local_model = local;
+                    &mut *local_model
                 }
             };
             let scope = match target {
