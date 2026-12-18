@@ -925,6 +925,7 @@ fn a_browser_double_click_clicks_exactly_twice() {
 <button onclick="document.title = 'clicks:' + (++count)">Count</button>"#,
     );
     browser.navigate(&url).unwrap();
+    browser.wait_for_network_idle(QUIET, WAIT);
     let button = browser
         .snapshot()
         .elements
@@ -960,6 +961,7 @@ let count = () => document.title = clicks + ' clicks, ' + dblclicks + ' dblclick
 <button ondblclick="this.textContent = 'Opened'">Folder</button>"#,
     );
     browser.navigate(&url).unwrap();
+    browser.wait_for_network_idle(QUIET, WAIT);
     let button = browser
         .snapshot()
         .elements
@@ -1016,6 +1018,7 @@ let count = () => document.title = clicks + ' clicks, ' + dblclicks + ' dblclick
 <button onclick="clicks += 1; if (clicks === 2) this.disabled = true; count()" ondblclick="dblclicks += 1; count()">Count</button>"#,
     );
     browser.navigate(&url).unwrap();
+    browser.wait_for_network_idle(QUIET, WAIT);
     let button = browser
         .snapshot()
         .elements
@@ -1052,6 +1055,7 @@ fn a_browser_double_click_stops_if_the_control_changes_after_the_first_click() {
 <button onclick="clicks += 1; this.textContent = clicks === 2 ? 'Send' : clicks > 2 ? 'Sent' : 'Review'">Review</button>"#,
     );
     browser.navigate(&url).unwrap();
+    browser.wait_for_network_idle(QUIET, WAIT);
     let button = browser
         .snapshot()
         .elements
