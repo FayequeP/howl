@@ -2800,6 +2800,14 @@ fn pending_for(
 mod tests {
     use super::*;
 
+    /// The Esc-twice hook reads process-wide state, so the tests that use it run one
+    /// at a time.
+    static STOP_TEST: Mutex<()> = Mutex::new(());
+
+    fn stop_test() -> std::sync::MutexGuard<'static, ()> {
+        STOP_TEST.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     #[test]
     fn a_tap_that_becomes_the_typed_box_keeps_the_planners_question_for_the_typed_answer() {
         let notepad = TargetWindow {
@@ -2945,6 +2953,7 @@ mod tests {
     #[test]
     #[ignore = "requires an interactive Windows desktop"]
     fn leaving_the_try_it_step_by_esc_or_a_setup_step_ends_the_demo() {
+        let _stop = stop_test();
         let mut app = unsafe {
             App::new(LaunchOptions {
                 open_setup: true,
@@ -3150,6 +3159,7 @@ mod tests {
     /// message. The tray answers STOP_EVENT in one place, whatever posted it.
     #[test]
     fn a_spoken_stop_matches_esc_twice() {
+        let _stop = stop_test();
         unsafe {
             let instance = GetModuleHandleW(None).expect("the test module");
             let class = w!("Howl stop test");
