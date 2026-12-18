@@ -7612,6 +7612,7 @@ mod tests {
             focus: None,
             drive: false,
             correction: None,
+            correct_at_notice: None,
         };
         let result = run_in_grammar(
             rig.desk.scope(),
