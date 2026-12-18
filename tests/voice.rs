@@ -241,6 +241,49 @@ fn speech_outside_the_phrases_uses_the_open_transcript() {
     assert_eq!(heard, None);
 }
 
+#[test]
+fn the_open_words_follow_the_open_reading_as_it_changes() {
+    let mut voice = PushToTalk::new(
+        capture(3),
+        PhraseBiased::new(
+            decoder(
+                [
+                    Partial("open".into()),
+                    Partial("open".into()),
+                    Partial("open".into()),
+                ],
+                "",
+            ),
+            decoder(
+                [
+                    Partial("open".into()),
+                    Partial("open note".into()),
+                    Segment("open notepad".into()),
+                ],
+                "",
+            ),
+            is_dictation,
+        ),
+    );
+    voice.press_to_talk().unwrap();
+    voice.poll_partial().unwrap();
+    assert_eq!(voice.decoder().open_words(), "open");
+    voice.poll_partial().unwrap();
+    assert_eq!(
+        voice.decoder().open_words(),
+        "open note",
+        "a partial replaces the last one"
+    );
+    voice.poll_partial().unwrap();
+    assert_eq!(
+        voice.decoder().open_words(),
+        "open notepad",
+        "a segment settles it"
+    );
+    voice.release_and_transcribe().unwrap();
+    assert_eq!(voice.decoder().open_words(), "", "nothing is left open");
+}
+
 #[cfg(windows)]
 fn pcm_chunks(key: &str) -> VecDeque<Vec<i16>> {
     let path = PathBuf::from(env::var_os(key).unwrap_or_else(|| panic!("missing {key}")));

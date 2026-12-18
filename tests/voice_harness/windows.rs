@@ -9,7 +9,7 @@ use std::{
 };
 
 use howlpc::{
-    planner::Clock,
+    planner::{Clock, early},
     voice::{
         PcmCapture, PushToTalk, SAMPLE_RATE,
         contract::VoiceInput,
@@ -29,7 +29,9 @@ use windows::{
     core::PCWSTR,
 };
 
-use super::{Heard, Speed, handle, speed_csv, speed_table, word_errors, words};
+use super::{
+    Heard, Listening, Operator, Speed, handle, speed_csv, speed_table, word_errors, words,
+};
 
 const PAD: Duration = Duration::from_millis(180);
 const POLL: Duration = Duration::from_millis(10);
@@ -312,10 +314,18 @@ fn measure(
         return Err("missing reference transcript".into());
     }
     let wav = root.join(&case.wav).canonicalize()?;
-    let (listening, played, released) = capture(voice, &wav)?;
-    let handled = handle(voice, &case.target, clock, &|| {})?;
+    let dispatch = || {};
+    let operator = Operator::new(clock, &dispatch);
+    let mut watch = Listening::resolving(
+        &operator,
+        early::SETTLE,
+        early::Request::default(),
+        super::fixture_pc(),
+    );
+    let (heard_at, played, released) = capture(voice, &wav, &mut watch)?;
+    let handled = handle(voice, watch, &case.target, &operator)?;
     let heard = Heard {
-        listening: clock.at(listening),
+        listening: clock.at(heard_at),
         speech_start: clock.at(played.0),
         speech_end: clock.at(played.1),
     };
@@ -342,18 +352,19 @@ fn measure(
 fn capture(
     voice: &mut PushToTalk<Microphone, Vosk>,
     wav: &Path,
+    watch: &mut Listening,
 ) -> TestResult<(Instant, (Instant, Instant), Instant)> {
     let listening = Instant::now();
     voice.press_to_talk()?;
     let lead_in = Instant::now() + PAD;
     while Instant::now() < lead_in {
-        voice.poll_partial()?;
+        watch.poll(voice)?;
         thread::sleep(POLL);
     }
     let receiver = play(wav);
     let deadline = Instant::now() + PLAYBACK_TIMEOUT;
     let (start, end) = loop {
-        voice.poll_partial()?;
+        watch.poll(voice)?;
         match receiver.try_recv() {
             Ok((true, start, end)) => break (start, end),
             Ok((false, _, _)) => return Err("Windows could not play the fixture WAV".into()),
@@ -365,7 +376,7 @@ fn capture(
         }
     };
     while Instant::now() < end + PAD {
-        voice.poll_partial()?;
+        watch.poll(voice)?;
         thread::sleep(POLL);
     }
     Ok((listening, (start, end), Instant::now()))

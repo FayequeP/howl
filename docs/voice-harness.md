@@ -66,16 +66,20 @@ accent benchmark.
   capture window and polling; don't compare them directly with the spoken
   release gates' speech-end timing.
 - **Speed:** for each clip, the time from when speech started to the end
-  of speech, to the first action Howl dispatched and to the task finishing
-  or failing, plus how long after listening began speech started. The run
-  prints these as a table with the median of each column and writes them
-  to `voice-speed.csv`, one row per clip id with its outcome (`done` or
-  `failed`). The file holds no audio and no transcript text. All times come
-  from one monotonic clock. Speech start and end are when the Windows
-  playback call starts and returns, not the first and last voiced samples,
-  so a clip's leading silence counts as speech. A clip that dispatched no
-  action has no first-action time, and that column's median covers only
-  the clips that did. Measuring changes nothing the harness does.
+  of speech, to the first call the operator received and to the task
+  finishing or failing, plus how long after listening began speech started.
+  A call is an app open on the desktop or an action on a control; the
+  first-action time counts an early app open only when the final words keep
+  it, and the `without early` column shows the final step's own first call so
+  the gain is visible per clip. The run prints these as a table with the
+  median of each column and writes them to `voice-speed.csv`, one row per
+  clip id with its outcome (`done` or `failed`). The file holds no audio and
+  no transcript text. All times come from one monotonic clock. Speech start
+  and end are when the Windows playback call starts and returns, not the
+  first and last voiced samples, so a clip's leading silence counts as
+  speech. A clip that dispatched no action has no first-action time, and
+  that column's median covers only the clips that did. Measuring changes
+  nothing the harness does.
 - **Task success:** report the intended-action match and engine outcome,
   per case and aggregated. Only the clean “Click Save” control gates the
   live test; the other samples characterize accuracy rather than set

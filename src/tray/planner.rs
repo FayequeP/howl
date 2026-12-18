@@ -13016,7 +13016,7 @@ mod tests {
 }
 
 #[cfg(windows)]
-pub(super) use tray::{Ask, Tasks, ask_on_ui, warm_up};
+pub(super) use tray::{Ask, Tasks, ask_on_ui, early_step, open_early, warm_up};
 
 /// The tray's live side: the window and desktop, the chosen model, the question box,
 /// and the task kept while the model waits for the user's answer.
@@ -13033,8 +13033,8 @@ mod tray {
         actions::{
             NativeDesktop,
             desktop::{
-                AppSpec, DesktopAction, DesktopError, DesktopExecutor, DesktopReport, WindowInfo,
-                WindowRef, WindowSelector,
+                AppSpec, DesktopAction, DesktopError, DesktopExecutor, DesktopReport, LaunchGate,
+                WindowInfo, WindowRef, WindowSelector,
             },
             input::{self, Button, InputStep},
             open::{self, Opening},
@@ -13046,10 +13046,13 @@ mod tray {
         },
         commands::quick::{self, Quick},
         llm::{LocalInstall, LocalModelConfig, memory::system_memory},
-        planner::SystemClock,
+        planner::{SystemClock, early},
         vision::windows::PhysicalPixels,
     };
-    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::sync::{
+        Arc,
+        mpsc::{self, RecvTimeoutError},
+    };
     use windows::Win32::{
         Foundation::{HWND, POINT},
         UI::WindowsAndMessaging::{
@@ -13274,6 +13277,23 @@ mod tray {
             hwnd: window.window.handle as isize,
             title: window.title,
         }
+    }
+
+    /// The early step for the app the words name, resolved as a normal open resolves
+    /// it, or `None` when the final words must decide.
+    pub fn early_step(name: &str, switch_only: bool) -> Option<early::Step> {
+        let desktop = NativeDesktop::new();
+        let opening = desktop.opening(name).ok();
+        early::early_step(name, switch_only, opening.as_ref(), &|program| {
+            desktop.protected(program)
+        })
+    }
+
+    /// Open the early step now, while the user is still talking, on its own thread so
+    /// listening goes on. Its final words decide whether it stands; `gate` calls it off
+    /// until the program starts.
+    pub fn open_early(step: early::Step, gate: Arc<LaunchGate>) -> early::EarlyOpen {
+        early::EarlyOpen::start(NativeDesktop::gated(gate.clone()), gate, step, OPEN_TIMEOUT)
     }
 
     impl Desk for LiveDesk {

@@ -775,6 +775,9 @@ impl App {
         if self.voice.is_none() {
             self.voice = Worker::new(self.controls.clone(), self.local.clone()).ok();
         }
+        if let Some(voice) = &self.voice {
+            voice.clear_early(self.active_request);
+        }
         self.last_request += 1;
         self.active_request = self.last_request;
         // Each request has its own line, so a correction never runs with the next one.
@@ -811,6 +814,7 @@ impl App {
     fn abandon_request(&mut self) {
         if let Some(voice) = &self.voice {
             voice.stop(self.active_request);
+            voice.clear_early(self.active_request);
         }
         self.corrections.end();
         self.active_request = 0;
@@ -1157,6 +1161,9 @@ impl App {
                         finished.target = None;
                     }
                     self.finish(*finished);
+                    if let Some(voice) = &self.voice {
+                        voice.clear_early(update.id);
+                    }
                     if demo {
                         unsafe { self.render_wizard() };
                     }
@@ -1313,12 +1320,19 @@ impl App {
         }
         match self.voice_status {
             Status::Starting | Status::Listening => {
+                // An app the words started opening early is called off; if it had
+                // already opened, or may still, the result says so.
+                let found = self
+                    .voice
+                    .as_ref()
+                    .map(|voice| voice.call_off_early(self.active_request))
+                    .unwrap_or(howlpc::planner::early::Found::Nothing);
                 self.abandon_request();
                 self.voice_status.update(Event::Stopped);
                 self.ended_wolf = WolfState::Stopped;
-                let detail = "Stopped. Nothing was run.";
-                unsafe { set_text(self.result, detail) };
-                self.voice_hint_detail = Some(detail.into());
+                let detail = howlpc::planner::early::stop_detail(&found);
+                unsafe { set_text(self.result, &detail) };
+                self.voice_hint_detail = Some(detail);
                 self.hint_target = None;
                 self.hint_tour = None;
                 self.render_voice_status();
@@ -1326,6 +1340,8 @@ impl App {
             }
             Status::Working => {
                 if let Some(voice) = &self.voice {
+                    // A launch still pending when the key was released is called off too.
+                    voice.call_off_early(self.active_request);
                     voice.stop(self.active_request);
                 }
                 self.voice_hint_detail = Some("Stopping...".into());
