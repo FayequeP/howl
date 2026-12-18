@@ -1304,6 +1304,17 @@ fn job_rows_name_each_state_and_count_steps_and_time_in_plain_words() {
             format!("Howl Jr job 3: \"tidy the inbox\" - {words}")
         );
     }
+    // The tray's tip keeps to the job, its state and steps: no goal, no time that
+    // would be out of date between steps.
+    let tip = JobRow {
+        number: 3,
+        goal: "tidy the inbox".into(),
+        state: JobState::Asking,
+        steps: 1,
+        elapsed: Duration::from_secs(90),
+    }
+    .tip_text();
+    assert_eq!(tip, "Howl Jr job 3: waiting for your answer, 1 step");
 }
 
 #[test]

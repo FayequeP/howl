@@ -723,6 +723,17 @@ impl JobRow {
         )
     }
 
+    /// The row for the tray icon's tip, which has little room and updates only after a
+    /// step or a question: the job, its state and steps, without its goal or time.
+    pub fn tip_text(&self) -> String {
+        format!(
+            "Howl Jr job {}: {}, {}",
+            self.number,
+            self.state.words(),
+            count(self.steps, "step")
+        )
+    }
+
     /// [`JobRow::text`] for a menu, where `&` marks a shortcut key, so a goal's own `&`
     /// is doubled to show as itself.
     pub fn menu_text(&self) -> String {

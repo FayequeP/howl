@@ -325,7 +325,8 @@ command runs while the job works.
   ends with it: start the job again with the answer in its goal.
 - The tray menu lists the job with its goal, whether it is running, waiting
   for your answer or paused needing your screen, its steps and its time. The
-  tray icon's tip shows the same and updates after each step and question.
+  tray icon's tip shows each job's number, state and steps, and updates after
+  each step and question.
 - **Stop Howl Jr job** in the tray menu ends that job alone; your own command
   carries on. **Stop everything** in the menu, the Stop bar and Esc twice end
   your command and the job together. Esc twice is watched while a job runs or

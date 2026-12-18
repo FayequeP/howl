@@ -1616,7 +1616,7 @@ impl App {
         let mut tip = self.mic.tooltip(self.hotkey).to_owned();
         for row in self.controls.jobs.list(Instant::now()) {
             tip.push('\n');
-            tip.push_str(&row.text());
+            tip.push_str(&row.tip_text());
         }
         self.set_tray_tip(&tip);
     }
@@ -3354,11 +3354,25 @@ unsafe fn set_text(window: HWND, value: &str) {
 /// Sets the tray's tooltip, keeping the icon, callback and version flags: after
 /// Explorer restarts, the icon is re-added from this same struct.
 fn set_tip(tray: &mut NOTIFYICONDATAW, tip: &str) {
-    let text = wide(tip);
     tray.szTip = [0; 128];
-    let len = text.len().min(tray.szTip.len());
-    tray.szTip[..len].copy_from_slice(&text[..len]);
+    let text = tip_units(tip, tray.szTip.len() - 1);
+    tray.szTip[..text.len()].copy_from_slice(&text);
     tray.uFlags |= NIF_TIP | NIF_SHOWTIP;
+}
+
+/// `tip` in UTF-16 within `room` units, cut only between characters, so a long tip
+/// keeps the field's closing zero and never ends in half a character.
+fn tip_units(tip: &str, room: usize) -> Vec<u16> {
+    let mut units = Vec::with_capacity(room);
+    let mut buffer = [0; 2];
+    for c in tip.chars() {
+        let encoded = c.encode_utf16(&mut buffer);
+        if units.len() + encoded.len() > room {
+            break;
+        }
+        units.extend_from_slice(encoded);
+    }
+    units
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -3450,6 +3464,27 @@ mod tests {
 
     fn stop_test() -> std::sync::MutexGuard<'static, ()> {
         STOP_TEST.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[test]
+    fn a_tip_too_long_for_the_tray_is_cut_between_characters_and_keeps_its_end_zero() {
+        let room = 127;
+        let short = "Howl is listening\nHowl Jr job 1: running, 2 steps";
+        assert_eq!(
+            tip_units(short, room),
+            short.encode_utf16().collect::<Vec<_>>()
+        );
+        let long = "a".repeat(200);
+        assert_eq!(tip_units(&long, room).len(), room);
+        // An emoji takes two units: one that would end half-way is left out.
+        let edge = format!("{}\u{1F43A}", "a".repeat(126));
+        assert_eq!(
+            tip_units(&edge, room),
+            "a".repeat(126).encode_utf16().collect::<Vec<_>>()
+        );
+        let mut tray = NOTIFYICONDATAW::default();
+        set_tip(&mut tray, &long);
+        assert_eq!(tray.szTip[127], 0);
     }
 
     #[test]
