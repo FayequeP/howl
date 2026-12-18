@@ -3139,6 +3139,9 @@ impl Drop for App {
             }
             let _ = DestroyWindow(self.command);
             let _ = DestroyWindow(self.wizard_ui.window);
+            // Its windows are gone: the class is not left for the next tray in this
+            // process (tests start several, one after another).
+            let _ = UnregisterClassW(CLASS, Some(self.wizard_ui.layout.instance));
         }
     }
 }
@@ -4160,6 +4163,9 @@ mod tests {
     fn live_timeout_shows_and_speaks_live_ended_with_default_settings() {
         let _stop = stop_test();
         let mut app = test_app();
+        // A command is active, so Live does not open a microphone here: this is
+        // about what the timeout says, not about capturing sound.
+        app.voice_status = Status::Working;
         let replies = app.speech.enabled();
         unsafe { app.control_event(LIVE, 0) };
         assert!(app.live.is_on());
@@ -4179,6 +4185,7 @@ mod tests {
             replies,
             "replies are back as they were"
         );
+        app.voice_status = Status::Hidden;
     }
 
     #[test]
@@ -4186,6 +4193,8 @@ mod tests {
     fn quitting_during_live_keeps_the_users_settings() {
         let _stop = stop_test();
         let mut app = test_app();
+        // A command is active, so Live does not open a microphone here.
+        app.voice_status = Status::Working;
         let saved = Settings::load();
         let replies = app.speak_setting.load();
         unsafe { app.control_event(LIVE, 0) };
@@ -4202,6 +4211,7 @@ mod tests {
             "so is the replies setting"
         );
         app.end_live(LiveEnd::Off);
+        app.voice_status = Status::Hidden;
     }
 
     #[test]
