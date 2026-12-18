@@ -1068,6 +1068,9 @@ fn action_result(
         },
         StepOutcome::Shown => format!("Here is \"{shown_name}\"."),
         StepOutcome::ActionFailed(_) => format!("Could not act on \"{shown_name}\"."),
+        StepOutcome::UnreadWindow => {
+            "Howl could not read this window yet, so it did nothing. Try again.".to_string()
+        }
         StepOutcome::Completed(Verification::Verified) => match &report.gesture {
             Some(gesture) => gesture.done(&shown_name),
             None => verified_summary(&shown_name, &operation),
@@ -1819,6 +1822,44 @@ mod tests {
         assert_eq!(
             stopped_at_question("Delete", false),
             "Stopped. Nothing was run."
+        );
+    }
+
+    #[test]
+    fn a_blocked_later_step_does_not_deny_the_earlier_one() {
+        let (result, _) = run_live(
+            "click Save then click Run as administrator",
+            usize::MAX,
+            None,
+        );
+        assert_eq!(result.outcome, StepOutcome::Blocked);
+        assert!(result.executed_any, "Save ran before the block: {result:?}");
+        let said = crate::reply_speech::sentence(
+            Some(result.outcome),
+            crate::reply_speech::step_outcome(result.outcome, result.executed_any),
+            false,
+        );
+        assert_eq!(said, crate::reply_speech::ADMIN_AFTER_RUN);
+        assert!(!said.contains("Nothing was run"), "{said}");
+    }
+
+    #[test]
+    fn a_typed_blocked_later_step_is_spoken_through_the_grammar_path() {
+        // The typed path delivers the step's sentence, then the task's reply, which
+        // the grammar path leaves empty: that empty reply must not wipe the sentence.
+        let said = |command: &str| {
+            let (result, _) = run_live(command, usize::MAX, None);
+            let step = crate::reply_speech::step_outcome(result.outcome, result.executed_any);
+            let delivered = crate::reply_speech::delivered(step, None);
+            crate::reply_speech::sentence(Some(result.outcome), delivered, false)
+        };
+        let chained = said("click Save then click Run as administrator");
+        assert_eq!(chained, crate::reply_speech::ADMIN_AFTER_RUN);
+        assert!(!chained.contains("Nothing was run"), "{chained}");
+        assert_eq!(
+            said("click Run as administrator"),
+            crate::reply_speech::ADMIN,
+            "a single administrator click says the administrator reason"
         );
     }
 

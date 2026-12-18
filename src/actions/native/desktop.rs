@@ -1,9 +1,9 @@
 use super::{ForegroundLease, key, user_input_held};
 use crate::actions::desktop::{
     AppSpec, Chord, DesktopAction, DesktopError, DesktopExecutor, DesktopReport, KeyStroke,
-    MAX_WAIT, OpenReport, PressReport, ShellWindow, SwitchReport, WaitCondition, WaitReport,
-    WindowInfo, WindowRef, WindowSelector, attribute_launch, attribute_opened, check_wait,
-    is_target_window, select_window, window_changes,
+    LaunchGate, MAX_WAIT, OpenReport, PressReport, ShellWindow, SwitchReport, WaitCondition,
+    WaitReport, WindowInfo, WindowRef, WindowSelector, attribute_launch, attribute_opened,
+    check_wait, gate_passes, is_target_window, select_window, window_changes,
 };
 use crate::actions::open::{self, InstalledApp, KnownFolder, Opening, Places};
 use crate::{
@@ -19,6 +19,7 @@ use std::{
     ffi::c_void,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -65,11 +66,19 @@ const POLL: Duration = Duration::from_millis(25);
 /// Carries out [`DesktopAction`]s on the interactive Windows desktop with Win32 calls. It
 /// needs no UI Automation session; pair it with one through [`super::NativeExecutor::window`].
 #[derive(Debug, Default)]
-pub struct NativeDesktop;
+pub struct NativeDesktop {
+    gate: Option<Arc<LaunchGate>>,
+}
 
 impl NativeDesktop {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// A desktop whose launches can be called off through `gate` until their program
+    /// starts.
+    pub fn gated(gate: Arc<LaunchGate>) -> Self {
+        Self { gate: Some(gate) }
     }
 
     /// Visible application windows that actions may target, front first. Howl's own
@@ -224,9 +233,14 @@ impl DesktopExecutor for NativeDesktop {
             DesktopAction::Open {
                 app: AppSpec::Shell { target, window },
                 timeout,
-            } => shell_open(target, window, *timeout).map(DesktopReport::Opened),
-            DesktopAction::Open { app, timeout } => open(app, *timeout).map(DesktopReport::Opened),
-            DesktopAction::SwitchTo(target) => switch_to(target).map(DesktopReport::Switched),
+            } => shell_open(target, window, *timeout, self.gate.as_deref())
+                .map(DesktopReport::Opened),
+            DesktopAction::Open { app, timeout } => {
+                open(app, *timeout, self.gate.as_deref()).map(DesktopReport::Opened)
+            }
+            DesktopAction::SwitchTo(target) => {
+                switch_to(target, self.gate.as_deref()).map(DesktopReport::Switched)
+            }
             DesktopAction::Wait { condition, timeout } => {
                 wait(condition, *timeout).map(DesktopReport::Waited)
             }
@@ -537,19 +551,37 @@ fn search_directories() -> Vec<PathBuf> {
         .collect()
 }
 
-fn open(app: &AppSpec, timeout: Duration) -> Result<OpenReport, DesktopError> {
+fn open(
+    app: &AppSpec,
+    timeout: Duration,
+    gate: Option<&LaunchGate>,
+) -> Result<OpenReport, DesktopError> {
     if timeout > MAX_WAIT {
         return Err(DesktopError::TimeoutTooLong);
     }
     let program = app.resolve(registered_app, &search_directories(), Path::is_file)?;
     let before = windows()?;
-    let mut child = Command::new(&program)
+    if !gate_passes(gate) {
+        return Err(DesktopError::CalledOff);
+    }
+    let mut child = match Command::new(&program)
         .current_dir(program.parent().unwrap_or(Path::new(r"C:\")))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|error| DesktopError::LaunchFailed(error.to_string()))?;
+    {
+        Ok(child) => child,
+        Err(error) => {
+            if let Some(gate) = gate {
+                gate.failed();
+            }
+            return Err(DesktopError::LaunchFailed(error.to_string()));
+        }
+    };
+    if let Some(gate) = gate {
+        gate.started();
+    }
     let process_id = child.id();
     let name = program
         .file_name()
@@ -609,6 +641,7 @@ fn shell_open(
     target: &str,
     window: &ShellWindow,
     timeout: Duration,
+    gate: Option<&LaunchGate>,
 ) -> Result<OpenReport, DesktopError> {
     if timeout > MAX_WAIT {
         return Err(DesktopError::TimeoutTooLong);
@@ -625,8 +658,18 @@ fn shell_open(
     };
     {
         let _com = ShellCom::enter();
-        unsafe { ShellExecuteExW(&mut info) }
-            .map_err(|error| DesktopError::LaunchFailed(error.message()))?;
+        if !gate_passes(gate) {
+            return Err(DesktopError::CalledOff);
+        }
+        if let Err(error) = unsafe { ShellExecuteExW(&mut info) } {
+            if let Some(gate) = gate {
+                gate.failed();
+            }
+            return Err(DesktopError::LaunchFailed(error.message()));
+        }
+        if let Some(gate) = gate {
+            gate.started();
+        }
     }
     let process_id = match info.hProcess.is_invalid() {
         true => 0,
@@ -666,8 +709,14 @@ fn shell_open(
     })
 }
 
-fn switch_to(target: &WindowSelector) -> Result<SwitchReport, DesktopError> {
+fn switch_to(
+    target: &WindowSelector,
+    gate: Option<&LaunchGate>,
+) -> Result<SwitchReport, DesktopError> {
     let window = resolve(target)?;
+    if !gate_passes(gate) {
+        return Err(DesktopError::CalledOff);
+    }
     let hwnd = handle(window.window);
     let restored = unsafe { IsIconic(hwnd) }.as_bool();
     if restored {
@@ -688,6 +737,13 @@ fn switch_to(target: &WindowSelector) -> Result<SwitchReport, DesktopError> {
             foreground: foreground(),
         };
         if report.activated() || start.elapsed() >= SWITCH_SETTLE {
+            if let Some(gate) = gate {
+                if report.activated() {
+                    gate.started();
+                } else {
+                    gate.failed();
+                }
+            }
             return Ok(report);
         }
         thread::sleep(POLL);

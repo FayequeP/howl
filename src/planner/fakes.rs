@@ -159,8 +159,8 @@ impl Model for ScriptedModel {
         self.prompts.push(prompt.clone());
         self.served += 1;
         let Some(chunks) = self.replies.pop_front() else {
-            return Box::new(std::iter::once(Err(ModelError(
-                "no scripted reply left".into(),
+            return Box::new(std::iter::once(Err(ModelError::new(
+                "no scripted reply left",
             ))));
         };
         Box::new(ScriptedStream {

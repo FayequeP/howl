@@ -9,11 +9,127 @@ use std::{
     fmt,
     path::{Path, PathBuf},
     str::FromStr,
-    time::Duration,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
 };
 
 /// The longest wait or launch timeout an action may ask for.
 pub const MAX_WAIT: Duration = Duration::from_secs(60);
+
+/// Lets another thread call off a launch until its program starts. An executor given a
+/// gate passes it, through [`LaunchGate::start`], right before it starts the program and
+/// after every slower step (finding the program, listing windows), so a launch called
+/// off at any point before then starts nothing. Only a program that really started is
+/// reported as started: a failed spawn counts as nothing.
+#[derive(Debug, Default)]
+pub struct LaunchGate(AtomicU8);
+
+const GATE_OPEN: u8 = 0;
+const GATE_TRYING: u8 = 1;
+const GATE_STARTED: u8 = 2;
+const GATE_CALLED_OFF: u8 = 3;
+
+impl LaunchGate {
+    /// Passes the gate right before the program starts: false when the launch was called
+    /// off first, and then the program must not start.
+    pub fn start(&self) -> bool {
+        self.0
+            .compare_exchange(GATE_OPEN, GATE_TRYING, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// The program started. From now on the launch cannot be called off.
+    pub fn started(&self) {
+        let _ = self.0.compare_exchange(
+            GATE_TRYING,
+            GATE_STARTED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    /// The program could not start, so nothing ran.
+    pub fn failed(&self) {
+        let _ = self.0.compare_exchange(
+            GATE_TRYING,
+            GATE_CALLED_OFF,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    /// Whether the program had started.
+    pub fn started_yet(&self) -> bool {
+        self.0.load(Ordering::Acquire) == GATE_STARTED
+    }
+
+    /// Calls the launch off unless its program already started, and says what it
+    /// found. A launch between [`start`](Self::start) and its result cannot be called
+    /// off any more, but may still fail: that is [`CalledOff::InFlight`], never
+    /// [`CalledOff::NotStarted`].
+    pub fn call_off(&self) -> CalledOff {
+        loop {
+            match self.0.load(Ordering::Acquire) {
+                GATE_STARTED => return CalledOff::Started,
+                GATE_CALLED_OFF => return CalledOff::NotStarted,
+                GATE_TRYING => return CalledOff::InFlight,
+                GATE_OPEN => {
+                    if self
+                        .0
+                        .compare_exchange(
+                            GATE_OPEN,
+                            GATE_CALLED_OFF,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        return CalledOff::NotStarted;
+                    }
+                }
+                _ => unreachable!("every gate state is handled"),
+            }
+        }
+    }
+
+    /// Waits up to `timeout` for an in-flight launch to settle: `Some(true)` when it
+    /// started, `Some(false)` when it failed, `None` when it is still in flight.
+    pub fn wait_settled(&self, timeout: Duration) -> Option<bool> {
+        let start = Instant::now();
+        loop {
+            match self.0.load(Ordering::Acquire) {
+                GATE_STARTED => return Some(true),
+                GATE_CALLED_OFF => return Some(false),
+                _ => {}
+            }
+            if start.elapsed() >= timeout {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// What calling a launch off found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalledOff {
+    /// Nothing had started, and the gate now refuses to start.
+    NotStarted,
+    /// The launch or switch was between its gate check and its result: it cannot be
+    /// called off any more, but it may still fail.
+    InFlight,
+    /// The program had started, so it could not be called off.
+    Started,
+}
+
+/// Whether a launch behind `gate`, if any, may start its program now.
+pub fn gate_passes(gate: Option<&LaunchGate>) -> bool {
+    gate.is_none_or(LaunchGate::start)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Key {
@@ -1016,6 +1132,9 @@ pub enum DesktopError {
     /// or could not be shown not to be one. Nothing was sent.
     PasswordField(PasswordRefused),
     Unavailable,
+    /// The launch was called off through its [`LaunchGate`] before the program started,
+    /// so nothing ran.
+    CalledOff,
 }
 
 impl DesktopError {
@@ -1085,6 +1204,8 @@ pub struct FixtureDesktop {
     /// Program file names (`notepad.exe`) and the title of the window each opens.
     pub programs: Vec<(String, String)>,
     pub pressed: Vec<(WindowRef, Chord)>,
+    /// Checked right before a program "starts", as [`LaunchGate`] describes.
+    pub gate: Option<Arc<LaunchGate>>,
     next_handle: usize,
 }
 
@@ -1151,6 +1272,12 @@ impl DesktopExecutor for FixtureDesktop {
                     .find(|(program, title)| opens(program, title))
                     .cloned()
                     .ok_or(DesktopError::AppNotFound)?;
+                if !gate_passes(self.gate.as_deref()) {
+                    return Err(DesktopError::CalledOff);
+                }
+                if let Some(gate) = self.gate.as_deref() {
+                    gate.started();
+                }
                 self.next_handle += 4;
                 let process_id = self.next_handle as u32;
                 let window = WindowInfo {
@@ -1175,6 +1302,12 @@ impl DesktopExecutor for FixtureDesktop {
             }
             DesktopAction::SwitchTo(selector) => {
                 let window = select_window(&self.windows, selector)?;
+                if !gate_passes(self.gate.as_deref()) {
+                    return Err(DesktopError::CalledOff);
+                }
+                if let Some(gate) = self.gate.as_deref() {
+                    gate.started();
+                }
                 self.windows.retain(|other| other.window != window.window);
                 self.windows.insert(0, window.clone());
                 Ok(DesktopReport::Switched(SwitchReport {

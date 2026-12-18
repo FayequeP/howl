@@ -55,6 +55,7 @@ pub struct PhraseBiased<P, O> {
     dictation: fn(&str) -> bool,
     phrase_text: String,
     open_text: String,
+    open_partial: String,
 }
 
 impl<P: SpeechDecoder, O: SpeechDecoder> PhraseBiased<P, O> {
@@ -65,7 +66,16 @@ impl<P: SpeechDecoder, O: SpeechDecoder> PhraseBiased<P, O> {
             dictation,
             phrase_text: String::new(),
             open_text: String::new(),
+            open_partial: String::new(),
         }
+    }
+
+    /// The open-vocabulary reading of the words so far. Unlike the partial
+    /// transcript, which keeps to the phrases, it can name any app.
+    pub fn open_words(&self) -> String {
+        let mut words = self.open_text.clone();
+        append_text(&mut words, &self.open_partial);
+        words
     }
 }
 
@@ -73,6 +83,7 @@ impl<P: SpeechDecoder, O: SpeechDecoder> SpeechDecoder for PhraseBiased<P, O> {
     fn start(&mut self) -> Result<(), VoiceUnavailable> {
         self.phrase_text.clear();
         self.open_text.clear();
+        self.open_partial.clear();
         let result = self.phrases.start().and_then(|()| self.open.start());
         if result.is_err() {
             self.discard();
@@ -88,8 +99,12 @@ impl<P: SpeechDecoder, O: SpeechDecoder> SpeechDecoder for PhraseBiased<P, O> {
                 String::new()
             }
         };
-        if let DecodeUpdate::Segment(text) = self.open.accept(pcm)? {
-            append_text(&mut self.open_text, &text);
+        match self.open.accept(pcm)? {
+            DecodeUpdate::Partial(text) => self.open_partial = text,
+            DecodeUpdate::Segment(text) => {
+                append_text(&mut self.open_text, &text);
+                self.open_partial.clear();
+            }
         }
         let mut hypothesis = self.phrase_text.clone();
         append_text(&mut hypothesis, &partial);
@@ -98,6 +113,7 @@ impl<P: SpeechDecoder, O: SpeechDecoder> SpeechDecoder for PhraseBiased<P, O> {
 
     fn finish(&mut self) -> Result<String, VoiceUnavailable> {
         append_text(&mut self.phrase_text, &self.phrases.finish()?);
+        self.open_partial.clear();
         append_text(&mut self.open_text, &self.open.finish()?);
         let placed = self.phrase_text.split_whitespace().next().is_some()
             && !self
@@ -113,6 +129,7 @@ impl<P: SpeechDecoder, O: SpeechDecoder> SpeechDecoder for PhraseBiased<P, O> {
     }
 
     fn discard(&mut self) {
+        self.open_partial.clear();
         self.phrases.discard();
         self.open.discard();
     }
@@ -151,6 +168,12 @@ impl<C: PcmCapture, D: SpeechDecoder> PushToTalk<C, D> {
         self.active = None;
         self.capture.discard();
         self.decoder.discard();
+    }
+
+    /// The decoder below, for what only it can say, such as the open-vocabulary
+    /// words so far.
+    pub fn decoder(&self) -> &D {
+        &self.decoder
     }
 
     fn decode_chunk(&mut self) -> Result<bool, VoiceUnavailable> {

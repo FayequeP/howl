@@ -1,4 +1,5 @@
 mod mic;
+mod tts;
 mod vosk;
 
 use std::{
@@ -29,6 +30,7 @@ use super::{
     streaming::MAX_SECONDS,
 };
 pub use mic::{Microphone, probe_microphone, test_microphone_levels};
+pub use tts::Speech;
 pub use vosk::Vosk;
 
 const RELEASE_POLL_MS: u32 = 15;
@@ -62,11 +64,14 @@ impl DesktopVoice {
         })
     }
 
-    /// Capture while held, reporting when capture starts and when it stops.
+    /// Capture while held, reporting when capture starts and when it stops, and
+    /// passing the open-vocabulary words so far to `words_so_far` after each poll,
+    /// changed or not, so a caller can tell when they have settled.
     pub fn listen_while_held(
         &mut self,
         held: impl Fn() -> bool,
         started: impl FnOnce(),
+        mut words_so_far: impl FnMut(&str),
         released: impl FnOnce(),
     ) -> Result<Option<String>, Box<dyn Error>> {
         if !held() {
@@ -87,6 +92,7 @@ impl DesktopVoice {
                 for _ in 0..mic::DRAIN_LIMIT {
                     self.voice.poll_partial()?;
                 }
+                words_so_far(&self.voice.decoder().open_words());
             } else {
                 self.voice.cancel();
                 return Err(std::io::Error::last_os_error().into());

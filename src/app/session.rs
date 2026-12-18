@@ -953,7 +953,8 @@ impl AppSession {
             | StepOutcome::Skipped
             | StepOutcome::Unmatched
             | StepOutcome::Ambiguous
-            | StepOutcome::Shown => {
+            | StepOutcome::Shown
+            | StepOutcome::UnreadWindow => {
                 return StepReport::Blocked;
             }
         };

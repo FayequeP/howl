@@ -10,7 +10,7 @@ use howlpc::core::contract::{Proceed, Report};
 use std::{
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -80,6 +80,8 @@ pub struct TaskControls {
     pub dispatch: DispatchWindow,
     /// The Go or Skip for the step a request in preview shows.
     pub step: StepGate,
+    /// A Stop taken while a box that belongs to no running request was open.
+    asking_stop: Arc<AtomicBool>,
 }
 
 impl TaskControls {
@@ -91,7 +93,31 @@ impl TaskControls {
             active: AtomicU64::new(0),
             dispatch: DispatchWindow::default(),
             step: StepGate::default(),
+            asking_stop: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// A check for a box that belongs to no running request, such as the tray menu's
+    /// delete question: Esc twice while it is open counts as a Stop.
+    pub fn any_stop_check(&self) -> StopCheck {
+        StopCheck {
+            through: self.stopped_through.clone(),
+            id: 0,
+            asking: Some(self.asking_stop.clone()),
+        }
+    }
+
+    /// A Stop was taken while such a box was open, from the message loop that
+    /// dispatched it.
+    pub fn note_asking_stop(&self) {
+        self.asking_stop.store(true, Ordering::SeqCst);
+    }
+
+    /// The check for a box with no request of its own, just as it opens: a Stop
+    /// taken before it is forgotten, so only one while it is open counts.
+    pub fn fresh_any_stop_check(&self) -> StopCheck {
+        self.asking_stop.store(false, Ordering::SeqCst);
+        self.any_stop_check()
     }
 
     /// Stop the request the window thread last started, from wherever the stop arrives,
@@ -124,6 +150,7 @@ impl TaskControls {
         StopCheck {
             through: self.stopped_through.clone(),
             id,
+            asking: None,
         }
     }
 }
@@ -134,10 +161,15 @@ impl TaskControls {
 pub struct StopCheck {
     through: Arc<AtomicU64>,
     id: u64,
+    /// A box with no request of its own: any Stop taken while it is open counts.
+    asking: Option<Arc<AtomicBool>>,
 }
 
 impl StopCheck {
     pub fn stopped(&self) -> bool {
+        if let Some(asking) = &self.asking {
+            return asking.load(Ordering::SeqCst);
+        }
         self.through.load(Ordering::SeqCst) >= self.id
     }
 }

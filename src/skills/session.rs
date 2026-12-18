@@ -530,6 +530,7 @@ const STOPPED: &str = "you stopped the replay";
 const NOT_APPROVED: &str = "it was not approved";
 const NO_ADMIN: &str = "Howl never runs administrator actions";
 const CONTROL_CHANGED: &str = "the control changed before it could run";
+const UNREAD_WINDOW: &str = "the window could not be read yet";
 
 /// Whether the replay stopped because the person pressed the stop key.
 pub fn stopped_by_user(reason: &StopReason) -> bool {
@@ -1057,6 +1058,7 @@ impl ReplayHost for LoopHost<'_> {
             StepOutcome::Unmatched | StepOutcome::Ambiguous | StepOutcome::Shown => {
                 Err(CONTROL_CHANGED.into())
             }
+            StepOutcome::UnreadWindow => Err(UNREAD_WINDOW.into()),
         }
     }
 

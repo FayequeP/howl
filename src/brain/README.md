@@ -17,8 +17,10 @@ user's key (streamed chat completions), Anthropic with the user's key
   URL they were saved for. Requests send them only in the provider's header.
 - Every failure is a `ModelFailure` with `message()` text. A reply ends at its
   first failure with `Err(ModelError)`; provider error events and error
-  bodies are never yielded as text. `PlannerModel::last_failure` keeps the
-  typed reason because `planner::ModelError` carries only text.
+  bodies are never yielded as text. `planner::ModelError` carries that text
+  and, when the provider knows it, the typed `ModelFailure` kind, so the tray
+  can speak a fixed sentence for it without reading the text.
+  `PlannerModel::last_failure` keeps the typed reason too.
 - Unit tests in `models/tests.rs` drive each provider and each failure
   against a fake loopback HTTP server; `tests/brain_models.rs` covers the
   public API.
