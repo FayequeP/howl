@@ -539,13 +539,23 @@ pub fn pick(answer: &str, labels: &[String]) -> Option<usize> {
 /// `text` as the activity log may hold it: a mail draft's recipients and words, and a
 /// link's query and fragment, are hidden.
 pub fn for_log(text: &str) -> String {
+    match private_part(text) {
+        Some((at, hidden)) => format!("{}{hidden}", &text[..at]),
+        None => text.to_owned(),
+    }
+}
+
+/// Where the part of `text` that [`for_log`] hides starts, and what it writes instead: a
+/// mail draft's recipients and words after "mailto:", or a link's query and fragment
+/// after its "?" or "#".
+pub fn private_part(text: &str) -> Option<(usize, &'static str)> {
     let lower = text.to_ascii_lowercase();
     if let Some(at) = lower.find("mailto:") {
-        return format!("{}[draft hidden]", &text[..at + "mailto:".len()]);
+        return Some((at + "mailto:".len(), "[draft hidden]"));
     }
     match (lower.contains("://"), text.find(['?', '#'])) {
-        (true, Some(at)) => format!("{}[query hidden]", &text[..=at]),
-        _ => text.to_owned(),
+        (true, Some(at)) => Some((at + 1, "[query hidden]")),
+        _ => None,
     }
 }
 

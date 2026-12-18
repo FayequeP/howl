@@ -11,7 +11,7 @@ use super::{
     record::{Executed, JournalEntry, Outcome, record_task},
     replay::{
         CONTROLS_UNREADABLE, Confirmation, DesktopOperation, ReplayHost, ReplayOutcome, SKIPPED,
-        StopReason, replay_task,
+        StopReason, replay_task, typed_value,
     },
     task::{
         AppRef, Description, Place, Task, TaskStep, TitleMatch, WindowMatch, WindowView,
@@ -999,7 +999,7 @@ impl ReplayHost for LoopHost<'_> {
     }
 
     fn act(&mut self, action: &Action) -> Result<Verification, String> {
-        let approved = self.approved.take();
+        let asked = self.approved.take();
         self.check_stop()?;
         let snapshot = self
             .snapshot
@@ -1009,16 +1009,16 @@ impl ReplayHost for LoopHost<'_> {
             .scope
             .as_mut()
             .ok_or("the window's controls could not be read")?;
-        let impact = approved
-            .as_ref()
-            .map_or(Impact::Routine, |approved| approved.impact);
+        let impact = asked.as_ref().map_or(Impact::Routine, |asked| asked.impact);
         let proposal = Proposal {
             action: action.clone(),
             impact,
         };
         let mut operator = ReplayOperator {
             ui: &mut *self.ui,
-            approved,
+            step: self.step,
+            approved: asked.is_some(),
+            asked,
         };
         let report = InstructionLoop {
             scope: &mut **scope,
@@ -1175,34 +1175,43 @@ fn query(window: &WindowMatch<String>) -> WindowQuery {
 }
 
 /// Answers the instruction loop's question with the person's approval of this exact
-/// step when replay just asked about it with the same class, and asks again otherwise.
+/// step when replay just asked about it with the same class, and asks again otherwise,
+/// about the same step in the same words.
 struct ReplayOperator<'a> {
     ui: &'a mut dyn ReplayUi,
-    approved: Option<Confirmation>,
+    /// The zero-based step the action belongs to.
+    step: usize,
+    /// What replay asked about this step before it ran, if anything.
+    asked: Option<Confirmation>,
+    /// Whether the person's yes to `asked` still answers one question of its class.
+    approved: bool,
 }
 
 impl Operator for ReplayOperator<'_> {
     fn confirm(&mut self, planned: &Planned<'_>) -> bool {
-        match self.approved.take() {
-            Some(approved) if approved.impact == planned.impact => true,
-            approved => {
-                let (step, description, value) = approved.map_or_else(
-                    || {
-                        let description =
-                            Description::acting_on(planned.target.role, &planned.target.name);
-                        (0, description, None)
-                    },
-                    |approved| (approved.step, approved.description, approved.value),
-                );
-                !self.ui.stopped()
-                    && self.ui.ask(&Confirmation {
-                        step,
-                        description,
-                        impact: planned.impact,
-                        value,
-                    })
-            }
+        if std::mem::take(&mut self.approved)
+            && self
+                .asked
+                .as_ref()
+                .is_some_and(|asked| asked.impact == planned.impact)
+        {
+            return true;
         }
+        let (step, description, value) = match &self.asked {
+            Some(asked) => (asked.step, asked.description.clone(), asked.value.clone()),
+            None => (
+                self.step,
+                Description::acting_on(planned.target.role, &planned.target.name),
+                typed_value(planned.operation),
+            ),
+        };
+        !self.ui.stopped()
+            && self.ui.ask(&Confirmation {
+                step,
+                description,
+                impact: planned.impact,
+                value,
+            })
     }
 
     fn about_to_act(&mut self, planned: &Planned<'_>) -> Proceed {

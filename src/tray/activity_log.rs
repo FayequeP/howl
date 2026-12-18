@@ -412,8 +412,14 @@ fn instruction_after(clause: &str, operation: Option<&Operation>, typed: &Typed)
     if typed.names_a_window(clause) {
         return HIDDEN_INSTRUCTION.to_string();
     }
-    let clause = open::for_log(clause);
-    let clause = clause.trim();
+    hidden_for_log(clause.trim(), |clause| {
+        typed_hidden(clause, operation, typed)
+    })
+}
+
+/// `clause` with the value `operation` types, and the text in `typed`, hidden, as
+/// [`instruction_after`] hides them before a mail draft or a link's query.
+fn typed_hidden(clause: &str, operation: Option<&Operation>, typed: &Typed) -> String {
     let (parts, words) = typed.split(None);
     let earlier = || hide(clause, &parts, &words).unwrap_or_else(|| clause.to_string());
     match operation.and_then(typed_text).map(str::trim) {
@@ -449,7 +455,9 @@ pub fn control_text(
     if typed.names_a_window(name) {
         return window_label(None, typed);
     }
-    let label = typed.hide_with(&open::for_log(name), operation.and_then(typed_text));
+    let label = hidden_for_log(name, |name| {
+        typed.hide_with(name, operation.and_then(typed_text))
+    });
     match role {
         Role::Edit => "edit box".into(),
         Role::Document => "document".into(),
@@ -929,6 +937,20 @@ pub fn whole(text: &str) -> String {
     match clean.trim() {
         "" => "-".into(),
         clean => clean.to_owned(),
+    }
+}
+
+/// `text` as the log may hold it: `hide` hides typed text in `text` as written, then a
+/// mail draft or a link's query, found in `text` as written, is hidden in what is left,
+/// so neither hiding keeps the other from matching. A typed value that reaches into the
+/// draft or query hides it as a whole.
+pub fn hidden_for_log(text: &str, hide: impl FnOnce(&str) -> String) -> String {
+    let hidden = hide(text);
+    match open::private_part(text) {
+        Some((at, marker)) if hidden.ends_with(&text[at..]) => {
+            format!("{}{marker}", &hidden[..hidden.len() - (text.len() - at)])
+        }
+        _ => open::for_log(&hidden),
     }
 }
 
@@ -2214,6 +2236,33 @@ mod tests {
                 !lines.iter().any(|line| line.contains("PrivateRoster")),
                 "{lines:#?}"
             );
+        }
+
+        #[test]
+        fn a_replay_question_hides_a_typed_value_that_holds_a_mail_draft_whole() {
+            let text = "PrivateCode9841 mailto:demo@example.invalid?body=SyntheticDraftBody";
+            let mut saved = task("Save");
+            saved.steps[1] = TaskStep::Control {
+                anchor: Anchor {
+                    role: Role::Edit,
+                    name: "Text editor".into(),
+                },
+                operation: TaskOperation::Set(Template::literal(text)),
+                impact: Impact::Unknown,
+            };
+            saved.steps.truncate(2);
+            let lines = replay_logged("replay-typed-draft", &saved, Answer::Declined, None);
+            assert!(
+                lines.iter().any(|line| line.contains("declined by you")),
+                "{lines:#?}"
+            );
+            for value in [
+                "PrivateCode9841",
+                "demo@example.invalid",
+                "SyntheticDraftBody",
+            ] {
+                assert!(!lines.iter().any(|line| line.contains(value)), "{lines:#?}");
+            }
         }
 
         #[test]

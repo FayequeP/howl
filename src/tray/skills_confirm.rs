@@ -6,7 +6,7 @@
 use crate::{
     activity_log::{
         Answer, CHARACTER_KEY, Entry, HIDDEN_INSTRUCTION, STOPPED_ANSWER, Typed, control_text,
-        types_a_character,
+        hidden_for_log, types_a_character,
     },
     shell::brief,
 };
@@ -112,7 +112,7 @@ fn logged(parts: &[Part], typed: &Typed, value: Option<&str>) -> String {
     parts
         .iter()
         .map(|part| match part {
-            Part::Given(text) => typed.hide_with(&open::for_log(text), value),
+            Part::Given(text) => hidden_for_log(text, |text| typed.hide_with(text, value)),
             Part::Words(text) | Part::Keys(text) => text.clone(),
             Part::Control { role, name } => {
                 let label = control_text(name, *role, typing.as_ref(), typed, "");

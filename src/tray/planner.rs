@@ -8206,6 +8206,157 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_link_that_a_label_echoes_is_hidden_whole() {
+        const TEXT: &str = "https://example.invalid/SyntheticCustomer4417?ref=NotReal";
+        const LABEL: &str = "Reference https://example.invalid/SyntheticCustomer4417?ref=NotReal";
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Example form",
+            &[(Role::Edit, "Search box"), (Role::Button, LABEL)],
+            &rig.log,
+        );
+        let mut model = model(&[]);
+        tray_instruction(
+            &mut rig,
+            &format!("type {TEXT} into Search box, then click {LABEL}"),
+            &mut model,
+        );
+        assert!(model.prompts.is_empty(), "the grammar ran it");
+        assert_eq!(
+            rig.actions(),
+            [
+                format!("type {TEXT:?} into Search box"),
+                format!("click {LABEL}")
+            ]
+        );
+        let lines = rig.log_lines();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("action: click | result: done")),
+            "{lines:#?}"
+        );
+        assert_hidden(&lines, "SyntheticCustomer4417");
+    }
+
+    #[test]
+    fn a_typed_value_holding_a_mail_draft_that_a_label_echoes_is_hidden_whole() {
+        let lines = logged_run(
+            "Links",
+            &[
+                (Role::Edit, "Search"),
+                (
+                    Role::Button,
+                    "PrivateCode9841 mailto:demo@example.invalid?body=SyntheticDraftBody",
+                ),
+            ],
+            &[
+                r#"{"act":STEP,"step":STEP,"do":"type","control":1,"text":"PrivateCode9841 mailto:demo@example.invalid?body=SyntheticDraftBody"}"#,
+                r#"{"act":STEP,"step":STEP,"do":"click","control":2,"confirm":"Choose that result?"}"#,
+            ],
+            "type PrivateCode9841 mailto:demo@example.invalid?body=SyntheticDraftBody into Search then click the result",
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("action: click") && line.contains("result: done")),
+            "{lines:#?}"
+        );
+        assert_hidden(&lines, "PrivateCode9841");
+        assert_no_mailto_data(&lines);
+    }
+
+    #[test]
+    fn a_question_added_after_the_outline_of_a_replayed_write_names_its_step_and_value() {
+        use howlpc::actions::desktop::{DesktopAction, DesktopReport};
+        use howlpc::skills::{
+            contract::Anchor,
+            replay::Confirmation,
+            session::{ReplayDesktop, ReplayUi, replay},
+            task::{Task, TaskOperation, TaskStep, Template},
+        };
+
+        type Value = Rc<RefCell<Option<String>>>;
+        struct ReplayDesk(Log, Value);
+        impl ReplayDesktop for ReplayDesk {
+            fn windows(&mut self) -> Vec<WindowInfo> {
+                vec![notepad_window(1, "Example form")]
+            }
+            fn execute(&mut self, _: &DesktopAction) -> Result<DesktopReport, DesktopError> {
+                panic!("the form is already open")
+            }
+            fn attach(&mut self, _: &WindowInfo) -> Option<Box<dyn Scope>> {
+                let mut window = Window::new("Example form", FORM, &self.0);
+                window.live_value = Some(self.1.clone());
+                Some(Box::new(window))
+            }
+        }
+        struct FillsInOutline(Value, Vec<Confirmation>);
+        impl ReplayUi for FillsInOutline {
+            fn stopped(&self) -> bool {
+                false
+            }
+            fn progress(&mut self, _: &str) {}
+            fn outline(&mut self, _: &Planned<'_>) -> Proceed {
+                *self.0.borrow_mut() = Some("An existing value".into());
+                Proceed::Act
+            }
+            fn announce_action(&mut self, _: &str) -> Proceed {
+                Proceed::Act
+            }
+            fn show_step(&mut self, _: &str, _: Option<howlpc::uia::contract::Bounds>) -> bool {
+                true
+            }
+            fn ask(&mut self, request: &Confirmation) -> bool {
+                self.1.push(request.clone());
+                request.impact != ProductImpact::Delete
+            }
+        }
+        let task = Task {
+            name: "two steps".into(),
+            home: None,
+            steps: vec![
+                TaskStep::Check {
+                    role: Role::Edit,
+                    name: Template::literal("Name"),
+                },
+                TaskStep::Control {
+                    anchor: Anchor {
+                        role: Role::Edit,
+                        name: "Name".into(),
+                    },
+                    operation: TaskOperation::Set(Template::literal("Ada")),
+                    impact: ProductImpact::Unknown,
+                },
+            ],
+        };
+        let value = Rc::new(RefCell::new(Some(String::new())));
+        let replayed = Log::default();
+        let mut person = FillsInOutline(value.clone(), Vec::new());
+        replay(
+            &task,
+            &mut ReplayDesk(replayed.clone(), value),
+            &mut person,
+            &FixedPolicy,
+            Duration::from_millis(50),
+        );
+        let asked: Vec<_> = person
+            .1
+            .iter()
+            .map(|request| (request.step + 1, request.impact, request.value.as_deref()))
+            .collect();
+        assert_eq!(
+            asked,
+            [
+                (2, ProductImpact::Unknown, Some("Ada")),
+                (2, ProductImpact::Delete, Some("Ada")),
+            ]
+        );
+        assert_eq!(person.1[1].description, person.1[0].description);
+        assert!(replayed.borrow().is_empty(), "{:?}", replayed.borrow());
+    }
+
+    #[test]
     fn a_planner_click_answer_and_step_never_log_a_mailto_label() {
         let lines = logged_run(
             "Example contact app",
