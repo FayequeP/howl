@@ -12,7 +12,11 @@ use super::{
     safety::{self, ApprovalRequest, Impact},
 };
 use crate::commands;
-use std::{collections::HashMap, fmt, time::Duration};
+use std::{
+    collections::HashMap,
+    fmt,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
@@ -304,7 +308,9 @@ impl Task {
             self.cancel_guesses();
             let table = hands.observer.snapshot();
             let windows = hands.observer.windows();
-            let notes = self.context.block(|| hands.observer.program());
+            let notes = self
+                .context
+                .block(Instant::now(), || hands.observer.program());
             let vision = model.sees_images();
             let image = if vision { hands.observer.look() } else { None };
             self.looks += 1;

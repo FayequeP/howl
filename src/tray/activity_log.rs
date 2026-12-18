@@ -10,6 +10,7 @@ use howlpc::{
         contract::{ActionError, Operation},
         desktop::{Chord, Key, Modifiers},
         gesture::Gesture,
+        open,
     },
     commands::speech::is_dictation,
     core::contract::{Report, StepOutcome},
@@ -37,6 +38,8 @@ const ZIPLINE_HEADER: &str = "Zipline activity log. Text only: no screenshots, a
 pub const HIDDEN_TEXT: &str = "[typed text hidden]";
 /// The action of a key press that types a character, which could spell out text.
 pub const CHARACTER_KEY: &str = "press 1 character key (key not logged)";
+/// Shown in place of words that came from the user's notes or recent tasks.
+pub const NOTE_TEXT: &str = "[from your notes]";
 /// Shown in place of an instruction that may hold typed text Howl could not pick out.
 pub const HIDDEN_INSTRUCTION: &str = "[instruction hidden: it may contain typed text]";
 /// Shown in place of an instruction Howl did not understand. Any text in it, a
@@ -48,22 +51,12 @@ pub const GUIDE_QUESTION: &str = "[where-is question]";
 /// that resolved to a click or other action without typing is still hidden when it uses
 /// one, since the text in it cannot be told apart.
 const TYPING_WORDS: &[&str] = &[
-    "type",
-    "typed",
-    "types",
-    "typing",
-    "ty",
-    "enter",
-    "write",
-    "input",
-    "paste",
-    "fill",
-    "put",
-    "add",
-    "append",
-    "set",
-    "key",
-    "dictate",
+    "type", "typed", "types", "typing", "ty", "enter", "write", "input", "paste", "fill", "put",
+    "add", "append", "set", "key", "dictate",
+];
+/// Words that name a sign-in or a secret, whose text is hidden even where some typed
+/// value was picked out of the instruction.
+const SECRET_WORDS: &[&str] = &[
     "password",
     "passcode",
     "passphrase",
@@ -425,15 +418,31 @@ fn instruction_after(clause: &str, operation: Option<&Operation>, typed: &Typed)
 }
 
 /// An instruction as Howl may keep it in memory for the next task's model: every value
-/// typed so far, in `typed`, hidden as [`Typed::hide`] hides it. When none is found, one
-/// that asks to type or sign in is hidden whole, since its text cannot be picked out.
+/// typed so far, in `typed`, hidden as [`Typed::hide`] hides it, and a mail draft or a
+/// link's query as [`open::for_log`] hides them. It is hidden whole when it names a
+/// sign-in or a secret, whatever was picked out; when a short typed value is still in
+/// it inside a longer word, where it cannot be picked out; and when none was found in
+/// one that asks to type, since its text cannot be told apart.
 pub fn remembered_instruction(clause: &str, typed: &Typed) -> String {
     let clause = clause.trim();
+    if mentions_sign_in(clause) {
+        return HIDDEN_INSTRUCTION.to_string();
+    }
     let (parts, words) = typed.split(None);
-    match hide(clause, &parts, &words) {
-        Some(hidden) => hidden,
+    let hidden = hide(clause, &parts, &words);
+    let kept = hidden
+        .as_deref()
+        .unwrap_or(clause)
+        .replace(HIDDEN_TEXT, "\0");
+    let inside_a_word = words.iter().any(|word| {
+        kept.char_indices()
+            .any(|(at, _)| prefix_match(&kept[at..], word).is_some())
+    });
+    match hidden {
+        _ if inside_a_word => HIDDEN_INSTRUCTION.to_string(),
+        Some(hidden) => open::for_log(&hidden),
         None if is_dictation(clause) || mentions_typing(clause) => HIDDEN_INSTRUCTION.to_string(),
-        None => clause.to_string(),
+        None => open::for_log(clause),
     }
 }
 
@@ -666,12 +675,40 @@ fn mentions_typing(clause: &str) -> bool {
             .iter()
             .any(|typing| word.eq_ignore_ascii_case(typing))
     };
+    words.iter().any(typing) || mentions_sign_in(clause)
+}
+
+/// `text`, which a model wrote, with every word of `noted` (the user's notes and recent
+/// tasks) that `known` (the user's own words and the screen) does not also hold replaced
+/// by [`NOTE_TEXT`], as a whole word, as [`Typed::hide`] hides a short typed value.
+pub fn hide_noted(text: &str, noted: &[String], known: &str) -> String {
+    let known = known.to_lowercase();
+    let words: Vec<Vec<Glyph>> = noted
+        .iter()
+        .flat_map(|note| note.split(|c: char| !c.is_alphanumeric()))
+        .filter(|word| word.chars().count() >= 3 && !known.contains(&word.to_lowercase()))
+        .map(self::known)
+        .collect();
+    hide_as(text, &[], &words, NOTE_TEXT).unwrap_or_else(|| text.to_string())
+}
+
+/// Whether `clause` names a sign-in or a secret, such as a password or PIN.
+fn mentions_sign_in(clause: &str) -> bool {
+    let words: Vec<&str> = clause
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let secret = |word: &&str| {
+        SECRET_WORDS
+            .iter()
+            .any(|secret| word.eq_ignore_ascii_case(secret))
+    };
     let signs_in = |pair: &[&str]| {
         SIGN_IN
             .iter()
             .any(|(a, b)| pair[0].eq_ignore_ascii_case(a) && pair[1].eq_ignore_ascii_case(b))
     };
-    words.iter().any(typing) || words.windows(2).any(signs_in)
+    words.iter().any(secret) || words.windows(2).any(signs_in)
 }
 
 /// Marks that join the letters or digits on either side into one word or number, as
@@ -723,6 +760,16 @@ fn joined(edge: Option<&Glyph>, mut beside: impl Iterator<Item = char>, joiners:
 /// overlap, in one pass, so a replacement is never searched again; `None` when none
 /// occurs, so the caller can hide the whole instruction.
 fn hide(clause: &str, parts: &[Vec<Glyph>], words: &[Vec<Glyph>]) -> Option<String> {
+    hide_as(clause, parts, words, HIDDEN_TEXT)
+}
+
+/// [`hide`], with `marker` in place of each value.
+fn hide_as(
+    clause: &str,
+    parts: &[Vec<Glyph>],
+    words: &[Vec<Glyph>],
+    marker: &str,
+) -> Option<String> {
     let mut hidden = String::with_capacity(clause.len());
     let mut found = false;
     let mut at = 0;
@@ -738,7 +785,7 @@ fn hide(clause: &str, parts: &[Vec<Glyph>], words: &[Vec<Glyph>]) -> Option<Stri
             .filter(|length| *length > 0)
             .max();
         if let Some(length) = longest {
-            hidden.push_str(HIDDEN_TEXT);
+            hidden.push_str(marker);
             at += length;
             found = true;
             continue;
@@ -2571,6 +2618,74 @@ mod tests {
             timestamp(UNIX_EPOCH + Duration::from_secs(951_782_400)),
             "2000-02-29T00:00:00Z"
         );
+    }
+
+    #[test]
+    fn words_from_the_notes_are_hidden_unless_the_user_or_the_screen_says_them() {
+        let noted = [
+            r"My project folder is C:\Projects\SyntheticOrchid".to_owned(),
+            "\"export report\" (done)".to_owned(),
+        ];
+        assert_eq!(
+            hide_noted(
+                r"C:\Projects\SyntheticOrchid",
+                &noted,
+                "open my project folder"
+            ),
+            format!(r"C:\{NOTE_TEXT}\{NOTE_TEXT}")
+        );
+        assert_eq!(
+            hide_noted("Export button", &noted, "Export\nReport"),
+            "Export button"
+        );
+        assert_eq!(hide_noted("Reports", &noted, ""), "Reports");
+    }
+
+    #[test]
+    fn a_remembered_sign_in_is_hidden_whole_even_when_the_user_name_was_typed() {
+        let mut typed = Typed::default();
+        typed.note(Some(&Operation::SetValue("bob".into())));
+        for clause in [
+            "sign in as bob with password hunter2",
+            "log in as bob, PIN 4821",
+        ] {
+            let kept = remembered_instruction(clause, &typed);
+            assert_eq!(kept, HIDDEN_INSTRUCTION);
+            assert!(!kept.contains("hunter2") && !kept.contains("4821"));
+        }
+    }
+
+    #[test]
+    fn a_remembered_instruction_holding_a_short_typed_value_inside_a_word_is_hidden_whole() {
+        let mut typed = Typed::default();
+        typed.note(Some(&Operation::SetValue("42".into())));
+        typed.note(Some(&Operation::SetValue("86".into())));
+        let kept = remembered_instruction(
+            "Split reference 4286 equally between Area and Number",
+            &typed,
+        );
+        assert_eq!(kept, HIDDEN_INSTRUCTION);
+        assert_eq!(
+            remembered_instruction("Set the quantity to 42", &typed),
+            format!("Set the quantity to {HIDDEN_TEXT}")
+        );
+    }
+
+    #[test]
+    fn a_remembered_instruction_keeps_no_mail_draft_or_link_query() {
+        let kept = remembered_instruction(
+            "Prepare a draft using mailto:qa@example.test?body=SampleDraft and review it",
+            &Typed::default(),
+        );
+        assert!(
+            !kept.contains("qa@") && !kept.contains("SampleDraft"),
+            "{kept}"
+        );
+        let kept = remembered_instruction(
+            "open https://example.test/reset?token=SampleToken",
+            &Typed::default(),
+        );
+        assert!(!kept.contains("SampleToken"), "{kept}");
     }
 
     #[test]

@@ -594,6 +594,8 @@ pub struct ReplayReply {
 /// The part of a saved task the planner is asked to finish.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rest {
+    /// The saved task's name.
+    pub name: String,
     /// The task's steps and how many are done, in Howl's words.
     pub instruction: String,
     /// The class every action of the planner asks at least as: the recorded class of the
@@ -727,6 +729,7 @@ fn rest_for_planner(task: &Task, outcome: &ReplayOutcome) -> Result<Option<Rest>
     let fits = |text: &String| text.chars().count() <= INSTRUCTION_CHARS;
     match [whole, left].into_iter().find(fits) {
         Some(instruction) => Ok(Some(Rest {
+            name: task.name.clone(),
             instruction,
             floor,
             windows: task
