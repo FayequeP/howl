@@ -6,7 +6,7 @@ use crate::{
     instance::Instance,
     listen::{HandsFree, Heard},
     live::{self, TargetWindow},
-    models_window,
+    models_window, notes_window,
     open_mic::{self, OpenMic, ReplyMute},
     planner,
     push_to_talk::{DoubleTap, Event, Status},
@@ -154,6 +154,7 @@ const ACTIVITY_LOG: usize = 112;
 const CLEAR_LOG: usize = 113;
 const PREVIEW_FIRST: usize = 114;
 const DRIVE_MODE: usize = 115;
+const NOTES: usize = 116;
 const SPEAK_REPLIES: usize = 120;
 const OPEN_MIC: usize = 135;
 const WIZ_PRIMARY: usize = 201;
@@ -1978,7 +1979,7 @@ impl App {
     }
 
     unsafe fn keyboard(&mut self, msg: &MSG) -> bool {
-        if models_window::dialog_message(msg) {
+        if models_window::dialog_message(msg) || notes_window::dialog_message(msg) {
             return true;
         }
         unsafe {
@@ -2054,6 +2055,7 @@ impl App {
                 AppendMenuW(menu, MF_STRING, TALK, w!("Push to talk"))?;
                 AppendMenuW(menu, MF_STRING, SETUP, w!("Setup guide && voice..."))?;
                 AppendMenuW(menu, MF_STRING, SETTINGS, w!("Models..."))?;
+                AppendMenuW(menu, MF_STRING, NOTES, w!("Notes..."))?;
                 let preview_state = if self.preview_first {
                     MF_STRING | MF_CHECKED
                 } else {
@@ -2144,6 +2146,7 @@ impl App {
                 CLEAR_LOG => self.clear_activity_log(),
                 OPEN => self.open_command(),
                 SETTINGS => self.open_settings(),
+                NOTES => notes_window::open(self.user_window().map(|target| target.hwnd)),
                 SETUP => self.open_wizard(decode_setup_step(param)),
                 WIZ_PRIMARY => self.wizard_primary_action(),
                 WIZ_SECONDARY => self.wizard_secondary_action(),

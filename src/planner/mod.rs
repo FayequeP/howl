@@ -14,6 +14,7 @@ pub mod boundary;
 pub mod early;
 pub mod fakes;
 pub mod grammar;
+pub mod notes;
 pub mod prompt;
 pub mod queue;
 pub mod reply;
