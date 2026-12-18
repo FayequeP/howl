@@ -986,6 +986,9 @@ fn run_step(
     timeout: Duration,
 ) -> Report {
     let drive = presenter.drive();
+    if let Some(caption) = scope.title() {
+        typed.see_window(&caption);
+    }
     let report = InstructionLoop {
         scope: &mut *scope,
         safety: &FixedPolicy,
@@ -1415,7 +1418,8 @@ mod tests {
     }
 
     #[test]
-    fn text_is_typed_in_front_only_when_the_user_turned_on_drive_and_still_asks_first() {
+    fn a_first_pass_command_types_in_front_only_when_the_user_turned_on_drive_and_still_asks_first()
+    {
         struct Routes(FixtureExecutor, Rc<RefCell<Vec<Route>>>);
         impl ActionExecutor for Routes {
             fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError> {
@@ -1447,7 +1451,7 @@ mod tests {
                 FixtureExecutor::new(snapshot, events.event_sink()),
                 Rc::clone(&routes),
             );
-            let result = execute_command_in_window(
+            let result = crate::planner::run_in_grammar(
                 &mut SplitScope {
                     reader: &mut reader,
                     events: &mut events,
@@ -1457,9 +1461,8 @@ mod tests {
                 command,
                 false,
                 None,
-                None,
-                None,
                 Duration::from_millis(200),
+                &mut || panic!("a first-pass match"),
             );
             (result.outcome, routes.take())
         };

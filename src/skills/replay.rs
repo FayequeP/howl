@@ -482,7 +482,7 @@ fn types_text(operation: &Operation) -> bool {
     )
 }
 
-fn typed_value(operation: &Operation) -> Option<String> {
+pub(crate) fn typed_value(operation: &Operation) -> Option<String> {
     match operation {
         Operation::SetValue(value) | Operation::Append(value) | Operation::AppendSpoken(value) => {
             Some(value.clone())

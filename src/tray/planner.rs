@@ -158,7 +158,11 @@ pub trait Desk {
     /// Carry out what opening `app` came to. On success the scope is the window it
     /// opened, or the window it ended in, which is returned when there is one; `true`
     /// when that window was seen.
-    fn open(&mut self, app: &str, opening: &Opening) -> Result<(bool, Option<WindowView>), String>;
+    fn open(
+        &mut self,
+        app: &str,
+        opening: &Opening,
+    ) -> Result<(bool, Option<WindowView>), Unopened>;
     /// Bring the open window `window` names (see [`howlpc::actions::open::running`]) to
     /// the front, launching nothing. On success the scope is that window. Returns `true`
     /// once it is in front, and its program's image name for the activity log.
@@ -224,6 +228,23 @@ pub trait Desk {
         _stop: &dyn Fn() -> bool,
     ) -> Result<Option<PointEffect>, String> {
         Err("Howl cannot point in this window".into())
+    }
+}
+
+/// Why opening an app, folder, file, link or mail draft did not end in a window to act in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unopened {
+    /// Nothing was started.
+    Refused(String),
+    /// It was started, but its window was not found or could not be read.
+    NoWindow(String),
+}
+
+impl Unopened {
+    pub fn message(self) -> String {
+        match self {
+            Unopened::Refused(message) | Unopened::NoWindow(message) => message,
+        }
     }
 }
 
@@ -441,7 +462,7 @@ fn product_impact(impact: Impact) -> ProductImpact {
         Impact::Permissions => ProductImpact::Permissions,
         Impact::Move => ProductImpact::Move,
         Impact::Unknown => ProductImpact::Unknown,
-        Impact::Unrequested => ProductImpact::Routine,
+        Impact::Unrequested => ProductImpact::Unknown,
     }
 }
 
@@ -520,26 +541,58 @@ fn loop_operation(op: &Op) -> Option<Operation> {
     }
 }
 
-/// `element` named for the activity log as [`activity_log::control_text`] names it,
-/// judged against `words`, the user's own instructions: Howl's description always
-/// quotes the name, so it cannot show whether the user said it. Text in `typed`, which
-/// the task typed before, is left out of it.
-fn log_target(element: &Element, op: &Op, words: &str, typed: &Typed) -> String {
+/// `element` named for the activity log as [`log_control`] names it, judged against
+/// `words`, the user's own instructions: Howl's description always quotes the name, so
+/// it cannot show whether the user said it. Text in `typed`, which the task typed
+/// before, is left out of it.
+fn log_target(element: &Element, op: &Op, words: &str, typed: &Typed, seen: &[String]) -> String {
     let operation = loop_operation(op);
-    log_label(activity_log::control_text(
+    log_label(log_control(
         &element.name,
         element.role,
         operation.as_ref(),
         typed,
         words,
+        seen,
     ))
 }
 
-/// A control's name as [`activity_log::control_text`] wrote it, quoted as
-/// [`safety::describe`] quotes a name unless it is a kind such as "edit box".
+/// A control's name as [`activity_log::control_text`] writes it, or as "a window" when
+/// the name, as it is or as written, repeats or holds a window title in `seen`, as
+/// [`activity_log::names_a_window`] judges it.
+fn log_control(
+    name: &str,
+    role: Role,
+    operation: Option<&Operation>,
+    typed: &Typed,
+    words: &str,
+    seen: &[String],
+) -> String {
+    if activity_log::names_a_window(seen, name) {
+        return activity_log::window_label(None, typed);
+    }
+    unless_a_window(
+        activity_log::control_text(name, role, operation, typed, words),
+        typed,
+        seen,
+    )
+}
+
+/// `label` as the activity log may hold it: "a window" when it repeats or holds a window
+/// title in `seen`.
+fn unless_a_window(label: String, typed: &Typed, seen: &[String]) -> String {
+    if activity_log::names_a_window(seen, &label) {
+        activity_log::window_label(None, typed)
+    } else {
+        label
+    }
+}
+
+/// A control's name as [`log_control`] wrote it, quoted as [`safety::describe`] quotes a
+/// name unless it is a kind such as "edit box" or "a window".
 fn log_label(label: String) -> String {
     match label.as_str() {
-        "edit box" | "document" | "control" => label,
+        "edit box" | "document" | "control" | "a window" => label,
         _ => safety::quote(&label, 60),
     }
 }
@@ -644,23 +697,22 @@ impl State<'_, '_> {
             .any(|caption| open::quotes_caption(app, caption))
     }
 
-    /// Whether `text`, as the activity log would write it, repeats or holds a window
-    /// title the task listed or read, as a point's label or the element under a point
-    /// can. Case and runs of spaces are ignored.
+    /// Whether `text` repeats or holds a window title the task listed or read, as
+    /// [`activity_log::names_a_window`] judges it.
     fn names_a_window(&self, text: &str) -> bool {
-        let logged = |text: &str| {
-            activity_log::whole(text)
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .to_lowercase()
-        };
-        let text = logged(text);
-        self.quotes_a_window(&text)
-            || self.seen_windows.iter().any(|caption| {
-                let caption = logged(caption);
-                caption != "-" && text.contains(&caption)
-            })
+        activity_log::names_a_window(&self.seen_windows, text)
+    }
+
+    /// A control's name as [`log_control`] names it in this task.
+    fn log_control(&self, name: &str, role: Role, operation: Option<&Operation>) -> String {
+        log_control(
+            name,
+            role,
+            operation,
+            &self.typed,
+            &self.words,
+            &self.seen_windows,
+        )
     }
 
     fn saw_windows<'a>(&mut self, titles: impl IntoIterator<Item = &'a String>) {
@@ -703,7 +755,7 @@ impl State<'_, '_> {
         let target = |id| {
             self.element_of(id).map_or_else(
                 || "control".to_owned(),
-                |element| log_target(element, op, &self.words, &self.typed),
+                |element| log_target(element, op, &self.words, &self.typed, &self.seen_windows),
             )
         };
         let instruction = match &self.last {
@@ -723,10 +775,10 @@ impl State<'_, '_> {
                     op.control().map_or_else(|| "control".to_owned(), target)
                 }
                 Slot::Window(_) => activity_log::window_label(None, &typed),
-                Slot::Label(text) if self.names_a_window(text) => {
+                Slot::Option(text) | Slot::Label(text) if self.names_a_window(text) => {
                     activity_log::window_label(None, &typed)
                 }
-                Slot::App(text) => safety::quote(&typed.hide(&open::for_log(text)), 60),
+                Slot::App(text) => safety::quote(&typed.hide(text), 60),
                 Slot::Option(text) | Slot::Label(text) => safety::quote(&typed.hide(text), 60),
             }),
         };
@@ -736,7 +788,7 @@ impl State<'_, '_> {
                 activity_log::CHARACTER_KEY.to_owned()
             }
             (Op::Press { keys, .. }, None) => format!("press {keys}"),
-            (Op::Open { app }, None) => format!("open {}", typed.hide(&open::for_log(app))),
+            (Op::Open { app }, None) => format!("open {}", typed.hide(app)),
             (Op::Point { at, .. }, None) => format!("{} at {},{}", op.verb(), at.x, at.y),
             (_, None) => op.verb().to_owned(),
         };
@@ -749,22 +801,30 @@ impl State<'_, '_> {
     /// control, or for a drag both, as "Report.txt onto Archive".
     fn control_name(&self, op: &Op) -> Option<String> {
         let operation = loop_operation(op);
-        let names = op
+        let controls = op
             .controls()
             .into_iter()
             .map(|control| {
-                self.element_of(control).map(|element| {
-                    activity_log::control_text(
-                        &element.name,
-                        element.role,
-                        operation.as_ref(),
-                        &self.typed,
-                        &self.words,
-                    )
-                })
+                self.element_of(control)
+                    .map(|element| (element.name.as_str(), element.role))
             })
             .collect::<Option<Vec<_>>>()?;
-        Some(names.join(" onto "))
+        Some(self.log_controls(&controls, operation.as_ref()))
+    }
+
+    /// `controls`, by name and role, named for the activity log as [`log_control`] names
+    /// each and joined as "Report.txt onto Archive", or as "a window" when they repeat or
+    /// hold a window title the task saw, as they are or joined as written.
+    fn log_controls(&self, controls: &[(&str, Role)], operation: Option<&Operation>) -> String {
+        let names: Vec<&str> = controls.iter().map(|(name, _)| *name).collect();
+        if self.names_a_window(&names.join(" onto ")) {
+            return activity_log::window_label(None, &self.typed);
+        }
+        let labels: Vec<String> = controls
+            .iter()
+            .map(|(name, role)| self.log_control(name, *role, operation))
+            .collect();
+        unless_a_window(labels.join(" onto "), &self.typed, &self.seen_windows)
     }
 
     /// Write the user's answer about `op` to the activity log.
@@ -1095,17 +1155,7 @@ impl State<'_, '_> {
         let hits: Vec<Control> = read.iter().flatten().cloned().collect();
         if let Some(name) = safety::point_blocked(what, &hits) {
             let name = name.to_owned();
-            let logged = if self.names_a_window(&name) {
-                activity_log::window_label(None, &self.typed)
-            } else {
-                log_label(activity_log::control_text(
-                    &name,
-                    Role::Other,
-                    None,
-                    &self.typed,
-                    &self.words,
-                ))
-            };
+            let logged = log_label(self.log_control(&name, Role::Other, None));
             self.halt = Some(Halt::Blocked { name, logged });
             return Execution::Failed("Howl never runs administrator actions".into());
         }
@@ -1133,26 +1183,14 @@ impl State<'_, '_> {
         }
         let approved = approved_any;
         let (instruction, _, words) = self.log_words(&action.op);
-        let control = spots
+        let found: Vec<(&str, Role)> = spots
             .iter()
             .filter_map(|spot| spot.found.as_ref())
             .filter(|found| !found.name.trim().is_empty())
-            .map(|found| {
-                if self.names_a_window(&found.name) {
-                    activity_log::window_label(None, &self.typed)
-                } else {
-                    activity_log::control_text(
-                        &found.name,
-                        found.role,
-                        None,
-                        &self.typed,
-                        &self.words,
-                    )
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" onto ");
-        let control = if control.is_empty() {
+            .map(|found| (found.name.as_str(), found.role))
+            .collect();
+        let control = self.log_controls(&found, None);
+        let control = if found.is_empty() {
             "-".to_owned()
         } else {
             control
@@ -1359,7 +1397,11 @@ impl State<'_, '_> {
                         self.launched = window;
                         (Execution::Performed, Some(seen(opened)))
                     }
-                    Err(problem) => failed(problem),
+                    Err(Unopened::Refused(problem)) => failed(problem),
+                    Err(Unopened::NoWindow(problem)) => (
+                        Execution::Unfinished(problem),
+                        Some(StepOutcome::ActionFailed(ActionError::Unavailable)),
+                    ),
                 }
             }
             Op::Switch { window } => {
@@ -1417,9 +1459,11 @@ impl State<'_, '_> {
                             Some(StepOutcome::Blocked),
                         )
                     }
-                    Err(PressRefused::Other(problem) | PressRefused::Interrupted(problem)) => {
-                        failed(problem)
-                    }
+                    Err(PressRefused::Other(problem)) => failed(problem),
+                    Err(PressRefused::Interrupted(problem)) => (
+                        Execution::Unfinished(problem),
+                        Some(StepOutcome::ActionFailed(ActionError::Unavailable)),
+                    ),
                 }
             }
             _ => (Execution::Failed("not a window action".into()), None),
@@ -1487,16 +1531,12 @@ impl State<'_, '_> {
             people,
             progress,
             timeout,
-            words,
-            typed,
             drive,
             ..
         } = self;
         let mut operator = TaskOperator {
             people,
             progress,
-            words,
-            typed,
             approved,
             description,
             log_description,
@@ -1530,7 +1570,15 @@ impl State<'_, '_> {
                 &report,
                 &log_control,
             );
-            operator.people.presenter.reported(desk.scope(), &report);
+            // A write asked about as text the user did not give is saved at least as
+            // unknown, so its replay asks again; the live step keeps its own class.
+            let mut saved = report.clone();
+            if approved == Some(Impact::Unrequested) {
+                saved.impact = saved
+                    .impact
+                    .map(|impact| stricter(impact, product_impact(Impact::Unrequested)));
+            }
+            operator.people.presenter.reported(desk.scope(), &saved);
         }
         if let Some(halt) = operator.halt {
             self.halt = Some(halt);
@@ -1567,12 +1615,10 @@ impl State<'_, '_> {
                 let logged = report.target.as_ref().map_or_else(
                     || "-".to_owned(),
                     |target| {
-                        log_label(activity_log::control_text(
+                        log_label(self.log_control(
                             &target.name,
                             target.role,
                             report.operation.as_ref(),
-                            &self.typed,
-                            &self.words,
                         ))
                     },
                 );
@@ -1581,6 +1627,10 @@ impl State<'_, '_> {
             }
             StepOutcome::Stopped => Execution::Failed(STOPPED_BY_USER.into()),
             StepOutcome::Skipped => Execution::Failed(SKIPPED_BY_USER.into()),
+            StepOutcome::ActionFailed(ActionError::Interrupted) => Execution::Unfinished(format!(
+                "the action on \"{name}\" failed ({:?})",
+                ActionError::Interrupted
+            )),
             StepOutcome::ActionFailed(error) => {
                 Execution::Failed(format!("the action on \"{name}\" failed ({error:?})"))
             }
@@ -1597,10 +1647,6 @@ impl State<'_, '_> {
 struct TaskOperator<'a, 'p> {
     people: &'a mut People<'p>,
     progress: &'a str,
-    /// The user's own instructions, as [`State`] keeps them.
-    words: &'a str,
-    /// The text the task typed before this step, as [`State`] keeps it.
-    typed: &'a Typed,
     approved: Option<Impact>,
     description: String,
     /// `description` as the activity log writes it: without the text it types or the
@@ -1631,22 +1677,13 @@ impl Operator for TaskOperator<'_, '_> {
         if let Some(answer) = answer.filter(|answer| *answer != Answer::Stopped) {
             // A question about one control of a gesture is about the whole gesture, such
             // as the drag of both its controls, never a click on that control.
-            let (control, action) = match planned.words {
-                Some(words) => (self.log_control.clone(), words.action.to_owned()),
-                None => (
-                    activity_log::control_text(
-                        &planned.target.name,
-                        planned.target.role,
-                        Some(planned.operation),
-                        self.typed,
-                        self.words,
-                    ),
-                    activity_log::action_text(planned.operation),
-                ),
-            };
+            let action = planned.words.map_or_else(
+                || activity_log::action_text(planned.operation),
+                |words| words.action.to_owned(),
+            );
             (self.people.log)(Entry::answered(
                 self.log_description.clone(),
-                control,
+                self.log_control.clone(),
                 action,
                 answer,
                 CONFIRM_TIMEOUT.as_secs(),
@@ -1701,6 +1738,12 @@ impl Observer for Bridge<'_, '_, '_> {
 
     fn look(&mut self) -> Option<Image> {
         self.0.borrow_mut().look()
+    }
+
+    fn shown(&mut self) -> Option<(Option<u64>, Area)> {
+        let state = self.0.borrow();
+        let shot = state.seeing.taken.as_ref()?;
+        Some((shot.window, shot.view.shows))
     }
 
     fn windows(&mut self) -> Vec<String> {
@@ -2385,6 +2428,10 @@ impl Presenter for HoldMisses<'_> {
         self.inner.about_to_act(preview)
     }
 
+    fn drive(&self) -> bool {
+        self.inner.drive()
+    }
+
     fn step_done(&mut self, clause: &str, report: &Report, typed: &Typed) {
         if report.outcome == StepOutcome::Unmatched {
             self.held
@@ -2482,6 +2529,7 @@ pub fn run(
     planned.pointed = state.pointed;
     planned.seen_windows = state.seen_windows;
     let typed = &planned.typed;
+    let seen = &planned.seen_windows;
     let target_of = |op: &Op| {
         let read = last.as_ref()?;
         let reference = read.refs.get(&op.control()?)?;
@@ -2489,7 +2537,7 @@ pub fn run(
             .elements
             .iter()
             .find(|element| element.reference == *reference)
-            .map(|element| log_target(element, op, &words, typed))
+            .map(|element| log_target(element, op, &words, typed, seen))
     };
     let mut ended = ended(&planned.task, outcome, state.halt, stopped, &target_of);
     if !ended.result.executed_any {
@@ -2616,17 +2664,34 @@ fn ended(
         .any(|act| matches!(act.state, ActState::Verified(_) | ActState::Unverified));
     // A point action sent with no change seen, or held and never sent, stays unconfirmed,
     // even if its step was cancelled afterwards, unless a later action of its step had a
-    // confirmed effect.
-    let unconfirmed: Vec<String> = queue
-        .unconfirmed_points()
-        .map(|act| {
-            let (verb, step) = (act.action.op.verb(), act.action.step);
-            match act.state {
-                ActState::Failed(_) => format!("Howl did not send the {verb} in step {step}"),
-                _ => format!("Howl saw no change after the {verb} in step {step}"),
+    // confirmed effect. So does the last action sent, of any kind, when it showed no change
+    // or failed once sent, and a point action no screenshot shown to the model showed since.
+    let mut named = Vec::new();
+    let mut unconfirmed = Vec::new();
+    for act in queue.unconfirmed_points().chain(queue.unproven_last()) {
+        if named.contains(&act.action.id) {
+            continue;
+        }
+        named.push(act.action.id);
+        let (verb, step) = (act.action.op.verb(), act.action.step);
+        unconfirmed.push(match (&act.state, &act.action.op) {
+            (ActState::Failed(_), Op::Point { .. }) => {
+                format!("Howl did not send the {verb} in step {step}")
             }
-        })
-        .collect();
+            (ActState::Failed(_), _) => format!("the {verb} in step {step} did not finish"),
+            _ => format!("Howl saw no change after the {verb} in step {step}"),
+        });
+    }
+    if let Some(act) = task
+        .unseen_point()
+        .filter(|act| !named.contains(&act.action.id))
+    {
+        unconfirmed.push(format!(
+            "the model saw no screenshot after the {} in step {}",
+            act.action.op.verb(),
+            act.action.step
+        ));
+    }
     let progress = match done {
         1 => "1 step done.".to_owned(),
         done => format!("{done} steps done."),
@@ -3152,6 +3217,9 @@ mod tests {
         cold: Vec<TreeQuality>,
         /// Text a control already holds, by identity; every other control is empty.
         texts: Vec<(i32, String)>,
+        /// What every control holds now, read at each look, and unreadable when `None`;
+        /// unset, `texts` decides.
+        live_value: Option<Rc<RefCell<Option<String>>>>,
         /// Whether the focused control is a password field; unreadable when unset.
         focus: Option<Rc<Cell<bool>>>,
         /// Typing delivers its text, then fails, as a partly accepted SendInput does.
@@ -3163,6 +3231,10 @@ mod tests {
         drag_fails: Option<GestureError>,
         /// The route each action ran on.
         routes: Vec<Route>,
+        /// Its window handle, when the test tells windows apart by it.
+        handle: Option<u64>,
+        /// Its own pixels, captured instead of the desk's canvas.
+        pixels: Option<Frame>,
     }
 
     impl Window {
@@ -3185,11 +3257,14 @@ mod tests {
                 menu: None,
                 cold: Vec::new(),
                 texts: Vec::new(),
+                live_value: None,
                 focus: None,
                 typing_fails_after_delivery: false,
                 refuses: None,
                 drag_fails: None,
                 routes: Vec::new(),
+                handle: None,
+                pixels: None,
             }
         }
 
@@ -3245,6 +3320,9 @@ mod tests {
 
         fn value(&mut self, element: ElementRef) -> Option<String> {
             let (id, ..) = self.at(element)?;
+            if let Some(value) = &self.live_value {
+                return value.borrow().clone();
+            }
             Some(
                 self.texts
                     .iter()
@@ -3270,6 +3348,10 @@ mod tests {
     }
 
     impl Scope for Window {
+        fn window_id(&mut self) -> Option<u64> {
+            self.handle
+        }
+
         fn execute(&mut self, action: &UiAction, route: Route) -> Result<Receipt, ActionError> {
             self.routes.push(route);
             let (_, _, name) = self
@@ -3427,6 +3509,8 @@ mod tests {
         /// When set, the open windows: opens resolve and the list names them as
         /// [`open::running`] and [`open::selectors`] do.
         selector_windows: Vec<WindowInfo>,
+        /// Opening this app starts it, but no window of it is found.
+        starts_without_window: Option<&'static str>,
     }
 
     /// A custom-drawn window: its pixels, what UI Automation finds at any point of it,
@@ -3534,13 +3618,18 @@ mod tests {
             &mut self,
             app: &str,
             _opening: &Opening,
-        ) -> Result<(bool, Option<WindowView>), String> {
+        ) -> Result<(bool, Option<WindowView>), Unopened> {
             self.log.borrow_mut().push(format!("open {app}"));
+            if self.starts_without_window == Some(app) {
+                return Err(Unopened::NoWindow(format!(
+                    "{app} started, but its window was not found"
+                )));
+            }
             let index = self
                 .windows
                 .iter()
                 .position(|window| window.title.contains(app))
-                .ok_or_else(|| format!("{app} is not installed"))?;
+                .ok_or_else(|| Unopened::Refused(format!("{app} is not installed")))?;
             self.current = index;
             self.nothing_in_front = false;
             Ok((
@@ -3640,6 +3729,9 @@ mod tests {
         fn capture(&mut self) -> Result<Frame, String> {
             if self.focused_password.get() {
                 return Err("a password field has the keyboard focus".into());
+            }
+            if let Some(pixels) = &self.window().pixels {
+                return Ok(pixels.clone());
             }
             let canvas = self.canvas.as_ref().ok_or("no pixels")?;
             self.log.borrow_mut().push("capture".into());
@@ -3766,6 +3858,7 @@ mod tests {
                 closed: Rc::default(),
                 lookup_fails: false,
                 selector_windows: Vec::new(),
+                starts_without_window: None,
             };
             Self {
                 log,
@@ -4747,6 +4840,485 @@ mod tests {
     }
 
     #[test]
+    fn a_done_after_cancelling_a_last_click_that_changed_nothing_is_not_confirmed() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0].silent = true;
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"The form is cleared"}"#,
+                r#"{"act":1,"step":1,"do":"click","control":4}"#,
+            ],
+            &[r#"{"cancel":1}"#, r#"{"done":"The form is clear."}"#],
+        ]);
+        let ended = rig.run(&mut task("clear the form"), &mut model, true, usize::MAX);
+        assert_eq!(rig.actions(), ["click Clear"]);
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Unknown)
+        );
+        assert_eq!(
+            ended.result.message,
+            "Not confirmed: Howl saw no change after the click in step 1. The model says: The form is clear."
+        );
+    }
+
+    #[test]
+    fn a_key_press_that_played_last_and_changed_nothing_keeps_a_cancelled_task_unconfirmed() {
+        let mut rig = Rig::new();
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Name is Ada"}"#,
+                r#"{"act":1,"step":1,"do":"type","name":"Full name","text":"Ada"}"#,
+                r#"{"step":2,"goal":"The focus moved"}"#,
+                r#"{"act":2,"step":2,"do":"press","keys":"tab"}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"Name is Ada"}"#,
+                r#"{"act":3,"step":1,"do":"type","control":1,"text":"Ada"}"#,
+            ],
+            &[
+                r#"{"cancel":2}"#,
+                r#"{"done":"Entered Ada and moved focus."}"#,
+            ],
+        ]);
+        let ended = rig.run(
+            &mut task("type Ada and press Tab"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        assert_eq!(rig.actions().len(), 2, "act 3, then the held act 2");
+        assert!(model.prompts[2].user.contains("act 2 showed no change"));
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Unknown),
+            "{}",
+            ended.result.message
+        );
+    }
+
+    #[test]
+    fn an_action_that_worked_after_a_cancelled_one_that_changed_nothing_ends_done() {
+        let mut rig = Rig::new();
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Name has focus"}"#,
+                r#"{"act":1,"step":1,"do":"type","name":"Full name","text":"Ada"}"#,
+                r#"{"step":2,"goal":"Name is Ada"}"#,
+                r#"{"act":2,"step":2,"do":"type","control":1,"text":"Ada"}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"Name has focus"}"#,
+                r#"{"act":3,"step":1,"do":"press","keys":"tab"}"#,
+            ],
+            &[r#"{"cancel":1}"#, r#"{"done":"Entered Ada."}"#],
+        ]);
+        let ended = rig.run(&mut task("enter Ada in Name"), &mut model, true, usize::MAX);
+        assert_eq!(rig.actions().len(), 2, "act 3, then the held act 2");
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified),
+            "{}",
+            ended.result.message
+        );
+    }
+
+    #[test]
+    fn a_cancelled_drag_that_moved_nothing_keeps_done_unconfirmed() {
+        let mut rig = explorer_rig();
+        rig.desk.windows[0].silent = true;
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"The report is in Archive"}"#,
+                r#"{"act":1,"step":1,"do":"drag","control":1,"onto":2}"#,
+            ],
+            &[r#"{"cancel":1}"#, r#"{"done":"Moved the report."}"#],
+        ]);
+        let ended = rig.run(
+            &mut task("move Report.txt into Archive"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        assert_eq!(rig.actions(), ["drag Report.txt onto Archive"]);
+        assert!(model.prompts[1].user.contains("step 1 failed"));
+        assert_eq!(
+            ended.result.message,
+            "Not confirmed: the drag in step 1 did not finish. The model says: Moved the report."
+        );
+    }
+
+    #[test]
+    fn a_cancelled_key_press_windows_took_only_part_of_keeps_done_unconfirmed() {
+        let mut rig = Rig::new();
+        rig.desk.fails_after_delivery = Some("ctrl+s");
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Document is saved"}"#,
+                r#"{"act":1,"step":1,"do":"press","keys":"ctrl+s"}"#,
+            ],
+            &[r#"{"cancel":1}"#, r#"{"done":"Saved."}"#],
+        ]);
+        let ended = rig.run(
+            &mut task("press Ctrl+S to save"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        assert_eq!(rig.actions().len(), 1);
+        assert!(model.prompts[1].user.contains("Windows took only part"));
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Unknown),
+            "{}",
+            ended.result.message
+        );
+    }
+
+    #[test]
+    fn a_point_whose_result_no_screenshot_showed_the_model_is_not_confirmed() {
+        let mut rig = Rig::new();
+        rig.desk.canvas = Some(Canvas::blank(800, 600));
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Find the square"}"#,
+                r#"{"act":1,"step":1,"do":"inspect"}"#,
+            ],
+            &[
+                r#"{"step":2,"goal":"Square is blue"}"#,
+                r#"{"act":2,"step":2,"do":"click","at":[90,90],"what":"square"}"#,
+                r#"{"done":"Painted it blue."}"#,
+            ],
+            &[r#"{"done":"Painted it blue."}"#],
+        ])
+        .seeing();
+        let ended = rig.run(
+            &mut task("paint the square blue"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        assert!(pointed(&rig));
+        assert!(model.prompts[1].image.is_some());
+        assert!(model.prompts[2].image.is_none());
+        assert!(
+            model.prompts[2]
+                .user
+                .contains("Act 2 changed pixels: inspect to see them first."),
+            "{}",
+            model.prompts[2].user
+        );
+        assert_eq!(
+            ended.result.message,
+            "Not confirmed: the model saw no screenshot after the click in step 2. The model says: Painted it blue."
+        );
+    }
+
+    #[test]
+    fn a_point_whose_result_the_model_inspected_ends_done() {
+        let mut rig = Rig::new();
+        rig.desk.canvas = Some(Canvas::blank(800, 600));
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Find the square"}"#,
+                r#"{"act":1,"step":1,"do":"inspect"}"#,
+            ],
+            &[
+                r#"{"step":2,"goal":"Square is blue"}"#,
+                r#"{"act":2,"step":2,"do":"click","at":[90,90],"what":"square"}"#,
+                r#"{"done":"Painted it blue."}"#,
+            ],
+            &[
+                r#"{"step":3,"goal":"The square is shown"}"#,
+                r#"{"act":3,"step":3,"do":"inspect"}"#,
+            ],
+            &[r#"{"done":"Painted it blue."}"#],
+        ])
+        .seeing();
+        let ended = rig.run(
+            &mut task("paint the square blue"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        assert!(model.prompts[3].image.is_some());
+        assert_eq!(ended.result.message, "Done: Painted it blue.");
+    }
+
+    #[test]
+    fn a_fresh_retry_closes_a_point_the_screen_check_never_sent() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Sketch test",
+            &[(Role::Other, "Suggestions"), (Role::Edit, "Name")],
+            &rig.log,
+        );
+        rig.desk.windows[0].remove_first_after_action = true;
+        rig.desk.canvas = Some(Canvas {
+            found: Some(found("blue button", Role::Button, 999)),
+            ..Canvas::blank(800, 600)
+        });
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Name is Asha"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":2,"text":"Asha"}"#,
+                r#"{"step":2,"goal":"The blue button is pressed"}"#,
+                r#"{"act":2,"step":2,"do":"click","at":[90,90],"what":"blue button"}"#,
+            ],
+            &[
+                r#"{"step":2,"goal":"The blue button is pressed"}"#,
+                r#"{"act":3,"step":2,"do":"click","at":[90,90],"what":"blue button"}"#,
+            ],
+            &[r#"{"done":"Entered the name and pressed the button."}"#],
+        ])
+        .seeing();
+        let ended = rig.run(
+            &mut task("type Asha and press the blue button"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        assert!(
+            model.prompts[1]
+                .user
+                .contains("the screen changed by itself before act 2 played")
+        );
+        assert_eq!(
+            rig.actions()
+                .iter()
+                .filter(|action| action.starts_with("point"))
+                .count(),
+            1,
+            "{:?}",
+            rig.actions()
+        );
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified),
+            "{}",
+            ended.result.message
+        );
+    }
+
+    #[test]
+    fn skipping_an_optional_click_in_preview_does_not_unconfirm_the_work_that_was_done() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Draft form",
+            &[(Role::Edit, "Name"), (Role::Button, "Preview")],
+            &rig.log,
+        );
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Name is Asha"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":1,"text":"Asha"}"#,
+                r#"{"step":2,"goal":"Optional preview is open"}"#,
+                r#"{"act":2,"step":2,"do":"click","control":2}"#,
+            ],
+            &[
+                r#"{"cancel":2}"#,
+                r#"{"done":"Entered Asha; skipped Preview."}"#,
+            ],
+        ]);
+        let logged = RefCell::new(Vec::new());
+        let mut presenter = SkipNth {
+            logged: &logged,
+            n: 2,
+            shown: 0,
+        };
+        let ended = run(
+            &mut task("enter Asha and optionally open Preview"),
+            &mut model,
+            &mut rig.desk,
+            People {
+                presenter: &mut presenter,
+                ask: &mut |_| Some(Answer::Approved),
+                log: &|_| {},
+                stopped: &|| false,
+                model_on: &|| true,
+            },
+            &SystemClock::default(),
+            Duration::from_millis(50),
+        );
+        assert_eq!(presenter.shown, 2);
+        assert_eq!(rig.actions(), [r#"type "Asha" into Name"#]);
+        assert!(model.prompts[1].user.contains("step 2 failed"));
+        assert_eq!(ended.result.message, "Done: Entered Asha; skipped Preview.");
+    }
+
+    #[test]
+    fn a_box_that_misses_the_clicked_point_does_not_show_its_result() {
+        for (name, area, done) in [
+            ("a box elsewhere", "[500,400,60,60]", false),
+            ("a box around the point", "[60,60,60,60]", true),
+        ] {
+            let mut rig = Rig::new();
+            rig.desk.canvas = Some(Canvas::blank(800, 600));
+            let inspect = format!(r#"{{"act":3,"step":3,"do":"inspect","box":{area}}}"#);
+            let mut model = model(&[
+                &[
+                    r#"{"step":1,"goal":"Find the square"}"#,
+                    r#"{"act":1,"step":1,"do":"inspect"}"#,
+                ],
+                &[
+                    r#"{"step":2,"goal":"Square is blue"}"#,
+                    r#"{"act":2,"step":2,"do":"click","at":[90,90],"what":"square"}"#,
+                    r#"{"step":3,"goal":"The box is shown"}"#,
+                    &inspect,
+                ],
+                &[r#"{"done":"Painted it blue."}"#],
+            ])
+            .seeing();
+            let ended = rig.run(
+                &mut task("paint the square blue"),
+                &mut model,
+                true,
+                usize::MAX,
+            );
+            assert!(pointed(&rig), "{name}");
+            assert!(
+                model.prompts[2]
+                    .image
+                    .as_ref()
+                    .is_some_and(|image| image.zoomed),
+                "{name}"
+            );
+            assert_eq!(
+                ended.result.message == "Done: Painted it blue.",
+                done,
+                "{name}: {}",
+                ended.result.message
+            );
+        }
+    }
+
+    #[test]
+    fn an_open_that_started_the_app_but_found_no_window_keeps_done_unconfirmed() {
+        let mut rig = Rig::new();
+        rig.desk.starts_without_window = Some("SlowEditor");
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"The SlowEditor window is visible"}"#,
+                r#"{"act":1,"step":1,"do":"open","app":"SlowEditor"}"#,
+            ],
+            &[r#"{"cancel":1}"#, r#"{"done":"SlowEditor is visible."}"#],
+        ]);
+        let ended = rig.run(&mut task("open SlowEditor"), &mut model, true, usize::MAX);
+        assert_eq!(rig.actions(), ["open SlowEditor"]);
+        assert!(
+            model.prompts[1]
+                .user
+                .contains("SlowEditor started, but its window was not found")
+        );
+        assert_eq!(
+            ended.result.message,
+            "Not confirmed: the open in step 1 did not finish. The model says: SlowEditor is visible."
+        );
+    }
+
+    #[test]
+    fn a_box_inspected_in_a_zoomed_view_shows_a_point_chosen_in_one() {
+        for (name, zoom, at, check) in [
+            (
+                "a box nested in the zoom",
+                "[60,60,60,60]",
+                "[120,120]",
+                "[80,80,120,120]",
+            ),
+            (
+                "a wider zoom",
+                "[50,50,200,200]",
+                "[160,160]",
+                "[120,120,160,160]",
+            ),
+        ] {
+            let mut rig = Rig::new();
+            rig.desk.canvas = Some(Canvas::blank(800, 600));
+            let zoom = format!(r#"{{"act":2,"step":2,"do":"inspect","box":{zoom}}}"#);
+            let click = format!(r#"{{"act":3,"step":3,"do":"click","at":{at},"what":"square"}}"#);
+            let check = format!(r#"{{"act":4,"step":4,"do":"inspect","box":{check}}}"#);
+            let mut model = model(&[
+                &[
+                    r#"{"step":1,"goal":"The canvas is shown"}"#,
+                    r#"{"act":1,"step":1,"do":"inspect"}"#,
+                ],
+                &[r#"{"step":2,"goal":"The square is shown closely"}"#, &zoom],
+                &[
+                    r#"{"step":3,"goal":"The square is red"}"#,
+                    &click,
+                    r#"{"step":4,"goal":"The square is shown again"}"#,
+                    &check,
+                ],
+                &[r#"{"done":"Painted the square red."}"#],
+            ])
+            .seeing();
+            let ended = rig.run(
+                &mut task("paint the square red"),
+                &mut model,
+                true,
+                usize::MAX,
+            );
+            assert!(pointed(&rig), "{name}");
+            assert_eq!(
+                pixel(rig.desk.canvas.as_ref().unwrap(), 90, 90),
+                [255, 0, 0],
+                "{name}"
+            );
+            assert!(
+                model.prompts[3]
+                    .image
+                    .as_ref()
+                    .is_some_and(|image| image.zoomed),
+                "{name}"
+            );
+            assert_eq!(
+                ended.result.message, "Done: Painted the square red.",
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_screenshot_of_another_window_does_not_show_a_point_s_result() {
+        let mut rig = Rig::new();
+        rig.desk.canvas = Some(Canvas::blank(800, 600));
+        rig.desk.windows[0].handle = Some(11);
+        let mut other = Window::new("Other editor", &[(Role::Document, "Notes")], &rig.log);
+        other.handle = Some(22);
+        other.pixels = Some(Canvas::blank(640, 480).frame);
+        rig.desk.windows[1] = other;
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Find the square"}"#,
+                r#"{"act":1,"step":1,"do":"inspect"}"#,
+            ],
+            &[
+                r#"{"step":2,"goal":"Square is blue"}"#,
+                r#"{"act":2,"step":2,"do":"click","at":[90,90],"what":"square"}"#,
+            ],
+            &[
+                r#"{"step":3,"goal":"Other editor in front"}"#,
+                r#"{"act":3,"step":3,"do":"switch","window":"Other editor"}"#,
+            ],
+            &[r#"{"done":"Painted the square blue and switched."}"#],
+        ])
+        .seeing();
+        let ended = rig.run(
+            &mut task("paint the square blue, then switch to Other editor"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        assert!(pointed(&rig));
+        assert!(model.prompts[3].user.contains("Window: Other editor"));
+        assert!(model.prompts[3].image.is_some());
+        assert_eq!(
+            ended.result.message,
+            "Not confirmed: the model saw no screenshot after the click in step 2. The model says: Painted the square blue and switched."
+        );
+    }
+
+    #[test]
     fn a_drag_between_two_elements_outside_the_table_asks_as_a_move() {
         let mut rig = split_rig(
             Some(found("Draft.txt", Role::Other, 100)),
@@ -5607,10 +6179,15 @@ mod tests {
                 r#"{"act":3,"step":3,"do":"click","control":7}"#,
                 r#"{"done":"Typed the text and turned on Word Wrap."}"#,
             ],
+            &[r#"{"done":"Typed the text and turned on Word Wrap."}"#],
         ]);
         let result = tray_instruction(&mut rig, text, &mut model);
 
-        assert_eq!(model.prompts.len(), 2, "the planner wrote the plan");
+        assert_eq!(
+            model.prompts.len(),
+            3,
+            "the planner wrote the plan and looked at its result"
+        );
         assert!(model.prompts[0].user.contains(text));
         assert_eq!(
             rig.actions(),
@@ -5832,13 +6409,16 @@ mod tests {
 
     #[test]
     fn a_risky_step_asks_although_the_model_did_not_and_a_no_runs_nothing_more() {
-        let replies: &[&[&str]] = &[&[
-            r#"{"step":1,"goal":"Name is Asha"}"#,
-            r#"{"act":1,"step":1,"do":"type","control":1,"text":"Asha"}"#,
-            r#"{"step":2,"goal":"The message is sent"}"#,
-            r#"{"act":2,"step":2,"do":"click","control":3}"#,
-            r#"{"done":"Sent."}"#,
-        ]];
+        let replies: &[&[&str]] = &[
+            &[
+                r#"{"step":1,"goal":"Name is Asha"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":1,"text":"Asha"}"#,
+                r#"{"step":2,"goal":"The message is sent"}"#,
+                r#"{"act":2,"step":2,"do":"click","control":3}"#,
+                r#"{"done":"Sent."}"#,
+            ],
+            &[r#"{"done":"Sent."}"#],
+        ];
         let mut rig = Rig::new();
         let ended = rig.run(
             &mut task("type Asha and send it"),
@@ -7442,6 +8022,209 @@ mod tests {
         (saved, task)
     }
 
+    /// Runs a task whose model types "Ada", which the user did not give, into an empty
+    /// Name field, approving the first question and declining any later one. The field
+    /// fills in while the write is shown when `filled_in_preview`, and otherwise turns
+    /// unreadable as the first question is answered. Returns each question's reason.
+    fn unrequested_write_with_the_field_changing(
+        filled_in_preview: bool,
+    ) -> (Rig, Vec<&'static str>) {
+        struct ChangingInPreview(Rc<RefCell<Option<String>>>, bool);
+        impl Presenter for ChangingInPreview {
+            fn stopped(&self) -> bool {
+                false
+            }
+            fn paused(&self) -> bool {
+                false
+            }
+            fn about_to_act(&mut self, _: &Preview) -> Proceed {
+                if self.1 {
+                    *self.0.borrow_mut() = Some("Keep this".into());
+                }
+                Proceed::Act
+            }
+        }
+        let mut rig = Rig::new();
+        let value = Rc::new(RefCell::new(Some(String::new())));
+        rig.desk.windows[0].live_value = Some(value.clone());
+        let mut questions = Vec::new();
+        run(
+            &mut task("fill the form"),
+            &mut model(&[
+                &[
+                    r#"{"step":1,"goal":"The name is filled in"}"#,
+                    r#"{"act":1,"step":1,"do":"type","control":1,"text":"Ada"}"#,
+                ],
+                &[r#"{"done":"Done."}"#],
+            ]),
+            &mut rig.desk,
+            People {
+                presenter: &mut ChangingInPreview(value.clone(), filled_in_preview),
+                ask: &mut |question: &Question| {
+                    questions.push(question.reason);
+                    if questions.len() > 1 {
+                        return Some(Answer::Declined);
+                    }
+                    if !filled_in_preview {
+                        *value.borrow_mut() = None;
+                    }
+                    Some(Answer::Approved)
+                },
+                log: &|_| {},
+                stopped: &|| false,
+                model_on: &|| true,
+            },
+            &SystemClock::default(),
+            Duration::from_millis(50),
+        );
+        (rig, questions)
+    }
+
+    #[test]
+    fn an_approved_unrequested_write_still_asks_before_typing_over_a_field_filled_in_preview() {
+        let (rig, questions) = unrequested_write_with_the_field_changing(true);
+        assert_eq!(
+            questions,
+            [Impact::Unrequested.reason(), Impact::Delete.reason()]
+        );
+        assert!(rig.actions().is_empty(), "{:?}", rig.actions());
+    }
+
+    #[test]
+    fn an_approved_unrequested_write_still_asks_when_its_field_turns_unreadable() {
+        let (rig, questions) = unrequested_write_with_the_field_changing(false);
+        assert_eq!(
+            questions,
+            [Impact::Unrequested.reason(), Impact::Unknown.reason()]
+        );
+        assert!(rig.actions().is_empty(), "{:?}", rig.actions());
+    }
+
+    /// Saves a task whose model typed `text`, which the user did not give, into Name,
+    /// with every live question approved; then reloads it and replays it into an empty
+    /// Name field that holds text once the step is outlined when `filled_in_outline`.
+    /// The replay approves every question but one about deleting. Returns the class of
+    /// each replay question and what the replay did.
+    fn replay_a_saved_unrequested_write(
+        text: &str,
+        filled_in_outline: bool,
+    ) -> (Vec<ProductImpact>, Vec<String>) {
+        use howlpc::actions::desktop::{DesktopAction, DesktopReport};
+        use howlpc::skills::{
+            FileSkills, TaskStore,
+            replay::Confirmation,
+            session::{ReplayDesktop, ReplayUi, replay},
+        };
+
+        type Value = Rc<RefCell<Option<String>>>;
+        struct ReplayDesk(Log, Value);
+        impl ReplayDesktop for ReplayDesk {
+            fn windows(&mut self) -> Vec<WindowInfo> {
+                vec![WindowInfo {
+                    class: "Chrome_WidgetWin_1".into(),
+                    process: "example shop".into(),
+                    ..notepad_window(1, "Contact us - Example Shop")
+                }]
+            }
+            fn execute(&mut self, _: &DesktopAction) -> Result<DesktopReport, DesktopError> {
+                panic!("the shop's window is already open")
+            }
+            fn attach(&mut self, _: &WindowInfo) -> Option<Box<dyn Scope>> {
+                let mut window = Window::new("Contact us - Example Shop", FORM, &self.0);
+                window.live_value = Some(self.1.clone());
+                Some(Box::new(window))
+            }
+        }
+        struct Answering {
+            asked: Vec<ProductImpact>,
+            value: Value,
+            fill: bool,
+        }
+        impl ReplayUi for Answering {
+            fn stopped(&self) -> bool {
+                false
+            }
+            fn progress(&mut self, _: &str) {}
+            fn outline(&mut self, _: &Planned<'_>) -> Proceed {
+                if self.fill {
+                    *self.value.borrow_mut() = Some("Keep this".into());
+                }
+                Proceed::Act
+            }
+            fn announce_action(&mut self, _: &str) -> Proceed {
+                Proceed::Act
+            }
+            fn show_step(&mut self, _: &str, _: Option<howlpc::uia::contract::Bounds>) -> bool {
+                true
+            }
+            fn ask(&mut self, request: &Confirmation) -> bool {
+                self.asked.push(request.impact);
+                request.impact != ProductImpact::Delete
+            }
+        }
+
+        let mut rig = Rig::new();
+        let reply = format!(r#"{{"act":1,"step":1,"do":"type","control":1,"text":"{text}"}}"#);
+        let (saved, task) = plan_and_save(
+            &mut rig,
+            &[
+                &[r#"{"step":1,"goal":"The name is filled in"}"#, &reply],
+                &[r#"{"done":"Filled in."}"#],
+            ],
+        );
+        assert!(saved.done, "{}", saved.message);
+        assert_eq!(rig.actions(), [format!("type {text:?} into Name")]);
+        let dir = std::env::temp_dir().join(format!(
+            "howl-planner-unrequested-{}-{text}-{filled_in_outline}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("skills.txt");
+        FileSkills::open(&path)
+            .unwrap()
+            .save_task(task.expect("saved"))
+            .unwrap();
+        let reloaded = FileSkills::open(&path)
+            .unwrap()
+            .task("my saved task")
+            .unwrap()
+            .clone();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let replayed = Log::default();
+        let value = Rc::new(RefCell::new(Some(String::new())));
+        let mut ui = Answering {
+            asked: Vec::new(),
+            value: value.clone(),
+            fill: filled_in_outline,
+        };
+        replay(
+            &reloaded,
+            &mut ReplayDesk(replayed.clone(), value),
+            &mut ui,
+            &FixedPolicy,
+            Duration::from_millis(50),
+        );
+        let did = replayed.borrow().clone();
+        (ui.asked, did)
+    }
+
+    #[test]
+    fn a_saved_write_of_text_you_did_not_give_asks_again_on_replay() {
+        for text in ["Ada", "sk-live-7f3a9c2e"] {
+            let (asked, did) = replay_a_saved_unrequested_write(text, false);
+            assert_eq!(asked, [ProductImpact::Unknown], "{text}");
+            assert_eq!(did, [format!("type {text:?} into Name")]);
+        }
+    }
+
+    #[test]
+    fn a_replayed_unrequested_write_still_asks_before_typing_over_a_field_filled_in_preview() {
+        let (asked, did) = replay_a_saved_unrequested_write("Ada", true);
+        assert_eq!(asked.last(), Some(&ProductImpact::Delete), "{asked:?}");
+        assert!(did.is_empty(), "{did:?}");
+    }
+
     #[test]
     fn a_saved_open_keeps_the_class_its_launch_asked_as() {
         let mut rig = Rig::new();
@@ -7545,7 +8328,8 @@ mod tests {
                 &[(Role::Other, saved), (Role::Button, "Send")],
                 &rig.log,
             );
-            let ended = rig.run(&mut { planned }, &mut model(&[replies]), true, usize::MAX);
+            let mut model = model(&[replies, &[r#"{"done":"Sent."}"#]]);
+            let ended = rig.run(&mut { planned }, &mut model, true, usize::MAX);
             assert_eq!(
                 ended.result.outcome,
                 StepOutcome::Completed(Verification::Verified),
@@ -7872,7 +8656,8 @@ mod tests {
             r#"{"step":2,"goal":"The email is filled in"}"#,
             &format!(r#"{{"act":2,"step":2,"do":"type","control":2,"text":"{secret}"}}"#),
             r#"{"done":"Filled in the form."}"#,
-        ]]);
+        ]])
+        .lines(&[r#"{"done":"Filled in the form."}"#]);
         let ended = rig.run(
             &mut task(&format!("put {secret} in the email box")),
             &mut model,
@@ -7955,7 +8740,8 @@ mod tests {
                 r#"{"step":2,"goal":"The message is pinned"}"#,
                 r#"{"act":2,"step":2,"do":"click","control":2,"confirm":"Check first"}"#,
                 r#"{"done":"Pinned."}"#,
-            ]]);
+            ]])
+            .lines(&[r#"{"done":"Pinned."}"#]);
             let ended = rig.run(
                 &mut task(&format!("type {secret} into the message box and pin it")),
                 &mut model,
@@ -7995,7 +8781,8 @@ mod tests {
         }
         script.push(r#"{"done":"Done."}"#.to_owned());
         let script: Vec<&str> = script.iter().map(String::as_str).collect();
-        let ended = rig.run(&mut task(words), &mut model(&[&script]), true, usize::MAX);
+        let mut model = model(&[&script, &[r#"{"done":"Done."}"#]]);
+        let ended = rig.run(&mut task(words), &mut model, true, usize::MAX);
         let mut lines = rig.log_lines();
         lines.extend(ended.note);
         lines
@@ -8006,6 +8793,686 @@ mod tests {
         for line in lines {
             assert!(!line.contains(value), "{value} leaked into {line}");
         }
+    }
+
+    const MAILTO: &str = "mailto:demo@example.invalid?body=SyntheticDraftBody";
+    /// A send button whose label holds a mail draft.
+    const SEND_MAILTO: &str = "Send mailto:demo@example.invalid?body=SyntheticDraftBody";
+
+    fn assert_no_mailto_data(lines: &[String]) {
+        for value in ["demo@example.invalid", "SyntheticDraftBody"] {
+            assert_hidden(lines, value);
+        }
+    }
+
+    /// A window whose caption also holds a mail draft, and a control named the same.
+    const CAPTION_WITH_MAILTO: &str =
+        "PrivateRoster - mailto:demo@example.invalid?body=SyntheticDraftBody";
+
+    #[test]
+    fn a_label_that_copies_a_caption_holding_a_mail_draft_is_logged_as_a_window() {
+        let lines = logged_run(
+            CAPTION_WITH_MAILTO,
+            &[(Role::Button, CAPTION_WITH_MAILTO)],
+            &[r#"{"act":STEP,"step":STEP,"do":"click","control":1,"confirm":"Use this draft?"}"#],
+            "choose the current draft",
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("by you")),
+            "{lines:#?}"
+        );
+        assert_hidden(&lines, "PrivateRoster");
+        assert_no_mailto_data(&lines);
+    }
+
+    #[test]
+    fn a_declined_control_that_copies_a_caption_holding_a_mail_draft_is_noted_as_a_window() {
+        let caption = "Delete PrivateRoster - mailto:demo@example.invalid?body=SyntheticDraftBody";
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(caption, &[(Role::Button, caption)], &rig.log);
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"The entry is removed"}"#,
+            r#"{"act":1,"step":1,"do":"click","control":1}"#,
+        ]]);
+        let ended = rig.run(
+            &mut task("remove this entry"),
+            &mut model,
+            false,
+            usize::MAX,
+        );
+        assert!(rig.actions().is_empty());
+        let note = ended.note.expect("a decline leaves a note");
+        assert!(note.contains("You declined"), "{note}");
+        let mut lines = rig.log_lines();
+        lines.push(Entry::note(&note).line());
+        assert_hidden(&lines, "PrivateRoster");
+        assert_no_mailto_data(&lines);
+    }
+
+    #[test]
+    fn an_administrator_block_on_a_caption_holding_a_mail_draft_never_names_it() {
+        let caption = "PrivateRoster - Run as administrator mailto:demo@example.invalid";
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(caption, &[(Role::Button, caption)], &rig.log);
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"Open the tool"}"#,
+            r#"{"act":1,"step":1,"do":"click","control":1}"#,
+        ]]);
+        let ended = rig.run(&mut task("use the button"), &mut model, true, usize::MAX);
+        assert_eq!(ended.result.outcome, StepOutcome::Blocked);
+        assert!(rig.actions().is_empty());
+        let mut lines = rig.log_lines();
+        lines.push(Entry::note(&ended.note.expect("a block leaves a note")).line());
+        assert_hidden(&lines, "PrivateRoster");
+        assert_hidden(&lines, "demo@example.invalid");
+    }
+
+    #[test]
+    fn a_point_on_an_element_that_copies_a_caption_holding_a_mail_draft_logs_a_window() {
+        let mut rig = split_rig(Some(found(CAPTION_WITH_MAILTO, Role::Button, 501)), None);
+        rig.desk.windows[0] = Window::new(CAPTION_WITH_MAILTO, &[], &rig.log);
+        let mut script = one_point(CLICK_AT);
+        rig.run(&mut task("use the button"), &mut script, true, usize::MAX);
+        assert!(pointed(&rig), "{:?}", rig.actions());
+        let lines = rig.log_lines();
+        assert!(
+            lines.iter().any(|line| line.contains("control: a window")),
+            "{lines:#?}"
+        );
+        assert_hidden(&lines, "PrivateRoster");
+        assert_no_mailto_data(&lines);
+    }
+
+    #[test]
+    fn a_direct_click_on_a_control_named_like_its_window_never_logs_the_caption() {
+        let caption = "PrivateRoster - Notes";
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(caption, &[(Role::Button, caption)], &rig.log);
+        let mut model = model(&[]);
+        tray_instruction(&mut rig, &format!("click {caption}"), &mut model);
+        assert!(model.prompts.is_empty(), "the grammar ran it");
+        assert_eq!(rig.actions(), [format!("click {caption}")]);
+        let lines = rig.log_lines();
+        assert!(
+            lines.iter().any(|line| line.contains("result: done")),
+            "{lines:#?}"
+        );
+        assert_hidden(&lines, "PrivateRoster");
+    }
+
+    #[test]
+    fn a_mail_draft_label_after_typing_mailto_is_still_hidden() {
+        let lines = logged_run(
+            "Links",
+            &[(Role::Edit, "Filter"), (Role::Button, MAILTO)],
+            &[
+                r#"{"act":STEP,"step":STEP,"do":"type","control":1,"text":"mailto"}"#,
+                r#"{"act":STEP,"step":STEP,"do":"click","control":2,"confirm":"Use this link?"}"#,
+            ],
+            "type mailto into Filter then click the link",
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("by you")),
+            "{lines:#?}"
+        );
+        assert_no_mailto_data(&lines);
+    }
+
+    #[test]
+    fn a_point_whose_label_holds_a_mail_draft_never_logs_it() {
+        let mut rig = split_rig(Some(found(MAILTO, Role::Button, 501)), None);
+        let mut script = one_point(
+            r#"{"act":1,"step":1,"do":"click","at":[90,90],"what":"mailto:demo@example.invalid?body=SyntheticDraftBody","confirm":"Use this?"}"#,
+        );
+        rig.run(&mut task("use the button"), &mut script, true, usize::MAX);
+        assert!(pointed(&rig), "{:?}", rig.actions());
+        let lines = rig.log_lines();
+        assert!(
+            lines.iter().any(|line| line.contains("by you")),
+            "{lines:#?}"
+        );
+        assert_no_mailto_data(&lines);
+    }
+
+    #[test]
+    fn a_select_option_that_holds_a_mail_draft_is_never_logged() {
+        let lines = logged_run(
+            "Links",
+            &[(Role::Other, "Links"), (Role::Button, MAILTO)],
+            &[
+                r#"{"act":STEP,"step":STEP,"do":"select","control":1,"option":"mailto:demo@example.invalid?body=SyntheticDraftBody","confirm":"Select this?"}"#,
+            ],
+            "choose the link",
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("by you")),
+            "{lines:#?}"
+        );
+        assert_no_mailto_data(&lines);
+    }
+
+    #[test]
+    fn a_typed_link_that_a_label_echoes_is_hidden_whole() {
+        const TEXT: &str = "https://example.invalid/SyntheticCustomer4417?ref=NotReal";
+        const LABEL: &str = "Reference https://example.invalid/SyntheticCustomer4417?ref=NotReal";
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Example form",
+            &[(Role::Edit, "Search box"), (Role::Button, LABEL)],
+            &rig.log,
+        );
+        let mut model = model(&[]);
+        tray_instruction(
+            &mut rig,
+            &format!("type {TEXT} into Search box, then click {LABEL}"),
+            &mut model,
+        );
+        assert!(model.prompts.is_empty(), "the grammar ran it");
+        assert_eq!(
+            rig.actions(),
+            [
+                format!("type {TEXT:?} into Search box"),
+                format!("click {LABEL}")
+            ]
+        );
+        let lines = rig.log_lines();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("action: click | result: done")),
+            "{lines:#?}"
+        );
+        assert_hidden(&lines, "SyntheticCustomer4417");
+    }
+
+    #[test]
+    fn a_typed_value_holding_a_mail_draft_that_a_label_echoes_is_hidden_whole() {
+        let lines = logged_run(
+            "Links",
+            &[
+                (Role::Edit, "Search"),
+                (
+                    Role::Button,
+                    "PrivateCode9841 mailto:demo@example.invalid?body=SyntheticDraftBody",
+                ),
+            ],
+            &[
+                r#"{"act":STEP,"step":STEP,"do":"type","control":1,"text":"PrivateCode9841 mailto:demo@example.invalid?body=SyntheticDraftBody"}"#,
+                r#"{"act":STEP,"step":STEP,"do":"click","control":2,"confirm":"Choose that result?"}"#,
+            ],
+            "type PrivateCode9841 mailto:demo@example.invalid?body=SyntheticDraftBody into Search then click the result",
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("action: click") && line.contains("result: done")),
+            "{lines:#?}"
+        );
+        assert_hidden(&lines, "PrivateCode9841");
+        assert_no_mailto_data(&lines);
+    }
+
+    #[test]
+    fn a_question_added_after_the_outline_of_a_replayed_write_names_its_step_and_value() {
+        use howlpc::actions::desktop::{DesktopAction, DesktopReport};
+        use howlpc::skills::{
+            contract::Anchor,
+            replay::Confirmation,
+            session::{ReplayDesktop, ReplayUi, replay},
+            task::{Task, TaskOperation, TaskStep, Template},
+        };
+
+        type Value = Rc<RefCell<Option<String>>>;
+        struct ReplayDesk(Log, Value);
+        impl ReplayDesktop for ReplayDesk {
+            fn windows(&mut self) -> Vec<WindowInfo> {
+                vec![notepad_window(1, "Example form")]
+            }
+            fn execute(&mut self, _: &DesktopAction) -> Result<DesktopReport, DesktopError> {
+                panic!("the form is already open")
+            }
+            fn attach(&mut self, _: &WindowInfo) -> Option<Box<dyn Scope>> {
+                let mut window = Window::new("Example form", FORM, &self.0);
+                window.live_value = Some(self.1.clone());
+                Some(Box::new(window))
+            }
+        }
+        struct FillsInOutline(Value, Vec<Confirmation>);
+        impl ReplayUi for FillsInOutline {
+            fn stopped(&self) -> bool {
+                false
+            }
+            fn progress(&mut self, _: &str) {}
+            fn outline(&mut self, _: &Planned<'_>) -> Proceed {
+                *self.0.borrow_mut() = Some("An existing value".into());
+                Proceed::Act
+            }
+            fn announce_action(&mut self, _: &str) -> Proceed {
+                Proceed::Act
+            }
+            fn show_step(&mut self, _: &str, _: Option<howlpc::uia::contract::Bounds>) -> bool {
+                true
+            }
+            fn ask(&mut self, request: &Confirmation) -> bool {
+                self.1.push(request.clone());
+                request.impact != ProductImpact::Delete
+            }
+        }
+        let task = Task {
+            name: "two steps".into(),
+            home: None,
+            steps: vec![
+                TaskStep::Check {
+                    role: Role::Edit,
+                    name: Template::literal("Name"),
+                },
+                TaskStep::Control {
+                    anchor: Anchor {
+                        role: Role::Edit,
+                        name: "Name".into(),
+                    },
+                    operation: TaskOperation::Set(Template::literal("Ada")),
+                    impact: ProductImpact::Unknown,
+                },
+            ],
+        };
+        let value = Rc::new(RefCell::new(Some(String::new())));
+        let replayed = Log::default();
+        let mut person = FillsInOutline(value.clone(), Vec::new());
+        replay(
+            &task,
+            &mut ReplayDesk(replayed.clone(), value),
+            &mut person,
+            &FixedPolicy,
+            Duration::from_millis(50),
+        );
+        let asked: Vec<_> = person
+            .1
+            .iter()
+            .map(|request| (request.step + 1, request.impact, request.value.as_deref()))
+            .collect();
+        assert_eq!(
+            asked,
+            [
+                (2, ProductImpact::Unknown, Some("Ada")),
+                (2, ProductImpact::Delete, Some("Ada")),
+            ]
+        );
+        assert_eq!(person.1[1].description, person.1[0].description);
+        assert!(replayed.borrow().is_empty(), "{:?}", replayed.borrow());
+    }
+
+    /// Runs the grammar on "type `typed` into Search box, then click `label`" in a form
+    /// with that box and a button named `label`, and returns the log lines.
+    fn grammar_typed_then_clicked(typed: &str, label: &'static str) -> Vec<String> {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Example form",
+            &[(Role::Edit, "Search box"), (Role::Button, label)],
+            &rig.log,
+        );
+        let mut model = model(&[]);
+        tray_instruction(
+            &mut rig,
+            &format!("type {typed} into Search box, then click {label}"),
+            &mut model,
+        );
+        assert!(model.prompts.is_empty(), "the grammar ran it");
+        assert_eq!(
+            rig.actions(),
+            [
+                format!("type {typed:?} into Search box"),
+                format!("click {label}")
+            ]
+        );
+        let lines = rig.log_lines();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("action: click | result: done")),
+            "{lines:#?}"
+        );
+        lines
+    }
+
+    #[test]
+    fn a_typed_mail_address_never_uncovers_the_draft_of_a_link_that_repeats_it() {
+        let lines = grammar_typed_then_clicked(
+            "mailto:demo@example.invalid",
+            "Contact mailto:demo@example.invalid?body=SyntheticDraftBody",
+        );
+        assert_hidden(&lines, "SyntheticDraftBody");
+        let lines = grammar_typed_then_clicked(
+            "mailto:demo",
+            "Contact mailto:demo@example.invalid?body=SyntheticDraftBody",
+        );
+        assert_no_mailto_data(&lines);
+    }
+
+    #[test]
+    fn a_typed_link_never_uncovers_the_query_of_a_longer_link_that_starts_with_it() {
+        let lines = grammar_typed_then_clicked(
+            "https://example.invalid/lookup?query=Demo",
+            "Reference https://example.invalid/lookup?query=DemoSyntheticQuery",
+        );
+        assert_hidden(&lines, "SyntheticQuery");
+    }
+
+    #[test]
+    fn a_planner_click_never_uncovers_a_draft_or_query_after_typed_text_that_starts_it() {
+        for (typed, label, private) in [
+            (
+                "mailto:demo@example.invalid",
+                "mailto:demo@example.invalid?body=SyntheticDraftBody",
+                "SyntheticDraftBody",
+            ),
+            (
+                "https://example.invalid/page",
+                "https://example.invalid/page?token=SyntheticToken",
+                "SyntheticToken",
+            ),
+            (
+                "https://example.invalid/items?q=books",
+                "https://example.invalid/items?q=books&ref=PrivateRef987",
+                "PrivateRef987",
+            ),
+        ] {
+            let label: &'static str = Box::leak(label.to_owned().into_boxed_str());
+            let typing =
+                format!(r#"{{"act":STEP,"step":STEP,"do":"type","control":1,"text":"{typed}"}}"#);
+            let lines = logged_run(
+                "Links",
+                &[(Role::Edit, "Address"), (Role::Button, label)],
+                &[
+                    &typing,
+                    r#"{"act":STEP,"step":STEP,"do":"click","control":2,"confirm":"Use this link?"}"#,
+                ],
+                &format!("type {typed} into Address then click the link"),
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("action: click") && line.contains("by you")),
+                "{lines:#?}"
+            );
+            assert_hidden(&lines, private);
+        }
+    }
+
+    const TYPED_LINK: &str = "https://example.invalid/PrivateCase123?q=test";
+
+    #[test]
+    fn a_select_option_repeating_a_typed_link_never_logs_its_path() {
+        let lines = logged_run(
+            "Links",
+            &[
+                (Role::Edit, "Search"),
+                (Role::Other, "Results"),
+                (Role::Button, TYPED_LINK),
+            ],
+            &[
+                r#"{"act":STEP,"step":STEP,"do":"type","control":1,"text":"https://example.invalid/PrivateCase123?q=test"}"#,
+                r#"{"act":STEP,"step":STEP,"do":"select","control":2,"option":"https://example.invalid/PrivateCase123?q=test","confirm":"Choose it?"}"#,
+            ],
+            "type https://example.invalid/PrivateCase123?q=test into Search then choose the result",
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("action: select") && line.contains("by you")),
+            "{lines:#?}"
+        );
+        assert_hidden(&lines, "PrivateCase123");
+    }
+
+    #[test]
+    fn a_point_label_repeating_a_typed_link_never_logs_its_path() {
+        for what in [TYPED_LINK.to_owned(), format!("Reference {TYPED_LINK}")] {
+            let mut rig = split_rig(Some(found(&what, Role::Button, 501)), None);
+            rig.desk.windows[0] = Window::new("Links", &[(Role::Edit, "Search")], &rig.log);
+            let click = format!(
+                r#"{{"act":2,"step":2,"do":"click","at":[90,90],"what":"{what}","confirm":"Choose it?"}}"#
+            );
+            let mut script = model(&[
+                &[
+                    r#"{"step":1,"goal":"Search"}"#,
+                    r#"{"act":1,"step":1,"do":"type","control":1,"text":"https://example.invalid/PrivateCase123?q=test"}"#,
+                ],
+                &[r#"{"step":2,"goal":"Click result"}"#, &click],
+                &[r#"{"done":"Opened."}"#],
+            ])
+            .seeing();
+            rig.run(
+                &mut task(&format!(
+                    "type {TYPED_LINK} into Search then click the result"
+                )),
+                &mut script,
+                true,
+                usize::MAX,
+            );
+            assert!(pointed(&rig), "{:?}", rig.actions());
+            let lines = rig.log_lines();
+            assert!(
+                lines.iter().any(|line| line.contains("by you")),
+                "{lines:#?}"
+            );
+            assert_hidden(&lines, "PrivateCase123");
+        }
+    }
+
+    #[test]
+    fn a_link_whose_query_holds_a_mail_draft_is_hidden_from_its_query_on() {
+        for link in [
+            "https://example.invalid/search?q=boats&ref=PrivateRef987",
+            "https://example.invalid/search?q=boats&ref=PrivateRef987&contact=mailto:demo@example.invalid",
+        ] {
+            let lines = logged_run(
+                "Links",
+                &[
+                    (Role::Edit, "Search"),
+                    (Role::Button, Box::leak(link.to_owned().into_boxed_str())),
+                ],
+                &[
+                    r#"{"act":STEP,"step":STEP,"do":"type","control":1,"text":"https://example.invalid/search?q=boats"}"#,
+                    r#"{"act":STEP,"step":STEP,"do":"click","control":2,"confirm":"Open it?"}"#,
+                ],
+                "type https://example.invalid/search?q=boats into Search then click the result",
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("action: click") && line.contains("result: done")),
+                "{lines:#?}"
+            );
+            assert_hidden(&lines, "PrivateRef987");
+        }
+    }
+
+    #[test]
+    fn a_planner_click_answer_and_step_never_log_a_mailto_label() {
+        let lines = logged_run(
+            "Example contact app",
+            &[(Role::Button, MAILTO)],
+            &[r#"{"act":STEP,"step":STEP,"do":"click","control":1,"confirm":"Check first"}"#],
+            "click the contact button",
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("result: will run")),
+            "{lines:#?}"
+        );
+        assert_no_mailto_data(&lines);
+    }
+
+    #[test]
+    fn a_declined_click_never_names_a_mailto_label_in_its_stop_note() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new("Links", &[(Role::Button, SEND_MAILTO)], &rig.log);
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"Send a message"}"#,
+            r#"{"act":1,"step":1,"do":"click","control":1}"#,
+        ]]);
+        let ended = rig.run(&mut task("Message them"), &mut model, false, usize::MAX);
+        let mut lines = rig.log_lines();
+        lines.push(Entry::note(&ended.note.expect("a decline leaves a note")).line());
+        assert!(
+            lines.iter().any(|line| line.contains("declined")),
+            "{lines:#?}"
+        );
+        assert_no_mailto_data(&lines);
+    }
+
+    #[test]
+    fn a_planner_click_on_a_control_named_like_a_seen_window_never_logs_the_caption() {
+        let caption = "PrivateRoster - Notes";
+        for answer in [true, false] {
+            let mut rig = Rig::new();
+            rig.desk.windows[0] = Window::new(caption, &[(Role::Button, caption)], &rig.log);
+            let mut model = model(&[&[
+                r#"{"step":1,"goal":"The roster is chosen"}"#,
+                r#"{"act":1,"step":1,"do":"click","control":1,"confirm":"Use it?"}"#,
+                r#"{"done":"Done."}"#,
+            ]]);
+            let ended = rig.run(
+                &mut task("choose the current roster"),
+                &mut model,
+                answer,
+                usize::MAX,
+            );
+            assert!(model.prompts[0].user.contains(caption));
+            let mut lines = rig.log_lines();
+            lines.extend(ended.note);
+            assert!(
+                lines.iter().any(|line| line.contains("by you")),
+                "{lines:#?}"
+            );
+            assert_hidden(&lines, "PrivateRoster");
+        }
+    }
+
+    #[test]
+    fn the_direct_grammar_never_logs_a_mailto_control() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new("Links", &[(Role::Other, MAILTO)], &rig.log);
+        let mut model = model(&[]);
+        let result = tray_instruction(&mut rig, &format!("click {MAILTO}"), &mut model);
+        assert!(model.prompts.is_empty(), "the grammar ran it");
+        assert_eq!(
+            rig.actions(),
+            [format!("click {MAILTO}")],
+            "{:?}",
+            result.outcome
+        );
+        assert_no_mailto_data(&rig.log_lines());
+    }
+
+    #[test]
+    fn a_select_answer_never_quotes_an_option_that_copies_a_seen_caption() {
+        let caption = "PrivateDraft - Mail";
+        for answer in [true, false] {
+            let mut rig = Rig::new();
+            rig.desk.windows[0] = Window::new(caption, &[(Role::Other, "Windows")], &rig.log);
+            let mut model = model(&[&[
+                r#"{"step":1,"goal":"The window is chosen"}"#,
+                r#"{"act":1,"step":1,"do":"select","control":1,"option":"PrivateDraft - Mail","confirm":"Choose this window?"}"#,
+            ]]);
+            let ended = rig.run(
+                &mut task("Select the current window in the list"),
+                &mut model,
+                answer,
+                usize::MAX,
+            );
+            let mut lines = rig.log_lines();
+            lines.extend(ended.note);
+            assert!(
+                lines.iter().any(|line| line.contains("by you")),
+                "{lines:#?}"
+            );
+            assert_hidden(&lines, "PrivateDraft");
+        }
+    }
+
+    #[test]
+    fn an_administrator_block_by_id_never_names_a_seen_caption() {
+        let caption = "PrivateRoster - Run as administrator";
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(caption, &[(Role::Button, caption)], &rig.log);
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"The tool runs"}"#,
+            r#"{"act":1,"step":1,"do":"click","control":1}"#,
+        ]]);
+        let ended = rig.run(&mut task("run the tool"), &mut model, true, usize::MAX);
+        assert_eq!(ended.result.outcome, StepOutcome::Blocked);
+        assert!(rig.actions().is_empty());
+        let mut lines = rig.log_lines();
+        let note = ended.note.expect("a block leaves a note");
+        assert!(note.contains("administrator"), "{note}");
+        lines.push(note);
+        assert_hidden(&lines, "PrivateRoster");
+    }
+
+    #[test]
+    fn a_drag_never_joins_its_two_controls_into_a_seen_caption() {
+        let caption = "Budget draft onto Work queue";
+        for answer in [true, false] {
+            let mut rig = Rig::new();
+            rig.desk.windows[0] = Window::new(
+                caption,
+                &[(Role::Button, "Budget draft"), (Role::Button, "Work queue")],
+                &rig.log,
+            );
+            let mut model = model(&[&[
+                r#"{"step":1,"goal":"The draft is queued"}"#,
+                r#"{"act":1,"step":1,"do":"drag","control":1,"onto":2,"confirm":"Move it?"}"#,
+                r#"{"done":"Done."}"#,
+            ]]);
+            let ended = rig.run(&mut task("queue the draft"), &mut model, answer, usize::MAX);
+            assert!(model.prompts[0].user.contains(caption));
+            let mut lines = rig.log_lines();
+            lines.extend(ended.note);
+            assert!(
+                lines.iter().any(|line| line.contains("by you")),
+                "{lines:#?}"
+            );
+            assert_hidden(&lines, caption);
+        }
+    }
+
+    #[test]
+    fn a_visual_drag_never_joins_what_it_found_into_a_seen_caption() {
+        const CAPTION: &str = "Budget draft onto Work queue";
+        let mut rig = canvas_rig();
+        rig.desk.windows[0] = Window::new(CAPTION, &[], &rig.log);
+        let mut canvas = Canvas::blank(256, 128);
+        canvas.found = Some(found("Grab Budget draft", Role::Button, 501));
+        canvas.found_right = Some(found("Work queue tile", Role::Button, 502));
+        rig.desk.canvas = Some(canvas);
+        let mut script = model(&[
+            &[
+                r#"{"step":1,"goal":"Move the document to the queue"}"#,
+                r#"{"act":1,"step":1,"do":"drag","at":[75,60],"to":[171,60],"what":"document"}"#,
+            ],
+            &[r#"{"done":"Moved the document."}"#],
+        ])
+        .seeing();
+        let end = rig.run(
+            &mut task("move the document to the queue"),
+            &mut script,
+            true,
+            usize::MAX,
+        );
+        assert_eq!(
+            end.result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+        assert!(script.prompts[0].user.contains(CAPTION));
+        let lines = rig.log_lines();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("action: drag at 75,60")),
+            "{lines:#?}"
+        );
+        assert_hidden(&lines, CAPTION);
     }
 
     /// A click and a write log the window neutrally: its caption can hold a private
@@ -8343,6 +9810,144 @@ mod tests {
             model.prompts[0]
                 .user
                 .contains(&format!("switch to \"{title}\""))
+        );
+        assert!(rig.actions().is_empty());
+        let lines = rig.log_lines();
+        assert!(
+            lines.iter().any(|line| line.contains("declined by you")),
+            "{lines:#?}"
+        );
+        assert_hidden(&lines, "PrivateRoster");
+    }
+
+    #[test]
+    fn a_saved_switch_to_a_title_containing_text_is_not_logged_when_the_planner_opens_it_as_shown()
+    {
+        use howlpc::actions::desktop::{DesktopAction, DesktopReport};
+        use howlpc::skills::{
+            FileSkills, TaskStore,
+            record::{Executed, JournalEntry, Outcome, record_task},
+            replay::Confirmation,
+            session::{ReplayDesktop, ReplayUi, replay},
+            task::WindowView,
+        };
+
+        struct ReplayDesk(Log);
+        impl ReplayDesktop for ReplayDesk {
+            fn windows(&mut self) -> Vec<WindowInfo> {
+                vec![notepad_window(1, "Untitled - Notepad")]
+            }
+            fn execute(&mut self, _: &DesktopAction) -> Result<DesktopReport, DesktopError> {
+                panic!("the replay stops before its window step")
+            }
+            fn attach(&mut self, _: &WindowInfo) -> Option<Box<dyn Scope>> {
+                Some(Box::new(Window::new(
+                    "Untitled - Notepad",
+                    &[(Role::Button, "Continue"), (Role::Button, "Continue")],
+                    &self.0,
+                )))
+            }
+        }
+        struct Watching;
+        impl ReplayUi for Watching {
+            fn stopped(&self) -> bool {
+                false
+            }
+            fn progress(&mut self, _: &str) {}
+            fn outline(&mut self, _: &Planned<'_>) -> Proceed {
+                Proceed::Act
+            }
+            fn announce_action(&mut self, _: &str) -> Proceed {
+                Proceed::Act
+            }
+            fn show_step(&mut self, _: &str, _: Option<howlpc::uia::contract::Bounds>) -> bool {
+                true
+            }
+            fn ask(&mut self, _: &Confirmation) -> bool {
+                false
+            }
+        }
+
+        let title = "PrivateRoster - Notes";
+        let mut rig = Rig::new();
+        let editor = WindowView {
+            title: "Untitled - Notepad".into(),
+            process: "notepad.exe".into(),
+            class: "Notepad".into(),
+        };
+        let before = Window::new(
+            "Untitled - Notepad",
+            &[(Role::Button, "Continue")],
+            &rig.log,
+        )
+        .snapshot();
+        let entry = |step| JournalEntry {
+            window: editor.clone(),
+            step,
+            outcome: Outcome::Verified,
+            impact: ProductImpact::Routine,
+        };
+        let journal = vec![
+            entry(Executed::Control {
+                action: howlpc::actions::contract::Action {
+                    target: before.elements[0].reference,
+                    operation: Operation::Invoke,
+                },
+                before: before.clone(),
+                after: before,
+            }),
+            entry(Executed::SwitchTo(WindowView {
+                title: title.into(),
+                process: String::new(),
+                class: "Notes".into(),
+            })),
+        ];
+        let recorded = record_task("roster", &journal, &[]).unwrap().task;
+        let dir = std::env::temp_dir().join(format!(
+            "howl-planner-switch-contains-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("skills.txt");
+        FileSkills::open(&path)
+            .unwrap()
+            .save_task(recorded)
+            .unwrap();
+        let saved = FileSkills::open(&path)
+            .unwrap()
+            .task("roster")
+            .unwrap()
+            .clone();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let mut saved = saved;
+        let Some(howlpc::skills::task::TaskStep::SwitchTo(window)) = saved.steps.last_mut() else {
+            panic!("the last step is the switch: {:?}", saved.steps);
+        };
+        window.title = Some(howlpc::skills::task::TitleMatch::Contains(
+            howlpc::skills::task::Template::literal("PrivateRoster"),
+        ));
+
+        let replayed = replay(
+            &saved,
+            &mut ReplayDesk(rig.log.clone()),
+            &mut Watching,
+            &FixedPolicy,
+            Duration::from_millis(50),
+        );
+        let rest = replayed
+            .rest
+            .expect("two Continue buttons hand over to the planner");
+        rig.desk.lookup_fails = true;
+        let mut planned = finish_replay(&rest, Typed::default(), &replayed.reply.message);
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"The saved window is in front"}"#,
+            r#"{"act":1,"step":1,"do":"open","app":"…PrivateRoster…","confirm":"Open it?"}"#,
+        ]]);
+        rig.run(&mut planned, &mut model, false, usize::MAX);
+        assert!(
+            model.prompts[0]
+                .user
+                .contains("switch to \"…PrivateRoster…\"")
         );
         assert!(rig.actions().is_empty());
         let lines = rig.log_lines();
@@ -9277,6 +10882,7 @@ mod tests {
             &format!(r#"{{"act":1,"step":1,"do":"drag","control":1,"onto":{onto}}}"#),
             r#"{"done":"Moved the report."}"#,
         ]])
+        .lines(&[r#"{"done":"Moved the report."}"#])
     }
 
     #[test]
@@ -9962,10 +11568,10 @@ mod tray {
         desktop: &mut NativeDesktop,
         app: &str,
         opening: &Opening,
-    ) -> Result<(Option<WindowInfo>, bool), String> {
+    ) -> Result<(Option<WindowInfo>, bool), Unopened> {
         let spec = match opening {
             Opening::Switch(window) => {
-                let front = bring_forward(desktop, window)?;
+                let front = bring_forward(desktop, window).map_err(Unopened::Refused)?;
                 return Ok((Some(window.clone()), front));
             }
             Opening::Launch { app, .. } => app.clone(),
@@ -9976,16 +11582,18 @@ mod tray {
                 app: spec,
                 timeout: OPEN_TIMEOUT,
             })
-            .map_err(|error| format!("could not open {app}: {error}"))?;
+            .map_err(|error| Unopened::Refused(format!("could not open {app}: {error}")))?;
         let DesktopReport::Opened(report) = report else {
-            return Err(format!("could not open {app}"));
+            return Err(Unopened::Refused(format!("could not open {app}")));
         };
         match report.window {
             Some((window, _)) => Ok((Some(window), true)),
             // A link or mail draft opened in an app that was already running shows no
             // new window to find; that is not a failure.
             None if shell => Ok((None, false)),
-            None => Err(format!("{app} started, but its window was not found")),
+            None => Err(Unopened::NoWindow(format!(
+                "{app} started, but its window was not found"
+            ))),
         }
     }
 
@@ -10010,7 +11618,7 @@ mod tray {
             name: &str,
             opening: &Opening,
         ) -> Result<(Option<WindowInfo>, bool), String> {
-            carry_out(&mut self.0, name, opening)
+            carry_out(&mut self.0, name, opening).map_err(Unopened::message)
         }
     }
 
@@ -10053,7 +11661,7 @@ mod tray {
             &mut self,
             app: &str,
             opening: &Opening,
-        ) -> Result<(bool, Option<WindowView>), String> {
+        ) -> Result<(bool, Option<WindowView>), Unopened> {
             let (window, seen) = carry_out(&mut self.desktop, app, opening)?;
             let Some(window) = window else {
                 return Ok((seen, None));
@@ -10063,7 +11671,7 @@ mod tray {
                 class: window.class.clone(),
                 process: window.process.clone(),
             };
-            self.attach(window)?;
+            self.attach(window).map_err(Unopened::NoWindow)?;
             Ok((seen, Some(view)))
         }
 

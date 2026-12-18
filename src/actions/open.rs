@@ -225,13 +225,19 @@ pub fn is_shown(name: &str, shown: &str) -> bool {
 }
 
 /// Whether `name` repeats `caption`, a window title or selector the planner was shown:
-/// [`is_shown`], or the start of it, with or without a leading "the". Each of `name` and
-/// `caption` is compared as written and as [`target`] reads it.
+/// [`is_shown`], or the start of it, or any part of it after a leading "…", with or
+/// without a leading "the". Each of `name` and `caption` is compared as written and as
+/// [`target`] reads it.
 pub fn quotes_caption(name: &str, caption: &str) -> bool {
     let quotes = |name: &str, caption: &str| {
         let name = key(&flat(name));
         let name = name.trim_end_matches('…').trim_end();
-        is_shown(name, caption) || (!name.is_empty() && key(&flat(caption)).starts_with(name))
+        let caption_key = key(&flat(caption));
+        let part = match name.strip_prefix('…').map(str::trim_start) {
+            Some(inner) => !inner.is_empty() && caption_key.contains(inner),
+            None => !name.is_empty() && caption_key.starts_with(name),
+        };
+        is_shown(name, caption) || part
     };
     [name, operand(name)].into_iter().any(|name| {
         [caption, operand(caption)].into_iter().any(|caption| {
@@ -533,14 +539,30 @@ pub fn pick(answer: &str, labels: &[String]) -> Option<usize> {
 /// `text` as the activity log may hold it: a mail draft's recipients and words, and a
 /// link's query and fragment, are hidden.
 pub fn for_log(text: &str) -> String {
+    match private_part(text) {
+        Some((at, hidden)) => format!("{}{hidden}", &text[..at]),
+        None => text.to_owned(),
+    }
+}
+
+/// What [`for_log`] writes in place of a mail draft's recipients and words.
+pub const DRAFT_HIDDEN: &str = "[draft hidden]";
+/// What [`for_log`] writes in place of a link's query and fragment.
+pub const QUERY_HIDDEN: &str = "[query hidden]";
+
+/// Where the part of `text` that [`for_log`] hides starts, and what it writes instead: a
+/// mail draft's recipients and words after "mailto:", or a link's query and fragment
+/// after its "?" or "#", whichever comes first.
+pub fn private_part(text: &str) -> Option<(usize, &'static str)> {
     let lower = text.to_ascii_lowercase();
-    if let Some(at) = lower.find("mailto:") {
-        return format!("{}[draft hidden]", &text[..at + "mailto:".len()]);
-    }
-    match (lower.contains("://"), text.find(['?', '#'])) {
-        (true, Some(at)) => format!("{}[query hidden]", &text[..=at]),
-        _ => text.to_owned(),
-    }
+    let draft = lower
+        .find("mailto:")
+        .map(|at| (at + "mailto:".len(), DRAFT_HIDDEN));
+    let query = text
+        .find(['?', '#'])
+        .filter(|_| lower.contains("://"))
+        .map(|at| (at + 1, QUERY_HIDDEN));
+    draft.into_iter().chain(query).min_by_key(|(at, _)| *at)
 }
 
 /// What to tell the user when opening or switching to `text` was refused.

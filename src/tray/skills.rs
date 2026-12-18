@@ -398,6 +398,10 @@ impl ReplayUi for TrayReplay<'_> {
         self.log
             .record(Entry::replay(self.task, &event, &mut self.typed));
     }
+
+    fn in_window(&mut self, caption: &str) {
+        self.typed.see_window(caption);
+    }
 }
 
 /// Notes each step the tray runs in the journal, with the window it ran in, so

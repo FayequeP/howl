@@ -72,6 +72,14 @@ pub(super) struct Request {
     pub job: Job,
 }
 
+impl Request {
+    /// Whether the request types in front. The Try it demo never does: it sets its text
+    /// in the background, on Howl's own scratch note.
+    fn drives(&self) -> bool {
+        self.drive && !matches!(self.job, Job::Demo)
+    }
+}
+
 pub(super) struct Update {
     /// The request this update belongs to.
     pub id: u64,
@@ -410,7 +418,7 @@ fn work(
             stopped: &stopped,
             controls,
             preview: request.preview,
-            drive: request.drive,
+            drive: request.drives(),
         };
         let mut ask = |question: &Question| {
             planner::ask_on_ui(&|ask| post(UpdateKind::Ask(ask)), &stopped, question)
@@ -649,6 +657,22 @@ fn previewed<'t>(text: &'t str, presenter: &mut LivePresenter<'_>) -> &'t str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_try_it_demo_never_drives_even_with_drive_mode_on() {
+        let request = |job, drive| Request {
+            id: 1,
+            target: None,
+            pending: None,
+            answer: false,
+            preview: false,
+            drive,
+            job,
+        };
+        assert!(!request(Job::Demo, true).drives());
+        assert!(request(Job::Typed("type Hello into Subject".into()), true).drives());
+        assert!(!request(Job::Typed("type Hello into Subject".into()), false).drives());
+    }
     use crate::safety_controls::native::hook_probe;
     use howlpc::actions::input::{self, InputSink, InputStep, PlayError};
     use std::sync::PoisonError;
