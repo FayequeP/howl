@@ -132,9 +132,11 @@ held, or sent with no change confirmed, ends as "Not confirmed", not "Done", eve
 if its step was cancelled, unless a later action of that step retried it with a
 confirmed effect: the same use of the pointer (a click or double click for either)
 that Howl found aimed into the same window, within 16 pixels of the window and at
-the same UI element, at both ends for a drag. A hover, a scroll, a key press, a click
-on another element, or a point whose element Howl could not identify never makes it
-good.
+the same UI element, at both ends for a drag; where that element is no click target
+but a container, such as a canvas, the retry must also have changed the few pixels
+right around the held point. A hover, a scroll, a key press, a click on another
+element or on a painted neighbour, or a point whose element Howl could not identify
+never makes it good.
 
 Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
 `space`, `backspace`, `delete`, `insert`, `home`, `end`, `pageup`,

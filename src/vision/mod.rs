@@ -20,6 +20,8 @@ const MAX_ZOOM: f64 = 4.0;
 const CHANNEL_NOISE: u8 = 24;
 /// Fewer changed pixels than this is noise, such as a blinking caret at 100% scale.
 const MIN_CHANGED_PIXELS: usize = 64;
+/// Fewer changed pixels than this right around a point is noise.
+const MIN_SPOT_PIXELS: usize = 3;
 /// Neighbouring pixels whose brightness differs by more than this meet at an edge, such
 /// as a letter's or an icon's outline; a hover tint's own outline is fainter.
 const EDGE: u8 = 64;
@@ -288,6 +290,29 @@ pub fn changed_near(
         let area = area(before, point, size);
         changed(&crop(before, area), &crop(after, area))
     })
+}
+
+/// Whether the few pixels within `reach` of `(x, y)` changed from `before` to `after`
+/// beyond noise: at least [`MIN_SPOT_PIXELS`] of them, in frames of the same size.
+pub fn changed_at(before: &Frame, after: &Frame, (x, y): (u32, u32), reach: u32) -> bool {
+    if (before.width, before.height) != (after.width, after.height) {
+        return false;
+    }
+    let area = area(before, (x, y), (reach * 2 + 1, reach * 2 + 1));
+    crop(before, area)
+        .bgra
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(crop(after, area).bgra.as_chunks::<4>().0)
+        .filter(|(a, b)| {
+            a[..3]
+                .iter()
+                .zip(&b[..3])
+                .any(|(a, b)| a.abs_diff(*b) > CHANNEL_NOISE)
+        })
+        .count()
+        >= MIN_SPOT_PIXELS
 }
 
 /// Mark in `flickers`, one flag per pixel of `base`, each pixel that `frame` shows

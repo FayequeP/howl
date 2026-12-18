@@ -454,7 +454,10 @@ const RETRY_REACH: u32 = 16;
 /// Whether `later` retries point action `held`: the same use of the pointer, a click
 /// or double click for either, aimed, as the executor found both, into the same window
 /// at about the same pixel of it and the same UI element, at both ends for a drag. Where
-/// either was never aimed or no element was identified, nothing shows it is a retry.
+/// that element is no click target but a container, such as a canvas, `later` must also
+/// have changed the held end's own pixels, as a click on a painted neighbour does not.
+/// Where either was never aimed or no element was identified, nothing shows it is a
+/// retry.
 fn retries(held: &Act, later: &Act) -> bool {
     let (Op::Point { pointer: first, .. }, Op::Point { pointer: again, .. }) =
         (&held.action.op, &later.action.op)
@@ -474,22 +477,23 @@ fn retries(held: &Act, later: &Act) -> bool {
     same_use
         && first.window == again.window
         && first.ends.len() == again.ends.len()
-        && first
-            .ends
-            .iter()
-            .zip(&again.ends)
-            .all(|((a, one), (b, other))| {
-                a.x.abs_diff(b.x) <= RETRY_REACH
-                    && a.y.abs_diff(b.y) <= RETRY_REACH
-                    && one.is_some()
-                    && one == other
-            })
+        && first.ends.iter().zip(&again.ends).all(|(one, other)| {
+            one.at.x.abs_diff(other.at.x) <= RETRY_REACH
+                && one.at.y.abs_diff(other.at.y) <= RETRY_REACH
+                && one.element.is_some()
+                && one.element == other.element
+                && (one.click_target || again.changed.contains(&one.at))
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::planner::{action::Op, boundary::Control, reply::parse_line};
+    use crate::planner::{
+        action::{Op, Point},
+        boundary::{AimEnd, Control},
+        reply::parse_line,
+    };
 
     fn table() -> Snapshot {
         Snapshot {
@@ -517,7 +521,12 @@ mod tests {
     fn only_a_confirmed_retry_on_the_same_element_makes_good_a_held_point() {
         let aim = |x: u32, y: u32, element: Option<i32>| Aim {
             window: Some(7),
-            ends: vec![(crate::planner::Point { x, y }, element.map(|id| vec![id]))],
+            ends: vec![AimEnd {
+                at: Point { x, y },
+                element: element.map(|id| vec![id]),
+                click_target: true,
+            }],
+            changed: Vec::new(),
         };
         let held = r#"{"act":1,"step":1,"do":"click","at":[100,80],"what":"blue button"}"#;
         let click = r#"{"act":2,"step":1,"do":"click","at":[104,77],"what":"button"}"#;
@@ -577,6 +586,43 @@ mod tests {
                     "{later} aimed {aimed:?} after {held_as:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_retry_on_a_canvas_counts_only_once_it_changed_the_held_points_own_pixels() {
+        let held_at = Point { x: 123, y: 60 };
+        let aim = |x: u32, changed: Vec<Point>| Aim {
+            window: Some(7),
+            ends: vec![AimEnd {
+                at: Point { x, y: 60 },
+                element: Some(vec![-1]),
+                click_target: false,
+            }],
+            changed,
+        };
+        for (name, retry, cleared) in [
+            ("a painted neighbour changed", aim(133, Vec::new()), false),
+            ("the held target changed", aim(121, vec![held_at]), true),
+            (
+                "another earlier point changed",
+                aim(121, vec![Point { x: 300, y: 60 }]),
+                false,
+            ),
+        ] {
+            let mut queue = StepQueue::default();
+            for line in [
+                r#"{"step":1,"goal":"The square is red"}"#,
+                r#"{"act":1,"step":1,"do":"click","at":[123,60],"what":"square"}"#,
+                r#"{"act":2,"step":1,"do":"click","at":[125,60],"what":"square"}"#,
+            ] {
+                apply(&mut queue, line).unwrap();
+            }
+            queue.aim(1, aim(123, Vec::new()));
+            queue.record(1, ActState::Failed("held".into()));
+            queue.aim(2, retry);
+            queue.record(2, ActState::Verified("the window changed".into()));
+            assert_eq!(queue.unconfirmed_points().count() == 0, cleared, "{name}");
         }
     }
 

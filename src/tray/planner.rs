@@ -23,9 +23,9 @@ use howlpc::{
     },
     llm::{LocalModelError, LocalSettings, LocalSettingsFile, ModelSpec},
     planner::{
-        ActState, Action, Aim, Approval, ApprovalRequest, Approver, Boundaries, Clock, Control,
-        Evidence, Execution, Executor, Image, Impact, Inbox, Limits, Model, ModelError, Observer,
-        Op, Outcome, Point, Pointer, Prompt, Snapshot as Table, StepState, Stuck, Task,
+        ActState, Action, Aim, AimEnd, Approval, ApprovalRequest, Approver, Boundaries, Clock,
+        Control, Evidence, Execution, Executor, Image, Impact, Inbox, Limits, Model, ModelError,
+        Observer, Op, Outcome, Point, Pointer, Prompt, Snapshot as Table, StepState, Stuck, Task,
         safety::{self, Slot},
     },
     safety::{
@@ -70,6 +70,9 @@ const THIN_TABLE: usize = 4;
 /// The client-area pixels around a point that must look as in the screenshot when a
 /// point action is sent.
 const NEAR_POINT: (u32, u32) = (240, 120);
+/// How far from a point, in pixels, its target's own pixels reach for telling a retry on
+/// a canvas from a click on a painted neighbour.
+const OWN_PIXELS: u32 = 2;
 /// Half the side of the outline shown around a point before a point action.
 const POINT_OUTLINE: i32 = 12;
 
@@ -527,6 +530,8 @@ struct State<'d, 'p> {
     seen: Option<String>,
     /// Where the last point action was aimed, for the planner's queue.
     aimed: Option<Aim>,
+    /// The window and end of every point action this task aimed, as in [`Aim`].
+    pointed: Vec<(Option<u64>, Point)>,
     /// The window the latest app launch produced, for the step hook.
     launched: Option<WindowView>,
     halt: Option<Halt>,
@@ -872,14 +877,16 @@ impl State<'_, '_> {
             ends: ends
                 .iter()
                 .zip(&spots)
-                .map(|(end, spot)| {
-                    (
-                        *end,
-                        spot.found.as_ref().and_then(|found| found.identity.clone()),
-                    )
+                .map(|(end, spot)| AimEnd {
+                    at: *end,
+                    element: spot.found.as_ref().and_then(|found| found.identity.clone()),
+                    click_target: spot.found.as_ref().is_some_and(|found| found.click_target),
                 })
                 .collect(),
+            changed: Vec::new(),
         });
+        let earlier = self.pointed.clone();
+        self.pointed.extend(ends.iter().map(|end| (window, *end)));
         let password = |spot: &Spot| spot.found.as_ref().and_then(|found| found.password);
         if let Pointer::Drag(_) = pointer
             && (password(&spots[0]) == Some(true) || password(&spots[1]) != Some(false))
@@ -1013,6 +1020,22 @@ impl State<'_, '_> {
         }
         match played {
             Ok(changed) => {
+                if changed
+                    && let (Ok(now), Some(shot), Some(aimed)) = (
+                        self.desk.capture(),
+                        self.seeing.sent.as_ref(),
+                        self.aimed.as_mut(),
+                    )
+                {
+                    aimed.changed = earlier
+                        .iter()
+                        .filter(|(earlier, at)| {
+                            *earlier == window
+                                && vision::changed_at(&shot.frame, &now, (at.x, at.y), OWN_PIXELS)
+                        })
+                        .map(|(_, at)| *at)
+                        .collect();
+                }
                 log(
                     self,
                     StepOutcome::Completed(if changed {
@@ -1597,6 +1620,8 @@ pub struct PlanTask {
     task: Task,
     ids: Ids,
     typed: Typed,
+    /// See [`State::pointed`].
+    pointed: Vec<(Option<u64>, Point)>,
     /// For a task that finishes a saved task's replay: why the replay stopped, said
     /// first when the task itself runs nothing.
     replayed: Option<String>,
@@ -1620,6 +1645,7 @@ pub fn task(instruction: &str) -> PlanTask {
         task: Task::new(instruction, Limits::default()),
         ids: Ids::default(),
         typed: Typed::default(),
+        pointed: Vec::new(),
         replayed: None,
     }
 }
@@ -1638,6 +1664,7 @@ pub fn finish_replay(rest: &Rest, typed: Typed, replayed: &str) -> PlanTask {
         ),
         ids: Ids::default(),
         typed,
+        pointed: Vec::new(),
         replayed: Some(replayed.to_owned()),
     }
 }
@@ -1827,6 +1854,7 @@ pub fn run(
         progress: "Step 1".into(),
         seen: None,
         aimed: None,
+        pointed: std::mem::take(&mut planned.pointed),
         launched: None,
         halt: None,
         timeout,
@@ -1852,6 +1880,7 @@ pub fn run(
     let last = state.last;
     let words = state.words;
     planned.typed = state.typed;
+    planned.pointed = state.pointed;
     let typed = &planned.typed;
     let target_of = |op: &Op| {
         let read = last.as_ref()?;
@@ -3352,6 +3381,58 @@ mod tests {
             let mut canvas = Canvas::blank(256, 128);
             canvas.found = Some(found("Blue Square", Role::Button, 111));
             canvas.found_right = Some(found("Grid", Role::Button, 222));
+            canvas.repaints_when_read = true;
+            rig.desk.canvas = Some(canvas);
+            let mut plan = task("paint the blue square red");
+            let mut first = model(&[
+                &[
+                    r#"{"step":1,"goal":"The blue square is painted red"}"#,
+                    r#"{"act":1,"step":1,"do":"click","at":[123,60],"what":"Blue Square"}"#,
+                ],
+                &[r#"{"ask":"Try again?"}"#],
+            ])
+            .seeing();
+            rig.run(&mut plan, &mut first, true, usize::MAX);
+            assert!(!pointed(&rig), "held");
+            rig.desk.canvas.as_mut().unwrap().repaints_when_read = false;
+            plan.instruct("Try again.");
+            let mut second = model(&[
+                &[
+                    r#"{"step":1,"goal":"The blue square is painted red"}"#,
+                    retry,
+                ],
+                &[r#"{"done":"Painted the blue square red."}"#],
+            ])
+            .seeing();
+            let ended = rig.run(&mut plan, &mut second, true, usize::MAX);
+            assert!(pointed(&rig), "{retry}");
+            assert_eq!(
+                ended.result.outcome == StepOutcome::Completed(Verification::Verified),
+                verified,
+                "{retry}: {}",
+                ended.result.message
+            );
+        }
+    }
+
+    #[test]
+    fn a_click_on_a_canvas_makes_good_a_held_click_only_where_it_changed_the_held_spot() {
+        for (retry, verified) in [
+            (
+                r#"{"act":2,"step":1,"do":"click","at":[133,60],"what":"Grid"}"#,
+                false,
+            ),
+            (
+                r#"{"act":2,"step":1,"do":"click","at":[135,60],"what":"Grid"}"#,
+                false,
+            ),
+            (
+                r#"{"act":2,"step":1,"do":"click","at":[121,60],"what":"Blue Square"}"#,
+                true,
+            ),
+        ] {
+            let mut rig = canvas_rig();
+            let mut canvas = Canvas::blank(256, 128);
             canvas.repaints_when_read = true;
             rig.desk.canvas = Some(canvas);
             let mut plan = task("paint the blue square red");

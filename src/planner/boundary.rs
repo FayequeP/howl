@@ -150,13 +150,26 @@ pub trait Executor {
     }
 }
 
-/// Where a point action was aimed, as the executor itself found it: the window, and at
-/// each end the pixel of its client area and the runtime identity of the UI element
-/// there, when one was found.
+/// Where a point action was aimed, as the executor itself found it: the window and each
+/// end, and once it had a visible effect, which earlier point actions' own pixels in
+/// that window it changed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Aim {
     pub window: Option<u64>,
-    pub ends: Vec<(Point, Option<Vec<i32>>)>,
+    pub ends: Vec<AimEnd>,
+    /// The ends of earlier point actions in the same window, as they were aimed, whose
+    /// few pixels right around them this action changed.
+    pub changed: Vec<Point>,
+}
+
+/// One end of a point action: the pixel of the window's client area, and the runtime
+/// identity of the UI element there, when one was found, and whether that element is
+/// itself a click target, not a container such as a canvas or pane.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AimEnd {
+    pub at: Point,
+    pub element: Option<Vec<i32>>,
+    pub click_target: bool,
 }
 
 /// What the observer saw after an action. Only `Changed` counts as progress.
