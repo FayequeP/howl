@@ -14,53 +14,110 @@ pub const REPLY_TAIL: Duration = Duration::from_millis(300);
 /// reply must un-mute as soon as it ends, not when the 8 s watch window fires.
 pub const MUTE_POLL: Duration = Duration::from_millis(50);
 
+/// How long a reply that was asked to speak may take to start. SAPI reports no
+/// running state until the audio starts, so the mute cannot end before this.
+const START_WAIT: Duration = Duration::from_secs(2);
+
+/// How long an ended reply is remembered: an utterance heard during it can be
+/// delivered seconds later, still stamped with when it began.
+const KEEP_ENDED: Duration = Duration::from_secs(10);
+
+/// One spoken reply and the window its echo is dropped in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Reply {
+    started: Instant,
+    /// The voice was seen speaking. Only a reply that played can be over.
+    played: bool,
+    /// When the mute ends: the reply's audio end plus the tail, or the start
+    /// deadline when the voice never started.
+    ended: Option<Instant>,
+}
+
+impl Reply {
+    fn hears(&self, at: Instant) -> bool {
+        at >= self.started && self.ended.is_none_or(|ended| at < ended)
+    }
+
+    fn active(&self, now: Instant) -> bool {
+        self.ended.is_none_or(|ended| now < ended)
+    }
+}
+
 /// The mute that keeps the open microphone from hearing Howl's own spoken reply. It
 /// follows the voice's real end, not the Esc-twice watch window: a short reply mutes
-/// only for as long as it plays.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// only for as long as it plays. Every reply keeps its own window, so the echo of an
+/// earlier one is still dropped while the next one plays.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReplyMute {
-    /// When the reply that may still play began.
-    started: Option<Instant>,
-    /// When the mute ends: the reply's audio end plus the tail, once that is known.
-    until: Option<Instant>,
+    /// Newest last. Ended replies are kept for a while, then dropped.
+    replies: VecDeque<Reply>,
 }
 
 impl ReplyMute {
-    /// A reply started.
+    /// A reply started. Earlier windows are kept: their echoes can still arrive.
     pub fn started(&mut self, now: Instant) {
-        self.started = Some(now);
-        self.until = None;
+        if let Some(last) = self.replies.back_mut()
+            && last.ended.is_none()
+        {
+            // The new reply cuts the old one off: its audio ended at the latest now.
+            last.played = true;
+            last.ended = Some(now + REPLY_TAIL);
+        }
+        self.replies.push_back(Reply {
+            started: now,
+            played: false,
+            ended: None,
+        });
+        self.forget_old(now);
     }
 
     /// The voice's state now, from the speech engine.
     pub fn poll(&mut self, now: Instant, speaking: bool) {
-        if speaking {
-            self.started.get_or_insert(now);
-            self.until = None;
-        } else if self.started.take().is_some() {
-            self.until = Some(now + REPLY_TAIL);
+        let ended = self.replies.back().is_none_or(|last| last.ended.is_some());
+        if ended {
+            // Speaking again after the last reply ended is a new one: SAPI can start
+            // a sentence the tray never asked for (a queued reply, a sound).
+            if speaking {
+                self.replies.push_back(Reply {
+                    started: now,
+                    played: true,
+                    ended: None,
+                });
+            }
+        } else {
+            let last = self.replies.back_mut().expect("a reply is playing");
+            if speaking {
+                last.played = true;
+            } else if last.played {
+                last.ended = Some(now + REPLY_TAIL);
+            } else if now >= last.started + START_WAIT {
+                // The voice never started: end it there, tail included, so the mute
+                // cannot run forever.
+                last.ended = Some(last.started + START_WAIT + REPLY_TAIL);
+            }
         }
+        self.forget_old(now);
     }
 
     /// The reply was silenced: replies were turned off, or a stop key cut it.
     pub fn silenced(&mut self, now: Instant) {
-        if self.started.take().is_some() {
-            self.until = Some(now + REPLY_TAIL);
+        if let Some(last) = self.replies.back_mut()
+            && last.ended.is_none()
+        {
+            last.ended = Some(now + REPLY_TAIL);
         }
+        self.forget_old(now);
     }
 
-    /// Whether speech heard at `at` is Howl's own reply coming back. The deadline is
-    /// kept after it passes, so speech captured during the mute is still known to be.
+    /// Whether speech heard at `at` is Howl's own reply coming back. Windows are
+    /// kept after they pass, so speech captured during one is still known to be.
     pub fn muted_at(&self, at: Instant) -> bool {
-        match self.until {
-            Some(until) => at < until,
-            None => self.started.is_some_and(|started| at >= started),
-        }
+        self.replies.iter().any(|reply| reply.hears(at))
     }
 
     /// Whether the voice may still speak or its tail is still running, for the timer.
     pub fn active(&self, now: Instant) -> bool {
-        self.started.is_some() || self.until.is_some_and(|until| now < until)
+        self.replies.iter().any(|reply| reply.active(now))
     }
 
     /// How long to wait before asking the voice again, or nothing when it is over and
@@ -68,6 +125,19 @@ impl ReplyMute {
     pub fn poll_in(&self, now: Instant) -> Option<Duration> {
         self.active(now).then_some(MUTE_POLL)
     }
+
+    fn forget_old(&mut self, now: Instant) {
+        self.replies
+            .retain(|reply| reply.ended.is_none_or(|ended| ended + KEEP_ENDED > now));
+    }
+}
+
+/// Start the mute for a reply that is about to be spoken, and give the poll it needs.
+/// Every reply starts here, whether it is said through `App::say` or from inside a
+/// dialog like the saved-task delete prompt.
+pub fn reply_started(mute: &mut ReplyMute, now: Instant) -> Option<Duration> {
+    mute.started(now);
+    mute.poll_in(now)
 }
 
 /// "Hands-free mic" in the tray menu, and the microphone it opens on a tap of the
@@ -312,6 +382,7 @@ mod tests {
         let start = Instant::now();
         let mut mute = ReplyMute::default();
         mute.started(start);
+        mute.poll(start + Duration::from_millis(100), true);
         mute.poll(start + Duration::from_millis(300), false);
         assert!(mute.muted_at(start + Duration::from_millis(500)));
         assert!(!mute.muted_at(start + Duration::from_millis(700)));
@@ -353,10 +424,88 @@ mod tests {
     }
 
     #[test]
+    fn two_replies_keep_both_mute_windows() {
+        // Reply 1 plays 0-0.8 s and reply 2 starts at 1.5 s.
+        let start = Instant::now();
+        let mut mute = ReplyMute::default();
+        mute.started(start);
+        mute.poll(start + Duration::from_millis(100), true);
+        mute.poll(start + Duration::from_millis(800), false);
+        mute.started(start + Duration::from_millis(1500));
+        mute.poll(start + Duration::from_millis(1600), true);
+        // Reply 1's echo, delivered late, is still inside its own window.
+        assert!(mute.muted_at(start + Duration::from_millis(500)));
+        // A real instruction between the replies is not.
+        assert!(!mute.muted_at(start + Duration::from_millis(1200)));
+    }
+
+    #[test]
+    fn the_delete_prompt_mutes_the_open_mic() {
+        // The delete prompt is spoken from inside its dialog, through the same
+        // reply_started as any other reply: what the room hears of it is dropped even
+        // after the dialog closes.
+        let start = Instant::now();
+        let mut mute = ReplyMute::default();
+        assert!(
+            reply_started(&mut mute, start).is_some(),
+            "the poll is armed"
+        );
+        mute.poll(start + Duration::from_millis(400), true);
+        let heard = start + Duration::from_millis(300);
+        mute.poll(start + Duration::from_millis(900), false);
+        assert!(mute.muted_at(heard));
+    }
+
+    #[test]
+    fn a_reply_that_starts_late_is_still_muted() {
+        // SAPI reports 0 ("waiting to speak") for 600 ms before the audio starts, and
+        // the reply plays until 1.4 s.
+        let start = Instant::now();
+        let mut mute = ReplyMute::default();
+        mute.started(start);
+        mute.poll(start + Duration::from_millis(50), false);
+        // The sound began just before the poll that first saw the voice.
+        let began_before_the_poll = start + Duration::from_millis(600);
+        mute.poll(start + Duration::from_millis(620), true);
+        assert!(
+            mute.muted_at(began_before_the_poll),
+            "the early 0 state did not end the mute"
+        );
+        assert!(
+            mute.muted_at(start + Duration::from_millis(700)),
+            "began while it played"
+        );
+        mute.poll(start + Duration::from_millis(1400), false);
+        assert!(
+            !mute.muted_at(start + Duration::from_millis(1800)),
+            "after its tail"
+        );
+    }
+
+    #[test]
+    fn a_reply_that_never_starts_unmutes_after_2s() {
+        // SAPI stays at 0: the reply is taken as over at 2 s, plus its tail.
+        let start = Instant::now();
+        let mut mute = ReplyMute::default();
+        mute.started(start);
+        mute.poll(start + Duration::from_millis(50), false);
+        mute.poll(start + Duration::from_millis(2000), false);
+        assert!(
+            mute.muted_at(start + Duration::from_millis(1500)),
+            "still waiting for it"
+        );
+        assert!(
+            !mute.muted_at(start + Duration::from_millis(2500)),
+            "given up by then"
+        );
+    }
+
+    #[test]
     fn speech_in_the_tail_after_a_reply_is_dropped() {
         let start = Instant::now();
         let mut mute = ReplyMute::default();
         mute.started(start);
+        mute.poll(start + Duration::from_millis(100), true);
         mute.poll(start + Duration::from_millis(800), false);
         assert!(mute.muted_at(start + Duration::from_millis(900)));
         assert!(mute.muted_at(start + Duration::from_millis(1050)));
@@ -370,6 +519,7 @@ mod tests {
         let mut mute = ReplyMute::default();
         mute.started(start);
         let heard = start + Duration::from_millis(500);
+        mute.poll(start + Duration::from_millis(100), true);
         mute.poll(start + Duration::from_millis(800), false);
         assert!(mute.muted_at(heard));
         assert!(!mute.muted_at(start + Duration::from_secs(2)));

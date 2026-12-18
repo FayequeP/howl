@@ -7,7 +7,7 @@ use crate::{
     listen::{HandsFree, Heard},
     live::{self, TargetWindow},
     models_window,
-    open_mic::{MUTE_POLL, OpenMic, ReplyMute},
+    open_mic::{self, OpenMic, ReplyMute},
     planner,
     push_to_talk::{DoubleTap, Event, Status},
     reply_speech::{self, ReplyVoice, SpeakSetting, SpeakingWindow},
@@ -909,8 +909,7 @@ impl App {
         } else {
             self.speech.switched_off(&mut self.speech_window);
             // The cut audio still rings in the room: mute for its tail too.
-            self.reply_mute.silenced(Instant::now());
-            self.watch_reply_mute();
+            self.silence_reply_mute();
             let _ = unsafe { KillTimer(Some(self.command), SPEECH_TIMER) };
             self.render_voice_status();
         }
@@ -922,9 +921,8 @@ impl App {
         if !self.speech.enabled() {
             return;
         }
-        self.reply_mute.started(Instant::now());
+        self.begin_reply();
         self.speech.reply(text);
-        self.watch_reply_mute();
         self.watch_speech();
     }
 
@@ -932,8 +930,7 @@ impl App {
     fn hush(&mut self) {
         self.speech.stop();
         self.speech_window.silenced();
-        self.reply_mute.silenced(Instant::now());
-        self.watch_reply_mute();
+        self.silence_reply_mute();
         let _ = unsafe { KillTimer(Some(self.command), SPEECH_TIMER) };
     }
 
@@ -958,9 +955,18 @@ impl App {
         }
     }
 
-    /// Arm the mute's short poll, which asks the voice whether the reply is over.
-    fn watch_reply_mute(&mut self) {
-        self.arm_mute_timer(MUTE_POLL);
+    /// Start the mute for a reply that is about to be spoken, and its short poll.
+    fn begin_reply(&mut self) {
+        if let Some(after) = open_mic::reply_started(&mut self.reply_mute, Instant::now()) {
+            self.arm_mute_timer(after);
+        }
+    }
+
+    /// A reply was silenced: keep its tail muted and the poll running until it is over.
+    fn silence_reply_mute(&mut self) {
+        let now = Instant::now();
+        self.reply_mute.silenced(now);
+        self.poll_mute_timer(now);
     }
 
     fn arm_mute_timer(&mut self, after: Duration) {
@@ -979,6 +985,12 @@ impl App {
     fn poll_reply_mute(&mut self) {
         let now = Instant::now();
         self.reply_mute.poll(now, self.speech.speaking());
+        self.poll_mute_timer(now);
+    }
+
+    /// Keep the poll armed while the reply or its tail may still play, and stop it
+    /// when nothing is left.
+    fn poll_mute_timer(&mut self, now: Instant) {
         match self.reply_mute.poll_in(now) {
             Some(after) => self.arm_mute_timer(after),
             None => {
@@ -1657,6 +1669,7 @@ impl App {
                     unsafe { set_text(self.result, STILL_WORKING) };
                     return;
                 }
+                self.begin_reply();
                 self.watch_speech();
                 let stop = self.controls.fresh_any_stop_check();
                 let speech = &self.speech;
