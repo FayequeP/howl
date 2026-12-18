@@ -6,7 +6,7 @@
 use crate::{
     activity_log::{
         Answer, CHARACTER_KEY, Entry, HIDDEN_INSTRUCTION, STOPPED_ANSWER, Typed, control_text,
-        hidden_for_log, types_a_character,
+        types_a_character,
     },
     shell::brief,
 };
@@ -102,7 +102,9 @@ fn logged(parts: &[Part], typed: &Typed, value: Option<&str>) -> String {
         return CHARACTER_KEY.to_owned();
     }
     let holds = |part: &Part| match (part, value) {
-        (Part::Given(text), Some(value)) => Typed::default().hide_with(text, Some(value)) != *text,
+        (Part::Given(text), Some(value)) => {
+            Typed::default().hide_with(text, Some(value)) != Typed::default().hide(text)
+        }
         _ => false,
     };
     if value.is_some() && !parts.iter().any(holds) {
@@ -112,7 +114,7 @@ fn logged(parts: &[Part], typed: &Typed, value: Option<&str>) -> String {
     parts
         .iter()
         .map(|part| match part {
-            Part::Given(text) => hidden_for_log(text, |text| typed.hide_with(text, value)),
+            Part::Given(text) => typed.hide_with(text, value),
             Part::Words(text) | Part::Keys(text) => text.clone(),
             Part::Control { role, name } => {
                 let label = control_text(name, *role, typing.as_ref(), typed, "");

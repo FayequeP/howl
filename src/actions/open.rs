@@ -545,16 +545,21 @@ pub fn for_log(text: &str) -> String {
     }
 }
 
+/// What [`for_log`] writes in place of a mail draft's recipients and words.
+pub const DRAFT_HIDDEN: &str = "[draft hidden]";
+/// What [`for_log`] writes in place of a link's query and fragment.
+pub const QUERY_HIDDEN: &str = "[query hidden]";
+
 /// Where the part of `text` that [`for_log`] hides starts, and what it writes instead: a
 /// mail draft's recipients and words after "mailto:", or a link's query and fragment
 /// after its "?" or "#".
 pub fn private_part(text: &str) -> Option<(usize, &'static str)> {
     let lower = text.to_ascii_lowercase();
     if let Some(at) = lower.find("mailto:") {
-        return Some((at + "mailto:".len(), "[draft hidden]"));
+        return Some((at + "mailto:".len(), DRAFT_HIDDEN));
     }
     match (lower.contains("://"), text.find(['?', '#'])) {
-        (true, Some(at)) => Some((at + 1, "[query hidden]")),
+        (true, Some(at)) => Some((at + 1, QUERY_HIDDEN)),
         _ => None,
     }
 }

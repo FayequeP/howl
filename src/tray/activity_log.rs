@@ -412,23 +412,26 @@ fn instruction_after(clause: &str, operation: Option<&Operation>, typed: &Typed)
     if typed.names_a_window(clause) {
         return HIDDEN_INSTRUCTION.to_string();
     }
-    hidden_for_log(clause.trim(), |clause| {
-        typed_hidden(clause, operation, typed)
-    })
+    let instruction = typed_hidden(clause.trim(), operation, typed);
+    let (parts, _) = typed.split(operation.and_then(typed_text));
+    if leaks(&instruction, &parts) {
+        return HIDDEN_INSTRUCTION.to_string();
+    }
+    instruction
 }
 
 /// `clause` with the value `operation` types, and the text in `typed`, hidden, as
 /// [`instruction_after`] hides them before a mail draft or a link's query.
 fn typed_hidden(clause: &str, operation: Option<&Operation>, typed: &Typed) -> String {
     let (parts, words) = typed.split(None);
-    let earlier = || hide(clause, &parts, &words).unwrap_or_else(|| clause.to_string());
+    let earlier = || hide(clause, &parts, &words).0;
     match operation.and_then(typed_text).map(str::trim) {
-        Some(value) if !value.is_empty() => match hide(clause, &[known(value)], &[]) {
-            Some(_) => {
+        Some(value) if !value.is_empty() => match hide(clause, &[known(value)], &[]).1 {
+            true => {
                 let parts: Vec<Vec<Glyph>> = parts.iter().cloned().chain([known(value)]).collect();
-                hide(clause, &parts, &words).unwrap_or_else(|| HIDDEN_INSTRUCTION.to_string())
+                hide(clause, &parts, &words).0
             }
-            None => HIDDEN_INSTRUCTION.to_string(),
+            false => HIDDEN_INSTRUCTION.to_string(),
         },
         Some(_) => earlier(),
         None if operation.is_none() => NOT_UNDERSTOOD.to_string(),
@@ -455,9 +458,7 @@ pub fn control_text(
     if typed.names_a_window(name) {
         return window_label(None, typed);
     }
-    let label = hidden_for_log(name, |name| {
-        typed.hide_with(name, operation.and_then(typed_text))
-    });
+    let label = typed.hide_with(name, operation.and_then(typed_text));
     match role {
         Role::Edit => "edit box".into(),
         Role::Document => "document".into(),
@@ -594,9 +595,12 @@ impl Typed {
         }
     }
 
-    /// `text`, which an app wrote, with every value typed so far replaced: one of three
-    /// or more characters wherever it occurs, a shorter one where it stands as a whole
-    /// word, so a single letter never garbles the words around it.
+    /// `text`, which an app or the model wrote, as the log may hold it: every value typed
+    /// so far replaced, one of three or more characters wherever it occurs, a shorter one
+    /// where it stands as a whole word, so a single letter never garbles the words around
+    /// it; and a mail draft or a link's query hidden, as [`open::for_log`] hides it. All of
+    /// them are found on `text` as written and hidden in one pass. When a trace of either
+    /// is still left, [`leaks`], the whole text is hidden.
     pub fn hide(&self, text: &str) -> String {
         self.hide_with(text, None)
     }
@@ -604,7 +608,11 @@ impl Typed {
     /// [`Typed::hide`], with `current` typed too.
     pub fn hide_with(&self, text: &str, current: Option<&str>) -> String {
         let (parts, words) = self.split(current);
-        hide(text, &parts, &words).unwrap_or_else(|| text.to_string())
+        let (hidden, _) = hide(text, &parts, &words);
+        if leaks(&hidden, &parts) {
+            return HIDDEN_TEXT.to_string();
+        }
+        hidden
     }
 
     /// The values typed so far and `current`, split into those [`Typed::hide`] hides
@@ -742,9 +750,14 @@ fn joined(edge: Option<&Glyph>, mut beside: impl Iterator<Item = char>, joiners:
 
 /// Replace in `clause` every case-insensitive occurrence of any of `parts`, and of any
 /// of `words` where no letter or digit is joined to it, the longest first where they
-/// overlap, in one pass, so a replacement is never searched again; `None` when none
-/// occurs, so the caller can hide the whole instruction.
-fn hide(clause: &str, parts: &[Vec<Glyph>], words: &[Vec<Glyph>]) -> Option<String> {
+/// overlap, and a mail draft or a link's query from where [`open::private_part`] finds
+/// it, all found on `clause` as written and hidden in one pass, so a replacement is
+/// never searched again and a typed value that runs into the draft or query hides it
+/// too. Also returns whether any typed value occurs, so the caller can hide the whole
+/// instruction when it does not.
+fn hide(clause: &str, parts: &[Vec<Glyph>], words: &[Vec<Glyph>]) -> (String, bool) {
+    let private = open::private_part(clause);
+    let cut = private.map_or(clause.len(), |(at, _)| at);
     let mut hidden = String::with_capacity(clause.len());
     let mut found = false;
     let mut at = 0;
@@ -760,16 +773,50 @@ fn hide(clause: &str, parts: &[Vec<Glyph>], words: &[Vec<Glyph>]) -> Option<Stri
             .filter(|length| *length > 0)
             .max();
         if let Some(length) = longest {
-            hidden.push_str(HIDDEN_TEXT);
+            if at < cut {
+                hidden.push_str(HIDDEN_TEXT);
+            }
             at += length;
             found = true;
             continue;
         }
         let next = clause[at..].chars().next().map_or(1, char::len_utf8);
-        hidden.push_str(&clause[at..at + next]);
+        if at < cut {
+            hidden.push_str(&clause[at..at + next]);
+        }
         at += next;
     }
-    found.then_some(hidden)
+    if let Some((_, private)) = private {
+        hidden.push_str(private);
+    }
+    (hidden, found)
+}
+
+/// Whether `logged`, without the marks that stand for hidden text, still holds a trace of
+/// what the log never keeps: a mail draft or a link's query, or four characters in a
+/// row, with no space among them, of any of `values`.
+fn leaks(logged: &str, values: &[Vec<Glyph>]) -> bool {
+    let left = [HIDDEN_TEXT, open::DRAFT_HIDDEN, open::QUERY_HIDDEN]
+        .iter()
+        .fold(logged.to_owned(), |left, mark| left.replace(mark, " "));
+    if open::private_part(&left).is_some_and(|(at, _)| !left[at..].trim().is_empty()) {
+        return true;
+    }
+    let left = left.to_lowercase();
+    values.iter().any(|value| {
+        value.windows(4).any(|run| {
+            let run: Option<String> = run
+                .iter()
+                .map(|glyph| match glyph {
+                    Glyph::Known(c) if !c.is_whitespace() => {
+                        Some(c.to_lowercase().collect::<String>())
+                    }
+                    _ => None,
+                })
+                .collect();
+            run.is_some_and(|run| left.contains(&run))
+        })
+    })
 }
 
 /// The byte length of the start of `haystack` that equals `needle`, ignoring case.
@@ -937,20 +984,6 @@ pub fn whole(text: &str) -> String {
     match clean.trim() {
         "" => "-".into(),
         clean => clean.to_owned(),
-    }
-}
-
-/// `text` as the log may hold it: `hide` hides typed text in `text` as written, then a
-/// mail draft or a link's query, found in `text` as written, is hidden in what is left,
-/// so neither hiding keeps the other from matching. A typed value that reaches into the
-/// draft or query hides it as a whole.
-pub fn hidden_for_log(text: &str, hide: impl FnOnce(&str) -> String) -> String {
-    let hidden = hide(text);
-    match open::private_part(text) {
-        Some((at, marker)) if hidden.ends_with(&text[at..]) => {
-            format!("{}{marker}", &hidden[..hidden.len() - (text.len() - at)])
-        }
-        _ => open::for_log(&hidden),
     }
 }
 
@@ -2263,6 +2296,27 @@ mod tests {
             ] {
                 assert!(!lines.iter().any(|line| line.contains(value)), "{lines:#?}");
             }
+        }
+
+        #[test]
+        fn a_replayed_mail_address_never_uncovers_the_draft_of_a_link_that_repeats_it() {
+            let mut saved = task(MAILTO);
+            saved.steps[1] = control(
+                Role::Edit,
+                "Text editor",
+                TaskOperation::Set(Template::literal("mailto:demo@example.invalid")),
+            );
+            let lines = replay_logged("replay-address", &saved, Answer::Approved, None);
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("action: click") && line.contains("result: done")),
+                "{lines:#?}"
+            );
+            assert!(
+                !lines.iter().any(|line| line.contains("SyntheticDraftBody")),
+                "{lines:#?}"
+            );
         }
 
         #[test]

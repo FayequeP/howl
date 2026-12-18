@@ -755,10 +755,8 @@ impl State<'_, '_> {
                 Slot::Option(text) | Slot::Label(text) if self.names_a_window(text) => {
                     activity_log::window_label(None, &typed)
                 }
-                Slot::App(text) => safety::quote(&typed.hide(&open::for_log(text)), 60),
-                Slot::Option(text) | Slot::Label(text) => {
-                    safety::quote(&typed.hide(&open::for_log(text)), 60)
-                }
+                Slot::App(text) => safety::quote(&typed.hide(text), 60),
+                Slot::Option(text) | Slot::Label(text) => safety::quote(&typed.hide(text), 60),
             }),
         };
         let action = match (op, loop_operation(op)) {
@@ -767,7 +765,7 @@ impl State<'_, '_> {
                 activity_log::CHARACTER_KEY.to_owned()
             }
             (Op::Press { keys, .. }, None) => format!("press {keys}"),
-            (Op::Open { app }, None) => format!("open {}", typed.hide(&open::for_log(app))),
+            (Op::Open { app }, None) => format!("open {}", typed.hide(app)),
             (Op::Point { at, .. }, None) => format!("{} at {},{}", op.verb(), at.x, at.y),
             (_, None) => op.verb().to_owned(),
         };
@@ -8484,6 +8482,164 @@ mod tests {
         );
         assert_eq!(person.1[1].description, person.1[0].description);
         assert!(replayed.borrow().is_empty(), "{:?}", replayed.borrow());
+    }
+
+    /// Runs the grammar on "type `typed` into Search box, then click `label`" in a form
+    /// with that box and a button named `label`, and returns the log lines.
+    fn grammar_typed_then_clicked(typed: &str, label: &'static str) -> Vec<String> {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Example form",
+            &[(Role::Edit, "Search box"), (Role::Button, label)],
+            &rig.log,
+        );
+        let mut model = model(&[]);
+        tray_instruction(
+            &mut rig,
+            &format!("type {typed} into Search box, then click {label}"),
+            &mut model,
+        );
+        assert!(model.prompts.is_empty(), "the grammar ran it");
+        assert_eq!(
+            rig.actions(),
+            [
+                format!("type {typed:?} into Search box"),
+                format!("click {label}")
+            ]
+        );
+        let lines = rig.log_lines();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("action: click | result: done")),
+            "{lines:#?}"
+        );
+        lines
+    }
+
+    #[test]
+    fn a_typed_mail_address_never_uncovers_the_draft_of_a_link_that_repeats_it() {
+        let lines = grammar_typed_then_clicked(
+            "mailto:demo@example.invalid",
+            "Contact mailto:demo@example.invalid?body=SyntheticDraftBody",
+        );
+        assert_hidden(&lines, "SyntheticDraftBody");
+        let lines = grammar_typed_then_clicked(
+            "mailto:demo",
+            "Contact mailto:demo@example.invalid?body=SyntheticDraftBody",
+        );
+        assert_no_mailto_data(&lines);
+    }
+
+    #[test]
+    fn a_typed_link_never_uncovers_the_query_of_a_longer_link_that_starts_with_it() {
+        let lines = grammar_typed_then_clicked(
+            "https://example.invalid/lookup?query=Demo",
+            "Reference https://example.invalid/lookup?query=DemoSyntheticQuery",
+        );
+        assert_hidden(&lines, "SyntheticQuery");
+    }
+
+    #[test]
+    fn a_planner_click_never_uncovers_a_draft_or_query_after_typed_text_that_starts_it() {
+        for (typed, label, private) in [
+            (
+                "mailto:demo@example.invalid",
+                "mailto:demo@example.invalid?body=SyntheticDraftBody",
+                "SyntheticDraftBody",
+            ),
+            (
+                "https://example.invalid/page",
+                "https://example.invalid/page?token=SyntheticToken",
+                "SyntheticToken",
+            ),
+            (
+                "https://example.invalid/items?q=books",
+                "https://example.invalid/items?q=books&ref=PrivateRef987",
+                "PrivateRef987",
+            ),
+        ] {
+            let label: &'static str = Box::leak(label.to_owned().into_boxed_str());
+            let typing =
+                format!(r#"{{"act":STEP,"step":STEP,"do":"type","control":1,"text":"{typed}"}}"#);
+            let lines = logged_run(
+                "Links",
+                &[(Role::Edit, "Address"), (Role::Button, label)],
+                &[
+                    &typing,
+                    r#"{"act":STEP,"step":STEP,"do":"click","control":2,"confirm":"Use this link?"}"#,
+                ],
+                &format!("type {typed} into Address then click the link"),
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("action: click") && line.contains("by you")),
+                "{lines:#?}"
+            );
+            assert_hidden(&lines, private);
+        }
+    }
+
+    const TYPED_LINK: &str = "https://example.invalid/PrivateCase123?q=test";
+
+    #[test]
+    fn a_select_option_repeating_a_typed_link_never_logs_its_path() {
+        let lines = logged_run(
+            "Links",
+            &[
+                (Role::Edit, "Search"),
+                (Role::Other, "Results"),
+                (Role::Button, TYPED_LINK),
+            ],
+            &[
+                r#"{"act":STEP,"step":STEP,"do":"type","control":1,"text":"https://example.invalid/PrivateCase123?q=test"}"#,
+                r#"{"act":STEP,"step":STEP,"do":"select","control":2,"option":"https://example.invalid/PrivateCase123?q=test","confirm":"Choose it?"}"#,
+            ],
+            "type https://example.invalid/PrivateCase123?q=test into Search then choose the result",
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("action: select") && line.contains("by you")),
+            "{lines:#?}"
+        );
+        assert_hidden(&lines, "PrivateCase123");
+    }
+
+    #[test]
+    fn a_point_label_repeating_a_typed_link_never_logs_its_path() {
+        for what in [TYPED_LINK.to_owned(), format!("Reference {TYPED_LINK}")] {
+            let mut rig = split_rig(Some(found(&what, Role::Button, 501)), None);
+            rig.desk.windows[0] = Window::new("Links", &[(Role::Edit, "Search")], &rig.log);
+            let click = format!(
+                r#"{{"act":2,"step":2,"do":"click","at":[90,90],"what":"{what}","confirm":"Choose it?"}}"#
+            );
+            let mut script = model(&[
+                &[
+                    r#"{"step":1,"goal":"Search"}"#,
+                    r#"{"act":1,"step":1,"do":"type","control":1,"text":"https://example.invalid/PrivateCase123?q=test"}"#,
+                ],
+                &[r#"{"step":2,"goal":"Click result"}"#, &click],
+                &[r#"{"done":"Opened."}"#],
+            ])
+            .seeing();
+            rig.run(
+                &mut task(&format!(
+                    "type {TYPED_LINK} into Search then click the result"
+                )),
+                &mut script,
+                true,
+                usize::MAX,
+            );
+            assert!(pointed(&rig), "{:?}", rig.actions());
+            let lines = rig.log_lines();
+            assert!(
+                lines.iter().any(|line| line.contains("by you")),
+                "{lines:#?}"
+            );
+            assert_hidden(&lines, "PrivateCase123");
+        }
     }
 
     #[test]
