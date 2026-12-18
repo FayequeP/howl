@@ -15,7 +15,7 @@ use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
         Graphics::Gdi::{COLOR_WINDOW, DEFAULT_GUI_FONT, GetStockObject, GetSysColorBrush},
-        System::LibraryLoader::GetModuleHandleW,
+        System::LibraryLoader::{GetModuleHandleW, LoadLibraryW},
         UI::{HiDpi::GetDpiForSystem, WindowsAndMessaging::*},
     },
     core::{PCWSTR, w},
@@ -157,8 +157,11 @@ unsafe fn create(beside: Option<[i32; 4]>) -> windows::core::Result<HWND> {
             10,
             20,
         )?;
+        // A rich edit box implements UI Automation itself; a plain edit box's value is set
+        // through a Windows proxy that moves the focus to it.
+        LoadLibraryW(w!("Msftedit.dll"))?;
         child(
-            w!("EDIT"),
+            w!("RICHEDIT50W"),
             w!(""),
             WS_TABSTOP.0 | ES_AUTOHSCROLL,
             WS_EX_CLIENTEDGE,
@@ -259,7 +262,8 @@ mod tests {
     }
 
     fn text(window: HWND) -> String {
-        let Ok(edit) = (unsafe { FindWindowExW(Some(window), None, w!("Edit"), None) }) else {
+        let Ok(edit) = (unsafe { FindWindowExW(Some(window), None, w!("RICHEDIT50W"), None) })
+        else {
             return String::new();
         };
         let mut buffer = [0u16; 256];
