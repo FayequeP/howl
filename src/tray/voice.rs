@@ -269,7 +269,7 @@ impl Presenter for LivePresenter<'_> {
     }
 
     fn paused(&self) -> bool {
-        self.controls.pause.is_paused()
+        self.guarded().paused()
     }
 }
 
@@ -629,7 +629,102 @@ fn previewed<'t>(text: &'t str, presenter: &mut LivePresenter<'_>) -> &'t str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::safety_controls::native::hook_probe;
+    use howlpc::actions::input::{self, InputSink, InputStep, PlayError};
+    use std::sync::PoisonError;
     use std::time::Instant;
+
+    /// A drag from Report to Archive played with the stop check a drag gets in the tray
+    /// (`stopped` or `paused` from the tray's presenter), while the mouse hook sees each
+    /// of Howl's moves tagged and then the untagged moves `untagged(previous, now)`
+    /// lists. Returns how the drag ended and where its button came up.
+    fn drag_through_the_tray(
+        untagged: impl Fn(Option<(i32, i32)>, (i32, i32)) -> Vec<(i32, i32)>,
+    ) -> (Result<(), PlayError>, Option<(i32, i32)>) {
+        struct Pointer<F> {
+            untagged: F,
+            placed: Option<(i32, i32)>,
+            at: (i32, i32),
+            released_at: Option<(i32, i32)>,
+        }
+        impl<F: Fn(Option<(i32, i32)>, (i32, i32)) -> Vec<(i32, i32)>> InputSink for Pointer<F> {
+            fn send(&mut self, step: InputStep) -> bool {
+                match step {
+                    InputStep::MoveTo { x, y } => {
+                        hook_probe::pointer_at((x, y), true);
+                        self.at = (x, y);
+                        for point in (self.untagged)(self.placed, (x, y)) {
+                            hook_probe::pointer_at(point, false);
+                            self.at = point;
+                        }
+                        self.placed = Some((x, y));
+                    }
+                    InputStep::Release(input::Held::Mouse(_)) => self.released_at = Some(self.at),
+                    _ => {}
+                }
+                true
+            }
+        }
+        let _serial = hook_probe::SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        hook_probe::watch();
+        let controls = TaskControls::new(crate::activity_log::ActivityLog::new(None));
+        controls.pause.arm();
+        let show = |_| {};
+        let never = || false;
+        let presenter = LivePresenter {
+            show: &show,
+            stopped: &never,
+            controls: &controls,
+            preview: false,
+        };
+        let (from, to) = ((-598, 385), (-400, 385));
+        let mut pointer = Pointer {
+            untagged,
+            placed: None,
+            at: (0, 0),
+            released_at: None,
+        };
+        let ended = input::play_cancellable(
+            &mut pointer,
+            &input::drag_steps(from, to),
+            &input::drag_cancel(from),
+            &|| true,
+            &|| presenter.stopped() || presenter.paused(),
+            Instant::now() + Duration::from_secs(5),
+        );
+        hook_probe::stop_watching();
+        (
+            ended.map_err(|unplayed| unplayed.error),
+            pointer.released_at,
+        )
+    }
+
+    #[test]
+    fn a_hand_back_on_the_last_glide_point_cancels_the_drag_in_the_tray() {
+        let (ended, released_at) = drag_through_the_tray(|previous, now| match previous {
+            Some(previous) if now == (-400, 385) => vec![previous],
+            _ => Vec::new(),
+        });
+        assert_eq!(ended, Err(PlayError::Stopped));
+        assert_eq!(
+            released_at,
+            Some((-598, 385)),
+            "back where the drag started"
+        );
+    }
+
+    #[test]
+    fn a_drag_echoed_over_remote_desktop_drops_on_its_target_in_the_tray() {
+        // Windows echoes each point after Howl moved on, and the last one in the hold.
+        let (ended, released_at) = drag_through_the_tray(|previous, now| {
+            let last = (now == (-400, 385)).then_some(now);
+            previous.into_iter().chain(last).collect()
+        });
+        assert_eq!(ended, Ok(()));
+        assert_eq!(released_at, Some((-400, 385)));
+    }
 
     #[test]
     fn overrides_either_vosk_path_independently_of_the_profile() {
