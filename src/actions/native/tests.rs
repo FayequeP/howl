@@ -382,6 +382,7 @@ fn password_edits_get_no_window_message() {
 }
 
 #[test]
+#[ignore = "opens a UI Automation session; run with --ignored on an unlocked desktop"]
 fn a_button_without_uia_patterns_is_clicked_by_window_message() {
     let _session = one_session();
     let desktop = Desktop::open();
@@ -409,6 +410,7 @@ fn a_button_without_uia_patterns_is_clicked_by_window_message() {
 }
 
 #[test]
+#[ignore = "opens a UI Automation session; run with --ignored on an unlocked desktop"]
 fn an_edit_without_a_uia_pattern_gets_its_text_by_window_message() {
     let _session = one_session();
     let desktop = Desktop::open();
@@ -436,6 +438,7 @@ fn an_edit_without_a_uia_pattern_gets_its_text_by_window_message() {
 }
 
 #[test]
+#[ignore = "opens a UI Automation session; run with --ignored on an unlocked desktop"]
 fn an_unknown_class_gets_no_window_message() {
     let _session = one_session();
     let desktop = Desktop::open();
