@@ -7,13 +7,17 @@
 //! here opens a window or asks for input: speaking cannot take the focus.
 
 use std::{
-    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    },
     thread,
     time::Duration,
 };
 use windows::{
     Win32::{
-        Media::Speech::{ISpVoice, SPF_ASYNC, SPF_PURGEBEFORESPEAK},
+        Media::Speech::{ISpVoice, SPF_ASYNC, SPF_PURGEBEFORESPEAK, SPVOICESTATUS},
         System::Com::{
             CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
         },
@@ -42,20 +46,26 @@ enum Command {
 #[derive(Clone)]
 pub struct Speech {
     commands: Sender<Command>,
+    speaking: Arc<AtomicBool>,
 }
 
 impl Speech {
     pub fn new() -> Self {
         let (commands, work) = mpsc::channel();
+        let speaking = Arc::new(AtomicBool::new(false));
+        let thread_speaking = Arc::clone(&speaking);
         let spawned = thread::Builder::new()
             .name("howl-speech".into())
-            .spawn(move || speak(work));
+            .spawn(move || speak(work, thread_speaking));
         if spawned.is_err() {
             // No thread, no speech: drop the sender side so say/stop report it.
             let (dead, _) = mpsc::channel();
-            return Self { commands: dead };
+            return Self {
+                commands: dead,
+                speaking,
+            };
         }
-        Self { commands }
+        Self { commands, speaking }
     }
 
     /// Speak `text`, cutting off whatever was being said.
@@ -67,6 +77,12 @@ impl Speech {
     pub fn stop(&self) -> bool {
         self.commands.send(Command::Stop).is_ok()
     }
+
+    /// Whether the voice may still be speaking. The speech thread keeps it current,
+    /// so it is at most one pump (20 ms) old.
+    pub fn speaking(&self) -> bool {
+        self.speaking.load(Ordering::Relaxed)
+    }
 }
 
 impl Default for Speech {
@@ -75,7 +91,7 @@ impl Default for Speech {
     }
 }
 
-fn speak(work: Receiver<Command>) {
+fn speak(work: Receiver<Command>, speaking: Arc<AtomicBool>) {
     unsafe {
         let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         if !initialized.is_ok() && initialized != windows::Win32::Foundation::RPC_E_CHANGED_MODE {
@@ -88,14 +104,26 @@ fn speak(work: Receiver<Command>) {
                 match work.recv_timeout(PUMP) {
                     Ok(Command::Say(text)) => {
                         let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+                        speaking.store(true, Ordering::Relaxed);
                         let _ = voice.Speak(PCWSTR(text.as_ptr()), REPLACE, None);
                     }
                     Ok(Command::Stop) => {
                         let _ = voice.Speak(PCWSTR::null(), REPLACE, None);
+                        speaking.store(false, Ordering::Relaxed);
                     }
-                    Err(RecvTimeoutError::Timeout) => pump(),
+                    Err(RecvTimeoutError::Timeout) => {
+                        pump();
+                        // SPF_DONE (0) is the only running state of a silent voice.
+                        let mut status = SPVOICESTATUS::default();
+                        speaking.store(
+                            voice.GetStatus(&mut status, std::ptr::null_mut()).is_ok()
+                                && status.dwRunningState != 0,
+                            Ordering::Relaxed,
+                        );
+                    }
                     Err(RecvTimeoutError::Disconnected) => {
                         let _ = voice.Speak(PCWSTR::null(), REPLACE, None);
+                        speaking.store(false, Ordering::Relaxed);
                         break;
                     }
                 }

@@ -37,9 +37,13 @@ const DRAIN: usize = 32;
 /// What the listener heard that the tray must act on.
 #[derive(Debug)]
 pub enum Heard {
-    /// A hands-free instruction, ready to run like a spoken push-to-talk one, and the
-    /// open-mic session that heard it.
-    Utterance { session: u64, text: String },
+    /// A hands-free instruction, ready to run like a spoken push-to-talk one, the
+    /// open-mic session that heard it, and when it was heard.
+    Utterance {
+        session: u64,
+        text: String,
+        at: Instant,
+    },
     /// The open microphone heard nothing for its idle limit.
     Idle,
     /// The microphone or the voice engine could not be used.
@@ -259,7 +263,11 @@ impl Engine {
             for _ in 0..DRAIN {
                 match self.listen.poll() {
                     Ok(Some(ListenEvent::Utterance(text))) => {
-                        let _ = heard.send(Heard::Utterance { session, text });
+                        let _ = heard.send(Heard::Utterance {
+                            session,
+                            text,
+                            at: Instant::now(),
+                        });
                     }
                     Ok(Some(ListenEvent::Stop)) => unsafe {
                         let _ = PostMessageW(

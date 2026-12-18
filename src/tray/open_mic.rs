@@ -10,6 +10,56 @@ use std::{
 /// reply's own tail is in the room.
 pub const REPLY_TAIL: Duration = Duration::from_millis(300);
 
+/// The mute that keeps the open microphone from hearing Howl's own spoken reply. It
+/// follows the voice's real end, not the Esc-twice watch window: a short reply mutes
+/// only for as long as it plays.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReplyMute {
+    /// When the reply that may still play began.
+    started: Option<Instant>,
+    /// When the mute ends: the reply's audio end plus the tail, once that is known.
+    until: Option<Instant>,
+}
+
+impl ReplyMute {
+    /// A reply started.
+    pub fn started(&mut self, now: Instant) {
+        self.started = Some(now);
+        self.until = None;
+    }
+
+    /// The voice's state now, from the speech engine.
+    pub fn poll(&mut self, now: Instant, speaking: bool) {
+        if speaking {
+            self.started.get_or_insert(now);
+            self.until = None;
+        } else if self.started.take().is_some() {
+            self.until = Some(now + REPLY_TAIL);
+        }
+    }
+
+    /// The reply was silenced: replies were turned off, or a stop key cut it.
+    pub fn silenced(&mut self, now: Instant) {
+        if self.started.take().is_some() {
+            self.until = Some(now + REPLY_TAIL);
+        }
+    }
+
+    /// Whether speech heard at `at` is Howl's own reply coming back. The deadline is
+    /// kept after it passes, so speech captured during the mute is still known to be.
+    pub fn muted_at(&self, at: Instant) -> bool {
+        match self.until {
+            Some(until) => at < until,
+            None => self.started.is_some_and(|started| at >= started),
+        }
+    }
+
+    /// Whether the voice may still speak or its tail is still running, for the timer.
+    pub fn active(&self, now: Instant) -> bool {
+        self.started.is_some() || self.until.is_some_and(|until| now < until)
+    }
+}
+
 /// "Hands-free mic" in the tray menu, and the microphone it opens on a tap of the
 /// shortcut. Off by default; the setting is saved, the open microphone is not.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -100,13 +150,6 @@ impl OpenMic {
         }
         self.stopped();
         Some("The microphone stopped. Hands-free is off.")
-    }
-
-    /// Whether an utterance heard at `now` may run as an instruction: not while
-    /// Howl's own spoken reply may still play (`reply_ends` is when it may end), nor
-    /// for [`REPLY_TAIL`] after it, since the microphone hears Howl too.
-    pub fn takes_instructions(&self, reply_ends: Option<Instant>, now: Instant) -> bool {
-        reply_ends.is_none_or(|ends| now >= ends + REPLY_TAIL)
     }
 
     /// Whether Esc twice is watched: while a command can be stopped, or while the
@@ -246,22 +289,69 @@ mod tests {
 
     #[test]
     fn open_mic_ignores_speech_while_a_reply_plays() {
-        let now = Instant::now();
-        let reply_ends = Some(now + Duration::from_secs(2));
-        assert!(!OpenMic::new(true).takes_instructions(reply_ends, now));
+        let start = Instant::now();
+        let mut mute = ReplyMute::default();
+        mute.started(start);
+        mute.poll(start + Duration::from_millis(100), true);
+        assert!(mute.muted_at(start + Duration::from_millis(100)));
+        assert!(mute.muted_at(start + Duration::from_secs(2)));
     }
 
     #[test]
     fn open_mic_takes_instructions_again_after_the_reply() {
-        let now = Instant::now();
-        let reply_ends = Some(now);
-        let mic = OpenMic::new(true);
-        assert!(!mic.takes_instructions(reply_ends, now + Duration::from_millis(299)));
-        assert!(mic.takes_instructions(reply_ends, now + REPLY_TAIL));
-        assert!(
-            mic.takes_instructions(None, now),
-            "no reply, nothing to wait for"
-        );
+        let start = Instant::now();
+        let mut mute = ReplyMute::default();
+        mute.started(start);
+        mute.poll(start + Duration::from_millis(300), false);
+        assert!(mute.muted_at(start + Duration::from_millis(500)));
+        assert!(!mute.muted_at(start + Duration::from_millis(700)));
+    }
+
+    #[test]
+    fn a_short_reply_mutes_only_until_it_ends() {
+        // "Done." ends at 800 ms: 300 ms of tail covers the room, then a user
+        // instruction at 1.3 s is heard.
+        let start = Instant::now();
+        let mut mute = ReplyMute::default();
+        mute.started(start);
+        mute.poll(start + Duration::from_millis(100), true);
+        mute.poll(start + Duration::from_millis(800), false);
+        assert!(mute.muted_at(start + Duration::from_millis(1099)));
+        assert!(!mute.muted_at(start + Duration::from_millis(1300)));
+    }
+
+    #[test]
+    fn speech_in_the_tail_after_a_reply_is_dropped() {
+        let start = Instant::now();
+        let mut mute = ReplyMute::default();
+        mute.started(start);
+        mute.poll(start + Duration::from_millis(800), false);
+        assert!(mute.muted_at(start + Duration::from_millis(900)));
+        assert!(mute.muted_at(start + Duration::from_millis(1050)));
+        assert!(!mute.muted_at(start + Duration::from_millis(1150)));
+    }
+
+    #[test]
+    fn speech_heard_during_a_reply_never_runs_later() {
+        // Captured at 500 ms, while the reply played, and only delivered at 2 s.
+        let start = Instant::now();
+        let mut mute = ReplyMute::default();
+        mute.started(start);
+        let heard = start + Duration::from_millis(500);
+        mute.poll(start + Duration::from_millis(800), false);
+        assert!(mute.muted_at(heard));
+        assert!(!mute.muted_at(start + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn turning_replies_off_mid_reply_keeps_the_tail() {
+        let start = Instant::now();
+        let mut mute = ReplyMute::default();
+        mute.started(start);
+        mute.poll(start + Duration::from_millis(400), true);
+        mute.silenced(start + Duration::from_millis(500));
+        assert!(mute.muted_at(start + Duration::from_millis(600)));
+        assert!(!mute.muted_at(start + Duration::from_millis(900)));
     }
 
     #[test]

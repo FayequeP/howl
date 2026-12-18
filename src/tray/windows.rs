@@ -7,7 +7,7 @@ use crate::{
     listen::{HandsFree, Heard},
     live::{self, TargetWindow},
     models_window,
-    open_mic::OpenMic,
+    open_mic::{OpenMic, ReplyMute},
     planner,
     push_to_talk::{DoubleTap, Event, Status},
     reply_speech::{self, ReplyVoice, SpeakSetting, SpeakingWindow},
@@ -386,6 +386,8 @@ struct App {
     speech: ReplyVoice,
     /// Whether a reply may still be playing, so Esc twice stays watched.
     speech_window: SpeakingWindow,
+    /// What the microphone must not hear: Howl's own reply, until it really ends.
+    reply_mute: ReplyMute,
     /// Where the spoken-replies switch is saved.
     speak_setting: SpeakSetting,
     /// The last request ran in preview, so its approval or answer runs in preview too.
@@ -691,6 +693,7 @@ impl App {
                 hands_free: None,
                 speech,
                 speech_window: SpeakingWindow::default(),
+                reply_mute: ReplyMute::default(),
                 speak_setting,
                 last_preview: false,
                 demo_note: None,
@@ -899,6 +902,8 @@ impl App {
             self.say(reply_speech::REPLIES_ON);
         } else {
             self.speech.switched_off(&mut self.speech_window);
+            // The cut audio still rings in the room: mute for its tail too.
+            self.reply_mute.silenced(Instant::now());
             let _ = unsafe { KillTimer(Some(self.command), SPEECH_TIMER) };
             self.render_voice_status();
         }
@@ -910,6 +915,7 @@ impl App {
         if !self.speech.enabled() {
             return;
         }
+        self.reply_mute.started(Instant::now());
         self.speech.reply(text);
         self.watch_speech();
     }
@@ -918,6 +924,7 @@ impl App {
     fn hush(&mut self) {
         self.speech.stop();
         self.speech_window.silenced();
+        self.reply_mute.silenced(Instant::now());
         let _ = unsafe { KillTimer(Some(self.command), SPEECH_TIMER) };
     }
 
@@ -945,6 +952,9 @@ impl App {
     /// The reply window ran out: release the Esc-twice watch if nothing re-armed it.
     fn poll_speech_window(&mut self) {
         let now = Instant::now();
+        // The voice itself says when the reply ended; the mute follows that, not the
+        // Esc-twice watch window.
+        self.reply_mute.poll(now, self.speech.speaking());
         if let Some(left) = self.speech_window.left(now) {
             // The timer fired a little early: wait out what is left.
             let _ = unsafe {
@@ -958,7 +968,12 @@ impl App {
             return;
         }
         self.speech_window.silenced();
-        let _ = unsafe { KillTimer(Some(self.command), SPEECH_TIMER) };
+        if self.reply_mute.active(now) {
+            // Keep asking the voice until the reply and its tail are over.
+            let _ = unsafe { SetTimer(Some(self.command), SPEECH_TIMER, 100, None) };
+        } else {
+            let _ = unsafe { KillTimer(Some(self.command), SPEECH_TIMER) };
+        }
         self.render_voice_status();
     }
 
@@ -1776,14 +1791,11 @@ impl App {
                 _ => return,
             };
             match heard {
-                Heard::Utterance { session, text } => {
+                Heard::Utterance { session, text, at } => {
                     // Howl's own spoken reply comes back through the microphone: what
-                    // overlaps it is dropped whole, never run as an instruction.
-                    if self.mic.accepts(session)
-                        && self
-                            .mic
-                            .takes_instructions(self.reply_ends(), Instant::now())
-                    {
+                    // overlaps it is dropped whole, never run as an instruction, even
+                    // when it arrives after the reply ended.
+                    if self.mic.accepts(session) && !self.reply_mute.muted_at(at) {
                         self.mic.queue(text);
                         self.run_waiting();
                     }
@@ -1825,12 +1837,6 @@ impl App {
         if !self.send(target, Job::Heard(text)) {
             self.finish_unstarted();
         }
-    }
-
-    /// When Howl's own spoken reply may still be playing, if it may.
-    fn reply_ends(&self) -> Option<Instant> {
-        let now = Instant::now();
-        self.speech_window.left(now).map(|left| now + left)
     }
 
     fn mic_failed(&mut self) {
