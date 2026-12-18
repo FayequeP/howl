@@ -109,9 +109,14 @@ pub enum Target<'a> {
     Invalid,
 }
 
+/// `text` without the spaces and quotes around it, as [`target`] reads it.
+fn operand(text: &str) -> &str {
+    text.trim().trim_matches('"').trim()
+}
+
 /// Tell what `text` names. Surrounding quotes are dropped.
 pub fn target(text: &str) -> Target<'_> {
-    let text = text.trim().trim_matches('"').trim();
+    let text = operand(text);
     if text.is_empty() || text.len() > MAX_TARGET || text.chars().any(char::is_control) {
         return Target::Invalid;
     }
@@ -220,8 +225,10 @@ pub fn is_shown(name: &str, shown: &str) -> bool {
 }
 
 /// Whether `name` repeats `caption`, a window title or selector the planner was shown:
-/// [`is_shown`], or the start of it, with or without a leading "the".
+/// [`is_shown`], or the start of it, with or without a leading "the", once read as
+/// [`target`] reads it.
 pub fn quotes_caption(name: &str, caption: &str) -> bool {
+    let name = operand(name);
     let start = key(&flat(caption));
     let quotes = |name: &str| {
         let name = key(&flat(name));
