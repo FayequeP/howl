@@ -63,6 +63,9 @@ use std::{
 /// Shown while the local model starts or reloads after an idle unload.
 const LOADING_MODEL: &str = "Loading the local model...";
 
+/// Shown after a copy wrote the picture: it replaced whatever was on the clipboard.
+const COPIED: &str = "Howl put a picture on your clipboard.";
+
 /// The local model, started and holding its system prompt, so that loading it counts
 /// toward no task's time limit. `status` says when the task waits for it. A load that
 /// fails, or a stop while waiting, comes back as a model that only gives that error,
@@ -1007,6 +1010,18 @@ impl State<'_, '_> {
         self.show_at(text, None, false)
     }
 
+    /// Show what an action left behind, once it ran. Unlike [`Self::show`], a
+    /// correction given while it is up does not make the action one that did not run:
+    /// the action already happened, and the correction is for the steps after it.
+    fn notice(&mut self, text: String) {
+        let text = format!("{}: {text}", self.progress);
+        self.people.presenter.about_to_act(&Preview {
+            text,
+            bounds: None,
+            approved: false,
+        });
+    }
+
     /// [`Self::show`], outlining `bounds` on screen.
     fn show_at(&mut self, text: String, bounds: Option<Bounds>, approved: bool) -> Proceed {
         let text = format!("{}: {text}", self.progress);
@@ -1621,10 +1636,18 @@ impl State<'_, '_> {
                 let Some(picture) = frame.part(area) else {
                     return failed("the box is not in this window".into());
                 };
+                // The outline comes before the write, so a correction, Skip or Stop
+                // here leaves the clipboard alone.
+                if let Some(held_back) = held_back(self.show(format!(
+                    "Copying {}x{} pixels",
+                    picture.width, picture.height
+                ))) {
+                    return held_back;
+                }
                 match self.desk.copy_picture(&picture) {
                     Ok(()) => {
                         self.seen = Some("the picture is on the clipboard".into());
-                        let _ = self.show("Howl put a picture on your clipboard.".into());
+                        self.notice(COPIED.into());
                         (Execution::Performed, Some(seen(true)))
                     }
                     Err(problem) => failed(format!("Howl cannot copy the picture: {problem}")),
@@ -4250,6 +4273,8 @@ mod tests {
         /// A correction the user gives while the task runs, pushed at the outline of
         /// this act (1-based) with this text.
         correction: Option<(CorrectionLine, usize, String)>,
+        /// A correction the user gives while the copy's clipboard notice is up.
+        correct_at_notice: Option<(CorrectionLine, String)>,
         /// The text is pushed into this line when a step question is asked, as the
         /// user saying "yes" while the question is open.
         correct_on_ask: Option<CorrectionLine>,
@@ -4297,6 +4322,7 @@ mod tests {
                 drive: false,
                 slow_stop: None,
                 correction: None,
+                correct_at_notice: None,
                 correct_on_ask: None,
             }
         }
@@ -4366,6 +4392,7 @@ mod tests {
                     .then(|| self.desk.focused_password.clone()),
                 drive: self.drive,
                 correction: self.correction.take(),
+                correct_at_notice: self.correct_at_notice.take(),
             };
             let questions = &mut self.questions;
             let stop_while_asked = self.stop_while_asked;
@@ -4421,6 +4448,8 @@ mod tests {
         drive: bool,
         /// A correction to push before this outline (1-based) plays.
         correction: Option<(CorrectionLine, usize, String)>,
+        /// A correction to push while the copy's clipboard notice is up.
+        correct_at_notice: Option<(CorrectionLine, String)>,
     }
 
     impl Presenter for Recorder<'_> {
@@ -4444,6 +4473,11 @@ mod tests {
             self.shown.set(self.shown.get() + 1);
             if let Some((line, at, text)) = &self.correction
                 && *at == self.shown.get()
+            {
+                line.push(text);
+            }
+            if let Some((line, text)) = &self.correct_at_notice
+                && preview.text.ends_with(COPIED)
             {
                 line.push(text);
             }
@@ -7150,8 +7184,8 @@ mod tests {
             stop_after: usize::MAX,
             focus: None,
             drive: false,
-
             correction: None,
+            correct_at_notice: None,
         };
         run_in_grammar(
             rig.desk.scope(),
@@ -7368,8 +7402,8 @@ mod tests {
                 stop_after: usize::MAX,
                 focus: None,
                 drive: false,
-
                 correction: None,
+                correct_at_notice: None,
             };
             let result = run_in_grammar(
                 rig.desk.scope(),
@@ -11309,8 +11343,8 @@ mod tests {
             stop_after: usize::MAX,
             focus: None,
             drive: false,
-
             correction: None,
+            correct_at_notice: None,
         };
         run_in_grammar(
             rig.desk.scope(),
@@ -11977,6 +12011,106 @@ mod tests {
                 "result: done",
                 "approval: not needed",
             ]
+        );
+    }
+
+    /// A correction given while the copy's outline is up: the clipboard is untouched
+    /// and the step is reported as not run.
+    #[test]
+    fn a_correction_during_the_copy_outline_writes_nothing() {
+        let mut rig = canvas_rig();
+        rig.desk.canvas = Some(Canvas::blank(200, 100));
+        let line = CorrectionLine::default();
+        line.begin();
+        let mut planned = task("copy the sketch corner");
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Copy the corner"}"#,
+                r#"{"act":1,"step":1,"do":"copy","box":[10,10,20,20]}"#,
+            ],
+            &[r#"{"done":"Left it as it was."}"#],
+        ])
+        .seeing();
+        rig.correction = Some((line.clone(), 1, "actually, leave it as it is".into()));
+        let ended = rig.run_inbox(
+            &mut planned,
+            &mut model,
+            Answer::Approved,
+            usize::MAX,
+            &mut line.clone(),
+            &line,
+        );
+        assert!(
+            rig.desk.copied.is_empty(),
+            "a correction during the outline leaves the clipboard alone"
+        );
+        assert!(
+            !ended.result.message.starts_with("Done"),
+            "{}",
+            ended.result.message
+        );
+    }
+
+    /// A correction given once the picture is on the clipboard does not undo it: the
+    /// copy stays recorded as done and the correction is for the steps after it.
+    #[test]
+    fn a_correction_after_the_copy_keeps_it_done() {
+        let mut rig = canvas_rig();
+        rig.desk.canvas = Some(Canvas::blank(200, 100));
+        let line = CorrectionLine::default();
+        line.begin();
+        let mut planned = task("copy the sketch corner");
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Copy the corner"}"#,
+                r#"{"act":1,"step":1,"do":"copy","box":[10,10,20,20]}"#,
+            ],
+            &[r#"{"done":"Copied the corner."}"#],
+        ])
+        .seeing();
+        rig.correct_at_notice = Some((line.clone(), "Thanks, leave everything as it is".into()));
+        let ended = rig.run_inbox(
+            &mut planned,
+            &mut model,
+            Answer::Approved,
+            usize::MAX,
+            &mut line.clone(),
+            &line,
+        );
+        assert_eq!(rig.desk.copied.len(), 1, "the picture was written once");
+        let next = &model.prompts[1].user;
+        assert!(!next.contains("step 1 queued"), "{next}");
+        assert!(next.contains("step 1 done"), "{next}");
+        assert!(next.contains("Thanks, leave everything as it is"), "{next}");
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified),
+            "{}",
+            ended.result.message
+        );
+        assert_eq!(rig.desk.copied.len(), 1, "nothing copies a second time");
+    }
+
+    /// The outline comes before the first clipboard write: stopping at the first
+    /// outline leaves the clipboard alone.
+    #[test]
+    fn copy_outlines_before_it_writes() {
+        let mut rig = canvas_rig();
+        rig.desk.canvas = Some(Canvas::blank(200, 100));
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"Copy the corner"}"#,
+            r#"{"act":1,"step":1,"do":"copy","box":[10,10,20,20]}"#,
+        ]])
+        .seeing();
+        rig.run(&mut task("copy the sketch corner"), &mut model, false, 1);
+        assert_eq!(rig.previews.len(), 1, "{:?}", rig.previews);
+        assert!(
+            rig.desk.copied.is_empty(),
+            "the first outline is the copy's own, before any write"
+        );
+        assert!(
+            rig.desk.copied.is_empty(),
+            "the first outline is the copy's own, before any write"
         );
     }
 
