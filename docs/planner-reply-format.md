@@ -122,17 +122,19 @@ area around the point then differs from the screenshot in its shapes (edges that
 appear or vanish, such as a label or an icon of 8 pixels or more the pointer
 revealed, or a word moved onto the point) or in the words OCR reads there. A hover
 tint, which shifts colours but keeps outlines, still lets the click through, and so
-does a caret Howl saw blink on its own before the pointer moved, a bar at most 3
-pixels thick and 64 long; anything larger that flickers near the point then holds
-the click. It also refuses if the window changed size, another window covers a
+does a single caret Howl saw blink on its own before the pointer moved, a bar at
+most 3 pixels thick and 64 long; anything larger, or more than one bar, that flickers
+near the point then holds the click. It also refuses if the window changed size, another window covers a
 point, or what is at a point changed. The action counts only when the window's
 pixels change and the change is still there when they settle within 1.5 s;
 otherwise it is "sent, no change confirmed". A task with a point action that was
 held, or sent with no change confirmed, ends as "Not confirmed", not "Done", even
 if its step was cancelled, unless a later action of that step retried it with a
 confirmed effect: the same use of the pointer (a click or double click for either)
-within 16 screenshot pixels, both ends for a drag. A hover, a scroll, or a click on
-another control never makes it good.
+that Howl found aimed into the same window, within 16 pixels of the window and at
+the same UI element, at both ends for a drag. A hover, a scroll, a key press, a click
+on another element, or a point whose element Howl could not identify never makes it
+good.
 
 Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
 `space`, `backspace`, `delete`, `insert`, `home`, `end`, `pageup`,

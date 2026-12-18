@@ -319,7 +319,8 @@ pub fn mark_flicker(base: &Frame, frame: &Frame, flickers: &mut [bool]) {
 /// is faint, so it changes no shape; a revealed icon or a moved word does. An edge at
 /// or beside a pixel marked in `flickers` (see [`mark_flicker`]) does not count, as
 /// long as all that flickers there is caret-sized: anything else that flickers, such as
-/// an icon that blinks or appears, or a pulse over the area, counts as a change.
+/// an icon that blinks or appears, a second bar, or a pulse over the area, counts as a
+/// change.
 pub fn restructured_near(
     before: &Frame,
     after: &Frame,
@@ -360,9 +361,10 @@ pub fn restructured_near(
     })
 }
 
-/// Whether every patch of touching pixels marked in `flickers`, one flag per pixel of
-/// a frame `width` wide, within `area` is a caret: a bar at most [`CARET_THICKNESS`]
-/// thick and [`CARET_LENGTH`] long.
+/// Whether the pixels marked in `flickers`, one flag per pixel of a frame `width`
+/// wide, within `area` are no more than one caret: a single patch of touching pixels,
+/// a bar at most [`CARET_THICKNESS`] thick and [`CARET_LENGTH`] long. Two bars, such as
+/// a caret and a new minus sign, or a pause icon, are not.
 fn caret_sized(
     flickers: &[bool],
     width: u32,
@@ -377,9 +379,14 @@ fn caret_sized(
             .unwrap_or(false)
     };
     let mut seen = vec![false; area_width * area_height];
+    let mut patches = 0;
     for start in 0..area_width * area_height {
         if seen[start] || !marked(start % area_width, start / area_width) {
             continue;
+        }
+        patches += 1;
+        if patches > 1 {
+            return false;
         }
         seen[start] = true;
         let mut patch = vec![start];

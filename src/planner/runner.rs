@@ -608,7 +608,11 @@ impl Task {
 
         let (number, steps, goal) = self.progress(action.step);
         hands.executor.progress(number, steps, &goal);
-        let state = match hands.executor.execute(&action, &before) {
+        let execution = hands.executor.execute(&action, &before);
+        if let Some(aim) = hands.executor.aimed() {
+            self.queue.aim(act, aim);
+        }
+        let state = match execution {
             Execution::Failed(reason) => ActState::Failed(reason),
             Execution::Performed => match hands.observer.evidence(&action, &before) {
                 Evidence::Changed(seen) => ActState::Verified(seen),

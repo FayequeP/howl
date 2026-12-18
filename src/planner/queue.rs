@@ -1,6 +1,6 @@
 use super::{
-    action::{ActId, Action, Op, Point, Pointer, StepId},
-    boundary::Snapshot,
+    action::{ActId, Action, Op, Pointer, StepId},
+    boundary::{Aim, Snapshot},
     reply::Record,
 };
 
@@ -55,6 +55,8 @@ pub struct Step {
 pub struct Act {
     pub action: Action,
     pub state: ActState,
+    /// For a point action the executor reached, where it was aimed.
+    pub aim: Option<Aim>,
 }
 
 /// What may happen next.
@@ -211,6 +213,7 @@ impl StepQueue {
                 self.acts.push(Act {
                     action: action.clone(),
                     state: ActState::Queued,
+                    aim: None,
                 });
                 Ok(())
             }
@@ -305,7 +308,7 @@ impl StepQueue {
                     later.action.step == act.action.step
                         && later.action.id > act.action.id
                         && matches!(later.state, ActState::Verified(_))
-                        && retries(&act.action.op, &later.action.op)
+                        && retries(act, later)
                 })
         })
     }
@@ -326,6 +329,13 @@ impl StepQueue {
             && step.acts.contains(&id)
         {
             step.state = StepState::Queued;
+        }
+    }
+
+    /// Record where the executor found point action `id` aimed.
+    pub fn aim(&mut self, id: ActId, aim: Aim) {
+        if let Some(act) = self.act_mut(id) {
+            act.aim = Some(aim);
         }
     }
 
@@ -437,35 +447,43 @@ impl StepQueue {
     }
 }
 
-/// How far apart, in screenshot pixels, a point action and its retry may be.
+/// How far apart, in pixels of the window's client area, a point action and its retry
+/// may be.
 const RETRY_REACH: u32 = 16;
 
 /// Whether `later` retries point action `held`: the same use of the pointer, a click
-/// or double click for either, at about the same spot, both ends for a drag.
-fn retries(held: &Op, later: &Op) -> bool {
-    let near =
-        |a: &Point, b: &Point| a.x.abs_diff(b.x) <= RETRY_REACH && a.y.abs_diff(b.y) <= RETRY_REACH;
-    let (
-        Op::Point {
-            at, pointer: held, ..
-        },
-        Op::Point {
-            at: again,
-            pointer: later,
-            ..
-        },
-    ) = (held, later)
+/// or double click for either, aimed, as the executor found both, into the same window
+/// at about the same pixel of it and the same UI element, at both ends for a drag. Where
+/// either was never aimed or no element was identified, nothing shows it is a retry.
+fn retries(held: &Act, later: &Act) -> bool {
+    let (Op::Point { pointer: first, .. }, Op::Point { pointer: again, .. }) =
+        (&held.action.op, &later.action.op)
     else {
         return false;
     };
-    near(at, again)
-        && match (held, later) {
-            (Pointer::Click | Pointer::Double, Pointer::Click | Pointer::Double) => true,
-            (Pointer::Hover, Pointer::Hover) => true,
-            (Pointer::Scroll(a), Pointer::Scroll(b)) => a.signum() == b.signum(),
-            (Pointer::Drag(to), Pointer::Drag(again)) => near(to, again),
-            _ => false,
-        }
+    let same_use = match (first, again) {
+        (Pointer::Click | Pointer::Double, Pointer::Click | Pointer::Double)
+        | (Pointer::Hover, Pointer::Hover)
+        | (Pointer::Drag(_), Pointer::Drag(_)) => true,
+        (Pointer::Scroll(a), Pointer::Scroll(b)) => a.signum() == b.signum(),
+        _ => false,
+    };
+    let (Some(first), Some(again)) = (&held.aim, &later.aim) else {
+        return false;
+    };
+    same_use
+        && first.window == again.window
+        && first.ends.len() == again.ends.len()
+        && first
+            .ends
+            .iter()
+            .zip(&again.ends)
+            .all(|((a, one), (b, other))| {
+                a.x.abs_diff(b.x) <= RETRY_REACH
+                    && a.y.abs_diff(b.y) <= RETRY_REACH
+                    && one.is_some()
+                    && one == other
+            })
 }
 
 #[cfg(test)]
@@ -496,41 +514,41 @@ mod tests {
     }
 
     #[test]
-    fn only_a_confirmed_retry_at_the_same_spot_makes_good_a_held_point() {
+    fn only_a_confirmed_retry_on_the_same_element_makes_good_a_held_point() {
+        let aim = |x: u32, y: u32, element: Option<i32>| Aim {
+            window: Some(7),
+            ends: vec![(crate::planner::Point { x, y }, element.map(|id| vec![id]))],
+        };
         let held = r#"{"act":1,"step":1,"do":"click","at":[100,80],"what":"blue button"}"#;
-        for (later, confirmed, cleared) in [
+        let click = r#"{"act":2,"step":1,"do":"click","at":[104,77],"what":"button"}"#;
+        for (later, aimed, confirmed, cleared) in [
             (
                 r#"{"act":2,"step":1,"do":"hover","at":[100,80],"what":"blue button"}"#,
+                Some(aim(200, 160, Some(5))),
                 true,
                 false,
             ),
             (
                 r#"{"act":2,"step":1,"do":"scroll","at":[100,80],"lines":3,"what":"list"}"#,
+                Some(aim(200, 160, Some(5))),
                 true,
                 false,
             ),
             (
                 r#"{"act":2,"step":1,"do":"click","control":1}"#,
+                None,
                 true,
                 false,
             ),
+            (click, Some(aim(214, 160, Some(6))), true, false),
+            (click, Some(aim(260, 160, Some(5))), true, false),
+            (click, Some(aim(200, 160, None)), true, false),
+            (click, None, true, false),
+            (click, Some(aim(208, 154, Some(5))), false, false),
+            (click, Some(aim(208, 154, Some(5))), true, true),
             (
-                r#"{"act":2,"step":1,"do":"click","at":[300,200],"what":"blue button"}"#,
-                true,
-                false,
-            ),
-            (
-                r#"{"act":2,"step":1,"do":"click","at":[104,77],"what":"button"}"#,
-                false,
-                false,
-            ),
-            (
-                r#"{"act":2,"step":1,"do":"click","at":[104,77],"what":"button"}"#,
-                true,
-                true,
-            ),
-            (
-                r#"{"act":2,"step":1,"do":"double","at":[98,82],"what":"button"}"#,
+                r#"{"act":2,"step":1,"do":"double","at":[300,30],"what":"button"}"#,
+                Some(aim(195, 165, Some(5))),
                 true,
                 true,
             ),
@@ -540,7 +558,11 @@ mod tests {
                 for line in [r#"{"step":1,"goal":"The button is pressed"}"#, held, later] {
                     apply(&mut queue, line).unwrap();
                 }
+                queue.aim(1, aim(200, 160, Some(5)));
                 queue.record(1, held_as.clone());
+                if let Some(aimed) = aimed.clone() {
+                    queue.aim(2, aimed);
+                }
                 queue.record(
                     2,
                     if confirmed {
@@ -552,7 +574,7 @@ mod tests {
                 assert_eq!(
                     queue.unconfirmed_points().count() == 0,
                     cleared,
-                    "{later} after {held_as:?}"
+                    "{later} aimed {aimed:?} after {held_as:?}"
                 );
             }
         }

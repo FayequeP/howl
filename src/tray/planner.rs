@@ -23,7 +23,7 @@ use howlpc::{
     },
     llm::{LocalModelError, LocalSettings, LocalSettingsFile, ModelSpec},
     planner::{
-        ActState, Action, Approval, ApprovalRequest, Approver, Boundaries, Clock, Control,
+        ActState, Action, Aim, Approval, ApprovalRequest, Approver, Boundaries, Clock, Control,
         Evidence, Execution, Executor, Image, Impact, Inbox, Limits, Model, ModelError, Observer,
         Op, Outcome, Point, Pointer, Prompt, Snapshot as Table, StepState, Stuck, Task,
         safety::{self, Slot},
@@ -525,6 +525,8 @@ struct State<'d, 'p> {
     progress: String,
     /// What was seen to change after the last action.
     seen: Option<String>,
+    /// Where the last point action was aimed, for the planner's queue.
+    aimed: Option<Aim>,
     /// The window the latest app launch produced, for the step hook.
     launched: Option<WindowView>,
     halt: Option<Halt>,
@@ -865,6 +867,19 @@ impl State<'_, '_> {
                 Err(problem) => return Execution::Failed(problem),
             }
         }
+        self.aimed = Some(Aim {
+            window,
+            ends: ends
+                .iter()
+                .zip(&spots)
+                .map(|(end, spot)| {
+                    (
+                        *end,
+                        spot.found.as_ref().and_then(|found| found.identity.clone()),
+                    )
+                })
+                .collect(),
+        });
         let password = |spot: &Spot| spot.found.as_ref().and_then(|found| found.password);
         if let Pointer::Drag(_) = pointer
             && (password(&spots[0]) == Some(true) || password(&spots[1]) != Some(false))
@@ -1024,6 +1039,7 @@ impl State<'_, '_> {
             .filter(|(act, _)| *act == action.id)
             .map(|(_, impact)| impact);
         self.seen = None;
+        self.aimed = None;
         if self.stopped() {
             return Execution::Failed(STOPPED_BY_USER.into());
         }
@@ -1418,6 +1434,10 @@ impl Executor for Bridge<'_, '_, '_> {
             None => format!("Step {number}"),
         };
     }
+
+    fn aimed(&mut self) -> Option<Aim> {
+        self.0.borrow_mut().aimed.take()
+    }
 }
 
 impl Observer for Bridge<'_, '_, '_> {
@@ -1806,6 +1826,7 @@ pub fn run(
         approved: None,
         progress: "Step 1".into(),
         seen: None,
+        aimed: None,
         launched: None,
         halt: None,
         timeout,
@@ -3316,6 +3337,56 @@ mod tests {
     }
 
     #[test]
+    fn only_a_confirmed_click_on_the_same_element_makes_good_a_held_click() {
+        for (retry, verified) in [
+            (
+                r#"{"act":2,"step":1,"do":"click","at":[133,60],"what":"Blue Square"}"#,
+                false,
+            ),
+            (
+                r#"{"act":2,"step":1,"do":"click","at":[118,62],"what":"Blue Square"}"#,
+                true,
+            ),
+        ] {
+            let mut rig = canvas_rig();
+            let mut canvas = Canvas::blank(256, 128);
+            canvas.found = Some(found("Blue Square", Role::Button, 111));
+            canvas.found_right = Some(found("Grid", Role::Button, 222));
+            canvas.repaints_when_read = true;
+            rig.desk.canvas = Some(canvas);
+            let mut plan = task("paint the blue square red");
+            let mut first = model(&[
+                &[
+                    r#"{"step":1,"goal":"The blue square is painted red"}"#,
+                    r#"{"act":1,"step":1,"do":"click","at":[123,60],"what":"Blue Square"}"#,
+                ],
+                &[r#"{"ask":"Try again?"}"#],
+            ])
+            .seeing();
+            rig.run(&mut plan, &mut first, true, usize::MAX);
+            assert!(!pointed(&rig), "held");
+            rig.desk.canvas.as_mut().unwrap().repaints_when_read = false;
+            plan.instruct("Try again.");
+            let mut second = model(&[
+                &[
+                    r#"{"step":1,"goal":"The blue square is painted red"}"#,
+                    retry,
+                ],
+                &[r#"{"done":"Painted the blue square red."}"#],
+            ])
+            .seeing();
+            let ended = rig.run(&mut plan, &mut second, true, usize::MAX);
+            assert!(pointed(&rig), "{retry}");
+            assert_eq!(
+                ended.result.outcome == StepOutcome::Completed(Verification::Verified),
+                verified,
+                "{retry}: {}",
+                ended.result.message
+            );
+        }
+    }
+
+    #[test]
     fn a_held_point_the_model_cancels_keeps_done_from_being_verified() {
         let mut rig = canvas_rig();
         rig.desk.canvas.as_mut().unwrap().repaints_when_read = true;
@@ -3861,6 +3932,26 @@ mod tests {
             ),
             "an icon revealed after a pulse over the whole area"
         );
+        let bars = |frame: &Frame, tops: &[u32], left: u32, width: u32| {
+            tops.iter().fold(frame.clone(), |frame, &top| {
+                draw(&frame, &area(left, top, width, 2), [64, 64, 64])
+            })
+        };
+        for (name, appeared) in [
+            ("a menu icon", bars(&blank, &[94, 99, 104], 94, 12)),
+            ("a caret and a new minus", bars(&on, &[100], 92, 8)),
+            ("a pause icon", {
+                let left = draw(&blank, &area(96, 94, 2, 12), [64, 64, 64]);
+                draw(&left, &area(102, 94, 2, 12), [64, 64, 64])
+            }),
+        ] {
+            let mut flickers = vec![false; (blank.width * blank.height) as usize];
+            vision::mark_flicker(&blank, &appeared, &mut flickers);
+            assert!(
+                !reads_the_same(&blank, &appeared, &flickers, &at, nothing),
+                "{name} that appeared while Howl watched for a blink"
+            );
+        }
     }
 
     #[test]

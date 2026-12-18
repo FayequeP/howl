@@ -1,5 +1,5 @@
 use super::{
-    action::{Action, ControlId},
+    action::{Action, ControlId, Point},
     safety::ApprovalRequest,
 };
 use std::{
@@ -142,6 +142,21 @@ pub trait Executor {
     /// or `None` while the model is still writing the plan. `goal` is the model's
     /// own words.
     fn progress(&mut self, _number: usize, _steps: Option<usize>, _goal: &str) {}
+
+    /// Where the point action [`Executor::execute`] last ran was aimed, once the
+    /// executor found it, whether or not it was then sent; taken, so asked once.
+    fn aimed(&mut self) -> Option<Aim> {
+        None
+    }
+}
+
+/// Where a point action was aimed, as the executor itself found it: the window, and at
+/// each end the pixel of its client area and the runtime identity of the UI element
+/// there, when one was found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Aim {
+    pub window: Option<u64>,
+    pub ends: Vec<(Point, Option<Vec<i32>>)>,
 }
 
 /// What the observer saw after an action. Only `Changed` counts as progress.
