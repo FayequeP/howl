@@ -24,6 +24,9 @@ pub struct TurnInput<'a> {
     pub blocked: Option<Blocked>,
     /// The held step's last action was a key press that showed no change.
     pub retry_without_keys: bool,
+    /// The model may plan past a screen change, as one that does not follow the
+    /// grammar may: see [`system`].
+    pub lookahead: bool,
 }
 
 /// The system message: the reply format and the rules, in short form. The
@@ -48,9 +51,9 @@ Reply with JSON Lines only: one JSON object per line, no other text. Each line i
 Rules:
 - Do only what the instruction asks, nothing more. Never add a step to save, send, submit or close unless the instruction says so.
 - Write a step line, then its one action, then the next step. Keep each step small: one field or one click.
-- A click, toggle, select, press, scroll, open or drag can change the screen. A press is the last line of your reply. After any other, you may go on with steps for the screen it opens: give a click, type or toggle "name" with the control's exact visible name instead of "control"; Howl finds it when the action plays. Stop where you cannot tell what the screen will show.
+- A click, toggle, select, press, scroll, open or drag can change the screen, so it is the last line of your reply; the next turn shows the new screen. Only typing can be followed by another step.
 - Use only control ids from the Controls table. A row leaves out an empty value and enabled yes. Role "other" covers menus, menu items, links, tabs and labels.
-- A menu's items are not in the table until the menu is open. To choose one, click the menu, then click the item by its name.
+- A menu's items are not in the table until the menu is open. To choose one, click the menu; the next turn shows its items to click.
 - A key press goes where the keyboard focus is, such as ctrl+a to select all text in the focused field and delete to delete the selection. Howl sees it work when the window, or the focused text or selection, changes.
 - Use the next ids given. Act ids are never reused.
 - Howl checks every action. A step that failed or was not confirmed holds the steps after it, so your next reply must start with it: write its step line again with a different action, or cancel it.
@@ -70,8 +73,41 @@ Example 1. Instruction: Fill in name Ravi and city Pune. Controls: 3|edit|Name, 
 Example 2. Instruction: Open the View menu and choose Zoom. Controls: 6|other|View. Reply:
 {"step":1,"goal":"The View menu is open"}
 {"act":1,"step":1,"do":"click","control":6}
-{"step":2,"goal":"Zoom is chosen"}
-{"act":2,"step":2,"do":"click","name":"Zoom"}"#;
+The next turn shows the menu's items, so the next reply clicks Zoom."#;
+
+const ONE_SCREEN: &str = "- A click, toggle, select, press, scroll, open or drag can change the screen, so it is the last line of your reply; the next turn shows the new screen. Only typing can be followed by another step.";
+const PLAN_AHEAD: &str = r#"- A key press is the last line of your reply. A reply holds at most 8 actions.
+- A click, toggle, select, scroll, open or drag can change the screen. After one, you may go on with steps for the screen it opens: give a click, type or toggle "name" with the control's exact visible name instead of "control". Howl finds it by name when the action plays, after the action before it worked. Stop the reply where you cannot tell what the screen will show; the next turn shows it."#;
+const MENU_NEXT_TURN: &str =
+    "To choose one, click the menu; the next turn shows its items to click.";
+const MENU_BY_NAME: &str = "To choose one, click the menu, then click the item by its name.";
+const ZOOM_NEXT_TURN: &str = "The next turn shows the menu's items, so the next reply clicks Zoom.";
+const ZOOM_BY_NAME: &str = r#"{"step":2,"goal":"Zoom is chosen"}
+{"act":2,"step":2,"do":"click","name":"Zoom"}
+
+Example 3. Instruction: Open File, Save As and name it report. Controls: 2|other|File and 3|document|Text editor. Reply:
+{"step":1,"goal":"The File menu is open"}
+{"act":1,"step":1,"do":"click","control":2}
+{"step":2,"goal":"The Save As dialog is open"}
+{"act":2,"step":2,"do":"click","name":"Save As..."}
+{"step":3,"goal":"The file name is report"}
+{"act":3,"step":3,"do":"type","name":"File name","text":"report"}
+{"done":"The Save As dialog names the file report."}"#;
+
+/// The system message. A model that follows the grammar gets [`SYSTEM`], with one
+/// screen change per reply, as the grammar allows. With `lookahead`, the rules let the
+/// reply go on past a screen change, naming the controls of the screens its actions
+/// open: a small local model guesses those screens badly, while one that does not
+/// follow the grammar may plan the whole way.
+pub fn system(lookahead: bool) -> String {
+    if !lookahead {
+        return SYSTEM.to_owned();
+    }
+    SYSTEM
+        .replace(ONE_SCREEN, PLAN_AHEAD)
+        .replace(MENU_NEXT_TURN, MENU_BY_NAME)
+        .replace(ZOOM_NEXT_TURN, ZOOM_BY_NAME)
+}
 
 const NAME_CHARS: usize = 60;
 const VALUE_CHARS: usize = 40;
@@ -151,7 +187,7 @@ pub fn build(input: &TurnInput<'_>) -> Prompt {
     ));
 
     Prompt {
-        system: SYSTEM.to_owned(),
+        system: system(input.lookahead),
         user: user.join("\n"),
         grammar: grammar::for_turn(
             input.snapshot,
@@ -179,14 +215,35 @@ mod tests {
             .lines()
             .filter(|line| line.starts_with('{'))
             .collect();
-        assert_eq!(example.len(), 9);
+        assert_eq!(example.len(), 7);
         let fill = parse_reply(&example[..5].join("\n")).unwrap();
         assert!(matches!(fill[4].record, Record::Done(_)));
         let menu = parse_reply(&example[5..].join("\n")).unwrap();
+        assert!(matches!(menu[1].record, Record::Act(_)));
+    }
+
+    #[test]
+    fn only_a_model_that_does_not_follow_the_grammar_is_told_to_plan_past_a_screen_change() {
+        assert_eq!(system(false), SYSTEM);
+        for part in [ONE_SCREEN, MENU_NEXT_TURN, ZOOM_NEXT_TURN] {
+            assert!(SYSTEM.contains(part), "{part}");
+        }
+        let ahead = system(true);
+        for (gone, added) in [
+            (ONE_SCREEN, PLAN_AHEAD),
+            (MENU_NEXT_TURN, MENU_BY_NAME),
+            (ZOOM_NEXT_TURN, ZOOM_BY_NAME),
+        ] {
+            assert!(!ahead.contains(gone) && ahead.contains(added), "{added}");
+        }
+        let example: Vec<&str> = ahead.lines().filter(|line| line.starts_with('{')).collect();
+        assert_eq!(example.len(), 16);
+        let save_as = parse_reply(&example[9..].join("\n")).unwrap();
         assert!(matches!(
-            &menu[3].record,
-            Record::Act(action) if action.name.as_deref() == Some("Zoom")
+            &save_as[5].record,
+            Record::Act(action) if action.name.as_deref() == Some("File name")
         ));
+        assert!(parse_reply(&example[5..9].join("\n")).is_ok());
     }
 
     #[test]
@@ -241,6 +298,7 @@ mod tests {
             next_act: 1,
             blocked: None,
             retry_without_keys: false,
+            lookahead: false,
         });
         assert_eq!(
             prompt.user,

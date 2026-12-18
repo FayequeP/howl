@@ -324,6 +324,7 @@ impl Task {
                 next_act: self.queue.next_act_id(),
                 blocked,
                 retry_without_keys,
+                lookahead: !model.follows_grammar(),
             });
             // Reading the screen can take a while: a stop during the read sends nothing.
             if hands.inbox.stopped() {

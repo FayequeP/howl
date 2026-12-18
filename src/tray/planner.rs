@@ -1053,6 +1053,10 @@ struct Gate<'m, 's, 'd, 'p> {
 }
 
 impl Model for Gate<'_, '_, '_, '_> {
+    fn follows_grammar(&self) -> bool {
+        self.model.follows_grammar()
+    }
+
     fn reply<'a>(
         &'a mut self,
         prompt: &Prompt,

@@ -425,6 +425,10 @@ mod trial {
     }
 
     impl Model for Recorded<'_> {
+        fn follows_grammar(&self) -> bool {
+            self.model.follows_grammar()
+        }
+
         fn reply<'a>(
             &'a mut self,
             prompt: &Prompt,

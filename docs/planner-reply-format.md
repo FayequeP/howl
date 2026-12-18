@@ -240,7 +240,10 @@ Not done yet: step 3 "Email is priya@example.com" has no actions; step 4 "Phone 
 
 ## What the model sees each turn
 
-The system message holds these rules in short form. The user message holds:
+The system message holds these rules in short form. A model that follows the
+grammar (the local llama.cpp model) is told that a screen change ends the
+reply; any other model is told it may go on past one with `name`, with an
+example. The user message holds:
 
 ```text
 Instruction 1: Fill this form with name Priya Sharma and email priya@example.com
@@ -344,16 +347,14 @@ limit with nothing done):
   control: only `press`, `open`, `cancel`, `ask` and `done`.
 - Step and act ids are the next ones, in order, and each step has exactly one
   action, right after its step line.
-- Actions on the current screen name their control by id. A click, toggle,
-  select, scroll, app opening or drag can change the screen, so the steps
-  after it are a click, typing or toggle that gives its control by `name`, or
-  a key press: a control on a screen not seen yet has no id (given ids there,
-  Qwen3.5-4B typed into the editor behind the dialog). At most 2 steps follow
-  such an action: given more, Qwen3.5-4B repeated its last named click until
-  the reply was full. A reply holds at most 8 steps.
-- A key press ends the reply. Howl often cannot see what a key did, and an
-  unconfirmed action holds everything behind it: given room, Qwen3.5-4B
-  planned Delete and Enter behind an unconfirmed Ctrl+A.
+- Every action names its control by id from the table; the grammar never
+  allows `name`. Only typing may be followed by another step. A click,
+  toggle, select, key press, scroll, app opening or drag can change the
+  screen, so it ends the reply and the next turn shows the new controls. A
+  reply holds at most 8 steps. Named controls on later screens are for models
+  that do not follow the grammar: given room to plan past a screen change,
+  Qwen3.5-4B repeated named clicks until the reply was full, guessed field
+  names wrongly, and queued Delete behind an unconfirmed Ctrl+A.
 - When a step holds the plan, the reply starts by retrying it (its step line
   and one action), cancelling it, or asking. A step left with no action, such
   as after its action line was rejected, may get that action line directly.
