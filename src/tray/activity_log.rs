@@ -38,6 +38,28 @@ const ZIPLINE_HEADER: &str = "Zipline activity log. Text only: no screenshots, a
 pub const HIDDEN_TEXT: &str = "[typed text hidden]";
 /// The action of a key press that types a character, which could spell out text.
 pub const CHARACTER_KEY: &str = "press 1 character key (key not logged)";
+/// Words so common in a note that hiding them would garble every label; any other word
+/// of a note, whatever its length, is hidden.
+const COMMON_WORDS: &[&str] = &[
+    "a", "i", "an", "and", "am", "as", "at", "be", "by", "do", "for", "if", "in", "is", "it", "me",
+    "my", "no", "of", "on", "or", "so", "the", "to", "up", "us", "we",
+];
+
+/// Whether `c` is written in Chinese, Japanese or Korean, which put no space between
+/// words.
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c,
+        '\u{1100}'..='\u{11ff}'
+            | '\u{3040}'..='\u{30ff}'
+            | '\u{3400}'..='\u{4dbf}'
+            | '\u{4e00}'..='\u{9fff}'
+            | '\u{ac00}'..='\u{d7af}'
+            | '\u{f900}'..='\u{faff}'
+            | '\u{20000}'..='\u{2ffff}'
+    )
+}
+
 /// Quote marks a model may put around a target or label.
 const QUOTES: &str = "\"'\u{2018}\u{2019}\u{201c}\u{201d}\u{ab}\u{bb}`";
 /// Shown in place of words that came from the user's notes or recent tasks.
@@ -748,12 +770,14 @@ fn fold(text: &str) -> String {
 /// model was shown `noted` (the user's notes and recent tasks). Text is split into
 /// words before each word is folded with [`fold`], on both sides.
 /// - Kept whole when `known` (the user's own words and the screen) holds all of it,
-///   without the quotes around it, as a whole word or phrase.
+///   without the quotes around it, whole: not inside a longer word or path.
 /// - Replaced whole by [`NOTE_TEXT`] when it holds a note's path or other word with
 ///   marks inside it, such as `C:\R&D`, that `known` does not hold whole, or when all
 ///   of it is in a note and some word of it is not known.
-/// - Otherwise each word of a note that `known` does not hold as a whole word, of three
-///   or more letters, or two or more with a digit, is replaced where it stands whole.
+/// - Otherwise each word of a note that `known` does not hold as a whole word, whatever
+///   its length, but for a few [`COMMON_WORDS`], is replaced where it stands whole, and
+///   any two Chinese, Japanese or Korean characters in a row of a note wherever they
+///   stand.
 pub fn hide_noted(text: &str, noted: &[String], known: &str) -> String {
     let words_of = |text: &str| -> Vec<(String, String)> {
         text.split(|c: char| !c.is_alphanumeric())
@@ -773,11 +797,22 @@ pub fn hide_noted(text: &str, noted: &[String], known: &str) -> String {
         .trim()
         .trim_matches(|c: char| QUOTES.contains(c) || c.is_whitespace());
     let folded_known = fold(known);
-    let bare_glyphs = self::known(&fold(bare));
-    let said = !bare.is_empty()
-        && folded_known
-            .char_indices()
-            .any(|(at, _)| whole_match(&folded_known, at, &bare_glyphs, "").is_some());
+    let whole = fold(bare);
+    // Said or shown whole: not as a word inside a longer one, nor as the start of a
+    // longer path, such as C:\R&D inside C:\R&D\Plans.
+    let edge = |c: Option<char>| {
+        c.is_none_or(|c| c.is_whitespace() || QUOTES.contains(c) || ",;!?()".contains(c))
+    };
+    let said = !whole.is_empty()
+        && folded_known.match_indices(&whole).any(|(at, _)| {
+            let after = &folded_known[at + whole.len()..];
+            let mut next = after.chars();
+            let ends = match next.next() {
+                Some('.' | ':') => edge(next.next()),
+                c => edge(c),
+            };
+            edge(folded_known[..at].chars().next_back()) && ends
+        });
     if said {
         return text.to_string();
     }
@@ -787,9 +822,8 @@ pub fn hide_noted(text: &str, noted: &[String], known: &str) -> String {
     let note_paths = noted
         .iter()
         .flat_map(|note| tokens_of(note))
-        .filter(|token| token.contains(|c: char| !c.is_alphanumeric()))
+        .filter(|token| token.contains(|c: char| c.is_ascii_punctuation()))
         .any(|token| !known_tokens.contains(&token) && folded.contains(&token));
-    let whole = fold(bare);
     let in_a_note = !whole.is_empty()
         && noted.iter().any(|note| fold(note).contains(&whole))
         && words_of(bare)
@@ -801,14 +835,26 @@ pub fn hide_noted(text: &str, noted: &[String], known: &str) -> String {
     let note_words: Vec<Vec<Glyph>> = noted
         .iter()
         .flat_map(|note| words_of(note))
-        .filter(|(word, folded)| {
-            let length = word.chars().count();
-            (length >= 3 || length == 2 && word.contains(|c: char| c.is_numeric()))
-                && !known_words.contains(folded)
-        })
+        .filter(|(_, folded)| !COMMON_WORDS.contains(&folded.as_str()))
+        .filter(|(_, folded)| !known_words.contains(folded))
         .map(|(_, word)| self::known(&word))
         .collect();
-    hide_as(text, &[], &note_words, NOTE_TEXT).unwrap_or_else(|| text.to_string())
+    // Chinese, Japanese and Korean text has no spaces between words, so every two
+    // characters in a row of it count as a word wherever they stand.
+    let note_pairs: Vec<Vec<Glyph>> = noted
+        .iter()
+        .flat_map(|note| {
+            let chars: Vec<char> = fold(note).chars().collect();
+            chars
+                .windows(2)
+                .filter(|pair| pair.iter().all(|c| is_cjk(*c)))
+                .map(|pair| pair.to_vec())
+                .collect::<Vec<_>>()
+        })
+        .filter(|pair| !folded_known.contains(&pair.iter().collect::<String>()))
+        .map(|pair| pair.into_iter().map(Glyph::Known).collect())
+        .collect();
+    hide_as(text, &note_pairs, &note_words, NOTE_TEXT).unwrap_or_else(|| text.to_string())
 }
 
 /// Whether `clause` names a sign-in or a secret, such as a password or PIN.
@@ -2800,6 +2846,32 @@ mod tests {
         assert_eq!(
             hide_noted("Fay logo", &about, "click the logo"),
             format!("{NOTE_TEXT} logo")
+        );
+        for (name, label) in [
+            ("FP", "FP stamp"),
+            ("QZ", "QZ stamp"),
+            ("张三", "张三 stamp"),
+            ("我叫张三", "张三的章"),
+            ("İŞ", "İŞ stamp"),
+        ] {
+            let hidden = hide_noted(label, &[name.to_owned()], "stamp the page");
+            assert!(hidden.contains(NOTE_TEXT), "{label}: {hidden}");
+            assert!(
+                !hidden.contains(name.trim_start_matches("我叫")),
+                "{label}: {hidden}"
+            );
+        }
+        assert_eq!(
+            hide_noted("张三 stamp", &["张三".to_owned()], "stamp 张三's page"),
+            "张三 stamp"
+        );
+        assert_eq!(
+            hide_noted(r"C:\R&D", &[r"C:\R&D".to_owned()], r"C:\R&D\PrivatePlans"),
+            NOTE_TEXT
+        );
+        assert_eq!(
+            hide_noted(r"C:\R&D", &[r"C:\R&D".to_owned()], r"Open C:\R&D."),
+            r"C:\R&D"
         );
         for (path, said) in [
             (

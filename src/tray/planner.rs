@@ -4327,6 +4327,53 @@ mod tests {
     }
 
     #[test]
+    fn a_short_note_only_name_never_reaches_the_activity_log_through_a_point_label() {
+        for name in ["FP", "QZ", "张三", "İŞ", "Fay"] {
+            let mut planned = task("stamp the page");
+            let mut context = Context::default();
+            context
+                .notes
+                .set_about(&format!("My private stamp name is {name}"));
+            planned.set_context(context);
+            let click = format!(
+                r#"{{"act":1,"step":1,"do":"click","at":[100,100],"what":"{name} stamp"}}"#
+            );
+            let mut model =
+                model(&[&[r#"{"step":1,"goal":"The page is stamped"}"#, &click]]).seeing();
+            let mut rig = canvas_rig();
+            rig.run(&mut planned, &mut model, true, usize::MAX);
+            assert!(model.prompts[0].user.contains(name));
+            let lines = rig.log_lines().join("\n");
+            assert!(lines.contains("click at 100,100"), "{lines}");
+            assert!(!lines.contains(name), "{name}: {lines}");
+            assert!(lines.contains("stamp"), "{name}: {lines}");
+        }
+    }
+
+    #[test]
+    fn a_longer_path_on_screen_does_not_make_a_notes_parent_folder_known() {
+        let (path, nested) = (r"C:\R&D", r"C:\R&D\PrivatePlans");
+        let mut planned = task("Open my usual project folder and review it");
+        let mut context = Context::default();
+        context.notes.set_about(path);
+        planned.set_context(context);
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new("Projects", &[(Role::Edit, nested)], &rig.log);
+        let act = format!(
+            r#"{{"act":1,"step":1,"do":"open","app":{},"confirm":"Open this folder?"}}"#,
+            serde_json::to_string(path).unwrap()
+        );
+        let mut model = model(&[&[r#"{"step":1,"goal":"Open the folder"}"#, &act]]);
+        rig.run(&mut planned, &mut model, false, usize::MAX);
+        assert!(model.prompts[0].user.contains(&format!("1|edit|{nested}")));
+        assert!(rig.actions().is_empty());
+        assert_eq!(rig.questions.len(), 1);
+        let lines = rig.log_lines().join("\n");
+        assert!(lines.contains("declined by you"), "{lines}");
+        assert!(!lines.contains(path), "{lines}");
+    }
+
+    #[test]
     fn a_dotted_capital_i_note_word_never_reaches_the_activity_log() {
         let mut planned = task("stamp the page");
         let mut context = Context::default();
