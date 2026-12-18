@@ -739,16 +739,17 @@ impl State<'_, '_> {
         if self.noted.is_empty() {
             return text.to_owned();
         }
-        let mut known = self.words.clone();
-        if let Some(read) = &self.last {
-            for control in &read.table.controls {
-                known.push('\n');
-                known.push_str(&control.name);
-                known.push('\n');
-                known.push_str(&control.value);
-            }
-        }
-        activity_log::hide_noted(text, &self.noted, &known)
+        let shown: Vec<String> = self
+            .last
+            .iter()
+            .flat_map(|read| {
+                read.table
+                    .controls
+                    .iter()
+                    .flat_map(|control| [control.name.clone(), control.value.clone()])
+            })
+            .collect();
+        activity_log::hide_noted(text, &self.noted, &self.words, &shown)
     }
 
     fn log_words(&self, op: &Op) -> (String, String, String) {
@@ -4434,6 +4435,149 @@ mod tests {
         }
     }
 
+    #[test]
+    fn history_hides_a_typed_value_that_starts_inside_another() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Booking",
+            &[(Role::Edit, "Label"), (Role::Edit, "Reference")],
+            &rig.log,
+        );
+        rig.desk.windows[0].remove_first_after_action = false;
+        let mut planned = task("Split booking code BK2026-APR007 between Label and Reference");
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"Enter both fields"}"#,
+            r#"{"act":1,"step":1,"do":"type","control":1,"text":"BK2026-APR"}"#,
+            r#"{"act":2,"step":1,"do":"type","control":2,"text":"APR007"}"#,
+            r#"{"done":"Entered both fields."}"#,
+        ]]);
+        let ended = rig.run(&mut planned, &mut model, true, usize::MAX);
+        assert_eq!(
+            rig.actions(),
+            [
+                "type \"BK2026-APR\" into Label",
+                "type \"APR007\" into Reference"
+            ]
+        );
+        let next = next_prompt(&planned, &ended);
+        assert!(next.contains("Recent task:"), "{next}");
+        assert!(!next.contains("007"), "{next}");
+    }
+    #[test]
+    fn history_hides_typed_digits_that_overlap_another_value() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Form - Example Shop",
+            &[(Role::Edit, "Area"), (Role::Edit, "Number")],
+            &rig.log,
+        );
+        rig.desk.windows[0].remove_first_after_action = false;
+        let mut planned = task(
+            "From reference 234567 put the first four digits in Area and the last four in Number",
+        );
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"Reference entered"}"#,
+            r#"{"act":1,"step":1,"do":"type","control":1,"text":"2345"}"#,
+            r#"{"act":2,"step":1,"do":"type","control":2,"text":"4567"}"#,
+            r#"{"done":"Entered."}"#,
+        ]]);
+        let ended = rig.run(&mut planned, &mut model, true, usize::MAX);
+        assert_eq!(
+            rig.actions(),
+            ["type \"2345\" into Area", "type \"4567\" into Number"]
+        );
+        let next = next_prompt(&planned, &ended);
+        assert!(!next.contains("67"), "{next}");
+    }
+    #[test]
+    fn history_hides_a_link_split_across_two_typed_fields() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Configure service",
+            &[(Role::Edit, "Base URL"), (Role::Edit, "Request path")],
+            &rig.log,
+        );
+        let mut planned = task(
+            "Split https://private.example.test/hr?view=1 into the base URL with trailing slash and the request path with leading slash",
+        );
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"Set both fields"}"#,
+            r#"{"act":1,"step":1,"do":"type","control":1,"text":"https://private.example.test/"}"#,
+            r#"{"act":2,"step":1,"do":"type","control":2,"text":"/hr?view=1"}"#,
+            r#"{"done":"Filled."}"#,
+        ]]);
+        let ended = rig.run(&mut planned, &mut model, true, usize::MAX);
+        assert_eq!(
+            rig.actions(),
+            [
+                "type \"https://private.example.test/\" into Base URL",
+                "type \"/hr?view=1\" into Request path"
+            ]
+        );
+        let next = next_prompt(&planned, &ended);
+        assert!(
+            !next.contains("private.example.test") && !next.contains("hr?"),
+            "{next}"
+        );
+    }
+    #[test]
+    fn a_control_named_with_a_parenthesized_suffix_does_not_make_a_notes_folder_known() {
+        let path = r"C:\R&D";
+        let nested = r"C:\R&D(2026)";
+        assert_ne!(open::target(path), open::target(nested));
+        let mut planned = task("Open my usual project folder and review it");
+        let mut context = Context::default();
+        context.notes.set_about(path);
+        planned.set_context(context);
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new("Projects", &[(Role::Edit, nested)], &rig.log);
+        let act = format!(
+            r#"{{"act":1,"step":1,"do":"open","app":{},"confirm":"Open this folder?"}}"#,
+            serde_json::to_string(path).unwrap()
+        );
+        let mut model = model(&[&[r#"{"step":1,"goal":"Open the folder"}"#, &act]]);
+        rig.run(&mut planned, &mut model, false, usize::MAX);
+        let prompt = &model.prompts[0].user;
+        assert!(
+            prompt.contains(&format!("About the user: {path}")),
+            "{prompt}"
+        );
+        assert!(prompt.contains(&format!("1|edit|{nested}")), "{prompt}");
+        assert!(rig.actions().is_empty());
+        assert_eq!(rig.questions.len(), 1);
+        let lines = rig.log_lines().join("\n");
+        assert!(lines.contains("declined by you"), "{lines}");
+        assert!(!lines.contains(path), "{lines}");
+    }
+    #[test]
+    fn a_sibling_folder_on_screen_does_not_make_a_notes_folder_known() {
+        let path = r"C:\R&D";
+        let nested = r"C:\R&D Plans";
+        assert_ne!(open::target(path), open::target(nested));
+        let mut planned = task("Open my usual project folder and review it");
+        let mut context = Context::default();
+        context.notes.set_about(path);
+        planned.set_context(context);
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new("Projects", &[(Role::Edit, nested)], &rig.log);
+        let act = format!(
+            r#"{{"act":1,"step":1,"do":"open","app":{},"confirm":"Open this folder?"}}"#,
+            serde_json::to_string(path).unwrap()
+        );
+        let mut model = model(&[&[r#"{"step":1,"goal":"Open the folder"}"#, &act]]);
+        rig.run(&mut planned, &mut model, false, usize::MAX);
+        let prompt = &model.prompts[0].user;
+        assert!(
+            prompt.contains(&format!("About the user: {path}")),
+            "{prompt}"
+        );
+        assert!(prompt.contains(&format!("1|edit|{nested}")), "{prompt}");
+        assert!(rig.actions().is_empty());
+        assert_eq!(rig.questions.len(), 1);
+        let lines = rig.log_lines().join("\n");
+        assert!(lines.contains("declined by you"), "{lines}");
+        assert!(!lines.contains(path), "{lines}");
+    }
     #[test]
     fn a_longer_path_on_screen_does_not_make_a_notes_parent_folder_known() {
         let (path, nested) = (r"C:\R&D", r"C:\R&D\PrivatePlans");

@@ -769,55 +769,67 @@ fn fold(text: &str) -> String {
 /// `text`, a target or label a model wrote, as the activity log may hold it when the
 /// model was shown `noted` (the user's notes and recent tasks). Text is split into
 /// words before each word is folded with [`fold`], on both sides.
-/// - Kept whole when `known` (the user's own words and the screen) holds all of it,
-///   without the quotes around it, whole: not inside a longer word or path.
+/// - Kept whole when, without the quotes around it, the user's own words in `said`
+///   hold its whitespace-split tokens in a row, or it is the whole name or value of a
+///   control `shown` on screen.
 /// - Replaced whole by [`NOTE_TEXT`] when it holds a note's path or other word with
-///   marks inside it, such as `C:\R&D`, that `known` does not hold whole, or when all
-///   of it is in a note and some word of it is not known.
-/// - Otherwise each word of a note that `known` does not hold as a whole word, whatever
+///   marks inside it, such as `C:\R&D`, that is neither a token of `said` nor a whole
+///   `shown` name or value, or when all of it is in a note and some word of it is not
+///   known from `said` or `shown`.
+/// - Otherwise each word of a note that is not known as a whole word, whatever
 ///   its length, but for a few [`COMMON_WORDS`], is replaced where it stands whole, and
 ///   any two Chinese, Japanese or Korean characters in a row of a note wherever they
 ///   stand.
-pub fn hide_noted(text: &str, noted: &[String], known: &str) -> String {
+pub fn hide_noted(text: &str, noted: &[String], said: &str, shown: &[String]) -> String {
     let words_of = |text: &str| -> Vec<(String, String)> {
         text.split(|c: char| !c.is_alphanumeric())
             .filter(|word| !word.is_empty())
             .map(|word| (word.to_owned(), fold(word)))
             .collect()
     };
-    let tokens_of = |text: &str| -> Vec<String> {
+    let path_tokens = |text: &str| -> Vec<String> {
         text.split_whitespace()
             .map(|token| {
                 fold(token.trim_matches(|c: char| QUOTES.contains(c) || ",.;:!?()".contains(c)))
             })
+            .collect()
+    };
+    let tokens_of = |text: &str| -> Vec<String> {
+        path_tokens(text)
+            .into_iter()
             .filter(|token| token.chars().count() >= 2)
             .collect()
+    };
+    let unquoted = |text: &str| {
+        fold(
+            text.trim()
+                .trim_matches(|c: char| QUOTES.contains(c) || c.is_whitespace()),
+        )
     };
     let bare = text
         .trim()
         .trim_matches(|c: char| QUOTES.contains(c) || c.is_whitespace());
-    let folded_known = fold(known);
     let whole = fold(bare);
-    // Said or shown whole: not as a word inside a longer one, nor as the start of a
-    // longer path, such as C:\R&D inside C:\R&D\Plans.
-    let edge = |c: Option<char>| {
-        c.is_none_or(|c| c.is_whitespace() || QUOTES.contains(c) || ",;!?()".contains(c))
-    };
-    let said = !whole.is_empty()
-        && folded_known.match_indices(&whole).any(|(at, _)| {
-            let after = &folded_known[at + whole.len()..];
-            let mut next = after.chars();
-            let ends = match next.next() {
-                Some('.' | ':') => edge(next.next()),
-                c => edge(c),
-            };
-            edge(folded_known[..at].chars().next_back()) && ends
-        });
-    if said {
+    // Said only as whole tokens in a row and shown only as a control's whole name or
+    // value, so C:\R&D is not known from C:\R&D\Plans, C:\R&D(2026) or C:\R&D Plans.
+    let target = path_tokens(bare);
+    let in_words = !target.is_empty()
+        && path_tokens(said)
+            .windows(target.len())
+            .any(|run| run == target.as_slice());
+    let on_screen = !whole.is_empty() && shown.iter().any(|shown| unquoted(shown) == whole);
+    if in_words || on_screen {
         return text.to_string();
     }
-    let known_words: Vec<String> = words_of(known).into_iter().map(|(_, word)| word).collect();
-    let known_tokens = tokens_of(known);
+    let known = shown
+        .iter()
+        .fold(said.to_owned(), |known, shown| known + "\n" + shown);
+    let folded_known = fold(&known);
+    let known_words: Vec<String> = words_of(&known).into_iter().map(|(_, word)| word).collect();
+    let known_tokens: Vec<String> = tokens_of(said)
+        .into_iter()
+        .chain(shown.iter().map(|shown| unquoted(shown)))
+        .collect();
     let folded = fold(text);
     let note_paths = noted
         .iter()
@@ -944,33 +956,39 @@ fn hide_as(
 ) -> (String, bool) {
     let private = open::private_part(clause);
     let cut = private.map_or(clause.len(), |(at, _)| at);
+    let mut spans: Vec<(usize, usize)> = clause
+        .char_indices()
+        .flat_map(|(at, _)| {
+            parts
+                .iter()
+                .filter_map(move |part| prefix_match(&clause[at..], part))
+                .chain(
+                    words
+                        .iter()
+                        .filter_map(move |word| whole_match(clause, at, word, "")),
+                )
+                .filter(|length| *length > 0)
+                .map(move |length| (at, at + length))
+        })
+        .collect();
+    let found = !spans.is_empty();
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in spans {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
     let mut hidden = String::with_capacity(clause.len());
-    let mut found = false;
     let mut at = 0;
-    while at < clause.len() {
-        let longest = parts
-            .iter()
-            .filter_map(|part| prefix_match(&clause[at..], part))
-            .chain(
-                words
-                    .iter()
-                    .filter_map(|word| whole_match(clause, at, word, "")),
-            )
-            .filter(|length| *length > 0)
-            .max();
-        if let Some(length) = longest {
-            if at < cut {
-                hidden.push_str(marker);
-            }
-            at += length;
-            found = true;
-            continue;
-        }
-        let next = clause[at..].chars().next().map_or(1, char::len_utf8);
-        if at < cut {
-            hidden.push_str(&clause[at..at + next]);
-        }
-        at += next;
+    for (start, end) in merged.into_iter().take_while(|(start, _)| *start < cut) {
+        hidden.push_str(&clause[at..start]);
+        hidden.push_str(marker);
+        at = end;
+    }
+    if at < cut {
+        hidden.push_str(&clause[at..cut]);
     }
     if let Some((_, private)) = private {
         hidden.push_str(private);
@@ -2968,6 +2986,21 @@ mod tests {
         );
     }
 
+    fn screen(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_typed_value_that_starts_inside_another_is_hidden_with_it() {
+        let mut typed = Typed::default();
+        typed.note(Some(&Operation::SetValue("BK2026-APR".into())));
+        typed.note(Some(&Operation::SetValue("APR007".into())));
+        assert_eq!(
+            typed.hide("Booking BK2026-APR007 saved"),
+            "Booking [typed text hidden] saved"
+        );
+    }
+
     #[test]
     fn words_from_the_notes_are_hidden_unless_the_user_or_the_screen_says_them() {
         let noted = [
@@ -2978,15 +3011,16 @@ mod tests {
             hide_noted(
                 r"C:\Projects\SyntheticOrchid",
                 &noted,
-                "open my project folder"
+                "open my project folder",
+                &[]
             ),
             NOTE_TEXT
         );
         assert_eq!(
-            hide_noted("Export button", &noted, "Export\nReport"),
+            hide_noted("Export button", &noted, "", &screen(&["Export", "Report"])),
             "Export button"
         );
-        assert_eq!(hide_noted("Reports", &noted, ""), "Reports");
+        assert_eq!(hide_noted("Reports", &noted, "", &[]), "Reports");
         for (path, note, said) in [
             (
                 r"C:\ΠΕΤΡΟΣ",
@@ -3010,20 +3044,25 @@ mod tests {
             ),
             (r"C:\Ann", r"C:\Ann", "Open the annual report folder"),
         ] {
-            let hidden = hide_noted(path, &[note.to_owned()], said);
+            let hidden = hide_noted(path, &[note.to_owned()], said, &[]);
             assert_eq!(hidden, NOTE_TEXT, "{path}");
         }
         assert_eq!(
-            hide_noted("Ann stamp", &["Ann".to_owned()], "Open the annual report"),
+            hide_noted(
+                "Ann stamp",
+                &["Ann".to_owned()],
+                "Open the annual report",
+                &[]
+            ),
             format!("{NOTE_TEXT} stamp")
         );
         let about = ["I live in Pune and sign emails as Fay".to_owned()];
         assert_eq!(
-            hide_noted("logo in the top corner", &about, "click the logo"),
+            hide_noted("logo in the top corner", &about, "click the logo", &[]),
             "logo in the top corner"
         );
         assert_eq!(
-            hide_noted("Fay logo", &about, "click the logo"),
+            hide_noted("Fay logo", &about, "click the logo", &[]),
             format!("{NOTE_TEXT} logo")
         );
         for (name, label) in [
@@ -3033,7 +3072,7 @@ mod tests {
             ("我叫张三", "张三的章"),
             ("İŞ", "İŞ stamp"),
         ] {
-            let hidden = hide_noted(label, &[name.to_owned()], "stamp the page");
+            let hidden = hide_noted(label, &[name.to_owned()], "stamp the page", &[]);
             assert!(hidden.contains(NOTE_TEXT), "{label}: {hidden}");
             assert!(
                 !hidden.contains(name.trim_start_matches("我叫")),
@@ -3041,17 +3080,45 @@ mod tests {
             );
         }
         assert_eq!(
-            hide_noted("张三 stamp", &["张三".to_owned()], "stamp 张三's page"),
+            hide_noted("张三 stamp", &["张三".to_owned()], "stamp 张三's page", &[]),
             "张三 stamp"
         );
         assert_eq!(
-            hide_noted(r"C:\R&D", &[r"C:\R&D".to_owned()], r"C:\R&D\PrivatePlans"),
+            hide_noted(
+                r"C:\R&D",
+                &[r"C:\R&D".to_owned()],
+                r"C:\R&D\PrivatePlans",
+                &[]
+            ),
             NOTE_TEXT
         );
         assert_eq!(
-            hide_noted(r"C:\R&D", &[r"C:\R&D".to_owned()], r"Open C:\R&D."),
+            hide_noted(r"C:\R&D", &[r"C:\R&D".to_owned()], r"Open C:\R&D.", &[]),
             r"C:\R&D"
         );
+        for nested in [r"C:\R&D\PrivatePlans", r"C:\R&D(2026)", r"C:\R&D Plans"] {
+            assert_eq!(
+                hide_noted(r"C:\R&D", &[r"C:\R&D".to_owned()], "", &screen(&[nested])),
+                NOTE_TEXT,
+                "{nested}"
+            );
+        }
+        assert_eq!(
+            hide_noted(
+                r"C:\R&D",
+                &[r"C:\R&D".to_owned()],
+                r"Open C:\R&D(2026)",
+                &[]
+            ),
+            NOTE_TEXT
+        );
+        for shown in [r"C:\R&D", r"'C:\R&D'"] {
+            assert_eq!(
+                hide_noted(r"C:\R&D", &[r"C:\R&D".to_owned()], "", &screen(&[shown])),
+                r"C:\R&D",
+                "{shown}"
+            );
+        }
         for (path, said) in [
             (
                 r"C:\ProjectsArchive",
@@ -3063,18 +3130,19 @@ mod tests {
             ),
         ] {
             let notes = [r"My project folder is C:\Projects".to_owned()];
-            assert_eq!(hide_noted(path, &notes, said), path);
+            assert_eq!(hide_noted(path, &notes, said, &[]), path);
             assert_eq!(
-                hide_noted(&format!("\"{path}\""), &notes, said),
+                hide_noted(&format!("\"{path}\""), &notes, said, &[]),
                 format!("\"{path}\"")
             );
-            assert_eq!(hide_noted(path, &notes, "Open my folder"), NOTE_TEXT);
+            assert_eq!(hide_noted(path, &notes, "Open my folder", &[]), NOTE_TEXT);
         }
         assert_eq!(
             hide_noted(
                 "Downloads",
                 &["Keep Downloads tidy".to_owned()],
-                "open Downloads"
+                "open Downloads",
+                &[]
             ),
             "Downloads"
         );
