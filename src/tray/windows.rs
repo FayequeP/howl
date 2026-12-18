@@ -1,5 +1,6 @@
 use crate::{
     activity_log::{ActivityLog, Answer, Entry},
+    demo_note::DemoNote,
     guide::Tour,
     instance::Instance,
     live::{self, TargetWindow},
@@ -14,8 +15,8 @@ use crate::{
     skills_confirm::SavedStepQuestion,
     voice::{self, Finished, HoldMode, Job, Request, UpdateKind, Worker},
     wizard::{
-        self, LaunchOptions, MicTestOutcome, PracticeState, VoiceDownloadState, WizardState,
-        WizardStep,
+        self, DemoState, LaunchOptions, MicTestOutcome, PracticeState, VoiceDownloadState,
+        WizardState, WizardStep,
     },
     wolf,
 };
@@ -304,6 +305,10 @@ struct App {
     preview_first: bool,
     /// The last request ran in preview, so its approval or answer runs in preview too.
     last_preview: bool,
+    /// The Try it demo's scratch note, open from Run demo until the user leaves the step.
+    demo_note: Option<DemoNote>,
+    /// The request running the Try it demo; 0 when none is.
+    demo_request: u64,
     _fonts: Fonts,
 }
 
@@ -588,6 +593,8 @@ impl App {
                 menu_tasks: Vec::new(),
                 preview_first: false,
                 last_preview: false,
+                demo_note: None,
+                demo_request: 0,
                 _fonts: fonts,
                 first_run_marker,
                 voice_root,
@@ -730,7 +737,8 @@ impl App {
             .question
             .take_for(target.as_ref(), matches!(job, Job::Listen(_)));
         let follows_up = pending.is_some() || answer || matches!(job, Job::Approved(_));
-        let preview = self.preview_first || (self.last_preview && follows_up);
+        let preview =
+            matches!(job, Job::Demo) || self.preview_first || (self.last_preview && follows_up);
         let timer = unsafe { SetTimer(Some(self.command), VOICE_TIMER, 15, None) } != 0;
         timer
             && self.voice.as_ref().is_some_and(|worker| {
@@ -940,8 +948,18 @@ impl App {
                 }
                 UpdateKind::Confirm(question) => self.confirm_saved_step(*question),
                 UpdateKind::Ask(ask) => self.answer_step(ask),
-                UpdateKind::Finished(finished) => {
+                UpdateKind::Finished(mut finished) => {
+                    let demo = update.id == self.demo_request;
+                    if demo {
+                        self.demo_request = 0;
+                        self.wizard.borrow_mut().demo = DemoState::ended(finished.outcome);
+                        // Later requests never aim at the demo's note.
+                        finished.target = None;
+                    }
                     self.finish(*finished);
+                    if demo {
+                        unsafe { self.render_wizard() };
+                    }
                     return;
                 }
             }
@@ -1429,6 +1447,9 @@ impl App {
                 WIZ_SKIP => self.finish_wizard(true),
                 WIZ_NEXT => self.wizard_next(),
                 WINDOW_CLOSED => {
+                    if !IsWindowVisible(self.wizard_ui.window).as_bool() {
+                        self.leave_demo();
+                    }
                     self.stop_active_audio();
                     if !IsWindowVisible(self.command).as_bool() {
                         self.close_typing();
@@ -1502,7 +1523,7 @@ impl App {
         models_window::open();
     }
 
-    unsafe fn wizard_primary_action(&self) {
+    unsafe fn wizard_primary_action(&mut self) {
         unsafe {
             let step = self.wizard.borrow().step;
             match step {
@@ -1517,10 +1538,14 @@ impl App {
                         self.start_mic_test();
                     }
                 }
-                WizardStep::Welcome
-                | WizardStep::TryIt
-                | WizardStep::QuickGuide
-                | WizardStep::Models => {}
+                WizardStep::TryIt => {
+                    if self.demo_request != 0 {
+                        self.stop_command();
+                    } else {
+                        self.start_demo();
+                    }
+                }
+                WizardStep::Welcome | WizardStep::QuickGuide | WizardStep::Models => {}
                 WizardStep::TryVoice => {
                     let (is_starting, is_listening) = {
                         let wiz = self.wizard.borrow();
@@ -1573,8 +1598,57 @@ impl App {
         }
     }
 
-    unsafe fn wizard_back(&self) {
+    /// Run the Try it demo: open a scratch note and have the built-in rules type a line
+    /// into it, in preview, so the step waits for the user's Go on the Stop bar.
+    fn start_demo(&mut self) {
+        self.demo_note = None;
+        let state = if self.voice_status.is_active() {
+            DemoState::Busy
+        } else {
+            match DemoNote::open(Some(self.wizard_ui.window)) {
+                Err(_) => DemoState::Failed,
+                Ok(note) => {
+                    let target = note.target();
+                    self.demo_note = Some(note);
+                    self.abandon_request();
+                    self.voice_status.update(Event::TypingOpened);
+                    self.voice_status.update(Event::Submitted);
+                    self.clear_hint();
+                    self.typed = false;
+                    if self.overlay.is_none() {
+                        self.overlay = WindowsOverlay::new().ok();
+                    }
+                    self.render_voice_status();
+                    if self.send(Some(target), Job::Demo) {
+                        self.demo_request = self.active_request;
+                        DemoState::Running
+                    } else {
+                        self.finish_unstarted();
+                        self.demo_note = None;
+                        DemoState::Failed
+                    }
+                }
+            }
+        };
+        self.wizard.borrow_mut().demo = state;
+        unsafe { self.render_wizard() };
+    }
+
+    /// Leaving the Try it step or the wizard ends the demo and closes its note.
+    fn leave_demo(&mut self) {
+        if self.demo_request != 0 {
+            if let Some(voice) = &self.voice {
+                voice.stop(self.demo_request);
+            }
+            self.demo_request = 0;
+        }
+        self.demo_note = None;
+        self.wizard.borrow_mut().demo = DemoState::Idle;
+    }
+
+    unsafe fn wizard_back(&mut self) {
         unsafe {
+            self.leave_demo();
             self.stop_active_audio();
             if self.wizard.borrow_mut().go_back() {
                 self.render_wizard();
@@ -1582,8 +1656,9 @@ impl App {
         }
     }
 
-    unsafe fn wizard_next(&self) {
+    unsafe fn wizard_next(&mut self) {
         unsafe {
+            self.leave_demo();
             self.stop_active_audio();
             let advanced = {
                 let mut wiz = self.wizard.borrow_mut();
@@ -1601,8 +1676,9 @@ impl App {
         }
     }
 
-    unsafe fn finish_wizard(&self, _skipped: bool) {
+    unsafe fn finish_wizard(&mut self, _skipped: bool) {
         unsafe {
+            self.leave_demo();
             self.stop_active_audio();
             if let Some(marker) = self.first_run_marker.as_deref() {
                 let _ = wizard::mark_first_run_complete(marker);
