@@ -1101,6 +1101,35 @@ impl State<'_, '_> {
         false
     }
 
+    /// The window as it is now, captured, when it is the window of the model's last
+    /// screenshot and still shows what that showed; otherwise why `act` cannot run on
+    /// it. Point actions and copy both check this before they act.
+    fn unchanged_since_looked(&mut self, table: &Table, act: &str) -> Result<Frame, String> {
+        let window = match self.seeing.sent.as_ref() {
+            Some(shot) => shot.window,
+            None => {
+                return Err(format!(
+                    "no screenshot was sent, so there is nothing to {act}"
+                ));
+            }
+        };
+        if window != table.window_id {
+            return Err("the window changed since the screenshot".into());
+        }
+        let now = self.desk.capture()?;
+        if self
+            .seeing
+            .sent
+            .as_ref()
+            .is_none_or(|shot| vision::changed(&shot.frame, &now))
+        {
+            return Err(format!(
+                "the window changed since the screenshot; {act} again into the next one"
+            ));
+        }
+        Ok(now)
+    }
+
     /// Play a point action at the pixels of the screenshot the model was sent, while the
     /// window still shows what it showed. Howl reads what is at each point now and
     /// judges by that, never by an older read or the model's label alone, which can
@@ -1128,9 +1157,6 @@ impl State<'_, '_> {
                 "no screenshot was sent, so there is nothing to point into".into(),
             );
         };
-        if window != table.window_id {
-            return Execution::Failed("the window changed since the screenshot".into());
-        }
         let client = |point: Point| {
             view.to_window(point.x, point.y)
                 .map(|(x, y)| Point { x, y })
@@ -1146,19 +1172,8 @@ impl State<'_, '_> {
             },
             other => (*other, vec![from]),
         };
-        let now = match self.desk.capture() {
-            Ok(now) => now,
-            Err(problem) => return Execution::Failed(problem),
-        };
-        if self
-            .seeing
-            .sent
-            .as_ref()
-            .is_none_or(|shot| vision::changed(&shot.frame, &now))
-        {
-            return Execution::Failed(
-                "the window changed since the screenshot; point again into the next one".into(),
-            );
+        if let Err(problem) = self.unchanged_since_looked(table, "point") {
+            return Execution::Failed(problem);
         }
         let mut spots = Vec::new();
         for end in &ends {
@@ -1356,7 +1371,7 @@ impl State<'_, '_> {
             | Op::Press { .. }
             | Op::Wait { .. }
             | Op::Copy { .. } => {
-                let (execution, ran) = self.run_on_desk(&action.op, &mut approved);
+                let (execution, ran) = self.run_on_desk(&action.op, table, &mut approved);
                 let launched = self.launched.take();
                 let step = match &action.op {
                     Op::Press { keys, .. } => Some(Executed::Press(keys.clone())),
@@ -1419,6 +1434,7 @@ impl State<'_, '_> {
     fn run_on_desk(
         &mut self,
         op: &Op,
+        table: &Table,
         approved: &mut Option<Impact>,
     ) -> (Execution, Option<StepOutcome>) {
         let held_back = |shown| match shown {
@@ -1575,6 +1591,10 @@ impl State<'_, '_> {
                 if !asks_to_copy(&self.words) {
                     return failed("Howl copies to the clipboard only when you ask it to".into());
                 }
+                let frame = match self.unchanged_since_looked(table, "copy") {
+                    Ok(frame) => frame,
+                    Err(problem) => return failed(problem),
+                };
                 let area = match self
                     .seeing
                     .sent
@@ -1584,15 +1604,8 @@ impl State<'_, '_> {
                     Some(area) => area,
                     None => return failed("the box is not in this turn's screenshot".into()),
                 };
-                let picture = match self.desk.capture().and_then(|frame| {
-                    frame
-                        .part(area)
-                        .ok_or_else(|| "the box is not in this window".to_owned())
-                }) {
-                    Ok(picture) => picture,
-                    Err(problem) => {
-                        return failed(format!("Howl cannot copy the window: {problem}"));
-                    }
+                let Some(picture) = frame.part(area) else {
+                    return failed("the box is not in this window".into());
                 };
                 match self.desk.copy_picture(&picture) {
                     Ok(()) => {
@@ -11252,6 +11265,50 @@ mod tests {
                 "result: done",
                 "approval: not needed",
             ]
+        );
+    }
+
+    #[test]
+    fn copy_refuses_when_the_window_changed_since_the_model_looked() {
+        let mut rig = Rig::new();
+        rig.desk.canvas = None;
+        rig.desk.windows[0] = Window::new("Untitled - Sketch", &[], &rig.log);
+        rig.desk.windows[0].handle = Some(111);
+        rig.desk.windows[0].pixels = Some(Frame {
+            width: 200,
+            height: 100,
+            bgra: vec![255; 200 * 100 * 4],
+        });
+        rig.desk.windows[1].handle = Some(222);
+        rig.desk.windows[1].pixels = Some(Frame {
+            width: 200,
+            height: 100,
+            bgra: vec![42; 200 * 100 * 4],
+        });
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Notepad is in front"}"#,
+                r#"{"act":1,"step":1,"do":"switch","window":"Untitled - Notepad"}"#,
+                r#"{"step":2,"goal":"Copy the corner"}"#,
+                r#"{"act":2,"step":2,"do":"copy","box":[10,10,20,20]}"#,
+            ],
+            &[r#"{"done":"Copied the corner."}"#],
+        ])
+        .seeing();
+        let ended = rig.run(
+            &mut task("copy the top left corner of the sketch"),
+            &mut model,
+            false,
+            usize::MAX,
+        );
+        assert!(
+            rig.desk.copied.is_empty(),
+            "nothing is copied from a window the model did not see"
+        );
+        assert!(
+            !ended.result.message.starts_with("Done"),
+            "{}",
+            ended.result.message
         );
     }
 

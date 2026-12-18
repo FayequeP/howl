@@ -486,8 +486,7 @@ impl ActionExecutor for CdpBrowser {
             .ok_or(ActionError::Unavailable)?;
         let (kind, body, arguments) = script(&action.operation);
         let double = matches!(action.operation, Operation::DoubleClick);
-        let first = if double { FIRST_CLICK } else { body };
-        let mut result = self.click_approved(object, &approved, action.target.id, first, arguments);
+        let mut result = self.click_approved(object, &approved, action.target.id, body, arguments);
         if double && clicked(&result) {
             result = self.click_approved(object, &approved, action.target.id, body, Vec::new());
         }
@@ -583,8 +582,8 @@ fn clicked(result: &Result<Json, ActionError>) -> bool {
     )
 }
 
-/// The first click of a double click: the second one only runs if the target is unchanged.
-const FIRST_CLICK: &str = r#"
+/// One click. A double click runs it twice, the second only if the target is unchanged.
+const CLICK: &str = r#"
             if (typeof this.click !== 'function' || this.matches(':disabled')) return false;
             this.click();
             return true;
@@ -594,18 +593,7 @@ fn script(operation: &Operation) -> (ChangeKind, &'static str, Vec<Json>) {
     let argument = |value| vec![Json::object([("value", value)])];
     match operation {
         Operation::Explorer(_) => (ChangeKind::StructureChanged, "return false;", vec![]),
-        Operation::Invoke => (ChangeKind::Invoked, FIRST_CLICK, vec![]),
-        Operation::DoubleClick => (
-            ChangeKind::Invoked,
-            r#"
-            if (typeof this.click !== 'function' || this.matches(':disabled')) return false;
-            this.click();
-            this.click();
-            this.dispatchEvent(new this.ownerDocument.defaultView.MouseEvent('dblclick', { bubbles: true }));
-            return true;
-        "#,
-            vec![],
-        ),
+        Operation::Invoke | Operation::DoubleClick => (ChangeKind::Invoked, CLICK, vec![]),
         Operation::Focus => (
             ChangeKind::FocusChanged,
             r#"
