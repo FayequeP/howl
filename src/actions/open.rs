@@ -225,13 +225,19 @@ pub fn is_shown(name: &str, shown: &str) -> bool {
 }
 
 /// Whether `name` repeats `caption`, a window title or selector the planner was shown:
-/// [`is_shown`], or the start of it, with or without a leading "the". Each of `name` and
-/// `caption` is compared as written and as [`target`] reads it.
+/// [`is_shown`], or the start of it, or any part of it after a leading "…", with or
+/// without a leading "the". Each of `name` and `caption` is compared as written and as
+/// [`target`] reads it.
 pub fn quotes_caption(name: &str, caption: &str) -> bool {
     let quotes = |name: &str, caption: &str| {
         let name = key(&flat(name));
         let name = name.trim_end_matches('…').trim_end();
-        is_shown(name, caption) || (!name.is_empty() && key(&flat(caption)).starts_with(name))
+        let caption_key = key(&flat(caption));
+        let part = match name.strip_prefix('…').map(str::trim_start) {
+            Some(inner) => !inner.is_empty() && caption_key.contains(inner),
+            None => !name.is_empty() && caption_key.starts_with(name),
+        };
+        is_shown(name, caption) || part
     };
     [name, operand(name)].into_iter().any(|name| {
         [caption, operand(caption)].into_iter().any(|caption| {

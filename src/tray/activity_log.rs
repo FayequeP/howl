@@ -10,6 +10,7 @@ use howlpc::{
         contract::{ActionError, Operation},
         desktop::{Chord, Key, Modifiers},
         gesture::Gesture,
+        open,
     },
     commands::speech::is_dictation,
     core::contract::{Report, StepOutcome},
@@ -303,7 +304,7 @@ impl Entry {
     /// program, never by its title, which can hold a filled-in parameter. `typed` holds
     /// the text the replay typed before, and notes any this event typed.
     pub fn replay(task: &str, event: &ReplayEvent<'_>, typed: &mut Typed) -> Self {
-        let replay = format!("replay \"{task}\"");
+        let replay = format!("replay \"{}\"", open::for_log(task));
         let step = |index: usize| format!("{replay}, step {}", index + 1);
         match event {
             ReplayEvent::Started => Self {
@@ -406,6 +407,11 @@ fn instruction_text(clause: &str, operation: Option<&Operation>) -> String {
 /// Text the request typed before, in `typed`, is hidden from the user's words too, as
 /// [`Typed::hide`] hides it.
 fn instruction_after(clause: &str, operation: Option<&Operation>, typed: &Typed) -> String {
+    open::for_log(&typed_hidden(clause, operation, typed))
+}
+
+/// [`instruction_after`] before a mail draft or a link's query is hidden from it.
+fn typed_hidden(clause: &str, operation: Option<&Operation>, typed: &Typed) -> String {
     let clause = clause.trim();
     let (parts, words) = typed.split(None);
     let earlier = || hide(clause, &parts, &words).unwrap_or_else(|| clause.to_string());
@@ -439,7 +445,7 @@ pub fn control_text(
     typed: &Typed,
     instruction: &str,
 ) -> String {
-    let label = typed.hide_with(name, operation.and_then(typed_text));
+    let label = open::for_log(&typed.hide_with(name, operation.and_then(typed_text)));
     match role {
         Role::Edit => "edit box".into(),
         Role::Document => "document".into(),
@@ -1943,12 +1949,15 @@ mod tests {
 
         const TASK: &str = "weekly note";
         const SECRET: &str = "meet me at 5, code 4417";
-        const CONTROLS: [(Role, &str); 4] = [
+        const CONTROLS: [(Role, &str); 5] = [
             (Role::Edit, "Text editor"),
             (Role::Button, "Save"),
             (Role::Button, "Delete draft"),
             (Role::Button, ECHO),
+            (Role::Button, MAILTO),
         ];
+        /// A risky button whose label holds a mail draft.
+        const MAILTO: &str = "Send mailto:demo@example.invalid?body=SyntheticDraftBody";
         /// A risky button whose label repeats the text the replay types.
         const ECHO: &str = "Delete meet me at 5, code 4417";
 
@@ -2128,6 +2137,39 @@ mod tests {
                 person.stop_at = stop_at;
                 replay(task, desk, person, &FixedPolicy, Duration::from_millis(50));
             })
+        }
+
+        #[test]
+        fn a_replay_never_logs_mailto_data_from_a_saved_control() {
+            for answer in [Answer::Approved, Answer::Declined] {
+                let lines = replay_logged("replay-mailto", &task(MAILTO), answer, None);
+                assert!(
+                    lines.iter().any(|line| line.contains("by you")),
+                    "{lines:#?}"
+                );
+                for value in ["demo@example.invalid", "SyntheticDraftBody"] {
+                    assert!(!lines.iter().any(|line| line.contains(value)), "{lines:#?}");
+                }
+            }
+        }
+
+        #[test]
+        fn a_replay_never_logs_mailto_data_from_the_saved_tasks_name() {
+            let name = "Weekly draft mailto:demo@example.invalid?body=SyntheticDraftBody";
+            let lines = [
+                Entry::replay(name, &ReplayEvent::Started, &mut Typed::default()).line(),
+                Entry::replay(
+                    name,
+                    &ReplayEvent::Skipped { step: 0 },
+                    &mut Typed::default(),
+                )
+                .line(),
+            ];
+            assert!(lines[0].contains("result: started"), "{lines:#?}");
+            assert!(lines[1].contains("step 1"), "{lines:#?}");
+            for value in ["demo@example.invalid", "SyntheticDraftBody"] {
+                assert!(!lines.iter().any(|line| line.contains(value)), "{lines:#?}");
+            }
         }
 
         /// Run `run` on Notepad's desk with a person who declines, and return the log's
