@@ -37,9 +37,6 @@ const LEASE_DURATION: Duration = Duration::from_millis(250);
 const MAX_SCROLL_LINES: u32 = 32;
 const MAX_FALLBACK_TEXT: usize = 2_048;
 const MAX_APPEND_DOCUMENT: i32 = 65_536;
-/// The most characters Drive types in one action: about 15 s at one character per
-/// [`TYPE_GAP`].
-const MAX_DRIVE_CHARS: usize = 1_000;
 
 fn can_space_after(character: char) -> bool {
     is_letter_or_digit(character) || matches!(character, '.' | '!' | '?' | ',' | ';' | ':')
@@ -377,7 +374,6 @@ impl NativeExecutor {
                     .map_err(action_error)?
                     .as_bool()
                 || text.encode_utf16().count() > MAX_FALLBACK_TEXT
-                || (drive && text.chars().count() > MAX_DRIVE_CHARS)
             {
                 return Err(ActionError::Unavailable);
             }
@@ -436,7 +432,7 @@ impl NativeExecutor {
                     ]);
                 }
                 steps.push(InputStep::Pause(TYPE_GAP));
-                steps.extend(input::typing_steps(&typed));
+                steps.extend(input::typing_steps(&typed).ok_or(ActionError::Unavailable)?);
                 let lease = self.focus(element)?;
                 return lease.drive(&self.session, expected, expected_text, &steps);
             }
@@ -606,9 +602,9 @@ impl ForegroundLease {
 }
 
 impl ForegroundLease {
-    /// Play `steps` in the leased window, one character at a time. Before each step the
-    /// window must still be in front and the user must not have touched the mouse or
-    /// keyboard since the typing began; either ends it, and the keys Howl holds are let go.
+    /// Play `steps` in the leased window with [`input::drive`]: they stop before any key
+    /// once the window leaves the front or the user stops or pauses the command, and the
+    /// keys Howl holds are let go.
     fn drive(
         mut self,
         session: &Session,
@@ -617,21 +613,17 @@ impl ForegroundLease {
         steps: &[InputStep],
     ) -> Result<(), ActionError> {
         self.check()?;
-        let touches = input::user_input_count();
         let window = self.window;
-        let stop =
-            || input::user_input_count() != touches || unsafe { GetForegroundWindow() } != window;
         let typed = steps
             .iter()
             .filter(|step| matches!(step, InputStep::Type(_)));
         let deadline = Instant::now() + TYPE_GAP * 4 * (typed.count() as u32 + 1) + LEASE_DURATION;
         let evidence = session.watch_input(expected, Some(value));
-        let played = input::play_cancellable(
+        let played = input::drive(
             &mut gesture::Sink { window },
             steps,
-            &[],
+            &|| unsafe { GetForegroundWindow() } == window,
             &|| !user_input_held(),
-            &stop,
             deadline,
         );
         self.restore = played.is_ok() && evidence.recv_timeout(LEASE_DURATION).is_ok();

@@ -7,9 +7,11 @@ Two executors carry out actions:
   input only under a 250 ms foreground lease. On `Route::Drive`, which the user
   turns on, text skips the pattern and is typed in front one character per
   `SendInput` call, `input::TYPE_GAP` (15 ms) apart, at most 1,000 characters. The
-  lease then lasts as long as the typing; the window leaving the front or the
-  user's own input (`input::note_user_input`, called by the tray's hook) stops it
-  before the next character, and held keys are let go.
+  lease then lasts as long as the typing. `input::drive` checks before every key,
+  the first included, that the window is still in front and that the app's
+  `input::DriveControl` (the tray's Stop and pause) has not halted the command;
+  held keys are let go, and an early end the user did not ask for pauses the
+  command.
 - [`GestureExecutor`](gesture.rs) clicks (left, right, double), drags from one
   control to another, and opens menus to choose an item. Run gestures through
   `gesture::run`, never the executor directly: see [Gestures and menus](#gestures-and-menus).

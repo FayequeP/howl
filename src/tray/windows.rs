@@ -737,7 +737,6 @@ impl App {
         let follows_up = pending.is_some() || answer || matches!(job, Job::Approved(_));
         let preview = self.preview_first || (self.last_preview && follows_up);
         let timer = unsafe { SetTimer(Some(self.command), VOICE_TIMER, 15, None) } != 0;
-        self.safety.set_driving(self.drive_mode);
         timer
             && self.voice.as_ref().is_some_and(|worker| {
                 worker.start(Request {

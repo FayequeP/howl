@@ -94,6 +94,19 @@ impl TaskControls {
         self.stopped_through.load(Ordering::SeqCst) >= id
     }
 
+    /// Typing in front must not send its next key: the request that runs now was
+    /// stopped, or the user paused it.
+    pub fn drive_halted(&self) -> bool {
+        self.stopped_through.load(Ordering::SeqCst) >= self.active.load(Ordering::SeqCst)
+            || self.pause.is_paused()
+    }
+
+    /// Typing in front ended early on its own, such as when its window left the front:
+    /// pause the command until Continue, as a touch does. True when this paused it.
+    pub fn drive_interrupted(&self) -> bool {
+        self.pause.touched()
+    }
+
     /// Whether request `id` has been stopped, for a question it asks.
     pub fn stop_check(&self, id: u64) -> StopCheck {
         StopCheck {
@@ -615,6 +628,29 @@ mod tests {
 
     const POLL: Duration = Duration::from_millis(2);
     const DWELL: Duration = Duration::from_millis(40);
+
+    #[test]
+    fn typing_in_front_halts_on_stop_or_pause_and_its_interruption_pauses() {
+        let controls = TaskControls::new(ActivityLog::new(None));
+        controls.active.store(7, Ordering::SeqCst);
+        controls.pause.arm();
+        assert!(!controls.drive_halted());
+        controls.request_stop();
+        assert!(controls.drive_halted(), "Stop halts it");
+
+        let controls = TaskControls::new(ActivityLog::new(None));
+        controls.active.store(7, Ordering::SeqCst);
+        controls.pause.arm();
+        assert!(controls.pause.touched(), "a touch before the first key");
+        assert!(controls.drive_halted(), "a pause halts it");
+
+        let controls = TaskControls::new(ActivityLog::new(None));
+        controls.active.store(7, Ordering::SeqCst);
+        controls.pause.arm();
+        assert!(controls.drive_interrupted());
+        assert!(controls.pause.is_paused(), "the command waits for Continue");
+        assert!(controls.drive_halted());
+    }
 
     #[test]
     fn the_stop_bar_says_howl_drives_the_screen_only_in_drive_mode() {

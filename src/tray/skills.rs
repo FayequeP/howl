@@ -432,6 +432,10 @@ impl Presenter for Recorder<'_> {
         self.inner.paused()
     }
 
+    fn drive(&self) -> bool {
+        self.inner.drive()
+    }
+
     fn acting_in(&mut self, window: Option<(WindowView, usize)>) {
         self.inner.acting_in(window.clone());
         self.acting_in = window;
@@ -666,6 +670,80 @@ mod tests {
             Duration::from_millis(50),
         )
         .outcome
+    }
+
+    #[test]
+    fn a_command_run_through_the_recorder_drives_only_when_drive_is_on() {
+        struct Driving(bool);
+        impl Presenter for Driving {
+            fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
+                Proceed::Act
+            }
+            fn stopped(&self) -> bool {
+                false
+            }
+            fn paused(&self) -> bool {
+                false
+            }
+            fn drive(&self) -> bool {
+                self.0
+            }
+        }
+        struct Routes {
+            ui: FixtureUi,
+            routes: Vec<Route>,
+        }
+        impl UiReader for Routes {
+            fn snapshot(&mut self) -> Snapshot {
+                self.ui.snapshot()
+            }
+        }
+        impl UiEvents for Routes {
+            fn discard_pending(&mut self) {
+                self.ui.discard_pending();
+            }
+            fn next_event(&mut self, timeout: Duration) -> Option<UiEvent> {
+                self.ui.next_event(timeout)
+            }
+        }
+        impl Scope for Routes {
+            fn execute(&mut self, _action: &Action, route: Route) -> Result<Receipt, ActionError> {
+                self.routes.push(route);
+                Err(ActionError::Unavailable)
+            }
+        }
+        let routes = |drive| {
+            let mut scope = Routes {
+                ui: FixtureUi::new(
+                    Snapshot {
+                        version: 7,
+                        quality: TreeQuality::Usable,
+                        elements: vec![Element {
+                            reference: ElementRef { snapshot: 7, id: 0 },
+                            role: Role::Button,
+                            name: "Save".into(),
+                        }],
+                    },
+                    [],
+                ),
+                routes: Vec::new(),
+            };
+            let mut presenter = Driving(drive);
+            let mut journal = Journal::default();
+            execute_command_in_window(
+                &mut scope,
+                &mut Recorder::new(&mut presenter, &mut journal),
+                "click Save",
+                false,
+                None,
+                None,
+                None,
+                Duration::from_millis(50),
+            );
+            scope.routes
+        };
+        assert_eq!(routes(true), [Route::Drive]);
+        assert_eq!(routes(false), [Route::ForegroundAllowed]);
     }
 
     #[test]

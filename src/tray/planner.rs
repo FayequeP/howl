@@ -591,6 +591,9 @@ struct State<'d, 'p> {
     /// Every window title the task listed or read, in this run and the task's earlier
     /// ones, which the activity log never names an open by.
     seen_windows: Vec<String>,
+    /// Text is typed in front, key by key: the user turned on Drive mode, and the task
+    /// is not finishing a saved task's replay, which never drives.
+    drive: bool,
     seeing: Seeing,
 }
 
@@ -1486,6 +1489,7 @@ impl State<'_, '_> {
             timeout,
             words,
             typed,
+            drive,
             ..
         } = self;
         let mut operator = TaskOperator {
@@ -1501,7 +1505,7 @@ impl State<'_, '_> {
             halt: None,
         };
         let approved_by_you = approved.is_some();
-        let settings = shell::tray_settings(*timeout, operator.people.presenter.drive());
+        let settings = shell::tray_settings(*timeout, *drive);
         let mut report = InstructionLoop {
             scope: desk.scope(),
             safety: &FixedPolicy,
@@ -2350,9 +2354,11 @@ pub fn run(
     clock: &dyn Clock,
     timeout: Duration,
 ) -> Ended {
+    let drive = people.presenter.drive() && planned.replayed.is_none();
     let state = RefCell::new(State {
         desk,
         people,
+        drive,
         ids: std::mem::take(&mut planned.ids),
         version: 0,
         last: None,
@@ -3068,6 +3074,8 @@ mod tests {
         refuses: Option<&'static str>,
         /// A drag fails this way instead of running.
         drag_fails: Option<GestureError>,
+        /// The route each action ran on.
+        routes: Vec<Route>,
     }
 
     impl Window {
@@ -3094,6 +3102,7 @@ mod tests {
                 typing_fails_after_delivery: false,
                 refuses: None,
                 drag_fails: None,
+                routes: Vec::new(),
             }
         }
 
@@ -3174,7 +3183,8 @@ mod tests {
     }
 
     impl Scope for Window {
-        fn execute(&mut self, action: &UiAction, _route: Route) -> Result<Receipt, ActionError> {
+        fn execute(&mut self, action: &UiAction, route: Route) -> Result<Receipt, ActionError> {
+            self.routes.push(route);
             let (_, _, name) = self
                 .at(action.target)
                 .ok_or(ActionError::StaleTarget)?
@@ -3641,6 +3651,8 @@ mod tests {
         stop_while_asked: bool,
         /// This window closes while a step question is open.
         close_while_asked: Option<&'static str>,
+        /// The user turned on Drive mode.
+        drive: bool,
     }
 
     impl Rig {
@@ -3679,6 +3691,7 @@ mod tests {
                 stop: Rc::default(),
                 stop_while_asked: false,
                 close_while_asked: None,
+                drive: false,
             }
         }
 
@@ -3718,6 +3731,7 @@ mod tests {
                 focus: self
                     .focus_moves_to_password
                     .then(|| self.desk.focused_password.clone()),
+                drive: self.drive,
             };
             let questions = &mut self.questions;
             let stop_while_asked = self.stop_while_asked;
@@ -3764,6 +3778,7 @@ mod tests {
         shown: &'a Cell<usize>,
         stop_after: usize,
         focus: Option<Rc<Cell<bool>>>,
+        drive: bool,
     }
 
     impl Presenter for Recorder<'_> {
@@ -3773,6 +3788,10 @@ mod tests {
 
         fn paused(&self) -> bool {
             false
+        }
+
+        fn drive(&self) -> bool {
+            self.drive
         }
 
         fn about_to_act(&mut self, preview: &Preview) -> Proceed {
@@ -5417,6 +5436,7 @@ mod tests {
             shown: &shown,
             stop_after: usize::MAX,
             focus: None,
+            drive: false,
         };
         run_in_grammar(
             rig.desk.scope(),
@@ -5584,6 +5604,7 @@ mod tests {
                 shown: &shown,
                 stop_after: usize::MAX,
                 focus: None,
+                drive: false,
             };
             let result = run_in_grammar(
                 rig.desk.scope(),
@@ -7450,6 +7471,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_task_drives_only_when_asked_and_a_replays_hand_off_never_does() {
+        let replies: &[&str] = &[
+            r#"{"step":1,"goal":"The form moves on"}"#,
+            r#"{"act":1,"step":1,"do":"click","control":1}"#,
+            r#"{"done":"Done."}"#,
+        ];
+        let routes = |drive: bool, planned: &mut PlanTask| {
+            let mut rig = Rig::new();
+            rig.drive = drive;
+            rig.desk.windows[0] = Window::new(
+                "Contact us - Example Shop",
+                &[(Role::Button, "Go")],
+                &rig.log,
+            );
+            rig.run(planned, &mut model(&[replies]), true, usize::MAX);
+            assert_eq!(rig.actions(), ["click Go"]);
+            std::mem::take(&mut rig.desk.windows[0].routes)
+        };
+        assert_eq!(routes(true, &mut task("press Go")), [Route::Drive]);
+        assert_eq!(
+            routes(false, &mut task("press Go")),
+            [Route::ForegroundAllowed]
+        );
+        assert_eq!(
+            routes(true, &mut handed(HANDED, ProductImpact::Routine)),
+            [Route::ForegroundAllowed],
+            "finishing a saved task's replay never drives"
+        );
+    }
+
     const HANDED: &str = "Finish the saved task \"contact form\". Its steps: 1. type \"Ada\" into field \"Name\"; 2. press button \"Send message\". 1 of 2 steps done; do not repeat them. Step 2 no longer matches the screen.";
 
     #[test]
@@ -8323,6 +8375,7 @@ mod tests {
             shown: &shown,
             stop_after: usize::MAX,
             focus: None,
+            drive: false,
         };
         run_in_grammar(
             rig.desk.scope(),

@@ -214,12 +214,15 @@ Some apps accept text set through UI Automation and then ignore it, and some
 editors drop or repeat characters when text arrives as one burst of keys. Turn
 on **Drive mode: type in front, key by key** in the tray menu for those. A
 typed or spoken command then brings its window to the front and types text one
-character at a time, 15 ms apart, instead of setting the field's value. The
-Stop bar reads "Driving the screen." Touching the mouse or keyboard, Esc, or
-another window coming to the front stops the typing before its next character
-and pauses the command as usual. One action types at most 1,000 characters.
-Clicks and other actions are unchanged, saved-task replays do not use it, and
-nothing goes through the clipboard. Every question still asks: typing over text
+character at a time, 15 ms apart, instead of setting the field's value. While
+it types, the Stop bar reads "Driving the screen." Stop ends the typing before
+its next character. Touching the mouse or keyboard, a single Esc, or another
+window coming to the front ends it too and pauses the command until you pick
+Continue or Stop; Esc twice stops the command. A pause that lands before the
+first character types nothing. One action types at most 1,000 characters,
+counting a space Howl adds before appended speech. Clicks and other actions are
+unchanged, saved-task replays and the planner finishing a replay never use it,
+and nothing goes through the clipboard. Every question still asks: typing over text
 asks as a delete, and password fields are refused. Drive mode is off at every
 start and resets when Howl restarts.
 
