@@ -59,6 +59,7 @@ pub struct HandsFree {
     mode: Arc<AtomicU8>,
     session: Arc<AtomicU64>,
     quit: Arc<AtomicBool>,
+    reset: Arc<AtomicBool>,
     heard: Receiver<Heard>,
     thread: Option<JoinHandle<()>>,
 }
@@ -70,9 +71,11 @@ impl HandsFree {
         let mode = Arc::new(AtomicU8::new(Mode::Off as u8));
         let session = Arc::new(AtomicU64::new(0));
         let quit = Arc::new(AtomicBool::new(false));
+        let reset = Arc::new(AtomicBool::new(false));
         let (sender, heard) = mpsc::channel();
         let (thread_mode, thread_quit) = (Arc::clone(&mode), Arc::clone(&quit));
         let thread_session = Arc::clone(&session);
+        let thread_reset = Arc::clone(&reset);
         let window = window.0 as isize;
         let thread = thread::Builder::new()
             .name("howl-hands-free".into())
@@ -81,6 +84,7 @@ impl HandsFree {
                     thread_mode,
                     thread_session,
                     thread_quit,
+                    thread_reset,
                     sender,
                     HWND(window as *mut _),
                     stop_message,
@@ -90,9 +94,16 @@ impl HandsFree {
             mode,
             session,
             quit,
+            reset,
             heard,
             thread: Some(thread),
         })
+    }
+
+    /// Forget how long the microphone has been quiet: the automatic close starts
+    /// over, so a session that keeps listening does not lose it for good.
+    pub fn reset_idle(&self) {
+        self.reset.store(true, Ordering::Relaxed);
     }
 
     /// What to listen for from now on, and the open-mic session that stamps what it
@@ -125,10 +136,12 @@ fn shared_mode(shared: &AtomicU8) -> Mode {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn listen(
     shared: Arc<AtomicU8>,
     session: Arc<AtomicU64>,
     quit: Arc<AtomicBool>,
+    reset: Arc<AtomicBool>,
     heard: Sender<Heard>,
     window: HWND,
     stop_message: u32,
@@ -174,6 +187,7 @@ fn listen(
                     &shared,
                     session.load(Ordering::Relaxed),
                     &quit,
+                    &reset,
                     &heard,
                 );
                 if let Err(detail) = result {
@@ -245,6 +259,7 @@ impl Engine {
         shared: &AtomicU8,
         session: u64,
         quit: &AtomicBool,
+        reset: &AtomicBool,
         heard: &Sender<Heard>,
     ) -> Result<(), String> {
         self.listen.set_mode(mode);
@@ -257,6 +272,9 @@ impl Engine {
             if quit.load(Ordering::Relaxed) {
                 self.release();
                 return Ok(());
+            }
+            if reset.swap(false, Ordering::Relaxed) {
+                self.listen.reset_idle();
             }
             if self.listen.mode() != mode || shared_mode(shared) != mode {
                 self.release();

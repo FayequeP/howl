@@ -39,7 +39,7 @@ use crate::{
     safety_controls::{GuardedPresenter, PREVIEW_DWELL, PREVIEW_LIMIT, TaskControls},
     shell::{ConfirmationDetail, PendingClarification, Presenter, Preview, StepResult},
     skills::{self, Recorder},
-    skills_confirm::SavedStepQuestion,
+    skills_confirm::{DeleteQuestion, SavedStepQuestion},
 };
 
 const STOP_POLL: Duration = Duration::from_millis(15);
@@ -106,6 +106,9 @@ pub(super) enum UpdateKind {
     Wolf(WolfState, String),
     /// A saved-task replay asks about a risky step; the window thread answers.
     Confirm(Box<SavedStepQuestion>),
+    /// A spoken "forget" asks to delete a saved task; the window thread answers,
+    /// watching Stop while the box is open.
+    Delete(Box<DeleteQuestion>),
     /// A step of a multi-step task waits for the user's yes or no.
     Ask(planner::Ask),
     /// Say this fixed sentence aloud, from [`crate::reply_speech`].

@@ -86,6 +86,12 @@ impl ReplyVoice {
         window.silenced();
     }
 
+    /// Whether replies are offered from now on, without cutting the one being
+    /// spoken: a setting put back under a notice that is still playing.
+    pub fn set_offered(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Relaxed);
+    }
+
     /// Whether the reply may still be playing, from the engine, not a guess.
     pub fn speaking(&self) -> bool {
         self.speaker

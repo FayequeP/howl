@@ -52,7 +52,7 @@ pub fn is_stop_phrase(utterance: &str) -> bool {
 pub struct StopHearing {
     /// The whole utterance the open recognizer heard.
     pub open: String,
-    /// When its last word began, in ms of the stop stream.
+    /// When its first word began, in ms of the stop stream.
     pub started_ms: Option<u64>,
 }
 
@@ -70,6 +70,16 @@ pub trait StopDecoder {
     fn accept(&mut self, pcm: &[i16]) -> Result<Option<StopHearing>, VoiceUnavailable>;
     fn finish(&mut self) -> Result<Option<StopHearing>, VoiceUnavailable>;
     fn discard(&mut self);
+}
+
+/// An exact stop phrase heard, waiting to see whether more words follow during the
+/// hold: "stop" then "the music" is one utterance, not a stop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HeldStop {
+    /// The stream position when it was heard.
+    at: usize,
+    text: String,
+    began: Duration,
 }
 
 /// What the listener should do with the audio it hears.
@@ -193,10 +203,10 @@ pub struct Listen<C, O, S> {
     settle: usize,
     /// Quiet samples since the last speech with the microphone open.
     idle: usize,
-    /// Samples fed to the stop recognizer since the mode changed, and when the stop
-    /// it last heard was heard, waiting on the rest of the sentence.
+    /// Samples fed to the stop recognizer since the mode changed, and the stop it
+    /// last heard, waiting on the rest of the sentence.
     fed: usize,
-    pending_stop: Option<usize>,
+    pending_stop: Option<HeldStop>,
     /// Samples fed to the open recognizer for this utterance.
     utterance: usize,
     /// Samples taken in this mode, dropped or heard, so an utterance can be stamped
@@ -331,11 +341,13 @@ impl<C: PcmCapture, O: SpeechDecoder, S: StopDecoder> Listen<C, O, S> {
         self.settle = self.settle.saturating_sub(pcm.len());
         self.fed += pcm.len();
         if let Some(hearing) = self.stop.accept(pcm)? {
-            // Any further words settle a stop that was waiting: "stop that" is not
-            // "stop".
-            if !hearing.open.is_empty() {
-                self.pending_stop = None;
-            }
+            // More words settle a stop that was waiting: "stop that" is not "stop".
+            // In Live they are kept with it, as the one utterance that was heard.
+            let held = if hearing.open.is_empty() {
+                None
+            } else {
+                self.pending_stop.take()
+            };
             // Only a segment that actually overlaps the settle window is dropped: its
             // words began before the window ended, so it may hold the tail of what was
             // said before. A segment whose words begin later is judged on its own,
@@ -343,25 +355,35 @@ impl<C: PcmCapture, O: SpeechDecoder, S: StopDecoder> Listen<C, O, S> {
             let settled_ms = (SETTLE_SAMPLES * 1000 / SAMPLE_RATE as usize) as u64;
             let cut = hearing.started_ms.is_some_and(|ms| ms < settled_ms);
             if !cut && !self.stopped {
+                // Without word timings, the segment's end is the only time known,
+                // and it errs late, never early.
+                let began = Duration::from_millis(
+                    hearing
+                        .started_ms
+                        .unwrap_or((self.fed * 1000 / SAMPLE_RATE as usize) as u64),
+                );
                 if hearing.is_stop() {
-                    self.pending_stop = Some(self.fed);
+                    self.pending_stop = Some(HeldStop {
+                        at: self.fed,
+                        text: hearing.open,
+                        began,
+                    });
                 } else if self.mode == Mode::Live && !hearing.open.is_empty() {
                     // Not a stop: a hands-free session hands it to the running task
-                    // as a correction. Without word timings, the segment's end is
-                    // the only time known, and it errs late, never early.
-                    let began_ms = hearing
-                        .started_ms
-                        .unwrap_or((self.fed * 1000 / SAMPLE_RATE as usize) as u64);
-                    self.events.push_back(ListenEvent::Spoken {
-                        text: hearing.open,
-                        began: Duration::from_millis(began_ms),
-                    });
+                    // as a correction, with the stop it followed, if any.
+                    let (text, began) = match held {
+                        Some(held) => (format!("{} {}", held.text, hearing.open), held.began),
+                        None => (hearing.open, began),
+                    };
+                    self.events.push_back(ListenEvent::Spoken { text, began });
                 }
             }
         }
-        if let Some(at) = self.pending_stop
-            && self.fed > at + STOP_HOLD_SAMPLES
-        {
+        let held_too_long = self
+            .pending_stop
+            .as_ref()
+            .is_some_and(|held| self.fed > held.at + STOP_HOLD_SAMPLES);
+        if held_too_long {
             self.pending_stop = None;
             self.stopped = true;
             self.events.push_back(ListenEvent::Stop);
@@ -441,6 +463,14 @@ impl<C: PcmCapture, O: SpeechDecoder, S: StopDecoder> Listen<C, O, S> {
             });
         }
         Ok(())
+    }
+
+    /// Forget how long it has been quiet: the automatic close of an open microphone
+    /// starts over. A session that keeps listening consumes the idle report this
+    /// way, so the ordinary close works again once it ends.
+    pub fn reset_idle(&mut self) {
+        self.idle = 0;
+        self.idle_sent = false;
     }
 
     /// Release the microphone and forget what was heard.
@@ -656,6 +686,50 @@ mod tests {
             events(&mut listen),
             [],
             "without a Live session, a running command hears nothing but stops"
+        );
+    }
+
+    #[test]
+    fn the_restored_open_mic_closes_after_30s_of_silence() {
+        let quiet = || vec![0; SAMPLE_RATE as usize / 2];
+        let mut listen = Listen::new(Frames(vec![quiet(); 61]), NoWords, Script(VecDeque::new()));
+        listen.set_mode(Mode::Open);
+        assert_eq!(events(&mut listen), [ListenEvent::Idle]);
+        // Live consumed that report by starting the count over; once it ends the
+        // ordinary 30-second close comes back.
+        listen.reset_idle();
+        listen.capture.0.extend(vec![quiet(); 61]);
+        assert_eq!(
+            events(&mut listen),
+            [ListenEvent::Idle],
+            "the automatic close works again after Live"
+        );
+    }
+
+    #[test]
+    fn a_held_stop_followed_by_words_is_kept_whole() {
+        let hearing = |text: &str, ms: u64| {
+            Some(StopHearing {
+                open: text.into(),
+                started_ms: Some(ms),
+            })
+        };
+        let mut listen = Listen::new(
+            Frames(vec![half_second(), half_second()]),
+            NoWords,
+            Script(VecDeque::from([
+                hearing("stop", 600),
+                hearing("the music", 1300),
+            ])),
+        );
+        listen.set_mode(Mode::Live);
+        assert_eq!(
+            events(&mut listen),
+            [ListenEvent::Spoken {
+                text: "stop the music".into(),
+                began: Duration::from_millis(600),
+            }],
+            "the held stop is part of the correction, not dropped, and nothing stopped"
         );
     }
 
