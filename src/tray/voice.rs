@@ -29,6 +29,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use crate::{
     activity_log::{Answer, Entry},
     again::{Again, Last},
+    correction::CorrectionLine,
     guide::Tour,
     live::{self, TargetWindow},
     planner::{self, Question},
@@ -64,6 +65,9 @@ pub(super) enum Job {
 
 pub(super) struct Request {
     pub id: u64,
+    /// The line the user can correct this request on while it runs, shared with the
+    /// window that shows the box.
+    pub corrections: CorrectionLine,
     pub target: Option<TargetWindow>,
     pub pending: Option<PendingClarification>,
     /// The instruction answers the planner's open question in this window.
@@ -493,7 +497,16 @@ fn work(
                         &post_skill,
                         &stopped,
                     );
-                    return finish_replay(ran, tasks, presenter, &mut ask, &log, &stopped, &status);
+                    return finish_replay(
+                        ran,
+                        tasks,
+                        presenter,
+                        &mut ask,
+                        &log,
+                        &stopped,
+                        &status,
+                        &request.corrections,
+                    );
                 }
                 Some(Err(nothing)) => return Finished::without_action(target.clone(), nothing),
             };
@@ -506,7 +519,16 @@ fn work(
                 &post_skill,
                 &stopped,
             ) {
-                return finish_replay(ran, tasks, presenter, &mut ask, &log, &stopped, &status);
+                return finish_replay(
+                    ran,
+                    tasks,
+                    presenter,
+                    &mut ask,
+                    &log,
+                    &stopped,
+                    &status,
+                    &request.corrections,
+                );
             }
             journal.begin(Instant::now());
             let (target, result, question) = tasks.run(
@@ -520,6 +542,7 @@ fn work(
                 &log,
                 &stopped,
                 &status,
+                &request.corrections,
             );
             if let Some(note) = tasks.take_note() {
                 controls.log.record(Entry::note(&note));
@@ -581,6 +604,7 @@ fn work(
                     &log,
                     &stopped,
                     &status,
+                    &request.corrections,
                 )
             }
             Job::Listen(hold_mode) => {
@@ -717,13 +741,22 @@ fn finish_replay(
     log: &dyn Fn(Entry),
     stopped: &dyn Fn() -> bool,
     status: &dyn Fn(&str),
+    corrections: &CorrectionLine,
 ) -> Finished {
     let Some(rest) = ran.rest else {
         return ran.finished;
     };
     let target = live::find_target_window(std::process::id());
-    let (target, result, question) =
-        tasks.finish_replay(target.as_ref(), rest, presenter, ask, log, stopped, status);
+    let (target, result, question) = tasks.finish_replay(
+        target.as_ref(),
+        rest,
+        presenter,
+        ask,
+        log,
+        stopped,
+        status,
+        corrections,
+    );
     if let Some(note) = tasks.take_note() {
         log(Entry::note(&note));
     }
@@ -752,6 +785,7 @@ mod tests {
     fn only_the_try_it_demo_never_drives_even_with_drive_mode_on() {
         let request = |job, drive| Request {
             id: 1,
+            corrections: CorrectionLine::default(),
             target: None,
             pending: None,
             answer: false,
