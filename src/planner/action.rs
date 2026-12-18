@@ -80,6 +80,13 @@ impl Op {
         }
     }
 
+    /// Aim a click, typing or toggle at `id`, once its named control is found.
+    pub fn aim(&mut self, id: ControlId) {
+        if let Op::Click { control } | Op::Type { control, .. } | Op::Toggle { control } = self {
+            *control = id;
+        }
+    }
+
     /// What the action does, independent of its id and step, for the repeat guard.
     pub fn signature(&self) -> String {
         match self {
@@ -103,7 +110,15 @@ pub struct Action {
     /// A question the model wants asked first. It can add an approval prompt,
     /// never remove one.
     pub confirm: Option<String>,
+    /// The visible name of the control, for a control on a screen an earlier action
+    /// will open. Until the action plays and the name is found on screen, `op` is
+    /// aimed at [`UNAIMED`].
+    pub name: Option<String>,
 }
+
+/// The control of an action that names its control and has not been aimed yet. No
+/// control has this id.
+pub const UNAIMED: ControlId = 0;
 
 pub(crate) const MODIFIERS: [&str; 4] = ["ctrl", "alt", "shift", "win"];
 

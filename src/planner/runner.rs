@@ -1,15 +1,16 @@
 use super::{
-    action::{ActId, ControlId, Op, StepId},
+    action::{ActId, Action, ControlId, Op, StepId},
     boundary::{
         Approval, Approver, Boundaries, Clock, Evidence, Execution, Executor, Inbox, ModelError,
         Observer, Snapshot,
     },
-    grammar::Blocked,
+    grammar::{ACTS_PER_REPLY, Blocked},
     prompt::{self, TurnInput},
     queue::{ActState, Next, StepQueue, StepState},
     reply::{LineError, Record, ReplyParser},
     safety::{self, ApprovalRequest, Impact},
 };
+use crate::commands;
 use std::{collections::HashMap, fmt, time::Duration};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,6 +152,9 @@ pub struct Task {
     /// The window each key press without a control was planned in. A key press goes
     /// wherever the focus is, so it runs only in that window.
     planned_in: HashMap<ActId, (Option<u64>, String)>,
+    /// Actions planned after an action of the same reply that can change the screen,
+    /// for the screen it would open, each with the last such action before it.
+    guesses: HashMap<ActId, ActId>,
 }
 
 impl Task {
@@ -174,6 +178,7 @@ impl Task {
             writing: false,
             shown: None,
             planned_in: HashMap::new(),
+            guesses: HashMap::new(),
         }
     }
 
@@ -272,6 +277,7 @@ impl Task {
             if let Some(text) = hands.inbox.poll() {
                 self.add_instruction(text);
             }
+            self.cancel_guesses();
             let table = hands.observer.snapshot();
             let windows = hands.observer.windows();
             let plan = self.queue.summary();
@@ -312,6 +318,7 @@ impl Task {
                 next_act: self.queue.next_act_id(),
                 blocked,
                 retry_without_keys,
+                lookahead: !model.follows_grammar(),
                 windows: &windows,
             });
             // Reading the screen can take a while: a stop during the read sends nothing.
@@ -328,6 +335,8 @@ impl Task {
             let mut end = None;
             let mut error: Option<LineError> = None;
             let mut corrected = false;
+            let mut acts = 0;
+            let mut opener = None;
             'reading: loop {
                 while let Some(item) = parser.next_record() {
                     let parsed = match item {
@@ -347,9 +356,36 @@ impl Task {
                             break 'reading;
                         }
                         record => {
+                            if matches!(record, Record::Act(_)) {
+                                acts += 1;
+                                if acts > ACTS_PER_REPLY {
+                                    error = Some(LineError {
+                                        line: parsed.line,
+                                        problem: format!(
+                                            "a reply holds at most {ACTS_PER_REPLY} actions; the next reply goes on from here"
+                                        ),
+                                    });
+                                    break 'reading;
+                                }
+                            }
                             let new_step = matches!(record, Record::Step { id, .. } if self.queue.step(id).is_none());
                             if new_step && self.new_steps >= self.limits.max_steps {
                                 return Outcome::Stuck(Stuck::StepLimit(self.limits.max_steps));
+                            }
+                            if let Record::Act(Action {
+                                op: Op::Type { text, .. },
+                                ..
+                            }) = &record
+                                && safety::reads_as_keys(text)
+                                && !safety::written(text, self.user_instructions())
+                            {
+                                error = Some(LineError {
+                                    line: parsed.line,
+                                    problem: format!(
+                                        "{text:?} is a key, not text to type; use press for keys"
+                                    ),
+                                });
+                                break 'reading;
                             }
                             if let Err(problem) = self.queue.apply(&record, &table) {
                                 error = Some(LineError {
@@ -360,6 +396,14 @@ impl Task {
                             }
                             if new_step {
                                 self.new_steps += 1;
+                            }
+                            if let Record::Act(action) = &record {
+                                if let Some(opener) = opener {
+                                    self.guesses.insert(action.id, opener);
+                                }
+                                if !matches!(action.op, Op::Type { .. }) {
+                                    opener = Some(action.id);
+                                }
                             }
                             if let Record::Act(action) = &record
                                 && matches!(action.op, Op::Press { control: None, .. })
@@ -428,6 +472,7 @@ impl Task {
                 Err(Interrupt::Correction) => continue,
             }
             self.queue.seal_all();
+            self.cancel_guesses();
             if let Some(End::Done(summary)) = end {
                 match self.queue.done_refusal() {
                     None => return Outcome::Done(summary),
@@ -460,6 +505,10 @@ impl Task {
                 return Err(Interrupt::Correction);
             }
             self.check_time(hands.clock)?;
+            if self.unfounded(act) {
+                self.queue.drop_guess(act);
+                continue;
+            }
             if self.actions >= self.limits.max_actions {
                 return Err(Interrupt::Stop(Outcome::Stuck(Stuck::ActionLimit(
                     self.limits.max_actions,
@@ -471,8 +520,24 @@ impl Task {
         Ok(())
     }
 
+    /// Whether `act` is a guess whose screen-changing action was not seen to work.
+    fn unfounded(&self, act: ActId) -> bool {
+        self.guesses.get(&act).is_some_and(|opener| {
+            !matches!(
+                self.queue.act(*opener).map(|opener| &opener.state),
+                Some(ActState::Verified(_))
+            )
+        })
+    }
+
+    /// Drop the guesses held behind a step that did not work.
+    fn cancel_guesses(&mut self) {
+        let guesses = &self.guesses;
+        self.queue.cancel_guesses(|act| guesses.contains_key(&act));
+    }
+
     fn play(&mut self, act: ActId, hands: &mut Hands<'_>) -> Result<(), Interrupt> {
-        let action = self
+        let mut action = self
             .queue
             .act(act)
             .expect("queued act exists")
@@ -480,6 +545,18 @@ impl Task {
             .clone();
         self.queue.seal_before(action.step);
         let mut before = hands.observer.snapshot();
+        if let Some(name) = &action.name {
+            match named(&action.op, name, &before) {
+                Ok(control) => {
+                    action.op.aim(control);
+                    self.queue.aim(act, control);
+                }
+                Err(problem) => {
+                    self.queue.record(act, ActState::Failed(problem));
+                    return Ok(());
+                }
+            }
+        }
         if let Some(problem) = unusable_target(&action.op.controls(), &before) {
             self.queue.record(act, ActState::Failed(problem));
             return Ok(());
@@ -562,6 +639,32 @@ impl Task {
         let goal = live.get(index).map(|s| s.goal.clone()).unwrap_or_default();
         let steps = (!self.writing).then_some(live.len());
         (index + 1, steps, goal)
+    }
+}
+
+/// The one control on `table` named `name` among the controls `op` works on: a text
+/// field or document for typing, a checkbox for a toggle, any other control for a
+/// click. The name must match exactly, ignoring case, spacing, an access-key `&` and
+/// trailing punctuation; no or several matches is an error.
+fn named(op: &Op, name: &str, table: &Snapshot) -> Result<ControlId, String> {
+    let works_on = |role: &str| match op {
+        Op::Type { .. } => matches!(role, "edit" | "document"),
+        Op::Toggle { .. } => role == "checkbox",
+        _ => !matches!(role, "edit" | "document" | "checkbox"),
+    };
+    let found: Vec<ControlId> = table
+        .controls
+        .iter()
+        .filter(|row| works_on(&row.role) && commands::same_name(&row.name, name))
+        .map(|row| row.id)
+        .collect();
+    match found.as_slice() {
+        [control] => Ok(*control),
+        [] => Err(format!("no control named {name:?} is on screen")),
+        found => Err(format!(
+            "{} controls are named {name:?}; use the id of the one you mean",
+            found.len()
+        )),
     }
 }
 
