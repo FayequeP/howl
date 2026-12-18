@@ -2429,6 +2429,64 @@ mod tray_skills {
     }
 
     #[test]
+    fn the_planner_gets_a_pending_link_or_draft_exactly_while_the_log_stays_masked() {
+        let link = "https://example.test/search?q=SyntheticQuery";
+        let draft = "mailto:review@example.test?body=SyntheticDraftBody";
+        let mut desk = desk(&[]);
+        let store = saved_store(
+            "tray-handoff-operands",
+            &mut desk,
+            &[("Save", Operation::Invoke)],
+        );
+        let mut task = store.task("weekly note").unwrap().clone();
+        for target in [link, draft] {
+            task.steps.push(TaskStep::Open {
+                app: AppRef::Shell {
+                    target: target.into(),
+                    program: None,
+                },
+                window: WindowMatch::default(),
+                impact: Impact::Routine,
+            });
+        }
+        desk.windows
+            .borrow_mut()
+            .get_mut(&NOTEPAD)
+            .unwrap()
+            .elements
+            .iter_mut()
+            .filter(|(_, name)| name == "Save")
+            .for_each(|(_, name)| *name = "Save as".into());
+        let result = replay(
+            &task,
+            &mut desk,
+            &mut Person::default(),
+            &FixedPolicy,
+            TIMEOUT,
+        );
+        let rest = result.rest.expect("handed over");
+        assert!(
+            rest.instruction.contains(&format!("open {link}"))
+                && rest.instruction.contains(&format!("open {draft}")),
+            "{}",
+            rest.instruction
+        );
+        for step in &task.steps[1..] {
+            let shown = step.to_string();
+            assert!(
+                shown.contains("hidden]") && !shown.contains("Synthetic"),
+                "{shown}"
+            );
+        }
+        assert!(
+            !result.reply.message.contains("Synthetic"),
+            "{}",
+            result.reply.message
+        );
+        std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn a_risky_step_left_to_the_planner_carries_its_recorded_class() {
         let mut desk = desk(&[]);
         let store = saved_store(

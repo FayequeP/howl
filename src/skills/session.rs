@@ -682,7 +682,7 @@ fn rest_for_planner(task: &Task, outcome: &ReplayOutcome) -> Option<Rest> {
         .steps
         .iter()
         .enumerate()
-        .map(|(index, step)| format!("{}. {step}", index + 1))
+        .map(|(index, step)| format!("{}. {}", index + 1, step.for_planner()))
         .collect();
     let mut risky = task.steps[stop.step..]
         .iter()

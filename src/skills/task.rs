@@ -225,6 +225,15 @@ pub enum AppRef {
 }
 
 impl AppRef {
+    /// The app exactly as it opens, for the planner finishing a replay; never for a log,
+    /// a question or a notice, which use [`AppRef::label`].
+    pub fn operand(&self) -> String {
+        match self {
+            AppRef::Shell { target, .. } => target.clone(),
+            app => app.label(),
+        }
+    }
+
     /// The app as people and the activity log are told it: a shell target with a mail
     /// draft's recipients and words, or a link's query, hidden (see
     /// [`crate::actions::open::for_log`]).
@@ -543,6 +552,20 @@ impl TaskStep {
             TaskStep::WaitFor { window, .. } => Description::default()
                 .words("wait for window ")
                 .then(window.description()),
+        }
+    }
+}
+
+impl TaskStep {
+    /// The step as the planner is told it when it finishes a replay: as it is described,
+    /// but with what an open opens exactly, so a link's query or a draft's words survive.
+    pub fn for_planner(&self) -> String {
+        match self {
+            TaskStep::Open { app, .. } => Description::default()
+                .words("open ")
+                .given(app.operand())
+                .to_string(),
+            step => step.to_string(),
         }
     }
 }
