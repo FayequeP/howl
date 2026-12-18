@@ -117,6 +117,7 @@ const STOP: usize = 111;
 const ACTIVITY_LOG: usize = 112;
 const CLEAR_LOG: usize = 113;
 const PREVIEW_FIRST: usize = 114;
+const DRIVE_MODE: usize = 115;
 const WIZ_PRIMARY: usize = 201;
 const WIZ_SECONDARY: usize = 202;
 const WIZ_SETTINGS: usize = 203;
@@ -306,6 +307,9 @@ struct App {
     /// "Preview first" in the tray menu: every request runs in preview, each step
     /// waiting for Go, Skip or Stop.
     preview_first: bool,
+    /// "Drive mode" in the tray menu: commands type text in front, one character at a
+    /// time. Off at every start.
+    drive_mode: bool,
     /// The last request ran in preview, so its approval or answer runs in preview too.
     last_preview: bool,
     /// The Try it demo's scratch note, open from Run demo until the user leaves the step.
@@ -598,6 +602,7 @@ impl App {
                 wolf: None,
                 menu_tasks: Vec::new(),
                 preview_first: false,
+                drive_mode: false,
                 last_preview: false,
                 demo_note: None,
                 demo_request: 0,
@@ -754,6 +759,7 @@ impl App {
                     pending,
                     answer,
                     preview,
+                    drive: self.drive_mode,
                     job,
                 })
             })
@@ -1406,6 +1412,17 @@ impl App {
                     MF_STRING
                 };
                 AppendMenuW(menu, preview_state, PREVIEW_FIRST, w!("Preview first"))?;
+                let drive_state = if self.drive_mode {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING
+                };
+                AppendMenuW(
+                    menu,
+                    drive_state,
+                    DRIVE_MODE,
+                    w!("Drive mode: type in front, key by key"),
+                )?;
                 AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
                 let stop_state = if self.voice_status.is_active() {
                     MF_STRING
@@ -1455,6 +1472,7 @@ impl App {
                 STOP => self.stop_command(),
                 ACTIVITY_LOG => self.open_activity_log(),
                 PREVIEW_FIRST => self.preview_first = !self.preview_first,
+                DRIVE_MODE => self.drive_mode = !self.drive_mode,
                 CLEAR_LOG => self.clear_activity_log(),
                 OPEN => self.open_command(),
                 SETTINGS => self.open_settings(),

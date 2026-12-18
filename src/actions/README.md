@@ -4,7 +4,14 @@ Two executors carry out actions:
 
 - [`ActionExecutor`](contract.rs) acts on one UI Automation element: invoke, set or
   append text, toggle, select, scroll. It uses the element's pattern first and real
-  input only under a 250 ms foreground lease.
+  input only under a 250 ms foreground lease. On `Route::Drive`, which the user
+  turns on, text skips the pattern and is typed in front one character per
+  `SendInput` call, `input::TYPE_GAP` (15 ms) apart, at most 1,000 characters. The
+  lease then lasts as long as the typing. `input::drive` checks before every key,
+  the first included, that the window is still in front and that the app's
+  `input::DriveControl` (the tray's Stop and pause) has not halted the command;
+  held keys are let go, and an early end the user did not ask for pauses the
+  command.
 - [`GestureExecutor`](gesture.rs) clicks (left, right, double), drags from one
   control to another, and opens menus to choose an item. Run gestures through
   `gesture::run`, never the executor directly: see [Gestures and menus](#gestures-and-menus).

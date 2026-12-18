@@ -200,6 +200,13 @@ pub trait Presenter {
     /// The command is paused because the user touched the mouse or keyboard. A drag in
     /// progress cancels on it. Required for the same reason as `stopped`.
     fn paused(&self) -> bool;
+
+    /// The user turned on Drive mode for this command: text is typed in front, one
+    /// character at a time. Off unless a presenter says otherwise; it never changes
+    /// what asks first.
+    fn drive(&self) -> bool {
+        false
+    }
 }
 
 /// Runs every action without showing it first.
@@ -978,6 +985,7 @@ fn run_step(
     typed: &mut Typed,
     timeout: Duration,
 ) -> Report {
+    let drive = presenter.drive();
     if let Some(caption) = scope.title() {
         typed.see_window(&caption);
     }
@@ -993,7 +1001,7 @@ fn run_step(
                 .map(|approval| approval.approved.clone())
                 .unwrap_or_default(),
         },
-        settings: tray_settings(timeout),
+        settings: tray_settings(timeout, drive),
     }
     .run_on(snapshot, step);
     presenter.step_done(clause, &report, typed);
@@ -1008,11 +1016,15 @@ fn typed_before(approved: Option<&ConfirmationDetail>) -> Typed {
     approved.map_or_else(Typed::default, |confirmed| confirmed.typed.clone())
 }
 
-/// The tray acts in the foreground and runs routine actions on a live window without
-/// asking, after showing them.
-fn tray_settings(timeout: Duration) -> Settings {
+/// The tray acts in the foreground, typing key by key when the user turned on Drive,
+/// and runs routine actions on a live window without asking, after showing them.
+pub(crate) fn tray_settings(timeout: Duration, drive: bool) -> Settings {
     Settings {
-        route: Route::ForegroundAllowed,
+        route: if drive {
+            Route::Drive
+        } else {
+            Route::ForegroundAllowed
+        },
         confirm_live: false,
         timeout,
     }
@@ -1402,6 +1414,72 @@ mod tests {
                 }),
                 Seen::Acted(Operation::SetValue("quarterly report".into())),
             ]
+        );
+    }
+
+    #[test]
+    fn a_first_pass_command_types_in_front_only_when_the_user_turned_on_drive_and_still_asks_first()
+    {
+        struct Routes(FixtureExecutor, Rc<RefCell<Vec<Route>>>);
+        impl ActionExecutor for Routes {
+            fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError> {
+                self.1.borrow_mut().push(route);
+                self.0.execute(action, route)
+            }
+        }
+        struct Driving(bool);
+        impl Presenter for Driving {
+            fn stopped(&self) -> bool {
+                false
+            }
+            fn paused(&self) -> bool {
+                false
+            }
+            fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
+                Proceed::Act
+            }
+            fn drive(&self) -> bool {
+                self.0
+            }
+        }
+        let run = |command: &str, presenter: &mut dyn Presenter| {
+            let snapshot = form();
+            let routes = Rc::default();
+            let mut reader = PlacedUi(FixtureUi::new(snapshot.clone(), []));
+            let mut events = FixtureUi::new(snapshot.clone(), []);
+            let mut actions = Routes(
+                FixtureExecutor::new(snapshot, events.event_sink()),
+                Rc::clone(&routes),
+            );
+            let result = crate::planner::run_in_grammar(
+                &mut SplitScope {
+                    reader: &mut reader,
+                    events: &mut events,
+                    actions: &mut actions,
+                },
+                presenter,
+                command,
+                false,
+                None,
+                Duration::from_millis(200),
+                &mut || panic!("a first-pass match"),
+            );
+            (result.outcome, routes.take())
+        };
+        let typed = StepOutcome::Completed(Verification::Verified);
+        assert_eq!(
+            run("type Hello into Subject", &mut NoPresenter),
+            (typed, vec![Route::ForegroundAllowed]),
+            "Drive is off unless the user turns it on"
+        );
+        assert_eq!(
+            run("type Hello into Subject", &mut Driving(true)),
+            (typed, vec![Route::Drive])
+        );
+        assert_eq!(
+            run("type Hello into Notes", &mut Driving(true)),
+            (StepOutcome::NeedsConfirmation(Impact::Delete), vec![]),
+            "Drive still asks before replacing text"
         );
     }
 
@@ -2288,7 +2366,7 @@ mod tests {
             safety: &FixedPolicy,
             verifier: &mut EventVerifier,
             operator: &mut howlpc::core::contract::NoOperator,
-            settings: tray_settings(Duration::from_millis(200)),
+            settings: tray_settings(Duration::from_millis(200), false),
         }
         .run(Step::command("click Clean up", &resolver));
         assert_eq!(report.outcome, result.outcome);

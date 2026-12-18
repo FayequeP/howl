@@ -67,7 +67,17 @@ pub(super) struct Request {
     /// Run in preview: each step waits for the user's Go, Skip or Stop. Saying "show me
     /// what you'd do" before an instruction also asks for it.
     pub preview: bool,
+    /// Drive mode: text is typed in front, one character at a time.
+    pub drive: bool,
     pub job: Job,
+}
+
+impl Request {
+    /// Whether the request types in front. The Try it demo never does: it sets its text
+    /// in the background, on Howl's own scratch note.
+    fn drives(&self) -> bool {
+        self.drive && !matches!(self.job, Job::Demo)
+    }
 }
 
 pub(super) struct Update {
@@ -242,6 +252,8 @@ struct LivePresenter<'a> {
     controls: &'a TaskControls,
     /// Each action waits for the user's Go or Skip first.
     preview: bool,
+    /// The user turned on Drive mode for this command.
+    drive: bool,
 }
 
 impl Presenter for LivePresenter<'_> {
@@ -273,6 +285,10 @@ impl Presenter for LivePresenter<'_> {
 
     fn paused(&self) -> bool {
         self.guarded().paused()
+    }
+
+    fn drive(&self) -> bool {
+        self.drive
     }
 }
 
@@ -407,6 +423,7 @@ fn work(
             stopped: &stopped,
             controls,
             preview: request.preview,
+            drive: request.drives(),
         };
         let mut ask = |question: &Question| {
             planner::ask_on_ui(&|ask| post(UpdateKind::Ask(ask)), &stopped, question)
@@ -645,6 +662,22 @@ fn previewed<'t>(text: &'t str, presenter: &mut LivePresenter<'_>) -> &'t str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_try_it_demo_never_drives_even_with_drive_mode_on() {
+        let request = |job, drive| Request {
+            id: 1,
+            target: None,
+            pending: None,
+            answer: false,
+            preview: false,
+            drive,
+            job,
+        };
+        assert!(!request(Job::Demo, true).drives());
+        assert!(request(Job::Typed("type Hello into Subject".into()), true).drives());
+        assert!(!request(Job::Typed("type Hello into Subject".into()), false).drives());
+    }
     use crate::safety_controls::native::hook_probe;
     use howlpc::actions::input::{self, InputSink, InputStep, PlayError};
     use std::sync::PoisonError;
@@ -694,6 +727,7 @@ mod tests {
             stopped: &never,
             controls: &controls,
             preview: false,
+            drive: false,
         };
         let (from, to) = ((-598, 385), (-400, 385));
         let mut pointer = Pointer {
@@ -785,6 +819,7 @@ mod tests {
             stopped: &never,
             controls: &controls,
             preview: false,
+            drive: false,
         };
         assert_eq!(presenter.about_to_act(&preview), Proceed::Act);
         assert!(started.elapsed() >= PREVIEW_DWELL);
@@ -796,6 +831,7 @@ mod tests {
             stopped: &after_a_moment,
             controls: &controls,
             preview: false,
+            drive: false,
         };
         assert_eq!(presenter.about_to_act(&preview), Proceed::Stop);
     }
