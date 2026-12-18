@@ -17,7 +17,12 @@ use howlpc::{
         open::{self, Opening},
     },
     brain::models::{self, ModelFailure, ModelSettings},
-    commands::{guide, instant::Instant as InstantKey},
+    commands::{
+        Grammar,
+        contract::{CommandResolver, Resolution},
+        guide,
+        instant::{self, Instant as InstantKey},
+    },
     core::contract::{
         InstructionLoop, Operator, Planned, Proceed, Report, Resolved, Scope, Step, StepOutcome,
     },
@@ -2394,7 +2399,7 @@ pub fn instant_carry_out(
     if stopped(people) {
         return stop();
     }
-    let Some((window, _)) = desk.scope_window() else {
+    let Some((window, handle)) = desk.scope_window() else {
         return quick_result(StepOutcome::Unmatched, NO_WINDOW_TO_PRESS);
     };
     let Ok(chord) = instant.chord().parse::<Chord>() else {
@@ -2403,8 +2408,35 @@ pub fn instant_carry_out(
             format!("Howl cannot press {}.", instant.chord()),
         );
     };
-    let impact = stricter(instant.impact(), classify_press(instant.chord(), &window));
+    // The command's own class, the window's reading of the chord, and the planner's
+    // classification of the same press with the focus unknown: each can only add a
+    // question to the one before, never take one away.
+    let press = Action {
+        id: 0,
+        step: 0,
+        op: Op::Press {
+            control: None,
+            keys: instant.chord().into(),
+        },
+        confirm: None,
+        name: None,
+    };
+    let table = Table {
+        version: 0,
+        window: window.title.clone(),
+        window_id: None,
+        controls: Vec::new(),
+        focus: None,
+    };
+    let impact = [
+        instant.impact(),
+        classify_press(instant.chord(), &window),
+        product_impact(safety::classify(&press, &table)),
+    ]
+    .into_iter()
+    .fold(ProductImpact::Routine, stricter);
     let approved = impact != ProductImpact::Routine;
+    people.presenter.acting_in(Some((window, handle)));
     let instruction = match instant {
         InstantKey::CloseTab => "Close the tab".to_owned(),
         _ => format!("Press {} where the focus is", instant.chord()),
@@ -2451,7 +2483,15 @@ pub fn instant_carry_out(
     match people.presenter.about_to_act(&preview) {
         Proceed::Act => {}
         Proceed::Skip => {
-            return quick_result(StepOutcome::Skipped, "Skipped. Nothing was pressed.");
+            let skipped = StepOutcome::Skipped;
+            (people.log)(Entry::window_step(
+                instruction.clone(),
+                "-".into(),
+                action.clone(),
+                skipped,
+                approved,
+            ));
+            return quick_result(skipped, "Skipped. Nothing was pressed.");
         }
         Proceed::Stop => return stop(),
     }
@@ -2475,6 +2515,13 @@ pub fn instant_carry_out(
             (StepOutcome::ActionFailed(ActionError::Unavailable), problem)
         }
     };
+    // What ran goes to the task journal, as a planner key press does, so "remember
+    // this as" can save it.
+    people.presenter.desk_step(
+        &Executed::Press(instant.chord().to_owned()),
+        &outcome,
+        impact,
+    );
     (people.log)(Entry::window_step(
         instruction,
         "-".into(),
@@ -2483,6 +2530,29 @@ pub fn instant_carry_out(
         approved,
     ));
     quick_result(outcome, message)
+}
+
+/// Run `text` as an instant key command on `desk`, when it is one and this is the place
+/// for it: only in a browser, where the chords mean what the phrases say, and only when
+/// the fixed grammar resolves nothing on this window, so a control the request names on
+/// screen still wins. `None` leaves the request to the ordinary path.
+pub fn run_instant(desk: &mut dyn Desk, people: &mut People<'_>, text: &str) -> Option<StepResult> {
+    let instant = instant::parse(text)?;
+    let (window, _) = desk.scope_window()?;
+    if !instant::runs_in(&window.process) {
+        return None;
+    }
+    let snapshot = desk.scope().snapshot();
+    if Grammar.resolve(text, &snapshot) != Resolution::Unmatched {
+        return None;
+    }
+    Some(instant_carry_out(desk, people, instant))
+}
+
+/// What a recognised instant phrase comes to with no app window in front: nothing
+/// runs, and no model is asked.
+pub fn instant_without_window(text: &str) -> Option<StepResult> {
+    instant::parse(text).map(|_| quick_result(StepOutcome::Unmatched, "No active app window."))
 }
 
 /// Whether "open `name`" opens the app: unless the window has a control with exactly
@@ -3660,6 +3730,8 @@ mod tests {
         /// The first press of this key is delivered, then reported as failed, as a
         /// partly accepted SendInput is.
         fails_after_delivery: Option<&'static str>,
+        /// A press is reported as having changed the window.
+        press_changes: bool,
         /// The window's pixels, for a model that sees.
         canvas: Option<Canvas>,
         /// No app window is in front until an app is opened.
@@ -3875,7 +3947,7 @@ mod tests {
                     "Windows took only part of {chord}"
                 )));
             }
-            Ok(false)
+            Ok(self.press_changes)
         }
 
         fn identity(&mut self, element: ElementRef) -> Option<Vec<i32>> {
@@ -4017,6 +4089,7 @@ mod tests {
                 focused_password: Rc::default(),
                 focus_outside_for: None,
                 fails_after_delivery: None,
+                press_changes: false,
                 canvas: None,
                 nothing_in_front: false,
                 nowhere: NoWindow,
@@ -11688,19 +11761,22 @@ mod tests {
         }
     }
 
-    /// Run `act` with a presenter that answers `proceed` and questions answered
-    /// `answer`: the result, the outlines, the questions and the activity-log lines.
+    fn shown(proceed: Proceed) -> ShownPress {
+        ShownPress {
+            previews: Vec::new(),
+            proceed,
+        }
+    }
+
+    /// Run `act` with `presenter` and questions answered `answer`: the result, the
+    /// questions and the activity-log lines.
     fn run_press(
         desk: &mut FakeDesk,
-        proceed: Proceed,
+        presenter: &mut dyn Presenter,
         answer: Answer,
         stopped: &dyn Fn() -> bool,
         act: impl FnOnce(&mut FakeDesk, &mut People<'_>) -> StepResult,
-    ) -> (StepResult, Vec<String>, Vec<Question>, Vec<String>) {
-        let mut shown = ShownPress {
-            previews: Vec::new(),
-            proceed,
-        };
+    ) -> (StepResult, Vec<Question>, Vec<String>) {
         let mut questions = Vec::new();
         let logged = RefCell::new(Vec::new());
         let result = {
@@ -11710,7 +11786,7 @@ mod tests {
             };
             let log = |entry: Entry| logged.borrow_mut().push(entry.line());
             let mut people = People {
-                presenter: &mut shown,
+                presenter,
                 ask: &mut ask,
                 log: &log,
                 stopped,
@@ -11718,9 +11794,16 @@ mod tests {
             };
             act(desk, &mut people)
         };
-        (result, shown.previews, questions, logged.into_inner())
+        (result, questions, logged.into_inner())
     }
 
+    /// The window in front is a browser, where the tab and zoom chords mean what the
+    /// phrases say.
+    fn browser(rig: &mut Rig) {
+        rig.desk.windows[rig.desk.current] = Window::new("Page - msedge", &[], &rig.log);
+    }
+
+    /// One phrase's run in a browser window, any question answered yes.
     fn instant_run(
         instant: InstantKey,
     ) -> (
@@ -11731,20 +11814,22 @@ mod tests {
         Vec<String>,
     ) {
         let mut rig = Rig::new();
-        let (result, previews, questions, logged) = run_press(
+        browser(&mut rig);
+        let mut presenter = shown(Proceed::Act);
+        let (result, questions, logged) = run_press(
             &mut rig.desk,
-            Proceed::Act,
+            &mut presenter,
             Answer::Approved,
             &|| false,
             |desk, people| instant_carry_out(desk, people, instant),
         );
-        (result, previews, questions, logged, rig.actions())
+        (result, presenter.previews, questions, logged, rig.actions())
     }
 
-    /// One phrase presses one chord with no model and no question.
-    fn assert_presses_without_asking(instant: InstantKey, chord: &str) {
+    /// One phrase presses one chord with no model, asking first when `asks`.
+    fn assert_instant(instant: InstantKey, chord: &str, asks: bool) {
         let (result, previews, questions, logged, actions) = instant_run(instant);
-        assert!(questions.is_empty(), "{questions:?}");
+        assert_eq!(questions.len(), usize::from(asks), "{questions:?}");
         assert_eq!(previews, [format!("Pressing {chord}")]);
         assert_eq!(actions, [format!("press {chord}")]);
         assert_eq!(
@@ -11752,7 +11837,7 @@ mod tests {
             StepOutcome::Completed(Verification::Unknown),
             "a key press with no event seen is sent but unconfirmed"
         );
-        let fields = fields(&logged[0]);
+        let fields = fields(logged.last().unwrap());
         assert_eq!(
             fields[0],
             format!("instruction: Press {} where the focus is", instant.chord())
@@ -11760,41 +11845,50 @@ mod tests {
         assert_eq!(fields[1], "control: -");
         assert_eq!(fields[2], format!("action: press {}", instant.chord()));
         assert_eq!(fields[3], "result: sent, no change confirmed");
-        assert_eq!(fields[4], "approval: not needed");
+        assert_eq!(
+            fields[4],
+            if asks {
+                "approval: approved by you"
+            } else {
+                "approval: not needed"
+            }
+        );
     }
 
     #[test]
     fn next_tab_works_with_no_model() {
-        assert_presses_without_asking(InstantKey::NextTab, "Ctrl+Tab");
+        assert_instant(InstantKey::NextTab, "Ctrl+Tab", false);
     }
 
     #[test]
     fn previous_tab_works_with_no_model() {
-        assert_presses_without_asking(InstantKey::PreviousTab, "Ctrl+Shift+Tab");
+        assert_instant(InstantKey::PreviousTab, "Ctrl+Shift+Tab", false);
     }
 
     #[test]
     fn new_tab_works_with_no_model() {
-        assert_presses_without_asking(InstantKey::NewTab, "Ctrl+T");
+        assert_instant(InstantKey::NewTab, "Ctrl+T", true);
     }
 
     #[test]
     fn zoom_in_works_with_no_model() {
-        assert_presses_without_asking(InstantKey::ZoomIn, "Ctrl+Plus");
+        assert_instant(InstantKey::ZoomIn, "Ctrl+Plus", true);
     }
 
     #[test]
     fn zoom_out_works_with_no_model() {
-        assert_presses_without_asking(InstantKey::ZoomOut, "Ctrl+Minus");
+        assert_instant(InstantKey::ZoomOut, "Ctrl+Minus", true);
     }
 
     #[test]
     fn close_tab_still_asks_when_safety_says_so() {
         for (answer, pressed) in [(Answer::Declined, false), (Answer::Approved, true)] {
             let mut rig = Rig::new();
-            let (_, _, questions, logged) = run_press(
+            browser(&mut rig);
+            let mut presenter = shown(Proceed::Act);
+            let (_, questions, logged) = run_press(
                 &mut rig.desk,
-                Proceed::Act,
+                &mut presenter,
                 answer,
                 &|| false,
                 |desk, people| instant_carry_out(desk, people, InstantKey::CloseTab),
@@ -11823,18 +11917,280 @@ mod tests {
     }
 
     #[test]
+    fn next_tab_in_edge_is_instant() {
+        let mut rig = Rig::new();
+        browser(&mut rig);
+        let mut presenter = shown(Proceed::Act);
+        let (result, questions, _) = run_press(
+            &mut rig.desk,
+            &mut presenter,
+            Answer::Approved,
+            &|| false,
+            |desk, people| {
+                run_instant(desk, people, "next tab").expect("Edge gets the instant tab switch")
+            },
+        );
+        assert!(questions.is_empty(), "{questions:?}");
+        assert_eq!(rig.actions(), ["press Ctrl+Tab"]);
+        assert_eq!(
+            result.outcome,
+            StepOutcome::Completed(Verification::Unknown)
+        );
+    }
+
+    #[test]
+    fn zoom_out_in_excel_is_not_sent_as_an_instant_key() {
+        let mut rig = Rig::new();
+        rig.desk.windows[rig.desk.current] = Window::new("Budget - Excel", &[], &rig.log);
+        let mut presenter = shown(Proceed::Act);
+        run_press(
+            &mut rig.desk,
+            &mut presenter,
+            Answer::Approved,
+            &|| false,
+            |desk, people| {
+                run_instant(desk, people, "zoom out").unwrap_or_else(|| {
+                    quick_result(StepOutcome::Unmatched, "the ordinary path runs")
+                })
+            },
+        );
+        assert!(rig.actions().is_empty(), "{:?}", rig.actions());
+        assert!(presenter.previews.is_empty(), "{:?}", presenter.previews);
+    }
+
+    #[test]
+    fn new_tab_in_word_is_not_sent_as_an_instant_key() {
+        let mut rig = Rig::new();
+        rig.desk.windows[rig.desk.current] = Window::new("Letter - Word", &[], &rig.log);
+        let mut presenter = shown(Proceed::Act);
+        run_press(
+            &mut rig.desk,
+            &mut presenter,
+            Answer::Approved,
+            &|| false,
+            |desk, people| {
+                run_instant(desk, people, "new tab").unwrap_or_else(|| {
+                    quick_result(StepOutcome::Unmatched, "the ordinary path runs")
+                })
+            },
+        );
+        assert!(rig.actions().is_empty(), "{:?}", rig.actions());
+        assert!(presenter.previews.is_empty(), "{:?}", presenter.previews);
+    }
+
+    #[test]
+    fn instant_new_tab_asks_whenever_the_planner_press_would_ask() {
+        for instant in [
+            InstantKey::NextTab,
+            InstantKey::PreviousTab,
+            InstantKey::NewTab,
+            InstantKey::CloseTab,
+            InstantKey::ZoomIn,
+            InstantKey::ZoomOut,
+        ] {
+            let mut rig = Rig::new();
+            browser(&mut rig);
+            // The planner's own inputs for the same press: this window, no focus known.
+            let table = Table {
+                version: 0,
+                window: "Page - msedge".into(),
+                window_id: None,
+                controls: Vec::new(),
+                focus: None,
+            };
+            let press = Action {
+                id: 1,
+                step: 1,
+                op: Op::Press {
+                    control: None,
+                    keys: instant.chord().into(),
+                },
+                confirm: None,
+                name: None,
+            };
+            let planner_asks = safety::classify(&press, &table).needs_approval();
+            let mut presenter = shown(Proceed::Act);
+            let (_, questions, _) = run_press(
+                &mut rig.desk,
+                &mut presenter,
+                Answer::Approved,
+                &|| false,
+                |desk, people| instant_carry_out(desk, people, instant),
+            );
+            assert_eq!(
+                questions.len(),
+                usize::from(planner_asks),
+                "{instant:?}: the instant path must ask whenever the planner would"
+            );
+        }
+    }
+
+    #[test]
+    fn instant_phrase_with_no_window_never_calls_the_model() {
+        let planned = Cell::new(0);
+        let plan = |text: &str| {
+            planned.set(planned.get() + 1);
+            quick_result(StepOutcome::Unmatched, format!("the model path for {text}"))
+        };
+        let result = instant_without_window("next tab").unwrap_or_else(|| plan("next tab"));
+        assert_eq!(planned.get(), 0, "no model is called");
+        assert_eq!(result.message, "No active app window.");
+        assert!(instant_without_window("click Save").is_none());
+    }
+
+    #[test]
+    fn an_instant_next_tab_is_saved_in_the_task_journal() {
+        let mut rig = Rig::new();
+        browser(&mut rig);
+        rig.desk.press_changes = true;
+        let mut presenter = Journaling {
+            journal: Default::default(),
+            acting_in: None,
+        };
+        let (result, _, _) = run_press(
+            &mut rig.desk,
+            &mut presenter,
+            Answer::Approved,
+            &|| false,
+            |desk, people| instant_carry_out(desk, people, InstantKey::NextTab),
+        );
+        assert_eq!(
+            result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+        let mut store = instant_store("saved");
+        let saved =
+            howlpc::skills::session::save(&mut store, &mut presenter.journal, "my tab switch");
+        assert!(saved.done, "{}", saved.message);
+        assert!(!saved.message.contains("Left out"), "{}", saved.message);
+        let task = howlpc::skills::TaskStore::task(&store, "my tab switch")
+            .unwrap()
+            .clone();
+        let steps: Vec<String> = task.steps.iter().map(ToString::to_string).collect();
+        assert_eq!(steps, ["press ctrl+tab"]);
+    }
+
+    #[test]
+    fn an_unconfirmed_instant_press_is_reported_as_left_out() {
+        let mut rig = Rig::new();
+        browser(&mut rig);
+        let mut presenter = Journaling {
+            journal: Default::default(),
+            acting_in: None,
+        };
+        // One confirmed press, so the task saves, then one whose effect is not seen.
+        rig.desk.press_changes = true;
+        let (confirmed, _, _) = run_press(
+            &mut rig.desk,
+            &mut presenter,
+            Answer::Approved,
+            &|| false,
+            |desk, people| instant_carry_out(desk, people, InstantKey::NextTab),
+        );
+        assert_eq!(
+            confirmed.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+        rig.desk.press_changes = false;
+        let (result, _, _) = run_press(
+            &mut rig.desk,
+            &mut presenter,
+            Answer::Approved,
+            &|| false,
+            |desk, people| instant_carry_out(desk, people, InstantKey::NextTab),
+        );
+        assert_eq!(
+            result.outcome,
+            StepOutcome::Completed(Verification::Unknown)
+        );
+        let mut store = instant_store("left-out");
+        let saved =
+            howlpc::skills::session::save(&mut store, &mut presenter.journal, "my tab switch");
+        assert!(
+            saved
+                .message
+                .contains("Left out 1 step: press ctrl+tab: its effect was not confirmed"),
+            "{}",
+            saved.message
+        );
+    }
+
+    /// An empty saved-task store of this test process, for the test named `name`.
+    fn instant_store(name: &str) -> howlpc::skills::FileSkills {
+        let dir =
+            std::env::temp_dir().join(format!("howl-instant-save-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        howlpc::skills::FileSkills::open(dir.join("skills.txt")).unwrap()
+    }
+
+    #[test]
+    fn skipping_an_approved_close_logs_skipped() {
+        let mut rig = Rig::new();
+        browser(&mut rig);
+        let mut presenter = shown(Proceed::Skip);
+        let (result, questions, logged) = run_press(
+            &mut rig.desk,
+            &mut presenter,
+            Answer::Approved,
+            &|| false,
+            |desk, people| instant_carry_out(desk, people, InstantKey::CloseTab),
+        );
+        assert_eq!(questions.len(), 1, "the close was approved first");
+        assert_eq!(result.outcome, StepOutcome::Skipped);
+        assert!(rig.actions().is_empty());
+        let last = fields(logged.last().unwrap());
+        assert_eq!(
+            last[3],
+            "result: skipped by you in preview, nothing was run"
+        );
+    }
+
+    #[test]
+    fn open_zoom_in_with_a_zoom_in_button_clicks_the_button() {
+        let mut rig = Rig::new();
+        rig.desk.windows[rig.desk.current] =
+            Window::new("Page - msedge", &[(Role::Button, "Zoom In")], &rig.log);
+        let mut presenter = shown(Proceed::Act);
+        run_press(
+            &mut rig.desk,
+            &mut presenter,
+            Answer::Approved,
+            &|| false,
+            |desk, people| {
+                run_instant(desk, people, "open Zoom In")
+                    .unwrap_or_else(|| quick_result(StepOutcome::Unmatched, "the grammar takes it"))
+            },
+        );
+        assert!(presenter.previews.is_empty(), "{:?}", presenter.previews);
+        assert!(rig.actions().is_empty(), "{:?}", rig.actions());
+        let mut model = model(&[]);
+        let result = tray_instruction(&mut rig, "open Zoom In", &mut model);
+        assert!(model.prompts.is_empty());
+        assert_eq!(rig.actions(), ["click Zoom In"]);
+        assert_eq!(
+            result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+    }
+
+    #[test]
     fn an_instant_press_keeps_the_window_caption_out_of_the_log() {
         let mut rig = Rig::new();
-        rig.desk.windows[rig.desk.current].title = "SECRET-7731 - Notepad".into();
-        let (_, previews, questions, logged) = run_press(
+        rig.desk.windows[rig.desk.current] = Window::new("SECRET-7731 - msedge", &[], &rig.log);
+        let mut presenter = shown(Proceed::Act);
+        let (_, questions, logged) = run_press(
             &mut rig.desk,
-            Proceed::Act,
+            &mut presenter,
             Answer::Approved,
             &|| false,
             |desk, people| instant_carry_out(desk, people, InstantKey::CloseTab),
         );
         assert!(!logged.join(" ").contains("SECRET-7731"), "{logged:?}");
-        assert!(!previews.join(" ").contains("SECRET-7731"), "{previews:?}");
+        assert!(
+            !presenter.previews.join(" ").contains("SECRET-7731"),
+            "{:?}",
+            presenter.previews
+        );
         assert!(
             !questions
                 .iter()
@@ -11846,40 +12202,46 @@ mod tests {
     #[test]
     fn a_stop_before_the_press_sends_nothing() {
         let mut rig = Rig::new();
-        let (result, previews, questions, logged) = run_press(
+        browser(&mut rig);
+        let mut presenter = shown(Proceed::Act);
+        let (result, questions, logged) = run_press(
             &mut rig.desk,
-            Proceed::Act,
+            &mut presenter,
             Answer::Approved,
             &|| true,
             |desk, people| instant_carry_out(desk, people, InstantKey::NextTab),
         );
         assert_eq!(result.outcome, StepOutcome::Stopped);
-        assert!(rig.actions().is_empty() && previews.is_empty() && questions.is_empty());
+        assert!(rig.actions().is_empty() && presenter.previews.is_empty() && questions.is_empty());
         assert!(logged.is_empty(), "{logged:?}");
     }
 
     #[test]
     fn a_skip_in_preview_presses_nothing() {
         let mut rig = Rig::new();
-        let (result, previews, _, _) = run_press(
+        browser(&mut rig);
+        let mut presenter = shown(Proceed::Skip);
+        let (result, _, _) = run_press(
             &mut rig.desk,
-            Proceed::Skip,
+            &mut presenter,
             Answer::Approved,
             &|| false,
             |desk, people| instant_carry_out(desk, people, InstantKey::ZoomIn),
         );
         assert_eq!(result.outcome, StepOutcome::Skipped);
-        assert_eq!(previews, ["Pressing Ctrl+Plus"]);
+        assert_eq!(presenter.previews, ["Pressing Ctrl+Plus"]);
         assert!(rig.actions().is_empty());
     }
 
     #[test]
     fn a_press_refused_because_the_focus_left_the_window_is_reported() {
         let mut rig = Rig::new();
+        browser(&mut rig);
         rig.desk.focus_outside_for = Some("ctrl+tab");
-        let (result, _, _, _) = run_press(
+        let mut presenter = shown(Proceed::Act);
+        let (result, _, _) = run_press(
             &mut rig.desk,
-            Proceed::Act,
+            &mut presenter,
             Answer::Approved,
             &|| false,
             |desk, people| instant_carry_out(desk, people, InstantKey::NextTab),
@@ -11920,10 +12282,7 @@ mod tray {
             CredentialStore,
             models::{self, SettingsFile},
         },
-        commands::{
-            instant,
-            quick::{self, Quick},
-        },
+        commands::quick::{self, Quick},
         llm::{LocalInstall, LocalModelConfig, memory::system_memory},
         planner::SystemClock,
         vision::windows::PhysicalPixels,
@@ -12629,6 +12988,11 @@ mod tray {
                 if let Some(result) = without_window(text) {
                     return (None, result, false);
                 }
+                // A recognised instant phrase says it needs a window instead of
+                // starting a model task.
+                if fresh && let Some(result) = instant_without_window(text) {
+                    return (None, result, false);
+                }
                 let task = match waiting {
                     Some(mut task) => {
                         task.instruct(text);
@@ -12652,7 +13016,7 @@ mod tray {
             // named that; a phrase with more words is not one, so chains still go to
             // the planner.
             if fresh
-                && let Some(instant) = instant::parse(text)
+                && instant::parse(text).is_some()
                 && let Ok(scope) =
                     WindowScope::attach(HWND(target.hwnd as *mut _), target.title.clone())
             {
@@ -12668,8 +13032,9 @@ mod tray {
                     stopped,
                     model_on: &|| false,
                 };
-                let result = instant_carry_out(&mut desk, &mut people, instant);
-                return (Some(target.clone()), result, false);
+                if let Some(result) = run_instant(&mut desk, &mut people, text) {
+                    return (Some(target.clone()), result, false);
+                }
             }
             if waiting.is_none() {
                 match live::route(target, text, pending) {

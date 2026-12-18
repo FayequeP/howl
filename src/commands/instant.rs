@@ -44,6 +44,27 @@ impl Instant {
     ];
 }
 
+/// Whether instant tab and zoom commands run in the app whose program is `process`:
+/// only a browser, where those chords mean what the phrases say. In any other app the
+/// request takes the ordinary path.
+pub fn runs_in(process: &str) -> bool {
+    const BROWSERS: &[&str] = &[
+        "msedge.exe",
+        "chrome.exe",
+        "firefox.exe",
+        "brave.exe",
+        "opera.exe",
+        "vivaldi.exe",
+    ];
+    let name = process
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    BROWSERS.contains(&name.as_str())
+}
+
 /// The instant command `text` is, if it is one: one whole phrase, so "next tab and
 /// close tab" is left to the planner. Politeness and filler around it are ignored, as
 /// the spoken grammar ignores them.
@@ -164,6 +185,31 @@ mod tests {
     fn instant_phrases_read_as_instructions_so_no_saved_task_takes_their_name() {
         for text in ["next tab", "zoom in", "close tab"] {
             assert!(crate::commands::reads_as_instruction(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn only_browsers_get_the_instant_tab_and_zoom_commands() {
+        for browser in [
+            "msedge.exe",
+            "chrome.exe",
+            "firefox.exe",
+            "brave.exe",
+            "opera.exe",
+            "vivaldi.exe",
+            "MSEDGE.EXE",
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        ] {
+            assert!(runs_in(browser), "{browser}");
+        }
+        for other in [
+            "EXCEL.EXE",
+            "WINWORD.EXE",
+            "notepad.exe",
+            "explorer.exe",
+            "",
+        ] {
+            assert!(!runs_in(other), "{other}");
         }
     }
 }
