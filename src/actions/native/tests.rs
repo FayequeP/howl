@@ -107,7 +107,29 @@ impl Desktop {
             };
             let editor = child(w!("EDIT"), w!(""), 20);
             let button = child(w!("BUTTON"), w!("Apply"), 50);
-            let check = child(w!("CHECKBOX"), w!("Toggle"), 80);
+            // A check box is the button class with a check-box style, not a class of
+            // its own.
+            let check = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("BUTTON"),
+                    w!("Toggle"),
+                    WS_CHILD
+                        | WS_VISIBLE
+                        | WS_BORDER
+                        | WS_TABSTOP
+                        | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+                    20,
+                    80,
+                    240,
+                    25,
+                    Some(target),
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("create the test check box");
             let status = child(w!("STATIC"), w!("Status"), 110);
             tx.send(
                 [previous, target, editor, button, check, status].map(|window| window.0 as usize),
