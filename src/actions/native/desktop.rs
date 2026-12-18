@@ -1,9 +1,9 @@
 use super::{ForegroundLease, key, user_input_held};
 use crate::actions::desktop::{
     AppSpec, Chord, DesktopAction, DesktopError, DesktopExecutor, DesktopReport, KeyStroke,
-    MAX_WAIT, OpenReport, PressReport, ShellWindow, SwitchReport, WaitCondition, WaitReport,
-    WindowInfo, WindowRef, WindowSelector, attribute_launch, attribute_opened, check_wait,
-    is_target_window, select_window, window_changes,
+    LaunchGate, MAX_WAIT, OpenReport, PressReport, ShellWindow, SwitchReport, WaitCondition,
+    WaitReport, WindowInfo, WindowRef, WindowSelector, attribute_launch, attribute_opened,
+    check_wait, gate_passes, is_target_window, select_window, window_changes,
 };
 use crate::actions::open::{self, InstalledApp, KnownFolder, Opening, Places};
 use crate::{
@@ -19,6 +19,7 @@ use std::{
     ffi::c_void,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -65,11 +66,19 @@ const POLL: Duration = Duration::from_millis(25);
 /// Carries out [`DesktopAction`]s on the interactive Windows desktop with Win32 calls. It
 /// needs no UI Automation session; pair it with one through [`super::NativeExecutor::window`].
 #[derive(Debug, Default)]
-pub struct NativeDesktop;
+pub struct NativeDesktop {
+    gate: Option<Arc<LaunchGate>>,
+}
 
 impl NativeDesktop {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// A desktop whose launches can be called off through `gate` until their program
+    /// starts.
+    pub fn gated(gate: Arc<LaunchGate>) -> Self {
+        Self { gate: Some(gate) }
     }
 
     /// Visible application windows that actions may target, front first. Howl's own
@@ -225,7 +234,9 @@ impl DesktopExecutor for NativeDesktop {
                 app: AppSpec::Shell { target, window },
                 timeout,
             } => shell_open(target, window, *timeout).map(DesktopReport::Opened),
-            DesktopAction::Open { app, timeout } => open(app, *timeout).map(DesktopReport::Opened),
+            DesktopAction::Open { app, timeout } => {
+                open(app, *timeout, self.gate.as_deref()).map(DesktopReport::Opened)
+            }
             DesktopAction::SwitchTo(target) => switch_to(target).map(DesktopReport::Switched),
             DesktopAction::Wait { condition, timeout } => {
                 wait(condition, *timeout).map(DesktopReport::Waited)
@@ -537,12 +548,19 @@ fn search_directories() -> Vec<PathBuf> {
         .collect()
 }
 
-fn open(app: &AppSpec, timeout: Duration) -> Result<OpenReport, DesktopError> {
+fn open(
+    app: &AppSpec,
+    timeout: Duration,
+    gate: Option<&LaunchGate>,
+) -> Result<OpenReport, DesktopError> {
     if timeout > MAX_WAIT {
         return Err(DesktopError::TimeoutTooLong);
     }
     let program = app.resolve(registered_app, &search_directories(), Path::is_file)?;
     let before = windows()?;
+    if !gate_passes(gate) {
+        return Err(DesktopError::CalledOff);
+    }
     let mut child = Command::new(&program)
         .current_dir(program.parent().unwrap_or(Path::new(r"C:\")))
         .stdin(Stdio::null())

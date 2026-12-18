@@ -9,11 +9,55 @@ use std::{
     fmt,
     path::{Path, PathBuf},
     str::FromStr,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
     time::Duration,
 };
 
 /// The longest wait or launch timeout an action may ask for.
 pub const MAX_WAIT: Duration = Duration::from_secs(60);
+
+/// Lets another thread call off a launch until its program starts. An executor given a
+/// gate passes it, through [`LaunchGate::start`], right before it starts the program and
+/// after every slower step (finding the program, listing windows), so a launch called
+/// off at any point before then starts nothing.
+#[derive(Debug, Default)]
+pub struct LaunchGate(AtomicU8);
+
+const GATE_OPEN: u8 = 0;
+const GATE_STARTED: u8 = 1;
+const GATE_CALLED_OFF: u8 = 2;
+
+impl LaunchGate {
+    /// Passes the gate right before the program starts: false when the launch was called
+    /// off first, and then the program must not start.
+    pub fn start(&self) -> bool {
+        self.0
+            .compare_exchange(GATE_OPEN, GATE_STARTED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Calls the launch off unless its program already started. Returns whether it had
+    /// started, so the caller can say that the app was opened.
+    pub fn call_off(&self) -> bool {
+        match self.0.compare_exchange(
+            GATE_OPEN,
+            GATE_CALLED_OFF,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => false,
+            Err(state) => state == GATE_STARTED,
+        }
+    }
+}
+
+/// Whether a launch behind `gate`, if any, may start its program now.
+pub fn gate_passes(gate: Option<&LaunchGate>) -> bool {
+    gate.is_none_or(LaunchGate::start)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Key {
@@ -1016,6 +1060,9 @@ pub enum DesktopError {
     /// or could not be shown not to be one. Nothing was sent.
     PasswordField(PasswordRefused),
     Unavailable,
+    /// The launch was called off through its [`LaunchGate`] before the program started,
+    /// so nothing ran.
+    CalledOff,
 }
 
 impl DesktopError {
@@ -1085,6 +1132,8 @@ pub struct FixtureDesktop {
     /// Program file names (`notepad.exe`) and the title of the window each opens.
     pub programs: Vec<(String, String)>,
     pub pressed: Vec<(WindowRef, Chord)>,
+    /// Checked right before a program "starts", as [`LaunchGate`] describes.
+    pub gate: Option<Arc<LaunchGate>>,
     next_handle: usize,
 }
 
@@ -1151,6 +1200,9 @@ impl DesktopExecutor for FixtureDesktop {
                     .find(|(program, title)| opens(program, title))
                     .cloned()
                     .ok_or(DesktopError::AppNotFound)?;
+                if !gate_passes(self.gate.as_deref()) {
+                    return Err(DesktopError::CalledOff);
+                }
                 self.next_handle += 4;
                 let process_id = self.next_handle as u32;
                 let window = WindowInfo {

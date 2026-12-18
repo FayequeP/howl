@@ -11561,7 +11561,7 @@ mod tests {
 }
 
 #[cfg(windows)]
-pub(super) use tray::{Ask, Tasks, ask_on_ui, warm_up};
+pub(super) use tray::{Ask, Tasks, ask_on_ui, open_early, warm_up};
 
 /// The tray's live side: the window and desktop, the chosen model, the question box,
 /// and the task kept while the model waits for the user's answer.
@@ -11577,8 +11577,8 @@ mod tray {
         actions::{
             NativeDesktop,
             desktop::{
-                AppSpec, DesktopAction, DesktopError, DesktopExecutor, DesktopReport, WindowInfo,
-                WindowRef, WindowSelector,
+                AppSpec, DesktopAction, DesktopError, DesktopExecutor, DesktopReport, LaunchGate,
+                WindowInfo, WindowRef, WindowSelector,
             },
             input::{self, Button, InputStep},
             open::{self, Opening},
@@ -11590,10 +11590,13 @@ mod tray {
         },
         commands::quick::{self, Quick},
         llm::{LocalInstall, LocalModelConfig, memory::system_memory},
-        planner::SystemClock,
+        planner::{SystemClock, early},
         vision::windows::PhysicalPixels,
     };
-    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::sync::{
+        Arc,
+        mpsc::{self, RecvTimeoutError},
+    };
     use windows::Win32::{
         Foundation::{HWND, POINT},
         UI::WindowsAndMessaging::{
@@ -11818,6 +11821,14 @@ mod tray {
             hwnd: window.window.handle as isize,
             title: window.title,
         }
+    }
+
+    /// Open `app` now, while the user is still talking, on its own thread so listening
+    /// goes on. Its final words decide whether the open stands; dropping it calls the
+    /// launch off until the program starts.
+    pub fn open_early(app: String) -> early::EarlyOpen {
+        let gate = Arc::new(LaunchGate::default());
+        early::EarlyOpen::start(NativeDesktop::gated(gate.clone()), gate, app, OPEN_TIMEOUT)
     }
 
     impl Desk for LiveDesk {

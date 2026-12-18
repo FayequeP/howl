@@ -183,6 +183,14 @@ the command and press Enter; Esc closes the box. The command acts on the
 foreground window, or on the topmost app window when the foreground one cannot
 be used.
 
+While you are still speaking, Howl may start the one kind of step that cannot
+change data: opening or switching to an app your words already name, when the
+planner's trusted rules let it open without asking. Typing, clicking and any
+question wait for your final words. If the final words differ, the early launch
+is called off before it starts and nothing further runs on the app; an app that
+already opened stays open. Preview never starts anything early, and Stop calls
+off a pending launch and says whether an app had already opened.
+
 Each action is outlined on its control for one second before it runs. Press
 Esc twice within that second to stop it; Ctrl+Alt+Esc also stops a command
 while the shortcut is still held. Routine actions then run. Send, delete, pay,

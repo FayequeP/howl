@@ -1,8 +1,13 @@
 use howlpc::{
+    actions::desktop::LaunchGate,
     commands,
     core::contract::{Proceed, StepOutcome},
     llm::server::{IDLE_UNLOAD, SharedModel},
     overlay::contract::WolfState,
+    planner::{
+        Clock, SystemClock,
+        early::{self, Early, EarlyStart},
+    },
     skills::session::Journal,
     uia::contract::{Bounds, Snapshot, TreeQuality},
     voice::{contract::VoiceUnavailable, diag, windows::DesktopVoice},
@@ -11,7 +16,7 @@ use std::{
     env,
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
     },
@@ -176,6 +181,37 @@ pub(super) struct Worker {
     stopping: Arc<AtomicBool>,
     release_button: Arc<AtomicBool>,
     stopped_through: Arc<AtomicU64>,
+    started_early: Arc<StartedEarly>,
+}
+
+/// The app an early start opened for the spoken request with this id, so Stop on the
+/// tray's thread can call the launch off and say truly whether the app had opened.
+#[derive(Default)]
+struct StartedEarly(Mutex<Option<(u64, String, Arc<LaunchGate>)>>);
+
+impl StartedEarly {
+    fn set(&self, id: u64, app: &str, gate: Arc<LaunchGate>) {
+        if let Ok(mut started) = self.0.lock() {
+            *started = Some((id, app.to_owned(), gate));
+        }
+    }
+
+    fn clear(&self, id: u64) {
+        if let Ok(mut started) = self.0.lock() {
+            started.take_if(|(started, _, _)| *started == id);
+        }
+    }
+
+    /// Calls off the early launch of request `id`, or an earlier one. Returns the app
+    /// when its program had already started.
+    fn call_off(&self, id: u64) -> Option<String> {
+        let (_, app, gate) = self
+            .0
+            .lock()
+            .ok()?
+            .take_if(|(started, _, _)| *started <= id)?;
+        gate.call_off().then_some(app)
+    }
 }
 
 impl Worker {
@@ -185,14 +221,16 @@ impl Worker {
         let stopping = Arc::new(AtomicBool::new(false));
         let release_button = Arc::new(AtomicBool::new(false));
         let stopped_through = controls.stopped_through.clone();
+        let started_early = Arc::new(StartedEarly::default());
         let stop = stopping.clone();
         let release = release_button.clone();
         let stopped = stopped_through.clone();
+        let early = started_early.clone();
         thread::Builder::new()
             .name("howl-tray-voice".into())
             .spawn(move || {
                 work(
-                    requests, sender, &stop, &release, &stopped, &controls, local,
+                    requests, sender, &stop, &release, &stopped, &early, &controls, local,
                 )
             })?;
         Ok(Self {
@@ -201,6 +239,7 @@ impl Worker {
             stopping,
             release_button,
             stopped_through,
+            started_early,
         })
     }
 
@@ -218,6 +257,12 @@ impl Worker {
     /// Stop the request with this id, and any earlier one, before its next action.
     pub fn stop(&self, id: u64) {
         self.stopped_through.fetch_max(id, Ordering::Relaxed);
+    }
+
+    /// Call off an app that the spoken request with this id, or an earlier one,
+    /// started opening early. Returns the app when it had already opened.
+    pub fn call_off_early(&self, id: u64) -> Option<String> {
+        self.started_early.call_off(id)
     }
 
     pub fn unload(&self) {
@@ -375,12 +420,14 @@ pub(super) fn shortcut_held() -> bool {
         .all(|key| unsafe { GetAsyncKeyState(key.0.into()) }.is_negative())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn work(
     requests: Receiver<WorkerMessage>,
     updates: Sender<Update>,
     stopping: &AtomicBool,
     release_button: &AtomicBool,
     stopped_through: &AtomicU64,
+    started_early: &StartedEarly,
     controls: &TaskControls,
     local: SharedModel,
 ) {
@@ -388,6 +435,7 @@ fn work(
     let mut journal = Journal::default();
     let mut tasks = planner::Tasks::new(local);
     let mut again = Again::default();
+    let clock = SystemClock::default();
     loop {
         let message = match voice.wait(Instant::now()) {
             Some(left) => match requests.recv_timeout(left) {
@@ -571,10 +619,32 @@ fn work(
                             HoldMode::Button => !release_button.load(Ordering::Relaxed),
                         }
                 };
+                // Only a new instruction may start early: an answer to a question and
+                // anything in preview wait for the final words.
+                let mut early = EarlyStart::for_request(
+                    early::Request {
+                        answers_a_question: request.pending.is_some() || request.answer,
+                        preview: request.preview,
+                    },
+                    early::SETTLE,
+                );
+                let mut opened: Option<early::EarlyOpen> = None;
                 let heard = listener.listen_while_held(
                     held,
                     || {
                         let _ = post(UpdateKind::CaptureStarted);
+                    },
+                    |words| {
+                        let Some(early) = early.as_mut() else {
+                            return;
+                        };
+                        if let Some(app) = early.hear(words, clock.now())
+                            && !stopped()
+                        {
+                            let open = planner::open_early(app);
+                            started_early.set(id, open.app(), open.gate());
+                            opened = Some(open);
+                        }
                     },
                     || {
                         let _ = post(UpdateKind::Released);
@@ -582,11 +652,24 @@ fn work(
                 );
                 voice.listened(Instant::now());
                 match heard {
-                    _ if stopped() => Finished {
-                        outcome: Some(StepOutcome::Stopped),
-                        ..Finished::without_action(target, "Stopped. Nothing was run.")
-                    },
+                    _ if stopped() => {
+                        let had_opened = opened.as_ref().and_then(early::EarlyOpen::call_off);
+                        Finished {
+                            outcome: Some(StepOutcome::Stopped),
+                            executed_any: had_opened.is_some(),
+                            ..Finished::without_action(target, early::stopped(had_opened))
+                        }
+                    }
                     Ok(Some(heard)) => {
+                        // The early open stands only when the whole final words keep it.
+                        // Wait for it so the final open finds its window instead of
+                        // starting a second one, and call off anything else.
+                        let kept = early
+                            .is_some_and(|early| matches!(early.finish(&heard), Early::Kept(_)));
+                        if kept && let Some(open) = opened.as_mut() {
+                            open.wait();
+                        }
+                        drop(opened);
                         let text = previewed(&heard, &mut presenter);
                         instruct(
                             text,
@@ -612,7 +695,9 @@ fn work(
             preview: presenter.preview,
             ..finished
         };
-        if !post(UpdateKind::Finished(Box::new(finished))) {
+        let posted = post(UpdateKind::Finished(Box::new(finished)));
+        started_early.clear(id);
+        if !posted {
             break;
         }
     }

@@ -1113,12 +1113,18 @@ impl App {
         }
         match self.voice_status {
             Status::Starting | Status::Listening => {
+                // An app the words started opening early is called off; if it had
+                // already opened, the result says so.
+                let opened = self
+                    .voice
+                    .as_ref()
+                    .and_then(|voice| voice.call_off_early(self.active_request));
                 self.abandon_request();
                 self.voice_status.update(Event::Stopped);
                 self.ended_wolf = WolfState::Stopped;
-                let detail = "Stopped. Nothing was run.";
-                unsafe { set_text(self.result, detail) };
-                self.voice_hint_detail = Some(detail.into());
+                let detail = howlpc::planner::early::stopped(opened.as_deref());
+                unsafe { set_text(self.result, &detail) };
+                self.voice_hint_detail = Some(detail);
                 self.hint_target = None;
                 self.hint_tour = None;
                 self.render_voice_status();
