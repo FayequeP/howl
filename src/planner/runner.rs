@@ -14,11 +14,7 @@ use crate::{
     actions::desktop::{Chord, ChordError},
     commands,
 };
-use std::{
-    collections::{HashMap, HashSet},
-    fmt,
-    time::Duration,
-};
+use std::{collections::HashMap, fmt, time::Duration};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
@@ -160,8 +156,8 @@ pub struct Task {
     /// wherever the focus is, so it runs only in that window.
     planned_in: HashMap<ActId, (Option<u64>, String)>,
     /// Actions planned after an action of the same reply that can change the screen,
-    /// for the screen it would open.
-    guesses: HashSet<ActId>,
+    /// for the screen it would open, each with the last such action before it.
+    guesses: HashMap<ActId, ActId>,
 }
 
 impl Task {
@@ -185,7 +181,7 @@ impl Task {
             writing: false,
             shown: None,
             planned_in: HashMap::new(),
-            guesses: HashSet::new(),
+            guesses: HashMap::new(),
         }
     }
 
@@ -284,7 +280,7 @@ impl Task {
             if let Some(text) = hands.inbox.poll() {
                 self.add_instruction(text);
             }
-            self.queue.cancel_guesses(&self.guesses);
+            self.cancel_guesses();
             let table = hands.observer.snapshot();
             let windows = hands.observer.windows();
             let plan = self.queue.summary();
@@ -343,7 +339,7 @@ impl Task {
             let mut error: Option<LineError> = None;
             let mut corrected = false;
             let mut acts = 0;
-            let mut moved = false;
+            let mut opener = None;
             'reading: loop {
                 while let Some(item) = parser.next_record() {
                     let parsed = match item {
@@ -394,10 +390,6 @@ impl Task {
                                 });
                                 break 'reading;
                             }
-                            if matches!(record, Record::Step { id, .. } | Record::Cancel(id) if self.queue.holds(id))
-                            {
-                                self.queue.cancel_guesses(&self.guesses);
-                            }
                             if let Err(problem) = self.queue.apply(&record, &table) {
                                 error = Some(LineError {
                                     line: parsed.line,
@@ -409,10 +401,12 @@ impl Task {
                                 self.new_steps += 1;
                             }
                             if let Record::Act(action) = &record {
-                                if moved {
-                                    self.guesses.insert(action.id);
+                                if let Some(opener) = opener {
+                                    self.guesses.insert(action.id, opener);
                                 }
-                                moved |= !matches!(action.op, Op::Type { .. });
+                                if !matches!(action.op, Op::Type { .. }) {
+                                    opener = Some(action.id);
+                                }
                             }
                             if let Record::Act(action) = &record
                                 && matches!(action.op, Op::Press { control: None, .. })
@@ -481,7 +475,7 @@ impl Task {
                 Err(Interrupt::Correction) => continue,
             }
             self.queue.seal_all();
-            self.queue.cancel_guesses(&self.guesses);
+            self.cancel_guesses();
             if let Some(End::Done(summary)) = end {
                 match self.queue.done_refusal() {
                     None => return Outcome::Done(summary),
@@ -514,6 +508,10 @@ impl Task {
                 return Err(Interrupt::Correction);
             }
             self.check_time(hands.clock)?;
+            if self.unfounded(act) {
+                self.queue.drop_guess(act);
+                continue;
+            }
             if self.actions >= self.limits.max_actions {
                 return Err(Interrupt::Stop(Outcome::Stuck(Stuck::ActionLimit(
                     self.limits.max_actions,
@@ -523,6 +521,22 @@ impl Task {
             self.play(act, hands)?;
         }
         Ok(())
+    }
+
+    /// Whether `act` is a guess whose screen-changing action was not seen to work.
+    fn unfounded(&self, act: ActId) -> bool {
+        self.guesses.get(&act).is_some_and(|opener| {
+            !matches!(
+                self.queue.act(*opener).map(|opener| &opener.state),
+                Some(ActState::Verified(_))
+            )
+        })
+    }
+
+    /// Drop the guesses held behind a step that did not work.
+    fn cancel_guesses(&mut self) {
+        let guesses = &self.guesses;
+        self.queue.cancel_guesses(|act| guesses.contains_key(&act));
     }
 
     fn play(&mut self, act: ActId, hands: &mut Hands<'_>) -> Result<(), Interrupt> {
@@ -659,7 +673,8 @@ fn named(op: &Op, name: &str, table: &Snapshot) -> Result<ControlId, String> {
 
 /// Whether typing `text` would send a key's name where the model meant the key: the
 /// whole text reads as a key or chord in a common spelling, such as `Ctrl+A`,
-/// `Ctrl - A`, `control a`, `^a`, `{ENTER}`, `Escape` or `Page Up`. One character is text.
+/// `Ctrl - A`, `control a`, `^a`, `{ENTER}`, `Escape`, `Page Up` or `Win+R`. One character,
+/// a modifier alone, and `+` before only digits are text.
 fn reads_as_keys(text: &str) -> bool {
     let mut rest = text.trim();
     if rest.chars().count() < 2 {
@@ -669,7 +684,7 @@ fn reads_as_keys(text: &str) -> bool {
     while let Some(modifier) = match rest.chars().next() {
         Some('^') => Some("ctrl+"),
         Some('%') => Some("alt+"),
-        Some('+') if rest.len() > 1 => Some("shift+"),
+        Some('+') if !rest[1..].chars().all(|c| c.is_ascii_digit()) => Some("shift+"),
         _ => None,
     } {
         spelled.push_str(modifier);
@@ -683,7 +698,30 @@ fn reads_as_keys(text: &str) -> bool {
     let words: Vec<&str> = spelled.split_whitespace().collect();
     [dashed(&spelled), dashed(&words.concat()), words.join("+")]
         .iter()
-        .any(|keys| matches!(keys.parse::<Chord>(), Ok(_) | Err(ChordError::SystemWide)))
+        .any(|keys| is_chord(keys))
+}
+
+/// Whether `keys` is a chord, counting one held with the Windows key, which a key
+/// press refuses but which is still a key and not text.
+fn is_chord(keys: &str) -> bool {
+    match keys.parse::<Chord>() {
+        Ok(_) | Err(ChordError::SystemWide) => true,
+        Err(ChordError::WindowsKey) => {
+            let others: Vec<&str> = keys
+                .split('+')
+                .filter(|key| {
+                    !matches!(
+                        key.trim().to_ascii_lowercase().as_str(),
+                        "win" | "windows" | "super" | "meta" | "cmd"
+                    )
+                })
+                .collect();
+            others.len() < keys.split('+').count()
+                && !others.is_empty()
+                && is_chord(&others.join("+"))
+        }
+        Err(_) => false,
+    }
 }
 
 /// `text` with each `-` between two letters or digits read as the `+` of a chord.

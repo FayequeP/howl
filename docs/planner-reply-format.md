@@ -131,10 +131,10 @@ Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
   holds then apply to the control found, as for any action.
 - **Guesses.** An action written after an action of the same reply that can
   change the screen (anything but `type`) is planned for a screen the model
-  has not seen. When a step holds, Howl drops every such action still queued
-  behind it, since the screen it was planned for did not come: at the end of
-  each reply, before a `done` is judged, and before a line that replaces or
-  cancels the held step lets the plan move again. A step left with no actions
+  has not seen. It plays only if the last such action before it was seen to
+  work; otherwise Howl drops it, whatever cancel lines came before or after
+  it. Howl also drops such actions still queued behind a held step at the
+  end of each reply, before a `done` is judged. A step left with no actions
   is cancelled; its other actions stay held.
 - **Done.** `done` is accepted only when every step is done or cancelled and
   nothing is queued, and, once Howl has dropped a guess, only when some
@@ -224,7 +224,7 @@ Problems, in the words Howl uses (`<...>` is filled in):
 | `"<do>" needs "<field>"` | e.g. `type` without `text` |
 | `"<do>" does not take "<field>"` | e.g. `click` with `text` |
 | `"<keys>" is not a key or chord like "enter" or "ctrl+s"` | Bad `keys` |
-| `"<text>" is a key, not text to type; use press for keys` | `type` whose whole text reads as a key or chord, such as `ctrl+a`, `Ctrl - A`, `control a`, `^a`, `{ENTER}`, `Escape` or `Page Up`, unless the user's instruction holds that text (one character is text) |
+| `"<text>" is a key, not text to type; use press for keys` | `type` whose whole text reads as a key or chord, such as `ctrl+a`, `Ctrl - A`, `control a`, `^a`, `{ENTER}`, `Escape`, `Page Up` or `Win+R`, unless the user's instruction holds that text other than right after press, hit or key (one character, a modifier alone, and `+` before only digits are text) |
 | `nothing may follow "<ask or done>"` | A line after `ask` or `done` |
 | `step <n> is not in the plan; write its step line first` | act for an undeclared step |
 | `step <n> is not in the plan` | cancel for an undeclared step |

@@ -3,7 +3,6 @@ use super::{
     boundary::Snapshot,
     reply::Record,
 };
-use std::collections::HashSet;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StepState {
@@ -296,41 +295,37 @@ impl StepQueue {
 
     /// Drop the queued actions behind a step that holds the plan that are among
     /// `guesses`, the actions planned for a screen an earlier action would open: that
-    /// screen did not come. A step left with no actions is cancelled; other steps stay
-    /// held.
-    pub fn cancel_guesses(&mut self, guesses: &HashSet<ActId>) {
+    /// screen did not come. Other steps stay held.
+    pub fn cancel_guesses(&mut self, guesses: impl Fn(ActId) -> bool) {
         let Some(held) = self.steps.iter().position(|step| step.state.holds()) else {
             return;
         };
-        for index in held + 1..self.steps.len() {
-            if self.steps[index].state != StepState::Queued {
-                continue;
-            }
-            let (dropped, kept): (Vec<ActId>, Vec<ActId>) =
-                self.steps[index].acts.iter().partition(|id| {
-                    guesses.contains(id)
-                        && self
-                            .act(**id)
-                            .is_some_and(|act| act.state == ActState::Queued)
-                });
-            if dropped.is_empty() {
-                continue;
-            }
-            self.guessed_away = true;
-            for id in dropped {
-                self.act_mut(id).expect("act exists").state = ActState::Dropped;
-            }
-            let step = &mut self.steps[index];
-            step.acts = kept;
+        let dropped: Vec<ActId> = self.steps[held + 1..]
+            .iter()
+            .filter(|step| step.state == StepState::Queued)
+            .flat_map(|step| step.acts.iter().copied())
+            .filter(|&id| guesses(id))
+            .collect();
+        for id in dropped {
+            self.drop_guess(id);
+        }
+    }
+
+    /// Drop a queued action planned for a screen that did not come. A step left with
+    /// no actions is cancelled.
+    pub fn drop_guess(&mut self, id: ActId) {
+        let Some(act) = self.act_mut(id).filter(|act| act.state == ActState::Queued) else {
+            return;
+        };
+        act.state = ActState::Dropped;
+        let step = act.action.step;
+        self.guessed_away = true;
+        if let Some(step) = self.step_mut(step) {
+            step.acts.retain(|&act| act != id);
             if step.acts.is_empty() {
                 step.state = StepState::Cancelled;
             }
         }
-    }
-
-    /// Whether `step` holds the steps behind it.
-    pub fn holds(&self, step: StepId) -> bool {
-        self.step(step).is_some_and(|step| step.state.holds())
     }
 
     /// Aim an action that names its control at the control found by that name.

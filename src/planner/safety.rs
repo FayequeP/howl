@@ -707,14 +707,26 @@ fn given(text: &str, instructions: &[String]) -> bool {
 }
 
 /// Whether `text` appears word for word in one of the user's `instructions`, ignoring
-/// case and spacing.
+/// case and spacing, other than as a key the user asks to press, hit or key.
 pub fn written(text: &str, instructions: &[String]) -> bool {
     let text = loose(text);
     !text.is_empty()
-        && instructions
-            .iter()
-            .any(|line| whole_run(&loose(line), &text))
+        && instructions.iter().any(|line| {
+            let line = loose(line);
+            whole_runs(&line, &text).any(|at| {
+                let mut before = line[..at].split_whitespace().rev();
+                let verb = match before.next() {
+                    Some("the") => before.next(),
+                    word => word,
+                };
+                !verb.is_some_and(|verb| PRESS.contains(&verb))
+            })
+        })
 }
+
+const PRESS: [&str; 7] = [
+    "press", "presses", "pressing", "hit", "hits", "hitting", "key",
+];
 
 const QUOTES: &str = "\"'`()[]{}“”‘’«»";
 const SENTENCE: &str = ".,;:!?";
@@ -732,25 +744,32 @@ fn loose(text: &str) -> String {
 /// word, but neither between digits, as in 12:30; after it the end, a space, a quote
 /// or bracket, or sentence marks followed by one of those.
 fn whole_run(line: &str, run: &str) -> bool {
+    whole_runs(line, run).next().is_some()
+}
+
+/// Where `run` starts in `line` with nothing joined to either side, as [`whole_run`].
+fn whole_runs<'a>(line: &'a str, run: &'a str) -> impl Iterator<Item = usize> + 'a {
     let run_starts_numeric = run.chars().next().is_some_and(char::is_numeric);
-    line.match_indices(run).any(|(at, _)| {
-        let mut before = line[..at].chars().rev();
-        let starts = match (before.next(), before.next()) {
-            (None, _) => true,
-            (Some(':'), label) => !(label.is_some_and(char::is_numeric) && run_starts_numeric),
-            (Some('='), Some(label)) => {
-                label.is_alphanumeric() && !(label.is_numeric() && run_starts_numeric)
-            }
-            (Some('='), None) => false,
-            (Some(c), _) => c == ' ' || QUOTES.contains(c),
-        };
-        let rest = line[at + run.len()..].trim_start_matches(|c| SENTENCE.contains(c));
-        let ends = rest
-            .chars()
-            .next()
-            .is_none_or(|c| c == ' ' || QUOTES.contains(c));
-        starts && ends
-    })
+    line.match_indices(run)
+        .map(|(at, _)| at)
+        .filter(move |&at| {
+            let mut before = line[..at].chars().rev();
+            let starts = match (before.next(), before.next()) {
+                (None, _) => true,
+                (Some(':'), label) => !(label.is_some_and(char::is_numeric) && run_starts_numeric),
+                (Some('='), Some(label)) => {
+                    label.is_alphanumeric() && !(label.is_numeric() && run_starts_numeric)
+                }
+                (Some('='), None) => false,
+                (Some(c), _) => c == ' ' || QUOTES.contains(c),
+            };
+            let rest = line[at + run.len()..].trim_start_matches(|c| SENTENCE.contains(c));
+            let ends = rest
+                .chars()
+                .next()
+                .is_none_or(|c| c == ' ' || QUOTES.contains(c));
+            starts && ends
+        })
 }
 
 #[cfg(test)]

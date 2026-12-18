@@ -1483,6 +1483,7 @@ fn a_key_name_the_user_asked_for_is_typed_as_text() {
         ("Delete", "set the address to delete"),
         ("F5", "address: F5"),
         ("Ctrl + A", "type Ctrl + A into the address"),
+        ("Ctrl+A", "Type Ctrl+A into the address"),
     ] {
         let rig = typed(text, instruction);
         assert_eq!(rig.screen.value(17), text, "{instruction:?}");
@@ -1510,6 +1511,9 @@ fn a_key_or_chord_in_any_spelling_is_refused_unless_the_user_wrote_it() {
         "Page Up",
         "Ctrl Shift S",
         "alt+tab",
+        "Win+R",
+        "win+r",
+        "Win+E",
     ] {
         let rig = typed(text, "select all the text in the address");
         assert!(rig.executed().is_empty(), "{text:?} was typed");
@@ -1526,6 +1530,11 @@ fn a_key_or_chord_in_any_spelling_is_refused_unless_the_user_wrote_it() {
         "5",
         "-",
         "--",
+        "+1",
+        "+44",
+        "Win",
+        "Windows",
+        "Windows settings",
         "Delete the old draft",
         "Tab B",
         "e-mail",
@@ -1697,4 +1706,93 @@ fn a_name_must_match_exactly_and_a_missing_one_holds() {
             rig.prompt(2)
         );
     }
+}
+
+#[test]
+fn a_key_the_user_asked_to_press_is_refused_as_text() {
+    for (text, instruction) in [
+        ("Ctrl + A", "Clear and press Ctrl + A"),
+        ("ctrl+a", "press ctrl+a"),
+        ("Enter", "press Enter"),
+        ("Enter", "then hit the Enter key"),
+        ("Tab", "key Tab to move on"),
+    ] {
+        let rig = typed(text, instruction);
+        assert!(
+            rig.executed().is_empty(),
+            "{instruction:?}: {:?}",
+            rig.executed()
+        );
+        assert!(
+            rig.prompt(2).contains(&format!(
+                "Line 2 was rejected: {text:?} is a key, not text to type; use press for keys."
+            )),
+            "{instruction:?}: {}",
+            rig.prompt(2)
+        );
+    }
+}
+
+#[test]
+fn a_guess_after_a_cancelled_opener_never_plays_whatever_the_line_order() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"The dialog is open"}"#,
+                r#"{"act":1,"step":1,"do":"click","control":2}"#,
+                r#"{"cancel":1}"#,
+                r#"{"step":2,"goal":"Name is Ada"}"#,
+                r#"{"act":2,"step":2,"do":"type","name":"Name","text":"Ada"}"#,
+                r#"{"done":"Named it Ada"}"#,
+            ])
+            .lines(&[r#"{"ask":"New did nothing. Try again?"}"#])
+    });
+    rig.screen = FakeScreen::new(
+        &rig.trace,
+        NOTEPAD,
+        &[(2, "other", "File"), (5, "edit", "Name")],
+    )
+    .ignore(2)
+    .reveals(2, &[(40, "edit", "Name")]);
+    let mut task = task("open the dialog and name it Ada");
+    assert_eq!(
+        rig.run(&mut task),
+        Outcome::Asked("New did nothing. Try again?".into())
+    );
+    assert_eq!(rig.executed(), ["exec act 1: click 2"]);
+    assert_eq!(rig.screen.value(5), "");
+    assert_eq!(task.queue().act(2).unwrap().state, ActState::Dropped);
+}
+
+#[test]
+fn a_guess_behind_an_opener_cancelled_before_it_played_never_plays() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[r#"{"ask":"Which settings panel?"}"#])
+            .lines(&[
+                r#"{"step":1,"goal":"The Advanced panel is open"}"#,
+                r#"{"act":1,"step":1,"do":"click","control":2}"#,
+                r#"{"step":2,"goal":"Apply in Advanced"}"#,
+                r#"{"act":2,"step":2,"do":"click","name":"Apply"}"#,
+                r#"{"cancel":1}"#,
+                r#"{"done":"Applied in Advanced"}"#,
+            ])
+            .lines(&[r#"{"ask":"Open Advanced first?"}"#])
+    });
+    rig.screen = FakeScreen::new(
+        &rig.trace,
+        "Settings",
+        &[(2, "button", "Advanced"), (3, "button", "Apply")],
+    );
+    let mut task = task("Apply the settings");
+    assert_eq!(
+        rig.run(&mut task),
+        Outcome::Asked("Which settings panel?".into())
+    );
+    task.instruct("Use Advanced and apply there");
+    assert_eq!(
+        rig.run(&mut task),
+        Outcome::Asked("Open Advanced first?".into())
+    );
+    assert!(rig.executed().is_empty(), "{:?}", rig.executed());
 }
