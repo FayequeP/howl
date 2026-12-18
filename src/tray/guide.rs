@@ -168,16 +168,20 @@ fn answer(scope: &mut dyn Scope, command: &str, spoken: bool, request: GuideRequ
 /// Where `item` is in the menu that just opened: among the controls that were not in
 /// the window `before` it opened, the one named `item`, shortcut aside. A menu can show
 /// before its items are listed, as a Windows 11 flyout fills in after it opens, so the
-/// window is read again until it lists the item or `wait` runs out. `None` when the
-/// menu does not list it, so step 2 never points at another control.
+/// window is read again until it lists the item, `wait` runs out or the user `stopped`.
+/// `None` when the menu does not list it, so step 2 never points at another control.
 pub(crate) fn opened_item(
     scope: &mut dyn Scope,
     before: &Snapshot,
     item: &str,
     wait: Duration,
+    stopped: &dyn Fn() -> bool,
 ) -> Option<Bounds> {
     let start = Instant::now();
     loop {
+        if stopped() {
+            return None;
+        }
         let after = scope.snapshot();
         let shown: Vec<&Element> = after
             .elements
@@ -1059,6 +1063,49 @@ mod tests {
         let tour = opened.tour.expect("the opened menu has steps");
         assert_eq!(tour.current, 1);
         (tour.steps[1].bounds, opened.message)
+    }
+
+    #[test]
+    fn open_it_stops_looking_for_the_item_once_the_user_stopped() {
+        /// The user presses Esc twice once the menu has opened.
+        struct StopsAfterTheMenuOpens(bool);
+        impl Presenter for StopsAfterTheMenuOpens {
+            fn stopped(&self) -> bool {
+                self.0
+            }
+            fn paused(&self) -> bool {
+                false
+            }
+            fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
+                Proceed::Act
+            }
+            fn step_done(&mut self, _clause: &str, _report: &Report, _typed: &Typed) {
+                self.0 = true;
+            }
+        }
+        let mut window = Window::default();
+        let first = run(&mut window, "where is Save as", None);
+        window.revealed.push((7, Role::Other, "Popup"));
+        window.late.push((8, Role::Other, "Save as"));
+        let started = Instant::now();
+        let opened = execute_command_in_window(
+            &mut window,
+            &mut StopsAfterTheMenuOpens(false),
+            "open it",
+            false,
+            first.clarification.as_ref(),
+            None,
+            None,
+            Duration::from_secs(2),
+        );
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert_eq!(
+            clicked(&window),
+            [FILE],
+            "the opener that ran stays as it was"
+        );
+        assert_eq!(opened.tour, None);
+        assert!(!opened.message.contains("Save as"), "{}", opened.message);
     }
 
     #[test]
