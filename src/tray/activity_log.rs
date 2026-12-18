@@ -287,6 +287,13 @@ impl Entry {
         }
     }
 
+    /// A correction the user gave a running task, typed or spoken. None of its words
+    /// are kept: it can quote a window's caption, a field's contents or text the task
+    /// is about to type, which the log never holds.
+    pub fn correction() -> Self {
+        Self::note("Correction received")
+    }
+
     /// Something the user did to a running command, such as stopping or pausing it.
     pub fn note(result: &str) -> Self {
         Self {
@@ -2773,6 +2780,17 @@ mod tests {
             );
             assert_eq!(lines.len(), 5, "{lines:#?}");
         }
+    }
+
+    /// The line a correction writes holds none of its words: it can quote a secret the
+    /// task typed (SECRET-7731), a window's caption, a field's contents or text the
+    /// task is about to type, and the log keeps none of those. The rig tests prove the
+    /// whole log stays free of them during a run.
+    #[test]
+    fn a_correction_never_puts_the_secret_a_task_typed_in_the_log() {
+        let line = Entry::correction().line();
+        assert!(line.contains("result: Correction received |"), "{line}");
+        assert!(!line.contains("SECRET-7731"), "{line}");
     }
 
     #[test]

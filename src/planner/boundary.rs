@@ -160,6 +160,12 @@ pub trait Executor {
     fn aimed(&mut self) -> Option<Aim> {
         None
     }
+
+    /// Whether the user corrected the task while the outlined action waited, so the
+    /// action was not run: it stays queued for the model's next turn.
+    fn corrected(&mut self) -> bool {
+        false
+    }
 }
 
 /// Where a point action was aimed, as the executor itself found it: the window and each
