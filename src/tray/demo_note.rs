@@ -233,8 +233,12 @@ mod tests {
         let (opened_tx, opened) = mpsc::channel();
         let (close, close_rx) = mpsc::channel();
         let ui = note_thread(opened_tx, close_rx);
-        let (hwnd, foreground) = opened.recv().unwrap();
-        assert_ne!(foreground, hwnd, "the note opens without taking focus");
+        let (hwnd, shown_over) = opened.recv().unwrap();
+        thread::sleep(Duration::from_millis(500));
+        let before = unsafe { GetForegroundWindow() }.0 as isize;
+        println!("  note {hwnd}; in front when shown: {shown_over}; after settling: {before}");
+        assert_ne!(shown_over, hwnd, "the note opens without taking focus");
+        assert_ne!(before, hwnd, "the note does not take focus after it opens");
         let target = TargetWindow {
             hwnd,
             title: TITLE.into(),
@@ -254,9 +258,9 @@ mod tests {
             result.message
         );
         assert_eq!(result.confirmation, None);
-        assert_ne!(
+        assert_eq!(
             unsafe { GetForegroundWindow() }.0 as isize,
-            hwnd,
+            before,
             "typing left focus where it was"
         );
 
