@@ -5096,6 +5096,32 @@ mod tests {
         )
     }
 
+    #[test]
+    fn a_long_saved_link_handed_to_the_planner_is_opened_as_saved() {
+        let link = format!(
+            "https://example.test/documents/{}?view=full",
+            "quarterly-report-".repeat(12)
+        );
+        let instruction = format!(
+            "Finish the saved task \"report\". Its steps: 1. press button \"Save\"; 2. open {link}. 1 of 2 steps done; do not repeat them. Step 2 no longer matches the screen."
+        );
+        let reply = format!(r#"{{"act":1,"step":1,"do":"open","app":"{link}"}}"#);
+        let mut rig = Rig::new();
+        let mut model = model(&[&[r#"{"step":1,"goal":"The report is open"}"#, &reply]]);
+        rig.run(
+            &mut handed(&instruction, ProductImpact::Routine),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        assert!(
+            rig.actions().contains(&format!("open {link}")),
+            "{:?} {:?}",
+            rig.actions(),
+            rig.log_lines()
+        );
+    }
+
     const HANDED: &str = "Finish the saved task \"contact form\". Its steps: 1. type \"Ada\" into field \"Name\"; 2. press button \"Send message\". 1 of 2 steps done; do not repeat them. Step 2 no longer matches the screen.";
 
     #[test]

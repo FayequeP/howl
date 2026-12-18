@@ -7,6 +7,10 @@ use std::fmt;
 pub const MAX_LINE_BYTES: usize = 1000;
 pub(crate) const MAX_TEXT: usize = 300;
 pub(crate) const MAX_NAME: usize = 100;
+/// Longest app, folder, path, link or mail draft an open names: as much of a reply line
+/// as is left around it. What it opens is then judged as [`crate::actions::open::target`]
+/// reads it, which takes longer text still.
+pub(crate) const MAX_APP: usize = 900;
 const MAX_ID: u64 = 9999;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -375,7 +379,7 @@ impl Line<'_> {
                 window: self.text("window", MAX_NAME)?,
             },
             _ => Op::Open {
-                app: self.text("app", MAX_NAME)?,
+                app: self.text("app", MAX_APP)?,
             },
         };
         let confirm = match self.fields.contains_key("confirm") {
@@ -397,6 +401,35 @@ mod tests {
 
     fn problem(line: &str) -> String {
         parse_line(line).unwrap_err()
+    }
+
+    #[test]
+    fn an_open_takes_a_link_as_long_as_a_reply_line_can_hold() {
+        for length in [101, 235, 600] {
+            let link = format!(
+                "https://example.test/{}",
+                "a".repeat(length - "https://example.test/".len())
+            );
+            let line = format!(r#"{{"act":1,"step":1,"do":"open","app":"{link}"}}"#);
+            assert_eq!(
+                parse_line(&line),
+                Ok(Record::Act(Action {
+                    id: 1,
+                    step: 1,
+                    op: Op::Open { app: link },
+                    confirm: None,
+                })),
+                "{length}"
+            );
+        }
+        assert_eq!(
+            parse_line(&format!(
+                r#"{{"act":1,"step":1,"do":"switch","window":"{}"}}"#,
+                "w".repeat(MAX_NAME + 1)
+            )),
+            Err(format!("\"window\" is longer than {MAX_NAME} characters")),
+            "a window name keeps its own cap"
+        );
     }
 
     #[test]
