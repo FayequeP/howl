@@ -38,11 +38,12 @@ const DRAIN: usize = 32;
 #[derive(Debug)]
 pub enum Heard {
     /// A hands-free instruction, ready to run like a spoken push-to-talk one, the
-    /// open-mic session that heard it, and when it was heard.
+    /// open-mic session that heard it, and when its sound began: the words arrive
+    /// later than the sound, so a late delivery is still judged by when it began.
     Utterance {
         session: u64,
         text: String,
-        at: Instant,
+        began: Instant,
     },
     /// The open microphone heard nothing for its idle limit.
     Idle,
@@ -246,6 +247,8 @@ impl Engine {
         self.listen
             .start()
             .map_err(|_| "Could not start listening on your microphone.".to_string())?;
+        // The stream starts now: an utterance's position in it maps back to a time.
+        let stream_started = Instant::now();
         loop {
             if quit.load(Ordering::Relaxed) {
                 self.release();
@@ -262,11 +265,11 @@ impl Engine {
             }
             for _ in 0..DRAIN {
                 match self.listen.poll() {
-                    Ok(Some(ListenEvent::Utterance(text))) => {
+                    Ok(Some(ListenEvent::Utterance { text, began })) => {
                         let _ = heard.send(Heard::Utterance {
                             session,
                             text,
-                            at: Instant::now(),
+                            began: stream_started + began,
                         });
                     }
                     Ok(Some(ListenEvent::Stop)) => unsafe {

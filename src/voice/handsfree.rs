@@ -4,7 +4,7 @@
 //! Audio is decoded offline on this PC. Nothing here records to a file or sends audio
 //! anywhere: frames live in memory until they are decoded.
 
-use std::{collections::VecDeque, mem};
+use std::{collections::VecDeque, mem, time::Duration};
 
 use super::{
     contract::VoiceUnavailable,
@@ -143,6 +143,12 @@ impl VoiceActivity {
         self.speaking
     }
 
+    /// The voiced samples that started the current utterance: its sound began this
+    /// many samples before the end of the frame that started it.
+    pub fn voiced(&self) -> usize {
+        self.voiced
+    }
+
     pub fn reset(&mut self) {
         *self = Self::default();
     }
@@ -151,8 +157,9 @@ impl VoiceActivity {
 /// One complete thing heard.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ListenEvent {
-    /// A complete instruction utterance, ready to send like push-to-talk's.
-    Utterance(String),
+    /// A complete instruction utterance, ready to send like push-to-talk's, and how
+    /// long into the stream its sound began: the words arrive later than the sound.
+    Utterance { text: String, began: Duration },
     /// A stop phrase was said on its own.
     Stop,
     /// Nothing was said for [`IDLE_SECONDS`] while the microphone was open.
@@ -185,6 +192,11 @@ pub struct Listen<C, O, S> {
     pending_stop: Option<usize>,
     /// Samples fed to the open recognizer for this utterance.
     utterance: usize,
+    /// Samples taken in this mode, dropped or heard, so an utterance can be stamped
+    /// with where its sound began in the stream.
+    heard: usize,
+    /// Where the sound of the utterance being heard began, in samples.
+    utterance_began: usize,
     stop_started: bool,
     stopped: bool,
     idle_sent: bool,
@@ -206,6 +218,8 @@ impl<C: PcmCapture, O: SpeechDecoder, S: StopDecoder> Listen<C, O, S> {
             fed: 0,
             pending_stop: None,
             utterance: 0,
+            heard: 0,
+            utterance_began: 0,
             stop_started: false,
             stopped: false,
             idle_sent: false,
@@ -259,6 +273,8 @@ impl<C: PcmCapture, O: SpeechDecoder, S: StopDecoder> Listen<C, O, S> {
         self.fed = 0;
         self.pending_stop = None;
         self.utterance = 0;
+        self.heard = 0;
+        self.utterance_began = 0;
         self.stop_started = false;
         self.stopped = false;
         self.idle_sent = false;
@@ -292,6 +308,8 @@ impl<C: PcmCapture, O: SpeechDecoder, S: StopDecoder> Listen<C, O, S> {
     fn after_settle<'a>(&mut self, pcm: &'a [i16]) -> &'a [i16] {
         let drop = self.settle.min(pcm.len());
         self.settle -= drop;
+        // The settle window is part of the stream too: the stamp must count it.
+        self.heard += drop;
         &pcm[drop..]
     }
 
@@ -335,6 +353,7 @@ impl<C: PcmCapture, O: SpeechDecoder, S: StopDecoder> Listen<C, O, S> {
         self.carry.extend_from_slice(pcm);
         while self.carry.len() >= FRAME {
             let frame: Vec<i16> = self.carry.drain(..FRAME).collect();
+            self.heard += frame.len();
             match self.vad.push(&frame) {
                 Speech::Quiet => {
                     self.idle = self.idle.saturating_add(frame.len());
@@ -350,6 +369,9 @@ impl<C: PcmCapture, O: SpeechDecoder, S: StopDecoder> Listen<C, O, S> {
                     self.idle_sent = false;
                     self.open.start()?;
                     self.utterance = 0;
+                    // The voiced run that started this utterance is contiguous, so
+                    // its first sample is where the sound began.
+                    self.utterance_began = self.heard - self.vad.voiced();
                     for buffered in mem::take(&mut self.pre_roll) {
                         self.feed_open(&buffered)?;
                     }
@@ -389,10 +411,14 @@ impl<C: PcmCapture, O: SpeechDecoder, S: StopDecoder> Listen<C, O, S> {
         self.idle_sent = false;
         self.utterance = 0;
         self.pre_roll.clear();
+        let began = Duration::from_secs_f64(self.utterance_began as f64 / SAMPLE_RATE as f64);
+        self.utterance_began = 0;
         let text = text.trim();
         if !text.is_empty() {
-            self.events
-                .push_back(ListenEvent::Utterance(text.to_owned()));
+            self.events.push_back(ListenEvent::Utterance {
+                text: text.to_owned(),
+                began,
+            });
         }
         Ok(())
     }

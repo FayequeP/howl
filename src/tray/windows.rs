@@ -7,7 +7,7 @@ use crate::{
     listen::{HandsFree, Heard},
     live::{self, TargetWindow},
     models_window,
-    open_mic::{OpenMic, ReplyMute},
+    open_mic::{MUTE_POLL, OpenMic, ReplyMute},
     planner,
     push_to_talk::{DoubleTap, Event, Status},
     reply_speech::{self, ReplyVoice, SpeakSetting, SpeakingWindow},
@@ -139,6 +139,9 @@ const SPEECH_TIMER: usize = 2;
 /// The result hint's deadline, kept apart from the voice polling and the reply's
 /// window so a hide never stops either from being polled.
 const HINT_TIMER: usize = 3;
+/// The reply mute's own short poll: a reply's end must be noticed within it, not
+/// when the 8 s Esc-twice window fires.
+const MUTE_TIMER: usize = 4;
 const SETTINGS: usize = 102;
 const OPEN: usize = 104;
 const EXIT: usize = 105;
@@ -751,6 +754,9 @@ impl App {
                     WM_TIMER if msg.hwnd == self.command && msg.wParam.0 == HINT_TIMER => {
                         self.hide_hint();
                     }
+                    WM_TIMER if msg.hwnd == self.command && msg.wParam.0 == MUTE_TIMER => {
+                        self.poll_reply_mute();
+                    }
                     TRAY_EVENT if msg.hwnd == self.command => {
                         match (msg.lParam.0 as u32) & 0xffff {
                             NIN_SELECT | NIN_KEYSELECT => self.open_command(),
@@ -904,6 +910,7 @@ impl App {
             self.speech.switched_off(&mut self.speech_window);
             // The cut audio still rings in the room: mute for its tail too.
             self.reply_mute.silenced(Instant::now());
+            self.watch_reply_mute();
             let _ = unsafe { KillTimer(Some(self.command), SPEECH_TIMER) };
             self.render_voice_status();
         }
@@ -917,6 +924,7 @@ impl App {
         }
         self.reply_mute.started(Instant::now());
         self.speech.reply(text);
+        self.watch_reply_mute();
         self.watch_speech();
     }
 
@@ -925,6 +933,7 @@ impl App {
         self.speech.stop();
         self.speech_window.silenced();
         self.reply_mute.silenced(Instant::now());
+        self.watch_reply_mute();
         let _ = unsafe { KillTimer(Some(self.command), SPEECH_TIMER) };
     }
 
@@ -949,12 +958,38 @@ impl App {
         }
     }
 
+    /// Arm the mute's short poll, which asks the voice whether the reply is over.
+    fn watch_reply_mute(&mut self) {
+        self.arm_mute_timer(MUTE_POLL);
+    }
+
+    fn arm_mute_timer(&mut self, after: Duration) {
+        let _ = unsafe {
+            SetTimer(
+                Some(self.command),
+                MUTE_TIMER,
+                u32::try_from(after.as_millis()).unwrap_or(u32::MAX).max(1),
+                None,
+            )
+        };
+    }
+
+    /// The mute poll fired: ask the voice whether the reply is over, and keep asking
+    /// while it or its tail may still play.
+    fn poll_reply_mute(&mut self) {
+        let now = Instant::now();
+        self.reply_mute.poll(now, self.speech.speaking());
+        match self.reply_mute.poll_in(now) {
+            Some(after) => self.arm_mute_timer(after),
+            None => {
+                let _ = unsafe { KillTimer(Some(self.command), MUTE_TIMER) };
+            }
+        }
+    }
+
     /// The reply window ran out: release the Esc-twice watch if nothing re-armed it.
     fn poll_speech_window(&mut self) {
         let now = Instant::now();
-        // The voice itself says when the reply ended; the mute follows that, not the
-        // Esc-twice watch window.
-        self.reply_mute.poll(now, self.speech.speaking());
         if let Some(left) = self.speech_window.left(now) {
             // The timer fired a little early: wait out what is left.
             let _ = unsafe {
@@ -968,12 +1003,7 @@ impl App {
             return;
         }
         self.speech_window.silenced();
-        if self.reply_mute.active(now) {
-            // Keep asking the voice until the reply and its tail are over.
-            let _ = unsafe { SetTimer(Some(self.command), SPEECH_TIMER, 100, None) };
-        } else {
-            let _ = unsafe { KillTimer(Some(self.command), SPEECH_TIMER) };
-        }
+        let _ = unsafe { KillTimer(Some(self.command), SPEECH_TIMER) };
         self.render_voice_status();
     }
 
@@ -1791,11 +1821,15 @@ impl App {
                 _ => return,
             };
             match heard {
-                Heard::Utterance { session, text, at } => {
+                Heard::Utterance {
+                    session,
+                    text,
+                    began,
+                } => {
                     // Howl's own spoken reply comes back through the microphone: what
                     // overlaps it is dropped whole, never run as an instruction, even
                     // when it arrives after the reply ended.
-                    if self.mic.accepts(session) && !self.reply_mute.muted_at(at) {
+                    if self.mic.accepts(session) && !self.reply_mute.muted_at(began) {
                         self.mic.queue(text);
                         self.run_waiting();
                     }
@@ -3640,5 +3674,17 @@ mod tests {
             .map(|c| char::from(*c as u8))
             .collect();
         assert_eq!(tip, "Howl is listening");
+    }
+
+    #[test]
+    #[ignore = "requires Windows: the Windows CI job runs it with --ignored"]
+    fn done_status_is_not_speaking() {
+        // SAPI reports a finished reply as SPRS_DONE (1), not as 0: only the
+        // SPRS_IS_SPEAKING bit (2) means sound is still coming out.
+        use howlpc::voice::windows::is_speaking;
+        assert!(!is_speaking(0), "a silent voice");
+        assert!(!is_speaking(1), "SPRS_DONE: the reply has finished");
+        assert!(is_speaking(2), "SPRS_IS_SPEAKING");
+        assert!(is_speaking(3), "speaking while the last words finish");
     }
 }

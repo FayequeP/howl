@@ -10,6 +10,10 @@ use std::{
 /// reply's own tail is in the room.
 pub const REPLY_TAIL: Duration = Duration::from_millis(300);
 
+/// How often the voice is asked while a reply or its tail may still play. A short
+/// reply must un-mute as soon as it ends, not when the 8 s watch window fires.
+pub const MUTE_POLL: Duration = Duration::from_millis(50);
+
 /// The mute that keeps the open microphone from hearing Howl's own spoken reply. It
 /// follows the voice's real end, not the Esc-twice watch window: a short reply mutes
 /// only for as long as it plays.
@@ -57,6 +61,12 @@ impl ReplyMute {
     /// Whether the voice may still speak or its tail is still running, for the timer.
     pub fn active(&self, now: Instant) -> bool {
         self.started.is_some() || self.until.is_some_and(|until| now < until)
+    }
+
+    /// How long to wait before asking the voice again, or nothing when it is over and
+    /// the poll timer can stop.
+    pub fn poll_in(&self, now: Instant) -> Option<Duration> {
+        self.active(now).then_some(MUTE_POLL)
     }
 }
 
@@ -318,6 +328,28 @@ mod tests {
         mute.poll(start + Duration::from_millis(800), false);
         assert!(mute.muted_at(start + Duration::from_millis(1099)));
         assert!(!mute.muted_at(start + Duration::from_millis(1300)));
+    }
+
+    #[test]
+    fn a_short_reply_unmutes_soon_after_it_ends() {
+        // "Done." plays from 100 ms to 800 ms. Asked every MUTE_POLL, the mute sees the
+        // end at 850 ms and is over at 1.15 s; on the 8 s watch window the poll would
+        // come too late and an instruction at 1.2 s would be dropped.
+        let start = Instant::now();
+        let mut mute = ReplyMute::default();
+        assert_eq!(mute.poll_in(start), None, "nothing plays before a reply");
+        mute.started(start);
+        let mut now = start;
+        while let Some(after) = mute.poll_in(now) {
+            assert!(after <= MUTE_POLL, "a short wait, got {after:?}");
+            now += after;
+            assert!(
+                now <= start + Duration::from_millis(1200),
+                "the poll stops once the tail is over, still asking at {now:?}"
+            );
+            mute.poll(now, now < start + Duration::from_millis(800));
+        }
+        assert!(!mute.muted_at(start + Duration::from_millis(1200)));
     }
 
     #[test]

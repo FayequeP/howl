@@ -17,7 +17,9 @@ use std::{
 };
 use windows::{
     Win32::{
-        Media::Speech::{ISpVoice, SPF_ASYNC, SPF_PURGEBEFORESPEAK, SPVOICESTATUS},
+        Media::Speech::{
+            ISpVoice, SPF_ASYNC, SPF_PURGEBEFORESPEAK, SPRS_IS_SPEAKING, SPVOICESTATUS,
+        },
         System::Com::{
             CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
         },
@@ -36,6 +38,12 @@ const REPLACE: u32 = SPF_ASYNC.0 as u32 | SPF_PURGEBEFORESPEAK.0 as u32;
 
 /// How long the voice thread waits for a command before it pumps COM messages.
 const PUMP: Duration = Duration::from_millis(20);
+
+/// Whether a SAPI running state means the voice is still speaking. A finished reply
+/// reports `SPRS_DONE` (1), not 0, so only the `SPRS_IS_SPEAKING` bit counts.
+pub fn is_speaking(running_state: u32) -> bool {
+    running_state & SPRS_IS_SPEAKING.0 as u32 != 0
+}
 
 enum Command {
     Say(String),
@@ -113,11 +121,10 @@ fn speak(work: Receiver<Command>, speaking: Arc<AtomicBool>) {
                     }
                     Err(RecvTimeoutError::Timeout) => {
                         pump();
-                        // SPF_DONE (0) is the only running state of a silent voice.
                         let mut status = SPVOICESTATUS::default();
                         speaking.store(
                             voice.GetStatus(&mut status, std::ptr::null_mut()).is_ok()
-                                && status.dwRunningState != 0,
+                                && is_speaking(status.dwRunningState),
                             Ordering::Relaxed,
                         );
                     }

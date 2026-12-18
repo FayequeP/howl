@@ -6,7 +6,7 @@ use howlpc::voice::{
     contract::VoiceUnavailable,
     handsfree::{FRAME, IDLE_SECONDS, Listen, ListenEvent, Mode, StopDecoder, StopHearing},
 };
-use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+use std::{cell::RefCell, collections::VecDeque, rc::Rc, time::Duration};
 
 /// A microphone the test feeds.
 #[derive(Default, Clone)]
@@ -186,6 +186,27 @@ fn drain(listen: &mut Listen<Capture, Decoder, Decoder>) -> Vec<ListenEvent> {
     events
 }
 
+/// What each event said, dropping only when each utterance began: a test about the
+/// words does not pin the stamp.
+fn said(events: &[ListenEvent]) -> Vec<&str> {
+    events
+        .iter()
+        .map(|event| match event {
+            ListenEvent::Utterance { text, .. } => text.as_str(),
+            ListenEvent::Stop => "<stop>",
+            ListenEvent::Idle => "<idle>",
+        })
+        .collect()
+}
+
+/// How long into the stream the one utterance of `events` began.
+fn began(events: &[ListenEvent]) -> Duration {
+    let [ListenEvent::Utterance { began, .. }] = events else {
+        panic!("one utterance, got {events:?}");
+    };
+    *began
+}
+
 #[test]
 fn an_open_microphone_sends_each_utterance_it_hears() {
     let capture = Capture::with([
@@ -201,13 +222,7 @@ fn an_open_microphone_sends_each_utterance_it_hears() {
     listen.start().unwrap();
     listen.set_mode(Mode::Open);
 
-    assert_eq!(
-        drain(&mut listen),
-        [
-            ListenEvent::Utterance("click save".into()),
-            ListenEvent::Utterance("click save".into()),
-        ]
-    );
+    assert_eq!(said(&drain(&mut listen)), ["click save", "click save"]);
 }
 
 #[test]
@@ -230,13 +245,46 @@ fn the_start_of_an_utterance_is_kept_from_just_before_it_was_heard() {
     listen.set_mode(Mode::Open);
 
     let events = drain(&mut listen);
-    let [ListenEvent::Utterance(report)] = &events[..] else {
+    let [ListenEvent::Utterance { text: report, .. }] = &events[..] else {
         panic!("one utterance, got {events:?}");
     };
     let fed: usize = report.trim_end_matches(" samples").parse().unwrap();
     assert!(
         fed >= speech(300).len() + 10 * FRAME,
         "kept the 300 ms before the onset, fed {fed}"
+    );
+}
+
+#[test]
+fn an_echo_delivered_late_is_dropped_by_when_it_began() {
+    // Howl's reply "Done." played from 100 ms to 800 ms. Its echo is read only after
+    // 700 ms of silence, but it began at 500 ms - inside the reply and its 300 ms
+    // tail - so the tray drops it instead of running it.
+    let capture = Capture::with([settled(), speech(300), silence(1200)]);
+    let mut listen = Listen::new(capture, Decoder::saying("done"), Decoder::default());
+    listen.start().unwrap();
+    listen.set_mode(Mode::Open);
+
+    let began = began(&drain(&mut listen));
+    assert!(
+        (Duration::from_millis(500)..Duration::from_millis(600)).contains(&began),
+        "the sound began at 500 ms, not when the words arrived, got {began:?}"
+    );
+}
+
+#[test]
+fn an_instruction_that_began_after_the_tail_runs_even_if_delivered_late() {
+    // The reply ended at 800 ms and its tail at 1.1 s; the instruction began at
+    // 1.2 s and is read at 2.2 s. Judged by when it began, it is not muted.
+    let capture = Capture::with([settled(), silence(700), speech(300), silence(1000)]);
+    let mut listen = Listen::new(capture, Decoder::saying("click save"), Decoder::default());
+    listen.start().unwrap();
+    listen.set_mode(Mode::Open);
+
+    let began = began(&drain(&mut listen));
+    assert!(
+        began >= Duration::from_millis(1100),
+        "the sound began at 1.2 s, after the tail, got {began:?}"
     );
 }
 
@@ -328,7 +376,7 @@ fn stop_is_ignored_when_no_task_runs() {
     listen.start().unwrap();
     listen.set_mode(Mode::Open);
 
-    assert_eq!(drain(&mut listen), [ListenEvent::Utterance("stop".into())]);
+    assert_eq!(said(&drain(&mut listen)), ["stop"]);
 }
 
 #[test]
@@ -344,10 +392,7 @@ fn an_utterance_ends_after_700ms_of_silence() {
     assert_eq!(drain(&mut listen), [], "690 ms is not yet 700");
 
     capture.feed(silence(30));
-    assert_eq!(
-        drain(&mut listen),
-        [ListenEvent::Utterance("click save".into())]
-    );
+    assert_eq!(said(&drain(&mut listen)), ["click save"]);
 }
 
 #[test]
@@ -396,10 +441,7 @@ fn an_utterance_cut_at_thirty_seconds_is_still_sent() {
     listen.start().unwrap();
     listen.set_mode(Mode::Open);
 
-    assert_eq!(
-        drain(&mut listen),
-        [ListenEvent::Utterance("a long instruction".into())]
-    );
+    assert_eq!(said(&drain(&mut listen)), ["a long instruction"]);
 }
 
 /// The real recognizer, as the roundtable probe ran it: a whole stop phrase stops, and
