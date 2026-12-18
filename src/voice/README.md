@@ -33,6 +33,20 @@ If voice or your microphone isn't working, choose **Setup guide & voice...**
 from the tray menu to repair it. Without a microphone, use
 `--voice-file <path>` with `--voice` in the console.
 
+## Hands-free and spoken stop
+
+With **Hands-free mic** on in the tray menu, a tap of Ctrl+Alt+Space opens the
+microphone instead of the typed box: each instruction ends after 700 ms of
+silence and is sent as if it had been spoken with push-to-talk. The tray
+tooltip says **Howl is listening** while it is open; another tap, Esc twice,
+or 30 seconds without speech closes it. The setting is saved.
+
+While any command runs, Howl keeps a small stop recognizer listening on the
+same offline model, without the shortcut held. Saying exactly "stop",
+"cancel", "howl stop", "stop howl" or "stop it" stops it as Esc twice does; a
+stop word inside a longer sentence ("stop the music") does not. Audio is
+decoded on this PC and never written to disk or sent anywhere.
+
 ## Console demo
 
 On x64 Windows, extract the free

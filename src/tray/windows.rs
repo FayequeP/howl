@@ -4,14 +4,18 @@ use crate::{
     demo_note::DemoNote,
     guide::Tour,
     instance::Instance,
+    listen::{HandsFree, Heard},
     live::{self, TargetWindow},
-    models_window, notes_window, planner,
+    models_window, notes_window,
+    open_mic::{self, OpenMic, ReplyMute},
+    planner,
     push_to_talk::{DoubleTap, Event, Status},
     reply_speech::{self, ReplyVoice, SpeakSetting, SpeakingWindow},
     safety_controls::{
         CONFIRM_TIMEOUT, PAUSED_HINT, PauseHold, StopCheck, TaskControls,
         native::{self as safety, SafetyControls},
     },
+    settings::Settings,
     shell::{self, ConfirmationDetail, PendingClarification},
     skills::{self as saved, MenuChoice},
     skills_confirm::SavedStepQuestion,
@@ -28,7 +32,7 @@ use howlpc::{
     llm::server::SharedModel,
     overlay::{
         WindowsOverlay,
-        contract::{GuideStep, Overlay, TargetRect, WolfState},
+        contract::{GuideStep, Hint, HintKind, Overlay, TargetRect, WolfState},
     },
     uia::{
         FixtureUi,
@@ -36,6 +40,7 @@ use howlpc::{
     },
     verification::contract::Verification,
     voice::{
+        handsfree::Mode as ListenMode,
         mic_check::{MicStatus, SPEECH_LEVEL_THRESHOLD},
         setup::{
             self, DownloadProgress, SetupError, VoiceInstallStatus, VoicePaths, default_voice_root,
@@ -77,9 +82,9 @@ use windows::{
                 UnregisterHotKey, VK_ESCAPE, VK_SPACE,
             },
             Shell::{
-                NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION,
-                NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
-                ShellExecuteW,
+                NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_WARNING, NIM_ADD,
+                NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NOTIFYICON_VERSION_4,
+                NOTIFYICONDATAW, Shell_NotifyIconW, ShellExecuteW,
             },
             WindowsAndMessaging::*,
         },
@@ -105,6 +110,25 @@ const STOP_WHILE_HELD_HOTKEY: i32 = 3;
 /// A press of the shortcut released within this time opens the typed box instead of
 /// being treated as push to talk.
 const TAP_LIMIT: Duration = Duration::from_millis(350);
+/// How often the tray looks at the open microphone when no command runs. The listener
+/// thread hears a stop phrase itself, so this only picks up its reports.
+const OPEN_MIC_POLL_MS: u32 = 250;
+/// Shown while the hands-free microphone is open and nothing else is.
+const OPEN_MIC_HINT: &str = "Mic open (hands-free). Speak, or press Esc twice to close it.";
+
+/// What the listener hears: only a running command can hear a stop, and only an idle
+/// open microphone hears instructions. Push-to-talk listening is neither, so saying
+/// "stop" while holding the shortcut is still just an instruction.
+fn listening_mode(working: bool, asking: bool, mic_open: bool) -> ListenMode {
+    if working || asking {
+        ListenMode::Stop
+    } else if mic_open {
+        ListenMode::Open
+    } else {
+        ListenMode::Off
+    }
+}
+
 const STILL_WORKING: &str = "Still working on the last command. Press Esc twice to stop it.";
 const CORRECTION_PROMPT: &str =
     "Type a correction for the running task, then press Enter. Esc closes this box.";
@@ -112,6 +136,12 @@ const LISTENING_FOR_CORRECTION: &str = "Listening for a correction...";
 const TYPING_PROMPT: &str = "Type what to do, then press Enter. Esc closes this box.";
 const VOICE_TIMER: usize = 1;
 const SPEECH_TIMER: usize = 2;
+/// The result hint's deadline, kept apart from the voice polling and the reply's
+/// window so a hide never stops either from being polled.
+const HINT_TIMER: usize = 3;
+/// The reply mute's own short poll: a reply's end must be noticed within it, not
+/// when the 8 s Esc-twice window fires.
+const MUTE_TIMER: usize = 4;
 const SETTINGS: usize = 102;
 const OPEN: usize = 104;
 const EXIT: usize = 105;
@@ -126,6 +156,7 @@ const PREVIEW_FIRST: usize = 114;
 const DRIVE_MODE: usize = 115;
 const NOTES: usize = 116;
 const SPEAK_REPLIES: usize = 120;
+const OPEN_MIC: usize = 135;
 const WIZ_PRIMARY: usize = 201;
 const WIZ_SECONDARY: usize = 202;
 const WIZ_SETTINGS: usize = 203;
@@ -349,10 +380,18 @@ struct App {
     /// "Drive mode" in the tray menu: commands type text in front, one character at a
     /// time. Off at every start.
     drive_mode: bool,
+    /// The "Hands-free mic" setting and the microphone it opens on a tap.
+    mic: OpenMic,
+    /// The saved settings, so a change to them is written back.
+    settings: Settings,
+    /// The thread that listens while the open microphone is on or a command runs.
+    hands_free: Option<HandsFree>,
     /// Spoken replies, off unless the user turned them on in the tray menu.
     speech: ReplyVoice,
     /// Whether a reply may still be playing, so Esc twice stays watched.
     speech_window: SpeakingWindow,
+    /// What the microphone must not hear: Howl's own reply, until it really ends.
+    reply_mute: ReplyMute,
     /// Where the spoken-replies switch is saved.
     speak_setting: SpeakSetting,
     /// The last request ran in preview, so its approval or answer runs in preview too.
@@ -590,6 +629,8 @@ impl App {
                 layout,
             };
 
+            let settings = Settings::load();
+            let mic = OpenMic::new(settings.hands_free);
             let mut tray = NOTIFYICONDATAW {
                 cbSize: size_of::<NOTIFYICONDATAW>() as u32,
                 hWnd: command,
@@ -599,11 +640,7 @@ impl App {
                 hIcon: icon,
                 ..Default::default()
             };
-            let tooltip = wide(if hotkey {
-                "Howl · Ctrl+Alt+Space: tap to type, hold to talk"
-            } else {
-                "Howl"
-            });
+            let tooltip = wide(mic.tooltip(hotkey));
             tray.szTip[..tooltip.len()].copy_from_slice(&tooltip);
             tray.Anonymous.uVersion = NOTIFYICON_VERSION_4;
 
@@ -655,8 +692,12 @@ impl App {
                 menu_tasks: Vec::new(),
                 preview_first: false,
                 drive_mode: false,
+                mic,
+                settings,
+                hands_free: None,
                 speech,
                 speech_window: SpeakingWindow::default(),
+                reply_mute: ReplyMute::default(),
                 speak_setting,
                 last_preview: false,
                 demo_note: None,
@@ -710,6 +751,12 @@ impl App {
                     }
                     WM_TIMER if msg.hwnd == self.command && msg.wParam.0 == SPEECH_TIMER => {
                         self.poll_speech_window();
+                    }
+                    WM_TIMER if msg.hwnd == self.command && msg.wParam.0 == HINT_TIMER => {
+                        self.hide_hint();
+                    }
+                    WM_TIMER if msg.hwnd == self.command && msg.wParam.0 == MUTE_TIMER => {
+                        self.poll_reply_mute();
                     }
                     TRAY_EVENT if msg.hwnd == self.command => {
                         match (msg.lParam.0 as u32) & 0xffff {
@@ -791,6 +838,8 @@ impl App {
 
     /// Give the worker a new request and make it the one whose updates are shown.
     fn send(&mut self, target: Option<TargetWindow>, job: Job) -> bool {
+        // A hint left over from the last command no longer hides on its old deadline.
+        self.hide_hint_at = None;
         if self.voice.is_none() {
             self.voice = Worker::new(self.controls.clone(), self.local.clone()).ok();
         }
@@ -860,6 +909,8 @@ impl App {
             self.say(reply_speech::REPLIES_ON);
         } else {
             self.speech.switched_off(&mut self.speech_window);
+            // The cut audio still rings in the room: mute for its tail too.
+            self.silence_reply_mute();
             let _ = unsafe { KillTimer(Some(self.command), SPEECH_TIMER) };
             self.render_voice_status();
         }
@@ -871,6 +922,7 @@ impl App {
         if !self.speech.enabled() {
             return;
         }
+        self.begin_reply();
         self.speech.reply(text);
         self.watch_speech();
     }
@@ -879,6 +931,7 @@ impl App {
     fn hush(&mut self) {
         self.speech.stop();
         self.speech_window.silenced();
+        self.silence_reply_mute();
         let _ = unsafe { KillTimer(Some(self.command), SPEECH_TIMER) };
     }
 
@@ -903,6 +956,50 @@ impl App {
         }
     }
 
+    /// Start the mute for a reply that is about to be spoken, and its short poll.
+    fn begin_reply(&mut self) {
+        if let Some(after) = open_mic::reply_started(&mut self.reply_mute, Instant::now()) {
+            self.arm_mute_timer(after);
+        }
+    }
+
+    /// A reply was silenced: keep its tail muted and the poll running until it is over.
+    fn silence_reply_mute(&mut self) {
+        let now = Instant::now();
+        self.reply_mute.silenced(now);
+        self.poll_mute_timer(now);
+    }
+
+    fn arm_mute_timer(&mut self, after: Duration) {
+        let _ = unsafe {
+            SetTimer(
+                Some(self.command),
+                MUTE_TIMER,
+                u32::try_from(after.as_millis()).unwrap_or(u32::MAX).max(1),
+                None,
+            )
+        };
+    }
+
+    /// The mute poll fired: ask the voice whether the reply is over, and keep asking
+    /// while it or its tail may still play.
+    fn poll_reply_mute(&mut self) {
+        let now = Instant::now();
+        self.reply_mute.poll(now, self.speech.speaking());
+        self.poll_mute_timer(now);
+    }
+
+    /// Keep the poll armed while the reply or its tail may still play, and stop it
+    /// when nothing is left.
+    fn poll_mute_timer(&mut self, now: Instant) {
+        match self.reply_mute.poll_in(now) {
+            Some(after) => self.arm_mute_timer(after),
+            None => {
+                let _ = unsafe { KillTimer(Some(self.command), MUTE_TIMER) };
+            }
+        }
+    }
+
     /// The reply window ran out: release the Esc-twice watch if nothing re-armed it.
     fn poll_speech_window(&mut self) {
         let now = Instant::now();
@@ -924,6 +1021,10 @@ impl App {
     }
 
     fn start_voice(&mut self, hold_mode: HoldMode) {
+        if self.mic.is_open() {
+            self.close_mic();
+            return;
+        }
         if hold_mode == HoldMode::Button && self.voice_status == Status::Listening {
             if let Some(voice) = &self.voice {
                 voice.release_button();
@@ -982,6 +1083,7 @@ impl App {
         if !self.voice_status.update(event) {
             return;
         }
+        self.close_mic();
         self.abandon_request();
         self.question.listen_became_typing();
         self.clear_hint();
@@ -1151,6 +1253,28 @@ impl App {
         }
     }
 
+    /// The result hint's deadline passed: hide it, and keep polling only while
+    /// something still needs the poll.
+    fn hide_hint(&mut self) {
+        let _ = unsafe { KillTimer(Some(self.command), HINT_TIMER) };
+        if self.hide_hint_at.take().is_none() {
+            return;
+        }
+        if self.mic.is_open() {
+            let _ = unsafe { SetTimer(Some(self.command), VOICE_TIMER, OPEN_MIC_POLL_MS, None) };
+        } else if !self.voice_status.is_active() {
+            let _ = unsafe { KillTimer(Some(self.command), VOICE_TIMER) };
+        }
+        if self.voice_status.update(Event::Dismissed) {
+            self.voice_hint_detail = None;
+            self.hint_target = None;
+            self.hint_tour = None;
+        }
+        // Render even when the status had already moved on, so the stop keys
+        // watched for the reply are released.
+        self.render_voice_status();
+    }
+
     fn poll_voice(&mut self) {
         if self.correction_capture.is_some() && !voice::shortcut_held() {
             let capture = self.correction_capture.take().expect("just checked");
@@ -1164,25 +1288,16 @@ impl App {
                 self.resume_after_correction();
             }
         }
-        if let Some(deadline) = self.hide_hint_at {
-            if Instant::now() >= deadline {
-                self.hide_hint_at = None;
-                let _ = unsafe { KillTimer(Some(self.command), VOICE_TIMER) };
-                if self.voice_status.update(Event::Dismissed) {
-                    self.voice_hint_detail = None;
-                    self.hint_target = None;
-                    self.hint_tour = None;
-                }
-                // Render even when the status had already moved on, so the stop keys
-                // watched for the reply are released.
-                self.render_voice_status();
-            }
-            return;
-        }
+        self.drain_heard();
         if let Some(pressed) = self.shortcut_pressed_at {
             let tap = pressed.elapsed() < TAP_LIMIT;
             if tap && !voice::shortcut_held() {
-                self.open_typing(None);
+                if self.mic.enabled() {
+                    self.dismiss_unrun_listen();
+                    self.toggle_mic();
+                } else {
+                    self.open_typing(None);
+                }
                 return;
             }
             if !tap {
@@ -1388,6 +1503,7 @@ impl App {
         } else {
             6
         });
+        self.run_waiting();
     }
 
     /// A multi-step task waits for a yes or no before a step runs.
@@ -1410,7 +1526,7 @@ impl App {
 
     fn schedule_hide(&mut self, seconds: u64) {
         self.hide_hint_at = Some(Instant::now() + Duration::from_secs(seconds));
-        let _ = unsafe { SetTimer(Some(self.command), VOICE_TIMER, seconds as u32 * 1000, None) };
+        let _ = unsafe { SetTimer(Some(self.command), HINT_TIMER, seconds as u32 * 1000, None) };
     }
 
     fn run_approved(&mut self, target: TargetWindow, confirmed: ConfirmationDetail) {
@@ -1434,6 +1550,7 @@ impl App {
         if let Some(capture) = self.correction_capture.take() {
             capture.cancel.store(true, Ordering::Relaxed);
         }
+        self.close_mic();
         if self.voice_status.is_active() {
             self.safety.stopping();
             self.controls.log.record(Entry::note("stopped by you"));
@@ -1553,6 +1670,7 @@ impl App {
                     unsafe { set_text(self.result, STILL_WORKING) };
                     return;
                 }
+                self.begin_reply();
                 self.watch_speech();
                 let stop = self.controls.fresh_any_stop_check();
                 let speech = &self.speech;
@@ -1632,47 +1750,221 @@ impl App {
     }
 
     fn render_voice_status(&mut self) {
+        self.sync_listening();
         let button_label = match self.voice_status {
             Status::Listening => "Stop &listening (click when done)",
             Status::Working => "&Working...",
+            _ if self.mic.is_open() => "Close hands-free &mic",
             _ => "&Push to talk (hold Ctrl+Alt+Space)",
         };
         unsafe { set_text(self.talk_button, button_label) };
         let stop_applies = self.voice_status.stop_applies(self.asking);
-        self.set_stop_keys(reply_speech::watches_stop(
-            &self.speech_window,
-            stop_applies,
-            Instant::now(),
-        ));
+        self.set_stop_keys(
+            self.mic.watches_stop(stop_applies)
+                || reply_speech::watches_stop(&self.speech_window, stop_applies, Instant::now()),
+        );
         self.safety.sync(
             stop_applies,
             self.voice_status == Status::Working,
             &self.controls.pause,
         );
         if let Some(overlay) = &mut self.overlay {
-            match self.voice_status.hint(self.voice_hint_detail.as_deref()) {
-                Some(hint) => {
-                    let target = self.hint_target;
-                    let shown = self.wolf.unwrap_or_else(|| {
-                        wolf::shown(self.voice_status, target.is_some(), self.ended_wolf)
-                    });
-                    match &self.hint_tour {
-                        Some(tour) => {
-                            let steps: Vec<GuideStep> = tour
-                                .steps
-                                .iter()
-                                .map(|step| GuideStep {
-                                    target: step.bounds.map(target_rect),
-                                    note: &step.note,
-                                })
-                                .collect();
-                            overlay.show_guide(shown, hint, &steps, tour.current);
-                        }
-                        None => overlay.show_wolf(shown, hint, target),
+            if let Some(hint) = self.voice_status.hint(self.voice_hint_detail.as_deref()) {
+                let target = self.hint_target;
+                let shown = self.wolf.unwrap_or_else(|| {
+                    wolf::shown(self.voice_status, target.is_some(), self.ended_wolf)
+                });
+                match &self.hint_tour {
+                    Some(tour) => {
+                        let steps: Vec<GuideStep> = tour
+                            .steps
+                            .iter()
+                            .map(|step| GuideStep {
+                                target: step.bounds.map(target_rect),
+                                note: &step.note,
+                            })
+                            .collect();
+                        overlay.show_guide(shown, hint, &steps, tour.current);
+                    }
+                    None => overlay.show_wolf(shown, hint, target),
+                }
+            } else if self.mic.is_open() {
+                overlay.show_wolf(
+                    WolfState::Listening,
+                    Hint {
+                        kind: HintKind::Progress,
+                        text: OPEN_MIC_HINT,
+                    },
+                    None,
+                );
+            } else {
+                overlay.hide();
+            }
+        }
+    }
+
+    /// What the listener should hear from now on.
+    fn listening_mode(&self) -> ListenMode {
+        listening_mode(
+            self.voice_status == Status::Working,
+            self.asking,
+            self.mic.is_open(),
+        )
+    }
+
+    /// Match the listener thread to [`App::listening_mode`].
+    fn sync_listening(&mut self) {
+        let mode = self.listening_mode();
+        if self.hands_free.is_none() {
+            if mode == ListenMode::Off {
+                return;
+            }
+            self.hands_free = HandsFree::start(self.command, STOP_EVENT).ok();
+        }
+        if let Some(hands_free) = &self.hands_free {
+            hands_free.set_mode(mode, self.mic.session());
+        }
+    }
+
+    /// Act on what the listener thread reported. It runs while a command is active or
+    /// the open microphone is on, which is exactly when the tray timer runs.
+    fn drain_heard(&mut self) {
+        loop {
+            let heard = match self.hands_free.as_ref().map(HandsFree::heard) {
+                Some(Ok(heard)) => heard,
+                _ => return,
+            };
+            match heard {
+                Heard::Utterance {
+                    session,
+                    text,
+                    began,
+                } => {
+                    // Howl's own spoken reply comes back through the microphone: what
+                    // overlaps it is dropped whole, never run as an instruction, even
+                    // when it arrives after the reply ended.
+                    if self.mic.accepts(session) && !self.reply_mute.muted_at(began) {
+                        self.mic.queue(text);
+                        self.run_waiting();
                     }
                 }
-                None => overlay.hide(),
+                Heard::Idle => self.close_mic(),
+                Heard::Failed => self.mic_failed(),
             }
+        }
+    }
+
+    /// Run the utterances that waited: one at a time, while the microphone is open
+    /// and no command runs.
+    fn run_waiting(&mut self) {
+        while self.mic.is_open() {
+            let Some(text) = self.mic.next(self.voice_status.stop_applies(self.asking)) else {
+                return;
+            };
+            self.run_heard(text);
+        }
+    }
+
+    /// A complete hands-free utterance runs like a spoken push-to-talk one.
+    fn run_heard(&mut self, text: String) {
+        if self.voice_status.is_active() {
+            return;
+        }
+        if self.voice_status != Status::Typing && !self.voice_status.update(Event::TypingOpened) {
+            return;
+        }
+        let target = self.capture_target();
+        self.abandon_request();
+        self.voice_status.update(Event::Submitted);
+        self.clear_hint();
+        self.typed = false;
+        if self.overlay.is_none() {
+            self.overlay = WindowsOverlay::new().ok();
+        }
+        self.render_voice_status();
+        if !self.send(target, Job::Heard(text)) {
+            self.finish_unstarted();
+        }
+    }
+
+    fn mic_failed(&mut self) {
+        // A stop watch that could not start is not the user's business; the command
+        // runs on without a spoken stop.
+        if let Some(notice) = self.mic.failed(self.voice_status.is_active()) {
+            // The microphone failed on its own: say so in the tray and take no focus.
+            self.mic_changed();
+            self.tray_notice(notice);
+        }
+    }
+
+    /// A tray notice from the icon: no window, no focus, and it goes away by itself.
+    fn tray_notice(&mut self, notice: &str) {
+        let mut data = self.tray;
+        data.uFlags = NIF_INFO;
+        data.dwInfoFlags = NIIF_WARNING;
+        let title = wide("Howl");
+        let title_len = title.len().min(data.szInfoTitle.len());
+        data.szInfoTitle[..title_len].copy_from_slice(&title[..title_len]);
+        let text = wide(notice);
+        let len = text.len().min(data.szInfo.len());
+        data.szInfo[..len].copy_from_slice(&text[..len]);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+        }
+    }
+
+    /// The listen a tap started is dropped before it ran, leaving no command and no
+    /// box, so the tap can open the microphone instead.
+    fn dismiss_unrun_listen(&mut self) {
+        self.abandon_request();
+        self.question.listen_became_typing();
+        if self.voice_status.update(Event::Stopped) {
+            self.voice_status.update(Event::Dismissed);
+        }
+    }
+
+    fn toggle_mic(&mut self) {
+        if self.mic.is_open() {
+            self.close_mic();
+            return;
+        }
+        if !self.mic.enabled() || self.voice_status.is_active() {
+            return;
+        }
+        if voice::voice_files().is_none() {
+            self.open_typing(Some(voice::SETUP_UNAVAILABLE));
+            return;
+        }
+        self.mic.toggle();
+        self.mic_changed();
+    }
+
+    fn close_mic(&mut self) {
+        if !self.mic.is_open() {
+            return;
+        }
+        self.mic.stopped();
+        self.mic_changed();
+    }
+
+    /// The open microphone changed: say so in the tray, and listen accordingly.
+    fn mic_changed(&mut self) {
+        self.set_tray_tip(self.mic.tooltip(self.hotkey));
+        if self.mic.is_open() {
+            if self.overlay.is_none() {
+                self.overlay = WindowsOverlay::new().ok();
+            }
+            let _ = unsafe { SetTimer(Some(self.command), VOICE_TIMER, OPEN_MIC_POLL_MS, None) };
+        } else if !self.voice_status.is_active() && self.hide_hint_at.is_none() {
+            let _ = unsafe { KillTimer(Some(self.command), VOICE_TIMER) };
+        }
+        self.render_voice_status();
+    }
+
+    fn set_tray_tip(&mut self, tip: &str) {
+        set_tip(&mut self.tray, tip);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &self.tray);
         }
     }
 
@@ -1781,6 +2073,12 @@ impl App {
                     DRIVE_MODE,
                     w!("Drive mode: type in front, key by key"),
                 )?;
+                let mic_state = if self.mic.enabled() {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING
+                };
+                AppendMenuW(menu, mic_state, OPEN_MIC, w!("Hands-free mic"))?;
                 let speak_state = if self.speech.enabled() {
                     MF_STRING | MF_CHECKED
                 } else {
@@ -1831,12 +2129,19 @@ impl App {
     unsafe fn control_event(&mut self, id: usize, param: isize) {
         unsafe {
             match id {
+                TALK if self.mic.is_open() => self.close_mic(),
                 TALK => self.start_voice(HoldMode::Button),
                 RUN => self.submit_typed(),
                 STOP => self.stop_command(),
                 ACTIVITY_LOG => self.open_activity_log(),
                 PREVIEW_FIRST => self.preview_first = !self.preview_first,
                 DRIVE_MODE => self.drive_mode = !self.drive_mode,
+                OPEN_MIC => {
+                    self.mic.set_enabled(!self.mic.enabled());
+                    self.settings.hands_free = self.mic.enabled();
+                    self.settings.save();
+                    self.mic_changed();
+                }
                 SPEAK_REPLIES => self.toggle_speak_replies(),
                 CLEAR_LOG => self.clear_activity_log(),
                 OPEN => self.open_command(),
@@ -2864,6 +3169,16 @@ unsafe fn set_text(window: HWND, value: &str) {
     }
 }
 
+/// Sets the tray's tooltip, keeping the icon, callback and version flags: after
+/// Explorer restarts, the icon is re-added from this same struct.
+fn set_tip(tray: &mut NOTIFYICONDATAW, tip: &str) {
+    let text = wide(tip);
+    tray.szTip = [0; 128];
+    let len = text.len().min(tray.szTip.len());
+    tray.szTip[..len].copy_from_slice(&text[..len]);
+    tray.uFlags |= NIF_TIP | NIF_SHOWTIP;
+}
+
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
@@ -2945,6 +3260,14 @@ fn pending_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Esc-twice hook reads process-wide state, so the tests that use it run one
+    /// at a time.
+    static STOP_TEST: Mutex<()> = Mutex::new(());
+
+    fn stop_test() -> std::sync::MutexGuard<'static, ()> {
+        STOP_TEST.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
     #[test]
     fn a_tap_that_becomes_the_typed_box_keeps_the_planners_question_for_the_typed_answer() {
@@ -3091,6 +3414,7 @@ mod tests {
     #[test]
     #[ignore = "requires an interactive Windows desktop"]
     fn leaving_the_try_it_step_by_esc_or_a_setup_step_ends_the_demo() {
+        let _stop = stop_test();
         let mut app = unsafe {
             App::new(LaunchOptions {
                 open_setup: true,
@@ -3255,5 +3579,130 @@ mod tests {
             assert_eq!(after_wizard.0 >> 16, DC_HASDEFID as isize);
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_spoken_stop_is_heard_only_while_a_command_runs() {
+        assert_eq!(listening_mode(false, false, false), ListenMode::Off);
+        assert_eq!(listening_mode(true, false, false), ListenMode::Stop);
+        assert_eq!(listening_mode(false, true, false), ListenMode::Stop);
+        assert_eq!(listening_mode(false, false, true), ListenMode::Open);
+        assert_eq!(listening_mode(true, false, true), ListenMode::Stop);
+    }
+
+    /// Two Esc taps, as the low-level keyboard hook sees them.
+    unsafe fn double_escape() {
+        let key = |time: u32| KBDLLHOOKSTRUCT {
+            vkCode: u32::from(VK_ESCAPE.0),
+            time,
+            ..Default::default()
+        };
+        let now = unsafe { GetTickCount() };
+        for (message, time) in [
+            (WM_KEYDOWN, now),
+            (WM_KEYUP, now),
+            (WM_KEYDOWN, now + 100),
+            (WM_KEYUP, now + 100),
+        ] {
+            let key = key(time);
+            unsafe {
+                stop_key_hook(
+                    0,
+                    WPARAM(message as usize),
+                    LPARAM(&key as *const _ as isize),
+                );
+            }
+        }
+    }
+
+    /// A spoken stop and Esc twice cancel the same way: the listener posts STOP_EVENT
+    /// for a stop phrase, and this drives the real Esc-twice hook and finds that same
+    /// message. The tray answers STOP_EVENT in one place, whatever posted it.
+    #[test]
+    #[ignore = "requires a Windows message queue: the Windows CI job runs it with --ignored"]
+    fn a_spoken_stop_matches_esc_twice() {
+        let _stop = stop_test();
+        unsafe {
+            let instance = GetModuleHandleW(None).expect("the test module");
+            let class = w!("Howl stop test");
+            let registered = WNDCLASSW {
+                lpfnWndProc: Some(plain_window),
+                hInstance: HINSTANCE(instance.0),
+                lpszClassName: class,
+                ..Default::default()
+            };
+            RegisterClassW(&registered);
+            let window = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                class,
+                w!("Howl stop test"),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(HINSTANCE(instance.0)),
+                None,
+            )
+            .expect("a test window");
+
+            *STOP_TAP.lock().unwrap_or_else(PoisonError::into_inner) = DoubleTap::new();
+            STOP_WINDOW.store(window.0 as isize, Ordering::Relaxed);
+            double_escape();
+            STOP_WINDOW.store(0, Ordering::Relaxed);
+
+            let mut msg = MSG::default();
+            let posted =
+                PeekMessageW(&mut msg, Some(window), STOP_EVENT, STOP_EVENT, PM_REMOVE).as_bool();
+            assert!(posted, "Esc twice posted the stop message");
+            assert_eq!(msg.message, STOP_EVENT);
+
+            // The listener posts the very same message for a spoken stop.
+            let _ = PostMessageW(Some(window), STOP_EVENT, WPARAM(0), LPARAM(0));
+            let mut msg = MSG::default();
+            assert!(
+                PeekMessageW(&mut msg, Some(window), STOP_EVENT, STOP_EVENT, PM_REMOVE).as_bool()
+            );
+            assert_eq!(msg.message, STOP_EVENT);
+
+            let _ = DestroyWindow(window);
+            let _ = UnregisterClassW(class, Some(HINSTANCE(instance.0)));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Windows: the Windows CI job runs it with --ignored"]
+    fn updating_the_tooltip_keeps_the_tray_icon_and_menu_after_explorer_restarts() {
+        // Explorer's restart re-adds the icon from the same data, so a tooltip change
+        // must keep the icon and callback flags.
+        let mut tray = NOTIFYICONDATAW {
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP,
+            ..Default::default()
+        };
+        set_tip(&mut tray, "Howl is listening");
+        for flag in [NIF_MESSAGE, NIF_ICON, NIF_TIP, NIF_SHOWTIP] {
+            assert!(tray.uFlags.contains(flag), "kept {flag:?}");
+        }
+        let tip: String = tray
+            .szTip
+            .iter()
+            .take_while(|c| **c != 0)
+            .map(|c| char::from(*c as u8))
+            .collect();
+        assert_eq!(tip, "Howl is listening");
+    }
+
+    #[test]
+    #[ignore = "requires Windows: the Windows CI job runs it with --ignored"]
+    fn done_status_is_not_speaking() {
+        // SAPI reports a finished reply as SPRS_DONE (1), not as 0: only the
+        // SPRS_IS_SPEAKING bit (2) means sound is still coming out.
+        use howlpc::voice::windows::is_speaking;
+        assert!(!is_speaking(0), "a silent voice");
+        assert!(!is_speaking(1), "SPRS_DONE: the reply has finished");
+        assert!(is_speaking(2), "SPRS_IS_SPEAKING");
+        assert!(is_speaking(3), "speaking while the last words finish");
     }
 }

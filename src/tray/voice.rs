@@ -56,6 +56,8 @@ pub(super) enum Job {
     Listen(HoldMode),
     /// Run a typed instruction.
     Typed(String),
+    /// Run what the hands-free microphone heard, as push-to-talk would run it.
+    Heard(String),
     /// Run the one action the user has just approved.
     Approved(Box<ConfirmationDetail>),
     /// Replay the saved task with this name.
@@ -371,11 +373,40 @@ fn voice_paths(
     ))
 }
 
-const SETUP_UNAVAILABLE: &str =
+pub(super) const SETUP_UNAVAILABLE: &str =
     "Offline voice model not found. Install Vosk into %LOCALAPPDATA%\\HowlPC\\voice.";
 const MICROPHONE_UNAVAILABLE: &str =
     "Could not capture speech. Check your microphone and try again.";
 const NO_TARGET: &str = "No active app window found. Click an app window and try again.";
+
+/// The install the setup wizard found, if it is complete.
+fn detected_voice() -> Option<howlpc::voice::setup::VoicePaths> {
+    let root = howlpc::voice::setup::default_voice_root();
+    match howlpc::voice::setup::detect_configured_voice_install(root.as_deref()) {
+        howlpc::voice::setup::VoiceInstallStatus::Ready(paths) => Some(paths),
+        _ => None,
+    }
+}
+
+/// The flat profile folder, or the environment's overrides.
+fn environment_voice() -> Option<(PathBuf, PathBuf)> {
+    voice_paths(
+        env::var_os("LOCALAPPDATA").map(PathBuf::from),
+        env::var_os("VOSK_DLL").map(PathBuf::from),
+        env::var_os("VOSK_MODEL").map(PathBuf::from),
+    )
+}
+
+/// Every place the offline voice engine and its model may be, best first.
+fn voice_attempts() -> Vec<(PathBuf, PathBuf)> {
+    howlpc::voice::setup::voice_sources(detected_voice(), environment_voice())
+}
+
+/// Where the offline voice engine and its model are: the wizard's install when there
+/// is one, else the environment's overrides or the default profile paths.
+pub(super) fn voice_files() -> Option<(PathBuf, PathBuf)> {
+    voice_attempts().into_iter().next()
+}
 
 fn microphone_unavailable(error: &dyn std::error::Error) -> String {
     let detail = diag::last_error().unwrap_or_else(|| {
@@ -392,34 +423,22 @@ fn load() -> Result<DesktopVoice, String> {
         quality: TreeQuality::Usable,
         elements: Vec::new(),
     });
-    let root = howlpc::voice::setup::default_voice_root();
-    if let howlpc::voice::setup::VoiceInstallStatus::Ready(paths) =
-        howlpc::voice::setup::detect_configured_voice_install(root.as_deref())
-    {
-        match DesktopVoice::load(&paths.dll, &paths.model, &vocabulary) {
-            Ok(voice) => return Ok(voice),
-            Err(error) if error.is::<VoiceUnavailable>() => {
-                return Err(microphone_unavailable(error.as_ref()));
-            }
-            Err(error) => {
-                diag::record_error("tray.load", &error.to_string());
-            }
-        }
-    }
-    let (dll, model) = voice_paths(
-        env::var_os("LOCALAPPDATA").map(PathBuf::from),
-        env::var_os("VOSK_DLL").map(PathBuf::from),
-        env::var_os("VOSK_MODEL").map(PathBuf::from),
+    howlpc::voice::setup::load_first_working(
+        voice_attempts(),
+        || SETUP_UNAVAILABLE.to_string(),
+        |dll, model| {
+            DesktopVoice::load(dll, model, &vocabulary).map_err(|error| {
+                if error.is::<VoiceUnavailable>() {
+                    howlpc::voice::setup::LoadFailure::Microphone(microphone_unavailable(
+                        error.as_ref(),
+                    ))
+                } else {
+                    diag::record_error("tray.load", &error.to_string());
+                    howlpc::voice::setup::LoadFailure::Files(SETUP_UNAVAILABLE.to_string())
+                }
+            })
+        },
     )
-    .ok_or_else(|| SETUP_UNAVAILABLE.to_string())?;
-    DesktopVoice::load(&dll, &model, &vocabulary).map_err(|error| {
-        if error.is::<VoiceUnavailable>() {
-            microphone_unavailable(error.as_ref())
-        } else {
-            diag::record_error("tray.load", &error.to_string());
-            SETUP_UNAVAILABLE.to_string()
-        }
-    })
 }
 
 pub(super) fn shortcut_held() -> bool {
@@ -579,6 +598,17 @@ fn work(
                 instruct(
                     text,
                     false,
+                    &mut presenter,
+                    &mut journal,
+                    &mut tasks,
+                    &mut again,
+                )
+            }
+            Job::Heard(heard) => {
+                let text = previewed(&heard, &mut presenter);
+                instruct(
+                    text,
+                    true,
                     &mut presenter,
                     &mut journal,
                     &mut tasks,
