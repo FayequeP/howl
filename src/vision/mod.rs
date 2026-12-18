@@ -262,12 +262,7 @@ pub fn changed(before: &Frame, after: &Frame) -> bool {
         .0
         .iter()
         .zip(after.bgra.as_chunks::<4>().0)
-        .filter(|(a, b)| {
-            a[..3]
-                .iter()
-                .zip(&b[..3])
-                .any(|(a, b)| a.abs_diff(*b) > CHANNEL_NOISE)
-        })
+        .filter(|(a, b)| differs(a, b))
         .take(MIN_CHANGED_PIXELS)
         .count()
         >= MIN_CHANGED_PIXELS
@@ -322,10 +317,7 @@ pub fn mark_flicker(base: &Frame, frame: &Frame, flickers: &mut [bool]) {
         .zip(frame.bgra.as_chunks::<4>().0)
         .zip(flickers)
     {
-        *flickers |= a[..3]
-            .iter()
-            .zip(&b[..3])
-            .any(|(a, b)| a.abs_diff(*b) > CHANNEL_NOISE);
+        *flickers |= differs(a, b);
     }
 }
 
@@ -360,8 +352,8 @@ pub fn restructured_near(
         if !caret_sized(flickers, before.width, area) {
             return true;
         }
+        let needed = edges_needed(before, after, area);
         let (before, after) = (crop(before, area), crop(after, area));
-        let needed = edges_needed(area, size);
         edges(&before)
             .iter()
             .zip(&edges(&after))
@@ -379,13 +371,24 @@ pub fn restructured_near(
     })
 }
 
-/// [`MIN_CHANGED_EDGES`] in proportion to the share of the area of `size` that lies
-/// inside the window: a shape against the window's border shows only the sides that
-/// lie inside it, so where the area is trimmed fewer edges are needed.
-fn edges_needed((_, _, width, height): (u32, u32, u32, u32), size: (u32, u32)) -> usize {
-    let inside = MIN_CHANGED_EDGES as u64 * u64::from(width) * u64::from(height);
-    let whole = (u64::from(size.0) * u64::from(size.1)).max(1);
-    (inside.div_ceil(whole) as usize).clamp(1, MIN_CHANGED_EDGES)
+/// [`MIN_CHANGED_EDGES`], less a quarter for each of the window's borders that runs
+/// through `area` where a pixel changed from `before` to `after`: a shape revealed
+/// against the border shows no edge along it, so it has a side fewer inside the window.
+fn edges_needed(
+    before: &Frame,
+    after: &Frame,
+    (left, top, width, height): (u32, u32, u32, u32),
+) -> usize {
+    let changed_at = |x, y| changed_at(before, after, (x, y));
+    let (right, bottom) = (left + width, top + height);
+    let borders = [
+        left == 0 && (top..bottom).any(|y| changed_at(0, y)),
+        top == 0 && (left..right).any(|x| changed_at(x, 0)),
+        right == before.width && (top..bottom).any(|y| changed_at(right - 1, y)),
+        bottom == before.height && (left..right).any(|x| changed_at(x, bottom - 1)),
+    ];
+    let trimmed = borders.into_iter().filter(|&border| border).count();
+    (MIN_CHANGED_EDGES - trimmed * MIN_CHANGED_EDGES / 4).max(MIN_CHANGED_EDGES / 4)
 }
 
 /// Whether the pixels marked in `flickers`, one flag per pixel of a frame `width`
@@ -495,11 +498,9 @@ fn edges(frame: &Frame) -> Vec<u8> {
 }
 
 /// Wait up to `timeout` for the window to change from `before` and settle, capturing it
-/// every `poll`: the capture that agrees with the one before it and still differs from
-/// `before`, once there is one, with any pixel the two captures differ on beyond noise
-/// shown as it was in `before`, so a pixel that changed in only one of them never
-/// counts as changed. A change that returns to `before`, or never settles in
-/// time, is no confirmation. A capture that fails counts as no change; `stop` ends the
+/// every `poll`: once a capture agrees with the one before it, the two as [`settled`]
+/// keeps them, if that still differs from `before`. A change that returns to `before`,
+/// shows in only one capture, or never settles in time, is no confirmation. A capture that fails counts as no change; `stop` ends the
 /// wait at once.
 pub fn wait_for_change(
     before: &Frame,
@@ -515,35 +516,46 @@ pub fn wait_for_change(
         let Some(now) = capture() else { continue };
         if let Some(previous) = &last
             && !changed(previous, &now)
-            && changed(before, &now)
         {
-            return Some(settled(before, previous, now));
+            let settled = settled(before, previous, &now);
+            if changed(before, &settled) {
+                return Some(settled);
+            }
         }
         last = Some(now);
     }
     None
 }
 
-/// `now`, with each pixel that differs beyond noise from `previous` put back as it was
-/// in `before`.
-fn settled(before: &Frame, previous: &Frame, mut now: Frame) -> Frame {
-    for ((pixel, previous), before) in now
+/// `now`, keeping a pixel's change only where both `previous` and `now` differ from
+/// `before` beyond noise and agree with each other; every other pixel is as it was in
+/// `before`. Frames of another size than `before` are `now` unchanged.
+fn settled(before: &Frame, previous: &Frame, now: &Frame) -> Frame {
+    if (before.width, before.height) != (now.width, now.height) {
+        return now.clone();
+    }
+    let mut settled = before.clone();
+    for ((pixel, previous), now) in settled
         .bgra
         .as_chunks_mut::<4>()
         .0
         .iter_mut()
         .zip(previous.bgra.as_chunks::<4>().0)
-        .zip(before.bgra.as_chunks::<4>().0)
+        .zip(now.bgra.as_chunks::<4>().0)
     {
-        if pixel[..3]
-            .iter()
-            .zip(&previous[..3])
-            .any(|(a, b)| a.abs_diff(*b) > CHANNEL_NOISE)
-        {
-            *pixel = *before;
+        if differs(pixel, previous) && differs(pixel, now) && !differs(previous, now) {
+            *pixel = *now;
         }
     }
-    now
+    settled
+}
+
+/// Whether two pixels differ beyond noise in any colour channel.
+fn differs(a: &[u8; 4], b: &[u8; 4]) -> bool {
+    a[..3]
+        .iter()
+        .zip(&b[..3])
+        .any(|(a, b)| a.abs_diff(*b) > CHANNEL_NOISE)
 }
 
 #[cfg(test)]
@@ -639,6 +651,26 @@ mod tests {
                         (240, 120)
                     ),
                     "flush left: {flush_left}, {fill:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_block_revealed_in_a_window_corner_changes_the_shapes_wherever_the_area_reaches_it() {
+        let blank = frame(400, 300, |_, _| [255; 3]);
+        for side in [6, 8] {
+            let block = frame(400, 300, |x, y| {
+                if x < side && y < side {
+                    [40, 40, 40]
+                } else {
+                    [255; 3]
+                }
+            });
+            for point in [(4, 4), (100, 60), (106, 60), (110, 60)] {
+                assert!(
+                    restructured_near(&blank, &block, &[], &[point], (240, 120)),
+                    "{side} px block, point {point:?}"
                 );
             }
         }
@@ -823,6 +855,62 @@ mod tests {
             &at,
             (120, 60)
         ));
+    }
+
+    #[test]
+    fn only_a_change_both_settled_captures_show_counts() {
+        let before = frame(200, 100, |_, _| [80; 3]);
+        let poll = Duration::from_millis(1);
+        let settle = |first: Frame, second: Frame| {
+            let mut frames = [first, second, before.clone()].into_iter();
+            wait_for_change(
+                &before,
+                Duration::from_millis(40),
+                poll,
+                &mut || frames.next(),
+                &|| false,
+            )
+        };
+        let held = (90, 25);
+        for (first, second, counts) in [
+            (80, 105, false),
+            (81, 105, false),
+            (160, 210, false),
+            (210, 210, true),
+        ] {
+            let sample = |value| {
+                frame(200, 100, move |x, y| {
+                    if (x, y) == held {
+                        [value; 3]
+                    } else if y == 0 && x < 100 {
+                        [190; 3]
+                    } else {
+                        [80; 3]
+                    }
+                })
+            };
+            let settled = settle(sample(first), sample(second)).unwrap();
+            assert_eq!(
+                changed_at(&before, &settled, held),
+                counts,
+                "{first}, {second}"
+            );
+        }
+        for transient in [1, 16, 32, 63] {
+            let changed_first = |count| {
+                frame(200, 100, move |x, y| {
+                    if y == 0 && x < count {
+                        [220; 3]
+                    } else {
+                        [80; 3]
+                    }
+                })
+            };
+            assert!(
+                settle(changed_first(transient), changed_first(64)).is_none(),
+                "{transient} pixels, then 64, then none"
+            );
+        }
     }
 
     #[test]

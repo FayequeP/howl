@@ -642,6 +642,17 @@ impl State<'_, '_> {
             .any(|caption| open::quotes_caption(app, caption))
     }
 
+    /// Whether `text` repeats or holds a window title the task listed or read, as a
+    /// point's label or the element under a point can.
+    fn names_a_window(&self, text: &str) -> bool {
+        let text = text.to_lowercase();
+        self.quotes_a_window(&text)
+            || self.seen_windows.iter().any(|caption| {
+                let caption = caption.trim().to_lowercase();
+                !caption.is_empty() && text.contains(&caption)
+            })
+    }
+
     fn saw_windows<'a>(&mut self, titles: impl IntoIterator<Item = &'a String>) {
         for title in titles {
             if !self.seen_windows.contains(title) {
@@ -702,6 +713,9 @@ impl State<'_, '_> {
                     op.control().map_or_else(|| "control".to_owned(), target)
                 }
                 Slot::Window(_) => activity_log::window_label(None, &typed),
+                Slot::Label(text) if self.names_a_window(text) => {
+                    activity_log::window_label(None, &typed)
+                }
                 Slot::App(text) => safety::quote(&typed.hide(&open::for_log(text)), 60),
                 Slot::Option(text) | Slot::Label(text) => safety::quote(&typed.hide(text), 60),
             }),
@@ -1110,7 +1124,17 @@ impl State<'_, '_> {
             .filter_map(|spot| spot.found.as_ref())
             .filter(|found| !found.name.trim().is_empty())
             .map(|found| {
-                activity_log::control_text(&found.name, found.role, None, &self.typed, &self.words)
+                if self.names_a_window(&found.name) {
+                    activity_log::window_label(None, &self.typed)
+                } else {
+                    activity_log::control_text(
+                        &found.name,
+                        found.role,
+                        None,
+                        &self.typed,
+                        &self.words,
+                    )
+                }
             })
             .collect::<Vec<_>>()
             .join(" onto ");
@@ -3798,6 +3822,54 @@ mod tests {
         let at = (y * canvas.frame.width as usize + x) * 4;
         let bgra = &canvas.frame.bgra[at..at + 3];
         [bgra[2], bgra[1], bgra[0]]
+    }
+
+    #[test]
+    fn a_point_logs_no_window_caption_its_label_or_the_element_under_it_repeats() {
+        let caption = "Quarterly forecast - Sketch";
+        for (instruction, what) in [
+            ("paint the square red", caption),
+            (
+                "paint the square red",
+                "Square in Quarterly forecast - Sketch",
+            ),
+            (
+                "in Quarterly forecast - Sketch, paint the square red",
+                "blue square",
+            ),
+        ] {
+            let mut rig = Rig::new();
+            rig.desk.windows[0] = Window::new(caption, &[], &rig.log);
+            let mut canvas = Canvas::blank(800, 600);
+            canvas.found = Some(Found {
+                name: caption.into(),
+                role: Role::Other,
+                identity: Some(vec![77]),
+                password: Some(false),
+                click_target: false,
+            });
+            rig.desk.canvas = Some(canvas);
+            let click =
+                format!(r#"{{"act":1,"step":1,"do":"click","at":[100,100],"what":"{what}"}}"#);
+            let mut model = model(&[
+                &[r#"{"step":1,"goal":"The square is red"}"#, &click],
+                &[r#"{"done":"Done."}"#],
+            ])
+            .seeing();
+            rig.run(&mut task(instruction), &mut model, true, usize::MAX);
+            assert!(pointed(&rig), "{:?}", rig.actions());
+            let lines = rig.log_lines();
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("action: click at 100,100")),
+                "{lines:#?}"
+            );
+            assert!(
+                lines.iter().all(|line| !line.contains("Quarterly")),
+                "{lines:#?}"
+            );
+        }
     }
 
     #[test]
