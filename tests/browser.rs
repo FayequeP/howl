@@ -1006,6 +1006,43 @@ let count = () => document.title = clicks + ' clicks, ' + dblclicks + ' dblclick
 
 #[test]
 #[ignore = "requires locally installed Chrome"]
+fn a_browser_double_click_does_not_fire_on_a_control_disabled_by_the_second_click() {
+    let Some((mut browser, _chrome)) = headless_chrome() else {
+        return;
+    };
+    let (url, _server) = serve_page(
+        r#"<script>let clicks = 0, dblclicks = 0;
+let count = () => document.title = clicks + ' clicks, ' + dblclicks + ' dblclicks';</script>
+<button onclick="clicks += 1; if (clicks === 2) this.disabled = true; count()" ondblclick="dblclicks += 1; count()">Count</button>"#,
+    );
+    browser.navigate(&url).unwrap();
+    let button = browser
+        .snapshot()
+        .elements
+        .into_iter()
+        .find(|element| element.role == Role::Button)
+        .expect("the counter button");
+    let result = browser.execute(
+        &Action {
+            target: button.reference,
+            operation: Operation::DoubleClick,
+        },
+        Route::BackgroundOnly,
+    );
+    let verified = result.map(|receipt| EventVerifier.verify(receipt, &mut browser, SHORT));
+    assert_ne!(
+        verified,
+        Ok(Verification::Verified),
+        "a control the clicks disabled is not double-clicked"
+    );
+    assert_eq!(
+        name_of(&mut browser, Role::Document).as_deref(),
+        Some("2 clicks, 0 dblclicks")
+    );
+}
+
+#[test]
+#[ignore = "requires locally installed Chrome"]
 fn a_browser_double_click_stops_if_the_control_changes_after_the_first_click() {
     let Some((mut browser, _chrome)) = headless_chrome() else {
         return;

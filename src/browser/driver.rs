@@ -588,13 +588,14 @@ fn clicked(result: &Result<Json, ActionError>) -> bool {
 
 /// One click. A double click runs it twice, the second only if the target is unchanged.
 const CLICK: &str = r#"
-            if (typeof this.click !== 'function' || this.matches(':disabled')) return false;
+            if (typeof this.click !== 'function' || this.matches(':disabled') || this.getAttribute('aria-disabled') === 'true') return false;
             this.click();
             return true;
         "#;
 
 /// The event a double click ends with, after its two clicks, on the same target.
 const DBLCLICK: &str = r#"
+            if (this.matches(':disabled') || this.getAttribute('aria-disabled') === 'true') return false;
             this.dispatchEvent(new this.ownerDocument.defaultView.MouseEvent('dblclick', { bubbles: true }));
             return true;
         "#;
