@@ -22,34 +22,82 @@ pub const MAX_WAIT: Duration = Duration::from_secs(60);
 /// Lets another thread call off a launch until its program starts. An executor given a
 /// gate passes it, through [`LaunchGate::start`], right before it starts the program and
 /// after every slower step (finding the program, listing windows), so a launch called
-/// off at any point before then starts nothing.
+/// off at any point before then starts nothing. Only a program that really started is
+/// reported as started: a failed spawn counts as nothing.
 #[derive(Debug, Default)]
 pub struct LaunchGate(AtomicU8);
 
 const GATE_OPEN: u8 = 0;
-const GATE_STARTED: u8 = 1;
-const GATE_CALLED_OFF: u8 = 2;
+const GATE_TRYING: u8 = 1;
+const GATE_STARTED: u8 = 2;
+const GATE_CALLED_OFF: u8 = 3;
 
 impl LaunchGate {
     /// Passes the gate right before the program starts: false when the launch was called
     /// off first, and then the program must not start.
     pub fn start(&self) -> bool {
         self.0
-            .compare_exchange(GATE_OPEN, GATE_STARTED, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(GATE_OPEN, GATE_TRYING, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     }
 
-    /// Calls the launch off unless its program already started. Returns whether it had
-    /// started, so the caller can say that the app was opened.
-    pub fn call_off(&self) -> bool {
-        match self.0.compare_exchange(
-            GATE_OPEN,
+    /// The program started. From now on the launch cannot be called off.
+    pub fn started(&self) {
+        let _ = self.0.compare_exchange(
+            GATE_TRYING,
+            GATE_STARTED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    /// The step completed without a gated program launch, such as a window switch.
+    pub fn completed(&self) {
+        let _ =
+            self.0
+                .compare_exchange(GATE_OPEN, GATE_STARTED, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    /// The program could not start, so nothing ran.
+    pub fn failed(&self) {
+        let _ = self.0.compare_exchange(
+            GATE_TRYING,
             GATE_CALLED_OFF,
             Ordering::AcqRel,
             Ordering::Acquire,
-        ) {
-            Ok(_) => false,
-            Err(state) => state == GATE_STARTED,
+        );
+    }
+
+    /// Whether the program had started.
+    pub fn started_yet(&self) -> bool {
+        self.0.load(Ordering::Acquire) == GATE_STARTED
+    }
+
+    /// Calls the launch off unless its program already started. Returns whether it had
+    /// started, so the caller can say that the app was opened. A launch between
+    /// [`start`](Self::start) and its spawn is not yet reported as started; that window
+    /// is a few instructions wide.
+    pub fn call_off(&self) -> bool {
+        loop {
+            match self.0.load(Ordering::Acquire) {
+                GATE_STARTED => return true,
+                GATE_CALLED_OFF => return false,
+                GATE_OPEN => {
+                    if self
+                        .0
+                        .compare_exchange(
+                            GATE_OPEN,
+                            GATE_CALLED_OFF,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
         }
     }
 }
@@ -1202,6 +1250,9 @@ impl DesktopExecutor for FixtureDesktop {
                     .ok_or(DesktopError::AppNotFound)?;
                 if !gate_passes(self.gate.as_deref()) {
                     return Err(DesktopError::CalledOff);
+                }
+                if let Some(gate) = self.gate.as_deref() {
+                    gate.started();
                 }
                 self.next_handle += 4;
                 let process_id = self.next_handle as u32;

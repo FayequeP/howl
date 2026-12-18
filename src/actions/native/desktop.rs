@@ -561,13 +561,24 @@ fn open(
     if !gate_passes(gate) {
         return Err(DesktopError::CalledOff);
     }
-    let mut child = Command::new(&program)
+    let mut child = match Command::new(&program)
         .current_dir(program.parent().unwrap_or(Path::new(r"C:\")))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|error| DesktopError::LaunchFailed(error.to_string()))?;
+    {
+        Ok(child) => child,
+        Err(error) => {
+            if let Some(gate) = gate {
+                gate.failed();
+            }
+            return Err(DesktopError::LaunchFailed(error.to_string()));
+        }
+    };
+    if let Some(gate) = gate {
+        gate.started();
+    }
     let process_id = child.id();
     let name = program
         .file_name()

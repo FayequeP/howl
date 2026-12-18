@@ -11561,7 +11561,7 @@ mod tests {
 }
 
 #[cfg(windows)]
-pub(super) use tray::{Ask, Tasks, ask_on_ui, open_early, warm_up};
+pub(super) use tray::{Ask, Tasks, ask_on_ui, early_step, open_early, warm_up};
 
 /// The tray's live side: the window and desktop, the chosen model, the question box,
 /// and the task kept while the model waits for the user's answer.
@@ -11823,12 +11823,21 @@ mod tray {
         }
     }
 
-    /// Open `app` now, while the user is still talking, on its own thread so listening
-    /// goes on. Its final words decide whether the open stands; dropping it calls the
-    /// launch off until the program starts.
-    pub fn open_early(app: String) -> early::EarlyOpen {
-        let gate = Arc::new(LaunchGate::default());
-        early::EarlyOpen::start(NativeDesktop::gated(gate.clone()), gate, app, OPEN_TIMEOUT)
+    /// The early step for the app the words name, resolved as a normal open resolves
+    /// it, or `None` when the final words must decide.
+    pub fn early_step(name: &str, switch_only: bool) -> Option<early::Step> {
+        let desktop = NativeDesktop::new();
+        let opening = desktop.opening(name).ok();
+        early::early_step(name, switch_only, opening.as_ref(), &|program| {
+            desktop.protected(program)
+        })
+    }
+
+    /// Open the early step now, while the user is still talking, on its own thread so
+    /// listening goes on. Its final words decide whether it stands; `gate` calls it off
+    /// until the program starts.
+    pub fn open_early(step: early::Step, gate: Arc<LaunchGate>) -> early::EarlyOpen {
+        early::EarlyOpen::start(NativeDesktop::gated(gate.clone()), gate, step, OPEN_TIMEOUT)
     }
 
     impl Desk for LiveDesk {

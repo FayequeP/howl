@@ -1,12 +1,11 @@
 use howlpc::{
-    actions::desktop::LaunchGate,
     commands,
     core::contract::{Proceed, StepOutcome},
     llm::server::{IDLE_UNLOAD, SharedModel},
     overlay::contract::WolfState,
     planner::{
         Clock, SystemClock,
-        early::{self, Early, EarlyStart},
+        early::{self, Early, EarlyLaunches, EarlyStart},
     },
     skills::session::Journal,
     uia::contract::{Bounds, Snapshot, TreeQuality},
@@ -16,7 +15,7 @@ use std::{
     env,
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
     },
@@ -166,6 +165,19 @@ impl Finished {
             ..Self::from_step(target, result)
         }
     }
+
+    /// Names an app an early step opened when this result stopped before doing anything
+    /// else, so Stop never says nothing ran after an open.
+    fn noting_early_open(self, step: &early::Step) -> Self {
+        match early::stop_result(self.outcome, self.executed_any, Some(step)) {
+            Some(detail) => Self {
+                executed_any: true,
+                detail,
+                ..self
+            },
+            None => self,
+        }
+    }
 }
 
 enum WorkerMessage {
@@ -181,37 +193,7 @@ pub(super) struct Worker {
     stopping: Arc<AtomicBool>,
     release_button: Arc<AtomicBool>,
     stopped_through: Arc<AtomicU64>,
-    started_early: Arc<StartedEarly>,
-}
-
-/// The app an early start opened for the spoken request with this id, so Stop on the
-/// tray's thread can call the launch off and say truly whether the app had opened.
-#[derive(Default)]
-struct StartedEarly(Mutex<Option<(u64, String, Arc<LaunchGate>)>>);
-
-impl StartedEarly {
-    fn set(&self, id: u64, app: &str, gate: Arc<LaunchGate>) {
-        if let Ok(mut started) = self.0.lock() {
-            *started = Some((id, app.to_owned(), gate));
-        }
-    }
-
-    fn clear(&self, id: u64) {
-        if let Ok(mut started) = self.0.lock() {
-            started.take_if(|(started, _, _)| *started == id);
-        }
-    }
-
-    /// Calls off the early launch of request `id`, or an earlier one. Returns the app
-    /// when its program had already started.
-    fn call_off(&self, id: u64) -> Option<String> {
-        let (_, app, gate) = self
-            .0
-            .lock()
-            .ok()?
-            .take_if(|(started, _, _)| *started <= id)?;
-        gate.call_off().then_some(app)
-    }
+    early_launches: Arc<EarlyLaunches>,
 }
 
 impl Worker {
@@ -221,11 +203,11 @@ impl Worker {
         let stopping = Arc::new(AtomicBool::new(false));
         let release_button = Arc::new(AtomicBool::new(false));
         let stopped_through = controls.stopped_through.clone();
-        let started_early = Arc::new(StartedEarly::default());
+        let early_launches = Arc::new(EarlyLaunches::default());
         let stop = stopping.clone();
         let release = release_button.clone();
         let stopped = stopped_through.clone();
-        let early = started_early.clone();
+        let early = early_launches.clone();
         thread::Builder::new()
             .name("howl-tray-voice".into())
             .spawn(move || {
@@ -239,7 +221,7 @@ impl Worker {
             stopping,
             release_button,
             stopped_through,
-            started_early,
+            early_launches,
         })
     }
 
@@ -260,9 +242,14 @@ impl Worker {
     }
 
     /// Call off an app that the spoken request with this id, or an earlier one,
-    /// started opening early. Returns the app when it had already opened.
-    pub fn call_off_early(&self, id: u64) -> Option<String> {
-        self.started_early.call_off(id)
+    /// started opening early. Returns the step when it had already run.
+    pub fn call_off_early(&self, id: u64) -> Option<early::Step> {
+        self.early_launches.call_off(id)
+    }
+
+    /// Forget the early launch of request `id`, once its result is shown or moot.
+    pub fn clear_early(&self, id: u64) {
+        self.early_launches.clear(id);
     }
 
     pub fn unload(&self) {
@@ -427,7 +414,7 @@ fn work(
     stopping: &AtomicBool,
     release_button: &AtomicBool,
     stopped_through: &AtomicU64,
-    started_early: &StartedEarly,
+    early_launches: &EarlyLaunches,
     controls: &TaskControls,
     local: SharedModel,
 ) {
@@ -638,12 +625,16 @@ fn work(
                         let Some(early) = early.as_mut() else {
                             return;
                         };
-                        if let Some(app) = early.hear(words, clock.now())
-                            && !stopped()
-                        {
-                            let open = planner::open_early(app);
-                            started_early.set(id, open.app(), open.gate());
-                            opened = Some(open);
+                        let resolve =
+                            |name: &str, switch_only: bool| planner::early_step(name, switch_only);
+                        let Some(step) = early.hear(words, clock.now(), &resolve) else {
+                            return;
+                        };
+                        // Register before the thread starts: a Stop that lands first
+                        // finds the gate and calls it off.
+                        let (gate, may_start) = early_launches.register(id, &step, &stopped);
+                        if may_start {
+                            opened = Some(planner::open_early(step, gate));
                         }
                     },
                     || {
@@ -653,11 +644,14 @@ fn work(
                 voice.listened(Instant::now());
                 match heard {
                     _ if stopped() => {
-                        let had_opened = opened.as_ref().and_then(early::EarlyOpen::call_off);
+                        let had_opened = opened
+                            .as_ref()
+                            .filter(|open| open.call_off().is_some())
+                            .map(|open| open.step().clone());
                         Finished {
                             outcome: Some(StepOutcome::Stopped),
                             executed_any: had_opened.is_some(),
-                            ..Finished::without_action(target, early::stopped(had_opened))
+                            ..Finished::without_action(target, early::stopped(had_opened.as_ref()))
                         }
                     }
                     Ok(Some(heard)) => {
@@ -666,19 +660,28 @@ fn work(
                         // starting a second one, and call off anything else.
                         let kept = early
                             .is_some_and(|early| matches!(early.finish(&heard), Early::Kept(_)));
+                        let mut opened_step = None;
                         if kept && let Some(open) = opened.as_mut() {
+                            let step = open.step().clone();
                             open.wait();
+                            if open.started() {
+                                opened_step = Some(step);
+                            }
                         }
                         drop(opened);
                         let text = previewed(&heard, &mut presenter);
-                        instruct(
+                        let finished = instruct(
                             text,
                             true,
                             &mut presenter,
                             &mut journal,
                             &mut tasks,
                             &mut again,
-                        )
+                        );
+                        match opened_step {
+                            Some(step) => finished.noting_early_open(&step),
+                            None => finished,
+                        }
                     }
                     Ok(None) => Finished::without_action(
                         target,
@@ -695,9 +698,7 @@ fn work(
             preview: presenter.preview,
             ..finished
         };
-        let posted = post(UpdateKind::Finished(Box::new(finished)));
-        started_early.clear(id);
-        if !posted {
+        if !post(UpdateKind::Finished(Box::new(finished))) {
             break;
         }
     }

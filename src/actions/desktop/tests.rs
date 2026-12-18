@@ -937,9 +937,20 @@ fn a_called_off_launch_never_starts_and_a_started_one_cannot_be_called_off() {
     assert!(!gate.start(), "a called-off launch starts nothing");
 
     let gate = LaunchGate::default();
-    assert!(gate.start(), "the first pass starts it");
+    assert!(gate.start(), "the first pass may start it");
     assert!(!gate.start(), "it starts once");
+    gate.started();
+    assert!(gate.started_yet());
     assert!(gate.call_off(), "the program had started");
+}
+
+#[test]
+fn a_failed_spawn_counts_as_nothing_opened() {
+    let gate = LaunchGate::default();
+    assert!(gate.start(), "the program is allowed to try");
+    gate.failed();
+    assert!(!gate.started_yet());
+    assert!(!gate.call_off(), "a failed spawn counts as nothing opened");
 }
 
 #[test]

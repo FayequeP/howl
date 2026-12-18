@@ -316,7 +316,12 @@ fn measure(
     let wav = root.join(&case.wav).canonicalize()?;
     let dispatch = || {};
     let operator = Operator::new(clock, &dispatch);
-    let mut watch = Listening::new(&operator, early::SETTLE, early::Request::default());
+    let mut watch = Listening::resolving(
+        &operator,
+        early::SETTLE,
+        early::Request::default(),
+        super::fixture_pc(),
+    );
     let (heard_at, played, released) = capture(voice, &wav, &mut watch)?;
     let handled = handle(voice, watch, &case.target, &operator)?;
     let heard = Heard {

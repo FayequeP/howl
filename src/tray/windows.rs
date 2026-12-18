@@ -736,6 +736,9 @@ impl App {
         if self.voice.is_none() {
             self.voice = Worker::new(self.controls.clone(), self.local.clone()).ok();
         }
+        if let Some(voice) = &self.voice {
+            voice.clear_early(self.active_request);
+        }
         self.last_request += 1;
         self.active_request = self.last_request;
         self.controls
@@ -769,6 +772,7 @@ impl App {
     fn abandon_request(&mut self) {
         if let Some(voice) = &self.voice {
             voice.stop(self.active_request);
+            voice.clear_early(self.active_request);
         }
         self.active_request = 0;
         self.shortcut_pressed_at = None;
@@ -972,6 +976,9 @@ impl App {
                         finished.target = None;
                     }
                     self.finish(*finished);
+                    if let Some(voice) = &self.voice {
+                        voice.clear_early(update.id);
+                    }
                     if demo {
                         unsafe { self.render_wizard() };
                     }
@@ -1122,7 +1129,7 @@ impl App {
                 self.abandon_request();
                 self.voice_status.update(Event::Stopped);
                 self.ended_wolf = WolfState::Stopped;
-                let detail = howlpc::planner::early::stopped(opened.as_deref());
+                let detail = howlpc::planner::early::stopped(opened.as_ref());
                 unsafe { set_text(self.result, &detail) };
                 self.voice_hint_detail = Some(detail);
                 self.hint_target = None;
@@ -1132,6 +1139,8 @@ impl App {
             }
             Status::Working => {
                 if let Some(voice) = &self.voice {
+                    // A launch still pending when the key was released is called off too.
+                    voice.call_off_early(self.active_request);
                     voice.stop(self.active_request);
                 }
                 self.voice_hint_detail = Some("Stopping...".into());
