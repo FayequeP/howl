@@ -13,7 +13,8 @@ use std::{
         Arc,
         atomic::{AtomicU8, Ordering},
     },
-    time::Duration,
+    thread,
+    time::{Duration, Instant},
 };
 
 /// The longest wait or launch timeout an action may ask for.
@@ -66,15 +67,16 @@ impl LaunchGate {
         self.0.load(Ordering::Acquire) == GATE_STARTED
     }
 
-    /// Calls the launch off unless its program already started. Returns whether it had
-    /// started, so the caller can say that the app was opened. A launch between
-    /// [`start`](Self::start) and its spawn is not yet reported as started; that window
-    /// is a few instructions wide.
-    pub fn call_off(&self) -> bool {
+    /// Calls the launch off unless its program already started, and says what it
+    /// found. A launch between [`start`](Self::start) and its result cannot be called
+    /// off any more, but may still fail: that is [`CalledOff::InFlight`], never
+    /// [`CalledOff::NotStarted`].
+    pub fn call_off(&self) -> CalledOff {
         loop {
             match self.0.load(Ordering::Acquire) {
-                GATE_STARTED => return true,
-                GATE_CALLED_OFF => return false,
+                GATE_STARTED => return CalledOff::Started,
+                GATE_CALLED_OFF => return CalledOff::NotStarted,
+                GATE_TRYING => return CalledOff::InFlight,
                 GATE_OPEN => {
                     if self
                         .0
@@ -86,13 +88,42 @@ impl LaunchGate {
                         )
                         .is_ok()
                     {
-                        return false;
+                        return CalledOff::NotStarted;
                     }
                 }
-                _ => return false,
+                _ => unreachable!("every gate state is handled"),
             }
         }
     }
+
+    /// Waits up to `timeout` for an in-flight launch to settle: `Some(true)` when it
+    /// started, `Some(false)` when it failed, `None` when it is still in flight.
+    pub fn wait_settled(&self, timeout: Duration) -> Option<bool> {
+        let start = Instant::now();
+        loop {
+            match self.0.load(Ordering::Acquire) {
+                GATE_STARTED => return Some(true),
+                GATE_CALLED_OFF => return Some(false),
+                _ => {}
+            }
+            if start.elapsed() >= timeout {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// What calling a launch off found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalledOff {
+    /// Nothing had started, and the gate now refuses to start.
+    NotStarted,
+    /// The launch or switch was between its gate check and its result: it cannot be
+    /// called off any more, but it may still fail.
+    InFlight,
+    /// The program had started, so it could not be called off.
+    Started,
 }
 
 /// Whether a launch behind `gate`, if any, may start its program now.

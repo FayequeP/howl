@@ -933,7 +933,11 @@ fn a_chord_whose_key_down_windows_did_not_take_sent_nothing() {
 #[test]
 fn a_called_off_launch_never_starts_and_a_started_one_cannot_be_called_off() {
     let gate = LaunchGate::default();
-    assert!(!gate.call_off(), "nothing had started");
+    assert_eq!(
+        gate.call_off(),
+        CalledOff::NotStarted,
+        "nothing had started"
+    );
     assert!(!gate.start(), "a called-off launch starts nothing");
 
     let gate = LaunchGate::default();
@@ -941,7 +945,11 @@ fn a_called_off_launch_never_starts_and_a_started_one_cannot_be_called_off() {
     assert!(!gate.start(), "it starts once");
     gate.started();
     assert!(gate.started_yet());
-    assert!(gate.call_off(), "the program had started");
+    assert_eq!(
+        gate.call_off(),
+        CalledOff::Started,
+        "the program had started"
+    );
 }
 
 #[test]
@@ -950,7 +958,11 @@ fn a_failed_spawn_counts_as_nothing_opened() {
     assert!(gate.start(), "the program is allowed to try");
     gate.failed();
     assert!(!gate.started_yet());
-    assert!(!gate.call_off(), "a failed spawn counts as nothing opened");
+    assert_eq!(
+        gate.call_off(),
+        CalledOff::NotStarted,
+        "a failed spawn counts as nothing opened"
+    );
 }
 
 #[test]
@@ -959,7 +971,7 @@ fn a_fixture_launch_behind_a_called_off_gate_opens_nothing() {
     let mut desktop =
         FixtureDesktop::new([("notepad.exe".to_owned(), "Untitled - Notepad".to_owned())]);
     desktop.gate = Some(gate.clone());
-    assert!(!gate.call_off());
+    assert_eq!(gate.call_off(), CalledOff::NotStarted);
     let opened = desktop.execute(&DesktopAction::Open {
         app: AppSpec::Name("notepad".into()),
         timeout: Duration::from_secs(5),

@@ -17,7 +17,8 @@ use std::{
 use crate::{
     actions::{
         desktop::{
-            DesktopAction, DesktopExecutor, DesktopReport, LaunchGate, WindowInfo, WindowSelector,
+            CalledOff, DesktopAction, DesktopExecutor, DesktopReport, LaunchGate, WindowInfo,
+            WindowSelector,
         },
         open::{self, Opening, Target},
     },
@@ -33,6 +34,10 @@ use super::safety::launch_impact;
 /// time guards against a word still being heard, and the normal open's own
 /// rules, not the settle time, decide what may start.
 pub const SETTLE: Duration = Duration::from_millis(150);
+
+/// How long Stop waits for a launch or switch that is already in flight to settle
+/// before saying it may still happen.
+pub const IN_FLIGHT: Duration = Duration::from_secs(2);
 
 const OPEN_VERBS: &[&[&str]] = &[&["open"], &["launch"], &["start"], &["switch", "to"]];
 /// Verbs that only switch to a running window, never launch a closed app.
@@ -330,7 +335,7 @@ impl EarlyOpen {
 
     /// Calls the launch off. Returns the app when its program had already started.
     pub fn call_off(&self) -> Option<&str> {
-        self.gate.call_off().then(|| self.step.name())
+        matches!(self.gate.call_off(), CalledOff::Started).then(|| self.step.name())
     }
 
     /// Whether the program had already started, without calling anything off.
@@ -352,7 +357,7 @@ pub fn settle(kept: bool, open: &mut EarlyOpen) -> Option<Step> {
     if kept {
         open.wait();
     }
-    open.call_off().map(|_| step)
+    matches!(open.gate.call_off(), CalledOff::Started).then_some(step)
 }
 
 impl Drop for EarlyOpen {
@@ -387,15 +392,30 @@ impl EarlyLaunches {
         (gate, may_start)
     }
 
-    /// Calls off the early launch of request `id`, or an earlier one. Returns the step
-    /// when its program had already started.
-    pub fn call_off(&self, id: u64) -> Option<Step> {
-        let (_, step, gate) = self
-            .0
-            .lock()
-            .ok()?
-            .take_if(|(started, _, _)| *started <= id)?;
-        gate.call_off().then_some(step)
+    /// Calls off the early launch of request `id`, or an earlier one, and says what
+    /// it found. A launch already in flight is waited for, up to [`IN_FLIGHT`], so
+    /// Stop reports what really happened; one that does not settle stays registered
+    /// for a later Stop.
+    pub fn call_off(&self, id: u64) -> Found {
+        let Ok(mut registered) = self.0.lock() else {
+            return Found::Nothing;
+        };
+        let Some((started, step, gate)) = registered.take_if(|(started, _, _)| *started <= id)
+        else {
+            return Found::Nothing;
+        };
+        match gate.call_off() {
+            CalledOff::Started => Found::Started(step),
+            CalledOff::NotStarted => Found::Nothing,
+            CalledOff::InFlight => match gate.wait_settled(IN_FLIGHT) {
+                Some(true) => Found::Started(step),
+                Some(false) => Found::Nothing,
+                None => {
+                    *registered = Some((started, step.clone(), gate));
+                    Found::InFlight(step)
+                }
+            },
+        }
     }
 
     /// Forgets the launch of request `id`, once the tray has shown its result.
@@ -403,6 +423,36 @@ impl EarlyLaunches {
         if let Ok(mut started) = self.0.lock() {
             started.take_if(|(started, _, _)| *started == id);
         }
+    }
+}
+
+/// What Stop found an early step had done.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Found {
+    /// It had started: the app opened or the window switched.
+    Started(Step),
+    /// It was between its gate check and its result and did not settle in time, so
+    /// it may still happen.
+    InFlight(Step),
+    /// Nothing ran.
+    Nothing,
+}
+
+/// What Stop says for what an early step had done, so the result never claims that
+/// nothing ran when an app opened, and never hides one that may still.
+pub fn stop_detail(found: &Found) -> String {
+    match found {
+        Found::Started(step) => stopped(Some(step)),
+        Found::InFlight(step) => may_still(step),
+        Found::Nothing => stopped(None),
+    }
+}
+
+/// The Stop result for a step that could not be called off and has not settled.
+fn may_still(step: &Step) -> String {
+    match step {
+        Step::Launch { name, .. } => format!("Stopped. {name} may still open."),
+        Step::Switch { name, .. } => format!("Stopped. {name} may still come to the front."),
     }
 }
 
@@ -442,7 +492,7 @@ mod tests {
     use crate::actions::{
         desktop::{
             AppSpec, DesktopError, DesktopExecutor, DesktopReport, FixtureDesktop, LaunchGate,
-            ShellWindow, WindowInfo, WindowRef,
+            ShellWindow, WindowInfo, WindowRef, gate_passes,
         },
         open::{self, InstalledApp, KnownFolder, Places},
     };
@@ -878,6 +928,153 @@ mod tests {
         }
     }
 
+    /// A desktop that passes the gate and then waits for `permit`, so a test can
+    /// stop while the launch or switch is in flight, as the native executor is
+    /// inside `ShellExecuteExW` or the switch's activation poll. It reports on
+    /// `passed` once the gate is in that state and settles the gate when released.
+    struct InFlight {
+        gate: Arc<LaunchGate>,
+        passed: mpsc::Sender<()>,
+        permit: mpsc::Receiver<()>,
+        desktop: FixtureDesktop,
+    }
+
+    impl DesktopExecutor for InFlight {
+        fn is_simulated(&self) -> bool {
+            true
+        }
+
+        fn execute(&mut self, action: &DesktopAction) -> Result<DesktopReport, DesktopError> {
+            if !gate_passes(Some(&self.gate)) {
+                return Err(DesktopError::CalledOff);
+            }
+            let _ = self.passed.send(());
+            let _ = self.permit.recv();
+            let result = self.desktop.execute(action);
+            match &result {
+                Ok(_) => self.gate.started(),
+                Err(_) => self.gate.failed(),
+            }
+            result
+        }
+    }
+
+    #[test]
+    fn stop_during_an_in_flight_shell_launch_reports_it() {
+        let launches = EarlyLaunches::default();
+        let step = shell_step("notepad");
+        let (gate, may_start) = launches.register(7, &step, &|| false);
+        assert!(may_start);
+        let (passed, in_flight) = mpsc::channel();
+        let (permit, held) = mpsc::channel();
+        let open = EarlyOpen::start(
+            InFlight {
+                gate: gate.clone(),
+                passed,
+                permit: held,
+                desktop: FixtureDesktop::new([(
+                    "notepad.exe".to_owned(),
+                    "Untitled - Notepad".to_owned(),
+                )]),
+            },
+            gate,
+            step.clone(),
+            MS(500),
+        );
+        in_flight
+            .recv_timeout(MS(1_000))
+            .expect("the shell launch is in flight");
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(MS(50));
+            permit.send(()).unwrap();
+        });
+        // Stop arrives while ShellExecuteExW is still running.
+        let found = launches.call_off(7);
+        assert_eq!(found, Found::Started(step));
+        release.join().unwrap();
+        drop(open);
+    }
+
+    #[test]
+    fn stop_during_an_in_flight_switch_reports_it() {
+        let running = window(4_100, "Untitled - Notepad", "notepad.exe");
+        let launches = EarlyLaunches::default();
+        let step = Step::Switch {
+            name: "notepad".into(),
+            window: running.clone(),
+        };
+        let (gate, may_start) = launches.register(8, &step, &|| false);
+        assert!(may_start);
+        let mut fixture = FixtureDesktop::new([]);
+        fixture.windows = vec![running];
+        let (passed, in_flight) = mpsc::channel();
+        let (permit, held) = mpsc::channel();
+        let open = EarlyOpen::start(
+            InFlight {
+                gate: gate.clone(),
+                passed,
+                permit: held,
+                desktop: fixture,
+            },
+            gate,
+            step.clone(),
+            MS(500),
+        );
+        in_flight
+            .recv_timeout(MS(1_000))
+            .expect("the switch is in flight");
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(MS(50));
+            permit.send(()).unwrap();
+        });
+        // Stop arrives while the switch is still settling its foreground.
+        let found = launches.call_off(8);
+        assert_eq!(found, Found::Started(step));
+        release.join().unwrap();
+        drop(open);
+    }
+
+    #[test]
+    fn stop_when_an_in_flight_launch_does_not_settle_says_it_may_still_open() {
+        let launches = EarlyLaunches::default();
+        let step = shell_step("notepad");
+        let (gate, may_start) = launches.register(7, &step, &|| false);
+        assert!(may_start);
+        let (passed, in_flight) = mpsc::channel();
+        let (permit, held) = mpsc::channel();
+        let open = EarlyOpen::start(
+            InFlight {
+                gate: gate.clone(),
+                passed,
+                permit: held,
+                desktop: FixtureDesktop::new([(
+                    "notepad.exe".to_owned(),
+                    "Untitled - Notepad".to_owned(),
+                )]),
+            },
+            gate.clone(),
+            step.clone(),
+            MS(500),
+        );
+        in_flight
+            .recv_timeout(MS(1_000))
+            .expect("the shell launch is in flight");
+        // Nothing settles within the wait, so Stop must not say nothing ran.
+        let found = launches.call_off(7);
+        assert_eq!(found, Found::InFlight(step.clone()));
+        assert_eq!(stop_detail(&found), "Stopped. notepad may still open.");
+        // The launch is kept until it settles, so a later Stop can report it.
+        permit.send(()).unwrap();
+        for _ in 0..200 {
+            if gate.started_yet() {
+                break;
+            }
+            std::thread::sleep(MS(5));
+        }
+        assert_eq!(launches.call_off(7), Found::Started(step));
+        drop(open);
+    }
+
     fn launch_step(name: &str) -> Step {
         Step::Launch {
             name: name.into(),
@@ -940,7 +1137,11 @@ mod tests {
         assert!(may_start);
         // Stop comes after the key release, in the Working state.
         stopped.store(true, Ordering::Relaxed);
-        assert_eq!(launches.call_off(7), None, "the launch had not started");
+        assert_eq!(
+            launches.call_off(7),
+            Found::Nothing,
+            "the launch had not started"
+        );
         assert!(!gate.start(), "a called-off launch never starts");
     }
 
@@ -998,8 +1199,9 @@ mod tests {
         );
         ran.recv_timeout(MS(1_000)).expect("the shell launch ran");
         // Listening Stop never joins the worker; the shared gate must already know.
-        let stopped_step = launches.call_off(7).expect("the shell open is reported");
-        let said = stopped(Some(&stopped_step));
+        let found = launches.call_off(7);
+        assert_eq!(found, Found::Started(shell_step("notepad")));
+        let said = stop_detail(&found);
         assert_eq!(said, "Stopped. Opened notepad.");
         assert!(!said.contains("Nothing was run"));
         drop(open);
@@ -1029,12 +1231,13 @@ mod tests {
             MS(500),
         );
         ran.recv_timeout(MS(1_000)).expect("the switch ran");
-        let stopped_step = launches
-            .call_off(8)
-            .expect("a completed switch is reported");
         assert_eq!(
-            stopped(Some(&stopped_step)),
-            "Stopped. Switched to notepad."
+            launches.call_off(8),
+            Found::Started(Step::Switch {
+                name: "notepad".into(),
+                window: window(4_100, "Untitled - Notepad", "notepad.exe"),
+            }),
+            "a completed switch is reported"
         );
         drop(open);
     }
@@ -1061,7 +1264,7 @@ mod tests {
             step,
             MS(500),
         );
-        assert_eq!(launches.call_off(9), None, "nothing had started");
+        assert_eq!(launches.call_off(9), Found::Nothing, "nothing had started");
         release.send(()).unwrap();
         assert_eq!(
             open.wait(),
@@ -1107,10 +1310,10 @@ mod tests {
         gate.started();
         // The worker finishes the request and posts its result without clearing the
         // record, but the tray has not handled it yet; Stop still finds what ran.
-        assert_eq!(launches.call_off(7), Some(launch_step("notepad")));
+        assert_eq!(launches.call_off(7), Found::Started(launch_step("notepad")));
         // Once the tray has shown the result, the record is gone.
         launches.clear(7);
-        assert_eq!(launches.call_off(7), None);
+        assert_eq!(launches.call_off(7), Found::Nothing);
     }
 
     #[test]
@@ -1131,7 +1334,11 @@ mod tests {
         let gate = LaunchGate::default();
         assert!(gate.start(), "the program is allowed to try");
         gate.failed();
-        assert!(!gate.call_off(), "a failed spawn counts as nothing opened");
+        assert_eq!(
+            gate.call_off(),
+            CalledOff::NotStarted,
+            "a failed spawn counts as nothing opened"
+        );
         assert_eq!(stopped(None), "Stopped. Nothing was run.");
     }
 

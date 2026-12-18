@@ -242,8 +242,9 @@ impl Worker {
     }
 
     /// Call off an app that the spoken request with this id, or an earlier one,
-    /// started opening early. Returns the step when it had already run.
-    pub fn call_off_early(&self, id: u64) -> Option<early::Step> {
+    /// started opening early, and say what it had done. A launch already in flight
+    /// is waited for, so the answer is true rather than "nothing ran".
+    pub fn call_off_early(&self, id: u64) -> early::Found {
         self.early_launches.call_off(id)
     }
 
