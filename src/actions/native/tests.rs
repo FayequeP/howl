@@ -34,6 +34,16 @@ unsafe extern "system" fn target_proc(
     if message == WM_COMMAND && (wparam.0 >> 16) as u32 == BN_CLICKED {
         let _ = unsafe { SetWindowTextW(window, w!("clicked")) };
     }
+    if message == WM_APP + 2 {
+        let window = HWND(lparam.0 as _);
+        let parent = unsafe { GetParent(window) }.unwrap_or(window);
+        let _ = unsafe { SetActiveWindow(parent) };
+        let _ = unsafe { SetFocus(Some(window)) };
+        return LRESULT(0);
+    }
+    if message == WM_APP + 3 {
+        return LRESULT(unsafe { GetFocus() }.0 as isize);
+    }
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }
 
@@ -52,6 +62,7 @@ struct Desktop {
     button: HWND,
     check: HWND,
     status: HWND,
+    multi: HWND,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -131,8 +142,30 @@ impl Desktop {
             }
             .expect("create the test check box");
             let status = child(w!("STATIC"), w!("Status"), 110);
+            let multi = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("EDIT"),
+                    w!(""),
+                    WS_CHILD
+                        | WS_VISIBLE
+                        | WS_BORDER
+                        | WS_TABSTOP
+                        | WINDOW_STYLE(ES_MULTILINE as u32),
+                    20,
+                    140,
+                    240,
+                    40,
+                    Some(target),
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("create the multiline editor");
             tx.send(
-                [previous, target, editor, button, check, status].map(|window| window.0 as usize),
+                [previous, target, editor, button, check, status, multi]
+                    .map(|window| window.0 as usize),
             )
             .unwrap();
             let mut msg = MSG::default();
@@ -161,7 +194,7 @@ impl Desktop {
                 let _ = DestroyWindow(previous);
             }
         });
-        let [previous, target, editor, button, check, status] = rx
+        let [previous, target, editor, button, check, status, multi] = rx
             .recv_timeout(Duration::from_secs(5))
             .expect("start desktop fixtures");
         Self {
@@ -171,6 +204,7 @@ impl Desktop {
             button: HWND(button as _),
             check: HWND(check as _),
             status: HWND(status as _),
+            multi: HWND(multi as _),
             thread: Some(thread),
         }
     }
@@ -224,6 +258,68 @@ fn check_state(window: HWND) -> isize {
     unsafe { SendMessageW(window, BM_GETCHECK, None, None) }.0
 }
 
+/// The focus window of the fixture thread, read on that thread: where the user's next
+/// keystroke goes.
+fn focus_of(window: HWND) -> HWND {
+    let focus = unsafe { SendMessageW(window, WM_APP + 3, None, None) };
+    HWND(focus.0 as *mut _)
+}
+
+/// Puts the fixture thread's focus in `window`, as the user's focus is while they type
+/// there, and waits until it is there.
+fn focus_fixture(desktop: &Desktop, window: HWND) {
+    unsafe {
+        PostMessageW(
+            Some(desktop.target),
+            WM_APP + 2,
+            WPARAM(0),
+            LPARAM(window.0 as isize),
+        )
+    }
+    .expect("ask the fixture thread for the focus");
+    wait_until("the fixture window has the focus", || {
+        focus_of(desktop.target) == window
+    });
+}
+
+/// A child window of a class that is neither Button nor Edit, whose window procedure
+/// stores text like a text control's does.
+fn custom_child(parent: HWND) -> HWND {
+    unsafe extern "system" fn proc(
+        window: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe { DefWindowProcW(window, message, wparam, lparam) }
+    }
+    let instance = HINSTANCE(unsafe { GetModuleHandleW(None) }.expect("module").0);
+    let class = WNDCLASSW {
+        lpfnWndProc: Some(proc),
+        hInstance: instance,
+        lpszClassName: w!("HowlProbeCustomControl"),
+        ..Default::default()
+    };
+    let _ = unsafe { RegisterClassW(&class) };
+    unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("HowlProbeCustomControl"),
+            w!(""),
+            WS_CHILD | WS_VISIBLE,
+            20,
+            140,
+            240,
+            25,
+            Some(parent),
+            None,
+            None,
+            None,
+        )
+    }
+    .expect("create a custom control")
+}
+
 #[test]
 fn window_messages_act_on_classic_controls_in_the_target_window() {
     let desktop = Desktop::open();
@@ -248,6 +344,127 @@ fn window_messages_act_on_classic_controls_in_the_target_window() {
         .unwrap()
     );
     assert_eq!(control_text(desktop.editor), "Set by message");
+}
+
+#[test]
+fn a_custom_class_reported_as_edit_gets_no_window_message() {
+    let desktop = Desktop::open();
+    // UI Automation's default provider can report a custom window as an Edit; the
+    // native class is what a window message reaches, and this one is not Edit.
+    let custom = custom_child(desktop.target);
+    assert_eq!(
+        send_control_message(custom, &WindowMessage::SetText("probe".into())),
+        Ok(false)
+    );
+    assert_eq!(control_text(custom), "");
+    unsafe { DestroyWindow(custom) }.expect("destroy the custom control");
+}
+
+#[test]
+fn a_static_reported_as_button_gets_no_window_message() {
+    let desktop = Desktop::open();
+    // UI Automation's default provider reports some static text as a Button; the
+    // STATIC class has no click.
+    assert_eq!(
+        send_control_message(desktop.status, &WindowMessage::Click),
+        Ok(false)
+    );
+    assert_eq!(window_title(desktop.target), "Howl input target");
+}
+
+#[test]
+fn a_classic_edit_reported_as_document_gets_set_text() {
+    let desktop = Desktop::open();
+    // UI Automation reports a multiline edit as Document, not Edit. The native class
+    // is Edit, and that is what the decision must use.
+    let control = classic_control(&class_name(desktop.multi), control_style(desktop.multi));
+    assert_eq!(control, Some(MessagedControl::Edit));
+    let message = control
+        .and_then(|control| window_message(control, &Operation::SetValue("By class".into())));
+    assert_eq!(message, Some(WindowMessage::SetText("By class".into())));
+    assert_eq!(
+        send_control_message(desktop.multi, &WindowMessage::SetText("By class".into())),
+        Ok(true)
+    );
+    assert_eq!(control_text(desktop.multi), "By class");
+}
+
+#[test]
+fn read_only_edits_get_no_window_message() {
+    let parent = unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST,
+            w!("#32770"),
+            w!("Howl read-only test"),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            0,
+            0,
+            240,
+            120,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+    .expect("create a native test window");
+    let read_only = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("EDIT"),
+            w!("Original"),
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_READONLY as u32),
+            10,
+            10,
+            200,
+            25,
+            Some(parent),
+            None,
+            None,
+            None,
+        )
+    }
+    .expect("create the read-only editor");
+    assert_eq!(
+        send_control_message(read_only, &WindowMessage::SetText("Replacement".into())),
+        Ok(false),
+        "a read-only edit is never written by window message"
+    );
+    assert_eq!(control_text(read_only), "Original");
+    unsafe { DestroyWindow(parent) }.expect("destroy the test window");
+}
+
+#[test]
+#[ignore = "checks the desktop's keyboard focus; run by windows-tasks"]
+fn a_window_message_click_keeps_the_users_focus() {
+    let desktop = Desktop::open();
+    focus_fixture(&desktop, desktop.editor);
+    assert!(send_control_message(desktop.button, &WindowMessage::Click).unwrap());
+    wait_until("the button click reaches its parent", || {
+        window_title(desktop.target) == "clicked"
+    });
+    assert_eq!(
+        focus_of(desktop.target),
+        desktop.editor,
+        "a click by window message keeps the user's focus"
+    );
+}
+
+#[test]
+#[ignore = "checks the desktop's keyboard focus; run by windows-tasks"]
+fn a_window_message_check_box_toggle_keeps_the_users_focus() {
+    let desktop = Desktop::open();
+    focus_fixture(&desktop, desktop.editor);
+    assert_eq!(check_state(desktop.check), BST_UNCHECKED.0 as isize);
+    assert!(send_control_message(desktop.check, &WindowMessage::Click).unwrap());
+    wait_until("the check box toggles", || {
+        check_state(desktop.check) == BST_CHECKED.0 as isize
+    });
+    assert_eq!(
+        focus_of(desktop.target),
+        desktop.editor,
+        "a check box toggled by window message keeps the user's focus"
+    );
 }
 
 #[test]
@@ -286,6 +503,43 @@ fn a_message_goes_only_to_a_control_of_the_target_window() {
     );
 }
 
+/// The foreign child window of
+/// [`a_window_message_to_another_process_is_refused`], created in a process of its
+/// own; never run on its own.
+#[test]
+#[ignore = "helper window of a_window_message_to_another_process_is_refused"]
+fn foreign_child_window_helper() {
+    let Ok(parent) = std::env::var("HOWL_FOREIGN_PARENT") else {
+        return;
+    };
+    let parent = HWND(usize::from_str_radix(&parent, 16).expect("a window handle") as *mut _);
+    let child = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("STATIC"),
+            w!("Howl foreign child"),
+            WS_CHILD | WS_VISIBLE,
+            10,
+            10,
+            120,
+            20,
+            Some(parent),
+            None,
+            None,
+            None,
+        )
+    }
+    .expect("create a foreign child window");
+    // Stay alive while the parent test uses the window.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline
+        && unsafe { IsWindow(Some(parent)) }.as_bool()
+        && unsafe { IsWindow(Some(child)) }.as_bool()
+    {
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 #[test]
 fn a_window_message_to_another_process_is_refused() {
     struct Foreign(Child);
@@ -297,42 +551,56 @@ fn a_window_message_to_another_process_is_refused() {
         }
     }
 
+    let desktop = Desktop::open();
+    let mut owner = 0;
+    unsafe { GetWindowThreadProcessId(desktop.target, Some(&mut owner)) };
     let _foreign = Foreign(
-        Command::new("powershell.exe")
+        Command::new(std::env::current_exe().expect("the test executable"))
             .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-STA",
-                "-Command",
-                "Add-Type -AssemblyName System.Windows.Forms; \
-                 $f = New-Object Windows.Forms.Form; \
-                 $f.Text = 'Howl foreign process fixture'; \
-                 [Windows.Forms.Application]::Run($f)",
+                "--ignored",
+                "foreign_child_window_helper",
+                "--test-threads=1",
             ])
+            .env(
+                "HOWL_FOREIGN_PARENT",
+                format!("{:x}", desktop.target.0 as usize),
+            )
             .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
             .expect("launch a window in another process"),
     );
-    let title = HSTRING::from("Howl foreign process fixture");
+    let class = HSTRING::from("STATIC");
+    let title = HSTRING::from("Howl foreign child");
     let deadline = Instant::now() + Duration::from_secs(15);
     let foreign = loop {
-        match unsafe { FindWindowW(None, &title) } {
+        match unsafe { FindWindowExW(Some(desktop.target), None, &class, &title) } {
             Ok(window) => break window,
             Err(_) => {
-                assert!(Instant::now() < deadline, "the foreign window opens");
+                assert!(Instant::now() < deadline, "the foreign child window opens");
                 thread::sleep(Duration::from_millis(100));
             }
         }
     };
     let mut foreign_process = 0;
     unsafe { GetWindowThreadProcessId(foreign, Some(&mut foreign_process)) };
-
-    let desktop = Desktop::open();
-    let mut owner = 0;
-    unsafe { GetWindowThreadProcessId(desktop.target, Some(&mut owner)) };
+    assert_ne!(foreign_process, owner, "the fixture is in another process");
+    assert!(
+        unsafe { IsChild(desktop.target, foreign) }.as_bool(),
+        "the fixture is a child of the target"
+    );
     assert!(
         !is_target_control(desktop.target, Some(owner), Some(foreign_process), foreign),
-        "a window of another process is never the target"
+        "a child of the target in another process is never the target"
+    );
+    assert!(
+        is_target_control(
+            desktop.target,
+            Some(foreign_process),
+            Some(foreign_process),
+            foreign
+        ),
+        "only the process check refuses it"
     );
 }
 
@@ -461,6 +729,36 @@ fn an_unknown_class_gets_no_window_message() {
         "a control that is not a button, check box or edit gets no message"
     );
     assert_eq!(window_title(desktop.target), "Howl input target");
+}
+
+#[test]
+#[ignore = "opens a UI Automation session; run with --ignored on an unlocked desktop"]
+fn a_check_box_with_a_toggle_pattern_gets_no_window_message() {
+    let _session = one_session();
+    let desktop = Desktop::open();
+    let (mut reader, _events, executor) = NativeUi::for_window(desktop.target).unwrap();
+    let check = reader
+        .snapshot()
+        .elements
+        .into_iter()
+        .find(|element| element.role == Role::Checkbox)
+        .expect("the fixture's check box is in the tree")
+        .reference;
+    // A check box exposes Toggle, not Invoke; the message must not stand in for it.
+    let action = Action {
+        target: check,
+        operation: Operation::Invoke,
+    };
+    assert_eq!(check_state(desktop.check), BST_UNCHECKED.0 as isize);
+    assert_eq!(
+        executor.execute_with(&action, Route::BackgroundOnly, |_, _| Ok(false)),
+        Err(ActionError::Unavailable)
+    );
+    assert_eq!(
+        check_state(desktop.check),
+        BST_UNCHECKED.0 as isize,
+        "the check box was not clicked around its Toggle pattern"
+    );
 }
 
 #[test]

@@ -13,16 +13,22 @@ Two executors carry out actions:
   `input::DriveControl` (the tray's Stop and pause) has not halted the command;
   held keys are let go, and an early end the user did not ask for pauses the
   command.
-- A window message stands in for a missing pattern on a classic control:
-  `BM_CLICK` for invoke or toggle on a button or check box, `WM_SETTEXT` for a
-  value on an edit. It goes only to a child window of the target window, owned by
-  the target's process, and the element must be of that process too. The pointer
-  never moves and focus is never taken, and no key is ever sent this way, so a
-  shortcut with modifiers cannot be posted. `BM_CLICK` is posted; `WM_SETTEXT` is
-  sent, since the system copies a string across processes only for the
-  `SendMessage` family, with a 1 s timeout whose expiry is reported as
-  interrupted because the control may still act. The usual event check then
-  decides whether the effect was seen.
+- A window message stands in for a missing pattern on a classic control, and only
+  when the control has none of the Invoke, Toggle or Value patterns: a click for
+  invoke or toggle on a `Button`, `WM_SETTEXT` for a value on an `Edit`. The
+  native window class and style decide, never the reported UI Automation control
+  type, which a provider may get wrong: a push or check button style gets a
+  click, a check box is set to its toggled state and then reported, and any other
+  class - `Static`, a rich edit, a custom class - gets nothing. It goes only to a
+  child window of the target window, owned by the target's process, and the
+  element must be of that process too. The pointer never moves and focus is never
+  taken: a click is the `WM_COMMAND` with `BN_CLICKED` the control would send its
+  parent, never `BM_CLICK`, which delivers a mouse press and moves the keyboard
+  focus. A password or read-only edit is never written. No key is ever sent this
+  way, so a shortcut with modifiers cannot be posted. `WM_SETTEXT` is sent, since
+  the system copies a string across processes only for the `SendMessage` family,
+  with a 1 s timeout whose expiry is reported as interrupted because the control
+  may still act. The usual event check then decides whether the effect was seen.
 - [`GestureExecutor`](gesture.rs) clicks (left, right, double), drags from one
   control to another, and opens menus to choose an item. Run gestures through
   `gesture::run`, never the executor directly: see [Gestures and menus](#gestures-and-menus).

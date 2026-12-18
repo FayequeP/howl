@@ -4,7 +4,8 @@
 
 use super::contract::Operation;
 
-/// A classic control a window message can stand in for.
+/// A classic control a window message can stand in for, read from its native window
+/// class and style.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) enum MessagedControl {
@@ -17,11 +18,37 @@ pub(crate) enum MessagedControl {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) enum WindowMessage {
-    /// `BM_CLICK`: the control clicks itself and notifies its parent, as a pointer
-    /// click would.
+    /// The notification a real click sends the parent, `WM_COMMAND` with
+    /// `BN_CLICKED`, after a check box is set to its toggled state.
     Click,
     /// `WM_SETTEXT` with the text to show.
     SetText(String),
+}
+
+/// `BS_TYPEMASK`: the low nibble of a button's style is the kind of button it is.
+const BS_TYPE_MASK: u32 = 0x0000_000f;
+const BS_PUSHBUTTON: u32 = 0x0000_0000;
+const BS_DEFPUSHBUTTON: u32 = 0x0000_0001;
+const BS_CHECKBOX: u32 = 0x0000_0002;
+const BS_AUTOCHECKBOX: u32 = 0x0000_0003;
+
+/// The classic control a window of `class` and `style` is, when a window message can
+/// stand in for its missing pattern. The native window class decides, never the UI
+/// Automation control type: a provider may report any type for any window, and a
+/// message reaches the window, not the accessible element.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn classic_control(class: &str, style: u32) -> Option<MessagedControl> {
+    if class.eq_ignore_ascii_case("Edit") {
+        return Some(MessagedControl::Edit);
+    }
+    if !class.eq_ignore_ascii_case("Button") {
+        return None;
+    }
+    match style & BS_TYPE_MASK {
+        BS_PUSHBUTTON | BS_DEFPUSHBUTTON => Some(MessagedControl::Button),
+        BS_CHECKBOX | BS_AUTOCHECKBOX => Some(MessagedControl::CheckBox),
+        _ => None,
+    }
 }
 
 /// The window message for `control` when UI Automation has no pattern for `operation`,
@@ -48,6 +75,28 @@ pub(crate) fn window_message(
 mod tests {
     use super::*;
     use crate::actions::contract::ExplorerCommand;
+
+    #[test]
+    fn classic_controls_come_from_the_window_class() {
+        use MessagedControl::{Button, CheckBox, Edit};
+        assert_eq!(classic_control("Button", BS_PUSHBUTTON), Some(Button));
+        assert_eq!(classic_control("Button", BS_DEFPUSHBUTTON), Some(Button));
+        assert_eq!(classic_control("Button", BS_CHECKBOX), Some(CheckBox));
+        assert_eq!(classic_control("Button", BS_AUTOCHECKBOX), Some(CheckBox));
+        assert_eq!(classic_control("button", BS_AUTOCHECKBOX), Some(CheckBox));
+        assert_eq!(classic_control("Edit", 0), Some(Edit));
+        assert_eq!(classic_control("edit", 0x0004), Some(Edit), "ES_MULTILINE");
+        for (class, style) in [
+            ("Static", 0),
+            ("RichEdit50W", 0),
+            ("HowlProbeCustomControl", 0),
+            ("Button", 0x0004),
+            ("Button", 0x0007),
+            ("Button", 0x000b),
+        ] {
+            assert_eq!(classic_control(class, style), None, "{class} {style:#x}");
+        }
+    }
 
     #[test]
     fn buttons_and_check_boxes_click_and_edits_get_text() {
