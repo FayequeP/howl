@@ -2801,6 +2801,14 @@ fn pending_for(
 mod tests {
     use super::*;
 
+    /// The tray is one window class per process, so the tests that start it run one
+    /// at a time.
+    static TRAY_TEST: Mutex<()> = Mutex::new(());
+
+    fn tray_test() -> std::sync::MutexGuard<'static, ()> {
+        TRAY_TEST.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     #[test]
     fn a_tap_that_becomes_the_typed_box_keeps_the_planners_question_for_the_typed_answer() {
         let notepad = TargetWindow {
@@ -2946,6 +2954,7 @@ mod tests {
     #[test]
     #[ignore = "requires an interactive Windows desktop"]
     fn leaving_the_try_it_step_by_esc_or_a_setup_step_ends_the_demo() {
+        let _tray = tray_test();
         let mut app = unsafe {
             App::new(LaunchOptions {
                 open_setup: true,
@@ -3126,6 +3135,7 @@ mod tests {
     #[test]
     #[ignore = "requires an interactive Windows desktop"]
     fn a_late_mic_failure_closes_the_mic_and_opens_no_box() {
+        let _tray = tray_test();
         let mut app = unsafe {
             App::new(LaunchOptions {
                 open_setup: false,
@@ -3182,6 +3192,7 @@ mod tests {
     #[test]
     #[ignore = "requires an interactive Windows desktop"]
     fn a_spoken_stop_matches_esc_twice() {
+        let _tray = tray_test();
         let mut app = unsafe {
             App::new(LaunchOptions {
                 open_setup: false,
