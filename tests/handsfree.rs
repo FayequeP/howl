@@ -1,0 +1,314 @@
+//! Hands-free listening behaviour, through the public voice API with a fake
+//! microphone and fake recognizers.
+
+use howlpc::voice::{
+    DecodeUpdate, PcmCapture, SAMPLE_RATE, SpeechDecoder,
+    contract::VoiceUnavailable,
+    handsfree::{FRAME, IDLE_SECONDS, Listen, ListenEvent, Mode},
+};
+use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+
+/// A microphone the test feeds.
+#[derive(Default, Clone)]
+struct Capture {
+    waiting: Rc<RefCell<VecDeque<Vec<i16>>>>,
+}
+
+impl Capture {
+    fn with(chunks: impl IntoIterator<Item = Vec<i16>>) -> Self {
+        let capture = Self::default();
+        for chunk in chunks {
+            capture.feed(chunk);
+        }
+        capture
+    }
+
+    fn feed(&self, chunk: Vec<i16>) {
+        self.waiting.borrow_mut().push_back(chunk);
+    }
+}
+
+impl PcmCapture for Capture {
+    fn start(&mut self) -> Result<(), VoiceUnavailable> {
+        Ok(())
+    }
+
+    fn read(&mut self) -> Result<Option<Vec<i16>>, VoiceUnavailable> {
+        Ok(self.waiting.borrow_mut().pop_front())
+    }
+
+    fn stop(&mut self) -> Result<(), VoiceUnavailable> {
+        Ok(())
+    }
+
+    fn discard(&mut self) {
+        self.waiting.borrow_mut().clear();
+    }
+}
+
+#[derive(Default)]
+struct Decoder {
+    updates: VecDeque<DecodeUpdate>,
+    final_text: String,
+    started: usize,
+    finished: usize,
+    discarded: usize,
+    accepted: Vec<i16>,
+    count: bool,
+}
+
+impl Decoder {
+    fn saying(final_text: &str) -> Self {
+        Self {
+            final_text: final_text.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Reports how much audio it was fed instead of words, so a test can see it.
+    fn counting() -> Self {
+        Self {
+            count: true,
+            ..Self::default()
+        }
+    }
+
+    fn answering(updates: impl IntoIterator<Item = DecodeUpdate>) -> Self {
+        Self {
+            updates: updates.into_iter().collect(),
+            ..Self::default()
+        }
+    }
+}
+
+impl SpeechDecoder for Decoder {
+    fn start(&mut self) -> Result<(), VoiceUnavailable> {
+        self.started += 1;
+        Ok(())
+    }
+
+    fn accept(&mut self, pcm: &[i16]) -> Result<DecodeUpdate, VoiceUnavailable> {
+        self.accepted.extend_from_slice(pcm);
+        Ok(self
+            .updates
+            .pop_front()
+            .unwrap_or(DecodeUpdate::Partial(String::new())))
+    }
+
+    fn finish(&mut self) -> Result<String, VoiceUnavailable> {
+        self.finished += 1;
+        Ok(if self.count {
+            format!("{} samples", self.accepted.len())
+        } else {
+            self.final_text.clone()
+        })
+    }
+
+    fn discard(&mut self) {
+        self.discarded += 1;
+    }
+}
+
+/// Loud speech, as the detector hears it.
+fn speech(ms: usize) -> Vec<i16> {
+    vec![12_000; SAMPLE_RATE as usize * ms / 1000]
+}
+
+/// Quiet room tone.
+fn silence(ms: usize) -> Vec<i16> {
+    vec![0; SAMPLE_RATE as usize * ms / 1000]
+}
+
+/// The settle window after the microphone opens, then room tone.
+/// The settle window after the microphone opens, plus room tone.
+fn settled() -> Vec<i16> {
+    silence(500)
+}
+
+fn drain(listen: &mut Listen<Capture, Decoder, Decoder>) -> Vec<ListenEvent> {
+    let mut events = Vec::new();
+    while let Some(event) = listen.poll().expect("the fake microphone never fails") {
+        events.push(event);
+    }
+    events
+}
+
+#[test]
+fn an_open_microphone_sends_each_utterance_it_hears() {
+    let capture = Capture::with([
+        settled(),
+        silence(100),
+        speech(300),
+        silence(1000),
+        speech(300),
+        silence(1000),
+    ]);
+    let open = Decoder::saying("click save");
+    let mut listen = Listen::new(capture, open, Decoder::default());
+    listen.start().unwrap();
+    listen.set_mode(Mode::Open);
+
+    assert_eq!(
+        drain(&mut listen),
+        [
+            ListenEvent::Utterance("click save".into()),
+            ListenEvent::Utterance("click save".into()),
+        ]
+    );
+}
+
+#[test]
+fn audio_right_after_the_microphone_opens_is_not_an_instruction() {
+    let capture = Capture::with([speech(250), silence(1000)]);
+    let open = Decoder::saying("click save");
+    let mut listen = Listen::new(capture, open, Decoder::default());
+    listen.start().unwrap();
+    listen.set_mode(Mode::Open);
+
+    assert_eq!(drain(&mut listen), []);
+}
+
+#[test]
+fn the_start_of_an_utterance_is_kept_from_just_before_it_was_heard() {
+    let capture = Capture::with([settled(), silence(400), speech(300), silence(1000)]);
+    let open = Decoder::counting();
+    let mut listen = Listen::new(capture, open, Decoder::default());
+    listen.start().unwrap();
+    listen.set_mode(Mode::Open);
+
+    let events = drain(&mut listen);
+    let [ListenEvent::Utterance(report)] = &events[..] else {
+        panic!("one utterance, got {events:?}");
+    };
+    let fed: usize = report.trim_end_matches(" samples").parse().unwrap();
+    assert!(
+        fed >= speech(300).len() + 10 * FRAME,
+        "kept the 300 ms before the onset, fed {fed}"
+    );
+}
+
+#[test]
+fn the_tail_of_the_instruction_that_started_the_task_is_not_a_stop() {
+    // The microphone opens for the stop watch right after the user let go of the
+    // shortcut; what they were still saying must not stop the task it just started.
+    let stop = Decoder::answering([
+        DecodeUpdate::Segment("stop".into()),
+        DecodeUpdate::Segment("stop".into()),
+    ]);
+    let capture = Capture::default();
+    let mut listen = Listen::new(capture.clone(), Decoder::default(), stop);
+    listen.start().unwrap();
+    listen.set_mode(Mode::Stop);
+    for _ in 0..4 {
+        capture.feed(silence(100));
+    }
+    assert_eq!(drain(&mut listen), [], "the first half second is dropped");
+
+    for _ in 0..3 {
+        capture.feed(silence(100));
+    }
+    assert_eq!(drain(&mut listen), [ListenEvent::Stop]);
+}
+
+#[test]
+fn saying_stop_while_a_task_runs_stops_it() {
+    let stop = Decoder::answering([
+        DecodeUpdate::Partial("stop".into()),
+        DecodeUpdate::Segment("stop the music".into()),
+        DecodeUpdate::Segment("howl".into()),
+        DecodeUpdate::Segment("howl stop".into()),
+    ]);
+    let capture = Capture::default();
+    let mut listen = Listen::new(capture.clone(), Decoder::default(), stop);
+    listen.start().unwrap();
+    listen.set_mode(Mode::Stop);
+    for _ in 0..10 {
+        capture.feed(silence(100));
+    }
+
+    // Only the whole stop phrase stops; "stop the music" and "howl" do not.
+    assert_eq!(drain(&mut listen), [ListenEvent::Stop]);
+}
+
+#[test]
+fn stop_is_ignored_when_no_task_runs() {
+    // With no command running the microphone, if open at all, hears instructions:
+    // "stop" is just a word it sends on, never a stop.
+    let capture = Capture::with([settled(), speech(300), silence(800)]);
+    let open = Decoder::saying("stop");
+    let mut listen = Listen::new(capture, open, Decoder::default());
+    listen.start().unwrap();
+    listen.set_mode(Mode::Open);
+
+    assert_eq!(drain(&mut listen), [ListenEvent::Utterance("stop".into())]);
+}
+
+#[test]
+fn an_utterance_ends_after_700ms_of_silence() {
+    let capture = Capture::with([settled(), speech(300), silence(690)]);
+    let mut listen = Listen::new(
+        capture.clone(),
+        Decoder::saying("click save"),
+        Decoder::default(),
+    );
+    listen.start().unwrap();
+    listen.set_mode(Mode::Open);
+    assert_eq!(drain(&mut listen), [], "690 ms is not yet 700");
+
+    capture.feed(silence(30));
+    assert_eq!(
+        drain(&mut listen),
+        [ListenEvent::Utterance("click save".into())]
+    );
+}
+
+#[test]
+fn the_open_mic_closes_after_30s_idle() {
+    let quiet: Vec<Vec<i16>> = [settled()]
+        .into_iter()
+        .chain((0..30).map(|_| silence(1000)))
+        .chain([silence(1000)])
+        .collect();
+    let capture = Capture::with(quiet);
+    let mut listen = Listen::new(capture, Decoder::saying("unused"), Decoder::default());
+    listen.start().unwrap();
+    listen.set_mode(Mode::Open);
+
+    assert_eq!(drain(&mut listen), [ListenEvent::Idle]);
+    assert_eq!(IDLE_SECONDS, 30);
+}
+
+#[test]
+fn changing_mode_forgets_the_utterance_it_was_hearing() {
+    let capture = Capture::with([settled(), speech(300), silence(100)]);
+    let open = Decoder::saying("half a sentence");
+    let stop = Decoder::answering([DecodeUpdate::Segment("stop".into())]);
+    let mut listen = Listen::new(capture.clone(), open, stop);
+    listen.start().unwrap();
+    listen.set_mode(Mode::Open);
+    assert_eq!(drain(&mut listen), []);
+
+    listen.set_mode(Mode::Stop);
+    for _ in 0..6 {
+        capture.feed(silence(100));
+    }
+    assert_eq!(drain(&mut listen), [ListenEvent::Stop]);
+}
+
+#[test]
+fn an_utterance_cut_at_thirty_seconds_is_still_sent() {
+    let long: Vec<Vec<i16>> = [settled()]
+        .into_iter()
+        .chain((0..31).map(|_| speech(1000)))
+        .collect();
+    let capture = Capture::with(long);
+    let open = Decoder::saying("a long instruction");
+    let mut listen = Listen::new(capture, open, Decoder::default());
+    listen.start().unwrap();
+    listen.set_mode(Mode::Open);
+
+    assert_eq!(
+        drain(&mut listen),
+        [ListenEvent::Utterance("a long instruction".into())]
+    );
+}

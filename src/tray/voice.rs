@@ -49,6 +49,8 @@ pub(super) enum Job {
     Listen(HoldMode),
     /// Run a typed instruction.
     Typed(String),
+    /// Run what the hands-free microphone heard, as push-to-talk would run it.
+    Heard(String),
     /// Run the one action the user has just approved.
     Approved(Box<ConfirmationDetail>),
     /// Replay the saved task with this name.
@@ -318,11 +320,27 @@ fn voice_paths(
     ))
 }
 
-const SETUP_UNAVAILABLE: &str =
+pub(super) const SETUP_UNAVAILABLE: &str =
     "Offline voice model not found. Install Vosk into %LOCALAPPDATA%\\HowlPC\\voice.";
 const MICROPHONE_UNAVAILABLE: &str =
     "Could not capture speech. Check your microphone and try again.";
 const NO_TARGET: &str = "No active app window found. Click an app window and try again.";
+
+/// Where the offline voice engine and its model are: the wizard's install when there
+/// is one, else the environment's overrides or the default profile paths.
+pub(super) fn voice_files() -> Option<(PathBuf, PathBuf)> {
+    let root = howlpc::voice::setup::default_voice_root();
+    if let howlpc::voice::setup::VoiceInstallStatus::Ready(paths) =
+        howlpc::voice::setup::detect_configured_voice_install(root.as_deref())
+    {
+        return Some((paths.dll, paths.model));
+    }
+    voice_paths(
+        env::var_os("LOCALAPPDATA").map(PathBuf::from),
+        env::var_os("VOSK_DLL").map(PathBuf::from),
+        env::var_os("VOSK_MODEL").map(PathBuf::from),
+    )
+}
 
 fn microphone_unavailable(error: &dyn std::error::Error) -> String {
     let detail = diag::last_error().unwrap_or_else(|| {
@@ -339,26 +357,7 @@ fn load() -> Result<DesktopVoice, String> {
         quality: TreeQuality::Usable,
         elements: Vec::new(),
     });
-    let root = howlpc::voice::setup::default_voice_root();
-    if let howlpc::voice::setup::VoiceInstallStatus::Ready(paths) =
-        howlpc::voice::setup::detect_configured_voice_install(root.as_deref())
-    {
-        match DesktopVoice::load(&paths.dll, &paths.model, &vocabulary) {
-            Ok(voice) => return Ok(voice),
-            Err(error) if error.is::<VoiceUnavailable>() => {
-                return Err(microphone_unavailable(error.as_ref()));
-            }
-            Err(error) => {
-                diag::record_error("tray.load", &error.to_string());
-            }
-        }
-    }
-    let (dll, model) = voice_paths(
-        env::var_os("LOCALAPPDATA").map(PathBuf::from),
-        env::var_os("VOSK_DLL").map(PathBuf::from),
-        env::var_os("VOSK_MODEL").map(PathBuf::from),
-    )
-    .ok_or_else(|| SETUP_UNAVAILABLE.to_string())?;
+    let (dll, model) = voice_files().ok_or_else(|| SETUP_UNAVAILABLE.to_string())?;
     DesktopVoice::load(&dll, &model, &vocabulary).map_err(|error| {
         if error.is::<VoiceUnavailable>() {
             microphone_unavailable(error.as_ref())
@@ -502,6 +501,14 @@ fn work(
                     &mut again,
                 )
             }
+            Job::Heard(heard) => instruct(
+                &heard,
+                true,
+                &mut presenter,
+                &mut journal,
+                &mut tasks,
+                &mut again,
+            ),
             Job::Approved(confirmed) => match target {
                 Some(target) => {
                     let (target, result) = live::run_approved(

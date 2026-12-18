@@ -566,7 +566,9 @@ impl Microphone {
         })
     }
 
-    pub(super) fn event(&self) -> HANDLE {
+    /// The event the capture session signals when audio is ready, for a caller that
+    /// waits on it itself.
+    pub fn event(&self) -> HANDLE {
         HANDLE(self.event.as_raw_handle())
     }
 }

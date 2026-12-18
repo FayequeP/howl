@@ -103,6 +103,15 @@ impl Vosk {
             phrases: Some(CString::new(serde_json::to_string(&phrases)?)?),
         })
     }
+
+    /// A recognizer sharing this model with the model's whole vocabulary.
+    pub fn open_vocabulary(&self) -> Self {
+        Self {
+            model: Rc::clone(&self.model),
+            recognizer: None,
+            phrases: None,
+        }
+    }
 }
 
 impl SpeechDecoder for Vosk {
