@@ -310,6 +310,162 @@ fn app_resolution_prefers_registration_then_absolute_directories_only() {
 }
 
 #[test]
+fn a_whole_file_name_in_a_title_beats_a_stem_or_a_name_cut_at_a_dash() {
+    let no_ids = |_: &WindowInfo| None;
+    let east = window(1, 10, "Budget - East.txt - Notepad", "notepad.exe");
+    let stem = window(2, 20, "Budget - Notepad", "notepad.exe");
+    let wanted = window(3, 30, "Budget.xlsx - Excel", "excel.exe");
+    let budget = ShellWindow::Named("Budget.xlsx".into());
+    assert_eq!(
+        attribute_opened(
+            &[],
+            &[east.clone(), stem.clone(), wanted.clone()],
+            0,
+            &budget,
+            &no_ids
+        ),
+        Some((wanted, Attribution::Title))
+    );
+    assert_eq!(
+        attribute_opened(&[], std::slice::from_ref(&east), 0, &budget, &no_ids),
+        None,
+        "a title cut at its first dash is not the file"
+    );
+    let dashed = ShellWindow::Named("Budget - East.txt".into());
+    assert_eq!(
+        attribute_opened(&[], &[stem, east.clone()], 0, &dashed, &no_ids),
+        Some((east, Attribution::Title)),
+        "a name with a dash in it is matched whole"
+    );
+}
+
+#[test]
+fn a_document_opened_through_the_shell_is_found_by_its_whole_file_name() {
+    let no_ids = |_: &WindowInfo| None;
+    let other = window(1, 10, "Budget.txt - Notepad", "notepad.exe");
+    let wanted = window(2, 20, "Budget.xlsx - Excel", "excel.exe");
+    let budget = ShellWindow::Named("Budget.xlsx".into());
+    assert_eq!(
+        attribute_opened(&[], &[other.clone(), wanted.clone()], 0, &budget, &no_ids),
+        Some((wanted, Attribution::Title))
+    );
+    assert_eq!(
+        attribute_opened(&[], &[other], 0, &budget, &no_ids),
+        None,
+        "another file with the same stem is not it"
+    );
+    let hidden_extension = window(3, 30, "Budget - Excel", "excel.exe");
+    assert_eq!(
+        attribute_opened(
+            &[],
+            std::slice::from_ref(&hidden_extension),
+            0,
+            &budget,
+            &no_ids
+        ),
+        Some((hidden_extension, Attribution::Title)),
+        "a title that leaves the extension out still names it"
+    );
+}
+
+#[test]
+fn a_shell_open_is_attributed_by_its_process_then_the_identity_of_a_new_window() {
+    let existing = window(1, 10, "Downloads", "explorer.exe");
+    let before = [existing.clone()];
+    let no_ids = |_: &WindowInfo| None;
+    let frame = window(8, 80, "Calculator", "ApplicationFrameHost.exe");
+    let calculator = |found: &WindowInfo| {
+        (found.window == frame.window).then(|| "Microsoft.WindowsCalculator!App".to_owned())
+    };
+    assert_eq!(
+        attribute_opened(
+            &before,
+            &[frame.clone(), existing.clone()],
+            0,
+            &ShellWindow::App("Microsoft.WindowsCalculator!App".into()),
+            &calculator
+        ),
+        Some((frame.clone(), Attribution::Title)),
+        "a Store app's frame by its app user model id"
+    );
+    let counter = window(7, 70, "Word count - Notepad", "notepad.exe");
+    let password = window(6, 60, "Enter password", "KeePass.exe");
+    let word = window(9, 90, "Document1 - Word", "WINWORD.EXE");
+    assert_eq!(
+        attribute_opened(
+            &before,
+            &[counter.clone(), password.clone(), word.clone()],
+            0,
+            &ShellWindow::Program("winword".into()),
+            &no_ids
+        ),
+        Some((word.clone(), Attribution::ProcessName)),
+        "a title that mentions the app is not the app"
+    );
+    assert_eq!(
+        attribute_opened(
+            &before,
+            &[counter.clone(), password],
+            0,
+            &ShellWindow::Program("winword".into()),
+            &no_ids
+        ),
+        None
+    );
+    let document = window(9, 90, "report.docx - Word", "WINWORD.EXE");
+    let mention = window(
+        11,
+        91,
+        "Notes on report.docx and more - Notepad",
+        "notepad.exe",
+    );
+    assert_eq!(
+        attribute_opened(
+            &before,
+            &[mention, document.clone(), existing.clone()],
+            0,
+            &ShellWindow::Named("report.docx".into()),
+            &no_ids
+        ),
+        Some((document, Attribution::Title)),
+        "a document by the title it starts with"
+    );
+    let launched = window(10, 50, "Song - Artist", "Spotify.exe");
+    assert_eq!(
+        attribute_opened(
+            &before,
+            std::slice::from_ref(&launched),
+            50,
+            &ShellWindow::Unknown,
+            &no_ids
+        ),
+        Some((launched, Attribution::LaunchedProcess))
+    );
+    assert_eq!(
+        attribute_opened(
+            &before,
+            &before,
+            0,
+            &ShellWindow::Named("Downloads".into()),
+            &no_ids
+        ),
+        None,
+        "a window that was already open is not the one this opened"
+    );
+    assert_eq!(
+        attribute_opened(
+            &before,
+            &[frame, existing],
+            0,
+            &ShellWindow::Unknown,
+            &no_ids
+        ),
+        None,
+        "with nothing to tell it apart, a new window is no evidence"
+    );
+}
+
+#[test]
 fn launches_are_attributed_by_process_then_name_then_foreground() {
     let existing = window(1, 10, "notes - Notepad", "notepad.exe");
     let before = [existing.clone()];

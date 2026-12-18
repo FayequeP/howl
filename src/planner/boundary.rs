@@ -135,6 +135,11 @@ pub enum Evidence {
 
 pub trait Observer {
     fn snapshot(&mut self) -> Snapshot;
+    /// The open app windows, front first, each named as
+    /// [`crate::actions::open::selectors`] names it, for switching between them.
+    fn windows(&mut self) -> Vec<String> {
+        Vec::new()
+    }
     /// Wait a bounded time for the change `action` should cause, compared
     /// with `before`.
     fn evidence(&mut self, action: &Action, before: &Snapshot) -> Evidence;

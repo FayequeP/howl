@@ -286,6 +286,7 @@ impl Task {
             }
             self.queue.cancel_guesses(&self.guesses);
             let table = hands.observer.snapshot();
+            let windows = hands.observer.windows();
             let plan = self.queue.summary();
             let ids: Vec<ControlId> = table.controls.iter().map(|control| control.id).collect();
             let new_controls: Vec<ControlId> = match &self.shown {
@@ -325,6 +326,7 @@ impl Task {
                 blocked,
                 retry_without_keys,
                 lookahead: !model.follows_grammar(),
+                windows: &windows,
             });
             // Reading the screen can take a while: a stop during the read sends nothing.
             if hands.inbox.stopped() {
