@@ -1,17 +1,20 @@
 //! The Try it demo's scratch note: a small window of Howl's own with one text box. It
 //! opens without taking focus. The demo acts only on this note, and closing it leaves
-//! nothing behind: no file is written.
+//! nothing behind: no note or document is saved.
 
 use crate::{live::TargetWindow, wizard};
-use std::sync::OnceLock;
+use std::{mem::size_of, sync::OnceLock};
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
-        Graphics::Gdi::{COLOR_WINDOW, DEFAULT_GUI_FONT, GetStockObject, GetSysColorBrush},
+        Graphics::Gdi::{
+            COLOR_WINDOW, DEFAULT_GUI_FONT, EnumDisplayMonitors, GetMonitorInfoW, GetStockObject,
+            GetSysColorBrush, HDC, HMONITOR, MONITORINFO,
+        },
         System::LibraryLoader::GetModuleHandleW,
         UI::{HiDpi::GetDpiForSystem, WindowsAndMessaging::*},
     },
-    core::{Error, PCWSTR, Result, w},
+    core::{BOOL, Error, PCWSTR, Result, w},
 };
 
 const CLASS: PCWSTR = w!("HowlPCDemoNote");
@@ -30,6 +33,39 @@ unsafe extern "system" fn note_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
+}
+
+/// Each display's work area, the primary display's first.
+fn work_areas() -> Vec<[i32; 4]> {
+    unsafe extern "system" fn add(monitor: HMONITOR, _: HDC, _: *mut RECT, areas: LPARAM) -> BOOL {
+        unsafe {
+            let areas = &mut *(areas.0 as *mut Vec<[i32; 4]>);
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                let RECT {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                } = info.rcWork;
+                let area = [left, top, right, bottom];
+                if info.dwFlags & MONITORINFOF_PRIMARY != 0 {
+                    areas.insert(0, area);
+                } else {
+                    areas.push(area);
+                }
+            }
+            true.into()
+        }
+    }
+    let mut areas = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(add), LPARAM(&raw mut areas as isize));
+    }
+    areas
 }
 
 pub struct DemoNote {
@@ -67,28 +103,12 @@ impl DemoNote {
             };
             AdjustWindowRectEx(&mut frame, FRAME, false, WINDOW_EX_STYLE(0))?;
             let size = (frame.right - frame.left, frame.bottom - frame.top);
-            let mut work = RECT::default();
-            SystemParametersInfoW(
-                SPI_GETWORKAREA,
-                0,
-                Some((&raw mut work).cast()),
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            )?;
-            let mut beside = RECT {
-                left: work.left,
-                top: work.top,
-                right: work.left,
-                bottom: work.top,
-            };
-            if let Some(wizard) = wizard {
-                GetWindowRect(wizard, &mut beside)?;
-            }
-            let (x, y) = wizard::note_position(
-                [beside.left, beside.top, beside.right, beside.bottom],
-                size,
-                [work.left, work.top, work.right, work.bottom],
-                scale(GAP),
-            );
+            let mut beside = RECT::default();
+            let wizard = wizard
+                .filter(|wizard| GetWindowRect(*wizard, &mut beside).is_ok())
+                .map(|_| [beside.left, beside.top, beside.right, beside.bottom]);
+            let (x, y) = wizard::note_origin(wizard, size, &work_areas(), scale(GAP))
+                .ok_or_else(Error::from_thread)?;
             let title: Vec<u16> = TITLE.encode_utf16().chain([0]).collect();
             let window = CreateWindowExW(
                 WINDOW_EX_STYLE(0),

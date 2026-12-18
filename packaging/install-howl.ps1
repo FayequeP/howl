@@ -33,9 +33,11 @@ try {
     Invoke-WebRequest -UseBasicParsing -Uri "$base/$file" -OutFile $installer
     Invoke-WebRequest -UseBasicParsing -Uri "$base/$file.sha256" -OutFile $checksum
 
-    # One line as sha256sum writes it: the hash, white space, then the file name.
-    $line = (Get-Content -LiteralPath $checksum -Raw).Trim()
-    if ($line -notmatch '^([0-9A-Fa-f]{64})\s+\*?(\S.*)$' -or $Matches[2] -ne $file) {
+    # Exactly one line as sha256sum writes it: the hash, spaces, an optional * and the
+    # file name, spelled exactly, then at most one line break.
+    $line = [IO.File]::ReadAllText($checksum) -replace '\r?\n\z', ''
+    if ($line -notmatch '\A([0-9A-Fa-f]{64}) +\*?([^\r\n]+)\z' -or
+        ![string]::Equals($Matches[2], $file, [StringComparison]::Ordinal)) {
         throw "$file.sha256 is not a SHA-256 line for $file, so $file was not run."
     }
     $expected = $Matches[1]
@@ -44,7 +46,9 @@ try {
         throw "The SHA-256 of $file is $actual, but the release says $expected. The download was deleted and not run."
     }
     Write-Host "SHA-256 matches the release: $actual. Starting Setup."
-    Start-Process -FilePath $installer -Wait
+    # Wait for Setup alone: the Howl it starts when it finishes keeps running.
+    $setup = Start-Process -FilePath $installer -PassThru
+    $setup.WaitForExit()
 }
 finally {
     Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue

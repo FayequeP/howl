@@ -196,7 +196,39 @@ pub fn note_position(
         work_right - width
     };
     let y = top.min(work_bottom - height).max(work_top);
-    (x.max(work_left), y)
+    (x.min(work_right - width).max(work_left), y)
+}
+
+/// Where the Try it demo's note goes on a desktop whose displays have `work_areas`, the
+/// primary display's first: beside the `wizard` (see [`note_position`]) in the work area
+/// of the display it is on, as Windows picks a window's display (the one it overlaps
+/// most, else the nearest), or at the primary's top left without a wizard.
+pub fn note_origin(
+    wizard: Option<[i32; 4]>,
+    size: (i32, i32),
+    work_areas: &[[i32; 4]],
+    gap: i32,
+) -> Option<(i32, i32)> {
+    let primary = *work_areas.first()?;
+    let Some(wizard) = wizard else {
+        let [left, top, ..] = primary;
+        return Some(note_position([left, top, left, top], size, primary, gap));
+    };
+    let [left, top, right, bottom] = wizard;
+    let closeness = |&[l, t, r, b]: &[i32; 4]| {
+        let overlap = i64::from((right.min(r) - left.max(l)).max(0))
+            * i64::from((bottom.min(b) - top.max(t)).max(0));
+        let gap_x = (l - right).max(left - r).max(0);
+        let gap_y = (t - bottom).max(top - b).max(0);
+        (overlap, -(i64::from(gap_x) + i64::from(gap_y)))
+    };
+    let area = work_areas
+        .iter()
+        .rev()
+        .max_by_key(|area| closeness(area))
+        .copied()
+        .unwrap_or(primary);
+    Some(note_position(wizard, size, area, gap))
 }
 
 /// The saved model choice; `None` when the settings file cannot be read, which
@@ -957,6 +989,48 @@ mod tests {
         let second_monitor = [-1920, 0, 0, 1040];
         let there = note_position([-1240, 300, -680, 700], size, second_monitor, 8);
         assert!(there.0 >= -1920 && there.0 + size.0 <= 0, "{there:?}");
+    }
+
+    #[test]
+    fn the_demo_note_opens_on_the_display_the_wizard_is_on() {
+        let size = (368, 108);
+        let primary = [0, 0, 1920, 1040];
+        let fully_on = |(x, y): (i32, i32), [l, t, r, b]: [i32; 4]| {
+            x >= l && y >= t && x + size.0 <= r && y + size.1 <= b
+        };
+        for (second, wizard) in [
+            ([1920, -1080, 3840, 0], [2800, -700, 3360, -300]),
+            ([0, -2160, 3840, 0], [2800, -1400, 3370, -960]),
+            ([-2560, 0, 0, 1400], [-1200, 500, -640, 900]),
+            ([1920, 0, 3840, 1040], [3300, 600, 3840, 1000]),
+        ] {
+            let note = note_origin(Some(wizard), size, &[primary, second], 8).unwrap();
+            assert!(fully_on(note, second), "{wizard:?} on {second:?}: {note:?}");
+            let [left, _, right, _] = wizard;
+            assert!(
+                note.0 >= right || note.0 + size.0 <= left,
+                "{note:?} off {wizard:?}"
+            );
+        }
+
+        let straddling = [1700, 100, 2260, 500];
+        let right = [1920, 0, 3840, 1040];
+        let note = note_origin(Some(straddling), size, &[primary, right], 8).unwrap();
+        assert!(
+            fully_on(note, right),
+            "most of the wizard is on the right display"
+        );
+
+        let lost = [5000, 3000, 5560, 3400];
+        let note = note_origin(Some(lost), size, &[primary, right], 8).unwrap();
+        assert!(
+            fully_on(note, right),
+            "nearest display to a wizard on none: {note:?}"
+        );
+
+        let alone = note_origin(None, size, &[primary, right], 8).unwrap();
+        assert!(fully_on(alone, primary), "without a wizard: {alone:?}");
+        assert_eq!(note_origin(None, size, &[], 8), None);
     }
 
     #[test]

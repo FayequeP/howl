@@ -88,8 +88,9 @@ uninstalling removes, and how to cut a release.
 **Howl** opens a 7-step first-run wizard. Its **Try it** step runs a real
 demo with no AI model and no download: **Run demo** opens a scratch note of
 Howl's own, shows the step, and after **Go** on the Stop bar types one line
-into it with the built-in rules; leaving the step closes the note, and no file
-is written. **Next** skips it. The wizard then explains the safety questions
+into it with the built-in rules; leaving the step closes the note. It saves no
+note or document; like any request, it adds the usual activity-log line, which
+leaves out the typed text. **Next** skips it. The wizard then explains the safety questions
 and the optional AI models, downloads the CPU-only Vosk runtime and small
 English model (~54 MB, verified by SHA-256), checks your default microphone
 and its privacy permission, and lets you say **click save** against a built-in

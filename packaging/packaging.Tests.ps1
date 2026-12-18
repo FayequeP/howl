@@ -42,10 +42,19 @@ Describe 'install-howl.ps1' {
                 [pscustomobject]@{ tag_name = 'v1.0.0'; draft = $false }
             )
         }
+        $waited = [Collections.Generic.List[string]]::new()
+        # Setup as Windows starts it: the call returns at once, and the script waits on the
+        # process it gets back. Setup's own last step may start Howl, which keeps running.
         Mock Start-Process {
             $ran.Add($FilePath)
+            $Wait | Should -BeFalse -Because 'waiting on the whole process tree would outlive Setup'
+            $PassThru | Should -BeTrue
             Test-Path -LiteralPath $FilePath | Should -BeTrue
             (Get-FileHash -LiteralPath $FilePath -Algorithm SHA256).Hash | Should -Be $goodHash
+            $exits = $waited
+            $setup = [pscustomobject]@{ Path = $FilePath }
+            $setup | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { $exits.Add($this.Path) }.GetNewClosure()
+            $setup
         }
     }
 
@@ -59,6 +68,7 @@ Describe 'install-howl.ps1' {
         & $installScript -Version $releaseVersion
         $ran.Count | Should -Be 1
         Split-Path -Leaf $ran[0] | Should -Be $file
+        $waited | Should -Be @($ran[0]) -Because 'it waits for Setup itself, then deletes the download'
         $requested | Should -Be @(
             "https://github.com/fayequep/zipline/releases/download/v$releaseVersion/$file",
             "https://github.com/fayequep/zipline/releases/download/v$releaseVersion/$file.sha256")
@@ -94,6 +104,40 @@ Describe 'install-howl.ps1' {
             Publish $line
             { & $installScript -Version $releaseVersion } | Should -Throw '*not a SHA-256 line*'
         }
+        $ran.Count | Should -Be 0
+    }
+
+    It 'accepts one line ended by <ending>' -TestCases @(
+        @{ ending = 'nothing'; text = '' },
+        @{ ending = 'LF'; text = "`n" },
+        @{ ending = 'CRLF'; text = "`r`n" }
+    ) {
+        [IO.File]::WriteAllBytes((Join-Path $served $file), $installerBytes)
+        [IO.File]::WriteAllText((Join-Path $served "$file.sha256"), "$goodHash  $file$text")
+        & $installScript -Version $releaseVersion
+        $ran.Count | Should -Be 1
+    }
+
+    It 'refuses a checksum file that is not exactly one line: <case>' -TestCases @(
+        @{ case = 'digest and name on two lines (LF)'; text = { "$goodHash`n$file`n" } },
+        @{ case = 'digest and name on two lines (CRLF)'; text = { "$goodHash`r`n$file`r`n" } },
+        @{ case = 'a tab between digest and name'; text = { "$goodHash`t$file`n" } },
+        @{ case = 'a second line'; text = { "$goodHash  $file`nanother line`n" } },
+        @{ case = 'two line breaks at the end'; text = { "$goodHash  $file`n`n" } }
+    ) {
+        [IO.File]::WriteAllBytes((Join-Path $served $file), $installerBytes)
+        [IO.File]::WriteAllText((Join-Path $served "$file.sha256"), (& $text))
+        { & $installScript -Version $releaseVersion } | Should -Throw '*not a SHA-256 line*'
+        $ran.Count | Should -Be 0
+    }
+
+    It 'refuses a file name that is not spelled exactly: <case>' -TestCases @(
+        @{ case = 'lower case'; name = { $file.ToLowerInvariant() } },
+        @{ case = 'a soft hyphen before .exe'; name = { $file.Replace('.exe', "$([char]0xAD).exe") } },
+        @{ case = 'a folder before the name'; name = { "dist/$file" } }
+    ) {
+        Publish "$goodHash  $(& $name)"
+        { & $installScript -Version $releaseVersion } | Should -Throw '*not a SHA-256 line*'
         $ran.Count | Should -Be 0
     }
 
