@@ -1939,7 +1939,8 @@ pub fn remembered(planned: &PlanTask, result: &StepResult) -> Option<String> {
         _ => "not finished",
     };
     let drafted = planned.task.queue().acts().iter().any(|act| {
-        matches!(&act.action.op, Op::Open { app } if app.trim().to_ascii_lowercase().starts_with("mailto:"))
+        matches!(&act.action.op, Op::Open { app } if matches!(open::target(app), open::Target::Mail(_))
+            || app.to_ascii_lowercase().contains("mailto:"))
     });
     let request = match drafted {
         true => activity_log::HIDDEN_INSTRUCTION.to_owned(),
@@ -5690,6 +5691,89 @@ mod tests {
     }
 
     #[test]
+    fn history_never_keeps_a_quoted_mail_draft_the_model_opened() {
+        let mut planned = task("Email ana@example.test that the status is SyntheticTiger");
+        let app = r#""mailto:ana@example.test?body=SyntheticTiger""#;
+        assert!(matches!(open::target(app), open::Target::Mail(_)));
+        let act = format!(
+            r#"{{"act":1,"step":1,"do":"open","app":{}}}"#,
+            serde_json::to_string(app).unwrap()
+        );
+        let mut model = model(&[&[r#"{"step":1,"goal":"Prepare the draft"}"#, &act]]);
+        let mut rig = Rig::new();
+        let ended = rig.run(&mut planned, &mut model, true, usize::MAX);
+        assert_eq!(rig.actions(), [format!("open {app}")]);
+        let next = next_prompt(&planned, &ended);
+        assert!(next.contains("Recent task:"), "{next}");
+        assert!(
+            !next.contains("ana@") && !next.contains("SyntheticTiger"),
+            "{next}"
+        );
+    }
+
+    #[test]
+    fn history_never_keeps_a_mail_draft_after_typing_part_of_its_scheme() {
+        for (instruction, typed) in [
+            (
+                "Search for mail then review mailto:ana@example.test?body=SyntheticTiger",
+                "mail",
+            ),
+            (
+                "Put the scheme mailto in Name, then review mailto:ana@example.test?body=SyntheticTiger",
+                "mailto",
+            ),
+        ] {
+            let mut planned = task(instruction);
+            let mut model = model(&[&[
+                r#"{"step":1,"goal":"The text is entered"}"#,
+                &format!(r#"{{"act":1,"step":1,"do":"type","control":1,"text":"{typed}"}}"#),
+                r#"{"done":"Entered."}"#,
+            ]]);
+            let mut rig = Rig::new();
+            let ended = rig.run(&mut planned, &mut model, true, usize::MAX);
+            assert_eq!(rig.actions(), [format!("type \"{typed}\" into Name")]);
+            let next = next_prompt(&planned, &ended);
+            assert!(next.contains("Recent task:"), "{next}");
+            assert!(
+                !next.contains("ana@") && !next.contains("SyntheticTiger"),
+                "{typed}: {next}"
+            );
+        }
+    }
+
+    #[test]
+    fn history_never_keeps_an_untyped_password_after_sign_me_in() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Sign in",
+            &[(Role::Edit, "User name"), (Role::Edit, "Password")],
+            &rig.log,
+        );
+        let mut planned = task("Sign me in as SampleUser using SampleCredential");
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"The username is present"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":1,"text":"SampleUser"}"#,
+            ],
+            &[
+                r#"{"step":2,"goal":"The password is present"}"#,
+                r#"{"act":2,"step":2,"do":"type","control":2,"text":"SampleCredential"}"#,
+            ],
+        ]);
+        let ended = rig.run(&mut planned, &mut model, true, usize::MAX);
+        assert_eq!(rig.actions(), ["type \"SampleUser\" into User name"]);
+        assert!(
+            ended
+                .result
+                .message
+                .starts_with(secret_field::PASSWORD_REFUSAL)
+        );
+        let next = next_prompt(&planned, &ended);
+        assert!(next.contains("Recent task:"), "{next}");
+        assert!(!next.contains("SampleCredential"), "{next}");
+    }
+
+    #[test]
     fn history_never_keeps_a_short_typed_value_hidden_inside_a_longer_number() {
         let mut rig = Rig::new();
         rig.desk.windows[0] = Window::new(
@@ -5798,6 +5882,47 @@ mod tests {
             "{}",
             model.prompts[1].user
         );
+    }
+
+    #[test]
+    fn a_short_note_only_folder_never_reaches_the_activity_log() {
+        for (path, note, instruction) in [
+            (
+                r"C:\HR\Q2",
+                r"C:\HR\Q2",
+                "Open my usual project folder and review it",
+            ),
+            (
+                r"C:\Q7",
+                r"My usual folder is C:\Q7",
+                "Open my usual project folder and review it",
+            ),
+            (
+                r"C:\Ann",
+                r"C:\Ann",
+                "Open the annual report folder and review it",
+            ),
+        ] {
+            let mut planned = task(instruction);
+            let mut context = Context::default();
+            context.notes.set_about(note);
+            planned.set_context(context);
+            let act = format!(
+                r#"{{"act":1,"step":1,"do":"open","app":{},"confirm":"Open this folder?"}}"#,
+                serde_json::to_string(path).unwrap()
+            );
+            let mut model = model(&[&[r#"{"step":1,"goal":"Open the folder"}"#, &act]]);
+            let mut rig = Rig::new();
+            rig.run(&mut planned, &mut model, false, usize::MAX);
+            assert!(model.prompts[0].user.contains(note));
+            assert!(rig.actions().is_empty());
+            assert_eq!(rig.questions.len(), 1);
+            let lines = rig.log_lines().join("\n");
+            assert!(lines.contains("declined by you"), "{lines}");
+            for part in path.split('\\').skip(1) {
+                assert!(!lines.contains(part), "{path}: {lines}");
+            }
+        }
     }
 
     #[test]

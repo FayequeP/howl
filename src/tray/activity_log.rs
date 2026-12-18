@@ -68,7 +68,16 @@ const SECRET_WORDS: &[&str] = &[
     "credentials",
 ];
 /// Two-word sign-in phrases, such as "log in as ... with ...".
-const SIGN_IN: &[(&str, &str)] = &[("log", "in"), ("log", "on"), ("sign", "in")];
+const SIGN_IN: &[(&str, &str)] = &[
+    ("log", "in"),
+    ("log", "on"),
+    ("log", "into"),
+    ("sign", "in"),
+    ("sign", "on"),
+    ("sign", "into"),
+];
+/// Words that may stand between the two words of a sign-in, as in "sign me in".
+const SIGN_IN_OBJECTS: &[&str] = &["me", "us", "him", "her", "them"];
 const FIELD_LIMIT: usize = 160;
 /// When the file grows past this, the oldest half is dropped.
 const MAX_BYTES: u64 = 512 * 1024;
@@ -424,10 +433,13 @@ fn instruction_after(clause: &str, operation: Option<&Operation>, typed: &Typed)
 /// it inside a longer word, where it cannot be picked out; and when none was found in
 /// one that asks to type, since its text cannot be told apart.
 pub fn remembered_instruction(clause: &str, typed: &Typed) -> String {
-    let clause = clause.trim();
     if mentions_sign_in(clause) {
         return HIDDEN_INSTRUCTION.to_string();
     }
+    // The draft goes first, so a typed value that spells part of "mailto" cannot hide
+    // the mark that says where the draft starts.
+    let clause = open::for_log(clause.trim());
+    let clause = clause.as_str();
     let (parts, words) = typed.split(None);
     let hidden = hide(clause, &parts, &words);
     let kept = hidden
@@ -440,9 +452,9 @@ pub fn remembered_instruction(clause: &str, typed: &Typed) -> String {
     });
     match hidden {
         _ if inside_a_word => HIDDEN_INSTRUCTION.to_string(),
-        Some(hidden) => open::for_log(&hidden),
+        Some(hidden) => hidden,
         None if is_dictation(clause) || mentions_typing(clause) => HIDDEN_INSTRUCTION.to_string(),
-        None => open::for_log(clause),
+        None => clause.to_string(),
     }
 }
 
@@ -678,16 +690,23 @@ fn mentions_typing(clause: &str) -> bool {
     words.iter().any(typing) || mentions_sign_in(clause)
 }
 
-/// `text`, which a model wrote, with every word of `noted` (the user's notes and recent
-/// tasks) that `known` (the user's own words and the screen) does not also hold replaced
-/// by [`NOTE_TEXT`], as a whole word, as [`Typed::hide`] hides a short typed value.
+/// `text`, which a model wrote, with every word of two or more letters or digits of
+/// `noted` (the user's notes and recent tasks) that `known` (the user's own words and
+/// the screen) does not also hold as a whole word replaced by [`NOTE_TEXT`], as a whole
+/// word, as [`Typed::hide`] hides a short typed value.
 pub fn hide_noted(text: &str, noted: &[String], known: &str) -> String {
-    let known = known.to_lowercase();
+    let words_of = |text: &str| -> Vec<String> {
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|word| word.chars().count() >= 2)
+            .map(str::to_lowercase)
+            .collect()
+    };
+    let known = words_of(known);
     let words: Vec<Vec<Glyph>> = noted
         .iter()
-        .flat_map(|note| note.split(|c: char| !c.is_alphanumeric()))
-        .filter(|word| word.chars().count() >= 3 && !known.contains(&word.to_lowercase()))
-        .map(self::known)
+        .flat_map(|note| words_of(note))
+        .filter(|word| !known.contains(word))
+        .map(|word| self::known(&word))
         .collect();
     hide_as(text, &[], &words, NOTE_TEXT).unwrap_or_else(|| text.to_string())
 }
@@ -703,12 +722,16 @@ fn mentions_sign_in(clause: &str) -> bool {
             .iter()
             .any(|secret| word.eq_ignore_ascii_case(secret))
     };
-    let signs_in = |pair: &[&str]| {
-        SIGN_IN
-            .iter()
-            .any(|(a, b)| pair[0].eq_ignore_ascii_case(a) && pair[1].eq_ignore_ascii_case(b))
+    let is = |word: &str, wanted: &str| word.eq_ignore_ascii_case(wanted);
+    let signs_in = |at: usize| {
+        let next = |n: usize| words.get(at + n).copied().unwrap_or_default();
+        let (verb, then) = match SIGN_IN_OBJECTS.iter().any(|object| is(next(1), object)) {
+            true => (words[at], next(2)),
+            false => (words[at], next(1)),
+        };
+        SIGN_IN.iter().any(|(a, b)| is(verb, a) && is(then, b))
     };
-    words.iter().any(secret) || words.windows(2).any(signs_in)
+    words.iter().any(secret) || (0..words.len()).any(signs_in)
 }
 
 /// Marks that join the letters or digits on either side into one word or number, as
@@ -2639,6 +2662,24 @@ mod tests {
             "Export button"
         );
         assert_eq!(hide_noted("Reports", &noted, ""), "Reports");
+        for (path, note, said) in [
+            (
+                r"C:\HR\Q2",
+                r"My folder is C:\HR\Q2",
+                "Open my usual project folder",
+            ),
+            (
+                r"C:\Q7",
+                r"My usual folder is C:\Q7",
+                "Open my usual project folder",
+            ),
+            (r"C:\Ann", r"C:\Ann", "Open the annual report folder"),
+        ] {
+            let hidden = hide_noted(path, &[note.to_owned()], said);
+            for part in path.split('\\').skip(1) {
+                assert!(!hidden.contains(part), "{path}: {hidden}");
+            }
+        }
     }
 
     #[test]
@@ -2648,6 +2689,9 @@ mod tests {
         for clause in [
             "sign in as bob with password hunter2",
             "log in as bob, PIN 4821",
+            "Sign me in as bob using SampleCredential",
+            "log me into the portal as bob with SampleCredential",
+            "sign us on as bob SampleCredential",
         ] {
             let kept = remembered_instruction(clause, &typed);
             assert_eq!(kept, HIDDEN_INSTRUCTION);
@@ -2686,6 +2730,18 @@ mod tests {
             &Typed::default(),
         );
         assert!(!kept.contains("SampleToken"), "{kept}");
+        for typed_value in ["mail", "mailto", "to"] {
+            let mut typed = Typed::default();
+            typed.note(Some(&Operation::SetValue(typed_value.into())));
+            let kept = remembered_instruction(
+                "Search for mail then review mailto:sample@example.test?body=SolMailMarker",
+                &typed,
+            );
+            assert!(
+                !kept.contains("sample@") && !kept.contains("SolMailMarker"),
+                "{typed_value}: {kept}"
+            );
+        }
     }
 
     #[test]
