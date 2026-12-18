@@ -120,7 +120,7 @@ fn class_name(hwnd: HWND) -> String {
 pub fn can_open_dialog(operation: &Operation) -> bool {
     matches!(
         operation,
-        Operation::Invoke | Operation::Toggle | Operation::Select
+        Operation::Invoke | Operation::DoubleClick | Operation::Toggle | Operation::Select
     )
 }
 
@@ -388,6 +388,11 @@ mod tests {
         let back = return_to(&mut came_from, shown, |_, title| Some(title));
         assert_eq!(back.as_deref(), Some("Parent"));
         assert!(came_from.is_empty());
+    }
+
+    #[test]
+    fn can_open_dialog_is_true_for_a_double_click() {
+        assert!(can_open_dialog(&Operation::DoubleClick));
     }
 
     #[test]

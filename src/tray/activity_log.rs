@@ -858,6 +858,8 @@ fn prefix_match(haystack: &str, needle: &[Glyph]) -> Option<usize> {
 pub fn action_text(operation: &Operation) -> String {
     match operation {
         Operation::Invoke => "click".into(),
+        Operation::DoubleClick => "double-click".into(),
+        Operation::Focus => "focus".into(),
         Operation::SetValue(text) if text.is_empty() => "clear".into(),
         Operation::SetValue(text) => format!("type {} (text not logged)", characters(text)),
         Operation::Append(text) | Operation::AppendSpoken(text) => {

@@ -123,6 +123,116 @@ fn a_multi_step_form_fill_runs_to_done() {
 }
 
 #[test]
+fn a_double_click_focus_and_wait_each_play_and_are_proven() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"The item is open"}"#,
+                r#"{"act":1,"step":1,"do":"double","control":21}"#,
+            ])
+            .lines(&[
+                r#"{"step":2,"goal":"The first name field has the focus"}"#,
+                r#"{"act":2,"step":2,"do":"focus","control":14}"#,
+            ])
+            .lines(&[
+                r#"{"step":3,"goal":"A moment has passed"}"#,
+                r#"{"act":3,"step":3,"do":"wait","ms":250}"#,
+            ])
+            .lines(&[r#"{"done":"Opened it, focused the field and waited."}"#])
+    });
+    let mut task = task("Open it, focus the first name field, then wait a moment");
+
+    assert_eq!(
+        rig.run(&mut task),
+        Outcome::Done("Opened it, focused the field and waited.".into())
+    );
+    assert_eq!(
+        rig.executed(),
+        [
+            "exec act 1: double 21",
+            "exec act 2: focus 14",
+            "exec act 3: wait 250",
+        ]
+    );
+    assert_eq!(
+        rig.screen.snapshot().focus,
+        Some(14),
+        "the focus stays where the model put it"
+    );
+    let states: Vec<ActState> = task
+        .queue()
+        .acts()
+        .iter()
+        .map(|act| act.state.clone())
+        .collect();
+    assert_eq!(
+        states,
+        [
+            ActState::Verified("Refresh was opened".into()),
+            ActState::Verified("First name is focused".into()),
+            ActState::Verified("waited 250 ms".into()),
+        ]
+    );
+}
+
+#[test]
+fn wait_then_done_in_one_reply_gets_a_fresh_look() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"The page has loaded"}"#,
+                r#"{"act":1,"step":1,"do":"wait","ms":5}"#,
+                r#"{"done":"The page has loaded."}"#,
+            ])
+            .lines(&[r#"{"done":"The page has loaded."}"#])
+    });
+    let mut task = task("wait for the page");
+
+    assert_eq!(
+        rig.run(&mut task),
+        Outcome::Done("The page has loaded.".into())
+    );
+    assert_eq!(
+        rig.model.prompts.len(),
+        2,
+        "the model must see the screen again after the wait"
+    );
+}
+
+#[test]
+fn focus_by_name_finds_a_text_field() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"The first name field has the focus"}"#,
+                r#"{"act":1,"step":1,"do":"focus","name":"First name"}"#,
+            ])
+            .lines(&[r#"{"done":"Focused it."}"#])
+    });
+    let mut task = task("focus the first name field");
+
+    assert_eq!(rig.run(&mut task), Outcome::Done("Focused it.".into()));
+    assert_eq!(rig.executed(), ["exec act 1: focus 14"]);
+}
+
+#[test]
+fn a_wait_is_proven_even_though_nothing_on_the_screen_changed() {
+    let mut rig = Rig::new(|model| {
+        model.lines(&[
+            r#"{"step":1,"goal":"The page has settled"}"#,
+            r#"{"act":1,"step":1,"do":"wait","ms":100}"#,
+        ])
+    });
+    let mut task = task("wait for the page");
+
+    rig.run(&mut task);
+    assert_eq!(
+        task.queue().acts()[0].state,
+        ActState::Verified("waited 100 ms".into())
+    );
+}
+
+#[test]
 fn the_first_action_starts_before_the_reply_has_ended() {
     let mut rig = Rig::new(|model| model.lines(&FILL));
     rig.run(&mut task(
@@ -513,7 +623,7 @@ fn a_malformed_reply_gets_one_specific_error_and_the_next_reply_recovers() {
     assert!(rig.position("model 1: cancelled") < rig.position("model 2: chunk 1"));
     let second = rig.prompt(2);
     assert!(second.contains(
-        r#"Last reply: Line 2 was rejected: "do" must be one of click, type, toggle, select, press, scroll, open, switch, drag. Lines before it were kept; nothing after it was read. Reply again from that line."#
+        r#"Last reply: Line 2 was rejected: "do" must be one of click, double, focus, type, toggle, select, press, scroll, open, switch, drag, wait. Lines before it were kept; nothing after it was read. Reply again from that line."#
     ));
     assert!(second.contains("step 1 queued, no actions yet: First name is Priya"));
 }

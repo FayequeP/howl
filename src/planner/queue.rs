@@ -325,7 +325,7 @@ impl StepQueue {
             .iter()
             .rev()
             .filter_map(|id| self.act(*id))
-            .find(|act| !matches!(act.action.op, Op::Inspect { .. }))
+            .find(|act| !matches!(act.action.op, Op::Inspect { .. } | Op::Wait { .. }))
             .filter(|act| !matches!(act.state, ActState::Verified(_)))
     }
 

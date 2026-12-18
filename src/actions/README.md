@@ -145,6 +145,13 @@ from the chord, the target window's title, class and process, and the app's stat
 - Has no side effects and is always routine. A wait that timed out did not happen;
   do not continue as if it had.
 
+**Focus**
+
+- Sets the keyboard focus to the control, bringing its window forward under a bounded
+  lease that is not restored afterwards, since the focus is the point. It runs only in
+  the foreground and is routine: it activates nothing, and the action that uses the
+  focus is classified on its own.
+
 ## Gestures and menus
 
 | Gesture | Pattern first | Input otherwise | `Verified` when |

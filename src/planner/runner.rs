@@ -840,7 +840,10 @@ impl Task {
 
 /// Whether `op` names pixels of the screenshot it was chosen on.
 fn points_into_screenshot(op: &Op) -> bool {
-    matches!(op, Op::Point { .. } | Op::Inspect { area: Some(_) })
+    matches!(
+        op,
+        Op::Point { .. } | Op::Inspect { area: Some(_) } | Op::Copy { .. }
+    )
 }
 
 /// Why a point or inspect action cannot be planned: the model does not see images, or
@@ -862,7 +865,7 @@ fn unseen(op: &Op, vision: bool, image: Option<&Image>) -> Option<String> {
             ..
         } => vec![*at, *to],
         Op::Point { at, .. } => vec![*at],
-        Op::Inspect { area: Some(area) } => vec![Point {
+        Op::Inspect { area: Some(area) } | Op::Copy { area } => vec![Point {
             x: area.x,
             y: area.y,
         }],
@@ -890,6 +893,7 @@ fn named(op: &Op, name: &str, table: &Snapshot) -> Result<ControlId, String> {
     let works_on = |role: &str| match op {
         Op::Type { .. } => matches!(role, "edit" | "document"),
         Op::Toggle { .. } => role == "checkbox",
+        Op::Focus { .. } => true,
         _ => !matches!(role, "edit" | "document" | "checkbox"),
     };
     let found: Vec<ControlId> = table

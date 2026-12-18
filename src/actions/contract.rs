@@ -3,12 +3,18 @@ use crate::uia::contract::{ElementRef, UiEvent};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Operation {
     Invoke,
+    /// A double click on an element, to open it.
+    DoubleClick,
+    /// Put the keyboard focus on an element.
+    Focus,
     SetValue(String),
     Append(String),
     AppendSpoken(String),
     Toggle,
     Select,
-    Scroll { lines: i32 },
+    Scroll {
+        lines: i32,
+    },
     Explorer(ExplorerCommand),
 }
 

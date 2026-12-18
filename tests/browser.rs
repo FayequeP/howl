@@ -13,6 +13,7 @@ use howlpc::{
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
+    sync::{Arc, Mutex},
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -683,4 +684,395 @@ fn websocket_accept(client_key: &str) -> String {
     output.push(capacity[((buffer << (6 - bits)) & 63) as usize] as char);
     output.push('=');
     output
+}
+
+/// A page with one button that renames itself Review, Send, Sent as it is clicked,
+/// recording each click so a test can tell how many landed.
+fn mock_button_page(clicks: Arc<Mutex<Vec<String>>>) -> (CdpBrowser, JoinHandle<()>) {
+    fn serve(mut stream: BufReader<TcpStream>, clicks: Arc<Mutex<Vec<String>>>) {
+        let enable = [
+            "Page.enable",
+            "DOM.enable",
+            "Accessibility.enable",
+            "Network.enable",
+            "Runtime.enable",
+        ];
+        let names = ["Review", "Send", "Sent"];
+        let mut commands = 0;
+        while let Some((opcode, data)) = read_frame(&mut stream) {
+            assert_eq!(opcode, 1);
+            let command = String::from_utf8(data).unwrap();
+            let id = command
+                .split_once(r#""id":"#)
+                .unwrap()
+                .1
+                .split(',')
+                .next()
+                .unwrap();
+            let method = command
+                .split_once(r#""method":""#)
+                .unwrap()
+                .1
+                .split('"')
+                .next()
+                .unwrap();
+            if commands < enable.len() {
+                assert_eq!(method, enable[commands]);
+            }
+            commands += 1;
+            let result = match method {
+                "Page.enable"
+                | "DOM.enable"
+                | "Accessibility.enable"
+                | "Network.enable"
+                | "Runtime.enable" => "{}".to_owned(),
+                "Page.getFrameTree" => {
+                    r#"{"frameTree":{"frame":{"id":"main","url":"about:blank"}}}"#.to_owned()
+                }
+                "Accessibility.getFullAXTree" | "Accessibility.getPartialAXTree" => {
+                    let name = names[clicks.lock().unwrap().len().min(names.len() - 1)];
+                    format!(
+                        r#"{{"nodes":[{{"backendDOMNodeId":41,"role":{{"value":"button"}},"name":{{"value":"{name}"}}}}]}}"#
+                    )
+                }
+                "DOM.resolveNode" => r#"{"object":{"objectId":"resolved-id"}}"#.to_owned(),
+                "Runtime.callFunctionOn" => {
+                    clicks.lock().unwrap().push(command.clone());
+                    r#"{"result":{"type":"boolean","value":true}}"#.to_owned()
+                }
+                "Runtime.releaseObject" => "{}".to_owned(),
+                _ => panic!("unexpected command {command}"),
+            };
+            let response = format!(r#"{{"id":{id},"result":{result}}}"#);
+            send_frame(stream.get_mut(), 0x81, response.as_bytes());
+        }
+    }
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let target = format!(
+            r#"{{"type":"page","webSocketDebuggerUrl":"ws://{address}/devtools/page/test"}}"#
+        );
+        let mut list = accept(&listener);
+        assert_eq!(request(&mut list)[0], "GET /json/list HTTP/1.1");
+        respond(list.get_mut(), &format!("[{target}]"));
+        let mut websocket = accept(&listener);
+        let headers = request(&mut websocket);
+        assert_eq!(headers[0], "GET /devtools/page/test HTTP/1.1");
+        let key = headers
+            .iter()
+            .find_map(|header| header.strip_prefix("Sec-WebSocket-Key: "))
+            .unwrap();
+        let accept_key = websocket_accept(key);
+        write!(websocket.get_mut(), "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept_key}\r\n\r\n").unwrap();
+        serve(websocket, clicks);
+    });
+    let browser = CdpBrowser::connect_http_endpoint(&format!("http://{address}")).unwrap();
+    (browser, server)
+}
+
+#[test]
+fn browser_focus_is_refused_on_a_background_only_route() {
+    let clicks = Arc::new(Mutex::new(Vec::new()));
+    let (mut browser, server) = mock_button_page(clicks.clone());
+    let target = browser.snapshot().elements[0].reference;
+    assert_eq!(
+        browser.execute(
+            &Action {
+                target,
+                operation: Operation::Focus,
+            },
+            Route::BackgroundOnly,
+        ),
+        Err(ActionError::Unavailable)
+    );
+    assert!(
+        clicks.lock().unwrap().is_empty(),
+        "focus must not reach the page in the background"
+    );
+    browser
+        .execute(
+            &Action {
+                target,
+                operation: Operation::Focus,
+            },
+            Route::ForegroundAllowed,
+        )
+        .unwrap();
+    assert_eq!(clicks.lock().unwrap().len(), 1);
+    drop(browser);
+    server.join().unwrap();
+}
+
+/// A headless Chrome on a free port, connected, or `None` when Chrome is not
+/// installed. The browser is killed when the returned guard drops.
+fn headless_chrome() -> Option<(CdpBrowser, Chrome)> {
+    let binary = if cfg!(windows) {
+        ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"]
+            .iter()
+            .filter_map(std::env::var_os)
+            .map(|root| {
+                std::path::PathBuf::from(root).join(r"Google\Chrome\Application\chrome.exe")
+            })
+            .find(|path| path.is_file())?
+    } else {
+        let path = std::env::var_os("PATH")?;
+        std::env::split_paths(&path)
+            .flat_map(|dir| {
+                [
+                    "google-chrome",
+                    "google-chrome-stable",
+                    "chromium",
+                    "chromium-browser",
+                ]
+                .map(|name| dir.join(name))
+            })
+            .find(|file| file.is_file())?
+    };
+    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .ok()?
+        .local_addr()
+        .ok()?
+        .port();
+    let profile = std::env::temp_dir().join(format!("howl-chrome-{}-{port}", std::process::id()));
+    let mut command = std::process::Command::new(binary);
+    command
+        .arg(format!("--remote-debugging-port={port}"))
+        .arg("--remote-debugging-address=127.0.0.1")
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .args([
+            "--headless",
+            "--disable-gpu",
+            "--no-first-run",
+            "--no-default-browser-check",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if cfg!(target_os = "linux") {
+        // Containers often lack the user namespaces Chrome's sandbox needs.
+        command.arg("--no-sandbox");
+    }
+    let child = command.arg("about:blank").spawn().ok()?;
+    let chrome = Chrome(child);
+    let endpoint = format!("http://127.0.0.1:{port}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        match CdpBrowser::connect_http_endpoint(&endpoint) {
+            Ok(browser) => return Some((browser, chrome)),
+            Err(_) if std::time::Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+struct Chrome(std::process::Child);
+
+impl Drop for Chrome {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Serve `html` at every request on a local port.
+fn serve_page(html: &str) -> (String, JoinHandle<()>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let html = html.to_owned();
+    let server = thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut headers = Vec::new();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                headers.push(line);
+            }
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                html.len()
+            );
+        }
+    });
+    (format!("http://{address}/"), server)
+}
+
+/// The name of the element with `role`, after a fresh look at the page.
+fn name_of(browser: &mut CdpBrowser, role: Role) -> Option<String> {
+    browser
+        .snapshot()
+        .elements
+        .into_iter()
+        .find(|element| element.role == role)
+        .map(|element| element.name)
+}
+
+#[test]
+#[ignore = "requires locally installed Chrome"]
+fn a_browser_double_click_clicks_exactly_twice() {
+    let Some((mut browser, _chrome)) = headless_chrome() else {
+        return;
+    };
+    let (url, _server) = serve_page(
+        r#"<script>let count = 0;</script>
+<button onclick="document.title = 'clicks:' + (++count)">Count</button>"#,
+    );
+    browser.navigate(&url).unwrap();
+    browser.wait_for_network_idle(QUIET, WAIT);
+    let button = browser
+        .snapshot()
+        .elements
+        .into_iter()
+        .find(|element| element.role == Role::Button)
+        .expect("the counter button");
+    browser
+        .execute(
+            &Action {
+                target: button.reference,
+                operation: Operation::DoubleClick,
+            },
+            Route::BackgroundOnly,
+        )
+        .unwrap();
+    assert_eq!(
+        name_of(&mut browser, Role::Document).as_deref(),
+        Some("clicks:2"),
+        "a double click is exactly two clicks"
+    );
+}
+
+#[test]
+#[ignore = "requires locally installed Chrome"]
+fn a_browser_double_click_fires_two_clicks_and_one_dblclick() {
+    let Some((mut browser, _chrome)) = headless_chrome() else {
+        return;
+    };
+    let (url, _server) = serve_page(
+        r#"<script>let clicks = 0, dblclicks = 0;
+let count = () => document.title = clicks + ' clicks, ' + dblclicks + ' dblclicks';</script>
+<button onclick="clicks += 1; count()" ondblclick="dblclicks += 1; count()">Count</button>
+<button ondblclick="this.textContent = 'Opened'">Folder</button>"#,
+    );
+    browser.navigate(&url).unwrap();
+    browser.wait_for_network_idle(QUIET, WAIT);
+    let button = browser
+        .snapshot()
+        .elements
+        .into_iter()
+        .find(|element| element.role == Role::Button && element.name == "Count")
+        .expect("the counter button");
+    browser
+        .execute(
+            &Action {
+                target: button.reference,
+                operation: Operation::DoubleClick,
+            },
+            Route::BackgroundOnly,
+        )
+        .unwrap();
+    assert_eq!(
+        name_of(&mut browser, Role::Document).as_deref(),
+        Some("2 clicks, 1 dblclicks")
+    );
+    let folder = browser
+        .snapshot()
+        .elements
+        .into_iter()
+        .find(|element| element.role == Role::Button && element.name == "Folder")
+        .expect("the folder button");
+    browser
+        .execute(
+            &Action {
+                target: folder.reference,
+                operation: Operation::DoubleClick,
+            },
+            Route::BackgroundOnly,
+        )
+        .unwrap();
+    assert!(
+        browser
+            .snapshot()
+            .elements
+            .iter()
+            .any(|element| element.name == "Opened"),
+        "an ondblclick-only item is opened"
+    );
+}
+
+#[test]
+#[ignore = "requires locally installed Chrome"]
+fn a_browser_double_click_does_not_fire_on_a_control_disabled_by_the_second_click() {
+    let Some((mut browser, _chrome)) = headless_chrome() else {
+        return;
+    };
+    let (url, _server) = serve_page(
+        r#"<script>let clicks = 0, dblclicks = 0;
+let count = () => document.title = clicks + ' clicks, ' + dblclicks + ' dblclicks';</script>
+<button onclick="clicks += 1; if (clicks === 2) this.disabled = true; count()" ondblclick="dblclicks += 1; count()">Count</button>"#,
+    );
+    browser.navigate(&url).unwrap();
+    browser.wait_for_network_idle(QUIET, WAIT);
+    let button = browser
+        .snapshot()
+        .elements
+        .into_iter()
+        .find(|element| element.role == Role::Button)
+        .expect("the counter button");
+    let result = browser.execute(
+        &Action {
+            target: button.reference,
+            operation: Operation::DoubleClick,
+        },
+        Route::BackgroundOnly,
+    );
+    let verified = result.map(|receipt| EventVerifier.verify(receipt, &mut browser, SHORT));
+    assert_ne!(
+        verified,
+        Ok(Verification::Verified),
+        "a control the clicks disabled is not double-clicked"
+    );
+    assert_eq!(
+        name_of(&mut browser, Role::Document).as_deref(),
+        Some("2 clicks, 0 dblclicks")
+    );
+}
+
+#[test]
+#[ignore = "requires locally installed Chrome"]
+fn a_browser_double_click_stops_if_the_control_changes_after_the_first_click() {
+    let Some((mut browser, _chrome)) = headless_chrome() else {
+        return;
+    };
+    let (url, _server) = serve_page(
+        r#"<script>let clicks = 0;</script>
+<button onclick="clicks += 1; this.textContent = clicks === 2 ? 'Send' : clicks > 2 ? 'Sent' : 'Review'">Review</button>"#,
+    );
+    browser.navigate(&url).unwrap();
+    browser.wait_for_network_idle(QUIET, WAIT);
+    let button = browser
+        .snapshot()
+        .elements
+        .into_iter()
+        .find(|element| element.role == Role::Button)
+        .expect("the Review button");
+    assert_eq!(button.name, "Review");
+    let _ = browser.execute(
+        &Action {
+            target: button.reference,
+            operation: Operation::DoubleClick,
+        },
+        Route::BackgroundOnly,
+    );
+    assert_eq!(
+        name_of(&mut browser, Role::Button).as_deref(),
+        Some("Send"),
+        "the second click must not land on the control the first one changed"
+    );
 }

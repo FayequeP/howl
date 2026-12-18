@@ -552,7 +552,10 @@ pub fn classify(action: &Action, snapshot: &Snapshot) -> Impact {
     }
     let window = snapshot.window.as_str();
     match &action.op {
-        Op::Click { .. } => target.map_or(Impact::Routine, |row| activation(row, snapshot)),
+        Op::Click { .. } | Op::Double { .. } => {
+            target.map_or(Impact::Routine, |row| activation(row, snapshot))
+        }
+        Op::Focus { .. } | Op::Wait { .. } => Impact::Routine,
         // A toggle or a choice can end in a real click on the control, so each
         // gets every rule a click gets, and any control it flips counts as a switch.
         Op::Toggle { .. } => first_sensitive([
@@ -580,7 +583,7 @@ pub fn classify(action: &Action, snapshot: &Snapshot) -> Impact {
             .first()
             .copied()
             .unwrap_or(Impact::Routine),
-        Op::Inspect { .. } => Impact::Routine,
+        Op::Inspect { .. } | Op::Copy { .. } => Impact::Routine,
     }
 }
 
@@ -714,6 +717,9 @@ pub fn describe_with(op: &Op, snapshot: &Snapshot, show: &dyn Fn(Slot<'_>) -> St
     };
     let what = match op {
         Op::Click { control: id } => format!("Click {}", control(*id)),
+        Op::Double { control: id } => format!("Double-click {}", control(*id)),
+        Op::Focus { control: id } => format!("Focus {}", control(*id)),
+        Op::Wait { ms } => return format!("Wait {ms} ms"),
         Op::Toggle { control: id } => format!("Toggle {}", control(*id)),
         Op::Type { control: id, text } => {
             format!("Type {} into {}", show(Slot::Text(text)), control(*id))
@@ -754,6 +760,7 @@ pub fn describe_with(op: &Op, snapshot: &Snapshot, show: &dyn Fn(Slot<'_>) -> St
                 Pointer::Drag(to) => format!("Drag {what} from {x},{y} to {},{}", to.x, to.y),
             }
         }
+        Op::Copy { .. } => return "Copy".to_owned(),
         Op::Inspect { area: None } => "Look at the whole window".to_owned(),
         Op::Inspect { area: Some(area) } => format!(
             "Look closer at {}x{} pixels from {},{}",

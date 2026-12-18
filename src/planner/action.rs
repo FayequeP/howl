@@ -32,6 +32,18 @@ pub enum Op {
     Click {
         control: ControlId,
     },
+    /// Double-click `control`, to open the item or file it stands for.
+    Double {
+        control: ControlId,
+    },
+    /// Put the keyboard focus on `control`, such as a field before pressing keys.
+    Focus {
+        control: ControlId,
+    },
+    /// Do nothing for `ms` milliseconds, then look at the screen again.
+    Wait {
+        ms: u32,
+    },
     Type {
         control: ControlId,
         text: String,
@@ -75,12 +87,20 @@ pub enum Op {
     Inspect {
         area: Option<Area>,
     },
+    /// Put a picture of `area` of the screenshot on the clipboard, for the user to
+    /// paste, only when the user asked to copy.
+    Copy {
+        area: Area,
+    },
 }
 
 impl Op {
     pub fn verb(&self) -> &'static str {
         match self {
             Op::Click { .. } => "click",
+            Op::Double { .. } => "double",
+            Op::Focus { .. } => "focus",
+            Op::Wait { .. } => "wait",
             Op::Type { .. } => "type",
             Op::Toggle { .. } => "toggle",
             Op::Select { .. } => "select",
@@ -97,24 +117,35 @@ impl Op {
                 Pointer::Drag(_) => "drag",
             },
             Op::Inspect { .. } => "inspect",
+            Op::Copy { .. } => "copy",
         }
     }
 
     /// Whether the action needs a model that sees the screenshot.
     pub fn sees(&self) -> bool {
-        matches!(self, Op::Point { .. } | Op::Inspect { .. })
+        matches!(
+            self,
+            Op::Point { .. } | Op::Inspect { .. } | Op::Copy { .. }
+        )
     }
 
     pub fn control(&self) -> Option<ControlId> {
         match self {
             Op::Click { control }
+            | Op::Double { control }
+            | Op::Focus { control }
             | Op::Type { control, .. }
             | Op::Toggle { control }
             | Op::Select { control, .. }
             | Op::Scroll { control, .. }
             | Op::Drag { control, .. } => Some(*control),
             Op::Press { control, .. } => *control,
-            Op::Open { .. } | Op::Switch { .. } | Op::Point { .. } | Op::Inspect { .. } => None,
+            Op::Open { .. }
+            | Op::Switch { .. }
+            | Op::Wait { .. }
+            | Op::Point { .. }
+            | Op::Inspect { .. }
+            | Op::Copy { .. } => None,
         }
     }
 
@@ -126,9 +157,15 @@ impl Op {
         }
     }
 
-    /// Aim a click, typing or toggle at `id`, once its named control is found.
+    /// Aim a click, double-click, focus, typing or toggle at `id`, once its named
+    /// control is found.
     pub fn aim(&mut self, id: ControlId) {
-        if let Op::Click { control } | Op::Type { control, .. } | Op::Toggle { control } = self {
+        if let Op::Click { control }
+        | Op::Double { control }
+        | Op::Focus { control }
+        | Op::Type { control, .. }
+        | Op::Toggle { control } = self
+        {
             *control = id;
         }
     }
@@ -137,6 +174,9 @@ impl Op {
     pub fn signature(&self) -> String {
         match self {
             Op::Click { control } | Op::Toggle { control } => format!("{} {control}", self.verb()),
+            Op::Double { control } => format!("double {control}"),
+            Op::Focus { control } => format!("focus {control}"),
+            Op::Wait { ms } => format!("wait {ms}"),
             Op::Type { control, text } => format!("type {control} {text:?}"),
             Op::Select { control, option } => format!("select {control} {option:?}"),
             Op::Press { control, keys } => format!("press {control:?} {keys}"),
@@ -148,6 +188,7 @@ impl Op {
                 format!("{} at {},{} {pointer:?}", self.verb(), at.x, at.y)
             }
             Op::Inspect { area } => format!("inspect {area:?}"),
+            Op::Copy { area } => format!("copy {area:?}"),
         }
     }
 }
