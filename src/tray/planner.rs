@@ -538,7 +538,8 @@ fn log_target(element: &Element, op: &Op, words: &str, typed: &Typed, seen: &[St
 }
 
 /// A control's name as [`activity_log::control_text`] writes it, or as "a window" when
-/// that repeats or holds a window title in `seen`, as [`names_a_window`] judges it.
+/// the name, as it is or as written, repeats or holds a window title in `seen`, as
+/// [`activity_log::names_a_window`] judges it.
 fn log_control(
     name: &str,
     role: Role,
@@ -547,6 +548,9 @@ fn log_control(
     words: &str,
     seen: &[String],
 ) -> String {
+    if activity_log::names_a_window(seen, name) {
+        return activity_log::window_label(None, typed);
+    }
     unless_a_window(
         activity_log::control_text(name, role, operation, typed, words),
         typed,
@@ -557,31 +561,11 @@ fn log_control(
 /// `label` as the activity log may hold it: "a window" when it repeats or holds a window
 /// title in `seen`.
 fn unless_a_window(label: String, typed: &Typed, seen: &[String]) -> String {
-    if names_a_window(seen, &label) {
+    if activity_log::names_a_window(seen, &label) {
         activity_log::window_label(None, typed)
     } else {
         label
     }
-}
-
-/// Whether `text`, as the activity log would write it, repeats or holds a window title
-/// in `seen`, as a point's label or the element under a point can. Case and runs of
-/// spaces are ignored.
-fn names_a_window(seen: &[String], text: &str) -> bool {
-    let logged = |text: &str| {
-        activity_log::whole(text)
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_lowercase()
-    };
-    let text = logged(text);
-    seen.iter().any(|caption| {
-        open::quotes_caption(&text, caption) || {
-            let caption = logged(caption);
-            caption != "-" && text.contains(&caption)
-        }
-    })
 }
 
 /// A control's name as [`log_control`] wrote it, quoted as [`safety::describe`] quotes a
@@ -691,9 +675,9 @@ impl State<'_, '_> {
     }
 
     /// Whether `text` repeats or holds a window title the task listed or read, as
-    /// [`names_a_window`] judges it.
+    /// [`activity_log::names_a_window`] judges it.
     fn names_a_window(&self, text: &str) -> bool {
-        names_a_window(&self.seen_windows, text)
+        activity_log::names_a_window(&self.seen_windows, text)
     }
 
     /// A control's name as [`log_control`] names it in this task.
@@ -772,7 +756,9 @@ impl State<'_, '_> {
                     activity_log::window_label(None, &typed)
                 }
                 Slot::App(text) => safety::quote(&typed.hide(&open::for_log(text)), 60),
-                Slot::Option(text) | Slot::Label(text) => safety::quote(&typed.hide(text), 60),
+                Slot::Option(text) | Slot::Label(text) => {
+                    safety::quote(&typed.hide(&open::for_log(text)), 60)
+                }
             }),
         };
         let action = match (op, loop_operation(op)) {
@@ -794,20 +780,30 @@ impl State<'_, '_> {
     /// control, or for a drag both, as "Report.txt onto Archive".
     fn control_name(&self, op: &Op) -> Option<String> {
         let operation = loop_operation(op);
-        let names = op
+        let controls = op
             .controls()
             .into_iter()
             .map(|control| {
-                self.element_of(control).map(|element| {
-                    self.log_control(&element.name, element.role, operation.as_ref())
-                })
+                self.element_of(control)
+                    .map(|element| (element.name.as_str(), element.role))
             })
             .collect::<Option<Vec<_>>>()?;
-        Some(unless_a_window(
-            names.join(" onto "),
-            &self.typed,
-            &self.seen_windows,
-        ))
+        Some(self.log_controls(&controls, operation.as_ref()))
+    }
+
+    /// `controls`, by name and role, named for the activity log as [`log_control`] names
+    /// each and joined as "Report.txt onto Archive", or as "a window" when they repeat or
+    /// hold a window title the task saw, as they are or joined as written.
+    fn log_controls(&self, controls: &[(&str, Role)], operation: Option<&Operation>) -> String {
+        let names: Vec<&str> = controls.iter().map(|(name, _)| *name).collect();
+        if self.names_a_window(&names.join(" onto ")) {
+            return activity_log::window_label(None, &self.typed);
+        }
+        let labels: Vec<String> = controls
+            .iter()
+            .map(|(name, role)| self.log_control(name, *role, operation))
+            .collect();
+        unless_a_window(labels.join(" onto "), &self.typed, &self.seen_windows)
     }
 
     /// Write the user's answer about `op` to the activity log.
@@ -1166,15 +1162,14 @@ impl State<'_, '_> {
         }
         let approved = approved_any;
         let (instruction, _, words) = self.log_words(&action.op);
-        let control = spots
+        let found: Vec<(&str, Role)> = spots
             .iter()
             .filter_map(|spot| spot.found.as_ref())
             .filter(|found| !found.name.trim().is_empty())
-            .map(|found| self.log_control(&found.name, found.role, None))
-            .collect::<Vec<_>>()
-            .join(" onto ");
-        let control = unless_a_window(control, &self.typed, &self.seen_windows);
-        let control = if control.is_empty() {
+            .map(|found| (found.name.as_str(), found.role))
+            .collect();
+        let control = self.log_controls(&found, None);
+        let control = if found.is_empty() {
             "-".to_owned()
         } else {
             control
@@ -7320,7 +7315,9 @@ mod tests {
     /// Name field, approving the first question and declining any later one. The field
     /// fills in while the write is shown when `filled_in_preview`, and otherwise turns
     /// unreadable as the first question is answered. Returns each question's reason.
-    fn unrequested_write_with_the_field_changing(filled_in_preview: bool) -> (Rig, Vec<&'static str>) {
+    fn unrequested_write_with_the_field_changing(
+        filled_in_preview: bool,
+    ) -> (Rig, Vec<&'static str>) {
         struct ChangingInPreview(Rc<RefCell<Option<String>>>, bool);
         impl Presenter for ChangingInPreview {
             fn stopped(&self) -> bool {
@@ -8060,6 +8057,152 @@ mod tests {
         for value in ["demo@example.invalid", "SyntheticDraftBody"] {
             assert_hidden(lines, value);
         }
+    }
+
+    /// A window whose caption also holds a mail draft, and a control named the same.
+    const CAPTION_WITH_MAILTO: &str =
+        "PrivateRoster - mailto:demo@example.invalid?body=SyntheticDraftBody";
+
+    #[test]
+    fn a_label_that_copies_a_caption_holding_a_mail_draft_is_logged_as_a_window() {
+        let lines = logged_run(
+            CAPTION_WITH_MAILTO,
+            &[(Role::Button, CAPTION_WITH_MAILTO)],
+            &[r#"{"act":STEP,"step":STEP,"do":"click","control":1,"confirm":"Use this draft?"}"#],
+            "choose the current draft",
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("by you")),
+            "{lines:#?}"
+        );
+        assert_hidden(&lines, "PrivateRoster");
+        assert_no_mailto_data(&lines);
+    }
+
+    #[test]
+    fn a_declined_control_that_copies_a_caption_holding_a_mail_draft_is_noted_as_a_window() {
+        let caption = "Delete PrivateRoster - mailto:demo@example.invalid?body=SyntheticDraftBody";
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(caption, &[(Role::Button, caption)], &rig.log);
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"The entry is removed"}"#,
+            r#"{"act":1,"step":1,"do":"click","control":1}"#,
+        ]]);
+        let ended = rig.run(
+            &mut task("remove this entry"),
+            &mut model,
+            false,
+            usize::MAX,
+        );
+        assert!(rig.actions().is_empty());
+        let note = ended.note.expect("a decline leaves a note");
+        assert!(note.contains("You declined"), "{note}");
+        let mut lines = rig.log_lines();
+        lines.push(Entry::note(&note).line());
+        assert_hidden(&lines, "PrivateRoster");
+        assert_no_mailto_data(&lines);
+    }
+
+    #[test]
+    fn an_administrator_block_on_a_caption_holding_a_mail_draft_never_names_it() {
+        let caption = "PrivateRoster - Run as administrator mailto:demo@example.invalid";
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(caption, &[(Role::Button, caption)], &rig.log);
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"Open the tool"}"#,
+            r#"{"act":1,"step":1,"do":"click","control":1}"#,
+        ]]);
+        let ended = rig.run(&mut task("use the button"), &mut model, true, usize::MAX);
+        assert_eq!(ended.result.outcome, StepOutcome::Blocked);
+        assert!(rig.actions().is_empty());
+        let mut lines = rig.log_lines();
+        lines.push(Entry::note(&ended.note.expect("a block leaves a note")).line());
+        assert_hidden(&lines, "PrivateRoster");
+        assert_hidden(&lines, "demo@example.invalid");
+    }
+
+    #[test]
+    fn a_point_on_an_element_that_copies_a_caption_holding_a_mail_draft_logs_a_window() {
+        let mut rig = split_rig(Some(found(CAPTION_WITH_MAILTO, Role::Button, 501)), None);
+        rig.desk.windows[0] = Window::new(CAPTION_WITH_MAILTO, &[], &rig.log);
+        let mut script = one_point(CLICK_AT);
+        rig.run(&mut task("use the button"), &mut script, true, usize::MAX);
+        assert!(pointed(&rig), "{:?}", rig.actions());
+        let lines = rig.log_lines();
+        assert!(
+            lines.iter().any(|line| line.contains("control: a window")),
+            "{lines:#?}"
+        );
+        assert_hidden(&lines, "PrivateRoster");
+        assert_no_mailto_data(&lines);
+    }
+
+    #[test]
+    fn a_direct_click_on_a_control_named_like_its_window_never_logs_the_caption() {
+        let caption = "PrivateRoster - Notes";
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(caption, &[(Role::Button, caption)], &rig.log);
+        let mut model = model(&[]);
+        tray_instruction(&mut rig, &format!("click {caption}"), &mut model);
+        assert!(model.prompts.is_empty(), "the grammar ran it");
+        assert_eq!(rig.actions(), [format!("click {caption}")]);
+        let lines = rig.log_lines();
+        assert!(
+            lines.iter().any(|line| line.contains("result: done")),
+            "{lines:#?}"
+        );
+        assert_hidden(&lines, "PrivateRoster");
+    }
+
+    #[test]
+    fn a_mail_draft_label_after_typing_mailto_is_still_hidden() {
+        let lines = logged_run(
+            "Links",
+            &[(Role::Edit, "Filter"), (Role::Button, MAILTO)],
+            &[
+                r#"{"act":STEP,"step":STEP,"do":"type","control":1,"text":"mailto"}"#,
+                r#"{"act":STEP,"step":STEP,"do":"click","control":2,"confirm":"Use this link?"}"#,
+            ],
+            "type mailto into Filter then click the link",
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("by you")),
+            "{lines:#?}"
+        );
+        assert_no_mailto_data(&lines);
+    }
+
+    #[test]
+    fn a_point_whose_label_holds_a_mail_draft_never_logs_it() {
+        let mut rig = split_rig(Some(found(MAILTO, Role::Button, 501)), None);
+        let mut script = one_point(
+            r#"{"act":1,"step":1,"do":"click","at":[90,90],"what":"mailto:demo@example.invalid?body=SyntheticDraftBody","confirm":"Use this?"}"#,
+        );
+        rig.run(&mut task("use the button"), &mut script, true, usize::MAX);
+        assert!(pointed(&rig), "{:?}", rig.actions());
+        let lines = rig.log_lines();
+        assert!(
+            lines.iter().any(|line| line.contains("by you")),
+            "{lines:#?}"
+        );
+        assert_no_mailto_data(&lines);
+    }
+
+    #[test]
+    fn a_select_option_that_holds_a_mail_draft_is_never_logged() {
+        let lines = logged_run(
+            "Links",
+            &[(Role::Other, "Links"), (Role::Button, MAILTO)],
+            &[
+                r#"{"act":STEP,"step":STEP,"do":"select","control":1,"option":"mailto:demo@example.invalid?body=SyntheticDraftBody","confirm":"Select this?"}"#,
+            ],
+            "choose the link",
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("by you")),
+            "{lines:#?}"
+        );
+        assert_no_mailto_data(&lines);
     }
 
     #[test]

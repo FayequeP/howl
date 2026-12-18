@@ -406,12 +406,13 @@ fn instruction_text(clause: &str, operation: Option<&Operation>) -> String {
 /// replaced, and an instruction whose typed text cannot be picked out is hidden whole.
 /// Text the request typed before, in `typed`, is hidden from the user's words too, as
 /// [`Typed::hide`] hides it.
+/// A mail draft or a link's query is hidden first, and an instruction that names a window
+/// the run acted in is hidden whole.
 fn instruction_after(clause: &str, operation: Option<&Operation>, typed: &Typed) -> String {
-    open::for_log(&typed_hidden(clause, operation, typed))
-}
-
-/// [`instruction_after`] before a mail draft or a link's query is hidden from it.
-fn typed_hidden(clause: &str, operation: Option<&Operation>, typed: &Typed) -> String {
+    if typed.names_a_window(clause) {
+        return HIDDEN_INSTRUCTION.to_string();
+    }
+    let clause = open::for_log(clause);
     let clause = clause.trim();
     let (parts, words) = typed.split(None);
     let earlier = || hide(clause, &parts, &words).unwrap_or_else(|| clause.to_string());
@@ -445,7 +446,10 @@ pub fn control_text(
     typed: &Typed,
     instruction: &str,
 ) -> String {
-    let label = open::for_log(&typed.hide_with(name, operation.and_then(typed_text)));
+    if typed.names_a_window(name) {
+        return window_label(None, typed);
+    }
+    let label = typed.hide_with(&open::for_log(name), operation.and_then(typed_text));
     match role {
         Role::Edit => "edit box".into(),
         Role::Document => "document".into(),
@@ -479,10 +483,14 @@ fn gesture_controls(
 
 /// The text a task, replay or command has typed so far, so text an app shows later,
 /// such as a label or a title that repeats it, is logged without it. A run of character
-/// key presses counts as one typed value.
+/// key presses counts as one typed value. It also keeps the captions of the windows the
+/// run acted in, which a control's name or the instruction may repeat but the log never
+/// names.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Typed {
     values: Vec<Vec<Glyph>>,
+    /// The captions of the windows the run acted in.
+    windows: Vec<String>,
     /// The values that are runs of key presses the next character key extends.
     open: Vec<usize>,
     /// A step that may have moved the focus came after the open runs: the next character
@@ -491,6 +499,19 @@ pub struct Typed {
 }
 
 impl Typed {
+    /// Remember `caption`, a window the run acts in, so the log never names it.
+    pub fn see_window(&mut self, caption: &str) {
+        if !caption.trim().is_empty() && !self.windows.iter().any(|seen| seen == caption) {
+            self.windows.push(caption.to_owned());
+        }
+    }
+
+    /// Whether `text` repeats or holds a window caption this run acted in, as
+    /// [`names_a_window`] judges it.
+    pub fn names_a_window(&self, text: &str) -> bool {
+        names_a_window(&self.windows, text)
+    }
+
     /// Remember the text `operation` types, if any. Any action ends a run of keys.
     pub fn note(&mut self, operation: Option<&Operation>) {
         self.end_runs();
@@ -909,6 +930,26 @@ pub fn whole(text: &str) -> String {
         "" => "-".into(),
         clean => clean.to_owned(),
     }
+}
+
+/// Whether `text`, as the activity log would write it, repeats or holds a window caption
+/// in `seen`, as a control's name, a point's label or the element under a point can. Case
+/// and runs of spaces are ignored.
+pub fn names_a_window(seen: &[String], text: &str) -> bool {
+    let logged = |text: &str| {
+        whole(text)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    let text = logged(text);
+    seen.iter().any(|caption| {
+        open::quotes_caption(&text, caption) || {
+            let caption = logged(caption);
+            caption != "-" && text.contains(&caption)
+        }
+    })
 }
 
 /// UTC, to the second: `2026-12-16T05:12:03Z`.
@@ -1972,6 +2013,7 @@ mod tests {
                     quality: TreeQuality::Usable,
                     elements: CONTROLS
                         .iter()
+                        .chain([(Role::Button, "Delete PrivateRoster")].iter())
                         .zip(1..)
                         .map(|((role, name), id)| Element {
                             reference: ElementRef { snapshot: 1, id },
@@ -2087,6 +2129,10 @@ mod tests {
                 self.log
                     .record(Entry::replay(TASK, &event, &mut self.typed));
             }
+
+            fn in_window(&mut self, caption: &str) {
+                self.typed.see_window(caption);
+            }
         }
 
         fn control(role: Role, name: &str, operation: TaskOperation) -> TaskStep {
@@ -2137,6 +2183,37 @@ mod tests {
                 person.stop_at = stop_at;
                 replay(task, desk, person, &FixedPolicy, Duration::from_millis(50));
             })
+        }
+
+        #[test]
+        fn a_replay_never_logs_a_saved_control_named_like_the_window_in_front() {
+            let caption = "Delete PrivateRoster";
+            let lines = logged("replay-caption", |desk, person| {
+                desk.0.programs[0].1 = caption.into();
+                person.answer = Answer::Approved;
+                replay(
+                    &task(caption),
+                    desk,
+                    person,
+                    &FixedPolicy,
+                    Duration::from_millis(50),
+                );
+                assert_eq!(desk.windows()[0].title, caption);
+            });
+            assert!(
+                lines.iter().any(|line| line.contains("approved by you")),
+                "{lines:#?}"
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("action: click | result: done")),
+                "{lines:#?}"
+            );
+            assert!(
+                !lines.iter().any(|line| line.contains("PrivateRoster")),
+                "{lines:#?}"
+            );
         }
 
         #[test]

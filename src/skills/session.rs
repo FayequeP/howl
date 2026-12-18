@@ -480,6 +480,9 @@ pub trait ReplayUi {
     fn ask(&mut self, request: &Confirmation) -> bool;
     /// Note what the replay did, such as for an activity log.
     fn record(&mut self, _event: ReplayEvent<'_>) {}
+    /// The replay reads the controls of the window titled `caption`, in front, which a
+    /// record of it never names.
+    fn in_window(&mut self, _caption: &str) {}
 }
 
 /// What a replay did, in order: it started, ran actions, and ended.
@@ -976,6 +979,7 @@ impl ReplayHost for LoopHost<'_> {
             self.scope = None;
             return unavailable;
         };
+        self.ui.in_window(&front.title);
         if self
             .scope
             .as_ref()

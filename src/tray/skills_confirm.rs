@@ -112,11 +112,12 @@ fn logged(parts: &[Part], typed: &Typed, value: Option<&str>) -> String {
     parts
         .iter()
         .map(|part| match part {
-            Part::Given(text) => typed.hide_with(text, value),
+            Part::Given(text) => typed.hide_with(&open::for_log(text), value),
             Part::Words(text) | Part::Keys(text) => text.clone(),
             Part::Control { role, name } => {
                 let label = control_text(name, *role, typing.as_ref(), typed, "");
                 match role {
+                    _ if typed.names_a_window(name) => label,
                     Role::Button => format!("button \"{label}\""),
                     Role::Checkbox => format!("checkbox \"{label}\""),
                     Role::Edit | Role::Document | Role::Other => label,
