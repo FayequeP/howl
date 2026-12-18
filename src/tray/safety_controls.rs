@@ -20,6 +20,15 @@ use std::{
 #[allow(unsafe_code)]
 pub mod native;
 
+#[cfg(windows)]
+use native::pointer_moved_off as moved_off;
+
+/// Without the input hooks, nothing tells where the pointer went.
+#[cfg(not(windows))]
+fn moved_off() -> bool {
+    false
+}
+
 /// A confirmation box not answered within this time counts as no.
 pub const CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the outline and label stay up before an action runs, and again after
@@ -33,6 +42,9 @@ pub const TOUCH_GRACE_MS: u32 = 400;
 pub const RESUME_GRACE_MS: u32 = 300;
 /// The pointer must move this far, in pixels, before it counts as the user's hand.
 pub const TOUCH_DISTANCE: i32 = 16;
+/// An untagged move to the exact point Howl just put the pointer, this soon after, is
+/// Windows echoing Howl's own move, as a Remote Desktop session does about 18 ms later.
+pub const ECHO_MS: u32 = 100;
 /// After Howl's own action is dispatched, untagged injected input that arrives this
 /// soon is still that action's side effect, not the user's.
 pub const DISPATCH_SETTLE: Duration = Duration::from_millis(250);
@@ -372,7 +384,7 @@ impl Presenter for GuardedPresenter<'_> {
     }
 
     fn paused(&self) -> bool {
-        self.controls.pause.is_paused()
+        paused_now(&self.controls.pause, moved_off)
     }
 
     fn about_to_act(&mut self, preview: &Preview) -> Proceed {
@@ -451,7 +463,17 @@ pub struct InputWatch {
     armed_at: u32,
     anchor: Option<(i32, i32)>,
     grace: u32,
+    /// Where Howl's latest pointer moves put the pointer, and when, each until echoed.
+    placed: [Option<(i32, i32, u32)>; PLACED_MOVES],
+    next: usize,
+    /// Where Howl's last move put the pointer, and where the last move from anyone did.
+    latest: Option<(i32, i32)>,
+    pointer: Option<(i32, i32)>,
 }
+
+/// Howl's pointer moves remembered for their echo: a drag glides in fewer steps than
+/// this within [`ECHO_MS`].
+const PLACED_MOVES: usize = 16;
 
 impl InputWatch {
     /// Start watching at `at` milliseconds, with the pointer at `cursor` when known.
@@ -460,6 +482,10 @@ impl InputWatch {
             armed_at: at,
             anchor: cursor,
             grace: TOUCH_GRACE_MS,
+            placed: [None; PLACED_MOVES],
+            next: 0,
+            latest: None,
+            pointer: None,
         }
     }
 
@@ -481,13 +507,31 @@ impl InputWatch {
     /// Howl's own input (`ours`, see [`howl_input`]) and Esc, which belongs to the
     /// double-Esc stop, never pause. Input other programs inject on the user's behalf,
     /// such as the On-Screen Keyboard or a remote-desktop tool, does.
+    /// An untagged move to the exact point one of Howl's own moves put the pointer within
+    /// [`ECHO_MS`] before is that move's echo, which Windows sends once per move.
     pub fn touched(&mut self, input: Input, at: u32, ours: bool) -> bool {
+        if let Input::MouseMove { x, y } = input {
+            self.pointer = Some((x, y));
+        }
         if ours {
+            if let Input::MouseMove { x, y } = input {
+                self.placed[self.next] = Some((x, y, at));
+                self.next = (self.next + 1) % PLACED_MOVES;
+                self.latest = Some((x, y));
+            }
             return false;
         }
         let settling = at.wrapping_sub(self.armed_at) < self.grace;
         match input {
             Input::MouseMove { x, y } => {
+                if let Some(echoed) = self.placed.iter_mut().find(|placed| {
+                    placed.is_some_and(|(px, py, put)| {
+                        (px, py) == (x, y) && at.wrapping_sub(put) < ECHO_MS
+                    })
+                }) {
+                    *echoed = None;
+                    return false;
+                }
                 let Some((left, top)) = self.anchor else {
                     self.anchor = Some((x, y));
                     return false;
@@ -503,6 +547,22 @@ impl InputWatch {
             Input::MouseButton | Input::Wheel | Input::KeyDown(_) => !settling,
         }
     }
+}
+
+impl InputWatch {
+    /// True when the pointer is not where Howl's last move put it. A move onto one of
+    /// Howl's earlier points looks like Windows echoing that move, so it does not pause
+    /// as it lands, but it may be the user's hand: Howl checks this before it lets go
+    /// of a button, so a drag never drops where the user moved the pointer.
+    pub fn moved_off(&self) -> bool {
+        self.latest.is_some() && self.pointer != self.latest
+    }
+}
+
+/// Whether the command is paused. Just before Howl lets go of a mouse button, a pointer
+/// that `moved_off` where Howl put it counts as the user's touch too.
+pub fn paused_now(pause: &PauseLatch, moved_off: impl FnOnce() -> bool) -> bool {
+    pause.is_paused() || (howlpc::actions::input::releasing() && moved_off())
 }
 
 /// A key or mouse button down.
@@ -591,6 +651,7 @@ mod tests {
         actions::{
             FixtureExecutor,
             contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route},
+            input::{self, InputSink, InputStep, PlayError},
         },
         core::contract::{Scope, SplitScope, StepOutcome},
         safety::contract::Impact,
@@ -719,6 +780,172 @@ mod tests {
         assert!(watch.touched(Input::KeyDown(0x41), 2_000, false));
         assert!(watch.touched(Input::Wheel, 2_000, false));
         assert!(watch.touched(Input::MouseButton, 2_000, false));
+    }
+
+    #[test]
+    fn windows_echoing_howl_s_own_pointer_moves_is_not_the_user() {
+        let mut watch = InputWatch::new(0, Some((100, 100)));
+        // A drag glides in steps 15 ms apart; over Remote Desktop, Windows sends an
+        // untagged move to each point about 18 ms after Howl put the pointer there.
+        for (x, at) in [(731, 5_000), (760, 5_015), (790, 5_030)] {
+            assert!(!watch.touched(Input::MouseMove { x, y: 385 }, at, true));
+        }
+        assert!(!watch.touched(Input::MouseMove { x: 731, y: 385 }, 5_018, false));
+        assert!(!watch.touched(Input::MouseMove { x: 760, y: 385 }, 5_034, false));
+        assert!(!watch.touched(Input::MouseMove { x: 790, y: 385 }, 5_050, false));
+    }
+
+    #[test]
+    fn the_user_moving_clicking_or_typing_after_howl_moved_the_pointer_still_pauses() {
+        let howl_moved = || {
+            let mut watch = InputWatch::new(0, Some((100, 100)));
+            assert!(!watch.touched(Input::MouseMove { x: 731, y: 385 }, 5_000, true));
+            watch
+        };
+        // Anywhere but the exact point Howl put the pointer.
+        assert!(howl_moved().touched(Input::MouseMove { x: 732, y: 385 }, 5_010, false));
+        assert!(howl_moved().touched(Input::MouseMove { x: 300, y: 300 }, 5_010, false));
+        // The same point, but too long after Howl moved there to be its echo.
+        assert!(howl_moved().touched(Input::MouseMove { x: 731, y: 385 }, 5_000 + ECHO_MS, false));
+        // Each of Howl's moves is echoed once; the pointer arriving there again is a hand.
+        let mut watch = howl_moved();
+        assert!(!watch.touched(Input::MouseMove { x: 731, y: 385 }, 5_018, false));
+        assert!(watch.touched(Input::MouseMove { x: 731, y: 385 }, 5_030, false));
+        // A click, wheel or key right after Howl moved the pointer.
+        for input in [Input::MouseButton, Input::Wheel, Input::KeyDown(0x41)] {
+            assert!(howl_moved().touched(input, 5_010, false), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn the_pointer_left_where_howl_put_it_once_a_move_lands_anywhere_else() {
+        let (a, b) = ((731, 385), (760, 385));
+        let to = |(x, y)| Input::MouseMove { x, y };
+        // Windows echoes A late, after Howl moved on to B, then echoes B.
+        let mut watch = InputWatch::new(0, Some((100, 100)));
+        assert!(!watch.moved_off(), "Howl has not moved the pointer");
+        assert!(!watch.touched(to(a), 5_000, true));
+        assert!(!watch.touched(to(b), 5_015, true));
+        assert!(!watch.touched(to(a), 5_018, false));
+        assert!(watch.moved_off(), "the pointer is at A, not B, for now");
+        assert!(!watch.touched(to(b), 5_033, false));
+        assert!(
+            !watch.moved_off(),
+            "B's echo put it back where Howl left it"
+        );
+        // The hand back on A before its echo arrives.
+        let mut watch = InputWatch::new(0, Some((100, 100)));
+        assert!(!watch.touched(to(a), 5_000, true));
+        assert!(!watch.touched(to(b), 5_015, true));
+        watch.touched(to(a), 5_016, false);
+        assert!(watch.moved_off());
+        // Howl put the pointer on A twice, A was echoed once, then Howl moved to B and
+        // the hand went back to A.
+        let mut watch = InputWatch::new(0, Some((650, 385)));
+        assert!(!watch.touched(to(a), 5_000, true));
+        assert!(!watch.touched(to(a), 5_015, true));
+        assert!(!watch.touched(to(a), 5_018, false));
+        assert!(!watch.touched(to(b), 5_030, true));
+        watch.touched(to(a), 5_031, false);
+        assert!(watch.moved_off());
+    }
+
+    /// A drag played with the pointer the watch follows: each of Howl's moves reaches the
+    /// watch tagged, 15 ms after the one before, and `untagged(previous, now)` lists the
+    /// untagged moves that follow it, each with its delay after it. Returns how the drag
+    /// ended, where its button came up, and whether a move counted as a touch.
+    fn drag_with(
+        untagged: impl Fn(Option<(i32, i32)>, (i32, i32)) -> Vec<((i32, i32), u32)>,
+    ) -> (Result<(), PlayError>, Option<(i32, i32)>, bool) {
+        struct Pointer<'a, F> {
+            watch: &'a RefCell<InputWatch>,
+            untagged: F,
+            at: u32,
+            placed: Option<(i32, i32)>,
+            at_point: (i32, i32),
+            released_at: Option<(i32, i32)>,
+            touched: bool,
+        }
+        impl<F: Fn(Option<(i32, i32)>, (i32, i32)) -> Vec<((i32, i32), u32)>> InputSink for Pointer<'_, F> {
+            fn send(&mut self, step: InputStep) -> bool {
+                match step {
+                    InputStep::MoveTo { x, y } => {
+                        self.at += 15;
+                        let mut watch = self.watch.borrow_mut();
+                        watch.touched(Input::MouseMove { x, y }, self.at, true);
+                        self.at_point = (x, y);
+                        for ((x, y), delay) in (self.untagged)(self.placed, (x, y)) {
+                            let hand = Input::MouseMove { x, y };
+                            self.touched |= watch.touched(hand, self.at + delay, false);
+                            self.at_point = (x, y);
+                        }
+                        self.placed = Some((x, y));
+                    }
+                    InputStep::Release(input::Held::Mouse(_)) => {
+                        self.released_at = Some(self.at_point)
+                    }
+                    _ => {}
+                }
+                true
+            }
+        }
+        let (from, to) = ((-598, 385), (-400, 385));
+        let watch = RefCell::new(InputWatch::new(0, Some((100, 100))));
+        let pause = PauseLatch::default();
+        pause.arm();
+        let mut pointer = Pointer {
+            watch: &watch,
+            untagged,
+            at: 5_000,
+            placed: None,
+            at_point: (100, 100),
+            released_at: None,
+            touched: false,
+        };
+        let ended = input::play_cancellable(
+            &mut pointer,
+            &input::drag_steps(from, to),
+            &input::drag_cancel(from),
+            &|| true,
+            &|| paused_now(&pause, || watch.borrow().moved_off()),
+            Instant::now() + Duration::from_secs(5),
+        );
+        (
+            ended.map_err(|unplayed| unplayed.error),
+            pointer.released_at,
+            pointer.touched,
+        )
+    }
+
+    #[test]
+    fn a_drag_over_remote_desktop_drops_where_howl_put_the_pointer() {
+        // Windows sends an untagged move to each point 18 ms after Howl put the pointer
+        // there: 3 ms after Howl's next move, or 18 ms into the hold before the release.
+        let (ended, released_at, touched) = drag_with(|previous, now| {
+            let last = (now == (-400, 385)).then_some((now, 18));
+            previous
+                .map(|previous| (previous, 3))
+                .into_iter()
+                .chain(last)
+                .collect()
+        });
+        assert_eq!(ended, Ok(()));
+        assert_eq!(released_at, Some((-400, 385)));
+        assert!(!touched);
+    }
+
+    #[test]
+    fn a_hand_back_on_the_last_glide_point_cancels_the_drag_instead_of_dropping_there() {
+        let (ended, released_at, _) = drag_with(|previous, now| match (previous, now) {
+            (Some(previous), (-400, 385)) => vec![(previous, 20)],
+            _ => Vec::new(),
+        });
+        assert_eq!(ended, Err(PlayError::Stopped));
+        assert_eq!(
+            released_at,
+            Some((-598, 385)),
+            "the button came up back where the drag started"
+        );
     }
 
     #[test]
