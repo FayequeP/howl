@@ -6,7 +6,7 @@ use crate::{
     live::{self, TargetWindow},
     models_window, planner,
     push_to_talk::{DoubleTap, Event, Status},
-    reply_speech::{self, ReplyVoice, SpeakSetting},
+    reply_speech::{self, ReplyVoice, SpeakSetting, SpeakingWindow},
     safety_controls::{
         CONFIRM_TIMEOUT, PAUSED_HINT, StopCheck, TaskControls,
         native::{self as safety, SafetyControls},
@@ -107,6 +107,7 @@ const TAP_LIMIT: Duration = Duration::from_millis(350);
 const STILL_WORKING: &str = "Still working on the last command. Press Esc twice to stop it.";
 const TYPING_PROMPT: &str = "Type what to do, then press Enter. Esc closes this box.";
 const VOICE_TIMER: usize = 1;
+const SPEECH_TIMER: usize = 2;
 const SETTINGS: usize = 102;
 const OPEN: usize = 104;
 const EXIT: usize = 105;
@@ -314,6 +315,8 @@ struct App {
     drive_mode: bool,
     /// Spoken replies, off unless the user turned them on in the tray menu.
     speech: ReplyVoice,
+    /// Whether a reply may still be playing, so Esc twice stays watched.
+    speech_window: SpeakingWindow,
     /// Where the spoken-replies switch is saved.
     speak_setting: SpeakSetting,
     /// The last request ran in preview, so its approval or answer runs in preview too.
@@ -613,6 +616,7 @@ impl App {
                 preview_first: false,
                 drive_mode: false,
                 speech,
+                speech_window: SpeakingWindow::default(),
                 speak_setting,
                 last_preview: false,
                 demo_note: None,
@@ -663,6 +667,9 @@ impl App {
                     }
                     WM_TIMER if msg.hwnd == self.command && msg.wParam.0 == VOICE_TIMER => {
                         self.poll_voice();
+                    }
+                    WM_TIMER if msg.hwnd == self.command && msg.wParam.0 == SPEECH_TIMER => {
+                        self.poll_speech_window();
                     }
                     TRAY_EVENT if msg.hwnd == self.command => {
                         match (msg.lParam.0 as u32) & 0xffff {
@@ -787,7 +794,7 @@ impl App {
     }
 
     fn clear_hint(&mut self) {
-        self.speech.stop();
+        self.hush();
         self.wolf = None;
         self.hide_hint_at = None;
         self.voice_hint_detail = None;
@@ -802,8 +809,66 @@ impl App {
         self.speech.set_enabled(on);
         let _ = self.speak_setting.save(on);
         if on {
-            self.speech.reply(reply_speech::REPLIES_ON);
+            self.say(reply_speech::REPLIES_ON);
         }
+    }
+
+    /// Say one fixed sentence and keep the Esc-twice watch on for as long as it may
+    /// play. A reply is never spoken when the user turned spoken replies off.
+    fn say(&mut self, text: &'static str) {
+        if !self.speech.enabled() {
+            return;
+        }
+        self.speech.reply(text);
+        self.watch_speech();
+    }
+
+    /// Stop the reply being spoken and release the Esc-twice watch it armed.
+    fn hush(&mut self) {
+        self.speech.stop();
+        self.speech_window.silenced();
+        let _ = unsafe { KillTimer(Some(self.command), SPEECH_TIMER) };
+    }
+
+    /// Keep Esc twice watched for as long as a reply may play, with a timer to release
+    /// it. Does nothing while spoken replies are off.
+    fn watch_speech(&mut self) {
+        if !self.speech.enabled() {
+            return;
+        }
+        let now = Instant::now();
+        self.speech_window.started(now, true);
+        self.set_stop_keys(true);
+        if let Some(left) = self.speech_window.left(now) {
+            let _ = unsafe {
+                SetTimer(
+                    Some(self.command),
+                    SPEECH_TIMER,
+                    u32::try_from(left.as_millis()).unwrap_or(u32::MAX).max(1),
+                    None,
+                )
+            };
+        }
+    }
+
+    /// The reply window ran out: release the Esc-twice watch if nothing re-armed it.
+    fn poll_speech_window(&mut self) {
+        let now = Instant::now();
+        if let Some(left) = self.speech_window.left(now) {
+            // The timer fired a little early: wait out what is left.
+            let _ = unsafe {
+                SetTimer(
+                    Some(self.command),
+                    SPEECH_TIMER,
+                    u32::try_from(left.as_millis()).unwrap_or(u32::MAX).max(1),
+                    None,
+                )
+            };
+            return;
+        }
+        self.speech_window.silenced();
+        let _ = unsafe { KillTimer(Some(self.command), SPEECH_TIMER) };
+        self.render_voice_status();
     }
 
     fn start_voice(&mut self, hold_mode: HoldMode) {
@@ -930,6 +995,7 @@ impl App {
                 self.shortcut_pressed_at = None;
                 if let Some(note) = self.voice_note.take() {
                     self.open_typing(Some(&note));
+                    self.say(reply_speech::VOICE_UNAVAILABLE);
                     return;
                 }
             }
@@ -985,7 +1051,7 @@ impl App {
                 }
                 UpdateKind::Confirm(question) => self.confirm_saved_step(*question),
                 UpdateKind::Ask(ask) => self.answer_step(ask),
-                UpdateKind::Speech(text) => self.speech.reply(text),
+                UpdateKind::Speech(text) => self.say(text),
                 UpdateKind::Finished(mut finished) => {
                     let demo = update.id == self.demo_request;
                     if demo {
@@ -1010,11 +1076,12 @@ impl App {
     fn finish(&mut self, finished: Finished) {
         if finished.voice_unavailable {
             // A tap asks for the typed box, so it needs no word about the microphone.
-            if self.shortcut_pressed_at.is_some() {
-                self.voice_note = Some(finished.detail);
-            } else {
-                self.speech.reply(reply_speech::VOICE_UNAVAILABLE);
-                self.open_typing_on(Event::VoiceFailed, Some(&finished.detail));
+            match reply_speech::voice_failure(self.shortcut_pressed_at.is_some()) {
+                Some(said) => {
+                    self.open_typing_on(Event::VoiceFailed, Some(&finished.detail));
+                    self.say(said);
+                }
+                None => self.voice_note = Some(finished.detail),
             }
             return;
         }
@@ -1047,7 +1114,7 @@ impl App {
             let stop = self.controls.stop_check(self.active_request);
             let answer = unsafe { confirm(self.command, &target.title, &detail, &stop) };
             self.asking = false;
-            self.speech.stop();
+            self.hush();
             self.controls
                 .log
                 .record(Entry::answer(&detail, answer, CONFIRM_TIMEOUT.as_secs()));
@@ -1075,7 +1142,7 @@ impl App {
                     WolfState::NotConfirmed
                 };
                 self.render_voice_status();
-                self.speech.reply(match answer {
+                self.say(match answer {
                     Answer::TimedOut => reply_speech::NO_ANSWER,
                     Answer::Stopped => reply_speech::STOPPED,
                     _ => reply_speech::CANCELED,
@@ -1093,13 +1160,19 @@ impl App {
             // The box takes over from the hint, so open it first: opening clears any
             // reply being spoken.
             self.open_typing(Some(&finished.detail));
-            self.speech
-                .reply(reply_speech::sentence(finished.outcome, finished.speech));
+            self.say(reply_speech::sentence(
+                finished.outcome,
+                finished.speech,
+                finished.question,
+            ));
             return;
         }
         self.voice_hint_detail = Some(finished.detail);
-        self.speech
-            .reply(reply_speech::sentence(finished.outcome, finished.speech));
+        self.say(reply_speech::sentence(
+            finished.outcome,
+            finished.speech,
+            finished.question,
+        ));
         self.render_voice_status();
         self.schedule_hide(if self.voice_status == Status::Done {
             3
@@ -1112,14 +1185,14 @@ impl App {
     fn answer_step(&mut self, ask: planner::Ask) {
         self.voice_hint_detail = Some("Waiting for your answer".into());
         self.render_voice_status();
-        self.speech.reply(&reply_speech::step_question(ask.reason));
+        self.say(reply_speech::step_question(ask.reason));
         let stop = self.controls.stop_check(self.active_request);
         let answer = unsafe {
             safety::confirm_timed(self.command, &ask.question, CONFIRM_TIMEOUT, &stop, || {
                 await_second_escape(&stop)
             })
         };
-        self.speech.stop();
+        self.hush();
         if answer == Answer::Stopped {
             self.controls.log.record(Entry::stopped_step_question());
         }
@@ -1128,9 +1201,6 @@ impl App {
 
     fn schedule_hide(&mut self, seconds: u64) {
         self.hide_hint_at = Some(Instant::now() + Duration::from_secs(seconds));
-        // Esc twice can still silence the reply being spoken, so keep watching the stop
-        // keys until the hint hides.
-        self.set_stop_keys(true);
         let _ = unsafe { SetTimer(Some(self.command), VOICE_TIMER, seconds as u32 * 1000, None) };
     }
 
@@ -1150,7 +1220,7 @@ impl App {
     /// The stop key: cancel what is listening or running. A command that is already
     /// working reports back what it had done, so the result shown stays true.
     fn stop_command(&mut self) {
-        self.speech.stop();
+        self.hush();
         self.question.clear();
         if self.voice_status.is_active() {
             self.safety.stopping();
@@ -1232,8 +1302,7 @@ impl App {
         self.hint_target = None;
         self.hint_tour = None;
         self.render_voice_status();
-        self.speech
-            .reply(reply_speech::approval(question.request.impact));
+        self.say(reply_speech::approval(question.request.impact));
         let stop = self.controls.stop_check(self.active_request);
         let answer = unsafe {
             self.safety.confirm_replay_step(
@@ -1244,7 +1313,7 @@ impl App {
                 || await_second_escape(&stop),
             )
         };
-        self.speech.stop();
+        self.hush();
         self.controls
             .log
             .record(question.entry(answer, CONFIRM_TIMEOUT.as_secs()));
@@ -1263,6 +1332,7 @@ impl App {
                     unsafe { set_text(self.result, STILL_WORKING) };
                     return;
                 }
+                self.watch_speech();
                 let reply = saved::delete_asking(Some(self.command), &name, &|text| {
                     self.speech.reply(text);
                 });
@@ -1329,7 +1399,7 @@ impl App {
             self.hint_target = None;
             self.hint_tour = None;
             self.render_voice_status();
-            self.speech.reply(reply_speech::NOT_STARTED);
+            self.say(reply_speech::NOT_STARTED);
             self.schedule_hide(6);
         }
     }
@@ -1341,9 +1411,8 @@ impl App {
             _ => "&Push to talk (hold Ctrl+Alt+Space)",
         };
         unsafe { set_text(self.talk_button, button_label) };
-        let stop_applies =
-            self.voice_status.stop_applies(self.asking) || self.hide_hint_at.is_some();
-        self.set_stop_keys(stop_applies);
+        let stop_applies = self.voice_status.stop_applies(self.asking);
+        self.set_stop_keys(stop_applies || self.speech_window.speaking(Instant::now()));
         self.safety.sync(
             stop_applies,
             self.voice_status == Status::Working,

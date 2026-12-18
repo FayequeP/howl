@@ -160,7 +160,7 @@ impl Finished {
             question: false,
             tour: result.tour,
             preview: false,
-            speech: None,
+            speech: reply_speech::step_outcome(result.outcome, result.executed_any),
         }
     }
 

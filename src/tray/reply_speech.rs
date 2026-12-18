@@ -14,9 +14,13 @@
 use crate::shell::{Presenter, Preview};
 use howlpc::{
     actions::contract::Operation,
+    brain::models::{ModelFailure, ModelSettings},
+    commands::guide,
     core::contract::{Proceed, Report, Scope, StepOutcome},
+    overlay::contract::WolfState,
+    planner::Stuck,
     safety::contract::Impact,
-    skills::{record::Executed, task::WindowView},
+    skills::{record::Executed, session::SkillReply, task::WindowView},
     verification::contract::Verification,
 };
 use std::{
@@ -26,6 +30,7 @@ use std::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 /// A speaker the reply voice drives. It can only say or stop, never ask.
@@ -195,8 +200,25 @@ impl SpeakSetting {
 
 /// What says an outcome the caller knows better than the outcome alone does, such as
 /// a no-target failure: a fixed sentence from this module, never built from data.
-pub fn sentence(outcome: Option<StepOutcome>, said: Option<&'static str>) -> &'static str {
-    said.unwrap_or_else(|| outcome_sentence(outcome))
+/// `question` is set while Howl waits for the user's answer: then a miss is the app
+/// picker's question, not a failure.
+pub fn sentence(
+    outcome: Option<StepOutcome>,
+    said: Option<&'static str>,
+    question: bool,
+) -> &'static str {
+    said.unwrap_or_else(|| {
+        if question
+            && matches!(
+                outcome,
+                Some(StepOutcome::Unmatched | StepOutcome::Ambiguous)
+            )
+        {
+            WHICH_ONE
+        } else {
+            outcome_sentence(outcome)
+        }
+    })
 }
 
 /// The short sentence for how a request ended, always true of that outcome whatever
@@ -234,13 +256,189 @@ pub fn approval(impact: Impact) -> &'static str {
     }
 }
 
-/// The question for a task step that waits for yes or no, from its fixed reason.
-pub fn step_question(reason: &'static str) -> String {
-    let reason = reason.trim().trim_end_matches('.').trim();
-    if reason.is_empty() {
-        "May I go ahead?".to_owned()
+/// The fixed sentence for a failure to open a model, by its kind.
+pub fn model_failure(failure: ModelFailure) -> &'static str {
+    match failure {
+        ModelFailure::NotSignedIn => {
+            "You're not signed in to the model. Sign in from model settings."
+        }
+        ModelFailure::SignInExpired => {
+            "The model sign-in expired. Sign in again from model settings."
+        }
+        ModelFailure::NoPlanPermission => {
+            "The model sign-in doesn't allow plan use. Sign in again and allow it."
+        }
+        ModelFailure::MissingKey => "No API key is saved for the model. Add one in model settings.",
+        ModelFailure::WrongKey => {
+            "The model didn't accept the API key. Check it in model settings."
+        }
+        ModelFailure::Quota => "The model's quota or rate limit is used up. Try again later.",
+        ModelFailure::Network => {
+            "I couldn't reach the model service. Check your internet connection."
+        }
+        ModelFailure::Unreachable => {
+            "The model server on this PC isn't answering. Check that it's running."
+        }
+        ModelFailure::Refused => "The model service refused the request.",
+        ModelFailure::ModelNotFound => "The model's name wasn't found. Check it in model settings.",
+        ModelFailure::ServiceError => "The model service had a problem. Try again later.",
+        ModelFailure::BadReply => "The model sent a reply Howl couldn't read.",
+        ModelFailure::CutOff => "The model's reply was cut off.",
+        ModelFailure::InvalidSettings => "The model settings aren't valid. Choose the model again.",
+        ModelFailure::CredentialStore => "I couldn't read the saved key or sign-in.",
+    }
+}
+
+/// The fixed sentence for a task that stopped on its own, by the kind of limit or
+/// problem that stopped it.
+pub fn stuck(stuck: &Stuck) -> &'static str {
+    match stuck {
+        Stuck::TurnLimit(_) => TURN_LIMIT,
+        Stuck::StepLimit(_) => STEP_LIMIT,
+        Stuck::ActionLimit(_) => ACTION_LIMIT,
+        Stuck::TimeLimit(_) => TIME_LIMIT,
+        Stuck::Repeated { .. } => REPEATED,
+        Stuck::InvalidReplies(_) => INVALID_REPLIES,
+        Stuck::Model(_) => MODEL_ERROR,
+    }
+}
+
+/// How long a short reply may take to finish, so Esc twice is watched while it plays
+/// even after the result hint goes away.
+pub const SPEECH_WINDOW: Duration = Duration::from_secs(8);
+
+/// Tracks a reply that may still be playing, so the tray knows when to watch for
+/// Esc twice and when it may stop. It does nothing while spoken replies are off.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SpeakingWindow {
+    until: Option<Instant>,
+}
+
+impl SpeakingWindow {
+    /// A reply started: watch for Esc twice for as long as a short reply can take.
+    pub fn started(&mut self, now: Instant, enabled: bool) {
+        if enabled {
+            self.until = Some(now + SPEECH_WINDOW);
+        }
+    }
+
+    /// The reply was stopped, or nothing is playing any more.
+    pub fn silenced(&mut self) {
+        self.until = None;
+    }
+
+    pub fn speaking(&self, now: Instant) -> bool {
+        self.left(now).is_some()
+    }
+
+    /// How long until the watch may be released, for the timer that releases it.
+    pub fn left(&self, now: Instant) -> Option<Duration> {
+        let left = self.until?.saturating_duration_since(now);
+        (!left.is_zero()).then_some(left)
+    }
+}
+
+/// What a microphone failure says now: nothing while the shortcut press may still be a
+/// tap (a tap wants the typed box, without a word), the fixed failure once it is a hold.
+pub fn voice_failure(pressed: bool) -> Option<&'static str> {
+    (!pressed).then_some(VOICE_UNAVAILABLE)
+}
+
+/// What to say when no app window is in front. A guide question has nothing to look
+/// in; any other request can still open an app if a model is on.
+pub fn no_window(text: &str) -> &'static str {
+    if guide::parse(text).is_some() {
+        NO_WINDOW_GUIDE
     } else {
-        format!("{reason}, so may I go ahead?")
+        NO_WINDOW
+    }
+}
+
+/// What to say when a task could not start for `message`, Howl's own fixed reason for
+/// it. `window_in_front` and the saved cloud choice decide which reason it was.
+pub fn not_started(
+    message: &str,
+    window_in_front: bool,
+    cloud: &Result<ModelSettings, ModelFailure>,
+) -> &'static str {
+    if let Err(failure) = cloud {
+        return model_failure(*failure);
+    }
+    if message == crate::planner::NEEDS_MODEL {
+        if window_in_front { NO_MODEL } else { NO_WINDOW }
+    } else if message == crate::planner::NOT_DOWNLOADED {
+        LOCAL_NOT_DOWNLOADED
+    } else if message.starts_with("No app window is in front") {
+        NO_WINDOW
+    } else {
+        LOCAL_PROBLEM
+    }
+}
+
+/// The fixed sentence for a step's outcome when the outcome alone does not say it,
+/// such as a block after an earlier step ran.
+pub fn step_outcome(outcome: StepOutcome, executed_any: bool) -> Option<&'static str> {
+    match outcome {
+        StepOutcome::Blocked => Some(blocked(executed_any)),
+        _ => None,
+    }
+}
+
+/// What to say about a block: a block after an earlier step ran never denies it.
+pub fn blocked(after_a_step_ran: bool) -> &'static str {
+    if after_a_step_ran {
+        ADMIN_AFTER_RUN
+    } else {
+        ADMIN
+    }
+}
+
+/// What a saved-task replay says when it stopped: a step that was not approved is a
+/// stop, never the "Kept it" of declining to delete a saved task.
+pub fn replay_reply(reply: &SkillReply) -> &'static str {
+    match reply.wolf {
+        WolfState::Done => DONE,
+        WolfState::NotConfirmed => REPLAY_DECLINED,
+        WolfState::Error => FAILED,
+        _ => STOPPED,
+    }
+}
+
+/// What deleting a saved task says: kept when the user said no, done when it went.
+pub fn saved_reply(reply: &SkillReply) -> &'static str {
+    match reply.wolf {
+        WolfState::Done => DONE,
+        WolfState::NotConfirmed => KEPT,
+        _ => FAILED,
+    }
+}
+
+/// The question for a task step that waits for yes or no, from the planner's fixed
+/// reason for it. An unknown reason still asks, in words that claim nothing.
+pub fn step_question(reason: &'static str) -> &'static str {
+    match reason {
+        "The model asked to check with you first." => {
+            "The model wants to check with you, so may I go ahead?"
+        }
+        "This may send something." => "This may send something, so may I go ahead?",
+        "This may delete something." => "This may delete something, so may I go ahead?",
+        "This may spend money." => "This may spend money, so may I go ahead?",
+        "This may install or remove software." => {
+            "This may install or remove software, so may I go ahead?"
+        }
+        "This may change permissions or system settings." => {
+            "This may change permissions or settings, so may I go ahead?"
+        }
+        "This may move something, such as a file into another folder." => {
+            "This may move something, so may I go ahead?"
+        }
+        "Howl cannot tell what this control does." => {
+            "I can't tell what this control does, so may I go ahead?"
+        }
+        "You did not give this text; the model chose it." => {
+            "You didn't give this text, so may I go ahead?"
+        }
+        _ => "May I go ahead?",
     }
 }
 
@@ -258,7 +456,6 @@ pub const MODEL_ERROR: &str = "The model couldn't answer.";
 pub const DECLINED: &str = "You said no, so I stopped.";
 pub const NO_ANSWER_STOP: &str = "You didn't answer in time, so I stopped.";
 pub const ASKED: &str = "I need your answer in the box.";
-pub const STUCK: &str = "The task got stuck, so I stopped.";
 pub const NO_TARGET: &str = "No app window is in front. Click a window and try again.";
 pub const NO_SPEECH: &str = "I didn't hear anything. Hold the shortcut until you finish speaking.";
 pub const VOICE_UNAVAILABLE: &str =
@@ -266,6 +463,26 @@ pub const VOICE_UNAVAILABLE: &str =
 pub const NOT_STARTED: &str = "Howl couldn't start that. Try again.";
 pub const DELETE_SAVED: &str = "Delete the saved task? This cannot be undone. Answer in the box.";
 pub const REPLIES_ON: &str = "Spoken replies on.";
+pub const NO_WINDOW: &str =
+    "No app window is in front. Open the app you want Howl to use, then try again.";
+pub const NO_WINDOW_GUIDE: &str =
+    "No app window is in front, so there's nothing to look in. Open the app, then ask again.";
+pub const NO_MODEL: &str = "No model is switched on. Turn one on in model settings.";
+pub const LOCAL_NOT_DOWNLOADED: &str =
+    "The local model is on but not downloaded. Download it in model settings.";
+pub const LOCAL_PROBLEM: &str = "The local model couldn't start. Check it in model settings.";
+pub const UNREAD_WINDOW: &str = "I can't read that window yet. Try again.";
+pub const TURN_LIMIT: &str = "The model's replies weren't getting anywhere, so I stopped.";
+pub const STEP_LIMIT: &str = "The plan grew too long, so I stopped.";
+pub const ACTION_LIMIT: &str = "I did too many actions, so I stopped.";
+pub const TIME_LIMIT: &str = "The task took too long, so I stopped.";
+pub const REPEATED: &str = "The same action kept changing nothing, so I stopped.";
+pub const INVALID_REPLIES: &str = "The model's reply couldn't be used, so I stopped.";
+pub const ADMIN_AFTER_RUN: &str =
+    "I did the first part, then stopped: I never run administrator actions.";
+pub const NOT_SENT: &str = "I didn't send that click.";
+pub const REPLAY_DECLINED: &str = "Stopped: that step wasn't approved.";
+pub const WHICH_ONE: &str = "Which one? Choose a number.";
 
 /// Windows' own offline voice is the tray's speaker.
 #[cfg(windows)]
@@ -521,39 +738,98 @@ mod tests {
 
     #[test]
     fn a_failure_with_no_target_is_spoken() {
-        let said = sentence(None, Some(NO_TARGET));
-        assert_eq!(said, NO_TARGET);
-        assert!(
-            said.contains("window"),
-            "it says what to do about the missing target: {said}"
-        );
-        assert_ne!(
-            said,
-            outcome_sentence(None),
-            "a known failure does not fall back to the generic sentence"
-        );
+        // The real guide parser decides which no-window case this is.
+        let guide = "where is Word Wrap in Notepad";
+        let shown = crate::planner::without_window(guide).expect("a guide question");
+        assert_eq!(shown.outcome, StepOutcome::Unmatched);
+        assert!(shown.message.contains("No app window"));
+        let said = no_window(guide);
+        assert_eq!(said, NO_WINDOW_GUIDE);
+        assert!(said.contains("window"), "{said}");
+        assert_ne!(said, outcome_sentence(None), "not the generic failure");
+
+        let ordinary = "open the file and rename it";
+        assert!(crate::planner::without_window(ordinary).is_none());
+        assert_eq!(no_window(ordinary), NO_WINDOW);
     }
 
     #[test]
-    fn planner_failures_speak_their_own_reason() {
-        let named = [
-            (PASSWORD, "password"),
-            (ADMIN, "administrator"),
-            (MODEL_OFF, "model"),
-            (MODEL_ERROR, "model"),
-            (DECLINED, "no"),
-            (NO_ANSWER_STOP, "answer"),
-            (ASKED, "answer"),
-            (STUCK, "stuck"),
+    fn each_known_failure_speaks_its_own_reason() {
+        use howlpc::planner::Stuck;
+        let cloud = Ok(ModelSettings::Off);
+        let cases = [
+            (
+                not_started(crate::planner::NEEDS_MODEL, true, &cloud),
+                "a task with no model",
+            ),
+            (
+                not_started(crate::planner::NEEDS_MODEL, false, &cloud),
+                "a task with no window and no model",
+            ),
+            (
+                not_started(crate::planner::NOT_DOWNLOADED, true, &cloud),
+                "the local model is not downloaded",
+            ),
+            (
+                not_started("x", true, &Err(ModelFailure::MissingKey)),
+                "a missing key",
+            ),
+            (
+                not_started("x", true, &Err(ModelFailure::WrongKey)),
+                "a wrong key",
+            ),
+            (
+                not_started("x", true, &Err(ModelFailure::Network)),
+                "no network",
+            ),
+            (
+                not_started("x", true, &Err(ModelFailure::Quota)),
+                "used-up quota",
+            ),
+            (
+                not_started("x", true, &Err(ModelFailure::Unreachable)),
+                "an unreachable local server",
+            ),
+            (stuck(&Stuck::TurnLimit(8)), "the turn limit"),
+            (stuck(&Stuck::StepLimit(16)), "the step limit"),
+            (stuck(&Stuck::ActionLimit(48)), "the action limit"),
+            (
+                stuck(&Stuck::TimeLimit(Duration::from_secs(180))),
+                "the time limit",
+            ),
+            (
+                stuck(&Stuck::InvalidReplies("bad".into())),
+                "invalid replies",
+            ),
+            (
+                stuck(&Stuck::Repeated {
+                    act: 1,
+                    description: "click".into(),
+                }),
+                "a repeated action",
+            ),
         ];
-        for (reason, word) in named {
-            assert!(reason.to_lowercase().contains(word), "{reason}");
+        let mut heard: Vec<&str> = Vec::new();
+        for (said, case) in cases {
+            assert_ne!(said, FAILED, "{case} has its own reason");
+            assert_ne!(said, ADMIN, "{case} is not an administrator block");
+            assert!(
+                !heard.contains(&said),
+                "{case} repeats another reason: {said}"
+            );
+            heard.push(said);
         }
-        assert!(!PASSWORD.contains("administrator"));
-        assert!(!ADMIN.contains("password"));
-        assert!(
-            !MODEL_ERROR.contains("control"),
-            "a model error is not a missing control"
+        assert_eq!(
+            not_started("x", true, &Err(ModelFailure::MissingKey)),
+            model_failure(ModelFailure::MissingKey)
+        );
+        assert_eq!(
+            not_started("x", true, &Err(ModelFailure::Unreachable)),
+            model_failure(ModelFailure::Unreachable)
+        );
+        assert_eq!(
+            model_failure(ModelFailure::BadReply),
+            "The model sent a reply Howl couldn't read."
         );
     }
 
@@ -621,6 +897,107 @@ mod tests {
     }
 
     #[test]
+    fn the_microphone_failure_reply_is_not_cut_off_by_the_typing_box() {
+        let heard = Recorded::default();
+        let voice = ReplyVoice::new(true, heard.clone());
+        // What the tray does: opening the typed box clears any reply, then it says why.
+        let open_the_box = || voice.stop();
+        open_the_box();
+        voice.reply(VOICE_UNAVAILABLE);
+        let heard = heard.take();
+        assert_eq!(
+            heard.last().map(String::as_str),
+            Some("say I couldn't hear you. Check your microphone, or type the command."),
+            "the explanation is the last thing said"
+        );
+        assert_ne!(heard.last().map(String::as_str), Some("stop"));
+    }
+
+    #[test]
+    fn a_microphone_failure_before_the_tap_threshold_is_still_spoken() {
+        assert_eq!(
+            voice_failure(true),
+            None,
+            "a press that may be a tap opens the box without a word"
+        );
+        assert_eq!(voice_failure(false), Some(VOICE_UNAVAILABLE));
+        // When the deferred press turns out to be a hold, the failure is said then.
+        let heard = Recorded::default();
+        let voice = ReplyVoice::new(true, heard.clone());
+        if let Some(said) = voice_failure(false) {
+            voice.reply(said);
+        }
+        assert_eq!(
+            heard.take(),
+            ["stop".to_owned(), format!("say {VOICE_UNAVAILABLE}")]
+        );
+    }
+
+    #[test]
+    fn esc_twice_stops_speech_on_every_reply_path() {
+        let start = Instant::now();
+        for path in [
+            "a typed retry",
+            "a question that reopens the box",
+            "the idle menu's delete question",
+            "the switch-on announcement",
+        ] {
+            let mut window = SpeakingWindow::default();
+            window.started(start, true);
+            assert!(
+                window.speaking(start),
+                "{path}: watched while a reply plays"
+            );
+            assert!(
+                !window.speaking(start + SPEECH_WINDOW),
+                "{path}: the watch ends with the longest reply"
+            );
+            window.started(start, true);
+            window.silenced();
+            assert!(!window.speaking(start), "{path}: Esc twice releases it");
+        }
+    }
+
+    #[test]
+    fn with_speech_off_esc_after_a_finished_command_does_not_clear_a_pending_answer() {
+        let start = Instant::now();
+        let mut window = SpeakingWindow::default();
+        window.started(start, false);
+        assert!(
+            !window.speaking(start),
+            "off leaves the Esc watch exactly as main had it"
+        );
+        let heard = Recorded::default();
+        let voice = ReplyVoice::new(false, heard.clone());
+        voice.reply(DONE);
+        assert!(heard.take().is_empty(), "and says nothing");
+    }
+
+    #[test]
+    fn declining_a_replay_step_is_not_spoken_as_kept() {
+        let replay_declined = SkillReply {
+            message: "\"weekly note\": stopped at step 2: sending was not approved.".into(),
+            wolf: WolfState::NotConfirmed,
+            done: false,
+        };
+        let delete_declined = SkillReply {
+            message: "Kept \"morning\".".into(),
+            wolf: WolfState::NotConfirmed,
+            done: false,
+        };
+        assert_eq!(replay_reply(&replay_declined), REPLAY_DECLINED);
+        assert_ne!(replay_reply(&replay_declined), KEPT);
+        assert_eq!(saved_reply(&delete_declined), KEPT);
+        let failed = SkillReply {
+            message: "something went wrong".into(),
+            wolf: WolfState::Error,
+            done: false,
+        };
+        assert_eq!(replay_reply(&failed), FAILED);
+        assert_eq!(saved_reply(&failed), FAILED);
+    }
+
+    #[test]
     fn spoken_replies_are_off_on_a_fresh_install() {
         let dir = std::env::temp_dir().join(format!("howl-speak-{}", std::process::id()));
         let setting = SpeakSetting::at(dir.join("speak-replies"));
@@ -659,13 +1036,23 @@ mod tests {
                 said.split_whitespace().count() <= 12,
                 "{outcome:?} is one short sentence: {said}"
             );
-            assert_eq!(sentence(Some(outcome), None), said);
+            assert_eq!(sentence(Some(outcome), None, false), said);
         }
         assert_eq!(outcome_sentence(None), FAILED);
         assert_eq!(
-            sentence(None, Some(NO_TARGET)),
+            sentence(None, Some(NO_TARGET), false),
             NO_TARGET,
             "a known failure says its own reason, not the outcome's"
+        );
+        assert_eq!(
+            sentence(Some(StepOutcome::Unmatched), None, true),
+            WHICH_ONE,
+            "a miss while waiting for a choice is a question, not a failure"
+        );
+        assert_eq!(
+            sentence(Some(StepOutcome::Unmatched), Some(ASKED), true),
+            ASKED,
+            "a known question keeps its own words"
         );
     }
 
@@ -702,15 +1089,23 @@ mod tests {
 
     #[test]
     fn a_step_question_repeats_only_the_fixed_reason() {
-        assert_eq!(
-            step_question("This may send something."),
-            "This may send something, so may I go ahead?"
-        );
+        use howlpc::planner::safety::Impact as Planned;
+        for impact in [
+            Planned::Routine,
+            Planned::Send,
+            Planned::Delete,
+            Planned::Pay,
+            Planned::Install,
+            Planned::Permissions,
+            Planned::Move,
+            Planned::Unknown,
+            Planned::Unrequested,
+        ] {
+            let said = step_question(impact.reason());
+            assert_ne!(said, "May I go ahead?", "{impact:?} keeps its reason");
+            assert!(said.ends_with("may I go ahead?"), "{impact:?}: {said}");
+        }
         assert_eq!(step_question(""), "May I go ahead?");
-        assert_eq!(
-            step_question("This may delete something"),
-            "This may delete something, so may I go ahead?"
-        );
     }
 
     #[test]
@@ -723,7 +1118,6 @@ mod tests {
             DECLINED,
             NO_ANSWER_STOP,
             ASKED,
-            STUCK,
             NO_TARGET,
             NO_SPEECH,
             VOICE_UNAVAILABLE,

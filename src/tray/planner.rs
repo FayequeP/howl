@@ -112,7 +112,7 @@ impl Model for Unready {
 pub const NEEDS_MODEL: &str = "A multi-step task needs a model. Switch on a cloud model in model settings, or turn on the local model, then try again.";
 /// Shown when no app window is in front and no model is on to open one.
 const NO_WINDOW: &str = "No app window is in front. Open the app you want Howl to use, then try again, or switch on a model in model settings so Howl can open it for you.";
-const NOT_DOWNLOADED: &str = "A multi-step task needs a model. The local model is on but not downloaded yet: download it in model settings, or switch on a cloud model.";
+pub(crate) const NOT_DOWNLOADED: &str = "A multi-step task needs a model. The local model is on but not downloaded yet: download it in model settings, or switch on a cloud model.";
 const STOPPED_BY_USER: &str = "the user stopped the task";
 /// Why an app Howl asked about, after seeing what it starts, did not open.
 const DECLINED_BY_USER: &str = "the user said no to what this opens";
@@ -2728,6 +2728,9 @@ fn ended(
     // or failed once sent, and a point action no screenshot shown to the model showed since.
     let mut named = Vec::new();
     let mut unconfirmed = Vec::new();
+    // A point action that was held back and never sent: "Sent, but not confirmed"
+    // would be false about it.
+    let mut unsent = false;
     for act in queue.unconfirmed_points().chain(queue.unproven_last()) {
         if named.contains(&act.action.id) {
             continue;
@@ -2736,6 +2739,7 @@ fn ended(
         let (verb, step) = (act.action.op.verb(), act.action.step);
         unconfirmed.push(match (&act.state, &act.action.op) {
             (ActState::Failed(_), Op::Point { .. }) => {
+                unsent = true;
                 format!("Howl did not send the {verb} in step {step}")
             }
             (ActState::Failed(_), _) => format!("the {verb} in step {step} did not finish"),
@@ -2769,7 +2773,7 @@ fn ended(
                 shell::brief(&name, 32)
             ),
             false,
-            Some(reply_speech::ADMIN),
+            Some(reply_speech::blocked(executed_any)),
         ),
         (_, Some(Halt::Password)) => (
             StepOutcome::Blocked,
@@ -2816,7 +2820,11 @@ fn ended(
                 shell::brief(summary.trim(), SUMMARY_LIMIT)
             ),
             false,
-            Some(reply_speech::UNCONFIRMED),
+            Some(if unsent {
+                reply_speech::NOT_SENT
+            } else {
+                reply_speech::UNCONFIRMED
+            }),
         ),
         (Outcome::Asked(question), None) => (
             StepOutcome::Ambiguous,
@@ -2839,7 +2847,7 @@ fn ended(
         ),
         (Outcome::Stuck(stuck), None) => stop(
             format!("Stopped: {stuck} {progress}"),
-            Some(reply_speech::STUCK),
+            Some(reply_speech::stuck(&stuck)),
         ),
     };
     Ended {
@@ -3138,6 +3146,41 @@ mod quick_tests {
             panic!("{:?}", pc.carried);
         };
         assert_eq!(runs, r"C:\Windows\System32\mspaint.exe");
+    }
+
+    #[test]
+    fn the_app_picker_speaks_a_question_not_a_failure() {
+        let store = howlpc::actions::open::InstalledApp {
+            name: "Paint".into(),
+            id: "Microsoft.Paint_8wekyb3d8bbwe!App".into(),
+            target: None,
+        };
+        let classic = howlpc::actions::open::InstalledApp {
+            name: "Paint".into(),
+            id: "paint".into(),
+            target: Some(r"C:\Windows\System32\mspaint.exe".into()),
+        };
+        let mut pc = Pc {
+            openings: vec![(
+                "Paint",
+                Err(DesktopError::AmbiguousApp(vec![store, classic])),
+            )],
+            ..Pc::default()
+        };
+        let asked = run(
+            Proceed::Act,
+            Answer::Approved,
+            &|| false,
+            |people| match quick_open(&mut pc, people, "Paint", false) {
+                QuickEnd::Asked(result, _) => result,
+                other => panic!("{other:?}"),
+            },
+        );
+        assert_eq!(asked.result.outcome, StepOutcome::Unmatched);
+        let said = reply_speech::sentence(Some(asked.result.outcome), None, true);
+        assert_eq!(said, reply_speech::WHICH_ONE);
+        assert_ne!(said, reply_speech::FAILED, "it waits for a choice");
+        assert!(!said.contains("Paint"), "no app label is spoken: {said}");
     }
 
     #[test]
@@ -4921,6 +4964,31 @@ mod tests {
         assert_eq!(
             ended.result.message,
             "Not confirmed: Howl did not send the click in step 1. The model says: Change made."
+        );
+    }
+
+    #[test]
+    fn a_held_click_is_not_spoken_as_sent() {
+        let mut rig = canvas_rig();
+        rig.desk.canvas.as_mut().unwrap().repaints_when_read = true;
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"The button is pressed"}"#,
+                r#"{"act":1,"step":1,"do":"click","at":[90,90],"what":"blue button"}"#,
+            ],
+            &[r#"{"cancel":1}"#, r#"{"done":"Change made."}"#],
+        ])
+        .seeing();
+        let ended = rig.run(&mut task("click the button"), &mut model, true, usize::MAX);
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Unknown)
+        );
+        assert_eq!(
+            ended.reply,
+            Some(reply_speech::NOT_SENT),
+            "a click that was held back was not sent: {}",
+            ended.result.message
         );
     }
 
@@ -12346,6 +12414,7 @@ mod tray {
             }
             let Some(target) = target else {
                 if let Some(result) = without_window(text) {
+                    self.reply = Some(reply_speech::no_window(text));
                     return (None, result, false);
                 }
                 let task = match waiting {
@@ -12378,7 +12447,10 @@ mod tray {
                         };
                         return self.plan(Some(target), task(text), None, people, status);
                     }
-                    Handler::Unread => return (Some(target.clone()), unread_window(), false),
+                    Handler::Unread => {
+                        self.reply = Some(reply_speech::UNREAD_WINDOW);
+                        return (Some(target.clone()), unread_window(), false);
+                    }
                     Handler::Grammar => {}
                 }
             }
@@ -12472,7 +12544,8 @@ mod tray {
                 SettingsFile::default_location().map_or(Ok(ModelSettings::Off), |file| file.load())
             };
             let install = LocalInstall::default_root().map(LocalInstall::new);
-            let choice = saved_choice(saved_cloud(), install.as_ref());
+            let cloud_now = saved_cloud();
+            let choice = saved_choice(cloud_now.clone(), install.as_ref());
             // The settings are read again before each request, so switching the cloud
             // model off in the Models window stops a running task.
             let model_on = {
@@ -12483,21 +12556,33 @@ mod tray {
             let mut local_model;
             let mut unready;
             let model: &mut dyn Model = match choice {
-                Choice::None(message) => return needs_model(&message),
+                Choice::None(message) => {
+                    self.reply = Some(reply_speech::not_started(
+                        &message,
+                        target.is_some(),
+                        &cloud_now,
+                    ));
+                    return needs_model(&message);
+                }
                 Choice::Cloud(settings) => {
                     match models::open(&settings, CredentialStore::default()) {
                         Ok(Some(model)) => {
                             cloud_model = model;
                             &mut cloud_model
                         }
-                        Ok(None) => return needs_model(NEEDS_MODEL),
+                        Ok(None) => {
+                            self.reply = Some(reply_speech::NO_MODEL);
+                            return needs_model(NEEDS_MODEL);
+                        }
                         Err(failure) => {
+                            self.reply = Some(reply_speech::model_failure(failure));
                             return not_run(format!("{} {NOTHING_RUN}", failure.message()));
                         }
                     }
                 }
                 Choice::Local(spec) => {
                     let Some(install) = install else {
+                        self.reply = Some(reply_speech::LOCAL_NOT_DOWNLOADED);
                         return needs_model(NOT_DOWNLOADED);
                     };
                     let wanted = LocalModel::new(LocalModelConfig::new(install, spec.clone()));
@@ -12507,6 +12592,7 @@ mod tray {
                             &mut *local_model
                         }
                         Err(failed) => {
+                            self.reply = Some(reply_speech::LOCAL_PROBLEM);
                             unready = failed;
                             &mut unready
                         }
@@ -12520,6 +12606,7 @@ mod tray {
                 ) {
                     Ok(scope) => scope,
                     Err(_) => {
+                        self.reply = Some(reply_speech::UNREAD_WINDOW);
                         return not_run(format!("Could not connect to \"{}\".", target.title));
                     }
                 },

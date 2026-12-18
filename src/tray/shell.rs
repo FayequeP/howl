@@ -1819,6 +1819,24 @@ mod tests {
     }
 
     #[test]
+    fn a_blocked_later_step_does_not_deny_the_earlier_one() {
+        let (result, _) = run_live(
+            "click Save then click Run as administrator",
+            usize::MAX,
+            None,
+        );
+        assert_eq!(result.outcome, StepOutcome::Blocked);
+        assert!(result.executed_any, "Save ran before the block: {result:?}");
+        let said = crate::reply_speech::sentence(
+            Some(result.outcome),
+            crate::reply_speech::step_outcome(result.outcome, result.executed_any),
+            false,
+        );
+        assert_eq!(said, crate::reply_speech::ADMIN_AFTER_RUN);
+        assert!(!said.contains("Nothing was run"), "{said}");
+    }
+
+    #[test]
     fn stopping_while_an_action_is_only_shown_means_it_never_runs() {
         let (stopped, seen) = run_live("click Save", 0, None);
         assert_eq!(stopped.outcome, StepOutcome::Stopped);

@@ -180,13 +180,17 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
 
+/// What a replay says when it ends: a step that was not approved is a stop, not the
+/// "Kept it" of declining to delete a saved task.
+fn replay_finished(reply: SkillReply) -> Finished {
+    let speech = reply_speech::replay_reply(&reply);
+    let mut done = finished(reply);
+    done.speech = Some(speech);
+    done
+}
+
 pub(super) fn finished(reply: SkillReply) -> Finished {
-    let speech = match reply.wolf {
-        WolfState::Done => Some(reply_speech::DONE),
-        WolfState::NotConfirmed => Some(reply_speech::KEPT),
-        WolfState::Error => Some(reply_speech::FAILED),
-        _ => None,
-    };
+    let speech = Some(reply_speech::saved_reply(&reply));
     Finished {
         outcome: Some(if reply.done {
             StepOutcome::Completed(Verification::Verified)
@@ -328,7 +332,7 @@ fn replay(
     if preview {
         let previewed = session::preview(&task, &mut desktop, &mut ui);
         if previewed.ended {
-            return finished(previewed.reply).into();
+            return replay_finished(previewed.reply).into();
         }
     }
     let result = session::replay(&task, &mut desktop, &mut ui, &FixedPolicy, REPLAY_TIMEOUT);
@@ -336,7 +340,7 @@ fn replay(
         .rest
         .map(|rest| finish_replay(&rest, ui.typed, &result.reply.message));
     Ran {
-        finished: finished(result.reply),
+        finished: replay_finished(result.reply),
         rest,
     }
 }
