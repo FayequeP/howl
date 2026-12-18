@@ -30,6 +30,10 @@ const NO_EDGE: u8 = 32;
 /// Fewer edge pixels appearing or vanishing than this is noise; an 8 px icon has twice
 /// as many. A blinking caret has as many too, so what flickers is left out instead.
 const MIN_CHANGED_EDGES: usize = 16;
+/// The thickest and longest a flickering bar may be to pass as a text caret, in pixels:
+/// a 1 or 2 pixel caret, scaled up to 150%, a line tall at up to 300%.
+const CARET_THICKNESS: usize = 3;
+const CARET_LENGTH: usize = 64;
 
 /// One capture of a window's client area: `width` × `height` pixels, 4 bytes each in
 /// blue, green, red, unused order, top row first.
@@ -313,7 +317,9 @@ pub fn mark_flicker(base: &Frame, frame: &Frame, flickers: &mut [bool]) {
 /// brightness, that appear or vanish there, even as few as a small icon has. A hover
 /// tint shifts colours but keeps the outlines of what it covers, and its own outline
 /// is faint, so it changes no shape; a revealed icon or a moved word does. An edge at
-/// or beside a pixel marked in `flickers` (see [`mark_flicker`]) does not count.
+/// or beside a pixel marked in `flickers` (see [`mark_flicker`]) does not count, as
+/// long as all that flickers there is caret-sized: anything else that flickers, such as
+/// an icon that blinks or appears, or a pulse over the area, counts as a change.
 pub fn restructured_near(
     before: &Frame,
     after: &Frame,
@@ -333,6 +339,9 @@ pub fn restructured_near(
     };
     points.iter().any(|&point| {
         let area @ (left, top, area_width, _) = area(before, point, size);
+        if !caret_sized(flickers, before.width, area) {
+            return true;
+        }
         let (before, after) = (edges(&crop(before, area)), edges(&crop(after, area)));
         before
             .iter()
@@ -349,6 +358,55 @@ pub fn restructured_near(
             .count()
             >= MIN_CHANGED_EDGES
     })
+}
+
+/// Whether every patch of touching pixels marked in `flickers`, one flag per pixel of
+/// a frame `width` wide, within `area` is a caret: a bar at most [`CARET_THICKNESS`]
+/// thick and [`CARET_LENGTH`] long.
+fn caret_sized(
+    flickers: &[bool],
+    width: u32,
+    (left, top, area_width, area_height): (u32, u32, u32, u32),
+) -> bool {
+    let (left, top, width) = (left as usize, top as usize, width as usize);
+    let (area_width, area_height) = (area_width as usize, area_height as usize);
+    let marked = |x: usize, y: usize| {
+        flickers
+            .get((top + y) * width + left + x)
+            .copied()
+            .unwrap_or(false)
+    };
+    let mut seen = vec![false; area_width * area_height];
+    for start in 0..area_width * area_height {
+        if seen[start] || !marked(start % area_width, start / area_width) {
+            continue;
+        }
+        seen[start] = true;
+        let mut patch = vec![start];
+        let (mut low_x, mut low_y, mut high_x, mut high_y) = (usize::MAX, usize::MAX, 0, 0);
+        while let Some(at) = patch.pop() {
+            let (x, y) = (at % area_width, at / area_width);
+            (low_x, low_y, high_x, high_y) =
+                (low_x.min(x), low_y.min(y), high_x.max(x), high_y.max(y));
+            if high_x - low_x >= CARET_LENGTH && high_y - low_y >= CARET_LENGTH {
+                return false;
+            }
+            for y in y.saturating_sub(1)..(y + 2).min(area_height) {
+                for x in x.saturating_sub(1)..(x + 2).min(area_width) {
+                    let near = y * area_width + x;
+                    if !seen[near] && marked(x, y) {
+                        seen[near] = true;
+                        patch.push(near);
+                    }
+                }
+            }
+        }
+        let (across, along) = (high_x - low_x + 1, high_y - low_y + 1);
+        if across.min(along) > CARET_THICKNESS || across.max(along) > CARET_LENGTH {
+            return false;
+        }
+    }
+    true
 }
 
 /// The left, top, width and height of the area of `size` centred on `(x, y)`, cut to

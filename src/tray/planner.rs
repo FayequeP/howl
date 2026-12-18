@@ -3840,6 +3840,27 @@ mod tests {
             ),
             "an icon revealed beside a blinking caret"
         );
+
+        let block = draw(&blank, &area(92, 92, 16, 16), [64, 64, 64]);
+        let mut flickers = vec![false; (blank.width * blank.height) as usize];
+        vision::mark_flicker(&blank, &block, &mut flickers);
+        assert!(
+            !reads_the_same(&blank, &block, &flickers, &at, nothing),
+            "an icon that appeared while Howl watched for a blink"
+        );
+        let pulse = draw(&blank, &area(0, 40, 400, 120), [200, 200, 200]);
+        let mut flickers = vec![false; (blank.width * blank.height) as usize];
+        vision::mark_flicker(&blank, &pulse, &mut flickers);
+        assert!(
+            !reads_the_same(
+                &blank,
+                &draw(&blank, &cross, [66, 66, 66]),
+                &flickers,
+                &at,
+                nothing
+            ),
+            "an icon revealed after a pulse over the whole area"
+        );
     }
 
     #[test]

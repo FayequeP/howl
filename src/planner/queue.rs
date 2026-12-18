@@ -1,5 +1,5 @@
 use super::{
-    action::{ActId, Action, Op, StepId},
+    action::{ActId, Action, Op, Point, Pointer, StepId},
     boundary::Snapshot,
     reply::Record,
 };
@@ -294,8 +294,9 @@ impl StepQueue {
     }
 
     /// Point actions sent with no change seen, or held and never sent, that nothing has
-    /// made good since: no later action of the same step had a confirmed effect. Showing
-    /// a screenshot is no effect, so an inspect never makes one good.
+    /// made good since: no later action of the same step retried it with a confirmed
+    /// effect (see [`retries`]). Anything else, such as a hover or scroll there, a click
+    /// on another control, or an inspect, never makes one good.
     pub fn unconfirmed_points(&self) -> impl Iterator<Item = &Act> {
         self.acts.iter().filter(|act| {
             matches!(act.state, ActState::Unverified | ActState::Failed(_))
@@ -304,7 +305,7 @@ impl StepQueue {
                     later.action.step == act.action.step
                         && later.action.id > act.action.id
                         && matches!(later.state, ActState::Verified(_))
-                        && !matches!(later.action.op, Op::Inspect { .. })
+                        && retries(&act.action.op, &later.action.op)
                 })
         })
     }
@@ -436,6 +437,37 @@ impl StepQueue {
     }
 }
 
+/// How far apart, in screenshot pixels, a point action and its retry may be.
+const RETRY_REACH: u32 = 16;
+
+/// Whether `later` retries point action `held`: the same use of the pointer, a click
+/// or double click for either, at about the same spot, both ends for a drag.
+fn retries(held: &Op, later: &Op) -> bool {
+    let near =
+        |a: &Point, b: &Point| a.x.abs_diff(b.x) <= RETRY_REACH && a.y.abs_diff(b.y) <= RETRY_REACH;
+    let (
+        Op::Point {
+            at, pointer: held, ..
+        },
+        Op::Point {
+            at: again,
+            pointer: later,
+            ..
+        },
+    ) = (held, later)
+    else {
+        return false;
+    };
+    near(at, again)
+        && match (held, later) {
+            (Pointer::Click | Pointer::Double, Pointer::Click | Pointer::Double) => true,
+            (Pointer::Hover, Pointer::Hover) => true,
+            (Pointer::Scroll(a), Pointer::Scroll(b)) => a.signum() == b.signum(),
+            (Pointer::Drag(to), Pointer::Drag(again)) => near(to, again),
+            _ => false,
+        }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -461,6 +493,69 @@ mod tests {
 
     fn apply(queue: &mut StepQueue, line: &str) -> Result<(), String> {
         queue.apply(&parse_line(line).unwrap(), &table())
+    }
+
+    #[test]
+    fn only_a_confirmed_retry_at_the_same_spot_makes_good_a_held_point() {
+        let held = r#"{"act":1,"step":1,"do":"click","at":[100,80],"what":"blue button"}"#;
+        for (later, confirmed, cleared) in [
+            (
+                r#"{"act":2,"step":1,"do":"hover","at":[100,80],"what":"blue button"}"#,
+                true,
+                false,
+            ),
+            (
+                r#"{"act":2,"step":1,"do":"scroll","at":[100,80],"lines":3,"what":"list"}"#,
+                true,
+                false,
+            ),
+            (
+                r#"{"act":2,"step":1,"do":"click","control":1}"#,
+                true,
+                false,
+            ),
+            (
+                r#"{"act":2,"step":1,"do":"click","at":[300,200],"what":"blue button"}"#,
+                true,
+                false,
+            ),
+            (
+                r#"{"act":2,"step":1,"do":"click","at":[104,77],"what":"button"}"#,
+                false,
+                false,
+            ),
+            (
+                r#"{"act":2,"step":1,"do":"click","at":[104,77],"what":"button"}"#,
+                true,
+                true,
+            ),
+            (
+                r#"{"act":2,"step":1,"do":"double","at":[98,82],"what":"button"}"#,
+                true,
+                true,
+            ),
+        ] {
+            for held_as in [ActState::Failed("held".into()), ActState::Unverified] {
+                let mut queue = StepQueue::default();
+                for line in [r#"{"step":1,"goal":"The button is pressed"}"#, held, later] {
+                    apply(&mut queue, line).unwrap();
+                }
+                queue.record(1, held_as.clone());
+                queue.record(
+                    2,
+                    if confirmed {
+                        ActState::Verified("the window changed".into())
+                    } else {
+                        ActState::Unverified
+                    },
+                );
+                assert_eq!(
+                    queue.unconfirmed_points().count() == 0,
+                    cleared,
+                    "{later} after {held_as:?}"
+                );
+            }
+        }
     }
 
     #[test]
