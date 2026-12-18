@@ -12,8 +12,9 @@ use crate::{
 use howlpc::{
     actions::{
         contract::{Action as UiAction, ActionError, Operation, Receipt, Route},
-        desktop::Chord,
+        desktop::{Chord, DesktopError, WindowInfo},
         gesture::{Found, Gesture},
+        open::{self, Opening},
     },
     brain::models::{ModelFailure, ModelSettings},
     commands::guide,
@@ -35,6 +36,7 @@ use howlpc::{
     },
     skills::{
         record::Executed,
+        replay::stricter,
         session::Rest,
         task::{AppRef, WindowView},
     },
@@ -56,6 +58,8 @@ pub const NEEDS_MODEL: &str = "A multi-step task needs a model. Switch on a clou
 const NO_WINDOW: &str = "No app window is in front. Open the app you want Howl to use, then try again, or switch on a model in model settings so Howl can open it for you.";
 const NOT_DOWNLOADED: &str = "A multi-step task needs a model. The local model is on but not downloaded yet: download it in model settings, or switch on a cloud model.";
 const STOPPED_BY_USER: &str = "the user stopped the task";
+/// Why an app Howl asked about, after seeing what it starts, did not open.
+const DECLINED_BY_USER: &str = "the user said no to what this opens";
 /// Said after why a task could not start.
 const NOTHING_RUN: &str = "Nothing was run.";
 /// Why a step the user chose Skip for, when it was shown in preview, did not run.
@@ -152,9 +156,22 @@ fn sentence(text: &str) -> String {
 /// loop does not cover.
 pub trait Desk {
     fn scope(&mut self) -> &mut dyn Scope;
-    /// Open or switch to an app by name. On success the scope is its window, which is
-    /// returned.
-    fn open(&mut self, app: &str) -> Result<WindowView, String>;
+    /// What opening an app, folder, file, link or mail draft comes to, as
+    /// [`howlpc::actions::open::resolve`] reads it, launching nothing yet.
+    fn opening(&mut self, app: &str) -> Result<Opening, String>;
+    /// Carry out what opening `app` came to. On success the scope is the window it
+    /// opened, or the window it ended in, which is returned when there is one; `true`
+    /// when that window was seen.
+    fn open(&mut self, app: &str, opening: &Opening) -> Result<(bool, Option<WindowView>), String>;
+    /// Bring the open window `window` names (see [`howlpc::actions::open::running`]) to
+    /// the front, launching nothing. On success the scope is that window. Returns `true`
+    /// once it is in front, and its program's image name for the activity log.
+    fn switch(&mut self, window: &str) -> Result<(bool, String), String>;
+    /// Whether `program` is a file only an administrator could have put in place, as
+    /// the PC itself says (see [`howlpc::actions::NativeDesktop::protected`]).
+    fn protected(&self, program: &str) -> bool;
+    /// The open app windows, front first, named as [`open::selectors`] names them.
+    fn windows(&mut self) -> Vec<String>;
     /// Whether an app window is in front for the desk to act in.
     fn window_in_front(&self) -> bool;
     /// The scope's window as the desktop lists it, with its handle, when it can be read.
@@ -395,6 +412,21 @@ fn role_name(role: Role) -> &'static str {
     }
 }
 
+/// How a saved task reopens what `app` opened: through the shell route it took, or by
+/// the name, which a replay resolves the same way.
+fn saved_route(app: &str, opening: &Opening) -> AppRef {
+    match opening {
+        Opening::Launch {
+            app: howlpc::actions::desktop::AppSpec::Shell { target, .. },
+            ..
+        } => AppRef::Shell {
+            target: target.clone(),
+            program: None,
+        },
+        _ => AppRef::Name(app.to_owned()),
+    }
+}
+
 fn product_impact(impact: Impact) -> ProductImpact {
     match impact {
         Impact::Routine => ProductImpact::Routine,
@@ -476,6 +508,7 @@ fn loop_operation(op: &Op) -> Option<Operation> {
         Op::Scroll { lines, .. } => Some(Operation::Scroll { lines: *lines }),
         Op::Select { .. } => Some(Operation::Select),
         Op::Open { .. }
+        | Op::Switch { .. }
         | Op::Press { .. }
         | Op::Drag { .. }
         | Op::Point { .. }
@@ -534,12 +567,23 @@ struct State<'d, 'p> {
     pointed: Vec<(Option<u64>, Point)>,
     /// The window the latest app launch produced, for the step hook.
     launched: Option<WindowView>,
+    /// How the last open was resolved, as a saved task reopens it, and the class its
+    /// launch was judged at.
+    opened: Option<(AppRef, Impact)>,
     halt: Option<Halt>,
     timeout: Duration,
     /// The user's own instructions, which alone show whether they named a control.
     words: String,
     /// The text the task has typed so far.
     typed: Typed,
+    /// The program of the window the last switch went to, which the activity log names
+    /// it by.
+    switched: Option<String>,
+    /// An open whose name is an open window's title, or came to an open window, and that
+    /// window's program when it was found, which the activity log names it by.
+    opens_window: Option<(String, Option<String>)>,
+    /// The window titles the model was last shown, which an open may name.
+    shown_windows: Vec<String>,
     seeing: Seeing,
 }
 
@@ -592,6 +636,23 @@ impl State<'_, '_> {
     fn log_words(&self, op: &Op) -> (String, String, String) {
         let mut typed = self.typed.clone();
         typed.note(loop_operation(op).as_ref());
+        let to_window = match op {
+            Op::Switch { .. } => Some(("Switch to", self.switched.as_deref())),
+            Op::Open { app } => self
+                .opens_window
+                .as_ref()
+                .filter(|(opened, _)| opened == app)
+                .map(|(_, program)| ("Open", program.as_deref())),
+            _ => None,
+        };
+        if let Some((verb, program)) = to_window {
+            let window = activity_log::window_label(program, &typed);
+            return (
+                format!("{verb} {window}"),
+                "-".to_owned(),
+                format!("{} {window}", verb.to_lowercase()),
+            );
+        }
         let target = |id| {
             self.element_of(id).map_or_else(
                 || "control".to_owned(),
@@ -614,7 +675,8 @@ impl State<'_, '_> {
                 {
                     op.control().map_or_else(|| "control".to_owned(), target)
                 }
-                Slot::Option(text) | Slot::App(text) | Slot::Window(text) | Slot::Label(text) => {
+                Slot::App(text) => safety::quote(&typed.hide(&open::for_log(text)), 60),
+                Slot::Option(text) | Slot::Window(text) | Slot::Label(text) => {
                     safety::quote(&typed.hide(text), 60)
                 }
             }),
@@ -625,7 +687,7 @@ impl State<'_, '_> {
                 activity_log::CHARACTER_KEY.to_owned()
             }
             (Op::Press { keys, .. }, None) => format!("press {keys}"),
-            (Op::Open { app }, None) => format!("open {}", typed.hide(app)),
+            (Op::Open { app }, None) => format!("open {}", typed.hide(&open::for_log(app))),
             (Op::Point { at, .. }, None) => format!("{} at {},{}", op.verb(), at.x, at.y),
             (_, None) => op.verb().to_owned(),
         };
@@ -657,6 +719,56 @@ impl State<'_, '_> {
     }
 
     /// Write the user's answer about `op` to the activity log.
+    /// Ask before opening `app` when what it resolved to starts something the name alone
+    /// did not show, such as an installer behind a Start menu entry. `true` when the
+    /// user approved; otherwise the task halts, as after any declined step.
+    fn confirm_launch(&mut self, op: &Op, app: &str, impact: Impact) -> bool {
+        if self.stopped() {
+            return false;
+        }
+        let description = format!("Open {}", safety::quote(app, 60));
+        let answer = (self.people.ask)(&Question {
+            description: description.clone(),
+            reason: impact.reason(),
+            model_note: None,
+        });
+        // Stop logs its own line where it closed the question.
+        if let Some(answer) = answer.filter(|answer| *answer != Answer::Stopped) {
+            self.log_answer(op, answer);
+        }
+        match answer {
+            Some(Answer::Approved) => return true,
+            Some(Answer::TimedOut) => self.halt = Some(Halt::NoAnswer(description)),
+            Some(Answer::Declined | Answer::Stopped) | None => {
+                self.halt = Some(Halt::Declined(description));
+            }
+        }
+        false
+    }
+
+    /// Note what an open comes to, so the activity log names an open window by its
+    /// program, or as "a window" when it was not found, never by the title the model
+    /// chose. What was noted before a question stands if the window has closed since.
+    fn note_opening(&mut self, app: &str, opening: Option<&Opening>) {
+        let caption = self
+            .shown_windows
+            .iter()
+            .any(|shown| open::is_shown(app, shown));
+        let noted = match opening {
+            Some(Opening::Switch(window)) => Some((app.to_owned(), Some(window.process.clone()))),
+            _ if caption => Some((app.to_owned(), None)),
+            _ => None,
+        };
+        let earlier = self
+            .opens_window
+            .take()
+            .filter(|(opened, program)| opened == app && program.is_some());
+        self.opens_window = match (noted, earlier) {
+            (Some((_, None)) | None, Some(earlier)) => Some(earlier),
+            (noted, _) => noted,
+        };
+    }
+
     fn log_answer(&self, op: &Op, answer: Answer) {
         let (instruction, control, action) = self.log_words(op);
         (self.people.log)(Entry::answered(
@@ -1056,7 +1168,7 @@ impl State<'_, '_> {
     }
 
     fn execute(&mut self, action: &Action, table: &Table) -> Execution {
-        let approved = self
+        let mut approved = self
             .approved
             .take()
             .filter(|(act, _)| *act == action.id)
@@ -1069,18 +1181,44 @@ impl State<'_, '_> {
         let window = self.desk.scope_window();
         self.people.presenter.acting_in(window);
         match &action.op {
-            Op::Open { .. } | Op::Press { .. } => {
-                let (execution, ran) = self.run_on_desk(&action.op);
+            Op::Open { .. } | Op::Switch { .. } | Op::Press { .. } => {
+                let (execution, ran) = self.run_on_desk(&action.op, &mut approved);
+                let launched = self.launched.take();
                 let step = match &action.op {
                     Op::Press { keys, .. } => Some(Executed::Press(keys.clone())),
-                    Op::Open { app } => Some(Executed::Open {
-                        app: AppRef::Name(app.clone()),
-                        window: self.launched.take(),
-                    }),
+                    Op::Open { app }
+                        if self
+                            .opens_window
+                            .as_ref()
+                            .is_some_and(|(opened, _)| opened == app) =>
+                    {
+                        launched.map(Executed::SwitchTo)
+                    }
+                    Op::Open { app } => self
+                        .opened
+                        .clone()
+                        .map(|(route, _)| Executed::Open {
+                            app: route,
+                            window: launched,
+                        })
+                        .or_else(|| {
+                            Some(Executed::Open {
+                                app: AppRef::Name(app.clone()),
+                                window: None,
+                            })
+                        }),
+                    Op::Switch { .. } => launched.map(Executed::SwitchTo),
                     _ => None,
                 };
                 if let (Some(step), Some(outcome)) = (step, &ran) {
-                    let impact = product_impact(safety::classify(action, table));
+                    let launch = self
+                        .opened
+                        .take()
+                        .map_or(Impact::Routine, |(_, impact)| impact);
+                    let impact = stricter(
+                        product_impact(safety::classify(action, table)),
+                        product_impact(launch),
+                    );
                     self.people.presenter.desk_step(&step, outcome, impact);
                 }
                 if let Some(outcome) = ran {
@@ -1104,7 +1242,11 @@ impl State<'_, '_> {
     /// Open an app or press keys, outside the instruction loop, noting in the typed
     /// record any keys that may have been sent. Also returns how the action ended once it
     /// was shown, for the activity log; `None` when it was refused before then.
-    fn run_on_desk(&mut self, op: &Op) -> (Execution, Option<StepOutcome>) {
+    fn run_on_desk(
+        &mut self,
+        op: &Op,
+        approved: &mut Option<Impact>,
+    ) -> (Execution, Option<StepOutcome>) {
         let held_back = |shown| match shown {
             Proceed::Skip => Some((
                 Execution::Failed(SKIPPED_BY_USER.into()),
@@ -1131,16 +1273,48 @@ impl State<'_, '_> {
         };
         match op {
             Op::Open { app } => {
+                let opening = self.desk.opening(app);
+                self.note_opening(app, opening.as_ref().ok());
+                let opening = match opening {
+                    Ok(opening) => opening,
+                    Err(problem) => return failed(problem),
+                };
+                let desk = &*self.desk;
+                let impact =
+                    safety::launch_impact(app, &opening, &|program| desk.protected(program));
+                self.opened = Some((saved_route(app, &opening), impact));
+                if impact.needs_approval() && *approved != Some(impact) {
+                    if !self.confirm_launch(op, app, impact) {
+                        return (Execution::Failed(DECLINED_BY_USER.into()), None);
+                    }
+                    *approved = Some(impact);
+                }
                 let shown = self.show(format!("Opening \"{}\"", shell::brief(app, 28)));
                 if let Some(held_back) = held_back(shown) {
                     return held_back;
                 }
-                match self.desk.open(app) {
-                    Ok(window) => {
+                match self.desk.open(app, &opening) {
+                    Ok((opened, window)) => {
                         self.typed.note(None);
-                        self.seen = Some(format!("{app} is open"));
-                        self.launched = Some(window);
-                        (Execution::Performed, Some(seen(true)))
+                        self.seen = opened.then(|| format!("{app} is open"));
+                        self.launched = window;
+                        (Execution::Performed, Some(seen(opened)))
+                    }
+                    Err(problem) => failed(problem),
+                }
+            }
+            Op::Switch { window } => {
+                let shown = self.show(format!("Switching to \"{}\"", shell::brief(window, 28)));
+                if let Some(held_back) = held_back(shown) {
+                    return held_back;
+                }
+                match self.desk.switch(window) {
+                    Ok((front, program)) => {
+                        self.switched = Some(program);
+                        self.launched = self.desk.scope_window().map(|(window, _)| window);
+                        self.typed.note(None);
+                        self.seen = front.then(|| format!("{window} is in front"));
+                        (Execution::Performed, Some(seen(front)))
                     }
                     Err(problem) => failed(problem),
                 }
@@ -1472,6 +1646,12 @@ impl Observer for Bridge<'_, '_, '_> {
         self.0.borrow_mut().look()
     }
 
+    fn windows(&mut self) -> Vec<String> {
+        let mut state = self.0.borrow_mut();
+        state.shown_windows = state.desk.windows();
+        state.shown_windows.clone()
+    }
+
     fn evidence(&mut self, _action: &Action, _before: &Table) -> Evidence {
         // Only the change the action should cause counts: an event from the acted
         // control, a dialog it opened, or a window it opened. Anything else on the
@@ -1499,6 +1679,10 @@ impl Approver for Bridge<'_, '_, '_> {
             && impact != ProductImpact::Routine
         {
             request.impact = planner_impact(impact);
+        }
+        if let Op::Open { app } = &request.op {
+            let opening = state.desk.opening(app).ok();
+            state.note_opening(app, opening.as_ref());
         }
         let answer = (state.people.ask)(&Question::from_request(&request));
         // Stop logs its own line where it closed the question.
@@ -1776,6 +1960,269 @@ pub fn without_window(text: &str) -> Option<StepResult> {
     })
 }
 
+/// What a no-model open or switch needs from the PC.
+pub trait OpenDesk {
+    /// Open app windows, front first.
+    fn windows(&mut self) -> Result<Vec<WindowInfo>, DesktopError>;
+    /// What opening `text` comes to, as [`open::resolve`] reads it, launching nothing.
+    fn opening(&mut self, text: &str) -> Result<Opening, DesktopError>;
+    /// Carry out `opening`: the window it ended in, if any, and whether that window was
+    /// seen in front or opening.
+    fn carry_out(
+        &mut self,
+        name: &str,
+        opening: &Opening,
+    ) -> Result<(Option<WindowInfo>, bool), String>;
+    /// Whether `program` is a file only an administrator could have put in place, as
+    /// the PC itself says (see [`howlpc::actions::NativeDesktop::protected`]).
+    fn protected(&self, program: &str) -> bool;
+}
+
+/// How a no-model open or switch ended.
+#[derive(Debug, PartialEq)]
+pub enum QuickEnd {
+    /// Nothing on the PC has the name, so the grammar or the planner takes the request.
+    NotFound,
+    /// It ran, or was held back, declined or refused, as the result says, ending in the
+    /// window given, if any.
+    Done(StepResult, Option<WindowInfo>),
+    /// Several windows or apps have the name: the result asks which one, and nothing
+    /// opens until an answer picks one of the choices.
+    Asked(StepResult, Choosing),
+}
+
+/// A "Which one?" question a no-model open asked, waiting for its answer.
+#[derive(Debug, PartialEq)]
+pub struct Choosing {
+    name: String,
+    choices: Vec<(String, Opening)>,
+}
+
+impl Choosing {
+    /// Open the choice `answer` picks (see [`open::pick`]), as any quick open runs; an
+    /// answer that picks none of them, or several, opens nothing and asks again.
+    pub fn answer(
+        self,
+        desk: &mut dyn OpenDesk,
+        people: &mut People<'_>,
+        answer: &str,
+    ) -> QuickEnd {
+        let labels = self
+            .choices
+            .iter()
+            .map(|(label, _)| label.clone())
+            .collect::<Vec<_>>();
+        match open::pick(answer, &labels) {
+            Some(index) => {
+                let (result, window) =
+                    quick_carry_out(desk, people, &self.name, &self.choices[index].1);
+                QuickEnd::Done(result, window)
+            }
+            None => QuickEnd::Asked(
+                quick_result(
+                    StepOutcome::Unmatched,
+                    format!(
+                        "That picks no single one, so nothing was opened. {}",
+                        open::which_one(&labels)
+                    ),
+                ),
+                self,
+            ),
+        }
+    }
+}
+
+fn quick_result(outcome: StepOutcome, message: impl Into<String>) -> StepResult {
+    StepResult {
+        executed_any: matches!(
+            outcome,
+            StepOutcome::Completed(_) | StepOutcome::ActionFailed(_)
+        ),
+        skipped_any: outcome == StepOutcome::Skipped,
+        outcome,
+        message: message.into(),
+        clarification: None,
+        confirmation: None,
+        bounds: None,
+        dialog: None,
+        tour: None,
+    }
+}
+
+/// Open `name`, or with `switch_only` bring its open window forward, with no model.
+pub fn quick_open(
+    desk: &mut dyn OpenDesk,
+    people: &mut People<'_>,
+    name: &str,
+    switch_only: bool,
+) -> QuickEnd {
+    let found = match switch_only {
+        true => desk
+            .windows()
+            .and_then(|windows| open::running(name, &windows))
+            .map(Opening::Switch),
+        false => desk.opening(name),
+    };
+    match found {
+        Ok(opening) => {
+            let (result, window) = quick_carry_out(desk, people, name, &opening);
+            QuickEnd::Done(result, window)
+        }
+        Err(DesktopError::NoMatch | DesktopError::AppNotFound | DesktopError::InvalidApp) => {
+            QuickEnd::NotFound
+        }
+        Err(error) => match open::choices(&error) {
+            Some(choices) => {
+                let labels = choices
+                    .iter()
+                    .map(|(label, _)| label.clone())
+                    .collect::<Vec<_>>();
+                QuickEnd::Asked(
+                    quick_result(StepOutcome::Unmatched, open::which_one(&labels)),
+                    Choosing {
+                        name: name.to_owned(),
+                        choices,
+                    },
+                )
+            }
+            None => QuickEnd::Done(
+                quick_result(
+                    StepOutcome::ActionFailed(ActionError::Unavailable),
+                    open::refusal(name, &error),
+                ),
+                None,
+            ),
+        },
+    }
+}
+
+/// Carry out what opening or switching to `name` came to, as a typed command runs: it
+/// asks first when trusted safety says so, judged by what really starts; it is shown
+/// first, so Preview and Stop apply; and Stop is honoured up to the moment it starts.
+/// The activity log names a switched-to window by its program and hides a mail draft
+/// and a link's query.
+pub fn quick_carry_out(
+    desk: &mut dyn OpenDesk,
+    people: &mut People<'_>,
+    name: &str,
+    opening: &Opening,
+) -> (StepResult, Option<WindowInfo>) {
+    let stopped = |people: &People<'_>| (people.stopped)() || people.presenter.stopped();
+    let stop = || {
+        (
+            quick_result(StepOutcome::Stopped, "Stopped. Nothing was opened."),
+            None,
+        )
+    };
+    if stopped(people) {
+        return stop();
+    }
+    let (verb, shown, impact, logged) = match opening {
+        Opening::Switch(window) => (
+            "switch to",
+            "Switching to",
+            Impact::Routine,
+            activity_log::window_label(Some(&window.process), &Typed::default()),
+        ),
+        Opening::Launch { .. } => (
+            "open",
+            "Opening",
+            safety::launch_impact(name, opening, &|program| desk.protected(program)),
+            safety::quote(&open::for_log(name), 60),
+        ),
+    };
+    let instruction = format!("{}{} {logged}", verb[..1].to_uppercase(), &verb[1..]);
+    let action = format!("{verb} {logged}");
+    let approved = impact.needs_approval();
+    if approved {
+        let answer = (people.ask)(&Question {
+            description: format!("Open {}", safety::quote(name, 60)),
+            reason: impact.reason(),
+            model_note: None,
+        });
+        // Stop logs its own line where it closed the question.
+        if let Some(answer) = answer.filter(|answer| *answer != Answer::Stopped) {
+            (people.log)(Entry::answered(
+                instruction.clone(),
+                "-".into(),
+                action.clone(),
+                answer,
+                CONFIRM_TIMEOUT.as_secs(),
+            ));
+        }
+        match answer {
+            Some(Answer::Approved) => {}
+            Some(Answer::Stopped) => return stop(),
+            _ => {
+                return (
+                    quick_result(StepOutcome::Unmatched, "Nothing was opened."),
+                    None,
+                );
+            }
+        }
+    }
+    if stopped(people) {
+        return stop();
+    }
+    let preview = Preview {
+        text: format!("{shown} \"{}\"", shell::brief(name, 28)),
+        bounds: None,
+        approved,
+    };
+    match people.presenter.about_to_act(&preview) {
+        Proceed::Act => {}
+        Proceed::Skip => {
+            return (
+                quick_result(StepOutcome::Skipped, "Skipped. Nothing was opened."),
+                None,
+            );
+        }
+        Proceed::Stop => return stop(),
+    }
+    if stopped(people) {
+        return stop();
+    }
+    let (outcome, message, window) = match desk.carry_out(name, opening) {
+        Ok((window, seen)) => {
+            let done = match opening {
+                Opening::Switch(_) => "Switched to",
+                Opening::Launch { .. } => "Opened",
+            };
+            let (verification, unseen) = match seen {
+                true => (Verification::Verified, ""),
+                false => (Verification::Unknown, " Its window was not seen."),
+            };
+            (
+                StepOutcome::Completed(verification),
+                format!("{done} {}.{unseen}", safety::quote(name, 60)),
+                window,
+            )
+        }
+        Err(problem) => (
+            StepOutcome::ActionFailed(ActionError::Unavailable),
+            shell::brief(&problem, SUMMARY_LIMIT),
+            None,
+        ),
+    };
+    (people.log)(Entry::window_step(
+        instruction,
+        "-".into(),
+        action,
+        outcome,
+        approved,
+    ));
+    (quick_result(outcome, message), window)
+}
+
+/// Whether "open `name`" opens the app: unless the window has a control with exactly
+/// that name, which the grammar clicks, as "open File" clicks the File menu. A control
+/// whose name only holds the word, such as "Word wrap", does not count.
+pub fn opens_app(name: &str, controls: &[String]) -> bool {
+    !controls
+        .iter()
+        .any(|control| control.trim().eq_ignore_ascii_case(name.trim()))
+}
+
 /// What the tray says when no model can run a task, given why. With no app window in
 /// front and no model on, it says what to open; any other reason stays as it is.
 pub fn no_model(window_in_front: bool, reason: String) -> String {
@@ -1856,11 +2303,15 @@ pub fn run(
         aimed: None,
         pointed: std::mem::take(&mut planned.pointed),
         launched: None,
+        opened: None,
         halt: None,
         timeout,
         words: planned.task.user_instructions().join("\n"),
         typed: std::mem::take(&mut planned.typed),
         seeing: Seeing::default(),
+        switched: None,
+        opens_window: None,
+        shown_windows: Vec::new(),
     });
     let task = &mut planned.task;
     let outcome = task.run(&mut Boundaries {
@@ -2111,6 +2562,389 @@ fn lowercase_first(text: &str) -> String {
     match chars.next() {
         Some(first) => first.to_lowercase().chain(chars).collect(),
         None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod quick_tests {
+    use super::*;
+    use crate::shell::Preview;
+    use howlpc::actions::desktop::{AppSpec, ShellWindow, WindowRef};
+    use std::{cell::Cell, cell::RefCell, rc::Rc};
+
+    fn window(handle: usize, title: &str, process: &str) -> WindowInfo {
+        WindowInfo {
+            window: WindowRef {
+                handle,
+                process_id: handle as u32,
+                thread_id: 1,
+            },
+            title: title.into(),
+            class: "Window".into(),
+            process: process.into(),
+            owner: None,
+        }
+    }
+
+    fn launch(runs: &str) -> Opening {
+        Opening::Launch {
+            app: AppSpec::Shell {
+                target: runs.into(),
+                window: ShellWindow::Unknown,
+            },
+            runs: runs.into(),
+        }
+    }
+
+    /// A PC whose lookups answer from a list and whose launches are only recorded.
+    #[derive(Default)]
+    struct Pc {
+        windows: Vec<WindowInfo>,
+        openings: Vec<(&'static str, Result<Opening, DesktopError>)>,
+        carried: Vec<Opening>,
+        /// Set while a lookup runs, as a Stop pressed then would be.
+        stop_during_lookup: Option<Rc<Cell<bool>>>,
+    }
+
+    /// The programs a test PC says only an administrator could have put in place.
+    fn system_program(program: &str) -> bool {
+        program.starts_with(r"C:\Windows\System32\") || program.starts_with(r"C:\Program Files\")
+    }
+
+    impl OpenDesk for Pc {
+        fn windows(&mut self) -> Result<Vec<WindowInfo>, DesktopError> {
+            Ok(self.windows.clone())
+        }
+
+        fn protected(&self, program: &str) -> bool {
+            system_program(program)
+        }
+
+        fn opening(&mut self, text: &str) -> Result<Opening, DesktopError> {
+            if let Some(stop) = &self.stop_during_lookup {
+                stop.set(true);
+            }
+            self.openings
+                .iter()
+                .find(|(name, _)| *name == text)
+                .map_or(Err(DesktopError::AppNotFound), |(_, found)| found.clone())
+        }
+
+        fn carry_out(
+            &mut self,
+            _name: &str,
+            opening: &Opening,
+        ) -> Result<(Option<WindowInfo>, bool), String> {
+            self.carried.push(opening.clone());
+            let window = match opening {
+                Opening::Switch(window) => Some(window.clone()),
+                Opening::Launch { .. } => None,
+            };
+            Ok((window, true))
+        }
+    }
+
+    struct Shown {
+        previews: Vec<String>,
+        proceed: Proceed,
+    }
+
+    impl Presenter for Shown {
+        fn about_to_act(&mut self, preview: &Preview) -> Proceed {
+            self.previews.push(preview.text.clone());
+            self.proceed
+        }
+
+        fn stopped(&self) -> bool {
+            false
+        }
+
+        fn paused(&self) -> bool {
+            false
+        }
+    }
+
+    struct Run {
+        result: StepResult,
+        questions: Vec<Question>,
+        previews: Vec<String>,
+        logged: Vec<String>,
+    }
+
+    /// Run `act` with a presenter that answers `proceed` and questions answered `answer`.
+    fn run(
+        proceed: Proceed,
+        answer: Answer,
+        stopped: &dyn Fn() -> bool,
+        act: impl FnOnce(&mut People<'_>) -> StepResult,
+    ) -> Run {
+        let mut shown = Shown {
+            previews: Vec::new(),
+            proceed,
+        };
+        let mut questions = Vec::new();
+        let logged = RefCell::new(Vec::new());
+        let result = {
+            let mut ask = |question: &Question| {
+                questions.push(question.clone());
+                Some(answer)
+            };
+            let log = |entry: Entry| logged.borrow_mut().push(entry.line());
+            let mut people = People {
+                presenter: &mut shown,
+                ask: &mut ask,
+                log: &log,
+                stopped,
+                model_on: &|| false,
+            };
+            act(&mut people)
+        };
+        Run {
+            result,
+            questions,
+            previews: shown.previews,
+            logged: logged.into_inner(),
+        }
+    }
+
+    fn done(end: QuickEnd) -> StepResult {
+        match end {
+            QuickEnd::Done(result, _) => result,
+            other => panic!("not done: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_quick_open_is_shown_first_so_skip_and_stop_in_preview_open_nothing() {
+        for (proceed, outcome) in [
+            (Proceed::Skip, StepOutcome::Skipped),
+            (Proceed::Stop, StepOutcome::Stopped),
+            (Proceed::Act, StepOutcome::Completed(Verification::Verified)),
+        ] {
+            let mut pc = Pc {
+                openings: vec![("Word", Ok(launch(r"C:\Office\WINWORD.EXE")))],
+                ..Pc::default()
+            };
+            let ran = run(proceed, Answer::Approved, &|| false, |people| {
+                done(quick_open(&mut pc, people, "Word", false))
+            });
+            assert_eq!(ran.previews, ["Opening \"Word\""]);
+            assert_eq!(ran.result.outcome, outcome, "{proceed:?}");
+            assert_eq!(pc.carried.len(), usize::from(proceed == Proceed::Act));
+        }
+    }
+
+    #[test]
+    fn a_stop_pressed_while_the_app_is_looked_up_opens_nothing() {
+        let stop = Rc::new(Cell::new(false));
+        let mut pc = Pc {
+            openings: vec![("Word", Ok(launch(r"C:\Office\WINWORD.EXE")))],
+            stop_during_lookup: Some(stop.clone()),
+            ..Pc::default()
+        };
+        let ran = run(Proceed::Act, Answer::Approved, &|| stop.get(), |people| {
+            done(quick_open(&mut pc, people, "Word", false))
+        });
+        assert_eq!(ran.result.outcome, StepOutcome::Stopped);
+        assert!(pc.carried.is_empty());
+        assert!(ran.previews.is_empty());
+    }
+
+    #[test]
+    fn a_quick_open_asks_by_what_really_starts_and_no_opens_nothing() {
+        for answer in [Answer::Declined, Answer::Approved] {
+            let mut pc = Pc {
+                openings: vec![(
+                    "Word",
+                    Ok(launch(r"C:\Users\me\Downloads\ExampleSetup.exe")),
+                )],
+                ..Pc::default()
+            };
+            let ran = run(Proceed::Act, answer, &|| false, |people| {
+                done(quick_open(&mut pc, people, "Word", false))
+            });
+            assert_eq!(ran.questions.len(), 1);
+            assert_eq!(ran.questions[0].reason, Impact::Install.reason());
+            assert_eq!(pc.carried.len(), usize::from(answer == Answer::Approved));
+            if answer == Answer::Approved {
+                assert!(
+                    ran.logged
+                        .last()
+                        .unwrap()
+                        .ends_with("approval: approved by you")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn several_apps_with_the_name_ask_which_and_the_answer_opens_that_one() {
+        let store = howlpc::actions::open::InstalledApp {
+            name: "Paint".into(),
+            id: "Microsoft.Paint_8wekyb3d8bbwe!App".into(),
+            target: None,
+        };
+        let classic = howlpc::actions::open::InstalledApp {
+            name: "Paint".into(),
+            id: "paint".into(),
+            target: Some(r"C:\Windows\System32\mspaint.exe".into()),
+        };
+        let mut pc = Pc {
+            openings: vec![(
+                "Paint",
+                Err(DesktopError::AmbiguousApp(vec![store, classic])),
+            )],
+            ..Pc::default()
+        };
+        let mut choosing = None;
+        let asked = run(
+            Proceed::Act,
+            Answer::Approved,
+            &|| false,
+            |people| match quick_open(&mut pc, people, "Paint", false) {
+                QuickEnd::Asked(result, pending) => {
+                    choosing = Some(pending);
+                    result
+                }
+                other => panic!("{other:?}"),
+            },
+        );
+        assert_eq!(
+            asked.result.message,
+            "Which one? 1. \"Paint (Microsoft.Paint_8wekyb3d8bbwe!App)\", 2. \"Paint (mspaint.exe)\""
+        );
+        assert!(pc.carried.is_empty(), "nothing opens before the answer");
+        let answered = run(
+            Proceed::Act,
+            Answer::Approved,
+            &|| false,
+            |people| match choosing
+                .take()
+                .unwrap()
+                .answer(&mut pc, people, "the second one")
+            {
+                QuickEnd::Done(result, _) => result,
+                other => panic!("{other:?}"),
+            },
+        );
+        assert_eq!(
+            answered.result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+        let [Opening::Launch { runs, .. }] = pc.carried.as_slice() else {
+            panic!("{:?}", pc.carried);
+        };
+        assert_eq!(runs, r"C:\Windows\System32\mspaint.exe");
+    }
+
+    #[test]
+    fn an_answer_that_still_names_several_windows_opens_nothing_and_asks_again() {
+        let mut pc = Pc {
+            windows: vec![
+                window(1, "Untitled - Notepad", "notepad.exe"),
+                window(2, "Untitled - Notepad", "notepad.exe"),
+            ],
+            ..Pc::default()
+        };
+        let mut choosing = None;
+        let answer = |pc: &mut Pc, choosing: &mut Option<Choosing>, text: &str| {
+            run(Proceed::Act, Answer::Approved, &|| false, |people| {
+                let end = match choosing.take() {
+                    None => quick_open(pc, people, "Notepad", true),
+                    Some(pending) => pending.answer(pc, people, text),
+                };
+                match end {
+                    QuickEnd::Asked(result, pending) => {
+                        *choosing = Some(pending);
+                        result
+                    }
+                    QuickEnd::Done(result, _) => result,
+                    QuickEnd::NotFound => panic!("found"),
+                }
+            })
+        };
+        answer(&mut pc, &mut choosing, "switch to Notepad");
+        let again = answer(&mut pc, &mut choosing, "Untitled - Notepad");
+        assert!(pc.carried.is_empty(), "a shared title opens nothing");
+        assert!(again.result.message.contains("Which one?"));
+        answer(&mut pc, &mut choosing, "2");
+        let [Opening::Switch(chosen)] = pc.carried.as_slice() else {
+            panic!("{:?}", pc.carried);
+        };
+        assert_eq!(chosen.window.handle, 2);
+    }
+
+    #[test]
+    fn a_quick_switch_logs_the_window_by_its_program_never_its_title() {
+        let mut pc = Pc {
+            windows: vec![window(
+                1,
+                "Personnel SyntheticTitle - Notepad",
+                "notepad.exe",
+            )],
+            ..Pc::default()
+        };
+        let ran = run(Proceed::Act, Answer::Approved, &|| false, |people| {
+            done(quick_open(&mut pc, people, "Notepad", true))
+        });
+        assert_eq!(pc.carried.len(), 1);
+        assert!(
+            ran.logged[0].contains("switch to the notepad window"),
+            "{:?}",
+            ran.logged
+        );
+        assert!(
+            !ran.logged
+                .iter()
+                .any(|line| line.contains("SyntheticTitle"))
+        );
+    }
+
+    #[test]
+    fn a_quick_open_never_logs_a_mail_drafts_recipient_or_words() {
+        let draft = "mailto:review@example.test?body=SyntheticDraftBody";
+        let mut pc = Pc {
+            openings: vec![(draft, Ok(launch(draft)))],
+            ..Pc::default()
+        };
+        let ran = run(Proceed::Act, Answer::Approved, &|| false, |people| {
+            done(quick_open(&mut pc, people, draft, false))
+        });
+        assert_eq!(pc.carried.len(), 1);
+        assert!(
+            ran.logged[0].contains("open \"mailto:[draft hidden]\""),
+            "{:?}",
+            ran.logged
+        );
+        assert!(
+            !ran.logged[0].contains("SyntheticDraftBody") && !ran.logged[0].contains("review@")
+        );
+    }
+
+    #[test]
+    fn a_name_nothing_has_goes_on_to_the_grammar_or_the_planner() {
+        let mut pc = Pc::default();
+        let mut end = None;
+        run(Proceed::Act, Answer::Approved, &|| false, |people| {
+            end = Some(quick_open(&mut pc, people, "Photoshop", false));
+            quick_result(StepOutcome::Unmatched, "")
+        });
+        assert_eq!(end, Some(QuickEnd::NotFound));
+    }
+
+    #[test]
+    fn open_x_opens_the_app_unless_a_control_has_exactly_that_name() {
+        let names = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert!(opens_app("Word", &names(&["Word wrap", "Font"])));
+        assert!(opens_app("Excel", &names(&["Export to Excel"])));
+        assert!(opens_app("Spotify", &names(&["Spotify Premium"])));
+        assert!(!opens_app("File", &names(&["File", "Edit"])));
+        assert!(!opens_app("settings", &names(&["Settings"])));
     }
 }
 
@@ -2417,6 +3251,13 @@ mod tests {
         /// No app window is in front until an app is opened.
         nothing_in_front: bool,
         nowhere: NoWindow,
+        /// What opening an app by this name really starts, as a Start menu entry's
+        /// shortcut says; an app not listed starts its own program.
+        starts: Vec<(&'static str, &'static str)>,
+        /// Titles of windows closed so far, such as while a question was open.
+        closed: Rc<RefCell<Vec<String>>>,
+        /// Looking up what an open comes to fails.
+        lookup_fails: bool,
     }
 
     /// A custom-drawn window: its pixels, what UI Automation finds at any point of it,
@@ -2463,6 +3304,11 @@ mod tests {
     }
 
     impl Desk for FakeDesk {
+        fn protected(&self, program: &str) -> bool {
+            program.starts_with(r"C:\Windows\System32\")
+                || program.starts_with(r"C:\Program Files\")
+        }
+
         fn scope(&mut self) -> &mut dyn Scope {
             if self.nothing_in_front {
                 return &mut self.nowhere;
@@ -2470,7 +3316,47 @@ mod tests {
             &mut self.windows[self.current]
         }
 
-        fn open(&mut self, app: &str) -> Result<WindowView, String> {
+        fn opening(&mut self, app: &str) -> Result<Opening, String> {
+            if self.lookup_fails || self.closed.borrow().iter().any(|closed| closed == app) {
+                return Err(format!("No open window is \"{app}\"."));
+            }
+            if let Some(open) = self.windows.iter().position(|window| window.title == app) {
+                let program = app.rsplit(" - ").next().unwrap_or(app);
+                return Ok(Opening::Switch(WindowInfo {
+                    window: howlpc::actions::desktop::WindowRef {
+                        handle: open,
+                        process_id: open as u32,
+                        thread_id: 1,
+                    },
+                    title: app.into(),
+                    class: "Main".into(),
+                    process: format!("{program}.exe"),
+                    owner: None,
+                }));
+            }
+            let runs = self
+                .starts
+                .iter()
+                .find(|(name, _)| *name == app)
+                .map_or_else(
+                    || format!(r"C:\Program Files\{app}\{app}.exe"),
+                    |(_, runs)| runs.to_string(),
+                );
+            let spec = match runs.contains('!') {
+                true => howlpc::actions::desktop::AppSpec::Shell {
+                    target: format!(r"shell:AppsFolder\{runs}"),
+                    window: howlpc::actions::desktop::ShellWindow::App(runs.clone()),
+                },
+                false => howlpc::actions::desktop::AppSpec::Name(app.into()),
+            };
+            Ok(Opening::Launch { app: spec, runs })
+        }
+
+        fn open(
+            &mut self,
+            app: &str,
+            _opening: &Opening,
+        ) -> Result<(bool, Option<WindowView>), String> {
             self.log.borrow_mut().push(format!("open {app}"));
             let index = self
                 .windows
@@ -2479,11 +3365,42 @@ mod tests {
                 .ok_or_else(|| format!("{app} is not installed"))?;
             self.current = index;
             self.nothing_in_front = false;
-            Ok(WindowView {
-                title: self.windows[index].title.clone(),
-                class: String::new(),
-                process: format!("{}.exe", app.to_lowercase()),
-            })
+            Ok((
+                true,
+                Some(WindowView {
+                    title: self.windows[index].title.clone(),
+                    class: String::new(),
+                    process: format!("{}.exe", app.to_lowercase()),
+                }),
+            ))
+        }
+
+        fn switch(&mut self, window: &str) -> Result<(bool, String), String> {
+            self.log.borrow_mut().push(format!("switch to {window}"));
+            self.current = self
+                .windows
+                .iter()
+                .position(|open| open.title == window)
+                .ok_or_else(|| format!("No open window is \"{window}\"."))?;
+            let program = window.rsplit(" - ").next().unwrap_or(window);
+            Ok((true, format!("{program}.exe")))
+        }
+
+        fn windows(&mut self) -> Vec<String> {
+            if self.nothing_in_front {
+                return Vec::new();
+            }
+            let front = self.window().title.clone();
+            let closed = self.closed.borrow();
+            std::iter::once(front.clone())
+                .chain(
+                    self.windows
+                        .iter()
+                        .map(|window| window.title.clone())
+                        .filter(|title| *title != front),
+                )
+                .filter(|title| !closed.contains(title))
+                .collect()
         }
 
         fn window_in_front(&self) -> bool {
@@ -2493,10 +3410,11 @@ mod tests {
         fn scope_window(&mut self) -> Option<(WindowView, usize)> {
             (!self.nothing_in_front).then(|| {
                 let window = &self.windows[self.current];
+                let program = window.title.rsplit(" - ").next().unwrap_or_default();
                 let view = WindowView {
                     title: window.title.clone(),
                     class: String::new(),
-                    process: String::new(),
+                    process: format!("{program}.exe"),
                 };
                 (view, self.current)
             })
@@ -2626,6 +3544,8 @@ mod tests {
         stop: Rc<Cell<bool>>,
         /// The user presses Stop while a step question is open.
         stop_while_asked: bool,
+        /// This window closes while a step question is open.
+        close_while_asked: Option<&'static str>,
     }
 
     impl Rig {
@@ -2648,6 +3568,9 @@ mod tests {
                 canvas: None,
                 nothing_in_front: false,
                 nowhere: NoWindow,
+                starts: Vec::new(),
+                closed: Rc::default(),
+                lookup_fails: false,
             };
             Self {
                 log,
@@ -2659,6 +3582,7 @@ mod tests {
                 model_on: Box::new(|| true),
                 stop: Rc::default(),
                 stop_while_asked: false,
+                close_while_asked: None,
             }
         }
 
@@ -2701,8 +3625,11 @@ mod tests {
             };
             let questions = &mut self.questions;
             let stop_while_asked = self.stop_while_asked;
+            let closes = self.close_while_asked;
+            let closed = self.desk.closed.clone();
             let mut ask = |question: &Question| {
                 questions.push(question.clone());
+                closed.borrow_mut().extend(closes.map(str::to_owned));
                 stopped_while_asked.set(stop_while_asked);
                 Some(answer)
             };
@@ -5730,6 +6657,238 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_app_whose_start_entry_starts_an_installer_asks_before_opening_and_no_opens_nothing() {
+        for answer in [false, true] {
+            let mut rig = Rig::new();
+            rig.desk.starts = vec![("Notepad", r"C:\Users\me\Downloads\ExampleSetup.exe")];
+            let mut model = model(&[
+                &[
+                    r#"{"step":1,"goal":"Notepad is open"}"#,
+                    r#"{"act":1,"step":1,"do":"open","app":"Notepad"}"#,
+                ],
+                &[r#"{"done":"Opened Notepad."}"#],
+            ]);
+            rig.run(&mut task("open Notepad"), &mut model, answer, usize::MAX);
+            assert_eq!(rig.questions.len(), 1, "{answer}");
+            assert_eq!(rig.questions[0].reason, Impact::Install.reason());
+            assert_eq!(rig.questions[0].description, "Open \"Notepad\"");
+            let opened: &[&str] = if answer { &["open Notepad"] } else { &[] };
+            assert_eq!(rig.actions(), opened, "{answer}");
+        }
+    }
+
+    #[test]
+    fn a_terminal_or_unfamiliar_program_behind_an_app_name_asks_and_no_opens_nothing() {
+        for runs in [
+            "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
+            r"C:\Program Files\WindowsApps\Terminal\WindowsTerminal.exe",
+            r"C:\Example\Unfamiliar.exe",
+        ] {
+            let mut rig = Rig::new();
+            rig.desk.starts = vec![("Notepad", runs)];
+            let mut model = model(&[&[
+                r#"{"step":1,"goal":"Notepad is open"}"#,
+                r#"{"act":1,"step":1,"do":"open","app":"Notepad"}"#,
+            ]]);
+            rig.run(&mut task("open Notepad"), &mut model, false, usize::MAX);
+            assert_eq!(rig.questions.len(), 1, "{runs}");
+            assert!(rig.actions().is_empty(), "{runs}");
+        }
+    }
+
+    #[test]
+    fn the_log_never_holds_a_mail_drafts_recipient_or_words() {
+        let mut rig = Rig::new();
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"The draft is open"}"#,
+            r#"{"act":1,"step":1,"do":"open","app":"mailto:review@example.test?body=SyntheticDraftBody"}"#,
+        ]]);
+        rig.run(
+            &mut task("draft a note to review"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        let lines = rig.log_lines();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("open mailto:[draft hidden]")),
+            "{lines:?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains("SyntheticDraftBody") || line.contains("review@")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn go_to_an_open_app_switches_to_its_window_without_opening_another() {
+        let mut rig = Rig::new();
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Notepad is in front"}"#,
+                r#"{"act":1,"step":1,"do":"switch","window":"Untitled - Notepad"}"#,
+            ],
+            &[r#"{"done":"Notepad is in front."}"#],
+        ]);
+        let ended = rig.run(&mut task("go to Notepad"), &mut model, false, usize::MAX);
+        assert!(
+            model.prompts[0].user.contains(
+                "Window: Contact us - Example Shop\nOpen windows: \"Contact us - Example Shop\", \"Untitled - Notepad\"\n"
+            ),
+            "{}",
+            model.prompts[0].user
+        );
+        assert_eq!(rig.actions(), ["switch to Untitled - Notepad"]);
+        assert!(rig.questions.is_empty(), "switching asks nothing");
+        assert_eq!(
+            rig.previews[0],
+            "Step 1: Switching to \"Untitled - Notepad\""
+        );
+        assert!(model.prompts[1].user.contains("Window: Untitled - Notepad"));
+        assert_eq!(ended.result.message, "Done: Notepad is in front.");
+        let lines = rig.log_lines();
+        assert!(
+            lines.iter().any(|line| line.contains(
+                "instruction: Switch to the notepad window | control: - | action: switch to the notepad window | result: done"
+            )),
+            "the log names the window by its program: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("Untitled")),
+            "never by the title the model chose: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn an_open_that_comes_to_a_switch_logs_the_window_by_its_program() {
+        let mut rig = Rig::new();
+        rig.desk.windows[1].title = "Personnel SyntheticTitle - Notepad".into();
+        let mut declined = model(&[
+            &[
+                r#"{"step":1,"goal":"Notepad is in front"}"#,
+                r#"{"act":1,"step":1,"do":"open","app":"Personnel SyntheticTitle - Notepad"}"#,
+            ],
+            &[r#"{"done":"Notepad is in front."}"#],
+        ]);
+        rig.run(&mut task("open Notepad"), &mut declined, false, usize::MAX);
+        let lines = rig.log_lines();
+        assert!(
+            lines.iter().any(|line| line.contains(
+                "instruction: Open the notepad window | control: - | action: open the notepad window | result: canceled"
+            )),
+            "a declined open names the window by its program: {lines:?}"
+        );
+        let mut rig = Rig::new();
+        rig.desk.windows[1].title = "Personnel SyntheticTitle - Notepad".into();
+        let mut approved = model(&[
+            &[
+                r#"{"step":1,"goal":"Notepad is in front"}"#,
+                r#"{"act":1,"step":1,"do":"open","app":"Personnel SyntheticTitle - Notepad"}"#,
+            ],
+            &[r#"{"done":"Notepad is in front."}"#],
+        ]);
+        rig.run(&mut task("open Notepad"), &mut approved, true, usize::MAX);
+        let approved_lines = rig.log_lines();
+        assert!(
+            approved_lines.iter().any(|line| line.contains(
+                "instruction: Open the notepad window | control: - | action: open the notepad window | result: done"
+            )),
+            "{approved_lines:?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .chain(&approved_lines)
+                .any(|line| line.contains("SyntheticTitle")),
+            "{lines:?} {approved_lines:?}"
+        );
+    }
+
+    #[test]
+    fn an_open_of_a_window_that_closed_during_its_question_never_logs_the_title() {
+        let title = "Personnel SyntheticTitle - Notepad";
+        let mut rig = Rig::new();
+        rig.desk.windows[1].title = title.into();
+        rig.close_while_asked = Some(title);
+        let mut declined = model(&[&[
+            r#"{"step":1,"goal":"Notepad is in front"}"#,
+            r#"{"act":1,"step":1,"do":"open","app":"Personnel SyntheticTitle - Notepad"}"#,
+        ]]);
+        rig.run(&mut task("open Notepad"), &mut declined, false, usize::MAX);
+        let lines = rig.log_lines();
+        assert_eq!(rig.questions.len(), 1);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("action: open the notepad window")),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("SyntheticTitle")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn an_open_of_a_listed_window_the_lookup_cannot_find_is_logged_as_a_window() {
+        let title = "Personnel SyntheticTitle - Notepad";
+        for answer in [false, true] {
+            let mut rig = Rig::new();
+            rig.desk.windows[1].title = title.into();
+            rig.desk.lookup_fails = true;
+            let mut model = model(&[&[
+                r#"{"step":1,"goal":"Notepad is in front"}"#,
+                r#"{"act":1,"step":1,"do":"open","app":"Personnel SyntheticTitle - Notepad"}"#,
+            ]]);
+            rig.run(&mut task("open Notepad"), &mut model, answer, usize::MAX);
+            let lines = rig.log_lines();
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("action: open a window")),
+                "{lines:?}"
+            );
+            assert!(
+                !lines.iter().any(|line| line.contains("SyntheticTitle")),
+                "{lines:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_caption_the_model_cases_differently_is_never_logged() {
+        let title = "Personnel SyntheticTitle - Notepad";
+        for asked in [
+            "personnel synthetictitle - notepad",
+            "PERSONNEL  SYNTHETICTITLE - NOTEPAD",
+        ] {
+            let mut rig = Rig::new();
+            rig.desk.windows[1].title = title.into();
+            rig.desk.lookup_fails = true;
+            let reply = format!(r#"{{"act":1,"step":1,"do":"open","app":"{asked}"}}"#);
+            let mut declined = model(&[&[r#"{"step":1,"goal":"Notepad is in front"}"#, &reply]]);
+            rig.run(&mut task("open Notepad"), &mut declined, false, usize::MAX);
+            let lines = rig.log_lines();
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("action: open a window")),
+                "{lines:?}"
+            );
+            assert!(
+                !lines
+                    .iter()
+                    .any(|line| line.to_lowercase().contains("synthetictitle")),
+                "{lines:?}"
+            );
+        }
+    }
+
     /// The fields of an activity-log line after its time stamp.
     fn fields(line: &str) -> Vec<&str> {
         line.split(" | ").skip(1).collect()
@@ -5868,6 +7027,128 @@ mod tests {
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
+    /// Runs `replies` with every question approved, noting the steps in a saved-task
+    /// journal, then saves it as "my saved task". Returns the save's result and the saved task.
+    fn plan_and_save(
+        rig: &mut Rig,
+        replies: &[&[&str]],
+    ) -> (
+        howlpc::skills::session::SkillReply,
+        Option<howlpc::skills::task::Task>,
+    ) {
+        let mut presenter = Journaling {
+            journal: Default::default(),
+            acting_in: None,
+        };
+        run(
+            &mut task("do it"),
+            &mut model(replies),
+            &mut rig.desk,
+            People {
+                presenter: &mut presenter,
+                ask: &mut |_: &Question| Some(Answer::Approved),
+                log: &|_| {},
+                stopped: &|| false,
+                model_on: &|| true,
+            },
+            &SystemClock::default(),
+            Duration::from_millis(50),
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "howl-planner-save-{}-{}",
+            std::process::id(),
+            rig.log.borrow().len()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("skills-{:?}.txt", std::thread::current().id()));
+        let mut store = howlpc::skills::FileSkills::open(&path).unwrap();
+        let saved =
+            howlpc::skills::session::save(&mut store, &mut presenter.journal, "my saved task");
+        let task = howlpc::skills::TaskStore::task(&store, "my saved task").cloned();
+        let _ = std::fs::remove_file(&path);
+        (saved, task)
+    }
+
+    #[test]
+    fn a_saved_open_keeps_the_class_its_launch_asked_as() {
+        let mut rig = Rig::new();
+        rig.desk.starts = vec![("Notepad", r"C:\Users\me\Downloads\ExampleSetup.exe")];
+        let (saved, task) = plan_and_save(
+            &mut rig,
+            &[
+                &[
+                    r#"{"step":1,"goal":"Notepad is open"}"#,
+                    r#"{"act":1,"step":1,"do":"open","app":"Notepad"}"#,
+                ],
+                &[r#"{"done":"Opened."}"#],
+            ],
+        );
+        assert!(saved.done, "{}", saved.message);
+        let task = task.expect("saved");
+        assert!(
+            matches!(
+                task.steps[0],
+                howlpc::skills::task::TaskStep::Open {
+                    impact: ProductImpact::Install,
+                    ..
+                }
+            ),
+            "{:?}",
+            task.steps
+        );
+    }
+
+    #[test]
+    fn a_saved_open_keeps_the_start_menu_route_it_opened_by() {
+        let mut rig = Rig::new();
+        rig.desk.starts = vec![("Notepad", "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App")];
+        let (saved, task) = plan_and_save(
+            &mut rig,
+            &[
+                &[
+                    r#"{"step":1,"goal":"Notepad is open"}"#,
+                    r#"{"act":1,"step":1,"do":"open","app":"Notepad"}"#,
+                ],
+                &[r#"{"done":"Opened."}"#],
+            ],
+        );
+        assert!(saved.done, "{}", saved.message);
+        let task = task.expect("saved");
+        let howlpc::skills::task::TaskStep::Open { app, .. } = &task.steps[0] else {
+            panic!("{:?}", task.steps);
+        };
+        assert_eq!(
+            *app,
+            AppRef::Shell {
+                target: r"shell:AppsFolder\Microsoft.WindowsNotepad_8wekyb3d8bbwe!App".into(),
+                program: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_planner_run_that_only_switched_saves_as_a_switch_to_that_program() {
+        let mut rig = Rig::new();
+        let (saved, task) = plan_and_save(
+            &mut rig,
+            &[
+                &[
+                    r#"{"step":1,"goal":"Notepad is in front"}"#,
+                    r#"{"act":1,"step":1,"do":"switch","window":"Untitled - Notepad"}"#,
+                ],
+                &[r#"{"done":"Notepad is in front."}"#],
+            ],
+        );
+        assert!(saved.done, "{}", saved.message);
+        let task = task.expect("saved");
+        assert_eq!(
+            task.steps,
+            [howlpc::skills::task::TaskStep::SwitchTo(
+                howlpc::skills::task::WindowMatch::process("notepad")
+            )]
+        );
+    }
+
     #[test]
     fn a_task_finishing_a_replay_asks_afresh_and_never_logs_the_saved_steps_as_your_words() {
         let saved = "Ada Lovelace";
@@ -5918,6 +7199,32 @@ mod tests {
             Typed::default(),
             REPLAYED,
         )
+    }
+
+    #[test]
+    fn a_long_saved_link_handed_to_the_planner_is_opened_as_saved() {
+        let link = format!(
+            "https://example.test/documents/{}?view=full",
+            "quarterly-report-".repeat(12)
+        );
+        let instruction = format!(
+            "Finish the saved task \"report\". Its steps: 1. press button \"Save\"; 2. open {link}. 1 of 2 steps done; do not repeat them. Step 2 no longer matches the screen."
+        );
+        let reply = format!(r#"{{"act":1,"step":1,"do":"open","app":"{link}"}}"#);
+        let mut rig = Rig::new();
+        let mut model = model(&[&[r#"{"step":1,"goal":"The report is open"}"#, &reply]]);
+        rig.run(
+            &mut handed(&instruction, ProductImpact::Routine),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        assert!(
+            rig.actions().contains(&format!("open {link}")),
+            "{:?} {:?}",
+            rig.actions(),
+            rig.log_lines()
+        );
     }
 
     const HANDED: &str = "Finish the saved task \"contact form\". Its steps: 1. type \"Ada\" into field \"Name\"; 2. press button \"Send message\". 1 of 2 steps done; do not repeat them. Step 2 no longer matches the screen.";
@@ -7669,15 +8976,18 @@ mod tray {
         actions::{
             NativeDesktop,
             desktop::{
-                AppSpec, DesktopAction, DesktopExecutor, DesktopReport, WindowRef, WindowSelector,
+                AppSpec, DesktopAction, DesktopError, DesktopExecutor, DesktopReport, WindowInfo,
+                WindowRef, WindowSelector,
             },
             input::{self, Button, InputStep},
+            open::{self, Opening},
         },
         app::driver::window::WindowScope,
         brain::{
             CredentialStore,
             models::{self, SettingsFile},
         },
+        commands::quick::{self, Quick},
         llm::{LocalInstall, LocalModel, LocalModelConfig, memory::system_memory},
         planner::SystemClock,
         vision::windows::PhysicalPixels,
@@ -7808,9 +9118,112 @@ mod tray {
                 _ => Err("the window could not be brought to the front".into()),
             }
         }
+
+        /// Act on `window` from now on.
+        fn attach(&mut self, window: WindowInfo) -> Result<(), String> {
+            let title = window.title.clone();
+            self.scope = Some(
+                WindowScope::attach(HWND(window.window.handle as *mut _), window.title)
+                    .map_err(|_| format!("could not read the \"{title}\" window"))?,
+            );
+            Ok(())
+        }
+    }
+
+    /// Bring an open window to the front; `true` once it, or its dialog, is in front.
+    fn bring_forward(desktop: &mut NativeDesktop, window: &WindowInfo) -> Result<bool, String> {
+        match desktop.execute(&DesktopAction::SwitchTo(WindowSelector::Window(
+            window.window,
+        ))) {
+            Ok(DesktopReport::Switched(report)) => Ok(report.activated()),
+            Ok(_) => Ok(false),
+            Err(error) => Err(format!(
+                "could not bring \"{}\" to the front: {error}",
+                window.title
+            )),
+        }
+    }
+
+    /// Carry out what opening `app` resolved to. Returns the window it ended in, if
+    /// any, and whether that window was seen in front or opening.
+    fn carry_out(
+        desktop: &mut NativeDesktop,
+        app: &str,
+        opening: &Opening,
+    ) -> Result<(Option<WindowInfo>, bool), String> {
+        let spec = match opening {
+            Opening::Switch(window) => {
+                let front = bring_forward(desktop, window)?;
+                return Ok((Some(window.clone()), front));
+            }
+            Opening::Launch { app, .. } => app.clone(),
+        };
+        let shell = matches!(spec, AppSpec::Shell { .. });
+        let report = desktop
+            .execute(&DesktopAction::Open {
+                app: spec,
+                timeout: OPEN_TIMEOUT,
+            })
+            .map_err(|error| format!("could not open {app}: {error}"))?;
+        let DesktopReport::Opened(report) = report else {
+            return Err(format!("could not open {app}"));
+        };
+        match report.window {
+            Some((window, _)) => Ok((Some(window), true)),
+            // A link or mail draft opened in an app that was already running shows no
+            // new window to find; that is not a failure.
+            None if shell => Ok((None, false)),
+            None => Err(format!("{app} started, but its window was not found")),
+        }
+    }
+
+    /// The no-model open and switch on this PC.
+    struct NativeOpen(NativeDesktop);
+
+    impl OpenDesk for NativeOpen {
+        fn protected(&self, program: &str) -> bool {
+            self.0.protected(program)
+        }
+
+        fn windows(&mut self) -> Result<Vec<WindowInfo>, DesktopError> {
+            self.0.windows()
+        }
+
+        fn opening(&mut self, text: &str) -> Result<Opening, DesktopError> {
+            self.0.opening(text)
+        }
+
+        fn carry_out(
+            &mut self,
+            name: &str,
+            opening: &Opening,
+        ) -> Result<(Option<WindowInfo>, bool), String> {
+            carry_out(&mut self.0, name, opening)
+        }
+    }
+
+    /// Whether `name` is the whole title of an open window, or of several.
+    fn names_open_window(name: &str) -> bool {
+        NativeDesktop::new().windows().is_ok_and(|windows| {
+            matches!(
+                open::running(name, &windows),
+                Ok(_) | Err(DesktopError::Ambiguous(_))
+            )
+        })
+    }
+
+    fn target_of(window: WindowInfo) -> TargetWindow {
+        TargetWindow {
+            hwnd: window.window.handle as isize,
+            title: window.title,
+        }
     }
 
     impl Desk for LiveDesk {
+        fn protected(&self, program: &str) -> bool {
+            self.desktop.protected(program)
+        }
+
         fn scope(&mut self) -> &mut dyn Scope {
             match &mut self.scope {
                 Some(scope) => scope,
@@ -7818,30 +9231,47 @@ mod tray {
             }
         }
 
-        fn open(&mut self, app: &str) -> Result<WindowView, String> {
-            let report = self
-                .desktop
-                .execute(&DesktopAction::Open {
-                    app: AppSpec::Name(app.to_owned()),
-                    timeout: OPEN_TIMEOUT,
-                })
-                .map_err(|error| format!("could not open {app}: {error}"))?;
-            let DesktopReport::Opened(report) = report else {
-                return Err(format!("could not open {app}"));
+        fn opening(&mut self, app: &str) -> Result<Opening, String> {
+            self.desktop
+                .opening(app)
+                .map_err(|error| open::refusal(app, &error))
+        }
+
+        fn open(
+            &mut self,
+            app: &str,
+            opening: &Opening,
+        ) -> Result<(bool, Option<WindowView>), String> {
+            let (window, seen) = carry_out(&mut self.desktop, app, opening)?;
+            let Some(window) = window else {
+                return Ok((seen, None));
             };
-            let Some((window, _)) = report.window else {
-                return Err(format!("{app} started, but its window was not found"));
-            };
-            let launched = WindowView {
+            let view = WindowView {
                 title: window.title.clone(),
-                class: window.class,
-                process: window.process,
+                class: window.class.clone(),
+                process: window.process.clone(),
             };
-            self.scope = Some(
-                WindowScope::attach(HWND(window.window.handle as *mut _), window.title)
-                    .map_err(|_| format!("could not read the {app} window"))?,
-            );
-            Ok(launched)
+            self.attach(window)?;
+            Ok((seen, Some(view)))
+        }
+
+        fn switch(&mut self, window: &str) -> Result<(bool, String), String> {
+            let found = self
+                .desktop
+                .windows()
+                .and_then(|windows| open::running(window, &windows))
+                .map_err(|error| open::refusal(window, &error))?;
+            let front = bring_forward(&mut self.desktop, &found)?;
+            let program = found.process.clone();
+            self.attach(found)?;
+            Ok((front, program))
+        }
+
+        fn windows(&mut self) -> Vec<String> {
+            self.desktop
+                .windows()
+                .map(|windows| open::selectors(&windows))
+                .unwrap_or_default()
         }
 
         fn window_in_front(&self) -> bool {
@@ -8122,6 +9552,8 @@ mod tray {
         local: Option<LocalModel>,
         /// See [`Ended::note`].
         note: Option<String>,
+        /// The "Which one?" question a no-model open asked, until it is answered.
+        choosing: Option<Choosing>,
     }
 
     impl Tasks {
@@ -8156,6 +9588,70 @@ mod tray {
                 answer,
                 Instant::now(),
             );
+            let choosing = self.choosing.take();
+            if answer && let Some(choosing) = choosing {
+                let mut people = People {
+                    presenter: &mut *presenter,
+                    ask: &mut *ask,
+                    log,
+                    stopped,
+                    model_on: &|| false,
+                };
+                match choosing.answer(&mut NativeOpen(NativeDesktop::new()), &mut people, text) {
+                    QuickEnd::Asked(result, choosing) => {
+                        self.choosing = Some(choosing);
+                        return (target.cloned(), result, true);
+                    }
+                    QuickEnd::Done(result, window) => {
+                        return (
+                            window.map(target_of).or_else(|| target.cloned()),
+                            result,
+                            false,
+                        );
+                    }
+                    QuickEnd::NotFound => {}
+                }
+            }
+            let fresh = waiting.is_none() && pending.is_none() && !answer;
+            let quick = fresh
+                .then(|| quick::parse_with(text, &names_open_window))
+                .flatten();
+            // "switch to X" runs at once; "open X" too, unless the window in front has a
+            // control with exactly that name, which the grammar clicks.
+            let quick_name = match quick {
+                Some(Quick::Switch(name)) => Some((name, true)),
+                Some(Quick::Open(name))
+                    if target
+                        .is_none_or(|target| opens_app(name, &live::control_names(target))) =>
+                {
+                    Some((name, false))
+                }
+                _ => None,
+            };
+            if let Some((name, switch_only)) = quick_name {
+                let mut people = People {
+                    presenter: &mut *presenter,
+                    ask: &mut *ask,
+                    log,
+                    stopped,
+                    model_on: &|| false,
+                };
+                let mut desk = NativeOpen(NativeDesktop::new());
+                match quick_open(&mut desk, &mut people, name, switch_only) {
+                    QuickEnd::NotFound => {}
+                    QuickEnd::Done(result, window) => {
+                        return (
+                            window.map(target_of).or_else(|| target.cloned()),
+                            result,
+                            false,
+                        );
+                    }
+                    QuickEnd::Asked(result, choosing) => {
+                        self.choosing = Some(choosing);
+                        return (target.cloned(), result, true);
+                    }
+                }
+            }
             let Some(target) = target else {
                 if let Some(result) = without_window(text) {
                     return (None, result, false);

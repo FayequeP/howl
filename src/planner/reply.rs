@@ -8,6 +8,10 @@ use std::fmt;
 pub const MAX_LINE_BYTES: usize = 1000;
 pub(crate) const MAX_TEXT: usize = 300;
 pub(crate) const MAX_NAME: usize = 100;
+/// Longest app, folder, path, link or mail draft an open names: as much of a reply line
+/// as is left around it. What it opens is then judged as [`crate::actions::open::target`]
+/// reads it, which takes longer text still.
+pub(crate) const MAX_APP: usize = 900;
 const MAX_ID: u64 = 9999;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -253,13 +257,13 @@ fn parse_fields(fields: &Map<String, Value>) -> Result<Record, String> {
     Err("it must start with \"step\", \"act\", \"cancel\", \"ask\" or \"done\"".into())
 }
 
-const ACT_KEYS: [&str; 15] = [
+const ACT_KEYS: [&str; 16] = [
     "act", "step", "do", "control", "onto", "at", "to", "box", "text", "option", "keys", "lines",
-    "app", "what", "confirm",
+    "app", "window", "what", "confirm",
 ];
 /// Largest coordinate or size a point or box may name, in screenshot pixels.
 const MAX_PIXEL: u64 = 9999;
-const VERBS: &str = "click, type, toggle, select, press, scroll, open, drag";
+const VERBS: &str = "click, type, toggle, select, press, scroll, open, switch, drag";
 
 struct Line<'a> {
     fields: &'a Map<String, Value>,
@@ -319,6 +323,7 @@ impl Line<'_> {
             "press" => (&["keys"], &["control"]),
             "scroll" => (&["control", "lines"], &[]),
             "open" => (&["app"], &[]),
+            "switch" => (&["window"], &[]),
             "drag" => (&["control", "onto"], &[]),
             _ => return Err(format!("\"do\" must be one of {VERBS}")),
         };
@@ -401,8 +406,11 @@ impl Line<'_> {
                     false => None,
                 },
             },
+            "switch" => Op::Switch {
+                window: self.text("window", MAX_NAME)?,
+            },
             _ => Op::Open {
-                app: self.text("app", MAX_NAME)?,
+                app: self.text("app", MAX_APP)?,
             },
         };
         self.action(id, step, op)
@@ -467,6 +475,35 @@ mod tests {
     }
 
     #[test]
+    fn an_open_takes_a_link_as_long_as_a_reply_line_can_hold() {
+        for length in [101, 235, 600] {
+            let link = format!(
+                "https://example.test/{}",
+                "a".repeat(length - "https://example.test/".len())
+            );
+            let line = format!(r#"{{"act":1,"step":1,"do":"open","app":"{link}"}}"#);
+            assert_eq!(
+                parse_line(&line),
+                Ok(Record::Act(Action {
+                    id: 1,
+                    step: 1,
+                    op: Op::Open { app: link },
+                    confirm: None,
+                })),
+                "{length}"
+            );
+        }
+        assert_eq!(
+            parse_line(&format!(
+                r#"{{"act":1,"step":1,"do":"switch","window":"{}"}}"#,
+                "w".repeat(MAX_NAME + 1)
+            )),
+            Err(format!("\"window\" is longer than {MAX_NAME} characters")),
+            "a window name keeps its own cap"
+        );
+    }
+
+    #[test]
     fn each_record_kind_parses() {
         assert_eq!(
             parse_line(r#"{"step":2,"goal":"Email is set"}"#),
@@ -495,6 +532,25 @@ mod tests {
         assert_eq!(
             parse_line(r#"{"done":"Ok."}"#),
             Ok(Record::Done("Ok.".into()))
+        );
+    }
+
+    #[test]
+    fn a_switch_names_an_open_window() {
+        assert_eq!(
+            parse_line(r#"{"act":5,"step":2,"do":"switch","window":"Budget.xlsx - Excel"}"#),
+            Ok(Record::Act(Action {
+                id: 5,
+                step: 2,
+                op: Op::Switch {
+                    window: "Budget.xlsx - Excel".into()
+                },
+                confirm: None,
+            }))
+        );
+        assert_eq!(
+            parse_line(r#"{"act":5,"step":2,"do":"switch","app":"Excel"}"#),
+            Err(r#""switch" does not take "app""#.into())
         );
     }
 
@@ -667,7 +723,7 @@ mod tests {
             (r#"{"step":1,"goal":"  "}"#, r#""goal" must not be empty"#),
             (
                 r#"{"act":1,"step":1,"do":"tap","control":3}"#,
-                r#""do" must be one of click, type, toggle, select, press, scroll, open, drag"#,
+                r#""do" must be one of click, type, toggle, select, press, scroll, open, switch, drag"#,
             ),
             (
                 r#"{"act":1,"step":1,"do":"type","control":3}"#,

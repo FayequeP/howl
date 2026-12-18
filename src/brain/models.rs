@@ -319,11 +319,11 @@ pub fn open(
 /// What leaves the PC with this choice, in plain words, for the settings
 /// surface to show before the user switches a provider on.
 pub fn privacy_notice(settings: &ModelSettings) -> String {
-    const TABLE: &str = "Each time the planner needs a reply (once per instruction and again after steps while a task runs) Howl sends your instruction and the controls table of the window you are working in: the window title, each control's role, name, current value and whether it is enabled, and the plan so far.";
+    const TABLE: &str = "Each time the planner needs a reply (once per instruction and again after steps while a task runs) Howl sends your instruction, the controls table of the window you are working in (its title and each control's role, name, value and whether it is enabled), your open app windows' titles and the plan so far.";
     let pictures = if sees_images(settings) {
         "For a window it cannot read well, it also sends a screenshot of that window alone, listed in the activity log."
     } else {
-        "It does not send screenshots, files or other windows."
+        "It does not send screenshots, files or what other windows hold."
     };
     let sent = format!("{TABLE} {pictures}");
     match settings {

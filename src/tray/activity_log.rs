@@ -804,7 +804,7 @@ fn desktop_action(operation: &DesktopOperation, typed: &Typed) -> String {
 }
 
 /// A window by its program, never by its title, and without the text in `typed`.
-fn window_label(process: Option<&str>, typed: &Typed) -> String {
+pub fn window_label(process: Option<&str>, typed: &Typed) -> String {
     match process_stem(process.unwrap_or("")) {
         stem if stem.is_empty() => "a window".to_string(),
         stem => format!("the {} window", typed.hide(&stem)),
@@ -2322,6 +2322,45 @@ mod tests {
                 "{lines:#?}"
             );
             assert_eq!(lines.len(), 3, "{lines:#?}");
+        }
+
+        #[test]
+        fn a_replayed_mail_draft_or_link_never_logs_its_recipient_words_or_query() {
+            for target in [
+                "mailto:review@example.test?body=SyntheticDraftBody",
+                "https://example.test/search?q=SyntheticQuery#SyntheticFragment",
+            ] {
+                let saved = Task {
+                    name: TASK.into(),
+                    home: None,
+                    steps: vec![TaskStep::Open {
+                        app: AppRef::Shell {
+                            target: target.into(),
+                            program: None,
+                        },
+                        window: WindowMatch::default(),
+                        impact: Impact::Routine,
+                    }],
+                };
+                for answer in [Answer::Declined, Answer::Approved] {
+                    let lines = replay_logged("replay-shell", &saved, answer, None);
+                    assert!(
+                        lines.iter().any(|line| line.contains("hidden]")),
+                        "{lines:#?}"
+                    );
+                    for private in [
+                        "review@",
+                        "SyntheticDraftBody",
+                        "SyntheticQuery",
+                        "SyntheticFragment",
+                    ] {
+                        assert!(
+                            !lines.iter().any(|line| line.contains(private)),
+                            "{answer:?} {target}: {lines:#?}"
+                        );
+                    }
+                }
+            }
         }
 
         #[test]

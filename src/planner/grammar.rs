@@ -15,14 +15,15 @@ end     ::= ask | done
 nl      ::= "\n"
 step    ::= "{\"step\":" id ",\"goal\":" text "}"
 act     ::= "{\"act\":" id ",\"step\":" id ",\"do\":" op confirm? "}"
-op      ::= click | type | toggle | select | press | scroll | open | drag
+op      ::= click | type | toggle | select | press | scroll | open | switch | drag
 click   ::= "\"click\",\"control\":" control
 type    ::= "\"type\",\"control\":" control ",\"text\":" text
 toggle  ::= "\"toggle\",\"control\":" control
 select  ::= "\"select\",\"control\":" control ",\"option\":" name
 press   ::= "\"press\"" (",\"control\":" control)? ",\"keys\":" keys
 scroll  ::= "\"scroll\",\"control\":" control ",\"lines\":" lines
-open    ::= "\"open\",\"app\":" name
+open    ::= "\"open\",\"app\":" app
+switch  ::= "\"switch\",\"window\":" name
 drag    ::= "\"drag\",\"control\":" control ",\"onto\":" control
 confirm ::= ",\"confirm\":" text
 cancel  ::= "{\"cancel\":" id "}"
@@ -35,6 +36,7 @@ keys    ::= "\"" "ctrl+"? "alt+"? "shift+"? "win+"? key "\""
 key     ::= [a-z0-9] | "f" ([1-9] | "1" [0-9] | "2" [0-4]) | "enter" | "tab" | "esc" | "space" | "backspace" | "delete" | "insert" | "home" | "end" | "pageup" | "pagedown" | "up" | "down" | "left" | "right"
 text    ::= "\"" (lead char{0,299} | blank{1,16} lead char{0,283}) "\""
 name    ::= "\"" (lead char{0,99} | blank{1,16} lead char{0,83}) "\""
+app     ::= "\"" (lead char{0,899} | blank{1,16} lead char{0,883}) "\""
 lead    ::= [^"\\\x00-\x20\x7F\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000] | "\\" ["\\/]
 blank   ::= [\x20\x85\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000] | "\\" [tnrf]
 char    ::= [^"\\\x00-\x1F] | "\\" (["\\/bfnrt] | "u" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F])
@@ -59,9 +61,9 @@ pub fn for_table(snapshot: &Snapshot) -> String {
 /// Rules of [`GRAMMAR`] that a turn's grammar keeps: the actions, the end records and
 /// the terminals. The turn's grammar writes its own `root`.
 const KEPT: &[&str] = &[
-    "nl", "click", "type", "toggle", "select", "press", "scroll", "open", "drag", "confirm",
-    "cancel", "ask", "done", "control", "id", "lines", "keys", "key", "text", "name", "lead",
-    "blank", "char",
+    "nl", "click", "type", "toggle", "select", "press", "scroll", "open", "switch", "drag",
+    "confirm", "cancel", "ask", "done", "control", "id", "lines", "keys", "key", "text", "name",
+    "app", "lead", "blank", "char",
 ];
 
 /// Steps one reply may add, at most.
@@ -254,6 +256,7 @@ impl Ops {
             moves.push("scroll");
         }
         moves.push("open");
+        moves.push("switch");
         if snapshot.controls.len() > 1 {
             moves.push("drag");
         }
@@ -307,7 +310,7 @@ mod tests {
     use crate::planner::{
         action::{MODIFIERS, NAMED_KEYS},
         boundary::Control,
-        reply::{MAX_NAME, MAX_TEXT},
+        reply::{MAX_APP, MAX_NAME, MAX_TEXT},
     };
 
     fn table() -> Snapshot {
@@ -352,9 +355,9 @@ mod tests {
                 .contains(r#"select ::= "\"select\",\"control\":" ("4,\"option\":\"Font...\"")"#)
         );
         assert!(grammar.contains(r#"press ::= "\"press\",\"keys\":" keys"#));
-        assert!(
-            grammar.contains("move ::= click | toggle | select | press | scroll | open | drag\n")
-        );
+        assert!(grammar.contains(
+            "move ::= click | toggle | select | press | scroll | open | switch | drag\n"
+        ));
 
         let no_fields = Snapshot {
             controls: vec![control(5, "button", "OK")],
@@ -371,11 +374,11 @@ mod tests {
         );
         assert!(!grammar.contains("type"));
         assert!(
-            grammar.contains("move ::= click | toggle | press | scroll | open\n"),
+            grammar.contains("move ::= click | toggle | press | scroll | open | switch\n"),
             "a drag needs two controls"
         );
         assert!(!grammar.contains("select"));
-        assert!(grammar.contains("move ::= click | toggle | press | scroll | open\n"));
+        assert!(grammar.contains("move ::= click | toggle | press | scroll | open | switch\n"));
     }
 
     #[test]
@@ -395,7 +398,7 @@ mod tests {
                 "{modifier}"
             );
         }
-        for (field, max) in [("text", MAX_TEXT), ("name", MAX_NAME)] {
+        for (field, max) in [("text", MAX_TEXT), ("name", MAX_NAME), ("app", MAX_APP)] {
             let rule = rule(field);
             assert!(
                 rule.contains(&format!("(lead char{{0,{}}} ", max - 1)),
@@ -407,6 +410,84 @@ mod tests {
             );
         }
         assert!(rule("lead").starts_with(r#"lead    ::= [^"\\\x00-\x20"#));
+    }
+
+    #[test]
+    fn an_open_takes_an_app_as_long_as_the_parser_does_but_names_stay_short() {
+        let grammar = for_turn(
+            &table(),
+            Turn {
+                next_step: 1,
+                next_act: 1,
+                blocked: None,
+                retry_without_keys: false,
+            },
+        );
+        let rule = |name: &str| {
+            grammar
+                .lines()
+                .find(|line| line.split_whitespace().next() == Some(name))
+                .unwrap_or_else(|| panic!("no {name} rule in {grammar}"))
+                .to_owned()
+        };
+        assert_eq!(rule("open"), r#"open    ::= "\"open\",\"app\":" app"#);
+        assert_eq!(
+            rule("switch"),
+            r#"switch  ::= "\"switch\",\"window\":" name"#
+        );
+        assert!(rule("app").contains(&format!("lead char{{0,{}}}", MAX_APP - 1)));
+        assert!(rule("name").contains(&format!("lead char{{0,{}}}", MAX_NAME - 1)));
+        assert!(rule("select").contains(r#"\"option\":\"Font...\""#));
+    }
+
+    /// Runs the turn grammar through llama.cpp's own matcher. Set `GBNF_VALIDATOR` to
+    /// `test-gbnf-validator` built from the llama.cpp release Howl pins (b13335).
+    #[test]
+    #[ignore = "needs GBNF_VALIDATOR, a llama.cpp test-gbnf-validator build"]
+    fn llama_cpp_takes_long_links_to_open_but_not_long_windows_to_switch_to() {
+        let validator = std::env::var("GBNF_VALIDATOR").expect("GBNF_VALIDATOR");
+        let grammar = for_turn(
+            &table(),
+            Turn {
+                next_step: 1,
+                next_act: 1,
+                blocked: None,
+                retry_without_keys: false,
+            },
+        );
+        let dir = std::env::temp_dir().join(format!("howl-gbnf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch directory");
+        let grammar_file = dir.join("turn.gbnf");
+        std::fs::write(&grammar_file, &grammar).expect("grammar written");
+        let link = |len: usize| {
+            let mut link = String::from("https://example.test/");
+            link.extend(std::iter::repeat_n('a', len - link.len()));
+            link
+        };
+        let fits = |op: &str, key: &str, value: &str| {
+            let reply = format!(
+                r#"{{"step":1,"goal":"Go"}}{}{{"act":1,"step":1,"do":"{op}","{key}":"{value}"}}"#,
+                "\n"
+            );
+            let reply_file = dir.join("reply.jsonl");
+            std::fs::write(&reply_file, &reply).expect("reply written");
+            let out = std::process::Command::new(&validator)
+                .arg(&grammar_file)
+                .arg(&reply_file)
+                .output()
+                .expect("validator runs");
+            let verdict = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(verdict.contains("according to the grammar."), "{verdict}");
+            verdict.contains("Input string is valid according to the grammar.")
+        };
+        for len in [101, 235, MAX_APP] {
+            let line = format!(r#"{{"act":1,"step":1,"do":"open","app":"{}"}}"#, link(len));
+            assert!(crate::planner::reply::parse_line(&line).is_ok(), "{line}");
+            assert!(fits("open", "app", &link(len)), "open.app of {len}");
+        }
+        assert!(!fits("open", "app", &link(MAX_APP + 1)));
+        assert!(fits("switch", "window", &"W".repeat(MAX_NAME)));
+        assert!(!fits("switch", "window", &"W".repeat(MAX_NAME + 1)));
     }
 
     #[test]
@@ -447,7 +528,10 @@ mod tests {
                     retry_without_keys: false,
                 },
             );
-            assert!(grammar.contains("move ::= press | open\n"), "{grammar}");
+            assert!(
+                grammar.contains("move ::= press | open | switch\n"),
+                "{grammar}"
+            );
             for rule in ["move", "retry", "p0", "q0"] {
                 let line = grammar
                     .lines()
@@ -518,6 +602,9 @@ mod tests {
         assert!(
             grammar.contains(r#"(type confirm? "}" (nl q0 | nl end)? | unkeyed confirm? "}")"#)
         );
-        assert!(grammar.contains("unkeyed ::= click | toggle | select | scroll | open | drag\n"));
+        assert!(
+            grammar
+                .contains("unkeyed ::= click | toggle | select | scroll | open | switch | drag\n")
+        );
     }
 }

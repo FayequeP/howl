@@ -214,13 +214,34 @@ pub enum AppRef {
     Name(String),
     /// An absolute path to the program.
     Path(PathBuf),
+    /// What the shell opens, as a Start menu entry (`shell:AppsFolder\<id>`), folder,
+    /// file or link is opened. `program` is the process its window shows up in, when
+    /// known: a replay takes it from the window the step expects, so the window is told
+    /// apart by the same evidence the recorded launch used.
+    Shell {
+        target: String,
+        program: Option<String>,
+    },
 }
 
 impl AppRef {
+    /// The app exactly as it opens, for the planner finishing a replay; never for a log,
+    /// a question or a notice, which use [`AppRef::label`].
+    pub fn operand(&self) -> String {
+        match self {
+            AppRef::Shell { target, .. } => target.clone(),
+            app => app.label(),
+        }
+    }
+
+    /// The app as people and the activity log are told it: a shell target with a mail
+    /// draft's recipients and words, or a link's query, hidden (see
+    /// [`crate::actions::open::for_log`]).
     pub fn label(&self) -> String {
         match self {
             AppRef::Name(name) => name.clone(),
             AppRef::Path(path) => path.display().to_string(),
+            AppRef::Shell { target, .. } => crate::actions::open::for_log(target),
         }
     }
 }
@@ -531,6 +552,20 @@ impl TaskStep {
             TaskStep::WaitFor { window, .. } => Description::default()
                 .words("wait for window ")
                 .then(window.description()),
+        }
+    }
+}
+
+impl TaskStep {
+    /// The step as the planner is told it when it finishes a replay: as it is described,
+    /// but with what an open opens exactly, so a link's query or a draft's words survive.
+    pub fn for_planner(&self) -> String {
+        match self {
+            TaskStep::Open { app, .. } => Description::default()
+                .words("open ")
+                .given(app.operand())
+                .to_string(),
+            step => step.to_string(),
         }
     }
 }

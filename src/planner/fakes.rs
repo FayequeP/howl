@@ -323,6 +323,7 @@ impl Executor for FakeScreen {
             (Op::Click { .. }, Some(row)) => format!("{} was invoked", row.name),
             (Op::Scroll { .. }, Some(row)) => format!("{} scrolled", row.name),
             (Op::Open { app }, _) => format!("{app} is in front"),
+            (Op::Switch { window }, _) => format!("{window} is in front"),
             (Op::Drag { onto, .. }, Some(row)) => format!("{} was dropped onto {onto}", row.name),
             (Op::Press { .. } | Op::Point { .. } | Op::Inspect { .. }, _) => {
                 unreachable!("presses and point actions are handled above")

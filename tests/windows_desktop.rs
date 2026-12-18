@@ -6,14 +6,15 @@ use howlpc::{
         contract::{Action, ActionExecutor, Operation, Route},
         desktop::{
             AppSpec, Attribution, Chord, DesktopAction, DesktopError, DesktopExecutor,
-            DesktopReport, OpenReport, PressReport, SwitchReport, TitleMatch, WaitCondition,
-            WaitReport, WindowChange, WindowInfo, WindowQuery, WindowRef, WindowSelector,
-            process_stem,
+            DesktopReport, OpenReport, PressReport, ShellWindow, SwitchReport, TitleMatch,
+            WaitCondition, WaitReport, WindowChange, WindowInfo, WindowQuery, WindowRef,
+            WindowSelector, process_stem,
         },
         gesture::{
             Click, Effect, Gesture, GestureError, GestureOperator, GestureReport, GestureStop,
             Guard, MenuSource, Method,
         },
+        open::{self, Opening},
     },
     safety::{FixedPolicy, contract::Impact},
     uia::{
@@ -1211,4 +1212,149 @@ $form.Add_Shown({{ $form.Activate() }})
         },
     );
     assert!(tab.is_ok(), "{tab:?}");
+}
+
+/// Ends the process that owns a window this test opened when the test ends.
+struct OpenedWindow(WindowInfo);
+
+impl Drop for OpenedWindow {
+    fn drop(&mut self) {
+        unsafe {
+            if let Ok(process) = OpenProcess(PROCESS_TERMINATE, false, self.0.window.process_id) {
+                let _ = TerminateProcess(process, 1);
+                let _ = CloseHandle(process);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn open_finds_an_app_by_its_start_menu_name_and_launches_it_from_there() {
+    let mut desktop = NativeDesktop::new();
+    let installed = desktop.installed_apps();
+    println!("  {} Start menu apps: {installed:?}", installed.len());
+    let notepad = installed
+        .iter()
+        .find(|app| app.name == "Notepad")
+        .expect("the Start menu lists Notepad");
+    let opening = desktop.opening("notepad").expect("Notepad resolves");
+    let Opening::Launch {
+        app: app @ AppSpec::Shell { .. },
+        runs,
+    } = opening
+    else {
+        panic!("Notepad opens from the Start menu, not App Paths or PATH: {opening:?}");
+    };
+    assert_eq!(
+        app,
+        AppSpec::Shell {
+            target: format!(r"shell:AppsFolder\{}", notepad.id),
+            window: ShellWindow::Program("notepad".into()),
+        }
+    );
+    assert_eq!(runs, notepad.runs(), "what the entry starts is judged");
+    let Ok(DesktopReport::Opened(report)) = run(
+        &mut desktop,
+        DesktopAction::Open {
+            app,
+            timeout: STARTUP,
+        },
+    ) else {
+        panic!("Notepad opens from the Start menu")
+    };
+    let (window, _) = report.window.clone().expect("its window is found");
+    let _window = OpenedWindow(window.clone());
+    assert_eq!(process_stem(&window.process), "notepad", "{window:?}");
+    assert_eq!(
+        DesktopReport::Opened(report).verification(),
+        Verification::Verified
+    );
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn open_and_switch_bring_a_running_app_forward_without_starting_another() {
+    let mut desktop = NativeDesktop::new();
+    let (_, notepad, _owner) = open(&mut desktop, AppSpec::Path(notepad_path()));
+    unsafe {
+        let _ = ShowWindow(hwnd(notepad.window), SW_MINIMIZE);
+    }
+    let notepads = |desktop: &NativeDesktop| {
+        desktop
+            .windows()
+            .unwrap()
+            .iter()
+            .filter(|window| process_stem(&window.process) == "notepad")
+            .count()
+    };
+    let before = notepads(&desktop);
+    for name in ["Notepad", notepad.title.as_str()] {
+        let opening = desktop.opening(name).expect("Notepad resolves");
+        assert_eq!(opening, Opening::Switch(notepad.clone()), "{name}");
+        assert_eq!(
+            open::running(name, &desktop.windows().unwrap()),
+            Ok(notepad.clone())
+        );
+        let switched = switch(&mut desktop, notepad.window);
+        assert!(switched.activated(), "{switched:?}");
+        unsafe {
+            let _ = ShowWindow(hwnd(notepad.window), SW_MINIMIZE);
+        }
+    }
+    assert_eq!(notepads(&desktop), before, "no second Notepad started");
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn open_downloads_shows_the_downloads_folder() {
+    let mut desktop = NativeDesktop::new();
+    let opening = desktop.opening("Downloads").expect("Downloads resolves");
+    let Opening::Launch {
+        app: app @ AppSpec::Shell { .. },
+        ..
+    } = opening
+    else {
+        panic!("Downloads opens through the shell: {opening:?}");
+    };
+    let Ok(DesktopReport::Opened(report)) = run(
+        &mut desktop,
+        DesktopAction::Open {
+            app,
+            timeout: STARTUP,
+        },
+    ) else {
+        panic!("Downloads opens")
+    };
+    let (window, attribution) = report.window.clone().expect("its window is found");
+    unsafe {
+        let _ = PostMessageW(Some(hwnd(window.window)), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+    assert_eq!(attribution, Attribution::Title, "{window:?}");
+    assert!(window.title.contains("Downloads"), "{window:?}");
+}
+
+#[test]
+fn only_a_system_program_no_user_can_change_counts_as_protected() {
+    let desktop = NativeDesktop::new();
+    let system = PathBuf::from(env::var("SystemRoot").expect("SystemRoot")).join("System32");
+    let notepad = system.join("notepad.exe");
+    assert!(
+        desktop.protected(&notepad.to_string_lossy()),
+        "{} is protected",
+        notepad.display()
+    );
+    assert!(
+        desktop.protected(r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\notepad.exe"),
+        "System32's known-folder form is read from the PC"
+    );
+    let planted = env::temp_dir().join(format!("howl-protected-{}", std::process::id()));
+    fs::create_dir_all(&planted).unwrap();
+    let copy = planted.join("mspaint.exe");
+    fs::copy(&notepad, &copy).unwrap();
+    let protected = desktop.protected(&copy.to_string_lossy());
+    fs::remove_dir_all(&planted).unwrap();
+    assert!(!protected, "a program the user can write is not protected");
+    assert!(!desktop.protected(r"C:\Windows\no-such-program.exe"));
+    assert!(!desktop.protected(r"Z:\Windows\notepad.exe"));
 }

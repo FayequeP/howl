@@ -185,6 +185,7 @@ mod trial {
                 Op::Point { .. } | Op::Inspect { .. } => {
                     Err("this trial's model does not see the screen".into())
                 }
+                Op::Switch { window } => Err(format!("no open window is {window}")),
             }
         }
 

@@ -281,6 +281,7 @@ impl Task {
                 self.add_instruction(text);
             }
             let table = hands.observer.snapshot();
+            let windows = hands.observer.windows();
             let vision = model.sees_images();
             let image = if vision { hands.observer.look() } else { None };
             self.looks += 1;
@@ -344,6 +345,7 @@ impl Task {
                 next_act: self.queue.next_act_id(),
                 blocked,
                 retry_without_keys,
+                windows: &windows,
                 vision,
                 image: image.as_ref(),
             });
