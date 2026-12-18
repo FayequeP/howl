@@ -159,7 +159,11 @@ pub trait Desk {
     /// Carry out what opening `app` came to. On success the scope is the window it
     /// opened, or the window it ended in, which is returned when there is one; `true`
     /// when that window was seen.
-    fn open(&mut self, app: &str, opening: &Opening) -> Result<(bool, Option<WindowView>), String>;
+    fn open(
+        &mut self,
+        app: &str,
+        opening: &Opening,
+    ) -> Result<(bool, Option<WindowView>), Unopened>;
     /// Bring the open window `window` names (see [`howlpc::actions::open::running`]) to
     /// the front, launching nothing. On success the scope is that window. Returns `true`
     /// once it is in front, and its program's image name for the activity log.
@@ -225,6 +229,23 @@ pub trait Desk {
         _stop: &dyn Fn() -> bool,
     ) -> Result<Option<PointEffect>, String> {
         Err("Howl cannot point in this window".into())
+    }
+}
+
+/// Why opening an app, folder, file, link or mail draft did not end in a window to act in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unopened {
+    /// Nothing was started.
+    Refused(String),
+    /// It was started, but its window was not found or could not be read.
+    NoWindow(String),
+}
+
+impl Unopened {
+    pub fn message(self) -> String {
+        match self {
+            Unopened::Refused(message) | Unopened::NoWindow(message) => message,
+        }
     }
 }
 
@@ -1357,7 +1378,11 @@ impl State<'_, '_> {
                         self.launched = window;
                         (Execution::Performed, Some(seen(opened)))
                     }
-                    Err(problem) => failed(problem),
+                    Err(Unopened::Refused(problem)) => failed(problem),
+                    Err(Unopened::NoWindow(problem)) => (
+                        Execution::Unfinished(problem),
+                        Some(StepOutcome::ActionFailed(ActionError::Unavailable)),
+                    ),
                 }
             }
             Op::Switch { window } => {
@@ -1415,9 +1440,11 @@ impl State<'_, '_> {
                             Some(StepOutcome::Blocked),
                         )
                     }
-                    Err(PressRefused::Other(problem) | PressRefused::Interrupted(problem)) => {
-                        failed(problem)
-                    }
+                    Err(PressRefused::Other(problem)) => failed(problem),
+                    Err(PressRefused::Interrupted(problem)) => (
+                        Execution::Unfinished(problem),
+                        Some(StepOutcome::ActionFailed(ActionError::Unavailable)),
+                    ),
                 }
             }
             _ => (Execution::Failed("not a window action".into()), None),
@@ -1581,6 +1608,10 @@ impl State<'_, '_> {
             }
             StepOutcome::Stopped => Execution::Failed(STOPPED_BY_USER.into()),
             StepOutcome::Skipped => Execution::Failed(SKIPPED_BY_USER.into()),
+            StepOutcome::ActionFailed(ActionError::Interrupted) => Execution::Unfinished(format!(
+                "the action on \"{name}\" failed ({:?})",
+                ActionError::Interrupted
+            )),
             StepOutcome::ActionFailed(error) => {
                 Execution::Failed(format!("the action on \"{name}\" failed ({error:?})"))
             }
@@ -1701,6 +1732,12 @@ impl Observer for Bridge<'_, '_, '_> {
 
     fn look(&mut self) -> Option<Image> {
         self.0.borrow_mut().look()
+    }
+
+    fn shown(&mut self) -> Option<(Option<u64>, Area)> {
+        let state = self.0.borrow();
+        let shot = state.seeing.taken.as_ref()?;
+        Some((shot.window, shot.view.shows))
     }
 
     fn windows(&mut self) -> Vec<String> {
@@ -2614,17 +2651,34 @@ fn ended(
         .any(|act| matches!(act.state, ActState::Verified(_) | ActState::Unverified));
     // A point action sent with no change seen, or held and never sent, stays unconfirmed,
     // even if its step was cancelled afterwards, unless a later action of its step had a
-    // confirmed effect.
-    let unconfirmed: Vec<String> = queue
-        .unconfirmed_points()
-        .map(|act| {
-            let (verb, step) = (act.action.op.verb(), act.action.step);
-            match act.state {
-                ActState::Failed(_) => format!("Howl did not send the {verb} in step {step}"),
-                _ => format!("Howl saw no change after the {verb} in step {step}"),
+    // confirmed effect. So does the last action sent, of any kind, when it showed no change
+    // or failed once sent, and a point action no screenshot shown to the model showed since.
+    let mut named = Vec::new();
+    let mut unconfirmed = Vec::new();
+    for act in queue.unconfirmed_points().chain(queue.unproven_last()) {
+        if named.contains(&act.action.id) {
+            continue;
+        }
+        named.push(act.action.id);
+        let (verb, step) = (act.action.op.verb(), act.action.step);
+        unconfirmed.push(match (&act.state, &act.action.op) {
+            (ActState::Failed(_), Op::Point { .. }) => {
+                format!("Howl did not send the {verb} in step {step}")
             }
-        })
-        .collect();
+            (ActState::Failed(_), _) => format!("the {verb} in step {step} did not finish"),
+            _ => format!("Howl saw no change after the {verb} in step {step}"),
+        });
+    }
+    if let Some(act) = task
+        .unseen_point()
+        .filter(|act| !named.contains(&act.action.id))
+    {
+        unconfirmed.push(format!(
+            "the model saw no screenshot after the {} in step {}",
+            act.action.op.verb(),
+            act.action.step
+        ));
+    }
     let progress = match done {
         1 => "1 step done.".to_owned(),
         done => format!("{done} steps done."),
@@ -3159,6 +3213,10 @@ mod tests {
         refuses: Option<&'static str>,
         /// A drag fails this way instead of running.
         drag_fails: Option<GestureError>,
+        /// Its window handle, when the test tells windows apart by it.
+        handle: Option<u64>,
+        /// Its own pixels, captured instead of the desk's canvas.
+        pixels: Option<Frame>,
     }
 
     impl Window {
@@ -3185,6 +3243,8 @@ mod tests {
                 typing_fails_after_delivery: false,
                 refuses: None,
                 drag_fails: None,
+                handle: None,
+                pixels: None,
             }
         }
 
@@ -3265,6 +3325,10 @@ mod tests {
     }
 
     impl Scope for Window {
+        fn window_id(&mut self) -> Option<u64> {
+            self.handle
+        }
+
         fn execute(&mut self, action: &UiAction, _route: Route) -> Result<Receipt, ActionError> {
             let (_, _, name) = self
                 .at(action.target)
@@ -3421,6 +3485,8 @@ mod tests {
         /// When set, the open windows: opens resolve and the list names them as
         /// [`open::running`] and [`open::selectors`] do.
         selector_windows: Vec<WindowInfo>,
+        /// Opening this app starts it, but no window of it is found.
+        starts_without_window: Option<&'static str>,
     }
 
     /// A custom-drawn window: its pixels, what UI Automation finds at any point of it,
@@ -3528,13 +3594,18 @@ mod tests {
             &mut self,
             app: &str,
             _opening: &Opening,
-        ) -> Result<(bool, Option<WindowView>), String> {
+        ) -> Result<(bool, Option<WindowView>), Unopened> {
             self.log.borrow_mut().push(format!("open {app}"));
+            if self.starts_without_window == Some(app) {
+                return Err(Unopened::NoWindow(format!(
+                    "{app} started, but its window was not found"
+                )));
+            }
             let index = self
                 .windows
                 .iter()
                 .position(|window| window.title.contains(app))
-                .ok_or_else(|| format!("{app} is not installed"))?;
+                .ok_or_else(|| Unopened::Refused(format!("{app} is not installed")))?;
             self.current = index;
             self.nothing_in_front = false;
             Ok((
@@ -3634,6 +3705,9 @@ mod tests {
         fn capture(&mut self) -> Result<Frame, String> {
             if self.focused_password.get() {
                 return Err("a password field has the keyboard focus".into());
+            }
+            if let Some(pixels) = &self.window().pixels {
+                return Ok(pixels.clone());
             }
             let canvas = self.canvas.as_ref().ok_or("no pixels")?;
             self.log.borrow_mut().push("capture".into());
@@ -3758,6 +3832,7 @@ mod tests {
                 closed: Rc::default(),
                 lookup_fails: false,
                 selector_windows: Vec::new(),
+                starts_without_window: None,
             };
             Self {
                 log,
@@ -4732,6 +4807,485 @@ mod tests {
     }
 
     #[test]
+    fn a_done_after_cancelling_a_last_click_that_changed_nothing_is_not_confirmed() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0].silent = true;
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"The form is cleared"}"#,
+                r#"{"act":1,"step":1,"do":"click","control":4}"#,
+            ],
+            &[r#"{"cancel":1}"#, r#"{"done":"The form is clear."}"#],
+        ]);
+        let ended = rig.run(&mut task("clear the form"), &mut model, true, usize::MAX);
+        assert_eq!(rig.actions(), ["click Clear"]);
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Unknown)
+        );
+        assert_eq!(
+            ended.result.message,
+            "Not confirmed: Howl saw no change after the click in step 1. The model says: The form is clear."
+        );
+    }
+
+    #[test]
+    fn a_key_press_that_played_last_and_changed_nothing_keeps_a_cancelled_task_unconfirmed() {
+        let mut rig = Rig::new();
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Name is Ada"}"#,
+                r#"{"act":1,"step":1,"do":"type","name":"Full name","text":"Ada"}"#,
+                r#"{"step":2,"goal":"The focus moved"}"#,
+                r#"{"act":2,"step":2,"do":"press","keys":"tab"}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"Name is Ada"}"#,
+                r#"{"act":3,"step":1,"do":"type","control":1,"text":"Ada"}"#,
+            ],
+            &[
+                r#"{"cancel":2}"#,
+                r#"{"done":"Entered Ada and moved focus."}"#,
+            ],
+        ]);
+        let ended = rig.run(
+            &mut task("type Ada and press Tab"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        assert_eq!(rig.actions().len(), 2, "act 3, then the held act 2");
+        assert!(model.prompts[2].user.contains("act 2 showed no change"));
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Unknown),
+            "{}",
+            ended.result.message
+        );
+    }
+
+    #[test]
+    fn an_action_that_worked_after_a_cancelled_one_that_changed_nothing_ends_done() {
+        let mut rig = Rig::new();
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Name has focus"}"#,
+                r#"{"act":1,"step":1,"do":"type","name":"Full name","text":"Ada"}"#,
+                r#"{"step":2,"goal":"Name is Ada"}"#,
+                r#"{"act":2,"step":2,"do":"type","control":1,"text":"Ada"}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"Name has focus"}"#,
+                r#"{"act":3,"step":1,"do":"press","keys":"tab"}"#,
+            ],
+            &[r#"{"cancel":1}"#, r#"{"done":"Entered Ada."}"#],
+        ]);
+        let ended = rig.run(&mut task("enter Ada in Name"), &mut model, true, usize::MAX);
+        assert_eq!(rig.actions().len(), 2, "act 3, then the held act 2");
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified),
+            "{}",
+            ended.result.message
+        );
+    }
+
+    #[test]
+    fn a_cancelled_drag_that_moved_nothing_keeps_done_unconfirmed() {
+        let mut rig = explorer_rig();
+        rig.desk.windows[0].silent = true;
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"The report is in Archive"}"#,
+                r#"{"act":1,"step":1,"do":"drag","control":1,"onto":2}"#,
+            ],
+            &[r#"{"cancel":1}"#, r#"{"done":"Moved the report."}"#],
+        ]);
+        let ended = rig.run(
+            &mut task("move Report.txt into Archive"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        assert_eq!(rig.actions(), ["drag Report.txt onto Archive"]);
+        assert!(model.prompts[1].user.contains("step 1 failed"));
+        assert_eq!(
+            ended.result.message,
+            "Not confirmed: the drag in step 1 did not finish. The model says: Moved the report."
+        );
+    }
+
+    #[test]
+    fn a_cancelled_key_press_windows_took_only_part_of_keeps_done_unconfirmed() {
+        let mut rig = Rig::new();
+        rig.desk.fails_after_delivery = Some("ctrl+s");
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Document is saved"}"#,
+                r#"{"act":1,"step":1,"do":"press","keys":"ctrl+s"}"#,
+            ],
+            &[r#"{"cancel":1}"#, r#"{"done":"Saved."}"#],
+        ]);
+        let ended = rig.run(
+            &mut task("press Ctrl+S to save"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        assert_eq!(rig.actions().len(), 1);
+        assert!(model.prompts[1].user.contains("Windows took only part"));
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Unknown),
+            "{}",
+            ended.result.message
+        );
+    }
+
+    #[test]
+    fn a_point_whose_result_no_screenshot_showed_the_model_is_not_confirmed() {
+        let mut rig = Rig::new();
+        rig.desk.canvas = Some(Canvas::blank(800, 600));
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Find the square"}"#,
+                r#"{"act":1,"step":1,"do":"inspect"}"#,
+            ],
+            &[
+                r#"{"step":2,"goal":"Square is blue"}"#,
+                r#"{"act":2,"step":2,"do":"click","at":[90,90],"what":"square"}"#,
+                r#"{"done":"Painted it blue."}"#,
+            ],
+            &[r#"{"done":"Painted it blue."}"#],
+        ])
+        .seeing();
+        let ended = rig.run(
+            &mut task("paint the square blue"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        assert!(pointed(&rig));
+        assert!(model.prompts[1].image.is_some());
+        assert!(model.prompts[2].image.is_none());
+        assert!(
+            model.prompts[2]
+                .user
+                .contains("Act 2 changed pixels: inspect to see them first."),
+            "{}",
+            model.prompts[2].user
+        );
+        assert_eq!(
+            ended.result.message,
+            "Not confirmed: the model saw no screenshot after the click in step 2. The model says: Painted it blue."
+        );
+    }
+
+    #[test]
+    fn a_point_whose_result_the_model_inspected_ends_done() {
+        let mut rig = Rig::new();
+        rig.desk.canvas = Some(Canvas::blank(800, 600));
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Find the square"}"#,
+                r#"{"act":1,"step":1,"do":"inspect"}"#,
+            ],
+            &[
+                r#"{"step":2,"goal":"Square is blue"}"#,
+                r#"{"act":2,"step":2,"do":"click","at":[90,90],"what":"square"}"#,
+                r#"{"done":"Painted it blue."}"#,
+            ],
+            &[
+                r#"{"step":3,"goal":"The square is shown"}"#,
+                r#"{"act":3,"step":3,"do":"inspect"}"#,
+            ],
+            &[r#"{"done":"Painted it blue."}"#],
+        ])
+        .seeing();
+        let ended = rig.run(
+            &mut task("paint the square blue"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        assert!(model.prompts[3].image.is_some());
+        assert_eq!(ended.result.message, "Done: Painted it blue.");
+    }
+
+    #[test]
+    fn a_fresh_retry_closes_a_point_the_screen_check_never_sent() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Sketch test",
+            &[(Role::Other, "Suggestions"), (Role::Edit, "Name")],
+            &rig.log,
+        );
+        rig.desk.windows[0].remove_first_after_action = true;
+        rig.desk.canvas = Some(Canvas {
+            found: Some(found("blue button", Role::Button, 999)),
+            ..Canvas::blank(800, 600)
+        });
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Name is Asha"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":2,"text":"Asha"}"#,
+                r#"{"step":2,"goal":"The blue button is pressed"}"#,
+                r#"{"act":2,"step":2,"do":"click","at":[90,90],"what":"blue button"}"#,
+            ],
+            &[
+                r#"{"step":2,"goal":"The blue button is pressed"}"#,
+                r#"{"act":3,"step":2,"do":"click","at":[90,90],"what":"blue button"}"#,
+            ],
+            &[r#"{"done":"Entered the name and pressed the button."}"#],
+        ])
+        .seeing();
+        let ended = rig.run(
+            &mut task("type Asha and press the blue button"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        assert!(
+            model.prompts[1]
+                .user
+                .contains("the screen changed by itself before act 2 played")
+        );
+        assert_eq!(
+            rig.actions()
+                .iter()
+                .filter(|action| action.starts_with("point"))
+                .count(),
+            1,
+            "{:?}",
+            rig.actions()
+        );
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified),
+            "{}",
+            ended.result.message
+        );
+    }
+
+    #[test]
+    fn skipping_an_optional_click_in_preview_does_not_unconfirm_the_work_that_was_done() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Draft form",
+            &[(Role::Edit, "Name"), (Role::Button, "Preview")],
+            &rig.log,
+        );
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Name is Asha"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":1,"text":"Asha"}"#,
+                r#"{"step":2,"goal":"Optional preview is open"}"#,
+                r#"{"act":2,"step":2,"do":"click","control":2}"#,
+            ],
+            &[
+                r#"{"cancel":2}"#,
+                r#"{"done":"Entered Asha; skipped Preview."}"#,
+            ],
+        ]);
+        let logged = RefCell::new(Vec::new());
+        let mut presenter = SkipNth {
+            logged: &logged,
+            n: 2,
+            shown: 0,
+        };
+        let ended = run(
+            &mut task("enter Asha and optionally open Preview"),
+            &mut model,
+            &mut rig.desk,
+            People {
+                presenter: &mut presenter,
+                ask: &mut |_| Some(Answer::Approved),
+                log: &|_| {},
+                stopped: &|| false,
+                model_on: &|| true,
+            },
+            &SystemClock::default(),
+            Duration::from_millis(50),
+        );
+        assert_eq!(presenter.shown, 2);
+        assert_eq!(rig.actions(), [r#"type "Asha" into Name"#]);
+        assert!(model.prompts[1].user.contains("step 2 failed"));
+        assert_eq!(ended.result.message, "Done: Entered Asha; skipped Preview.");
+    }
+
+    #[test]
+    fn a_box_that_misses_the_clicked_point_does_not_show_its_result() {
+        for (name, area, done) in [
+            ("a box elsewhere", "[500,400,60,60]", false),
+            ("a box around the point", "[60,60,60,60]", true),
+        ] {
+            let mut rig = Rig::new();
+            rig.desk.canvas = Some(Canvas::blank(800, 600));
+            let inspect = format!(r#"{{"act":3,"step":3,"do":"inspect","box":{area}}}"#);
+            let mut model = model(&[
+                &[
+                    r#"{"step":1,"goal":"Find the square"}"#,
+                    r#"{"act":1,"step":1,"do":"inspect"}"#,
+                ],
+                &[
+                    r#"{"step":2,"goal":"Square is blue"}"#,
+                    r#"{"act":2,"step":2,"do":"click","at":[90,90],"what":"square"}"#,
+                    r#"{"step":3,"goal":"The box is shown"}"#,
+                    &inspect,
+                ],
+                &[r#"{"done":"Painted it blue."}"#],
+            ])
+            .seeing();
+            let ended = rig.run(
+                &mut task("paint the square blue"),
+                &mut model,
+                true,
+                usize::MAX,
+            );
+            assert!(pointed(&rig), "{name}");
+            assert!(
+                model.prompts[2]
+                    .image
+                    .as_ref()
+                    .is_some_and(|image| image.zoomed),
+                "{name}"
+            );
+            assert_eq!(
+                ended.result.message == "Done: Painted it blue.",
+                done,
+                "{name}: {}",
+                ended.result.message
+            );
+        }
+    }
+
+    #[test]
+    fn an_open_that_started_the_app_but_found_no_window_keeps_done_unconfirmed() {
+        let mut rig = Rig::new();
+        rig.desk.starts_without_window = Some("SlowEditor");
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"The SlowEditor window is visible"}"#,
+                r#"{"act":1,"step":1,"do":"open","app":"SlowEditor"}"#,
+            ],
+            &[r#"{"cancel":1}"#, r#"{"done":"SlowEditor is visible."}"#],
+        ]);
+        let ended = rig.run(&mut task("open SlowEditor"), &mut model, true, usize::MAX);
+        assert_eq!(rig.actions(), ["open SlowEditor"]);
+        assert!(
+            model.prompts[1]
+                .user
+                .contains("SlowEditor started, but its window was not found")
+        );
+        assert_eq!(
+            ended.result.message,
+            "Not confirmed: the open in step 1 did not finish. The model says: SlowEditor is visible."
+        );
+    }
+
+    #[test]
+    fn a_box_inspected_in_a_zoomed_view_shows_a_point_chosen_in_one() {
+        for (name, zoom, at, check) in [
+            (
+                "a box nested in the zoom",
+                "[60,60,60,60]",
+                "[120,120]",
+                "[80,80,120,120]",
+            ),
+            (
+                "a wider zoom",
+                "[50,50,200,200]",
+                "[160,160]",
+                "[120,120,160,160]",
+            ),
+        ] {
+            let mut rig = Rig::new();
+            rig.desk.canvas = Some(Canvas::blank(800, 600));
+            let zoom = format!(r#"{{"act":2,"step":2,"do":"inspect","box":{zoom}}}"#);
+            let click = format!(r#"{{"act":3,"step":3,"do":"click","at":{at},"what":"square"}}"#);
+            let check = format!(r#"{{"act":4,"step":4,"do":"inspect","box":{check}}}"#);
+            let mut model = model(&[
+                &[
+                    r#"{"step":1,"goal":"The canvas is shown"}"#,
+                    r#"{"act":1,"step":1,"do":"inspect"}"#,
+                ],
+                &[r#"{"step":2,"goal":"The square is shown closely"}"#, &zoom],
+                &[
+                    r#"{"step":3,"goal":"The square is red"}"#,
+                    &click,
+                    r#"{"step":4,"goal":"The square is shown again"}"#,
+                    &check,
+                ],
+                &[r#"{"done":"Painted the square red."}"#],
+            ])
+            .seeing();
+            let ended = rig.run(
+                &mut task("paint the square red"),
+                &mut model,
+                true,
+                usize::MAX,
+            );
+            assert!(pointed(&rig), "{name}");
+            assert_eq!(
+                pixel(rig.desk.canvas.as_ref().unwrap(), 90, 90),
+                [255, 0, 0],
+                "{name}"
+            );
+            assert!(
+                model.prompts[3]
+                    .image
+                    .as_ref()
+                    .is_some_and(|image| image.zoomed),
+                "{name}"
+            );
+            assert_eq!(
+                ended.result.message, "Done: Painted the square red.",
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_screenshot_of_another_window_does_not_show_a_point_s_result() {
+        let mut rig = Rig::new();
+        rig.desk.canvas = Some(Canvas::blank(800, 600));
+        rig.desk.windows[0].handle = Some(11);
+        let mut other = Window::new("Other editor", &[(Role::Document, "Notes")], &rig.log);
+        other.handle = Some(22);
+        other.pixels = Some(Canvas::blank(640, 480).frame);
+        rig.desk.windows[1] = other;
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Find the square"}"#,
+                r#"{"act":1,"step":1,"do":"inspect"}"#,
+            ],
+            &[
+                r#"{"step":2,"goal":"Square is blue"}"#,
+                r#"{"act":2,"step":2,"do":"click","at":[90,90],"what":"square"}"#,
+            ],
+            &[
+                r#"{"step":3,"goal":"Other editor in front"}"#,
+                r#"{"act":3,"step":3,"do":"switch","window":"Other editor"}"#,
+            ],
+            &[r#"{"done":"Painted the square blue and switched."}"#],
+        ])
+        .seeing();
+        let ended = rig.run(
+            &mut task("paint the square blue, then switch to Other editor"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        assert!(pointed(&rig));
+        assert!(model.prompts[3].user.contains("Window: Other editor"));
+        assert!(model.prompts[3].image.is_some());
+        assert_eq!(
+            ended.result.message,
+            "Not confirmed: the model saw no screenshot after the click in step 2. The model says: Painted the square blue and switched."
+        );
+    }
+
+    #[test]
     fn a_drag_between_two_elements_outside_the_table_asks_as_a_move() {
         let mut rig = split_rig(
             Some(found("Draft.txt", Role::Other, 100)),
@@ -5591,10 +6145,15 @@ mod tests {
                 r#"{"act":3,"step":3,"do":"click","control":7}"#,
                 r#"{"done":"Typed the text and turned on Word Wrap."}"#,
             ],
+            &[r#"{"done":"Typed the text and turned on Word Wrap."}"#],
         ]);
         let result = tray_instruction(&mut rig, text, &mut model);
 
-        assert_eq!(model.prompts.len(), 2, "the planner wrote the plan");
+        assert_eq!(
+            model.prompts.len(),
+            3,
+            "the planner wrote the plan and looked at its result"
+        );
         assert!(model.prompts[0].user.contains(text));
         assert_eq!(
             rig.actions(),
@@ -5815,13 +6374,16 @@ mod tests {
 
     #[test]
     fn a_risky_step_asks_although_the_model_did_not_and_a_no_runs_nothing_more() {
-        let replies: &[&[&str]] = &[&[
-            r#"{"step":1,"goal":"Name is Asha"}"#,
-            r#"{"act":1,"step":1,"do":"type","control":1,"text":"Asha"}"#,
-            r#"{"step":2,"goal":"The message is sent"}"#,
-            r#"{"act":2,"step":2,"do":"click","control":3}"#,
-            r#"{"done":"Sent."}"#,
-        ]];
+        let replies: &[&[&str]] = &[
+            &[
+                r#"{"step":1,"goal":"Name is Asha"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":1,"text":"Asha"}"#,
+                r#"{"step":2,"goal":"The message is sent"}"#,
+                r#"{"act":2,"step":2,"do":"click","control":3}"#,
+                r#"{"done":"Sent."}"#,
+            ],
+            &[r#"{"done":"Sent."}"#],
+        ];
         let mut rig = Rig::new();
         let ended = rig.run(
             &mut task("type Asha and send it"),
@@ -7528,7 +8090,8 @@ mod tests {
                 &[(Role::Other, saved), (Role::Button, "Send")],
                 &rig.log,
             );
-            let ended = rig.run(&mut { planned }, &mut model(&[replies]), true, usize::MAX);
+            let mut model = model(&[replies, &[r#"{"done":"Sent."}"#]]);
+            let ended = rig.run(&mut { planned }, &mut model, true, usize::MAX);
             assert_eq!(
                 ended.result.outcome,
                 StepOutcome::Completed(Verification::Verified),
@@ -7824,7 +8387,8 @@ mod tests {
             r#"{"step":2,"goal":"The email is filled in"}"#,
             &format!(r#"{{"act":2,"step":2,"do":"type","control":2,"text":"{secret}"}}"#),
             r#"{"done":"Filled in the form."}"#,
-        ]]);
+        ]])
+        .lines(&[r#"{"done":"Filled in the form."}"#]);
         let ended = rig.run(
             &mut task(&format!("put {secret} in the email box")),
             &mut model,
@@ -7907,7 +8471,8 @@ mod tests {
                 r#"{"step":2,"goal":"The message is pinned"}"#,
                 r#"{"act":2,"step":2,"do":"click","control":2,"confirm":"Check first"}"#,
                 r#"{"done":"Pinned."}"#,
-            ]]);
+            ]])
+            .lines(&[r#"{"done":"Pinned."}"#]);
             let ended = rig.run(
                 &mut task(&format!("type {secret} into the message box and pin it")),
                 &mut model,
@@ -7947,7 +8512,8 @@ mod tests {
         }
         script.push(r#"{"done":"Done."}"#.to_owned());
         let script: Vec<&str> = script.iter().map(String::as_str).collect();
-        let ended = rig.run(&mut task(words), &mut model(&[&script]), true, usize::MAX);
+        let mut model = model(&[&script, &[r#"{"done":"Done."}"#]]);
+        let ended = rig.run(&mut task(words), &mut model, true, usize::MAX);
         let mut lines = rig.log_lines();
         lines.extend(ended.note);
         lines
@@ -9228,6 +9794,7 @@ mod tests {
             &format!(r#"{{"act":1,"step":1,"do":"drag","control":1,"onto":{onto}}}"#),
             r#"{"done":"Moved the report."}"#,
         ]])
+        .lines(&[r#"{"done":"Moved the report."}"#])
     }
 
     #[test]
@@ -9913,10 +10480,10 @@ mod tray {
         desktop: &mut NativeDesktop,
         app: &str,
         opening: &Opening,
-    ) -> Result<(Option<WindowInfo>, bool), String> {
+    ) -> Result<(Option<WindowInfo>, bool), Unopened> {
         let spec = match opening {
             Opening::Switch(window) => {
-                let front = bring_forward(desktop, window)?;
+                let front = bring_forward(desktop, window).map_err(Unopened::Refused)?;
                 return Ok((Some(window.clone()), front));
             }
             Opening::Launch { app, .. } => app.clone(),
@@ -9927,16 +10494,18 @@ mod tray {
                 app: spec,
                 timeout: OPEN_TIMEOUT,
             })
-            .map_err(|error| format!("could not open {app}: {error}"))?;
+            .map_err(|error| Unopened::Refused(format!("could not open {app}: {error}")))?;
         let DesktopReport::Opened(report) = report else {
-            return Err(format!("could not open {app}"));
+            return Err(Unopened::Refused(format!("could not open {app}")));
         };
         match report.window {
             Some((window, _)) => Ok((Some(window), true)),
             // A link or mail draft opened in an app that was already running shows no
             // new window to find; that is not a failure.
             None if shell => Ok((None, false)),
-            None => Err(format!("{app} started, but its window was not found")),
+            None => Err(Unopened::NoWindow(format!(
+                "{app} started, but its window was not found"
+            ))),
         }
     }
 
@@ -9961,7 +10530,7 @@ mod tray {
             name: &str,
             opening: &Opening,
         ) -> Result<(Option<WindowInfo>, bool), String> {
-            carry_out(&mut self.0, name, opening)
+            carry_out(&mut self.0, name, opening).map_err(Unopened::message)
         }
     }
 
@@ -10004,7 +10573,7 @@ mod tray {
             &mut self,
             app: &str,
             opening: &Opening,
-        ) -> Result<(bool, Option<WindowView>), String> {
+        ) -> Result<(bool, Option<WindowView>), Unopened> {
             let (window, seen) = carry_out(&mut self.desktop, app, opening)?;
             let Some(window) = window else {
                 return Ok((seen, None));
@@ -10014,7 +10583,7 @@ mod tray {
                 class: window.class.clone(),
                 process: window.process.clone(),
             };
-            self.attach(window)?;
+            self.attach(window).map_err(Unopened::NoWindow)?;
             Ok((seen, Some(view)))
         }
 
