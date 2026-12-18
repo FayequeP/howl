@@ -937,21 +937,49 @@ fn note_words(note: &str) -> Vec<String> {
     words
 }
 
-/// Whether the word at `start..end` of `note` lies inside a path: its run of
-/// non-space characters holds a \\ or /, or such runs stand on both sides of it
-/// on the same line, as in a folder name with spaces.
+/// Whether the word at `start..end` of `note` lies inside a path: inside a quoted
+/// span that holds a \ or /, or after such a run in the same clause, which ends at a
+/// . , ; : ! or ? followed by a space, or at the end of the line.
 fn in_a_path(note: &str, start: usize, end: usize) -> bool {
     let has_separator = |text: &str| text.contains(['\\', '/']);
+    let quoted = quoted_spans(note)
+        .into_iter()
+        .chain(single_quoted_spans(note))
+        .any(|(open, close)| open < start && end < close && has_separator(&note[open..close]));
     let line_start = note[..start].rfind('\n').map_or(0, |at| at + 1);
-    let line_end = note[end..].find('\n').map_or(note.len(), |at| end + at);
-    let run_start = note[..start]
-        .trim_end_matches(|c: char| !c.is_whitespace())
-        .len();
+    let clause_start = note[line_start..start]
+        .char_indices()
+        .rev()
+        .find(|&(at, c)| {
+            ".,;:!?".contains(c) && note[line_start + at + 1..].starts_with(char::is_whitespace)
+        })
+        .map_or(line_start, |(at, _)| line_start + at + 1);
     let run_end = note[end..]
         .find(char::is_whitespace)
         .map_or(note.len(), |at| end + at);
-    has_separator(&note[run_start..run_end])
-        || (has_separator(&note[line_start..run_start]) && has_separator(&note[run_end..line_end]))
+    quoted || has_separator(&note[clause_start..run_end])
+}
+
+/// The byte ranges of `text` from each single quote that opens a run to the next one
+/// that closes a run, marks included.
+fn single_quoted_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut open = None;
+    let mut previous = ' ';
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        let next = chars.peek().map_or(' ', |&(_, next)| next);
+        match open {
+            None if "'\u{2018}".contains(c) && !previous.is_alphanumeric() => open = Some(at),
+            Some(from) if "'\u{2019}".contains(c) && !next.is_alphanumeric() => {
+                spans.push((from, at + c.len_utf8()));
+                open = None;
+            }
+            _ => {}
+        }
+        previous = c;
+    }
+    spans
 }
 
 /// Whether `clause` names a sign-in or a secret, such as a password or PIN.

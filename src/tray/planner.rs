@@ -5999,6 +5999,36 @@ mod tests {
     }
 
     #[test]
+    fn sol_r13_quoted_windows_folder_with_a_space_keeps_its_name_private() {
+        let mut wrong = Vec::new();
+        for (note, target, count) in [
+            (
+                r#"My home folder is "C:\Users\nguyen an"."#,
+                r"D:\Backup\an",
+                0,
+            ),
+            (
+                r#"My home folder is "C:\Users\nguyen an\"."#,
+                r"D:\Backup\an",
+                0,
+            ),
+            (
+                r#"My home folder is "C:\Users\nguyen an"."#,
+                r"D:\Backup\anne",
+                2,
+            ),
+        ] {
+            let log = open_log(note, "Review my folder", target, false);
+            println!("{note} -> {log}");
+            let actual = log.matches(target).count();
+            if actual != count {
+                wrong.push((note, target, actual, count));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    #[test]
     fn nothing_from_the_notes_reaches_the_log_through_a_label_control_or_echo() {
         let mut wrong = Vec::new();
         for name in ["Fay", "An", "Do", "AM"] {
@@ -6280,6 +6310,87 @@ mod tests {
             let log = open_log(note, "Review my folder", path, false);
             if log.matches(path).count() != 2 {
                 wrong.push(format!("unrelated {path}: {log}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn the_last_folder_of_a_path_with_spaces_stays_out_of_the_log() {
+        let mut wrong = Vec::new();
+        for (note, target, count) in [
+            (
+                r#"My home folder is "C:\Users\nguyen an"."#,
+                r"D:\Backup\an",
+                0,
+            ),
+            (
+                r#"My home folder is "C:\Users\nguyen an\"."#,
+                r"D:\Backup\an",
+                0,
+            ),
+            (
+                r#"My home folder is "C:\Users\nguyen an"."#,
+                r"D:\Backup\anne",
+                2,
+            ),
+        ] {
+            let log = open_log(note, "Review my folder", target, false);
+            if log.matches(target).count() != count {
+                wrong.push(format!("{note} -> {target}: {log}"));
+            }
+        }
+        for (note, piece) in [
+            (r#"My client folder is "C:\Clients\2026 - an do""#, "an do"),
+            (r#"My home folder is "C:\Users\nguyen an""#, "an"),
+            (r#"My case files are in "C:\Clients\smith, do""#, "do"),
+            (r#"My client folder is "C:\Clients\2026 - an do\""#, "an do"),
+            (r#"My home folder is "C:\Users\nguyen an\""#, "an"),
+            (r#"My case files are in "C:\Clients\smith, do\""#, "do"),
+            ("My home folder is 'C:\\Users\\nguyen an'", "an"),
+            (
+                "My home folder is \u{2018}C:\\Users\\nguyen an\u{2019}",
+                "an",
+            ),
+            (r"My folder is C:\Users\nguyen an", "an"),
+        ] {
+            let label = format!("{piece} stamp");
+            let path = format!(r"D:\Backup\{piece}");
+            for (surface, text, log) in [
+                ("point", &label, point_log(note, &label, &[])),
+                ("button", &label, button_log(note, &label, false)),
+                (
+                    "open",
+                    &path,
+                    open_log(note, "Review my folder", &path, false),
+                ),
+            ] {
+                if log.contains(text.as_str()) {
+                    wrong.push(format!("{surface}: {note} -> {text}: {log}"));
+                }
+            }
+        }
+        for note in [
+            r#"My home folder is "C:\Users\nguyen an"."#,
+            r"My folder is C:\Users\nguyen an",
+        ] {
+            for label in ["Send", "Run button"] {
+                let log = button_log(note, label, false);
+                if !log.contains(&format!("control: {label}")) {
+                    wrong.push(format!("control {label}: {note} -> {log}"));
+                }
+            }
+            for path in [
+                "Notepad",
+                r"C:\Reports",
+                r"D:\Reports",
+                r"D:\Archive\QZ",
+                r"D:\Backup\anne",
+            ] {
+                let log = open_log(note, "Review my folder", path, false);
+                if log.matches(path).count() != 2 {
+                    wrong.push(format!("control {path}: {note} -> {log}"));
+                }
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
@@ -9056,6 +9167,43 @@ mod tests {
         let lines = rig.log_lines().join("\n");
         assert!(lines.contains(activity_log::NOTE_TEXT), "{lines}");
         assert!(!lines.contains("SyntheticOrchid"), "{lines}");
+    }
+
+    fn astras_client_names(rows: &[(&str, &str)]) {
+        let mut visible = Vec::new();
+        for &(note, name) in rows {
+            let label = format!("{name} stamp");
+            let target = format!(r"D:\Backup\{name}");
+            for (text, log) in [
+                (&label, point_log(note, &label, &[])),
+                (&label, button_log(note, &label, false)),
+                (&target, open_log(note, "Review my folder", &target, false)),
+            ] {
+                println!("{note} -> {log}");
+                if log.contains(text.as_str()) {
+                    visible.push(format!("{note} -> {text}"));
+                }
+            }
+        }
+        assert!(visible.is_empty(), "{visible:#?}");
+    }
+
+    #[test]
+    fn astras_last_folder_with_spaces() {
+        astras_client_names(&[
+            (r#"My client folder is "C:\Clients\2026 - an do""#, "an do"),
+            (r#"My home folder is "C:\Users\nguyen an""#, "an"),
+            (r#"My case files are in "C:\Clients\smith, do""#, "do"),
+        ]);
+    }
+
+    #[test]
+    fn astras_same_folder_with_a_trailing_separator() {
+        astras_client_names(&[
+            (r#"My client folder is "C:\Clients\2026 - an do\""#, "an do"),
+            (r#"My home folder is "C:\Users\nguyen an\""#, "an"),
+            (r#"My case files are in "C:\Clients\smith, do\""#, "do"),
+        ]);
     }
 
     #[test]
