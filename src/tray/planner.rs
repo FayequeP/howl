@@ -16,7 +16,7 @@ use howlpc::{
         gesture::{Found, Gesture},
         open::{self, Opening},
     },
-    brain::models::{ModelFailure, ModelSettings},
+    brain::models::{self, ModelFailure, ModelSettings},
     commands::guide,
     core::contract::{
         InstructionLoop, Operator, Planned, Proceed, Report, Resolved, Scope, Settings, Step,
@@ -2398,20 +2398,102 @@ pub fn run_in_grammar(
     timeout: Duration,
     wait: &mut dyn FnMut(),
 ) -> StepResult {
-    let mut run = |scope: &mut dyn Scope| {
-        shell::execute_command_in_window(
-            scope, presenter, command, spoken, pending, None, None, timeout,
-        )
+    let mut first = HoldMisses {
+        inner: presenter,
+        held: Vec::new(),
     };
-    let result = run(scope);
+    let result = shell::execute_command_in_window(
+        scope, &mut first, command, spoken, pending, None, None, timeout,
+    );
+    let HoldMisses { inner, held } = first;
     if result.outcome != StepOutcome::Unmatched || result.executed_any || result.skipped_any {
+        held.into_iter().for_each(|miss| miss.pass_to(inner));
         return result;
     }
     wait();
     match route(scope, command, pending, wait) {
-        Handler::Grammar => run(scope),
-        Handler::Planner => result,
-        Handler::Unread => unread_window(),
+        Handler::Grammar => shell::execute_command_in_window(
+            scope, inner, command, spoken, pending, None, None, timeout,
+        ),
+        Handler::Planner => {
+            held.into_iter().for_each(|miss| miss.pass_to(inner));
+            result
+        }
+        Handler::Unread => {
+            held.into_iter().for_each(|miss| miss.pass_to(inner));
+            unread_window()
+        }
+    }
+}
+
+/// Passes everything on to `inner`, except that a step which found nothing to do is
+/// reported only when the caller passes it on: an instruction the grammar runs again
+/// then has its miss written to the activity log once, by the run that counts.
+struct HoldMisses<'a> {
+    inner: &'a mut dyn Presenter,
+    held: Vec<Miss>,
+}
+
+enum Miss {
+    Done(String, Report, Typed),
+    Named(String, Report, String),
+}
+
+impl Miss {
+    fn pass_to(self, presenter: &mut dyn Presenter) {
+        match self {
+            Miss::Done(clause, report, typed) => presenter.step_done(&clause, &report, &typed),
+            Miss::Named(clause, report, control) => {
+                presenter.step_done_naming(&clause, &report, &control)
+            }
+        }
+    }
+}
+
+impl Presenter for HoldMisses<'_> {
+    fn about_to_act(&mut self, preview: &Preview) -> Proceed {
+        self.inner.about_to_act(preview)
+    }
+
+    fn step_done(&mut self, clause: &str, report: &Report, typed: &Typed) {
+        if report.outcome == StepOutcome::Unmatched {
+            self.held
+                .push(Miss::Done(clause.to_owned(), report.clone(), typed.clone()));
+        } else {
+            self.inner.step_done(clause, report, typed);
+        }
+    }
+
+    fn step_done_naming(&mut self, clause: &str, report: &Report, control: &str) {
+        if report.outcome == StepOutcome::Unmatched {
+            self.held.push(Miss::Named(
+                clause.to_owned(),
+                report.clone(),
+                control.to_owned(),
+            ));
+        } else {
+            self.inner.step_done_naming(clause, report, control);
+        }
+    }
+
+    fn acting_in(&mut self, window: Option<(WindowView, usize)>) {
+        self.inner.acting_in(window);
+    }
+
+    fn reported(&mut self, scope: &mut dyn Scope, report: &Report) {
+        self.inner.reported(scope, report);
+    }
+
+    fn desk_step(&mut self, step: &Executed, outcome: &StepOutcome, impact: ProductImpact) {
+        self.inner.desk_step(step, outcome, impact);
+    }
+
+    fn stopped(&self) -> bool {
+        self.inner.stopped()
+    }
+
+    fn paused(&self) -> bool {
+        self.inner.paused()
     }
 }
 
@@ -2538,6 +2620,11 @@ fn stop_note(
             "The model's reply could not be used twice in a row: {}.",
             reply_problem(problem)
         ),
+        (Outcome::Stuck(Stuck::Model(error)), None)
+            if error.starts_with(models::SERVER_UNREACHABLE) =>
+        {
+            "Howl can't reach the model server on this PC.".to_owned()
+        }
         (Outcome::Stuck(Stuck::Model(_)), None) => "The model stopped with an error.".to_owned(),
         (Outcome::Stuck(Stuck::Repeated { act, .. }), None) => match action(Some(*act)) {
             Some(words) => format!("The same action keeps changing nothing: {words}."),
@@ -5525,6 +5612,49 @@ mod tests {
             Duration::from_millis(50),
             &mut || {},
         )
+    }
+
+    #[test]
+    fn an_unreachable_model_server_says_where_it_is_and_how_to_use_the_built_in_model() {
+        let address = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+        let settings = ModelSettings::Local {
+            url: address.clone(),
+            model: "llama3".into(),
+        };
+        let mut server = howlpc::brain::models::open(&settings, Default::default())
+            .unwrap()
+            .unwrap();
+        let ended = Rig::new().run(&mut task("save the note"), &mut server, true, usize::MAX);
+        assert_eq!(ended.result.outcome, StepOutcome::Unmatched);
+        assert_eq!(
+            ended.result.message,
+            format!(
+                "Howl can't reach the model server at {address}. Start it, or turn off \"A model server on this PC\" in Models to use the built-in model. {NOTHING_RUN}"
+            )
+        );
+        assert_eq!(
+            ended.note.as_deref(),
+            Some("planner stopped: Howl can't reach the model server on this PC. 0 steps done.")
+        );
+    }
+
+    #[test]
+    fn an_instruction_not_understood_is_logged_once() {
+        let mut rig = notepad_rig();
+        let result = tray_instruction(&mut rig, "frobnicate the quux", &mut model(&[]));
+        assert_eq!(result.outcome, StepOutcome::Unmatched);
+        let lines: Vec<String> = rig.logged.borrow().iter().map(Entry::line).collect();
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains(activity_log::NOT_UNDERSTOOD))
+                .count(),
+            1,
+            "{lines:#?}"
+        );
     }
 
     fn notepad_rig() -> Rig {
