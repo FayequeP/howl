@@ -14,8 +14,9 @@ Two executors carry out actions:
   held keys are let go, and an early end the user did not ask for pauses the
   command.
 - A window message stands in for a missing pattern on a classic control, and only
-  when the control has none of the Invoke, Toggle or Value patterns: a click for
-  invoke or toggle on a `Button`, `WM_SETTEXT` for a value on an `Edit`. The
+  when the control has none of the Invoke, Toggle or Value patterns that the
+  operation did not already try: a click for invoke or toggle on a `Button`,
+  `WM_SETTEXT` for a value on an `Edit`. The
   native window class and style decide, never the reported UI Automation control
   type, which a provider may get wrong: a push or check button style gets a
   click, a check box is set to its toggled state and then reported, and any other

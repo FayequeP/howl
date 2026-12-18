@@ -275,32 +275,45 @@ fn pattern<T: Interface>(
 ) -> windows::core::Result<Option<T>> {
     match unsafe { element.GetCurrentPatternAs(id) } {
         Ok(pattern) => Ok(Some(pattern)),
-        Err(error)
-            if error.code().is_ok()
-                || error.code() == E_NOINTERFACE
-                || error.code() == HRESULT(UIA_E_NOTSUPPORTED as i32)
-                || error.code() == windows::Win32::Foundation::E_POINTER =>
-        {
-            Ok(None)
-        }
+        Err(error) if no_pattern(&error) => Ok(None),
         Err(error) => Err(error),
     }
 }
 
-/// Whether UI Automation offers a pattern for any part of an action: a message is the
-/// fallback below every pattern, not a way around one.
-fn has_any_pattern(element: &IUIAutomationElement) -> Result<bool, ActionError> {
-    Ok(
-        pattern::<IUIAutomationInvokePattern>(element, UIA_InvokePatternId)
-            .map_err(action_error)?
-            .is_some()
-            || pattern::<IUIAutomationTogglePattern>(element, UIA_TogglePatternId)
-                .map_err(action_error)?
-                .is_some()
-            || pattern::<IUIAutomationValuePattern>(element, UIA_ValuePatternId)
-                .map_err(action_error)?
-                .is_some(),
-    )
+/// Whether a failed pattern lookup is "the element has no such pattern" rather than
+/// a real error.
+fn no_pattern(error: &Error) -> bool {
+    error.code().is_ok()
+        || error.code() == E_NOINTERFACE
+        || error.code() == HRESULT(UIA_E_NOTSUPPORTED as i32)
+        || error.code() == windows::Win32::Foundation::E_POINTER
+}
+
+/// Whether UI Automation offers a pattern that this message would bypass: any of
+/// Invoke, Toggle or Value except the one the operation itself would have used, which
+/// dispatch already tried and found none of. A message is the fallback below the
+/// patterns, never a way around one.
+fn bypasses_pattern(
+    element: &IUIAutomationElement,
+    operation: &Operation,
+) -> Result<bool, ActionError> {
+    let own = match operation {
+        Operation::Invoke => UIA_InvokePatternId,
+        Operation::Toggle => UIA_TogglePatternId,
+        Operation::SetValue(_) => UIA_ValuePatternId,
+        _ => return Ok(false),
+    };
+    for id in [UIA_InvokePatternId, UIA_TogglePatternId, UIA_ValuePatternId] {
+        if id == own {
+            continue;
+        }
+        match unsafe { element.GetCurrentPattern(id) } {
+            Ok(_) => return Ok(true),
+            Err(error) if no_pattern(&error) => {}
+            Err(error) => return Err(action_error(error)),
+        }
+    }
+    Ok(false)
 }
 
 /// Act on `element` through its UI Automation pattern; `Ok(false)` when it has none. A
@@ -524,7 +537,7 @@ impl NativeExecutor {
         ) {
             return Ok(false);
         }
-        if has_any_pattern(element)? {
+        if bypasses_pattern(element, operation)? {
             return Ok(false);
         }
         let Some(control) = classic_control(&class_name(handle), control_style(handle)) else {
