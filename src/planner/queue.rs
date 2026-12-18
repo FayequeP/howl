@@ -293,12 +293,12 @@ impl StepQueue {
         }
     }
 
-    /// Point actions sent with no change seen that nothing has made good since: no later
-    /// action of the same step had a confirmed effect. Showing a screenshot is no
-    /// effect, so an inspect never makes one good.
+    /// Point actions sent with no change seen, or held and never sent, that nothing has
+    /// made good since: no later action of the same step had a confirmed effect. Showing
+    /// a screenshot is no effect, so an inspect never makes one good.
     pub fn unconfirmed_points(&self) -> impl Iterator<Item = &Act> {
         self.acts.iter().filter(|act| {
-            act.state == ActState::Unverified
+            matches!(act.state, ActState::Unverified | ActState::Failed(_))
                 && matches!(act.action.op, Op::Point { .. })
                 && !self.acts.iter().any(|later| {
                     later.action.step == act.action.step

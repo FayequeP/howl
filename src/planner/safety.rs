@@ -198,18 +198,39 @@ fn by_window(window: &str) -> Impact {
     }
 }
 
+/// The risk word lists, most serious first.
+const RISK_WORDS: [(&[&str], Impact); 5] = [
+    (INSTALL, Impact::Install),
+    (PERMISSIONS, Impact::Permissions),
+    (PAY, Impact::Pay),
+    (DELETE, Impact::Delete),
+    (SEND, Impact::Send),
+];
+
 fn by_own_words(text: &str) -> Impact {
     let words = words(text);
-    [
-        (INSTALL, Impact::Install),
-        (PERMISSIONS, Impact::Permissions),
-        (PAY, Impact::Pay),
-        (DELETE, Impact::Delete),
-        (SEND, Impact::Send),
-    ]
-    .into_iter()
-    .find(|(phrases, _)| mentions(&words, phrases))
-    .map_or(Impact::Routine, |(_, impact)| impact)
+    RISK_WORDS
+        .into_iter()
+        .find(|(phrases, _)| mentions(&words, phrases))
+        .map_or(Impact::Routine, |(_, impact)| impact)
+}
+
+/// Every risk `text` names, not just the most serious, as one label read at a point,
+/// such as OCR's lines around it, can name several: by the risk word lists over the
+/// whole text, and by the product's classifier on each line.
+fn every_named_risk(text: &str) -> Vec<Impact> {
+    let words = words(text);
+    RISK_WORDS
+        .into_iter()
+        .filter(|(phrases, _)| mentions(&words, phrases))
+        .map(|(_, impact)| impact)
+        .chain(text.lines().map(by_product_words))
+        .collect()
+}
+
+/// Whether a drop onto `name` deletes what is dropped, as onto a recycle bin or trash.
+pub fn drops_into_bin(name: &str) -> bool {
+    by_product(drop_impact(name)) == Impact::Delete
 }
 
 /// Keys whose effect does not depend on the control they reach.
@@ -462,16 +483,16 @@ pub fn point_impacts(
     };
     for row in hits {
         add(activation(row, screen));
+        every_named_risk(&row.name).into_iter().for_each(&mut add);
     }
-    let deletes = onto
-        .iter()
-        .any(|onto| by_product(drop_impact(&onto.name)) == Impact::Delete);
+    let deletes = onto.iter().any(|onto| drops_into_bin(&onto.name));
     if deletes {
         add(Impact::Delete);
     } else if between {
         add(Impact::Move);
     }
     add(activation(&named(what), screen));
+    every_named_risk(what).into_iter().for_each(add);
     impacts
 }
 

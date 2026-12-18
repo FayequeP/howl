@@ -108,22 +108,27 @@ again right before sending; otherwise it fails and the model points again. Befor
 reads what UI Automation finds at each point now and judges by that: a named
 element gets every rule a click on it gets, and every point, whatever is named
 there, is also judged by the text Windows' own OCR reads around it on this PC, or
-asks when OCR cannot read there; a name and that text only add questions. The model's `what` gets the same rules and can only
+asks when OCR cannot read there; a name and that text only add questions, one for
+every risk each names. The model's `what` gets the same rules and can only
 add a question, never take the place of a saved task's floor; every distinct
 risk asks once. A drag between two distinct
-elements always asks as a move, a drop onto a recycle bin as a delete; a drag within
+elements always asks as a move, unless UI Automation finds a recycle bin at the drop,
+which asks as a delete; a bin OCR reads at the drop adds a delete; a drag within
 one surface does not ask. A drop needs a destination known not to be a password
 field, and an administrator action is never run. Right before sending, Howl
 brings the window forward, rests the pointer on the start and takes its
 baseline (for a hover, before the pointer moves); a click is not sent when the
 area around the point then differs from the screenshot in its shapes (edges that
-appear or vanish, such as a label or icon the pointer revealed, or a word moved
-onto the point) or in the words OCR reads there. A hover tint, which shifts colours
-but keeps outlines, still lets the click through. It also refuses if the window changed size, another window covers a
+appear or vanish, such as a label or an icon of 8 pixels or more the pointer
+revealed, or a word moved onto the point) or in the words OCR reads there. A hover
+tint, which shifts colours but keeps outlines, still lets the click through, and so
+does what Howl saw flicker on its own over one caret blink before the pointer moved,
+such as a blinking caret. It also refuses if the window changed size, another window covers a
 point, or what is at a point changed. The action counts only when the window's
 pixels change and the change is still there when they settle within 1.5 s;
-otherwise it is "sent, no change confirmed", and a task whose step with one was
-never done ends as "Not confirmed", not "Done".
+otherwise it is "sent, no change confirmed". A task with a point action that was
+held, or sent with no change confirmed, ends as "Not confirmed", not "Done", even
+if its step was cancelled, unless a later action of that step had a confirmed effect.
 
 Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
 `space`, `backspace`, `delete`, `insert`, `home`, `end`, `pageup`,

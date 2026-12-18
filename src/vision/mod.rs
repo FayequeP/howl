@@ -27,8 +27,9 @@ const EDGE: u8 = 64;
 /// edge must cross from one to the other to count as appearing or vanishing, so one a
 /// tint only fades does not.
 const NO_EDGE: u8 = 32;
-/// Fewer edge pixels appearing or vanishing than this is noise, such as a blinking caret.
-const MIN_CHANGED_EDGES: usize = 48;
+/// Fewer edge pixels appearing or vanishing than this is noise; an 8 px icon has twice
+/// as many. A blinking caret has as many too, so what flickers is left out instead.
+const MIN_CHANGED_EDGES: usize = 16;
 
 /// One capture of a window's client area: `width` × `height` pixels, 4 bytes each in
 /// blue, green, red, unused order, top row first.
@@ -279,48 +280,90 @@ pub fn changed_near(
     if (before.width, before.height) != (after.width, after.height) {
         return true;
     }
-    points
+    points.iter().any(|&point| {
+        let area = area(before, point, size);
+        changed(&crop(before, area), &crop(after, area))
+    })
+}
+
+/// Mark in `flickers`, one flag per pixel of `base`, each pixel that `frame` shows
+/// changed beyond noise, as a blinking caret or a spinner changes on its own. A frame
+/// of another size marks nothing.
+pub fn mark_flicker(base: &Frame, frame: &Frame, flickers: &mut [bool]) {
+    if (base.width, base.height) != (frame.width, frame.height) {
+        return;
+    }
+    for ((a, b), flickers) in base
+        .bgra
+        .as_chunks::<4>()
+        .0
         .iter()
-        .any(|&point| changed(&near(before, point, size), &near(after, point, size)))
+        .zip(frame.bgra.as_chunks::<4>().0)
+        .zip(flickers)
+    {
+        *flickers |= a[..3]
+            .iter()
+            .zip(&b[..3])
+            .any(|(a, b)| a.abs_diff(*b) > CHANNEL_NOISE);
+    }
 }
 
 /// Whether the shapes in the area of `size` centred on any of `points` differ: a
 /// different window size, or enough edges, where neighbouring pixels differ sharply in
-/// brightness, that appear or vanish there. A hover tint shifts colours but keeps the
-/// outlines of what it covers, and its own outline is faint, so it changes no shape; a
-/// revealed icon or a moved word does.
+/// brightness, that appear or vanish there, even as few as a small icon has. A hover
+/// tint shifts colours but keeps the outlines of what it covers, and its own outline
+/// is faint, so it changes no shape; a revealed icon or a moved word does. An edge at
+/// or beside a pixel marked in `flickers` (see [`mark_flicker`]) does not count.
 pub fn restructured_near(
     before: &Frame,
     after: &Frame,
+    flickers: &[bool],
     points: &[(u32, u32)],
     size: (u32, u32),
 ) -> bool {
     if (before.width, before.height) != (after.width, after.height) {
         return true;
     }
+    let (width, height) = (before.width as usize, before.height as usize);
+    let flickers_at = |x: usize, y: usize| {
+        (y.saturating_sub(1)..(y + 2).min(height)).any(|y| {
+            (x.saturating_sub(1)..(x + 2).min(width))
+                .any(|x| flickers.get(y * width + x).copied().unwrap_or(false))
+        })
+    };
     points.iter().any(|&point| {
-        let (before, after) = (
-            edges(&near(before, point, size)),
-            edges(&near(after, point, size)),
-        );
+        let area @ (left, top, area_width, _) = area(before, point, size);
+        let (before, after) = (edges(&crop(before, area)), edges(&crop(after, area)));
         before
             .iter()
             .zip(&after)
-            .filter(|&(&a, &b)| (a < NO_EDGE && b > EDGE) || (a > EDGE && b < NO_EDGE))
+            .enumerate()
+            .filter(|&(at, (&a, &b))| {
+                ((a < NO_EDGE && b > EDGE) || (a > EDGE && b < NO_EDGE))
+                    && !flickers_at(
+                        left as usize + at % area_width as usize,
+                        top as usize + at / area_width as usize,
+                    )
+            })
             .take(MIN_CHANGED_EDGES)
             .count()
             >= MIN_CHANGED_EDGES
     })
 }
 
-/// The part of `frame` of `size` centred on `(x, y)`, cut to the frame.
-fn near(frame: &Frame, (x, y): (u32, u32), size: (u32, u32)) -> Frame {
+/// The left, top, width and height of the area of `size` centred on `(x, y)`, cut to
+/// `frame`.
+fn area(frame: &Frame, (x, y): (u32, u32), size: (u32, u32)) -> (u32, u32, u32, u32) {
     let around = |at: u32, side: u32, length: u32| {
         let first = at.saturating_sub(side / 2).min(length);
         (first, (first + side).min(length) - first)
     };
     let (left, width) = around(x, size.0, frame.width);
     let (top, height) = around(y, size.1, frame.height);
+    (left, top, width, height)
+}
+
+fn crop(frame: &Frame, (left, top, width, height): (u32, u32, u32, u32)) -> Frame {
     Frame {
         width,
         height,

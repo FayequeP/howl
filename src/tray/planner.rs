@@ -408,14 +408,17 @@ fn product_impact(impact: Impact) -> ProductImpact {
 
 /// Whether the window, once the pointer rests on a point action's start, still reads as
 /// in `chosen`, the capture the action was chosen on, near each of `points`: the same
-/// pixels there, or the same shapes and the same words as OCR (`read`) reads them in
+/// shapes there, and the same pixels or the same words as OCR (`read`) reads them in
 /// both, as under a hover tint. A pointer that reveals something, such as a hover that
-/// paints a new label or icon, changes the shapes; the same words, or none, never make
-/// up for that.
+/// paints a new label or icon, however small, changes the shapes; the same words, or
+/// none, never make up for that. What flickers on its own before the pointer moves,
+/// marked in `flickers` (see [`vision::mark_flicker`]), such as a blinking caret,
+/// changes no shape.
 #[cfg(any(windows, test))]
 fn reads_the_same(
     chosen: &Frame,
     rested: &Frame,
+    flickers: &[bool],
     points: &[(u32, u32)],
     mut read: impl FnMut(&Frame, (u32, u32)) -> Option<String>,
 ) -> bool {
@@ -426,12 +429,12 @@ fn reads_the_same(
             .collect()
     };
     points.iter().all(|&point| {
-        !vision::changed_near(chosen, rested, &[point], NEAR_POINT)
-            || !vision::restructured_near(chosen, rested, &[point], NEAR_POINT)
-                && matches!(
+        !vision::restructured_near(chosen, rested, flickers, &[point], NEAR_POINT)
+            && (!vision::changed_near(chosen, rested, &[point], NEAR_POINT)
+                || matches!(
                     (read(chosen, point).map(words), read(rested, point).map(words)),
                     (Some(before), Some(after)) if before == after
-                )
+                ))
     })
 }
 
@@ -881,6 +884,7 @@ impl State<'_, '_> {
         // target and named only as its window is, and the text OCR reads around the
         // point, as a harmless name can sit on a painted Send.
         let mut read: Vec<Vec<Control>> = Vec::new();
+        let mut named_onto: Vec<Control> = Vec::new();
         let mut unread = false;
         for (end, spot) in ends.iter().zip(&spots) {
             if !activates {
@@ -895,6 +899,9 @@ impl State<'_, '_> {
                 .map(|found| control(found.name.clone(), role_name(found.role)))
                 .into_iter()
                 .collect();
+            if !read.is_empty() {
+                named_onto.clone_from(&here);
+            }
             match self.desk.text_at(*end) {
                 Some(text) => here.push(control(text, "text")),
                 None => unread = true,
@@ -915,10 +922,16 @@ impl State<'_, '_> {
             return Execution::Failed("Howl never runs administrator actions".into());
         }
         let between = matches!(pointer, Pointer::Drag(_)) && !same_element(&spots[0], &spots[1]);
-        let onto = read.get(1).map_or(&[][..], Vec::as_slice);
-        let mut impacts = safety::point_impacts(pointer, what, &hits, onto, between, table);
-        if unread && !impacts.contains(&Impact::Unknown) {
-            impacts.push(Impact::Unknown);
+        // The element UI Automation finds at the drop decides whether it moves or deletes
+        // what is dropped; a bin OCR reads near it can only add the delete.
+        let mut impacts = safety::point_impacts(pointer, what, &hits, &named_onto, between, table);
+        let bin_read = read
+            .get(1)
+            .is_some_and(|onto| onto.iter().any(|read| safety::drops_into_bin(&read.name)));
+        for (asks, impact) in [(bin_read, Impact::Delete), (unread, Impact::Unknown)] {
+            if asks && !impacts.contains(&impact) {
+                impacts.push(impact);
+            }
         }
         let mut approved_any = approved.is_some();
         for impact in impacts {
@@ -1946,11 +1959,18 @@ fn ended(
         .acts()
         .iter()
         .any(|act| matches!(act.state, ActState::Verified(_) | ActState::Unverified));
-    // A point action sent with no change seen stays unconfirmed, even if its step was
-    // cancelled afterwards, unless a later action of its step had a confirmed effect.
+    // A point action sent with no change seen, or held and never sent, stays unconfirmed,
+    // even if its step was cancelled afterwards, unless a later action of its step had a
+    // confirmed effect.
     let unconfirmed: Vec<String> = queue
         .unconfirmed_points()
-        .map(|act| format!("the {} in step {}", act.action.op.verb(), act.action.step))
+        .map(|act| {
+            let (verb, step) = (act.action.op.verb(), act.action.step);
+            match act.state {
+                ActState::Failed(_) => format!("Howl did not send the {verb} in step {step}"),
+                _ => format!("Howl saw no change after the {verb} in step {step}"),
+            }
+        })
         .collect();
     let progress = match done {
         1 => "1 step done.".to_owned(),
@@ -1995,7 +2015,7 @@ fn ended(
         (Outcome::Done(summary), None) => (
             StepOutcome::Completed(Verification::Unknown),
             format!(
-                "Not confirmed: Howl saw no change after {}. The model says: {}",
+                "Not confirmed: {}. The model says: {}",
                 unconfirmed.join(" and "),
                 shell::brief(summary.trim(), SUMMARY_LIMIT)
             ),
@@ -3243,6 +3263,83 @@ mod tests {
     }
 
     #[test]
+    fn ocr_reading_a_bin_beside_a_folder_adds_a_delete_to_the_move() {
+        let mut rig = explorer_rig();
+        let ids: Vec<i32> = rig.desk.window().controls.iter().map(|c| c.0).collect();
+        rig.desk.canvas = Some(Canvas {
+            found: Some(found("Report.txt", Role::Other, ids[0])),
+            found_right: Some(found("Archive", Role::Other, ids[1])),
+            text: Some("Archive\nRecycle Bin".into()),
+            ..Canvas::blank(800, 600)
+        });
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"I can see the window"}"#,
+                r#"{"act":1,"step":1,"do":"inspect"}"#,
+            ],
+            &[
+                r#"{"step":2,"goal":"The report is in Archive"}"#,
+                r#"{"act":2,"step":2,"do":"drag","at":[90,90],"to":[600,90],"what":"report"}"#,
+            ],
+            &[r#"{"ask":"Anything else?"}"#],
+        ])
+        .seeing();
+        rig.run(&mut task("file the report"), &mut model, true, usize::MAX);
+        assert_eq!(
+            reasons(&rig),
+            [Impact::Move.reason(), Impact::Delete.reason()]
+        );
+    }
+
+    #[test]
+    fn every_risk_ocr_reads_at_a_point_asks_its_own_question() {
+        for (text, asked) in [
+            ("SEND\nDelete", [Impact::Send, Impact::Delete]),
+            ("SEND\nInstall", [Impact::Send, Impact::Install]),
+            ("Delete\nPay", [Impact::Delete, Impact::Pay]),
+            ("Send  Delete", [Impact::Send, Impact::Delete]),
+        ] {
+            let mut rig = canvas_rig();
+            rig.desk.canvas.as_mut().unwrap().text = Some(text.into());
+            rig.run(
+                &mut task("click it"),
+                &mut one_point(CLICK_AT),
+                true,
+                usize::MAX,
+            );
+            let mut reasons = reasons(&rig);
+            reasons.sort_unstable();
+            let mut expected = asked.map(Impact::reason);
+            expected.sort_unstable();
+            assert_eq!(reasons, expected, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_held_point_the_model_cancels_keeps_done_from_being_verified() {
+        let mut rig = canvas_rig();
+        rig.desk.canvas.as_mut().unwrap().repaints_when_read = true;
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"The button is pressed"}"#,
+                r#"{"act":1,"step":1,"do":"click","at":[90,90],"what":"blue button"}"#,
+            ],
+            &[r#"{"cancel":1}"#, r#"{"done":"Change made."}"#],
+        ])
+        .seeing();
+        let ended = rig.run(&mut task("click the button"), &mut model, true, usize::MAX);
+        assert!(!pointed(&rig), "held");
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Unknown)
+        );
+        assert_eq!(
+            ended.result.message,
+            "Not confirmed: Howl did not send the click in step 1. The model says: Change made."
+        );
+    }
+
+    #[test]
     fn a_drag_between_two_elements_outside_the_table_asks_as_a_move() {
         let mut rig = split_rig(
             Some(found("Draft.txt", Role::Other, 100)),
@@ -3618,19 +3715,19 @@ mod tests {
             }
         };
         assert!(
-            reads_the_same(&blank, &blank, &at, |_: &Frame, _| None),
+            reads_the_same(&blank, &blank, &[], &at, |_: &Frame, _| None),
             "no change, nothing to read"
         );
         assert!(
-            reads_the_same(&blank, &tinted, &at, words("Save", Some("save"))),
+            reads_the_same(&blank, &tinted, &[], &at, words("Save", Some("save"))),
             "a hover tint over the same words"
         );
         assert!(
-            !reads_the_same(&blank, &tinted, &at, words("", Some("SEND"))),
+            !reads_the_same(&blank, &tinted, &[], &at, words("", Some("SEND"))),
             "a hover that reveals a label"
         );
         assert!(
-            !reads_the_same(&blank, &tinted, &at, words("Save", None)),
+            !reads_the_same(&blank, &tinted, &[], &at, words("Save", None)),
             "changed and unreadable"
         );
     }
@@ -3659,16 +3756,89 @@ mod tests {
         let nothing = |_: &Frame, _| Some(String::new());
         let send = |_: &Frame, _| Some("SEND".to_owned());
         assert!(
-            reads_the_same(&blank, &row, &at, nothing),
+            reads_the_same(&blank, &row, &[], &at, nothing),
             "a hover tint on a row with no words"
         );
         assert!(
-            !reads_the_same(&blank, &can, &at, nothing),
+            !reads_the_same(&blank, &can, &[], &at, nothing),
             "a hover that reveals an icon with no words"
         );
         assert!(
-            !reads_the_same(&label, &moved, &at, send),
+            !reads_the_same(&label, &moved, &[], &at, send),
             "the same words moved onto the point"
+        );
+    }
+
+    #[test]
+    fn a_small_icon_revealed_on_approach_is_held_but_a_blinking_caret_is_not() {
+        let blank = Canvas::blank(400, 300).frame;
+        let draw = |frame: &Frame, pixels: &[(u32, u32)], bgr: [u8; 3]| {
+            let mut frame = frame.clone();
+            for &(x, y) in pixels {
+                frame.bgra[((y * frame.width + x) * 4) as usize..][..3].copy_from_slice(&bgr);
+            }
+            frame
+        };
+        let area = |left: u32, top: u32, width: u32, height: u32| -> Vec<(u32, u32)> {
+            (top..top + height)
+                .flat_map(|y| (left..left + width).map(move |x| (x, y)))
+                .collect()
+        };
+        let row = draw(&blank, &area(0, 90, 400, 22), [255, 243, 229]);
+        let cross: Vec<(u32, u32)> = (0..8)
+            .flat_map(|i| [(96 + i, 96 + i), (96 + i, 103 - i)])
+            .collect();
+        let arrow: Vec<(u32, u32)> = (0..12)
+            .flat_map(|x| {
+                let reach = 6 - (x as i32 * 6 / 12);
+                (-reach..=reach).map(move |dy| (94 + x, (100 + dy) as u32))
+            })
+            .collect();
+        let at = [(100, 100)];
+        let nothing = |_: &Frame, _| Some(String::new());
+        for (name, after) in [
+            (
+                "an 8 px cross on a tinted row",
+                draw(&row, &cross, [66, 66, 66]),
+            ),
+            (
+                "an 8 px cross with no tint",
+                draw(&blank, &cross, [66, 66, 66]),
+            ),
+            ("a 12 px filled arrow", draw(&row, &arrow, [212, 120, 0])),
+            (
+                "an 8 px red block",
+                draw(&row, &area(96, 96, 8, 8), [28, 43, 196]),
+            ),
+        ] {
+            assert!(!reads_the_same(&blank, &after, &[], &at, nothing), "{name}");
+        }
+        assert!(
+            reads_the_same(&blank, &row, &[], &at, nothing),
+            "a plain tint"
+        );
+
+        let caret = area(110, 92, 1, 16);
+        let on = draw(&blank, &caret, [0, 0, 0]);
+        let mut flickers = vec![false; (blank.width * blank.height) as usize];
+        assert!(
+            !reads_the_same(&on, &blank, &flickers, &at, nothing),
+            "a caret nobody saw blink changes the shapes"
+        );
+        vision::mark_flicker(&on, &blank, &mut flickers);
+        assert!(
+            reads_the_same(&on, &blank, &flickers, &at, nothing),
+            "a caret that blinked before the pointer moved"
+        );
+        assert!(
+            !reads_the_same(
+                &on,
+                &draw(&blank, &cross, [66, 66, 66]),
+                &flickers,
+                &at,
+                nothing
+            ),
+            "an icon revealed beside a blinking caret"
         );
     }
 
@@ -7323,8 +7493,8 @@ mod tray {
     use windows::Win32::{
         Foundation::{HWND, POINT},
         UI::WindowsAndMessaging::{
-            GA_ROOT, GUITHREADINFO, GetAncestor, GetForegroundWindow, GetGUIThreadInfo,
-            GetWindowThreadProcessId, WindowFromPoint,
+            GA_ROOT, GUITHREADINFO, GetAncestor, GetCaretBlinkTime, GetForegroundWindow,
+            GetGUIThreadInfo, GetWindowThreadProcessId, WindowFromPoint,
         },
     };
 
@@ -7341,6 +7511,8 @@ mod tray {
     /// button or a line of text.
     const OCR_AREA: (u32, u32) = (240, 60);
     const POINT_POLL: Duration = Duration::from_millis(100);
+    /// The longest caret blink Howl watches for before a point action.
+    const BLINK_LIMIT: Duration = Duration::from_secs(1);
 
     /// A question the worker waits on while the tray window shows it.
     pub struct Ask {
@@ -7613,6 +7785,10 @@ mod tray {
             if vision::changed_near(chosen, &now, &near, NEAR_POINT) {
                 return Err("the window changed near the point since the screenshot".into());
             }
+            let flickers = match pointer {
+                Pointer::Hover => Vec::new(),
+                _ => flickering(window, chosen, &now, stop)?,
+            };
             let screen: Vec<(i32, i32)> = spots.iter().map(|spot| spot.screen).collect();
             let start = screen[0];
             // Rest the pointer on the start first, so that what resting there changes, such
@@ -7636,7 +7812,7 @@ mod tray {
                 Pointer::Hover => now,
                 _ => {
                     let rested = settled(window, stop)?;
-                    if !reads_the_same(chosen, &rested, &near, ocr_near) {
+                    if !reads_the_same(chosen, &rested, &flickers, &near, ocr_near) {
                         return Err(
                             "what is at the point changed when the pointer reached it".into()
                         );
@@ -7703,6 +7879,30 @@ mod tray {
             }
         }
         howlpc::ocr::read_gray(width * 2, height * 2, grey).ok()
+    }
+
+    /// What changes on its own in the window before the pointer moves, from `chosen` and
+    /// `now` and captures over one caret blink, such as a blinking caret: one flag per
+    /// pixel of `chosen`, for [`reads_the_same`].
+    fn flickering(
+        window: HWND,
+        chosen: &Frame,
+        now: &Frame,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Vec<bool>, String> {
+        let mut flickers = vec![false; (chosen.width * chosen.height) as usize];
+        vision::mark_flicker(chosen, now, &mut flickers);
+        let blink = unsafe { GetCaretBlinkTime() };
+        if blink == 0 || blink == u32::MAX {
+            return Ok(flickers);
+        }
+        let deadline =
+            Instant::now() + Duration::from_millis(blink.into()).min(BLINK_LIMIT) + POINT_POLL;
+        while Instant::now() < deadline && !stop() {
+            std::thread::sleep(POINT_POLL);
+            vision::mark_flicker(chosen, &vision::windows::capture(window)?, &mut flickers);
+        }
+        Ok(flickers)
     }
 
     /// The window's pixels once two captures in a row agree, or the last capture when it
@@ -7998,11 +8198,12 @@ mod tray {
                     KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_MENU, keybd_event,
                 },
                 UI::WindowsAndMessaging::{
-                    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-                    MSG, PostMessageW, PostQuitMessage, RegisterClassW, SetCursorPos,
-                    SetForegroundWindow, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_LBUTTONDOWN,
-                    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_PRINTCLIENT, WNDCLASSW, WS_BORDER,
-                    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+                    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+                    GetCaretBlinkTime, GetMessageW, MSG, PostMessageW, PostQuitMessage,
+                    RegisterClassW, SetCursorPos, SetForegroundWindow, SetTimer, TranslateMessage,
+                    WM_CLOSE, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
+                    WM_PRINTCLIENT, WM_SETFOCUS, WM_TIMER, WNDCLASSW, WS_BORDER, WS_EX_TOPMOST,
+                    WS_POPUP, WS_VISIBLE,
                 },
             },
             core::w,
@@ -8030,6 +8231,11 @@ mod tray {
         /// pointer rests, as a row that reveals a delete icon on hover does, when this is
         /// set.
         static ICON_ON_HOVER: AtomicBool = AtomicBool::new(false);
+        /// The window paints a caret just right of 300,100 that blinks at the system's
+        /// caret blink rate once it has the keyboard focus, as a text field beside a point
+        /// does, when this is set.
+        static CARET: AtomicBool = AtomicBool::new(false);
+        static CARET_SHOWN: AtomicBool = AtomicBool::new(false);
         /// A button painted with the word SEND, which UI Automation cannot see.
         const SEND: RECT = RECT {
             left: 420,
@@ -8112,6 +8318,17 @@ mod tray {
                         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                     );
                 }
+                if CARET.load(Ordering::SeqCst) && CARET_SHOWN.load(Ordering::SeqCst) {
+                    let black = CreateSolidBrush(COLORREF(0));
+                    let caret = RECT {
+                        left: 310,
+                        top: 90,
+                        right: 312,
+                        bottom: 110,
+                    };
+                    FillRect(dc, &caret, black);
+                    let _ = DeleteObject(black.into());
+                }
                 if TINTED.load(Ordering::SeqCst) && ICON_ON_HOVER.load(Ordering::SeqCst) {
                     let grey = CreateSolidBrush(COLORREF(0x0040_4040));
                     for (left, top, right, bottom, brush) in [
@@ -8183,6 +8400,15 @@ mod tray {
                     GRAB.store(false, Ordering::SeqCst);
                     LRESULT(0)
                 }
+                WM_SETFOCUS if CARET.load(Ordering::SeqCst) => {
+                    unsafe { SetTimer(Some(window), 1, GetCaretBlinkTime(), None) };
+                    LRESULT(0)
+                }
+                WM_TIMER => {
+                    CARET_SHOWN.fetch_xor(true, Ordering::SeqCst);
+                    let _ = unsafe { InvalidateRect(Some(window), None, false) };
+                    LRESULT(0)
+                }
                 WM_CLOSE => {
                     let _ = unsafe { DestroyWindow(window) };
                     LRESULT(0)
@@ -8202,6 +8428,7 @@ mod tray {
             TOP.store(60, Ordering::SeqCst);
             GRAB.store(false, Ordering::SeqCst);
             TINTED.store(false, Ordering::SeqCst);
+            CARET_SHOWN.store(false, Ordering::SeqCst);
             let (sender, receiver) = mpsc::channel();
             std::thread::spawn(move || unsafe {
                 let instance = GetModuleHandleW(None).unwrap();
@@ -8488,6 +8715,45 @@ mod tray {
             assert_eq!(
                 clicked,
                 Err("what is at the point changed when the pointer reached it".into())
+            );
+        }
+
+        #[test]
+        #[ignore = "requires an interactive Windows desktop"]
+        fn a_blinking_caret_beside_the_point_does_not_hold_a_click() {
+            CARET.store(true, Ordering::SeqCst);
+            let window = open();
+            unsafe {
+                let _ = SetCursorPos(0, 0);
+            }
+            let first = capture(window);
+            let blinked = (0..14).any(|_| {
+                std::thread::sleep(Duration::from_millis(100));
+                rgb(&capture(window), 311, 100) != rgb(&first, 311, 100)
+            });
+            let mut clicked = Vec::new();
+            for _ in 0..3 {
+                let frame = capture(window);
+                let size = (frame.width, frame.height);
+                let mut desk = LiveDesk {
+                    scope: Some(WindowScope::attach(window, "Howl canvas fixture".into()).unwrap()),
+                    nowhere: NoWindow,
+                    desktop: NativeDesktop::new(),
+                };
+                let at = Point { x: 300, y: 100 };
+                let spot = desk.spot(at, size).expect("the point is on the fixture");
+                clicked.push(desk.point(at, Pointer::Click, size, &[spot], &frame, &|| false));
+                std::thread::sleep(Duration::from_millis(270));
+            }
+            CARET.store(false, Ordering::SeqCst);
+            unsafe {
+                let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            println!("caret blinked: {blinked}; clicks: {clicked:?}");
+            assert!(blinked, "the caret blinks beside the point");
+            assert!(
+                clicked.iter().all(Result::is_ok),
+                "a blinking caret holds no click: {clicked:?}"
             );
         }
 
