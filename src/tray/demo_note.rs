@@ -1,5 +1,7 @@
-//! The Try it demo's scratch note: a small window of Howl's own with one text box. The
-//! demo acts only on this note, and closing it leaves nothing behind: no file is written.
+//! The Try it demo's scratch note: a small window of Howl's own with one single-line text
+//! box, whose value UI Automation sets in the background, so the demo never takes focus.
+//! The demo acts only on this note, and closing it leaves nothing behind: no file is
+//! written.
 
 use crate::{live::TargetWindow, wizard};
 use std::sync::OnceLock;
@@ -18,10 +20,9 @@ pub const TITLE: &str = "Howl demo note";
 const FRAME: WINDOW_STYLE = WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0);
 /// The note's client size and the gap to the wizard, at 96 DPI.
 const WIDTH: i32 = 360;
-const HEIGHT: i32 = 200;
+const HEIGHT: i32 = 76;
 const GAP: i32 = 8;
-const ES_MULTILINE: u32 = 0x0004;
-const ES_AUTOVSCROLL: u32 = 0x0040;
+const ES_AUTOHSCROLL: u32 = 0x0080;
 
 unsafe extern "system" fn note_proc(
     window: HWND,
@@ -141,9 +142,9 @@ impl DemoNote {
                 child(
                     w!("EDIT"),
                     w!(""),
-                    WS_VSCROLL.0 | ES_MULTILINE | ES_AUTOVSCROLL,
+                    WS_TABSTOP.0 | ES_AUTOHSCROLL,
                     WS_EX_CLIENTEDGE,
-                    [12, 36, WIDTH - 24, HEIGHT - 48],
+                    [12, 38, WIDTH - 24, 24],
                 )
             });
             let edit = match made {
