@@ -1477,10 +1477,6 @@ impl State<'_, '_> {
                 ));
             }
         }
-        let (impact, approved) = match approved {
-            Some(Impact::Unrequested) => (ProductImpact::Unknown, Some(Impact::Unknown)),
-            approved => (product_impact(safety::classify(action, table)), approved),
-        };
         let before = self.typed.clone();
         let resolved = match (&action.op, loop_operation(&action.op)) {
             (Op::Drag { onto, .. }, _) => {
@@ -1502,7 +1498,7 @@ impl State<'_, '_> {
                 self.typed.note(Some(&operation));
                 Resolved::Proposal(Proposal {
                     action: UiAction { target, operation },
-                    impact,
+                    impact: product_impact(safety::classify(action, table)),
                 })
             }
         };
@@ -1554,7 +1550,15 @@ impl State<'_, '_> {
                 &report,
                 &log_control,
             );
-            operator.people.presenter.reported(desk.scope(), &report);
+            // A write asked about as text the user did not give is saved at least as
+            // unknown, so its replay asks again; the live step keeps its own class.
+            let mut saved = report.clone();
+            if approved == Some(Impact::Unrequested) {
+                saved.impact = saved
+                    .impact
+                    .map(|impact| stricter(impact, product_impact(Impact::Unrequested)));
+            }
+            operator.people.presenter.reported(desk.scope(), &saved);
         }
         if let Some(halt) = operator.halt {
             self.halt = Some(halt);
@@ -3073,6 +3077,9 @@ mod tests {
         cold: Vec<TreeQuality>,
         /// Text a control already holds, by identity; every other control is empty.
         texts: Vec<(i32, String)>,
+        /// What every control holds now, read at each look, and unreadable when `None`;
+        /// unset, `texts` decides.
+        live_value: Option<Rc<RefCell<Option<String>>>>,
         /// Whether the focused control is a password field; unreadable when unset.
         focus: Option<Rc<Cell<bool>>>,
         /// Typing delivers its text, then fails, as a partly accepted SendInput does.
@@ -3104,6 +3111,7 @@ mod tests {
                 menu: None,
                 cold: Vec::new(),
                 texts: Vec::new(),
+                live_value: None,
                 focus: None,
                 typing_fails_after_delivery: false,
                 refuses: None,
@@ -3163,6 +3171,9 @@ mod tests {
 
         fn value(&mut self, element: ElementRef) -> Option<String> {
             let (id, ..) = self.at(element)?;
+            if let Some(value) = &self.live_value {
+                return value.borrow().clone();
+            }
             Some(
                 self.texts
                     .iter()
@@ -7305,8 +7316,91 @@ mod tests {
         (saved, task)
     }
 
+    /// Runs a task whose model types "Ada", which the user did not give, into an empty
+    /// Name field, approving the first question and declining any later one. The field
+    /// fills in while the write is shown when `filled_in_preview`, and otherwise turns
+    /// unreadable as the first question is answered. Returns each question's reason.
+    fn unrequested_write_with_the_field_changing(filled_in_preview: bool) -> (Rig, Vec<&'static str>) {
+        struct ChangingInPreview(Rc<RefCell<Option<String>>>, bool);
+        impl Presenter for ChangingInPreview {
+            fn stopped(&self) -> bool {
+                false
+            }
+            fn paused(&self) -> bool {
+                false
+            }
+            fn about_to_act(&mut self, _: &Preview) -> Proceed {
+                if self.1 {
+                    *self.0.borrow_mut() = Some("Keep this".into());
+                }
+                Proceed::Act
+            }
+        }
+        let mut rig = Rig::new();
+        let value = Rc::new(RefCell::new(Some(String::new())));
+        rig.desk.windows[0].live_value = Some(value.clone());
+        let mut questions = Vec::new();
+        run(
+            &mut task("fill the form"),
+            &mut model(&[
+                &[
+                    r#"{"step":1,"goal":"The name is filled in"}"#,
+                    r#"{"act":1,"step":1,"do":"type","control":1,"text":"Ada"}"#,
+                ],
+                &[r#"{"done":"Done."}"#],
+            ]),
+            &mut rig.desk,
+            People {
+                presenter: &mut ChangingInPreview(value.clone(), filled_in_preview),
+                ask: &mut |question: &Question| {
+                    questions.push(question.reason);
+                    if questions.len() > 1 {
+                        return Some(Answer::Declined);
+                    }
+                    if !filled_in_preview {
+                        *value.borrow_mut() = None;
+                    }
+                    Some(Answer::Approved)
+                },
+                log: &|_| {},
+                stopped: &|| false,
+                model_on: &|| true,
+            },
+            &SystemClock::default(),
+            Duration::from_millis(50),
+        );
+        (rig, questions)
+    }
+
     #[test]
-    fn a_saved_write_of_text_you_did_not_give_asks_again_on_replay() {
+    fn an_approved_unrequested_write_still_asks_before_typing_over_a_field_filled_in_preview() {
+        let (rig, questions) = unrequested_write_with_the_field_changing(true);
+        assert_eq!(
+            questions,
+            [Impact::Unrequested.reason(), Impact::Delete.reason()]
+        );
+        assert!(rig.actions().is_empty(), "{:?}", rig.actions());
+    }
+
+    #[test]
+    fn an_approved_unrequested_write_still_asks_when_its_field_turns_unreadable() {
+        let (rig, questions) = unrequested_write_with_the_field_changing(false);
+        assert_eq!(
+            questions,
+            [Impact::Unrequested.reason(), Impact::Unknown.reason()]
+        );
+        assert!(rig.actions().is_empty(), "{:?}", rig.actions());
+    }
+
+    /// Saves a task whose model typed `text`, which the user did not give, into Name,
+    /// with every live question approved; then reloads it and replays it into an empty
+    /// Name field that holds text once the step is outlined when `filled_in_outline`.
+    /// The replay approves every question but one about deleting. Returns the class of
+    /// each replay question and what the replay did.
+    fn replay_a_saved_unrequested_write(
+        text: &str,
+        filled_in_outline: bool,
+    ) -> (Vec<ProductImpact>, Vec<String>) {
         use howlpc::actions::desktop::{DesktopAction, DesktopReport};
         use howlpc::skills::{
             FileSkills, TaskStore,
@@ -7314,7 +7408,8 @@ mod tests {
             session::{ReplayDesktop, ReplayUi, replay},
         };
 
-        struct ReplayDesk(Log);
+        type Value = Rc<RefCell<Option<String>>>;
+        struct ReplayDesk(Log, Value);
         impl ReplayDesktop for ReplayDesk {
             fn windows(&mut self) -> Vec<WindowInfo> {
                 vec![WindowInfo {
@@ -7327,20 +7422,25 @@ mod tests {
                 panic!("the shop's window is already open")
             }
             fn attach(&mut self, _: &WindowInfo) -> Option<Box<dyn Scope>> {
-                Some(Box::new(Window::new(
-                    "Contact us - Example Shop",
-                    FORM,
-                    &self.0,
-                )))
+                let mut window = Window::new("Contact us - Example Shop", FORM, &self.0);
+                window.live_value = Some(self.1.clone());
+                Some(Box::new(window))
             }
         }
-        struct Declining(usize);
-        impl ReplayUi for Declining {
+        struct Answering {
+            asked: Vec<ProductImpact>,
+            value: Value,
+            fill: bool,
+        }
+        impl ReplayUi for Answering {
             fn stopped(&self) -> bool {
                 false
             }
             fn progress(&mut self, _: &str) {}
             fn outline(&mut self, _: &Planned<'_>) -> Proceed {
+                if self.fill {
+                    *self.value.borrow_mut() = Some("Keep this".into());
+                }
                 Proceed::Act
             }
             fn announce_action(&mut self, _: &str) -> Proceed {
@@ -7349,53 +7449,72 @@ mod tests {
             fn show_step(&mut self, _: &str, _: Option<howlpc::uia::contract::Bounds>) -> bool {
                 true
             }
-            fn ask(&mut self, _: &Confirmation) -> bool {
-                self.0 += 1;
-                false
+            fn ask(&mut self, request: &Confirmation) -> bool {
+                self.asked.push(request.impact);
+                request.impact != ProductImpact::Delete
             }
         }
 
-        for text in ["Ada", "sk-live-7f3a9c2e"] {
-            let mut rig = Rig::new();
-            let reply = format!(r#"{{"act":1,"step":1,"do":"type","control":1,"text":"{text}"}}"#);
-            let (saved, task) = plan_and_save(
-                &mut rig,
-                &[
-                    &[r#"{"step":1,"goal":"The name is filled in"}"#, &reply],
-                    &[r#"{"done":"Filled in."}"#],
-                ],
-            );
-            assert!(saved.done, "{}", saved.message);
-            assert_eq!(rig.actions(), [format!("type {text:?} into Name")]);
-            let dir = std::env::temp_dir().join(format!(
-                "howl-planner-unrequested-{}-{text}",
-                std::process::id()
-            ));
-            std::fs::create_dir_all(&dir).unwrap();
-            let path = dir.join("skills.txt");
-            FileSkills::open(&path)
-                .unwrap()
-                .save_task(task.expect("saved"))
-                .unwrap();
-            let reloaded = FileSkills::open(&path)
-                .unwrap()
-                .task("my saved task")
-                .unwrap()
-                .clone();
-            std::fs::remove_dir_all(&dir).unwrap();
+        let mut rig = Rig::new();
+        let reply = format!(r#"{{"act":1,"step":1,"do":"type","control":1,"text":"{text}"}}"#);
+        let (saved, task) = plan_and_save(
+            &mut rig,
+            &[
+                &[r#"{"step":1,"goal":"The name is filled in"}"#, &reply],
+                &[r#"{"done":"Filled in."}"#],
+            ],
+        );
+        assert!(saved.done, "{}", saved.message);
+        assert_eq!(rig.actions(), [format!("type {text:?} into Name")]);
+        let dir = std::env::temp_dir().join(format!(
+            "howl-planner-unrequested-{}-{text}-{filled_in_outline}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("skills.txt");
+        FileSkills::open(&path)
+            .unwrap()
+            .save_task(task.expect("saved"))
+            .unwrap();
+        let reloaded = FileSkills::open(&path)
+            .unwrap()
+            .task("my saved task")
+            .unwrap()
+            .clone();
+        std::fs::remove_dir_all(&dir).unwrap();
 
-            let replay_log = Log::default();
-            let mut ui = Declining(0);
-            replay(
-                &reloaded,
-                &mut ReplayDesk(replay_log.clone()),
-                &mut ui,
-                &FixedPolicy,
-                Duration::from_millis(50),
-            );
-            assert_eq!(ui.0, 1, "the replay asks before typing {text:?}");
-            assert!(replay_log.borrow().is_empty(), "{:?}", replay_log.borrow());
+        let replayed = Log::default();
+        let value = Rc::new(RefCell::new(Some(String::new())));
+        let mut ui = Answering {
+            asked: Vec::new(),
+            value: value.clone(),
+            fill: filled_in_outline,
+        };
+        replay(
+            &reloaded,
+            &mut ReplayDesk(replayed.clone(), value),
+            &mut ui,
+            &FixedPolicy,
+            Duration::from_millis(50),
+        );
+        let did = replayed.borrow().clone();
+        (ui.asked, did)
+    }
+
+    #[test]
+    fn a_saved_write_of_text_you_did_not_give_asks_again_on_replay() {
+        for text in ["Ada", "sk-live-7f3a9c2e"] {
+            let (asked, did) = replay_a_saved_unrequested_write(text, false);
+            assert_eq!(asked, [ProductImpact::Unknown], "{text}");
+            assert_eq!(did, [format!("type {text:?} into Name")]);
         }
+    }
+
+    #[test]
+    fn a_replayed_unrequested_write_still_asks_before_typing_over_a_field_filled_in_preview() {
+        let (asked, did) = replay_a_saved_unrequested_write("Ada", true);
+        assert_eq!(asked.last(), Some(&ProductImpact::Delete), "{asked:?}");
+        assert!(did.is_empty(), "{did:?}");
     }
 
     #[test]
