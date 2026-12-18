@@ -4302,6 +4302,31 @@ mod tests {
     }
 
     #[test]
+    fn a_point_label_keeps_its_words_when_the_notes_share_only_common_ones() {
+        let mut planned = task("click the logo");
+        let mut context = Context::default();
+        context
+            .notes
+            .set_about("I live in Pune and sign emails as Fay");
+        planned.set_context(context);
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"Select the logo"}"#,
+            r#"{"act":1,"step":1,"do":"click","at":[100,100],"what":"logo in the top corner"}"#,
+        ]])
+        .seeing();
+        let mut rig = canvas_rig();
+        rig.run(&mut planned, &mut model, true, usize::MAX);
+        assert!(
+            model.prompts[0]
+                .user
+                .contains("I live in Pune and sign emails as Fay")
+        );
+        let lines = rig.log_lines().join("\n");
+        assert!(lines.contains("click at 100,100"), "{lines}");
+        assert!(lines.contains("logo in the top corner"), "{lines}");
+    }
+
+    #[test]
     fn a_dotted_capital_i_note_word_never_reaches_the_activity_log() {
         let mut planned = task("stamp the page");
         let mut context = Context::default();
@@ -5997,6 +6022,27 @@ mod tests {
     }
 
     #[test]
+    fn history_hides_a_typing_instruction_it_cannot_pick_apart_even_beside_a_link_query() {
+        let mut planned = task(
+            "Write two three four five in Name then review https://example.test/plan?view=fixture",
+        );
+        let mut rig = Rig::new();
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"The number is entered"}"#,
+            r#"{"act":1,"step":1,"do":"type","control":1,"text":"2345"}"#,
+            r#"{"done":"Entered."}"#,
+        ]]);
+        let ended = rig.run(&mut planned, &mut model, true, usize::MAX);
+        assert_eq!(rig.actions(), ["type \"2345\" into Name"]);
+        let next = next_prompt(&planned, &ended);
+        assert!(next.contains("Recent task:"), "{next}");
+        assert!(
+            !next.contains("two three four five") && !next.contains("view=fixture"),
+            "{next}"
+        );
+    }
+
+    #[test]
     fn history_never_keeps_an_untyped_password_after_sign_me_in() {
         let mut rig = Rig::new();
         rig.desk.windows[0] = Window::new(
@@ -6196,6 +6242,44 @@ mod tests {
             assert!(lines.contains("declined by you"), "{lines}");
             assert!(!lines.contains(path.trim_matches('"')), "{path}: {lines}");
             assert!(lines.contains(activity_log::NOTE_TEXT), "{path}: {lines}");
+        }
+    }
+
+    #[test]
+    fn a_folder_the_user_named_stays_in_the_audit_entry_beside_a_notes_folder() {
+        for (path, instruction, note) in [
+            (
+                r"C:\ProjectsArchive",
+                r"Review the contents of C:\ProjectsArchive and list the reports",
+                r"My project folder is C:\Projects",
+            ),
+            (
+                r"C:\R&D\Plans",
+                r"Open C:\R&D\Plans, then review it",
+                r"C:\R&D",
+            ),
+        ] {
+            let mut planned = task(instruction);
+            let mut context = Context::default();
+            context.notes.set_about(note);
+            planned.set_context(context);
+            let act = format!(
+                r#"{{"act":1,"step":1,"do":"open","app":{},"confirm":"Open this folder?"}}"#,
+                serde_json::to_string(path).unwrap()
+            );
+            let mut model = model(&[&[r#"{"step":1,"goal":"Open the folder"}"#, &act]]);
+            let mut rig = Rig::new();
+            rig.run(&mut planned, &mut model, false, usize::MAX);
+            assert!(model.prompts[0].user.contains(note));
+            assert!(rig.actions().is_empty());
+            assert_eq!(rig.questions.len(), 1);
+            let lines = rig.log_lines().join("\n");
+            assert!(lines.contains("declined by you"), "{lines}");
+            assert!(
+                lines.contains(&format!("instruction: Open \"{path}\""))
+                    && lines.contains(&format!("action: open {path}")),
+                "{lines}"
+            );
         }
     }
 
