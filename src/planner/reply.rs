@@ -13,6 +13,8 @@ pub(crate) const MAX_NAME: usize = 100;
 /// reads it, which takes longer text still.
 pub(crate) const MAX_APP: usize = 900;
 const MAX_ID: u64 = 9999;
+/// Longest wait the planner may ask for, in milliseconds.
+pub(crate) const MAX_WAIT_MS: u64 = 10_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Record {
@@ -257,13 +259,14 @@ fn parse_fields(fields: &Map<String, Value>) -> Result<Record, String> {
     Err("it must start with \"step\", \"act\", \"cancel\", \"ask\" or \"done\"".into())
 }
 
-const ACT_KEYS: [&str; 17] = [
+const ACT_KEYS: [&str; 18] = [
     "act", "step", "do", "control", "name", "onto", "at", "to", "box", "text", "option", "keys",
-    "lines", "app", "window", "what", "confirm",
+    "lines", "ms", "app", "window", "what", "confirm",
 ];
 /// Largest coordinate or size a point or box may name, in screenshot pixels.
 const MAX_PIXEL: u64 = 9999;
-const VERBS: &str = "click, type, toggle, select, press, scroll, open, switch, drag";
+const VERBS: &str =
+    "click, double, focus, type, toggle, select, press, scroll, open, switch, drag, wait";
 
 struct Line<'a> {
     fields: &'a Map<String, Value>,
@@ -311,13 +314,14 @@ impl Line<'_> {
         let id: ActId = self.id("act")?;
         let step: StepId = self.id("step")?;
         let verb = self.get("do")?.as_str().unwrap_or_default();
-        let pointed = self.fields.contains_key("at") || matches!(verb, "double" | "hover");
+        let pointed = self.fields.contains_key("at");
         let (needs, optional): (&[&str], &[&str]) = match verb {
-            "click" | "double" | "hover" if pointed => (&["at", "what"], &[]),
+            "click" | "double" if pointed => (&["at", "what"], &[]),
+            "hover" => (&["at", "what"], &[]),
             "drag" if pointed => (&["at", "to", "what"], &[]),
             "scroll" if pointed => (&["at", "lines", "what"], &[]),
             "inspect" => (&[], &["box"]),
-            "click" | "toggle" => (&[], &["control", "name"]),
+            "click" | "double" | "focus" | "toggle" => (&[], &["control", "name"]),
             "type" => (&["text"], &["control", "name"]),
             "select" => (&["control", "option"], &[]),
             "press" => (&["keys"], &["control"]),
@@ -325,6 +329,7 @@ impl Line<'_> {
             "open" => (&["app"], &[]),
             "switch" => (&["window"], &[]),
             "drag" => (&["control", "onto"], &[]),
+            "wait" => (&["ms"], &[]),
             _ => return Err(format!("\"do\" must be one of {VERBS}")),
         };
         let fields = &ACT_KEYS[3..ACT_KEYS.len() - 1];
@@ -388,6 +393,13 @@ impl Line<'_> {
             "click" => Op::Click {
                 control: control(self)?,
             },
+            "double" => Op::Double {
+                control: control(self)?,
+            },
+            "focus" => Op::Focus {
+                control: control(self)?,
+            },
+            "wait" => Op::Wait { ms: self.millis()? },
             "toggle" => Op::Toggle {
                 control: control(self)?,
             },
@@ -460,6 +472,16 @@ impl Line<'_> {
     fn point(&self, field: &str) -> Result<Point, String> {
         let xy = self.pixels(field, 2)?;
         Ok(Point { x: xy[0], y: xy[1] })
+    }
+
+    /// Whole milliseconds from 1 to [`MAX_WAIT_MS`].
+    fn millis(&self) -> Result<u32, String> {
+        match self.get("ms")?.as_u64() {
+            Some(ms) if (1..=MAX_WAIT_MS).contains(&ms) => Ok(ms as u32),
+            _ => Err(format!(
+                "\"ms\" must be a whole number from 1 to {MAX_WAIT_MS}"
+            )),
+        }
     }
 
     fn area(&self) -> Result<Area, String> {
@@ -624,6 +646,76 @@ mod tests {
             (
                 r#"{"act":4,"step":3,"do":"drag","control":12,"onto":0}"#,
                 "\"onto\" must be a whole number from 1 to 9999",
+            ),
+        ] {
+            assert_eq!(problem(line), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_double_click_focus_and_wait_each_take_their_own_fields() {
+        assert_eq!(
+            parse_line(r#"{"act":6,"step":2,"do":"double","control":12}"#),
+            Ok(Record::Act(Action {
+                id: 6,
+                step: 2,
+                op: Op::Double { control: 12 },
+                confirm: None,
+                name: None,
+            }))
+        );
+        assert_eq!(
+            parse_line(r#"{"act":7,"step":2,"do":"focus","name":"Search"}"#),
+            Ok(Record::Act(Action {
+                id: 7,
+                step: 2,
+                op: Op::Focus { control: UNAIMED },
+                confirm: None,
+                name: Some("Search".into()),
+            }))
+        );
+        for ms in [1, 1500, MAX_WAIT_MS as u32] {
+            assert_eq!(
+                parse_line(&format!(r#"{{"act":8,"step":2,"do":"wait","ms":{ms}}}"#)),
+                Ok(Record::Act(Action {
+                    id: 8,
+                    step: 2,
+                    op: Op::Wait { ms },
+                    confirm: None,
+                    name: None,
+                })),
+                "{ms}"
+            );
+        }
+        for (line, expected) in [
+            (r#"{"act":9,"step":2,"do":"wait"}"#, r#""wait" needs "ms""#),
+            (
+                r#"{"act":9,"step":2,"do":"wait","ms":0}"#,
+                r#""ms" must be a whole number from 1 to 10000"#,
+            ),
+            (
+                r#"{"act":9,"step":2,"do":"wait","ms":10001}"#,
+                r#""ms" must be a whole number from 1 to 10000"#,
+            ),
+            (
+                r#"{"act":9,"step":2,"do":"wait","ms":1.5}"#,
+                r#""ms" must be a whole number from 1 to 10000"#,
+            ),
+            (
+                r#"{"act":9,"step":2,"do":"focus"}"#,
+                r#""focus" needs "control" or "name""#,
+            ),
+            (
+                r#"{"act":9,"step":2,"do":"double","control":3,"text":"x"}"#,
+                r#""double" does not take "text""#,
+            ),
+            (
+                r#"{"act":9,"step":2,"do":"wait","ms":100,"control":3}"#,
+                r#""wait" does not take "control""#,
+            ),
+            (
+                r#"{"act":9,"step":2,"do":"wait","ms":100,"what":"x"}"#,
+                r#""wait" does not take "what""#,
             ),
         ] {
             assert_eq!(problem(line), expected, "{line}");
@@ -806,7 +898,7 @@ mod tests {
             (r#"{"step":1,"goal":"  "}"#, r#""goal" must not be empty"#),
             (
                 r#"{"act":1,"step":1,"do":"tap","control":3}"#,
-                r#""do" must be one of click, type, toggle, select, press, scroll, open, switch, drag"#,
+                r#""do" must be one of click, double, focus, type, toggle, select, press, scroll, open, switch, drag, wait"#,
             ),
             (
                 r#"{"act":1,"step":1,"do":"type","control":3}"#,

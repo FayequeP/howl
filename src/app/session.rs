@@ -1542,6 +1542,8 @@ fn describe_operation(operation: &Operation, target_name: &str) -> String {
             format!("move '{}' to '{target_name}'", sanitize_for_terminal(item))
         }
         Operation::Invoke => format!("invoke '{target_name}'"),
+        Operation::DoubleClick => format!("double-click '{target_name}'"),
+        Operation::Focus => format!("focus '{target_name}'"),
         Operation::SetValue(value) if value.is_empty() => format!("clear '{target_name}'"),
         Operation::SetValue(_) => format!("set value in '{target_name}'"),
         Operation::Append(_) | Operation::AppendSpoken(_) => format!("append to '{target_name}'"),
@@ -1584,6 +1586,8 @@ fn describe_past_tense(operation: &Operation, target_name: &str) -> String {
         }
         Operation::Explorer(ExplorerCommand::Move { .. }) => format!("moved item to {target_name}"),
         Operation::Invoke => format!("invoked {target_name}"),
+        Operation::DoubleClick => format!("double-clicked {target_name}"),
+        Operation::Focus => format!("focused {target_name}"),
         Operation::SetValue(value) if value.is_empty() => format!("cleared {target_name}"),
         Operation::SetValue(_) => format!("updated {target_name}"),
         Operation::Append(_) | Operation::AppendSpoken(_) => format!("appended to {target_name}"),

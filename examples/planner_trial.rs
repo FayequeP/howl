@@ -167,6 +167,15 @@ mod trial {
                     let name = self.name(*control).ok_or("not on screen")?;
                     Ok(self.click(name))
                 }
+                Op::Double { control } => {
+                    let name = self.name(*control).ok_or("not on screen")?;
+                    Ok(self.click(name))
+                }
+                Op::Focus { control } => {
+                    self.name(*control).ok_or("not on screen")?;
+                    Ok(None)
+                }
+                Op::Wait { .. } => Ok(Some("waited".into())),
                 Op::Press {
                     control: Some(_), ..
                 } => Err("Howl cannot aim a key press at one control yet; click or type into it, or press keys without a control".into()),

@@ -561,6 +561,26 @@ fn script(operation: &Operation) -> (ChangeKind, &'static str, Vec<Json>) {
         "#,
             vec![],
         ),
+        Operation::DoubleClick => (
+            ChangeKind::Invoked,
+            r#"
+            if (typeof this.click !== 'function' || this.matches(':disabled')) return false;
+            this.click();
+            this.click();
+            this.dispatchEvent(new this.ownerDocument.defaultView.MouseEvent('dblclick', { bubbles: true }));
+            return true;
+        "#,
+            vec![],
+        ),
+        Operation::Focus => (
+            ChangeKind::FocusChanged,
+            r#"
+            if (typeof this.focus !== 'function') return false;
+            this.focus();
+            return this.ownerDocument.activeElement === this;
+        "#,
+            vec![],
+        ),
         Operation::SetValue(value) | Operation::Append(value) | Operation::AppendSpoken(value) => (
             ChangeKind::ValueChanged,
             r#"

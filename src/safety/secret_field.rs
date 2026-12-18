@@ -131,7 +131,7 @@ pub fn check_click_into_focus(
 ) -> Result<(), PasswordRefused> {
     let clicks = matches!(
         operation,
-        Operation::Invoke | Operation::Toggle | Operation::Select
+        Operation::Invoke | Operation::DoubleClick | Operation::Toggle | Operation::Select
     );
     if clicks && puts_text(name) && focused_is_password() != Some(false) {
         return Err(PasswordRefused);

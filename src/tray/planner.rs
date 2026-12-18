@@ -584,6 +584,8 @@ fn planner_impact(impact: ProductImpact) -> Impact {
 fn loop_operation(op: &Op) -> Option<Operation> {
     match op {
         Op::Click { .. } => Some(Operation::Invoke),
+        Op::Double { .. } => Some(Operation::DoubleClick),
+        Op::Focus { .. } => Some(Operation::Focus),
         Op::Type { text, .. } => Some(Operation::SetValue(text.clone())),
         Op::Toggle { .. } => Some(Operation::Toggle),
         Op::Scroll { lines, .. } => Some(Operation::Scroll { lines: *lines }),
@@ -591,6 +593,7 @@ fn loop_operation(op: &Op) -> Option<Operation> {
         Op::Open { .. }
         | Op::Switch { .. }
         | Op::Press { .. }
+        | Op::Wait { .. }
         | Op::Drag { .. }
         | Op::Point { .. }
         | Op::Inspect { .. } => None,
@@ -844,6 +847,7 @@ impl State<'_, '_> {
                 activity_log::CHARACTER_KEY.to_owned()
             }
             (Op::Press { keys, .. }, None) => format!("press {keys}"),
+            (Op::Wait { ms }, None) => format!("wait {ms} ms"),
             (Op::Open { app }, None) => format!("open {}", typed.hide(app)),
             (Op::Point { at, .. }, None) => format!("{} at {},{}", op.verb(), at.x, at.y),
             (_, None) => op.verb().to_owned(),
@@ -1334,7 +1338,7 @@ impl State<'_, '_> {
         let window = self.desk.scope_window();
         self.people.presenter.acting_in(window);
         match &action.op {
-            Op::Open { .. } | Op::Switch { .. } | Op::Press { .. } => {
+            Op::Open { .. } | Op::Switch { .. } | Op::Press { .. } | Op::Wait { .. } => {
                 let (execution, ran) = self.run_on_desk(&action.op, &mut approved);
                 let launched = self.launched.take();
                 let step = match &action.op {
@@ -1425,6 +1429,28 @@ impl State<'_, '_> {
             )
         };
         match op {
+            Op::Wait { ms } => {
+                let shown = self.show(format!("Waiting {ms} ms"));
+                if let Some(held_back) = held_back(shown) {
+                    return held_back;
+                }
+                let wait = Duration::from_millis(u64::from(*ms));
+                let start = Instant::now();
+                while start.elapsed() < wait {
+                    if self.stopped() {
+                        return (
+                            Execution::Failed(STOPPED_BY_USER.into()),
+                            Some(StepOutcome::Stopped),
+                        );
+                    }
+                    std::thread::sleep((wait - start.elapsed()).min(Duration::from_millis(25)));
+                }
+                self.seen = Some(format!("waited {ms} ms"));
+                (
+                    Execution::Performed,
+                    Some(StepOutcome::Completed(Verification::Verified)),
+                )
+            }
             Op::Open { app } => {
                 let opening = self.desk.opening(app);
                 self.note_opening(app, opening.as_ref().ok());
@@ -3417,6 +3443,8 @@ mod tests {
                 .clone();
             let (verb, kind) = match &action.operation {
                 Operation::Invoke => ("click".to_owned(), ChangeKind::Invoked),
+                Operation::DoubleClick => ("double-click".to_owned(), ChangeKind::Invoked),
+                Operation::Focus => ("focus".to_owned(), ChangeKind::FocusChanged),
                 Operation::SetValue(text) => {
                     (format!("type {text:?} into"), ChangeKind::ValueChanged)
                 }
@@ -10726,6 +10754,108 @@ mod tests {
                 "control: -",
                 "action: press ctrl+s",
                 "result: sent, no change confirmed",
+                "approval: not needed",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_planner_focus_and_double_click_run_through_the_loop() {
+        let mut rig = Rig::new();
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"The Email field has the focus"}"#,
+                r#"{"act":1,"step":1,"do":"focus","control":2}"#,
+            ],
+            &[
+                r#"{"step":2,"goal":"The Name item is open"}"#,
+                r#"{"act":2,"step":2,"do":"double","control":1}"#,
+            ],
+            &[r#"{"done":"Focused and opened."}"#],
+        ]);
+        let ended = rig.run(
+            &mut task("focus Email then open Name"),
+            &mut model,
+            false,
+            usize::MAX,
+        );
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified),
+            "{}",
+            ended.result.message
+        );
+        assert_eq!(
+            rig.actions(),
+            ["focus Email", "double-click Name"],
+            "each acts on the control it named, through the loop"
+        );
+        let lines = rig.log_lines();
+        assert_eq!(lines.len(), 2, "{lines:#?}");
+        assert_eq!(fields(&lines[0])[1], "control: edit box");
+        assert_eq!(fields(&lines[0])[2], "action: focus");
+        assert_eq!(fields(&lines[1])[1], "control: edit box");
+        assert_eq!(fields(&lines[1])[2], "action: double-click");
+    }
+
+    #[test]
+    fn focus_and_double_click_never_log_a_field_name_that_holds_private_text() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Contact us - Example Shop",
+            &[(Role::Edit, "SECRET-7731")],
+            &rig.log,
+        );
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"The field has the focus"}"#,
+                r#"{"act":1,"step":1,"do":"focus","control":1}"#,
+            ],
+            &[
+                r#"{"step":2,"goal":"The field is open"}"#,
+                r#"{"act":2,"step":2,"do":"double","control":1}"#,
+            ],
+            &[r#"{"done":"Focused and opened."}"#],
+        ]);
+        rig.run(
+            &mut task("focus the field and open it"),
+            &mut model,
+            false,
+            usize::MAX,
+        );
+        let lines = rig.log_lines();
+        assert_eq!(lines.len(), 2, "{lines:#?}");
+        for line in &lines {
+            assert!(!line.contains("SECRET-7731"), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_planner_wait_is_logged_as_done_without_a_screen_change() {
+        let mut rig = Rig::new();
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"A moment has passed"}"#,
+                r#"{"act":1,"step":1,"do":"wait","ms":20}"#,
+            ],
+            &[r#"{"done":"Waited."}"#],
+        ]);
+        let ended = rig.run(&mut task("wait a moment"), &mut model, false, usize::MAX);
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified),
+            "{}",
+            ended.result.message
+        );
+        let lines = rig.log_lines();
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert_eq!(
+            fields(&lines[0]),
+            [
+                "instruction: Wait 20 ms",
+                "control: -",
+                "action: wait 20 ms",
+                "result: done",
                 "approval: not needed",
             ]
         );

@@ -2432,6 +2432,8 @@ fn confirmation_question(window_title: &str, prompt: &ConfirmationDetail) -> Opt
     }
     let action = match &prompt.operation {
         Operation::Invoke => format!("Activate “{target}”"),
+        Operation::DoubleClick => format!("Double-click “{target}”"),
+        Operation::Focus => format!("Focus “{target}”"),
         Operation::SetValue(text) if text.is_empty() => format!("Clear “{target}”"),
         Operation::SetValue(text) => format!("Type “{text}” into “{target}”"),
         Operation::Append(text) | Operation::AppendSpoken(text) => {

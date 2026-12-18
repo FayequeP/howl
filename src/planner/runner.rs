@@ -780,7 +780,7 @@ impl Task {
         let execution = hands.executor.execute(&action, &before);
         if !matches!(execution, Execution::Failed(_)) {
             self.queue.send(act);
-            if !matches!(action.op, Op::Type { .. }) {
+            if !matches!(action.op, Op::Type { .. } | Op::Wait { .. }) {
                 self.reply_moved = Some(act);
             }
             if matches!(action.op, Op::Point { .. }) {
@@ -874,6 +874,7 @@ fn named(op: &Op, name: &str, table: &Snapshot) -> Result<ControlId, String> {
     let works_on = |role: &str| match op {
         Op::Type { .. } => matches!(role, "edit" | "document"),
         Op::Toggle { .. } => role == "checkbox",
+        Op::Focus { .. } => true,
         _ => !matches!(role, "edit" | "document" | "checkbox"),
     };
     let found: Vec<ControlId> = table

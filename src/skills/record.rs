@@ -479,6 +479,8 @@ fn draft_label(draft: &Draft) -> String {
 fn operation_verb(operation: &Operation) -> &'static str {
     match operation {
         Operation::Invoke => "press",
+        Operation::DoubleClick => "double-click",
+        Operation::Focus => "focus",
         Operation::SetValue(_) => "type into",
         Operation::Append(_) | Operation::AppendSpoken(_) => "add to",
         Operation::Toggle => "toggle",

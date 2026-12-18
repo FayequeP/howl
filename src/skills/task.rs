@@ -363,6 +363,8 @@ pub struct Place {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TaskOperation {
     Invoke,
+    DoubleClick,
+    Focus,
     Set(Template),
     Append(Template),
     AppendSpoken(Template),
@@ -380,6 +382,8 @@ impl TaskOperation {
         let text = |value: &str| Template::from_values(value, parameters);
         match operation {
             Operation::Invoke => TaskOperation::Invoke,
+            Operation::DoubleClick => TaskOperation::DoubleClick,
+            Operation::Focus => TaskOperation::Focus,
             Operation::SetValue(value) => TaskOperation::Set(text(value)),
             Operation::Append(value) => TaskOperation::Append(text(value)),
             Operation::AppendSpoken(value) => TaskOperation::AppendSpoken(text(value)),
@@ -403,6 +407,8 @@ impl TaskOperation {
     pub fn fill(&self, values: &Values) -> Result<Operation, MissingParameters> {
         Ok(match self {
             TaskOperation::Invoke => Operation::Invoke,
+            TaskOperation::DoubleClick => Operation::DoubleClick,
+            TaskOperation::Focus => Operation::Focus,
             TaskOperation::Set(value) => Operation::SetValue(value.fill(values)?),
             TaskOperation::Append(value) => Operation::Append(value.fill(values)?),
             TaskOperation::AppendSpoken(value) => Operation::AppendSpoken(value.fill(values)?),
@@ -435,6 +441,8 @@ impl TaskOperation {
                 folder: other,
             } => vec![item, other],
             TaskOperation::Invoke
+            | TaskOperation::DoubleClick
+            | TaskOperation::Focus
             | TaskOperation::Toggle
             | TaskOperation::Select
             | TaskOperation::Scroll { .. } => Vec::new(),
@@ -515,6 +523,10 @@ impl TaskStep {
                 };
                 match operation {
                     TaskOperation::Invoke => Description::default().words("press ").then(target),
+                    TaskOperation::DoubleClick => {
+                        Description::default().words("double-click ").then(target)
+                    }
+                    TaskOperation::Focus => Description::default().words("focus ").then(target),
                     TaskOperation::Set(value) => quoted("type", value.to_string())
                         .words(" into ")
                         .then(target),

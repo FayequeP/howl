@@ -263,6 +263,25 @@ fn pattern<T: Interface>(
 fn background(element: &IUIAutomationElement, operation: &Operation) -> Result<bool, ActionError> {
     match operation {
         Operation::Explorer(_) => return Ok(false),
+        // Focus needs the keyboard focus, which only the foreground path may take.
+        Operation::Focus => return Ok(false),
+        // A list, tree or data item's default action is what a double click does;
+        // anywhere else the two clicks need the pointer.
+        Operation::DoubleClick => {
+            let control = unsafe { element.CurrentControlType() }.map_err(action_error)?;
+            if control != UIA_ListItemControlTypeId
+                && control != UIA_TreeItemControlTypeId
+                && control != UIA_DataItemControlTypeId
+            {
+                return Ok(false);
+            }
+            let Some(pattern) = pattern::<IUIAutomationInvokePattern>(element, UIA_InvokePatternId)
+                .map_err(action_error)?
+            else {
+                return Ok(false);
+            };
+            unsafe { pattern.Invoke() }.map_err(dispatch_failed)?;
+        }
         Operation::Invoke => {
             let Some(pattern) = pattern::<IUIAutomationInvokePattern>(element, UIA_InvokePatternId)
                 .map_err(action_error)?
@@ -361,6 +380,12 @@ impl NativeExecutor {
             .as_bool()
         {
             return Err(ActionError::Unavailable);
+        }
+        if matches!(operation, Operation::Focus) {
+            let mut lease = self.focus(element)?;
+            // The focus is the point of the action, so the window stays in front.
+            lease.restore = false;
+            return Ok(());
         }
         if let Operation::SetValue(text) | Operation::Append(text) | Operation::AppendSpoken(text) =
             operation
@@ -495,16 +520,17 @@ impl NativeExecutor {
                 ],
             )
         } else {
-            lease.send_and_wait(
-                &self.session,
-                expected,
-                None,
-                &[
-                    move_mouse,
-                    mouse(0, 0, 0, MOUSEEVENTF_LEFTDOWN),
-                    mouse(0, 0, 0, MOUSEEVENTF_LEFTUP),
-                ],
-            )
+            let mut inputs = vec![move_mouse];
+            let clicks = if matches!(operation, Operation::DoubleClick) {
+                2
+            } else {
+                1
+            };
+            for _ in 0..clicks {
+                inputs.push(mouse(0, 0, 0, MOUSEEVENTF_LEFTDOWN));
+                inputs.push(mouse(0, 0, 0, MOUSEEVENTF_LEFTUP));
+            }
+            lease.send_and_wait(&self.session, expected, None, &inputs)
         }
     }
 }
