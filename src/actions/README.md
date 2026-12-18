@@ -3,8 +3,9 @@
 Two executors carry out actions:
 
 - [`ActionExecutor`](contract.rs) acts on one UI Automation element: invoke, set or
-  append text, toggle, select, scroll. It uses the element's pattern first and real
-  input only under a 250 ms foreground lease. On `Route::Drive`, which the user
+  append text, toggle, select, scroll. It uses the element's pattern first, then a
+  window message for a classic control that has none, and real input only under a
+  250 ms foreground lease. On `Route::Drive`, which the user
   turns on, text skips the pattern and is typed in front one character per
   `SendInput` call, `input::TYPE_GAP` (15 ms) apart, at most 1,000 characters. The
   lease then lasts as long as the typing. `input::drive` checks before every key,
@@ -12,6 +13,27 @@ Two executors carry out actions:
   `input::DriveControl` (the tray's Stop and pause) has not halted the command;
   held keys are let go, and an early end the user did not ask for pauses the
   command.
+- A window message stands in for a missing pattern on a classic control, and only
+  when the control has none of the Invoke, Toggle or Value patterns that the
+  operation did not already try: a click for invoke or toggle on a `Button`,
+  `WM_SETTEXT` for a value on an `Edit`. The
+  native window class and style decide, never the reported UI Automation control
+  type, which a provider may get wrong: a push or check button style gets a
+  click, a check box is set to its toggled state and then reported, and any other
+  class - `Static`, a rich edit, a custom class - gets nothing. It goes only to a
+  child window of the target window, owned by the target's process, and the
+  element must be of that process too, and a click's notification goes only to a
+  parent that is the target window or its descendant, in the target's process.
+  The pointer never moves and focus is never taken: a click is the `WM_COMMAND`
+  with `BN_CLICKED` the control would send its parent, never `BM_CLICK`, which
+  delivers a mouse press and moves the keyboard focus. An automatic check box is
+  set to its toggled state first, a manual one is left to its app, and a check box
+  that did not change is not reported as acted on. A password or read-only edit is
+  never written. No key is ever sent this
+  way, so a shortcut with modifiers cannot be posted. `WM_SETTEXT` is sent, since
+  the system copies a string across processes only for the `SendMessage` family,
+  with a 1 s timeout whose expiry is reported as interrupted because the control
+  may still act. The usual event check then decides whether the effect was seen.
 - [`GestureExecutor`](gesture.rs) clicks (left, right, double), drags from one
   control to another, and opens menus to choose an item. Run gestures through
   `gesture::run`, never the executor directly: see [Gestures and menus](#gestures-and-menus).

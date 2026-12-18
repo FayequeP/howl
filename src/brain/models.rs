@@ -14,7 +14,7 @@ mod sse;
 #[cfg(all(test, not(windows)))]
 mod tests;
 
-use std::{fmt, io::BufReader, sync::Arc, time::Duration};
+use std::{io::BufReader, sync::Arc, time::Duration};
 
 use base64::{Engine, prelude::BASE64_STANDARD};
 
@@ -31,85 +31,8 @@ const MAX_BODY_BYTES: u64 = 1024 * 1024;
 const MAX_ERROR_BYTES: u64 = 16 * 1024;
 const ANTHROPIC_MAX_TOKENS: u32 = 4096;
 
-/// Why a model could not reply. [`ModelFailure::message`] is the text to show.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ModelFailure {
-    /// No ChatGPT sign-in is saved for the chosen account.
-    NotSignedIn,
-    /// The ChatGPT sign-in was rejected or could not be renewed.
-    SignInExpired,
-    /// Signed in, but the user has not allowed plan usage.
-    NoPlanPermission,
-    MissingKey,
-    WrongKey,
-    /// Quota, billing or rate limit.
-    Quota,
-    /// A cloud service could not be reached.
-    Network,
-    /// A server on this PC is not answering.
-    Unreachable,
-    /// The provider or the model declined the request.
-    Refused,
-    ModelNotFound,
-    ServiceError,
-    BadReply,
-    CutOff,
-    InvalidSettings,
-    CredentialStore,
-}
-
-impl ModelFailure {
-    pub fn message(self) -> &'static str {
-        match self {
-            Self::NotSignedIn => "You are not signed in with ChatGPT. Sign in from model settings.",
-            Self::SignInExpired => {
-                "Your ChatGPT sign-in has expired. Sign in again from model settings."
-            }
-            Self::NoPlanPermission => {
-                "Your ChatGPT sign-in does not allow Howl to use your plan. Sign in again and allow plan usage."
-            }
-            Self::MissingKey => "No API key is saved for this model. Add one in model settings.",
-            Self::WrongKey => "The API key was not accepted. Check it in model settings.",
-            Self::Quota => {
-                "The provider says your quota or rate limit is used up. Try again later, or check your plan and billing."
-            }
-            Self::Network => {
-                "Could not reach the model service. Check your internet connection and try again."
-            }
-            Self::Unreachable => {
-                "The model server on this PC is not answering. Check that it is running at the address in model settings."
-            }
-            Self::Refused => "The model service refused this request.",
-            Self::ModelNotFound => {
-                "The model name in model settings was not found. Check the name and your access to it."
-            }
-            Self::ServiceError => "The model service had a problem. Try again later.",
-            Self::BadReply => "The model sent a reply Howl could not read.",
-            Self::CutOff => "The model's reply was cut off before it finished.",
-            Self::InvalidSettings => {
-                "The model settings are not valid. Choose the model again in model settings."
-            }
-            Self::CredentialStore => {
-                "Could not read or save the key or sign-in in Windows Credential Manager."
-            }
-        }
-    }
-}
-
-impl fmt::Display for ModelFailure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.message())
-    }
-}
-
-impl std::error::Error for ModelFailure {}
-
-impl From<ModelFailure> for ModelError {
-    /// The planner adds its own full stop.
-    fn from(failure: ModelFailure) -> Self {
-        ModelError(failure.message().trim_end_matches('.').to_owned())
-    }
-}
+/// Why a model could not reply, as the planner's boundary defines it.
+pub use crate::planner::ModelFailure;
 
 fn sign_in_failure(error: BrainError) -> ModelFailure {
     match error {
@@ -796,10 +719,13 @@ pub const SERVER_UNREACHABLE: &str = "Howl can't reach the model server at";
 /// outranks the built-in model, and Howl never falls back to another model on its own.
 fn model_error(failure: ModelFailure, server: Option<&str>) -> ModelError {
     match (failure, server) {
-        (ModelFailure::Unreachable, Some(address)) => ModelError(format!(
-            "{SERVER_UNREACHABLE} {address}. Start it, or turn off \"A model server on this PC\" in Models to use the built-in model"
-        )),
-        _ => failure.into(),
+        (ModelFailure::Unreachable, Some(address)) => ModelError {
+            text: format!(
+                "{SERVER_UNREACHABLE} {address}. Start it, or turn off \"A model server on this PC\" in Models to use the built-in model"
+            ),
+            failure: Some(failure),
+        },
+        _ => ModelError::from_failure(failure),
     }
 }
 

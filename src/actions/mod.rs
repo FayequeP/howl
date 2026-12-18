@@ -2,6 +2,7 @@ pub mod contract;
 pub mod desktop;
 pub mod gesture;
 pub mod input;
+mod messages;
 pub mod open;
 
 #[cfg(windows)]

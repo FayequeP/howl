@@ -1,0 +1,134 @@
+//! Offline spoken replies with Windows' own speech synthesis (SAPI).
+//!
+//! The voice lives on its own thread: the tray only hands it text or a stop, so a
+//! sentence is never spoken on the thread that drives a window. SAPI is a COM
+//! apartment, so that thread initializes COM, keeps its message queue moving while the
+//! voice speaks, and replaces or stops a sentence with `SPF_PURGEBEFORESPEAK`. Nothing
+//! here opens a window or asks for input: speaking cannot take the focus.
+
+use std::{
+    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    thread,
+    time::Duration,
+};
+use windows::{
+    Win32::{
+        Media::Speech::{ISpVoice, SPF_ASYNC, SPF_PURGEBEFORESPEAK},
+        System::Com::{
+            CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+        },
+        UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+        },
+    },
+    core::{GUID, PCWSTR},
+};
+
+/// SAPI's voice class, `CLSID_SpVoice` from sapi.h.
+const SP_VOICE: GUID = GUID::from_u128(0x96749377_3391_11d2_9ee3_00c04f797396);
+
+/// The flags that let `Speak` return while it talks and drop what was queued.
+const REPLACE: u32 = SPF_ASYNC.0 as u32 | SPF_PURGEBEFORESPEAK.0 as u32;
+
+/// How long the voice thread waits for a command before it pumps COM messages.
+const PUMP: Duration = Duration::from_millis(20);
+
+enum Command {
+    Say(String),
+    Stop,
+}
+
+/// The system voice, reached from any thread. Cloning is cheap; there is one voice.
+#[derive(Clone)]
+pub struct Speech {
+    commands: Sender<Command>,
+}
+
+impl Speech {
+    pub fn new() -> Self {
+        let (commands, work) = mpsc::channel();
+        let spawned = thread::Builder::new()
+            .name("howl-speech".into())
+            .spawn(move || speak(work));
+        if spawned.is_err() {
+            // No thread, no speech: drop the sender side so say/stop report it.
+            let (dead, _) = mpsc::channel();
+            return Self { commands: dead };
+        }
+        Self { commands }
+    }
+
+    /// Speak `text`, cutting off whatever was being said.
+    pub fn say(&self, text: &str) -> bool {
+        self.commands.send(Command::Say(text.to_owned())).is_ok()
+    }
+
+    /// Silence the voice.
+    pub fn stop(&self) -> bool {
+        self.commands.send(Command::Stop).is_ok()
+    }
+}
+
+impl Default for Speech {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn speak(work: Receiver<Command>) {
+    unsafe {
+        let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if !initialized.is_ok() && initialized != windows::Win32::Foundation::RPC_E_CHANGED_MODE {
+            return;
+        }
+        let uninit = initialized.is_ok();
+        let voice: Option<ISpVoice> = CoCreateInstance(&SP_VOICE, None, CLSCTX_ALL).ok();
+        if let Some(voice) = voice {
+            loop {
+                match work.recv_timeout(PUMP) {
+                    Ok(Command::Say(text)) => {
+                        let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+                        let _ = voice.Speak(PCWSTR(text.as_ptr()), REPLACE, None);
+                    }
+                    Ok(Command::Stop) => {
+                        let _ = voice.Speak(PCWSTR::null(), REPLACE, None);
+                    }
+                    Err(RecvTimeoutError::Timeout) => pump(),
+                    Err(RecvTimeoutError::Disconnected) => {
+                        let _ = voice.Speak(PCWSTR::null(), REPLACE, None);
+                        break;
+                    }
+                }
+            }
+        }
+        if uninit {
+            CoUninitialize();
+        }
+    }
+}
+
+/// Keep the apartment's message queue moving while the voice speaks.
+fn pump() {
+    unsafe {
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn the_system_voice_takes_a_reply_and_a_stop() {
+        let speech = Speech::new();
+        // Give the thread time to join COM and create the voice before asking it.
+        thread::sleep(Duration::from_millis(100));
+        assert!(speech.say("Howl speaks replies."), "the voice is running");
+        assert!(speech.stop(), "the voice can be silenced");
+    }
+}

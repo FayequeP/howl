@@ -2,7 +2,11 @@ use super::{
     SYNTHETIC_INPUT_TAG,
     contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route},
     input::{self, Held, InputStep, TYPE_GAP, Unplayed},
-    is_letter_or_digit, receipt_for, spoken_append_needs_separator,
+    is_letter_or_digit,
+    messages::{
+        MessagedControl, WindowMessage, check_box_toggles_itself, classic_control, window_message,
+    },
+    receipt_for, spoken_append_needs_separator,
 };
 use crate::{
     safety::{
@@ -22,8 +26,16 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{E_NOINTERFACE, HWND, POINT},
-        UI::{Accessibility::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+        Foundation::{
+            E_NOINTERFACE, ERROR_SUCCESS, ERROR_TIMEOUT, GetLastError, HWND, LPARAM, POINT,
+            SetLastError, WPARAM,
+        },
+        UI::{
+            Accessibility::*,
+            Controls::{BST_CHECKED, BST_UNCHECKED},
+            Input::KeyboardAndMouse::*,
+            WindowsAndMessaging::*,
+        },
     },
     core::{BSTR, Error, HRESULT, Interface},
 };
@@ -34,6 +46,9 @@ mod protected;
 pub use desktop::NativeDesktop;
 
 const LEASE_DURATION: Duration = Duration::from_millis(250);
+/// How long a control gets to answer a sent window message before Howl reports that
+/// it may have acted anyway.
+const MESSAGE_TIMEOUT: u32 = 1_000;
 const MAX_SCROLL_LINES: u32 = 32;
 const MAX_FALLBACK_TEXT: usize = 2_048;
 const MAX_APPEND_DOCUMENT: i32 = 65_536;
@@ -182,20 +197,27 @@ impl NativeExecutor {
         } else {
             dispatch(&element, &action.operation)
         };
-        match dispatched {
-            Ok(true) => {
-                if let Some(evidence) = invoke_evidence {
-                    self.session.watch_invoke(evidence);
-                }
+        let acted = match dispatched {
+            Ok(true) => true,
+            Ok(false) if !filename && !(route == Route::Drive && typing) => {
+                self.message(&element, &action.operation)?
             }
-            Ok(false) if route.allows_foreground() => self.foreground(
+            Ok(false) => false,
+            Err(error) => return Err(error),
+        };
+        if acted {
+            if let Some(evidence) = invoke_evidence {
+                self.session.watch_invoke(evidence);
+            }
+        } else if route.allows_foreground() {
+            self.foreground(
                 &element,
                 &action.operation,
                 receipt.expected,
                 route == Route::Drive,
-            )?,
-            Ok(false) => return Err(ActionError::Unavailable),
-            Err(error) => return Err(error),
+            )?;
+        } else {
+            return Err(ActionError::Unavailable);
         }
         Ok(receipt)
     }
@@ -216,13 +238,23 @@ fn save_dialog_folder(session: &Session) -> Option<PathBuf> {
     folder
 }
 
+/// The window class name of `handle`, as `GetClassNameW` reports it.
+fn class_name(handle: HWND) -> String {
+    let mut class = [0; 64];
+    let len = unsafe { GetClassNameW(handle, &mut class) };
+    String::from_utf16_lossy(&class[..len.max(0) as usize])
+}
+
+/// The style bits of `handle` (`GWL_STYLE`).
+fn control_style(handle: HWND) -> u32 {
+    unsafe { GetWindowLongW(handle, GWL_STYLE) as u32 }
+}
+
 fn is_notepad_save_dialog(dialog: HWND) -> bool {
     let Ok(owner) = (unsafe { GetWindow(dialog, GW_OWNER) }) else {
         return false;
     };
-    let mut class = [0; 16];
-    let len = unsafe { GetClassNameW(owner, &mut class) };
-    len > 0 && String::from_utf16_lossy(&class[..len as usize]).eq_ignore_ascii_case("Notepad")
+    class_name(owner).eq_ignore_ascii_case("Notepad")
 }
 
 /// A UI Automation call that acts, failed or timed out: the app may have acted on it
@@ -245,16 +277,45 @@ fn pattern<T: Interface>(
 ) -> windows::core::Result<Option<T>> {
     match unsafe { element.GetCurrentPatternAs(id) } {
         Ok(pattern) => Ok(Some(pattern)),
-        Err(error)
-            if error.code().is_ok()
-                || error.code() == E_NOINTERFACE
-                || error.code() == HRESULT(UIA_E_NOTSUPPORTED as i32)
-                || error.code() == windows::Win32::Foundation::E_POINTER =>
-        {
-            Ok(None)
-        }
+        Err(error) if no_pattern(&error) => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// Whether a failed pattern lookup is "the element has no such pattern" rather than
+/// a real error.
+fn no_pattern(error: &Error) -> bool {
+    error.code().is_ok()
+        || error.code() == E_NOINTERFACE
+        || error.code() == HRESULT(UIA_E_NOTSUPPORTED as i32)
+        || error.code() == windows::Win32::Foundation::E_POINTER
+}
+
+/// Whether UI Automation offers a pattern that this message would bypass: any of
+/// Invoke, Toggle or Value except the one the operation itself would have used, which
+/// dispatch already tried and found none of. A message is the fallback below the
+/// patterns, never a way around one.
+fn bypasses_pattern(
+    element: &IUIAutomationElement,
+    operation: &Operation,
+) -> Result<bool, ActionError> {
+    let own = match operation {
+        Operation::Invoke => UIA_InvokePatternId,
+        Operation::Toggle => UIA_TogglePatternId,
+        Operation::SetValue(_) => UIA_ValuePatternId,
+        _ => return Ok(false),
+    };
+    for id in [UIA_InvokePatternId, UIA_TogglePatternId, UIA_ValuePatternId] {
+        if id == own {
+            continue;
+        }
+        match unsafe { element.GetCurrentPattern(id) } {
+            Ok(_) => return Ok(true),
+            Err(error) if no_pattern(&error) => {}
+            Err(error) => return Err(action_error(error)),
+        }
+    }
+    Ok(false)
 }
 
 /// Act on `element` through its UI Automation pattern; `Ok(false)` when it has none. A
@@ -348,7 +409,203 @@ fn background(element: &IUIAutomationElement, operation: &Operation) -> Result<b
     Ok(true)
 }
 
+/// Whether `handle` is a control of the target window: a child of it whose owning
+/// process is the target's, described by an element of that same process. A top-level
+/// window, a child of another window, or a control of another process never is.
+fn is_target_control(
+    window: HWND,
+    target_process: Option<u32>,
+    element_process: Option<u32>,
+    handle: HWND,
+) -> bool {
+    if handle.is_invalid() || handle == window || !unsafe { IsChild(window, handle) }.as_bool() {
+        return false;
+    }
+    let mut owner = 0;
+    let thread = unsafe { GetWindowThreadProcessId(handle, Some(&mut owner)) };
+    thread != 0 && target_process == Some(owner) && element_process == Some(owner)
+}
+
+/// Sends one window message to a control of `target`. `Ok(false)` when the control's
+/// class or style cannot carry it, when a click would notify a window that is not
+/// the target's, and for a check box that did not change. [`ActionError::Interrupted`]
+/// is a sent message that timed out, since the control may still act on it.
+fn send_control_message(
+    target: HWND,
+    handle: HWND,
+    message: &WindowMessage,
+) -> Result<bool, ActionError> {
+    let Some(control) = classic_control(&class_name(handle), control_style(handle)) else {
+        return Ok(false);
+    };
+    match message {
+        WindowMessage::Click => click_control(target, handle, control),
+        WindowMessage::SetText(_) if control != MessagedControl::Edit => Ok(false),
+        WindowMessage::SetText(text) => set_control_text(handle, text),
+    }
+}
+
+/// The parent a click notification may go to: the target window or a descendant of
+/// it, in the target's process. A window hierarchy can cross processes, so the
+/// recipient is checked and not only the control.
+fn notification_parent(target: HWND, handle: HWND) -> Option<HWND> {
+    let parent = unsafe { GetParent(handle) }.ok()?;
+    let mut target_process = 0;
+    let mut parent_process = 0;
+    unsafe { GetWindowThreadProcessId(target, Some(&mut target_process)) };
+    unsafe { GetWindowThreadProcessId(parent, Some(&mut parent_process)) };
+    (target_process != 0
+        && parent_process == target_process
+        && (parent == target || unsafe { IsChild(target, parent) }.as_bool()))
+    .then_some(parent)
+}
+
+/// Notifies `parent` of a click on `handle` the way the control itself would after a
+/// real click.
+fn notify_click(parent: HWND, handle: HWND) -> bool {
+    let id = unsafe { GetDlgCtrlID(handle) };
+    let command = WPARAM(((BN_CLICKED as usize) << 16) | (id as usize & 0xffff));
+    unsafe { PostMessageW(Some(parent), WM_COMMAND, command, LPARAM(handle.0 as isize)) }.is_ok()
+}
+
+/// Notifies a control's parent the way the control would after a click, instead of
+/// `BM_CLICK`: `BM_CLICK` delivers a simulated mouse press, which moves the keyboard
+/// focus in the target window. A check box that toggles itself is set to its toggled
+/// state first; a manual one is changed by its app when it handles the notification.
+/// A check box whose state did not change is not reported as acted on.
+fn click_control(
+    target: HWND,
+    handle: HWND,
+    control: MessagedControl,
+) -> Result<bool, ActionError> {
+    let Some(parent) = notification_parent(target, handle) else {
+        return Ok(false);
+    };
+    if control != MessagedControl::CheckBox {
+        return Ok(notify_click(parent, handle));
+    }
+    let before = send_bounded(handle, BM_GETCHECK, WPARAM(0), LPARAM(0))?;
+    if check_box_toggles_itself(control_style(handle)) {
+        let next = if before == BST_CHECKED.0 as usize {
+            BST_UNCHECKED
+        } else {
+            BST_CHECKED
+        };
+        send_bounded(handle, BM_SETCHECK, WPARAM(next.0 as usize), LPARAM(0))?;
+    }
+    if !notify_click(parent, handle) {
+        return Ok(false);
+    }
+    if check_state_changed(handle, before)? {
+        return Ok(true);
+    }
+    // The app has the notification and may still change the box: saying "not acted"
+    // would let another route click it a second time, and saying "nothing sent" would
+    // be false.
+    Err(ActionError::Interrupted)
+}
+
+/// Waits at most [`MESSAGE_TIMEOUT`] for the check state to leave `before`: an app
+/// changes a manual check box only after it handles the notification.
+fn check_state_changed(handle: HWND, before: usize) -> Result<bool, ActionError> {
+    let deadline = Instant::now() + Duration::from_millis(MESSAGE_TIMEOUT.into());
+    loop {
+        if send_bounded(handle, BM_GETCHECK, WPARAM(0), LPARAM(0))? != before {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Sends `message` to `handle` and waits at most [`MESSAGE_TIMEOUT`] for it to be
+/// handled, returning the control's answer. A timeout is
+/// [`ActionError::Interrupted`]: the control may still act on the message.
+fn send_bounded(
+    handle: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> Result<usize, ActionError> {
+    let mut result = 0;
+    unsafe { SetLastError(ERROR_SUCCESS) };
+    let sent = unsafe {
+        SendMessageTimeoutW(
+            handle,
+            message,
+            wparam,
+            lparam,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            MESSAGE_TIMEOUT,
+            Some(&mut result),
+        )
+    };
+    if sent.0 == 0 {
+        return if unsafe { GetLastError() } == ERROR_TIMEOUT {
+            Err(ActionError::Interrupted)
+        } else {
+            Ok(0)
+        };
+    }
+    Ok(result)
+}
+
+/// `WM_SETTEXT` is sent, not posted: the system copies the string into the target
+/// process only for the SendMessage family. It sets the control's text without
+/// activating its window or taking focus. A password or read-only edit is never
+/// written, even when the caller's own check did not see it.
+fn set_control_text(handle: HWND, text: &str) -> Result<bool, ActionError> {
+    if control_style(handle) & (ES_PASSWORD | ES_READONLY) as u32 != 0 {
+        return Ok(false);
+    }
+    let mut value: Vec<u16> = text.encode_utf16().collect();
+    value.push(0);
+    let result = send_bounded(
+        handle,
+        WM_SETTEXT,
+        WPARAM(0),
+        LPARAM(value.as_ptr() as isize),
+    )?;
+    Ok(result != 0)
+}
+
 impl NativeExecutor {
+    /// Sends a window message to a classic control of the target window when UI
+    /// Automation offers no pattern for the operation. The native window class and
+    /// style decide, never the element's reported control type. The pointer never
+    /// moves and focus is never taken. `Ok(false)` when a pattern exists, no message
+    /// applies, or the control is not the target's.
+    fn message(
+        &self,
+        element: &IUIAutomationElement,
+        operation: &Operation,
+    ) -> Result<bool, ActionError> {
+        let handle = unsafe { element.CurrentNativeWindowHandle() }.map_err(action_error)?;
+        let element_process = unsafe { element.CurrentProcessId() }
+            .ok()
+            .and_then(|process| u32::try_from(process).ok());
+        if !is_target_control(
+            self.session.window,
+            self.session.process_id(),
+            element_process,
+            handle,
+        ) {
+            return Ok(false);
+        }
+        if bypasses_pattern(element, operation)? {
+            return Ok(false);
+        }
+        let Some(control) = classic_control(&class_name(handle), control_style(handle)) else {
+            return Ok(false);
+        };
+        let Some(message) = window_message(control, operation) else {
+            return Ok(false);
+        };
+        send_control_message(self.session.window, handle, &message)
+    }
+
     fn foreground(
         &self,
         element: &IUIAutomationElement,

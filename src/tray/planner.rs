@@ -7,6 +7,7 @@
 use crate::{
     activity_log::{self, Answer, Entry, Typed},
     correction::CorrectionLine,
+    reply_speech,
     safety_controls::CONFIRM_TIMEOUT,
     shell::{self, Presenter, Preview, StepResult},
 };
@@ -117,7 +118,7 @@ impl Model for Unready {
 pub const NEEDS_MODEL: &str = "A multi-step task needs a model. Switch on a cloud model in model settings, or turn on the local model, then try again.";
 /// Shown when no app window is in front and no model is on to open one.
 const NO_WINDOW: &str = "No app window is in front. Open the app you want Howl to use, then try again, or switch on a model in model settings so Howl can open it for you.";
-const NOT_DOWNLOADED: &str = "A multi-step task needs a model. The local model is on but not downloaded yet: download it in model settings, or switch on a cloud model.";
+pub(crate) const NOT_DOWNLOADED: &str = "A multi-step task needs a model. The local model is on but not downloaded yet: download it in model settings, or switch on a cloud model.";
 const STOPPED_BY_USER: &str = "the user stopped the task";
 /// Why an app Howl asked about, after seeing what it starts, did not open.
 const DECLINED_BY_USER: &str = "the user said no to what this opens";
@@ -1707,6 +1708,9 @@ impl State<'_, '_> {
                 Execution::Failed("Howl never runs administrator actions".into())
             }
             StepOutcome::Stopped => Execution::Failed(STOPPED_BY_USER.into()),
+            StepOutcome::UnreadWindow => {
+                Execution::Failed("the window could not be read yet".into())
+            }
             StepOutcome::Skipped => Execution::Failed(SKIPPED_BY_USER.into()),
             StepOutcome::ActionFailed(ActionError::Interrupted) => Execution::Unfinished(format!(
                 "the action on \"{name}\" failed ({:?})",
@@ -2004,6 +2008,9 @@ pub struct Ended {
     /// Why a task stopped on its own, in full for the activity log, as the pill may cut
     /// it short. It never holds text Howl typed.
     pub note: Option<String>,
+    /// What to say aloud instead of the outcome's own sentence, from
+    /// [`crate::reply_speech`]'s fixed wording. It never holds text Howl typed.
+    pub reply: Option<&'static str>,
 }
 
 /// A task and the control ids its model has seen. The ids stay with the task, so
@@ -2634,7 +2641,7 @@ pub const ROUTE_READS: usize = 3;
 /// What the tray reports for [`Handler::Unread`]: nothing ran.
 pub fn unread_window() -> StepResult {
     StepResult {
-        outcome: StepOutcome::Blocked,
+        outcome: StepOutcome::UnreadWindow,
         message: "Howl could not read this window yet, so it did nothing. Try again.".into(),
         clarification: None,
         confirmation: None,
@@ -2903,7 +2910,7 @@ fn stop_note(
             reply_problem(problem)
         ),
         (Outcome::Stuck(Stuck::Model(error)), None)
-            if error.starts_with(models::SERVER_UNREACHABLE) =>
+            if error.text.starts_with(models::SERVER_UNREACHABLE) =>
         {
             "Howl can't reach the model server on this PC.".to_owned()
         }
@@ -2971,6 +2978,9 @@ fn ended(
     // or failed once sent, and a point action no screenshot shown to the model showed since.
     let mut named = Vec::new();
     let mut unconfirmed = Vec::new();
+    // A point action that was held back and never sent: "Sent, but not confirmed"
+    // would be false about it.
+    let mut unsent = false;
     for act in queue.unconfirmed_points().chain(queue.unproven_last()) {
         if named.contains(&act.action.id) {
             continue;
@@ -2979,6 +2989,7 @@ fn ended(
         let (verb, step) = (act.action.op.verb(), act.action.step);
         unconfirmed.push(match (&act.state, &act.action.op) {
             (ActState::Failed(_), Op::Point { .. }) => {
+                unsent = true;
                 format!("Howl did not send the {verb} in step {step}")
             }
             (ActState::Failed(_), _) => format!("the {verb} in step {step} did not finish"),
@@ -3001,8 +3012,10 @@ fn ended(
     };
     let note = stop_note(task, &outcome, halt.as_ref(), stopped, target_of)
         .map(|reason| format!("planner stopped: {reason} {progress}"));
-    let stop = |message: String| (StepOutcome::Stopped, message, false);
-    let (outcome, message, asked) = match (outcome, halt) {
+    let stop = |message: String, reply: Option<&'static str>| {
+        (StepOutcome::Stopped, message, false, reply)
+    };
+    let (outcome, message, asked, reply) = match (outcome, halt) {
         (_, Some(Halt::Blocked { name, .. })) => (
             StepOutcome::Blocked,
             format!(
@@ -3010,30 +3023,44 @@ fn ended(
                 shell::brief(&name, 32)
             ),
             false,
+            Some(reply_speech::blocked(executed_any)),
         ),
         (_, Some(Halt::Password)) => (
             StepOutcome::Blocked,
             format!("{} {progress}", secret_field::PASSWORD_REFUSAL),
             false,
+            Some(reply_speech::PASSWORD),
         ),
-        (_, Some(Halt::ModelOff)) => stop(format!("{MODEL_OFF} {progress}")),
+        (_, Some(Halt::ModelOff)) => stop(
+            format!("{MODEL_OFF} {progress}"),
+            Some(reply_speech::MODEL_OFF),
+        ),
         // Stop closes an open step question as a no; the user stopped, not declined.
-        _ if stopped => stop(format!("Stopped. {progress}")),
-        (_, Some(Halt::NoAnswer(description))) => stop(format!(
-            "Stopped: no answer in {} s, so Howl did not {}. {progress}",
-            CONFIRM_TIMEOUT.as_secs(),
-            shell::brief(&lowercase_first(&description), SUMMARY_LIMIT)
-        )),
+        _ if stopped => stop(format!("Stopped. {progress}"), Some(reply_speech::STOPPED)),
+        (_, Some(Halt::NoAnswer(description))) => stop(
+            format!(
+                "Stopped: no answer in {} s, so Howl did not {}. {progress}",
+                CONFIRM_TIMEOUT.as_secs(),
+                shell::brief(&lowercase_first(&description), SUMMARY_LIMIT)
+            ),
+            Some(reply_speech::NO_ANSWER_STOP),
+        ),
         (_, Some(Halt::Declined(description)))
-        | (Outcome::Declined(ApprovalRequest { description, .. }), None) => stop(format!(
-            "Stopped: you declined to {}. {progress}",
-            shell::brief(&lowercase_first(&description), SUMMARY_LIMIT)
-        )),
-        (Outcome::Stopped, None) => stop(format!("Stopped. {progress}")),
+        | (Outcome::Declined(ApprovalRequest { description, .. }), None) => stop(
+            format!(
+                "Stopped: you declined to {}. {progress}",
+                shell::brief(&lowercase_first(&description), SUMMARY_LIMIT)
+            ),
+            Some(reply_speech::DECLINED),
+        ),
+        (Outcome::Stopped, None) => {
+            stop(format!("Stopped. {progress}"), Some(reply_speech::STOPPED))
+        }
         (Outcome::Done(summary), None) if unconfirmed.is_empty() => (
             StepOutcome::Completed(Verification::Verified),
             format!("Done: {}", shell::brief(summary.trim(), SUMMARY_LIMIT)),
             false,
+            None,
         ),
         (Outcome::Done(summary), None) => (
             StepOutcome::Completed(Verification::Unknown),
@@ -3043,6 +3070,11 @@ fn ended(
                 shell::brief(summary.trim(), SUMMARY_LIMIT)
             ),
             false,
+            Some(if unsent {
+                reply_speech::NOT_SENT
+            } else {
+                reply_speech::UNCONFIRMED
+            }),
         ),
         (Outcome::Asked(question), None) => (
             StepOutcome::Ambiguous,
@@ -3051,16 +3083,22 @@ fn ended(
                 shell::brief(question.trim(), SUMMARY_LIMIT)
             ),
             true,
+            Some(reply_speech::ASKED),
         ),
         (Outcome::Stuck(Stuck::Model(error)), None) if !executed_any => (
             StepOutcome::Unmatched,
-            format!("{} {NOTHING_RUN}", sentence(&error)),
+            format!("{} {NOTHING_RUN}", sentence(&error.text)),
             false,
+            Some(reply_speech::model_error(&error)),
         ),
-        (Outcome::Stuck(Stuck::Model(error)), None) => {
-            stop(format!("{} {progress}", sentence(&error)))
-        }
-        (Outcome::Stuck(stuck), None) => stop(format!("Stopped: {stuck} {progress}")),
+        (Outcome::Stuck(Stuck::Model(error)), None) => stop(
+            format!("{} {progress}", sentence(&error.text)),
+            Some(reply_speech::model_error(&error)),
+        ),
+        (Outcome::Stuck(stuck), None) => stop(
+            format!("Stopped: {stuck} {progress}"),
+            Some(reply_speech::stuck(&stuck)),
+        ),
     };
     Ended {
         result: StepResult {
@@ -3076,6 +3114,7 @@ fn ended(
         },
         asked,
         note,
+        reply,
     }
 }
 
@@ -3357,6 +3396,41 @@ mod quick_tests {
             panic!("{:?}", pc.carried);
         };
         assert_eq!(runs, r"C:\Windows\System32\mspaint.exe");
+    }
+
+    #[test]
+    fn the_app_picker_speaks_a_question_not_a_failure() {
+        let store = howlpc::actions::open::InstalledApp {
+            name: "Paint".into(),
+            id: "Microsoft.Paint_8wekyb3d8bbwe!App".into(),
+            target: None,
+        };
+        let classic = howlpc::actions::open::InstalledApp {
+            name: "Paint".into(),
+            id: "paint".into(),
+            target: Some(r"C:\Windows\System32\mspaint.exe".into()),
+        };
+        let mut pc = Pc {
+            openings: vec![(
+                "Paint",
+                Err(DesktopError::AmbiguousApp(vec![store, classic])),
+            )],
+            ..Pc::default()
+        };
+        let asked = run(
+            Proceed::Act,
+            Answer::Approved,
+            &|| false,
+            |people| match quick_open(&mut pc, people, "Paint", false) {
+                QuickEnd::Asked(result, _) => result,
+                other => panic!("{other:?}"),
+            },
+        );
+        assert_eq!(asked.result.outcome, StepOutcome::Unmatched);
+        let said = reply_speech::sentence(Some(asked.result.outcome), None, true);
+        assert_eq!(said, reply_speech::WHICH_ONE);
+        assert_ne!(said, reply_speech::FAILED, "it waits for a choice");
+        assert!(!said.contains("Paint"), "no app label is spoken: {said}");
     }
 
     #[test]
@@ -5776,6 +5850,96 @@ mod tests {
     }
 
     #[test]
+    fn a_held_click_is_not_spoken_as_sent() {
+        let mut rig = canvas_rig();
+        rig.desk.canvas.as_mut().unwrap().repaints_when_read = true;
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"The button is pressed"}"#,
+                r#"{"act":1,"step":1,"do":"click","at":[90,90],"what":"blue button"}"#,
+            ],
+            &[r#"{"cancel":1}"#, r#"{"done":"Change made."}"#],
+        ])
+        .seeing();
+        let ended = rig.run(&mut task("click the button"), &mut model, true, usize::MAX);
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Unknown)
+        );
+        assert_eq!(
+            ended.reply,
+            Some(reply_speech::NOT_SENT),
+            "a click that was held back was not sent: {}",
+            ended.result.message
+        );
+    }
+
+    #[test]
+    fn planner_failures_speak_their_own_reason() {
+        let planned = task("fill the form");
+        let no_target = |_: &Op| None;
+        let said = |outcome, halt, stopped| {
+            ended(&planned.task, outcome, halt, stopped, &no_target)
+                .reply
+                .expect("every reason is spoken")
+        };
+        let cases = [
+            (
+                Outcome::Stuck(Stuck::Model(ModelError::new("the model stopped"))),
+                None,
+                false,
+                "a model error",
+            ),
+            (
+                Outcome::Done("Filled in.".into()),
+                Some(Halt::ModelOff),
+                false,
+                "the model switched off",
+            ),
+            (Outcome::Stopped, None, true, "the user's Stop"),
+            (
+                Outcome::Stuck(Stuck::StepLimit(16)),
+                None,
+                false,
+                "the step limit",
+            ),
+            (
+                Outcome::Stuck(Stuck::ActionLimit(48)),
+                None,
+                false,
+                "the action limit",
+            ),
+            (
+                Outcome::Stuck(Stuck::TimeLimit(Duration::from_secs(180))),
+                None,
+                false,
+                "the time limit",
+            ),
+            (
+                Outcome::Stuck(Stuck::InvalidReplies("bad".into())),
+                None,
+                false,
+                "invalid replies",
+            ),
+        ];
+        let mut heard: Vec<&str> = Vec::new();
+        for (outcome, halt, stopped, case) in cases {
+            let said = said(outcome, halt, stopped);
+            assert_ne!(
+                said,
+                reply_speech::ADMIN,
+                "{case} is not an administrator block"
+            );
+            assert_ne!(said, reply_speech::FAILED, "{case} has its own reason");
+            assert!(
+                !heard.contains(&said),
+                "{case} repeats another reason: {said}"
+            );
+            heard.push(said);
+        }
+    }
+
+    #[test]
     fn a_done_after_cancelling_a_last_click_that_changed_nothing_is_not_confirmed() {
         let mut rig = Rig::new();
         rig.desk.windows[0].silent = true;
@@ -6915,8 +7079,8 @@ mod tests {
             ) -> Box<dyn Iterator<Item = Result<String, ModelError>> + 'a> {
                 self.calls += 1;
                 if prompt.image.is_some() {
-                    return Box::new(std::iter::once(Err(ModelError(
-                        "Provider unavailable".into(),
+                    return Box::new(std::iter::once(Err(ModelError::new(
+                        "Provider unavailable",
                     ))));
                 }
                 assert!(may_send());
@@ -7191,7 +7355,7 @@ mod tests {
             rig.desk.windows[1].cold = vec![TreeQuality::Unavailable; ROUTE_READS];
             let mut model = model(&[]);
             let result = tray_instruction(&mut rig, text, &mut model);
-            assert_eq!(result.outcome, StepOutcome::Blocked, "{text}");
+            assert_eq!(result.outcome, StepOutcome::UnreadWindow, "{text}");
             assert!(!result.executed_any, "{text}");
             assert!(rig.actions().is_empty(), "{text}");
             assert!(model.prompts.is_empty(), "{text}");
@@ -7224,7 +7388,7 @@ mod tests {
             Handler::Unread => unread_window(),
             _ => tray_instruction(&mut rig, text, &mut model),
         };
-        assert_eq!(result.outcome, StepOutcome::Blocked);
+        assert_eq!(result.outcome, StepOutcome::UnreadWindow);
         assert!(
             rig.actions().is_empty(),
             "the next attach would have run clause 1"
@@ -7272,7 +7436,7 @@ mod tests {
         assert!(takes_over(short, &result, None, false), "{result:?}");
         let (result, actions) = retry(short, 1 + ROUTE_READS);
         assert!(actions.is_empty());
-        assert_eq!(result.outcome, StepOutcome::Blocked);
+        assert_eq!(result.outcome, StepOutcome::UnreadWindow);
         let (result, actions) = retry("type Hello from Howl into Text Editor, then click View", 1);
         assert_eq!(
             actions,
@@ -7282,6 +7446,44 @@ mod tests {
             result.outcome,
             StepOutcome::Completed(Verification::Verified)
         );
+    }
+
+    #[test]
+    fn an_unreadable_window_on_a_grammar_retry_is_not_spoken_as_an_administrator_block() {
+        let mut rig = notepad_rig();
+        // Unreadable for the first grammar run and every retry read after it.
+        rig.desk.windows[1].cold = vec![TreeQuality::Unavailable; 1 + ROUTE_READS];
+        let shown = Cell::new(0);
+        let mut presenter = Recorder {
+            previews: &mut rig.previews,
+            logged: &rig.logged,
+            shown: &shown,
+            stop_after: usize::MAX,
+            focus: None,
+            drive: false,
+            correction: None,
+        };
+        let result = run_in_grammar(
+            rig.desk.scope(),
+            &mut presenter,
+            "type Hello from Howl, then click Word Wrap",
+            false,
+            None,
+            Duration::from_millis(50),
+            &mut || {},
+        );
+        assert_eq!(result.outcome, StepOutcome::UnreadWindow);
+        let said = reply_speech::sentence(
+            Some(result.outcome),
+            reply_speech::step_outcome(result.outcome, result.executed_any),
+            false,
+        );
+        assert_ne!(
+            said,
+            reply_speech::ADMIN,
+            "an unread window is not an administrator block"
+        );
+        assert_eq!(said, reply_speech::UNREAD_WINDOW);
     }
 
     #[test]
@@ -7381,6 +7583,7 @@ mod tests {
             "{}",
             ended.result.message
         );
+        assert_eq!(ended.reply, Some(reply_speech::DECLINED));
 
         let mut rig = Rig::new();
         let ended = rig.run(
@@ -10485,6 +10688,7 @@ mod tests {
         let ended = rig.run(&mut task("run the tool"), &mut model, true, usize::MAX);
         assert_eq!(ended.result.outcome, StepOutcome::Blocked);
         assert!(rig.actions().is_empty());
+        assert_eq!(ended.reply, Some(reply_speech::ADMIN));
         let mut lines = rig.log_lines();
         let note = ended.note.expect("a block leaves a note");
         assert!(note.contains("administrator"), "{note}");
@@ -11746,6 +11950,7 @@ mod tests {
                 .starts_with("Stopped: no answer in 30 s, so Howl did not click \"Send message\""),
             "{message}"
         );
+        assert_eq!(ended.reply, Some(reply_speech::NO_ANSWER_STOP));
         assert!(!message.contains("declined"), "{message}");
         assert_eq!(
             ended.note.as_deref(),
@@ -11884,6 +12089,11 @@ mod tests {
                 .message
                 .starts_with(secret_field::PASSWORD_REFUSAL)
         );
+        assert_eq!(
+            ended.reply,
+            Some(reply_speech::PASSWORD),
+            "the reply names the password refusal, not another block"
+        );
 
         let mut rig = Rig::new();
         rig.desk.focused_password.set(true);
@@ -11899,6 +12109,11 @@ mod tests {
                 .result
                 .message
                 .starts_with(secret_field::PASSWORD_REFUSAL)
+        );
+        assert_eq!(
+            ended.reply,
+            Some(reply_speech::PASSWORD),
+            "the reply names the password refusal, not another block"
         );
     }
 
@@ -12250,6 +12465,11 @@ mod tests {
                 .starts_with(secret_field::PASSWORD_REFUSAL)
         );
         assert_eq!(
+            ended.reply,
+            Some(reply_speech::PASSWORD),
+            "the reply names the password refusal, not another block"
+        );
+        assert_eq!(
             press_check(&"ctrl+v".parse().unwrap(), false, Some(false)),
             Err(PressRefused::Other(
                 "the keyboard focus is not in the window".into()
@@ -12299,7 +12519,7 @@ mod tests {
             &'a mut self,
             _prompt: &Prompt,
         ) -> Box<dyn Iterator<Item = Result<String, ModelError>> + 'a> {
-            Box::new(std::iter::once(Err(self.0.into())))
+            Box::new(std::iter::once(Err(ModelError::from_failure(self.0))))
         }
     }
 
@@ -12322,6 +12542,38 @@ mod tests {
     }
 
     #[test]
+    fn each_cloud_model_failure_speaks_its_own_reason() {
+        let mut rig = Rig::new();
+        let mut heard: Vec<&str> = Vec::new();
+        for (failure, case) in [
+            (ModelFailure::MissingKey, "a missing key"),
+            (ModelFailure::WrongKey, "a wrong key"),
+            (ModelFailure::Network, "no network"),
+            (ModelFailure::Quota, "used-up quota"),
+            (ModelFailure::Unreachable, "an unreachable local server"),
+        ] {
+            let ended = rig.run(
+                &mut task("fill the form"),
+                &mut Failing(failure),
+                true,
+                usize::MAX,
+            );
+            let said = ended.reply.expect("a model failure is spoken");
+            assert_ne!(said, reply_speech::MODEL_ERROR, "{case} has its own reason");
+            assert_ne!(
+                said,
+                reply_speech::ADMIN,
+                "{case} is not an administrator block"
+            );
+            assert!(
+                !heard.contains(&said),
+                "{case} repeats another reason: {said}"
+            );
+            heard.push(said);
+        }
+    }
+
+    #[test]
     fn a_question_from_the_model_keeps_the_task_for_the_answer() {
         let mut rig = Rig::new();
         let mut model = model(&[
@@ -12339,6 +12591,7 @@ mod tests {
             ended.result.message,
             "Which email should I use? Type your answer to continue."
         );
+        assert_eq!(ended.reply, Some(reply_speech::ASKED));
         task.instruct("asha@example.com");
         let ended = rig.run(&mut task, &mut model, false, usize::MAX);
         assert!(!ended.asked);
@@ -13016,7 +13269,7 @@ mod tests {
 }
 
 #[cfg(windows)]
-pub(super) use tray::{Ask, Tasks, ask_on_ui, warm_up};
+pub(super) use tray::{Ask, Tasks, ask_on_ui, early_step, open_early, warm_up};
 
 /// The tray's live side: the window and desktop, the chosen model, the question box,
 /// and the task kept while the model waits for the user's answer.
@@ -13033,8 +13286,8 @@ mod tray {
         actions::{
             NativeDesktop,
             desktop::{
-                AppSpec, DesktopAction, DesktopError, DesktopExecutor, DesktopReport, WindowInfo,
-                WindowRef, WindowSelector,
+                AppSpec, DesktopAction, DesktopError, DesktopExecutor, DesktopReport, LaunchGate,
+                WindowInfo, WindowRef, WindowSelector,
             },
             input::{self, Button, InputStep},
             open::{self, Opening},
@@ -13046,10 +13299,13 @@ mod tray {
         },
         commands::quick::{self, Quick},
         llm::{LocalInstall, LocalModelConfig, memory::system_memory},
-        planner::SystemClock,
+        planner::{SystemClock, early},
         vision::windows::PhysicalPixels,
     };
-    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::sync::{
+        Arc,
+        mpsc::{self, RecvTimeoutError},
+    };
     use windows::Win32::{
         Foundation::{HWND, POINT},
         UI::WindowsAndMessaging::{
@@ -13075,6 +13331,9 @@ mod tray {
     /// A question the worker waits on while the tray window shows it.
     pub struct Ask {
         pub question: String,
+        /// The fixed reason for the question, from [`Impact::reason`], which is safe to
+        /// say aloud: the question itself can quote what the model meant to type.
+        pub reason: &'static str,
         answer: mpsc::SyncSender<Answer>,
     }
 
@@ -13094,6 +13353,7 @@ mod tray {
         let (answer, answered) = mpsc::sync_channel(1);
         if !post(Ask {
             question: question.text(),
+            reason: question.reason,
             answer,
         }) {
             return None;
@@ -13274,6 +13534,23 @@ mod tray {
             hwnd: window.window.handle as isize,
             title: window.title,
         }
+    }
+
+    /// The early step for the app the words name, resolved as a normal open resolves
+    /// it, or `None` when the final words must decide.
+    pub fn early_step(name: &str, switch_only: bool) -> Option<early::Step> {
+        let desktop = NativeDesktop::new();
+        let opening = desktop.opening(name).ok();
+        early::early_step(name, switch_only, opening.as_ref(), &|program| {
+            desktop.protected(program)
+        })
+    }
+
+    /// Open the early step now, while the user is still talking, on its own thread so
+    /// listening goes on. Its final words decide whether it stands; `gate` calls it off
+    /// until the program starts.
+    pub fn open_early(step: early::Step, gate: Arc<LaunchGate>) -> early::EarlyOpen {
+        early::EarlyOpen::start(NativeDesktop::gated(gate.clone()), gate, step, OPEN_TIMEOUT)
     }
 
     impl Desk for LiveDesk {
@@ -13639,6 +13916,8 @@ mod tray {
         local: SharedModel,
         /// See [`Ended::note`].
         note: Option<String>,
+        /// See [`Ended::reply`].
+        reply: Option<&'static str>,
         /// The "Which one?" question a no-model open asked, until it is answered.
         choosing: Option<Choosing>,
     }
@@ -13678,6 +13957,7 @@ mod tray {
             corrections: &CorrectionLine,
         ) -> (Option<TargetWindow>, StepResult, bool) {
             self.note = None;
+            self.reply = None;
             let waiting = self.asked.take(
                 target.map_or(0, |target| target.hwnd),
                 answer,
@@ -13749,6 +14029,7 @@ mod tray {
             }
             let Some(target) = target else {
                 if let Some(result) = without_window(text) {
+                    self.reply = Some(reply_speech::no_window(text));
                     return (None, result, false);
                 }
                 // A recognised instant phrase says it needs a window instead of
@@ -13819,7 +14100,10 @@ mod tray {
                             corrections,
                         );
                     }
-                    Handler::Unread => return (Some(target.clone()), unread_window(), false),
+                    Handler::Unread => {
+                        self.reply = Some(reply_speech::UNREAD_WINDOW);
+                        return (Some(target.clone()), unread_window(), false);
+                    }
                     Handler::Grammar => {}
                 }
             }
@@ -13878,6 +14162,11 @@ mod tray {
             self.note.take()
         }
 
+        /// What to say aloud for the last task (see [`Ended::reply`]).
+        pub fn take_reply(&mut self) -> Option<&'static str> {
+            self.reply.take()
+        }
+
         #[allow(clippy::too_many_arguments)]
         fn plan(
             &mut self,
@@ -13913,7 +14202,8 @@ mod tray {
                 SettingsFile::default_location().map_or(Ok(ModelSettings::Off), |file| file.load())
             };
             let install = LocalInstall::default_root().map(LocalInstall::new);
-            let choice = saved_choice(saved_cloud(), install.as_ref());
+            let cloud_now = saved_cloud();
+            let choice = saved_choice(cloud_now.clone(), install.as_ref());
             // The settings are read again before each request, so switching the cloud
             // model off in the Models window stops a running task.
             let model_on = {
@@ -13924,21 +14214,33 @@ mod tray {
             let mut local_model;
             let mut unready;
             let model: &mut dyn Model = match choice {
-                Choice::None(message) => return needs_model(&message),
+                Choice::None(message) => {
+                    self.reply = Some(reply_speech::not_started(
+                        &message,
+                        target.is_some(),
+                        &cloud_now,
+                    ));
+                    return needs_model(&message);
+                }
                 Choice::Cloud(settings) => {
                     match models::open(&settings, CredentialStore::default()) {
                         Ok(Some(model)) => {
                             cloud_model = model;
                             &mut cloud_model
                         }
-                        Ok(None) => return needs_model(NEEDS_MODEL),
+                        Ok(None) => {
+                            self.reply = Some(reply_speech::NO_MODEL);
+                            return needs_model(NEEDS_MODEL);
+                        }
                         Err(failure) => {
+                            self.reply = Some(reply_speech::model_failure(failure));
                             return not_run(format!("{} {NOTHING_RUN}", failure.message()));
                         }
                     }
                 }
                 Choice::Local(spec) => {
                     let Some(install) = install else {
+                        self.reply = Some(reply_speech::LOCAL_NOT_DOWNLOADED);
                         return needs_model(NOT_DOWNLOADED);
                     };
                     let wanted = LocalModel::new(LocalModelConfig::new(install, spec.clone()));
@@ -13948,6 +14250,7 @@ mod tray {
                             &mut *local_model
                         }
                         Err(failed) => {
+                            self.reply = Some(reply_speech::LOCAL_PROBLEM);
                             unready = failed;
                             &mut unready
                         }
@@ -13961,6 +14264,7 @@ mod tray {
                 ) {
                     Ok(scope) => scope,
                     Err(_) => {
+                        self.reply = Some(reply_speech::UNREAD_WINDOW);
                         return not_run(format!("Could not connect to \"{}\".", target.title));
                     }
                 },
@@ -13990,6 +14294,7 @@ mod tray {
             );
             let window = desk.window();
             self.note = ended.note;
+            self.reply = ended.reply;
             if ended.asked {
                 self.asked.keep(
                     window.as_ref().map_or(0, |window| window.hwnd),
@@ -14764,6 +15069,31 @@ mod tray {
                 result.message.starts_with("No app window is in front"),
                 "{}",
                 result.message
+            );
+        }
+
+        #[test]
+        fn a_guide_question_with_no_window_is_spoken() {
+            let mut tasks = Tasks::default();
+            let (window, result, asked) = tasks.run(
+                None,
+                "where is Word Wrap in Notepad",
+                false,
+                None,
+                false,
+                &mut NoPresenter,
+                &mut |_| None,
+                &|_| {},
+                &|| false,
+                &|_| {},
+                &CorrectionLine::default(),
+            );
+            assert_eq!((window, asked), (None, false));
+            assert_eq!(result.outcome, StepOutcome::Unmatched);
+            assert_eq!(
+                tasks.take_reply(),
+                Some(reply_speech::NO_WINDOW_GUIDE),
+                "the no-window failure is delivered to the speaker, not lost"
             );
         }
     }

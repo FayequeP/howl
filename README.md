@@ -28,6 +28,11 @@ voice CLI can also replay a saved multi-step skill.
 - Pressing **Esc twice** within a second stops a command that is listening or
   still outlined. Each Esc also reaches the app in front, so a single Esc does
   not stop anything.
+- **Speak replies** in the tray menu reads Howl's answers, questions and
+  outcomes aloud, off by default. It uses Windows' own offline voice and says
+  only Howl's fixed short sentences: never what you typed, a field's contents,
+  a window's caption or a mail draft. A new reply replaces the one being
+  spoken, Esc twice silences it, and speaking never takes the focus.
 - The result is **Done** only when a change was observed; otherwise the tray
   says the command was sent but no change was confirmed.
 - **Preview first** in the tray menu, or "show me what you would do" before a
@@ -182,6 +187,14 @@ from the app you are using. Tap the shortcut instead to open a small box, type
 the command and press Enter; Esc closes the box. The command acts on the
 foreground window, or on the topmost app window when the foreground one cannot
 be used.
+
+While you are still speaking, Howl may start the one kind of step that cannot
+change data: opening or switching to an app your words already name, when the
+planner's trusted rules let it open without asking. Typing, clicking and any
+question wait for your final words. If the final words differ, the early launch
+is called off before it starts and nothing further runs on the app; an app that
+already opened stays open. Preview never starts anything early, and Stop calls
+off a pending launch and says whether an app had already opened.
 
 Each action is outlined on its control for one second before it runs. Press
 Esc twice within that second to stop it; Ctrl+Alt+Esc also stops a command
