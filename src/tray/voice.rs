@@ -100,8 +100,6 @@ pub(super) enum UpdateKind {
     Ask(planner::Ask),
     /// Say this fixed sentence aloud, from [`crate::reply_speech`].
     Speech(&'static str),
-    /// Stop the reply being spoken.
-    Hush,
     Finished(Box<Finished>),
 }
 

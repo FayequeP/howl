@@ -9,6 +9,7 @@ use crate::{
     activity_log::{ActivityLog, Entry, Typed},
     planner::{PlanTask, finish_replay},
     reply_speech,
+    safety_controls::{CONFIRM_TIMEOUT, StopCheck, native::confirm_yes_no},
     shell::{NAME_LIMIT, Presenter, Preview, brief, intent},
     skills_confirm::ask_through,
     voice::{Finished, UpdateKind},
@@ -129,29 +130,26 @@ pub(super) fn menu_choice(id: usize, names: &[String]) -> Option<MenuChoice> {
 }
 
 /// Say the delete question aloud, ask it, then delete a saved task if the answer is
-/// yes. `say` gets the fixed sentence and `hush` stops it; the answer is the box's,
-/// never speech.
+/// yes. `say` gets the fixed sentence; the answer is the box's, never speech. The box
+/// runs on the tray's own thread, so it takes the stop check itself: Esc twice while
+/// it is open closes it as No.
 pub(super) fn delete_asking(
     owner: Option<HWND>,
     name: &str,
     say: &dyn Fn(&'static str),
-    hush: &dyn Fn(),
+    stop: &StopCheck,
 ) -> SkillReply {
-    delete_asking_with(name, say, hush, &|question| {
-        ask_yes_no(owner, question, w!("Howl · Delete saved task"))
+    delete_asking_with(name, say, &|question| unsafe {
+        confirm_yes_no(owner.unwrap_or_default(), question, CONFIRM_TIMEOUT, stop)
     })
 }
 
 fn delete_asking_with(
     name: &str,
     say: &dyn Fn(&'static str),
-    hush: &dyn Fn(),
     ask: &dyn Fn(&str) -> bool,
 ) -> SkillReply {
     say(reply_speech::DELETE_SAVED);
-    // The box below is modal on this thread, so the tray's own loop cannot take
-    // an Esc-twice Stop while it is open: hush the question just before it.
-    hush();
     let question = format!("Delete the saved task \"{name}\"? This cannot be undone.");
     if !ask(&question) {
         return SkillReply {
@@ -263,11 +261,10 @@ pub(super) fn handle(
         SkillCommand::Save(name) => session::save(&mut store, journal, &name),
         SkillCommand::List => session::list(&store),
         SkillCommand::Delete(name) => match store.task(&name) {
-            Some(task) => delete_asking(
-                None,
+            Some(task) => delete_asking_with(
                 &task.name.clone(),
                 &|text| post(UpdateKind::Speech(text)),
-                &|| post(UpdateKind::Hush),
+                &|question| ask_yes_no(None, question, w!("Howl · Delete saved task")),
             ),
             None => SkillReply {
                 message: format!("No saved task is called \"{name}\"."),
@@ -580,24 +577,26 @@ mod tests {
 
     #[test]
     fn deleting_a_saved_task_asks_aloud() {
-        let said = std::cell::RefCell::new(Vec::new());
-        let hushed = std::cell::Cell::new(0);
+        let events = std::cell::RefCell::new(Vec::new());
         let asked = std::cell::RefCell::new(Vec::new());
         let reply = delete_asking_with(
             "morning",
-            &|text| said.borrow_mut().push(text),
-            &|| hushed.set(hushed.get() + 1),
+            &|text| events.borrow_mut().push(format!("say {text}")),
             &|question| {
+                // The question plays while the box is open: nothing hushed it.
+                assert!(
+                    !events.borrow().iter().any(|event| event == "stop"),
+                    "no stop arrives between the say and the box closing"
+                );
                 asked.borrow_mut().push(question.to_owned());
                 false
             },
         );
         assert_eq!(
-            *said.borrow(),
-            [reply_speech::DELETE_SAVED],
+            *events.borrow(),
+            [format!("say {}", reply_speech::DELETE_SAVED)],
             "the question is said before the box opens"
         );
-        assert_eq!(hushed.get(), 1, "and hushed before the box opens");
         assert_eq!(
             *asked.borrow(),
             ["Delete the saved task \"morning\"? This cannot be undone.".to_owned()]
@@ -605,34 +604,6 @@ mod tests {
         assert_eq!(reply.message, "Kept \"morning\".");
         assert_eq!(reply.wolf, WolfState::NotConfirmed);
         assert!(!reply.done);
-    }
-
-    #[test]
-    fn no_speech_plays_while_the_delete_question_box_is_open() {
-        let events = std::cell::RefCell::new(Vec::new());
-        let reply = delete_asking_with(
-            "morning",
-            &|text| events.borrow_mut().push(format!("say {text}")),
-            &|| events.borrow_mut().push("hush".to_owned()),
-            &|_question| {
-                // While the box is open the speaker is idle: the last thing done
-                // to it was the hush, and nothing is said until it closes.
-                assert_eq!(
-                    events.borrow().last().map(String::as_str),
-                    Some("hush"),
-                    "nothing is spoken while the box is open"
-                );
-                false
-            },
-        );
-        assert_eq!(
-            *events.borrow(),
-            [
-                format!("say {}", reply_speech::DELETE_SAVED),
-                "hush".to_owned()
-            ]
-        );
-        assert_eq!(reply.message, "Kept \"morning\".");
     }
 
     #[test]

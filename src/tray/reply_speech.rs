@@ -248,6 +248,7 @@ pub fn outcome_sentence(outcome: Option<StepOutcome>) -> &'static str {
         Some(StepOutcome::ActionFailed(_)) => FAILED,
         Some(StepOutcome::Stopped) => STOPPED,
         Some(StepOutcome::Skipped) => "Skipped.",
+        Some(StepOutcome::UnreadWindow) => UNREAD_WINDOW,
         Some(StepOutcome::Shown) => "Here it is.",
         Some(StepOutcome::Unmatched) => "I couldn't do that.",
         Some(StepOutcome::Ambiguous) => "More than one control matched, so I asked which.",
@@ -900,6 +901,60 @@ mod tests {
         let voice = ReplyVoice::new(false, heard.clone());
         voice.reply(DONE);
         assert!(heard.take().is_empty(), "and says nothing");
+    }
+
+    #[test]
+    fn a_failure_with_no_target_is_spoken() {
+        // The real guide parser decides which no-window case this is.
+        let guide = "where is Word Wrap in Notepad";
+        let shown = crate::planner::without_window(guide).expect("a guide question");
+        assert_eq!(shown.outcome, StepOutcome::Unmatched);
+        assert!(shown.message.contains("No app window"));
+        let said = no_window(guide);
+        assert_eq!(said, NO_WINDOW_GUIDE);
+        assert!(said.contains("window"), "{said}");
+        assert_ne!(said, outcome_sentence(None), "not the generic failure");
+
+        let ordinary = "open the file and rename it";
+        assert!(crate::planner::without_window(ordinary).is_none());
+        assert_eq!(no_window(ordinary), NO_WINDOW);
+    }
+
+    #[test]
+    fn esc_twice_during_the_delete_question_stops_speech_and_answers_no() {
+        use crate::{
+            activity_log::{ActivityLog, Answer},
+            safety_controls::{CONFIRM_TIMEOUT, TaskControls, ask_timed},
+        };
+        let heard = Recorded::default();
+        let voice = ReplyVoice::new(true, heard.clone());
+        let controls = TaskControls::new(ActivityLog::new(None));
+        let stop = controls.any_stop_check();
+        voice.reply(DELETE_SAVED);
+        // The Yes/No box is open while the question plays; Esc twice reaches its loop.
+        let answer = ask_timed(
+            &stop,
+            CONFIRM_TIMEOUT,
+            || {
+                controls.note_asking_stop();
+                (false, Duration::from_millis(300))
+            },
+            || {},
+        );
+        voice.stop();
+        assert_eq!(answer, Answer::Stopped, "Esc twice answers No");
+        assert_ne!(answer, Answer::Approved);
+        let heard = heard.take();
+        assert_eq!(
+            heard.get(..2),
+            Some(["stop".to_owned(), format!("say {DELETE_SAVED}")].as_slice()),
+            "the question played first"
+        );
+        assert_eq!(
+            heard.last().map(String::as_str),
+            Some("stop"),
+            "then it was stopped"
+        );
     }
 
     #[test]

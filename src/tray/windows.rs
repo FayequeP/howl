@@ -1056,7 +1056,6 @@ impl App {
                 UpdateKind::Confirm(question) => self.confirm_saved_step(*question),
                 UpdateKind::Ask(ask) => self.answer_step(ask),
                 UpdateKind::Speech(text) => self.say(text),
-                UpdateKind::Hush => self.hush(),
                 UpdateKind::Finished(mut finished) => {
                     let demo = update.id == self.demo_request;
                     if demo {
@@ -1338,13 +1337,16 @@ impl App {
                     return;
                 }
                 self.watch_speech();
+                let stop = self.controls.any_stop_check();
                 let speech = &self.speech;
                 let reply = saved::delete_asking(
                     Some(self.command),
                     &name,
                     &|text| speech.reply(text),
-                    &|| speech.stop(),
+                    &stop,
                 );
+                self.controls.clear_asking_stop();
+                self.hush();
                 if !self.begin_saved_task(None) {
                     unsafe { set_text(self.result, &reply.message) };
                     return;

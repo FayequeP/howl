@@ -1688,6 +1688,9 @@ impl State<'_, '_> {
                 Execution::Failed("Howl never runs administrator actions".into())
             }
             StepOutcome::Stopped => Execution::Failed(STOPPED_BY_USER.into()),
+            StepOutcome::UnreadWindow => {
+                Execution::Failed("the window could not be read yet".into())
+            }
             StepOutcome::Skipped => Execution::Failed(SKIPPED_BY_USER.into()),
             StepOutcome::ActionFailed(ActionError::Interrupted) => Execution::Unfinished(format!(
                 "the action on \"{name}\" failed ({:?})",
@@ -2591,7 +2594,7 @@ pub const ROUTE_READS: usize = 3;
 /// What the tray reports for [`Handler::Unread`]: nothing ran.
 pub fn unread_window() -> StepResult {
     StepResult {
-        outcome: StepOutcome::Blocked,
+        outcome: StepOutcome::UnreadWindow,
         message: "Howl could not read this window yet, so it did nothing. Try again.".into(),
         clarification: None,
         confirmation: None,
@@ -5182,7 +5185,7 @@ mod tests {
     }
 
     #[test]
-    fn each_ended_reason_is_spoken_as_itself() {
+    fn planner_failures_speak_their_own_reason() {
         let planned = task("fill the form");
         let no_target = |_: &Op| None;
         let said = |outcome, halt, stopped| {
@@ -6658,7 +6661,7 @@ mod tests {
             rig.desk.windows[1].cold = vec![TreeQuality::Unavailable; ROUTE_READS];
             let mut model = model(&[]);
             let result = tray_instruction(&mut rig, text, &mut model);
-            assert_eq!(result.outcome, StepOutcome::Blocked, "{text}");
+            assert_eq!(result.outcome, StepOutcome::UnreadWindow, "{text}");
             assert!(!result.executed_any, "{text}");
             assert!(rig.actions().is_empty(), "{text}");
             assert!(model.prompts.is_empty(), "{text}");
@@ -6691,7 +6694,7 @@ mod tests {
             Handler::Unread => unread_window(),
             _ => tray_instruction(&mut rig, text, &mut model),
         };
-        assert_eq!(result.outcome, StepOutcome::Blocked);
+        assert_eq!(result.outcome, StepOutcome::UnreadWindow);
         assert!(
             rig.actions().is_empty(),
             "the next attach would have run clause 1"
@@ -6737,7 +6740,7 @@ mod tests {
         assert!(takes_over(short, &result, None, false), "{result:?}");
         let (result, actions) = retry(short, 1 + ROUTE_READS);
         assert!(actions.is_empty());
-        assert_eq!(result.outcome, StepOutcome::Blocked);
+        assert_eq!(result.outcome, StepOutcome::UnreadWindow);
         let (result, actions) = retry("type Hello from Howl into Text Editor, then click View", 1);
         assert_eq!(
             actions,
@@ -6747,6 +6750,43 @@ mod tests {
             result.outcome,
             StepOutcome::Completed(Verification::Verified)
         );
+    }
+
+    #[test]
+    fn an_unreadable_window_on_a_grammar_retry_is_not_spoken_as_an_administrator_block() {
+        let mut rig = notepad_rig();
+        // Unreadable for the first grammar run and every retry read after it.
+        rig.desk.windows[1].cold = vec![TreeQuality::Unavailable; 1 + ROUTE_READS];
+        let shown = Cell::new(0);
+        let mut presenter = Recorder {
+            previews: &mut rig.previews,
+            logged: &rig.logged,
+            shown: &shown,
+            stop_after: usize::MAX,
+            focus: None,
+            drive: false,
+        };
+        let result = run_in_grammar(
+            rig.desk.scope(),
+            &mut presenter,
+            "type Hello from Howl, then click Word Wrap",
+            false,
+            None,
+            Duration::from_millis(50),
+            &mut || {},
+        );
+        assert_eq!(result.outcome, StepOutcome::UnreadWindow);
+        let said = reply_speech::sentence(
+            Some(result.outcome),
+            reply_speech::step_outcome(result.outcome, result.executed_any),
+            false,
+        );
+        assert_ne!(
+            said,
+            reply_speech::ADMIN,
+            "an unread window is not an administrator block"
+        );
+        assert_eq!(said, reply_speech::UNREAD_WINDOW);
     }
 
     #[test]

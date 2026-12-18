@@ -1068,6 +1068,9 @@ fn action_result(
         },
         StepOutcome::Shown => format!("Here is \"{shown_name}\"."),
         StepOutcome::ActionFailed(_) => format!("Could not act on \"{shown_name}\"."),
+        StepOutcome::UnreadWindow => {
+            "Howl could not read this window yet, so it did nothing. Try again.".to_string()
+        }
         StepOutcome::Completed(Verification::Verified) => match &report.gesture {
             Some(gesture) => gesture.done(&shown_name),
             None => verified_summary(&shown_name, &operation),
