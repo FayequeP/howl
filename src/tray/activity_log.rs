@@ -790,7 +790,7 @@ fn desktop_action(operation: &DesktopOperation, typed: &Typed) -> String {
 }
 
 /// A window by its program, never by its title, and without the text in `typed`.
-fn window_label(process: Option<&str>, typed: &Typed) -> String {
+pub fn window_label(process: Option<&str>, typed: &Typed) -> String {
     match process_stem(process.unwrap_or("")) {
         stem if stem.is_empty() => "a window".to_string(),
         stem => format!("the {} window", typed.hide(&stem)),

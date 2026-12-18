@@ -482,9 +482,8 @@ impl State<'_, '_> {
                 {
                     op.control().map_or_else(|| "control".to_owned(), target)
                 }
-                Slot::Option(text) | Slot::App(text) | Slot::Window(text) => {
-                    safety::quote(&typed.hide(text), 60)
-                }
+                Slot::Window(_) => activity_log::window_label(None, &typed),
+                Slot::Option(text) | Slot::App(text) => safety::quote(&typed.hide(text), 60),
             }),
         };
         let action = match (op, loop_operation(op)) {
@@ -4074,7 +4073,7 @@ mod tests {
         assert_eq!(
             fields(&lines[0]),
             [
-                "instruction: Click edit box (edit) in \"Contact us - Example Shop\"",
+                "instruction: Click edit box (edit) in a window",
                 "control: edit box",
                 "action: click",
                 "result: done",
@@ -4084,7 +4083,7 @@ mod tests {
         assert_eq!(
             fields(&lines[1]),
             [
-                "instruction: Type \"[typed text hidden]\" into edit box (edit) in \"Contact us - Example Shop\"",
+                "instruction: Type \"[typed text hidden]\" into edit box (edit) in a window",
                 "control: edit box",
                 "action: type 21 characters (text not logged)",
                 "result: done",
@@ -4116,7 +4115,7 @@ mod tests {
         for line in &lines {
             assert_eq!(
                 fields(line)[0],
-                "instruction: Type \"[typed text hidden]\" into edit box (edit) in \"Contact us - Example Shop\"",
+                "instruction: Type \"[typed text hidden]\" into edit box (edit) in a window",
                 "{line}"
             );
         }
@@ -4190,6 +4189,25 @@ mod tests {
         assert!(!lines.is_empty());
         for line in lines {
             assert!(!line.contains(value), "{value} leaked into {line}");
+        }
+    }
+
+    /// A click and a write log the window neutrally: its caption can hold a private
+    /// document name or mailto data that the activity log never keeps.
+    #[test]
+    fn a_click_and_a_write_never_log_the_window_caption() {
+        let lines = logged_run(
+            "PrivateDraft - mailto:fake@example.invalid",
+            &[(Role::Button, "Search"), (Role::Edit, "Query")],
+            &[
+                r#"{"act":STEP,"step":STEP,"do":"click","control":1}"#,
+                r#"{"act":STEP,"step":STEP,"do":"type","name":"Query","text":"Lima"}"#,
+            ],
+            "Search for Lima",
+        );
+        assert_eq!(lines.len(), 2, "{lines:#?}");
+        for value in ["PrivateDraft", "mailto:", "fake@example.invalid", "Lima"] {
+            assert_hidden(&lines, value);
         }
     }
 
@@ -4437,10 +4455,7 @@ mod tests {
         for line in &lines {
             assert!(!line.contains("4417"), "the typed text leaked into {line}");
         }
-        assert!(
-            lines[0].contains("in \"[typed text hidden] - Search\""),
-            "{lines:#?}"
-        );
+        assert!(lines[0].contains("in a window"), "{lines:#?}");
     }
 
     #[test]
@@ -4546,7 +4561,7 @@ mod tests {
                 "private-choice-418",
                 "choose the currently listed entry",
                 r#"{"act":1,"step":1,"do":"select","control":1,"option":"private-choice-418","confirm":"Check first"}"#,
-                "instruction: Choose control in control (other) in \"Order - Example Shop\"",
+                "instruction: Choose control in control (other) in a window",
                 "control: control",
             ),
             (
@@ -4554,7 +4569,7 @@ mod tests {
                 "12",
                 "scroll the quantity list",
                 r#"{"act":1,"step":1,"do":"scroll","control":1,"lines":12,"confirm":"Check first"}"#,
-                "instruction: Scroll control (other) by 12 lines in \"Order - Example Shop\"",
+                "instruction: Scroll control (other) by 12 lines in a window",
                 "control: control",
             ),
             (
@@ -4562,7 +4577,7 @@ mod tests {
                 "418",
                 "open the quantity list",
                 r#"{"act":1,"step":1,"do":"click","control":1,"confirm":"Check first"}"#,
-                "instruction: Click control (other) in \"Order 418\"",
+                "instruction: Click control (other) in a window",
                 "control: control",
             ),
             (
@@ -4571,7 +4586,7 @@ mod tests {
                 &long_instruction,
                 r#"{"act":1,"step":1,"do":"click","control":1,"confirm":"Check first"}"#,
                 "instruction: Click \"Number of boxes in this order, counted per carton at the dep…\" \
-                 (other) in \"Order - Example Shop\"",
+                 (other) in a window",
                 &long_control,
             ),
         ];
@@ -4784,7 +4799,7 @@ mod tests {
     #[test]
     fn each_answer_to_a_planner_step_question_is_logged_with_its_own_wording() {
         let asked = [
-            "instruction: Click \"Send message\" (button) in \"Contact us - Example Shop\"",
+            "instruction: Click \"Send message\" (button) in a window",
             "control: Send message",
             "action: click",
         ];
