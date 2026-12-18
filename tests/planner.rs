@@ -1709,27 +1709,34 @@ fn a_name_must_match_exactly_and_a_missing_one_holds() {
 }
 
 #[test]
-fn a_key_the_user_asked_to_press_is_refused_as_text() {
+fn a_key_the_instruction_names_is_typed_only_after_a_question() {
     for (text, instruction) in [
         ("Ctrl + A", "Clear and press Ctrl + A"),
-        ("ctrl+a", "press ctrl+a"),
-        ("Enter", "press Enter"),
-        ("Enter", "then hit the Enter key"),
-        ("Tab", "key Tab to move on"),
+        ("Ctrl+A", "press down Ctrl+A"),
+        ("Ctrl+A", "use Ctrl+A to select all"),
+        ("Ctrl+A", "Ctrl+A to select all"),
+        ("Enter", "tap Enter"),
+        ("Escape", "push Escape"),
+        ("Ctrl+A", "select all the text with Ctrl+A"),
+        ("Ctrl+A", r#"Press "Ctrl+A""#),
+        ("Ctrl+A", "Type Ctrl+A into the address"),
+        ("Home", "Type Home into the Address field"),
     ] {
         let rig = typed(text, instruction);
-        assert!(
-            rig.executed().is_empty(),
-            "{instruction:?}: {:?}",
-            rig.executed()
-        );
-        assert!(
-            rig.prompt(2).contains(&format!(
-                "Line 2 was rejected: {text:?} is a key, not text to type; use press for keys."
-            )),
-            "{instruction:?}: {}",
-            rig.prompt(2)
-        );
+        let asked: Vec<Impact> = rig.approver.requests.iter().map(|r| r.impact).collect();
+        assert_eq!(asked, [Impact::Unrequested], "{instruction:?}");
+        assert_eq!(rig.screen.value(17), text, "{instruction:?}");
+
+        let act = format!(r#"{{"act":1,"step":1,"do":"type","control":17,"text":"{text}"}}"#);
+        let mut rig =
+            Rig::new(|model| model.lines(&[r#"{"step":1,"goal":"The address is set"}"#, &act]));
+        rig.approver = ScriptedApprover::new(&rig.trace, &[Approval::Declined]);
+        assert!(matches!(
+            rig.run(&mut task(instruction)),
+            Outcome::Declined(_)
+        ));
+        assert_eq!(rig.screen.value(17), "", "{instruction:?}");
+        assert!(rig.executed().is_empty(), "{instruction:?}");
     }
 }
 

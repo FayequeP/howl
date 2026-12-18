@@ -3,7 +3,10 @@ use super::{
     boundary::{Control, Snapshot},
 };
 use crate::{
-    actions::open::{self, Opening, Target},
+    actions::{
+        desktop::{Chord, ChordError},
+        open::{self, Opening, Target},
+    },
     commands::{asks_to_save, drop_impact, named_impact, names_only_format, names_only_no},
     safety::contract::Impact as ProductImpact,
 };
@@ -658,8 +661,9 @@ pub fn describe_with(op: &Op, snapshot: &Snapshot, show: &dyn Fn(Slot<'_>) -> St
 
 /// The approval to ask for before `action` plays, if any. Trusted
 /// classification decides; the model's `confirm` can only add a request. Typing
-/// text that none of the user's `instructions` contains also asks, and an action
-/// classified routine asks as `floor` when the floor is not routine.
+/// text that none of the user's `instructions` contains, or that reads as a key,
+/// also asks, and an action classified routine asks as `floor` when the floor is
+/// not routine.
 pub fn approval_for(
     action: &Action,
     snapshot: &Snapshot,
@@ -667,7 +671,9 @@ pub fn approval_for(
     floor: Impact,
 ) -> Option<ApprovalRequest> {
     let impact = match (classify(action, snapshot), &action.op) {
-        (Impact::Routine, Op::Type { text, .. }) if !given(text, instructions) => {
+        (Impact::Routine, Op::Type { text, .. })
+            if !given(text, instructions) || reads_as_keys(text) =>
+        {
             Impact::Unrequested
         }
         (Impact::Routine, _) => floor,
@@ -707,26 +713,86 @@ fn given(text: &str, instructions: &[String]) -> bool {
 }
 
 /// Whether `text` appears word for word in one of the user's `instructions`, ignoring
-/// case and spacing, other than as a key the user asks to press, hit or key.
+/// case and spacing.
 pub fn written(text: &str, instructions: &[String]) -> bool {
     let text = loose(text);
     !text.is_empty()
-        && instructions.iter().any(|line| {
-            let line = loose(line);
-            whole_runs(&line, &text).any(|at| {
-                let mut before = line[..at].split_whitespace().rev();
-                let verb = match before.next() {
-                    Some("the") => before.next(),
-                    word => word,
-                };
-                !verb.is_some_and(|verb| PRESS.contains(&verb))
-            })
-        })
+        && instructions
+            .iter()
+            .any(|line| whole_run(&loose(line), &text))
 }
 
-const PRESS: [&str; 7] = [
-    "press", "presses", "pressing", "hit", "hits", "hitting", "key",
-];
+/// Whether typing `text` would send a key's name where the model meant the key: the
+/// whole text reads as a key or chord in a common spelling, such as `Ctrl+A`,
+/// `Ctrl - A`, `control a`, `^a`, `{ENTER}`, `Escape`, `Page Up` or `Win+R`. One character,
+/// a modifier alone, and `+` before only digits are text.
+pub fn reads_as_keys(text: &str) -> bool {
+    let mut rest = text.trim();
+    if rest.chars().count() < 2 {
+        return false;
+    }
+    let mut spelled = String::new();
+    while let Some(modifier) = match rest.chars().next() {
+        Some('^') => Some("ctrl+"),
+        Some('%') => Some("alt+"),
+        Some('+') if !rest[1..].chars().all(|c| c.is_ascii_digit()) => Some("shift+"),
+        _ => None,
+    } {
+        spelled.push_str(modifier);
+        rest = &rest[1..];
+    }
+    let rest = rest
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+        .unwrap_or(rest);
+    spelled.push_str(rest);
+    let words: Vec<&str> = spelled.split_whitespace().collect();
+    [dashed(&spelled), dashed(&words.concat()), words.join("+")]
+        .iter()
+        .any(|keys| is_chord(keys))
+}
+
+/// Whether `keys` is a chord, counting one held with the Windows key, which a key
+/// press refuses but which is still a key and not text.
+fn is_chord(keys: &str) -> bool {
+    match keys.parse::<Chord>() {
+        Ok(_) | Err(ChordError::SystemWide) => true,
+        Err(ChordError::WindowsKey) => {
+            let others: Vec<&str> = keys
+                .split('+')
+                .filter(|key| {
+                    !matches!(
+                        key.trim().to_ascii_lowercase().as_str(),
+                        "win" | "windows" | "super" | "meta" | "cmd"
+                    )
+                })
+                .collect();
+            others.len() < keys.split('+').count()
+                && !others.is_empty()
+                && is_chord(&others.join("+"))
+        }
+        Err(_) => false,
+    }
+}
+
+/// `text` with each `-` between two letters or digits read as the `+` of a chord.
+fn dashed(text: &str) -> String {
+    let characters: Vec<char> = text.chars().collect();
+    let joins = |at: Option<usize>| {
+        at.and_then(|at| characters.get(at))
+            .is_some_and(|c| c.is_alphanumeric())
+    };
+    characters
+        .iter()
+        .enumerate()
+        .map(
+            |(at, &c)| match c == '-' && joins(at.checked_sub(1)) && joins(Some(at + 1)) {
+                true => '+',
+                false => c,
+            },
+        )
+        .collect()
+}
 
 const QUOTES: &str = "\"'`()[]{}“”‘’«»";
 const SENTENCE: &str = ".,;:!?";
@@ -744,32 +810,25 @@ fn loose(text: &str) -> String {
 /// word, but neither between digits, as in 12:30; after it the end, a space, a quote
 /// or bracket, or sentence marks followed by one of those.
 fn whole_run(line: &str, run: &str) -> bool {
-    whole_runs(line, run).next().is_some()
-}
-
-/// Where `run` starts in `line` with nothing joined to either side, as [`whole_run`].
-fn whole_runs<'a>(line: &'a str, run: &'a str) -> impl Iterator<Item = usize> + 'a {
     let run_starts_numeric = run.chars().next().is_some_and(char::is_numeric);
-    line.match_indices(run)
-        .map(|(at, _)| at)
-        .filter(move |&at| {
-            let mut before = line[..at].chars().rev();
-            let starts = match (before.next(), before.next()) {
-                (None, _) => true,
-                (Some(':'), label) => !(label.is_some_and(char::is_numeric) && run_starts_numeric),
-                (Some('='), Some(label)) => {
-                    label.is_alphanumeric() && !(label.is_numeric() && run_starts_numeric)
-                }
-                (Some('='), None) => false,
-                (Some(c), _) => c == ' ' || QUOTES.contains(c),
-            };
-            let rest = line[at + run.len()..].trim_start_matches(|c| SENTENCE.contains(c));
-            let ends = rest
-                .chars()
-                .next()
-                .is_none_or(|c| c == ' ' || QUOTES.contains(c));
-            starts && ends
-        })
+    line.match_indices(run).any(|(at, _)| {
+        let mut before = line[..at].chars().rev();
+        let starts = match (before.next(), before.next()) {
+            (None, _) => true,
+            (Some(':'), label) => !(label.is_some_and(char::is_numeric) && run_starts_numeric),
+            (Some('='), Some(label)) => {
+                label.is_alphanumeric() && !(label.is_numeric() && run_starts_numeric)
+            }
+            (Some('='), None) => false,
+            (Some(c), _) => c == ' ' || QUOTES.contains(c),
+        };
+        let rest = line[at + run.len()..].trim_start_matches(|c| SENTENCE.contains(c));
+        let ends = rest
+            .chars()
+            .next()
+            .is_none_or(|c| c == ' ' || QUOTES.contains(c));
+        starts && ends
+    })
 }
 
 #[cfg(test)]

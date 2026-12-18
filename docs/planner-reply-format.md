@@ -43,7 +43,7 @@ after a step line (rule 1).
 | `control` | act | Id of a control in the controls table of the current turn |
 | `name` | act (click, type, toggle), instead of `control` | The visible name of a control on a screen an earlier action of the reply will open, 1 to 100 characters. Howl finds it when the action plays (see Named controls) |
 | `onto` | act (drag) | Id of the control in the same table to drop `control` onto |
-| `text` | act (type) | The text the field should hold afterwards (replaces what is there, so Howl asks first when the field already holds text; Howl also asks first when the text, ignoring case, spacing and surrounding quotes, is not a whole run of one of the user's instructions) |
+| `text` | act (type) | The text the field should hold afterwards (replaces what is there, so Howl asks first when the field already holds text; Howl also asks first when the text, ignoring case, spacing and surrounding quotes, is not a whole run of one of the user's instructions, or when it reads as a key or chord) |
 | `option` | act (select) | The visible name of the option to choose |
 | `keys` | act (press) | A key or chord: `enter`, `tab`, `ctrl+s`, `ctrl+shift+n`, `alt+f4` |
 | `lines` | act (scroll) | Lines to scroll, -99 to 99 and not 0; negative is up |
@@ -224,7 +224,7 @@ Problems, in the words Howl uses (`<...>` is filled in):
 | `"<do>" needs "<field>"` | e.g. `type` without `text` |
 | `"<do>" does not take "<field>"` | e.g. `click` with `text` |
 | `"<keys>" is not a key or chord like "enter" or "ctrl+s"` | Bad `keys` |
-| `"<text>" is a key, not text to type; use press for keys` | `type` whose whole text reads as a key or chord, such as `ctrl+a`, `Ctrl - A`, `control a`, `^a`, `{ENTER}`, `Escape`, `Page Up` or `Win+R`, unless the user's instruction holds that text other than right after press, hit or key (one character, a modifier alone, and `+` before only digits are text) |
+| `"<text>" is a key, not text to type; use press for keys` | `type` whose whole text reads as a key or chord, such as `ctrl+a`, `Ctrl - A`, `control a`, `^a`, `{ENTER}`, `Escape`, `Page Up` or `Win+R`, unless the user's instruction holds that text; when it does, Howl asks before typing it (one character, a modifier alone, and `+` before only digits are text) |
 | `nothing may follow "<ask or done>"` | A line after `ask` or `done` |
 | `step <n> is not in the plan; write its step line first` | act for an undeclared step |
 | `step <n> is not in the plan` | cancel for an undeclared step |

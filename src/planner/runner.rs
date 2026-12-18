@@ -10,10 +10,7 @@ use super::{
     reply::{LineError, Record, ReplyParser},
     safety::{self, ApprovalRequest, Impact},
 };
-use crate::{
-    actions::desktop::{Chord, ChordError},
-    commands,
-};
+use crate::commands;
 use std::{collections::HashMap, fmt, time::Duration};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -379,7 +376,7 @@ impl Task {
                                 op: Op::Type { text, .. },
                                 ..
                             }) = &record
-                                && reads_as_keys(text)
+                                && safety::reads_as_keys(text)
                                 && !safety::written(text, self.user_instructions())
                             {
                                 error = Some(LineError {
@@ -669,78 +666,6 @@ fn named(op: &Op, name: &str, table: &Snapshot) -> Result<ControlId, String> {
             found.len()
         )),
     }
-}
-
-/// Whether typing `text` would send a key's name where the model meant the key: the
-/// whole text reads as a key or chord in a common spelling, such as `Ctrl+A`,
-/// `Ctrl - A`, `control a`, `^a`, `{ENTER}`, `Escape`, `Page Up` or `Win+R`. One character,
-/// a modifier alone, and `+` before only digits are text.
-fn reads_as_keys(text: &str) -> bool {
-    let mut rest = text.trim();
-    if rest.chars().count() < 2 {
-        return false;
-    }
-    let mut spelled = String::new();
-    while let Some(modifier) = match rest.chars().next() {
-        Some('^') => Some("ctrl+"),
-        Some('%') => Some("alt+"),
-        Some('+') if !rest[1..].chars().all(|c| c.is_ascii_digit()) => Some("shift+"),
-        _ => None,
-    } {
-        spelled.push_str(modifier);
-        rest = &rest[1..];
-    }
-    let rest = rest
-        .strip_prefix('{')
-        .and_then(|rest| rest.strip_suffix('}'))
-        .unwrap_or(rest);
-    spelled.push_str(rest);
-    let words: Vec<&str> = spelled.split_whitespace().collect();
-    [dashed(&spelled), dashed(&words.concat()), words.join("+")]
-        .iter()
-        .any(|keys| is_chord(keys))
-}
-
-/// Whether `keys` is a chord, counting one held with the Windows key, which a key
-/// press refuses but which is still a key and not text.
-fn is_chord(keys: &str) -> bool {
-    match keys.parse::<Chord>() {
-        Ok(_) | Err(ChordError::SystemWide) => true,
-        Err(ChordError::WindowsKey) => {
-            let others: Vec<&str> = keys
-                .split('+')
-                .filter(|key| {
-                    !matches!(
-                        key.trim().to_ascii_lowercase().as_str(),
-                        "win" | "windows" | "super" | "meta" | "cmd"
-                    )
-                })
-                .collect();
-            others.len() < keys.split('+').count()
-                && !others.is_empty()
-                && is_chord(&others.join("+"))
-        }
-        Err(_) => false,
-    }
-}
-
-/// `text` with each `-` between two letters or digits read as the `+` of a chord.
-fn dashed(text: &str) -> String {
-    let characters: Vec<char> = text.chars().collect();
-    let joins = |at: Option<usize>| {
-        at.and_then(|at| characters.get(at))
-            .is_some_and(|c| c.is_alphanumeric())
-    };
-    characters
-        .iter()
-        .enumerate()
-        .map(
-            |(at, &c)| match c == '-' && joins(at.checked_sub(1)) && joins(Some(at + 1)) {
-                true => '+',
-                false => c,
-            },
-        )
-        .collect()
 }
 
 fn unusable_target(controls: &[u32], snapshot: &Snapshot) -> Option<String> {
