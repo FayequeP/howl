@@ -38,6 +38,8 @@ const ZIPLINE_HEADER: &str = "Zipline activity log. Text only: no screenshots, a
 pub const HIDDEN_TEXT: &str = "[typed text hidden]";
 /// The action of a key press that types a character, which could spell out text.
 pub const CHARACTER_KEY: &str = "press 1 character key (key not logged)";
+/// Quote marks a model may put around a target or label.
+const QUOTES: &str = "\"'\u{2018}\u{2019}\u{201c}\u{201d}\u{ab}\u{bb}`";
 /// Shown in place of words that came from the user's notes or recent tasks.
 pub const NOTE_TEXT: &str = "[from your notes]";
 /// Shown in place of an instruction that may hold typed text Howl could not pick out.
@@ -426,59 +428,78 @@ fn instruction_after(clause: &str, operation: Option<&Operation>, typed: &Typed)
     }
 }
 
-/// An instruction as Howl may keep it in memory for the next task's model: every value
-/// typed so far, in `typed`, hidden as [`Typed::hide`] hides it, and a mail draft or a
-/// link's query as [`open::for_log`] hides them. It is hidden whole when it names a
-/// sign-in or a secret, whatever was picked out; when a short typed value is still in
-/// it inside a longer word, where it cannot be picked out; and when none was found in
-/// one that asks to type, since its text cannot be told apart.
+/// An instruction as Howl may keep it in memory for the next task's model. It fails
+/// closed: it is hidden whole when it names a sign-in or a secret, and when, after every
+/// span is hidden, any value typed so far, or any four characters in a row of one, is
+/// still in it, or a short value inside a longer word. The spans are found on the
+/// instruction as the user wrote it and merged where they overlap, then hidden in one
+/// pass: each value in `typed` (one of three or more characters wherever it occurs, a
+/// shorter one as a whole word, as [`Typed::hide`] finds them), and a mail draft or a
+/// link's query from where [`open::for_log`] starts hiding it. One that asks to type
+/// and holds no such span is hidden whole too, since its text cannot be told apart.
 pub fn remembered_instruction(clause: &str, typed: &Typed) -> String {
     if mentions_sign_in(clause) {
         return HIDDEN_INSTRUCTION.to_string();
     }
     let clause = clause.trim();
     let (parts, words) = typed.split(None);
-    // Where open::for_log starts hiding a draft or a query, found on the text as the
-    // user wrote it, as the typed values are matched, so neither masking breaks the
-    // other's match.
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for (at, _) in clause.char_indices() {
+        let lengths = parts
+            .iter()
+            .filter_map(|part| prefix_match(&clause[at..], part))
+            .chain(
+                words
+                    .iter()
+                    .filter_map(|word| whole_match(clause, at, word, "")),
+            );
+        spans.extend(
+            lengths
+                .filter(|length| *length > 0)
+                .map(|length| (at, at + length)),
+        );
+    }
     let logged = open::for_log(clause);
     let private = ["[draft hidden]", "[query hidden]"]
         .into_iter()
         .find_map(|marker| logged.strip_suffix(marker).map(|head| (head.len(), marker)));
-    let (head, tail) = match private {
-        Some((cut, marker)) => {
-            // A typed value that runs past the cut is hidden from where it starts.
-            let crossing = clause[..cut].char_indices().map(|(at, _)| at).find(|&at| {
-                parts
-                    .iter()
-                    .filter_map(|part| prefix_match(&clause[at..], part))
-                    .chain(
-                        words
-                            .iter()
-                            .filter_map(|word| whole_match(clause, at, word, "")),
-                    )
-                    .any(|length| at + length > cut)
-            });
-            match crossing {
-                Some(at) => (&clause[..at], HIDDEN_TEXT),
-                None => (&clause[..cut], marker),
-            }
+    if let Some((cut, _)) = private {
+        spans.push((cut, clause.len()));
+    }
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in spans {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
         }
-        None => (clause, ""),
+    }
+    let mut kept = String::with_capacity(clause.len());
+    let mut at = 0;
+    for &(start, end) in &merged {
+        kept.push_str(&clause[at..start]);
+        kept.push_str(match private {
+            Some((cut, marker)) if (start, end) == (cut, clause.len()) => marker,
+            _ => HIDDEN_TEXT,
+        });
+        at = end;
+    }
+    kept.push_str(&clause[at..]);
+    let rest = kept
+        .replace(HIDDEN_TEXT, "\0")
+        .replace("[draft hidden]", "\0")
+        .replace("[query hidden]", "\0");
+    let found = |value: &[Glyph]| {
+        rest.char_indices()
+            .any(|(at, _)| prefix_match(&rest[at..], value).is_some())
     };
-    let hidden = hide(head, &parts, &words);
-    let kept = hidden.as_deref().unwrap_or(head).replace(HIDDEN_TEXT, "\0");
-    let inside_a_word = words.iter().any(|word| {
-        kept.char_indices()
-            .any(|(at, _)| prefix_match(&kept[at..], word).is_some())
+    let still_typed = parts.iter().chain(&words).any(|value| {
+        found(value) || value.len() >= 4 && value.windows(4).any(|piece| found(piece))
     });
-    match hidden {
-        _ if inside_a_word => HIDDEN_INSTRUCTION.to_string(),
-        Some(hidden) => format!("{hidden}{tail}"),
-        None if tail != HIDDEN_TEXT && (is_dictation(clause) || mentions_typing(clause)) => {
-            HIDDEN_INSTRUCTION.to_string()
-        }
-        None => format!("{head}{tail}"),
+    match merged.is_empty() {
+        _ if still_typed => HIDDEN_INSTRUCTION.to_string(),
+        true if is_dictation(clause) || mentions_typing(clause) => HIDDEN_INSTRUCTION.to_string(),
+        _ => kept,
     }
 }
 
@@ -721,30 +742,52 @@ fn fold(text: &str) -> String {
 }
 
 /// `text`, a target or label a model wrote, or [`NOTE_TEXT`] in its place when any part
-/// of it may come only from `noted` (the user's notes and recent tasks): a word of two
-/// or more letters or digits of a note that `known` (the user's own words and the
-/// screen) does not hold as a whole word stands in it as a whole word, or the whole of
-/// it is in a note and some word of it, of any length, is not known.
+/// of it may come only from `noted` (the user's notes and recent tasks). Text is split
+/// into words before each word is folded with [`fold`], on both sides. It is hidden
+/// when it holds, as a whole word, a word of two or more letters or digits of a note
+/// that `known` (the user's own words and the screen) does not hold as a whole word;
+/// when it holds a note's path or other word with marks inside it, such as `C:\R&D`,
+/// that `known` does not hold whole; or when the whole of it, without the quotes around
+/// it, is in a note and some word of it, of any length, is not known.
 pub fn hide_noted(text: &str, noted: &[String], known: &str) -> String {
-    let words_of = |text: &str| -> Vec<String> {
-        fold(text)
-            .split(|c: char| !c.is_alphanumeric())
+    let words_of = |text: &str| -> Vec<(usize, String)> {
+        text.split(|c: char| !c.is_alphanumeric())
             .filter(|word| !word.is_empty())
-            .map(str::to_owned)
+            .map(|word| (word.chars().count(), fold(word)))
             .collect()
     };
-    let known = words_of(known);
-    let from_notes: Vec<Vec<Glyph>> = noted
+    let tokens_of = |text: &str| -> Vec<String> {
+        text.split_whitespace()
+            .map(|token| {
+                fold(token.trim_matches(|c: char| QUOTES.contains(c) || ",.;:!?()".contains(c)))
+            })
+            .filter(|token| token.chars().count() >= 2)
+            .collect()
+    };
+    let known_words: Vec<String> = words_of(known).into_iter().map(|(_, word)| word).collect();
+    let known_tokens = tokens_of(known);
+    let note_words: Vec<Vec<Glyph>> = noted
         .iter()
         .flat_map(|note| words_of(note))
-        .filter(|word| word.chars().count() >= 2 && !known.contains(word))
-        .map(|word| self::known(&word))
+        .filter(|(length, word)| *length >= 2 && !known_words.contains(word))
+        .map(|(_, word)| self::known(&word))
         .collect();
-    let whole = fold(text.trim());
+    let folded = fold(text);
+    let note_paths = noted
+        .iter()
+        .flat_map(|note| tokens_of(note))
+        .filter(|token| token.contains(|c: char| !c.is_alphanumeric()))
+        .any(|token| !known_tokens.contains(&token) && folded.contains(&token));
+    let whole = fold(
+        text.trim()
+            .trim_matches(|c: char| QUOTES.contains(c) || c.is_whitespace()),
+    );
     let in_a_note = !whole.is_empty()
         && noted.iter().any(|note| fold(note).contains(&whole))
-        && words_of(&whole).iter().any(|word| !known.contains(word));
-    match in_a_note || hide_as(text, &[], &from_notes, NOTE_TEXT).is_some() {
+        && words_of(&whole)
+            .iter()
+            .any(|(_, word)| !known_words.contains(word));
+    match note_paths || in_a_note || hide_as(text, &[], &note_words, NOTE_TEXT).is_some() {
         true => NOTE_TEXT.to_string(),
         false => text.to_string(),
     }
@@ -2727,6 +2770,10 @@ mod tests {
             let hidden = hide_noted(path, &[note.to_owned()], said);
             assert_eq!(hidden, NOTE_TEXT, "{path}");
         }
+        assert_eq!(
+            hide_noted("Ann stamp", &["Ann".to_owned()], "Open the annual report"),
+            NOTE_TEXT
+        );
         assert_eq!(
             hide_noted(
                 "Downloads",

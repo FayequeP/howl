@@ -4302,6 +4302,30 @@ mod tests {
     }
 
     #[test]
+    fn a_dotted_capital_i_note_word_never_reaches_the_activity_log() {
+        let mut planned = task("stamp the page");
+        let mut context = Context::default();
+        context.notes.set_about("My stamp name is İŞ");
+        planned.set_context(context);
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"The page is stamped"}"#,
+            r#"{"act":1,"step":1,"do":"click","at":[100,100],"what":"İŞ stamp"}"#,
+        ]])
+        .seeing();
+        let mut rig = canvas_rig();
+        rig.run(&mut planned, &mut model, true, usize::MAX);
+        assert!(
+            model.prompts[0]
+                .user
+                .contains("About the user: My stamp name is İŞ")
+        );
+        let lines = rig.log_lines().join("\n");
+        assert!(lines.contains("click at"), "{lines}");
+        assert!(!lines.contains("İŞ"), "{lines}");
+        assert!(lines.contains(activity_log::NOTE_TEXT), "{lines}");
+    }
+
+    #[test]
     fn a_window_with_a_full_table_is_shown_only_after_the_model_asks_to_inspect() {
         let mut rig = notepad_rig();
         rig.desk.canvas = Some(Canvas::blank(800, 600));
@@ -5911,6 +5935,68 @@ mod tests {
     }
 
     #[test]
+    fn history_never_keeps_any_part_of_typed_values_that_overlap_or_share_a_slash() {
+        let cases: [(&str, &[(&str, &str)]); 3] = [
+            (
+                "Split https://private.example.test/items?view=1 into the base URL with trailing slash and the request path with leading slash",
+                &[
+                    ("Base URL", "https://private.example.test/"),
+                    ("Request path", "/items?view=1"),
+                ],
+            ),
+            (
+                "Split https://private.example.test/?view=1 into the base URL with trailing slash and the request path with leading slash",
+                &[
+                    ("Base URL", "https://private.example.test/"),
+                    ("Request path", "/?view=1"),
+                ],
+            ),
+            (
+                "Make a bookmark for SolPrivate https://example.test/bookmark?view=fixture",
+                &[
+                    ("Label", "SolPrivate https://example.test/bookmark"),
+                    ("Address", "https://example.test/bookmark?view=fixture"),
+                ],
+            ),
+        ];
+        for (instruction, fields) in cases {
+            let mut rig = Rig::new();
+            let controls: Vec<(Role, &str)> = fields
+                .iter()
+                .map(|(field, _)| (Role::Edit, *field))
+                .collect();
+            rig.desk.windows[0] = Window::new("Configure service", &controls, &rig.log);
+            rig.desk.windows[0].remove_first_after_action = false;
+            let mut planned = task(instruction);
+            let mut lines = vec![r#"{"step":1,"goal":"Set the fields"}"#.to_owned()];
+            for (index, (_, value)) in fields.iter().enumerate() {
+                lines.push(format!(
+                    r#"{{"act":{},"step":1,"do":"type","control":{},"text":{}}}"#,
+                    index + 1,
+                    index + 1,
+                    serde_json::to_string(value).unwrap()
+                ));
+            }
+            lines.push(r#"{"done":"Filled."}"#.to_owned());
+            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+            let mut model = model(&[&lines]);
+            let ended = rig.run(&mut planned, &mut model, true, usize::MAX);
+            assert_eq!(rig.actions().len(), fields.len(), "{:?}", rig.actions());
+            let next = next_prompt(&planned, &ended);
+            assert!(next.contains("Recent task:"), "{next}");
+            for private in [
+                "private.example",
+                "items?",
+                "view=",
+                "SolPrivate",
+                "example.test",
+            ] {
+                assert!(!next.contains(private), "{private}: {next}");
+            }
+        }
+    }
+
+    #[test]
     fn history_never_keeps_an_untyped_password_after_sign_me_in() {
         let mut rig = Rig::new();
         rig.desk.windows[0] = Window::new(
@@ -6081,6 +6167,16 @@ mod tests {
                 r"C:\R&D",
                 "Open my usual project folder and review it",
             ),
+            (
+                r#""C:\R&D""#,
+                r"C:\R&D",
+                "Open my usual project folder and review it",
+            ),
+            (
+                r"C:\R&D\Plans",
+                r"C:\R&D",
+                "Open my usual project folder and review it",
+            ),
         ] {
             let mut planned = task(instruction);
             let mut context = Context::default();
@@ -6098,7 +6194,7 @@ mod tests {
             assert_eq!(rig.questions.len(), 1);
             let lines = rig.log_lines().join("\n");
             assert!(lines.contains("declined by you"), "{lines}");
-            assert!(!lines.contains(path), "{path}: {lines}");
+            assert!(!lines.contains(path.trim_matches('"')), "{path}: {lines}");
             assert!(lines.contains(activity_log::NOTE_TEXT), "{path}: {lines}");
         }
     }
