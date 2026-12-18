@@ -166,10 +166,10 @@ impl Finished {
         }
     }
 
-    /// Names an app an early step opened when this result stopped before doing anything
-    /// else, so Stop never says nothing ran after an open.
-    fn noting_early_open(self, step: &early::Step) -> Self {
-        match early::stop_result(self.outcome, self.executed_any, Some(step)) {
+    /// Names an app an early step opened, or may still, when this result stopped
+    /// before doing anything else, so Stop never says nothing ran after an open.
+    fn noting_early_open(self, found: &early::Found) -> Self {
+        match early::stop_result(self.outcome, self.executed_any, found) {
             Some(detail) => Self {
                 executed_any: true,
                 detail,
@@ -645,14 +645,16 @@ fn work(
                 voice.listened(Instant::now());
                 match heard {
                     _ if stopped() => {
-                        let had_opened = opened
-                            .as_ref()
-                            .filter(|open| open.call_off().is_some())
-                            .map(|open| open.step().clone());
+                        // The worker, not the tray, waits for a launch in flight, so
+                        // the answer it reports is true.
+                        let found = opened
+                            .as_mut()
+                            .map(|open| open.call_off())
+                            .unwrap_or(early::Found::Nothing);
                         Finished {
                             outcome: Some(StepOutcome::Stopped),
-                            executed_any: had_opened.is_some(),
-                            ..Finished::without_action(target, early::stopped(had_opened.as_ref()))
+                            executed_any: matches!(found, early::Found::Started(_)),
+                            ..Finished::without_action(target, early::stop_detail(&found))
                         }
                     }
                     Ok(Some(heard)) => {
@@ -661,8 +663,10 @@ fn work(
                         // starting a second one, and call off anything else.
                         let kept = early
                             .is_some_and(|early| matches!(early.finish(&heard), Early::Kept(_)));
-                        let opened_step =
-                            opened.as_mut().and_then(|open| early::settle(kept, open));
+                        let found = opened
+                            .as_mut()
+                            .map(|open| early::settle(kept, open))
+                            .unwrap_or(early::Found::Nothing);
                         drop(opened);
                         let text = previewed(&heard, &mut presenter);
                         let finished = instruct(
@@ -673,9 +677,9 @@ fn work(
                             &mut tasks,
                             &mut again,
                         );
-                        match opened_step {
-                            Some(step) => finished.noting_early_open(&step),
-                            None => finished,
+                        match &found {
+                            early::Found::Nothing => finished,
+                            found => finished.noting_early_open(found),
                         }
                     }
                     Ok(None) => Finished::without_action(

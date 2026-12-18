@@ -333,9 +333,22 @@ impl EarlyOpen {
         &self.step
     }
 
-    /// Calls the launch off. Returns the app when its program had already started.
-    pub fn call_off(&self) -> Option<&str> {
-        matches!(self.gate.call_off(), CalledOff::Started).then(|| self.step.name())
+    /// Calls the early step off and says what it had done. A step already in flight
+    /// is waited for, up to [`IN_FLIGHT`], so Stop never calls a starting app
+    /// "nothing" and can report one that may still happen.
+    pub fn call_off(&self) -> Found {
+        let found = |started| match started {
+            true => Found::Started(self.step.clone()),
+            false => Found::Nothing,
+        };
+        match self.gate.call_off() {
+            CalledOff::Started => found(true),
+            CalledOff::NotStarted => found(false),
+            CalledOff::InFlight => match self.gate.wait_settled(IN_FLIGHT) {
+                Some(started) => found(started),
+                None => Found::InFlight(self.step.clone()),
+            },
+        }
     }
 
     /// Whether the program had already started, without calling anything off.
@@ -350,14 +363,13 @@ impl EarlyOpen {
 }
 
 /// Settles the early step once the final words are known: a kept step is waited for,
-/// anything else is called off, and the step is returned when it had already run so
-/// Stop can report it even though the final words dropped it.
-pub fn settle(kept: bool, open: &mut EarlyOpen) -> Option<Step> {
-    let step = open.step().clone();
+/// anything else is called off, and the answer says what it had done so Stop can
+/// report it even though the final words dropped it.
+pub fn settle(kept: bool, open: &mut EarlyOpen) -> Found {
     if kept {
         open.wait();
     }
-    matches!(open.gate.call_off(), CalledOff::Started).then_some(step)
+    open.call_off()
 }
 
 impl Drop for EarlyOpen {
@@ -393,9 +405,8 @@ impl EarlyLaunches {
     }
 
     /// Calls off the early launch of request `id`, or an earlier one, and says what
-    /// it found. A launch already in flight is waited for, up to [`IN_FLIGHT`], so
-    /// Stop reports what really happened; one that does not settle stays registered
-    /// for a later Stop.
+    /// it found at once: the tray thread calls this, so it never waits. A launch in
+    /// flight stays registered until it settles, for the worker's own answer.
     pub fn call_off(&self, id: u64) -> Found {
         let Ok(mut registered) = self.0.lock() else {
             return Found::Nothing;
@@ -407,14 +418,10 @@ impl EarlyLaunches {
         match gate.call_off() {
             CalledOff::Started => Found::Started(step),
             CalledOff::NotStarted => Found::Nothing,
-            CalledOff::InFlight => match gate.wait_settled(IN_FLIGHT) {
-                Some(true) => Found::Started(step),
-                Some(false) => Found::Nothing,
-                None => {
-                    *registered = Some((started, step.clone(), gate));
-                    Found::InFlight(step)
-                }
-            },
+            CalledOff::InFlight => {
+                *registered = Some((started, step.clone(), gate));
+                Found::InFlight(step)
+            }
         }
     }
 
@@ -466,16 +473,22 @@ pub fn stopped(started: Option<&Step>) -> String {
     }
 }
 
-/// The Stop result to show when an early step had already run and the final step
-/// then stopped without doing anything else, so its own "nothing was opened" is
-/// replaced by what really happened. `None` leaves the result as it is.
+/// The Stop result to show when an early step had already run or may still and the
+/// final step then stopped without doing anything else, so its own "nothing was
+/// opened" is replaced by what really happened. `None` leaves the result as it is.
 pub fn stop_result(
     outcome: Option<StepOutcome>,
     executed_any: bool,
-    started: Option<&Step>,
+    found: &Found,
 ) -> Option<String> {
-    let started = started?;
-    (outcome == Some(StepOutcome::Stopped) && !executed_any).then(|| stopped(Some(started)))
+    if outcome != Some(StepOutcome::Stopped) || executed_any {
+        return None;
+    }
+    match found {
+        Found::Started(step) => Some(stopped(Some(step))),
+        Found::InFlight(step) => Some(may_still(step)),
+        Found::Nothing => None,
+    }
 }
 
 #[cfg(test)]
@@ -977,21 +990,26 @@ mod tests {
                     "Untitled - Notepad".to_owned(),
                 )]),
             },
-            gate,
+            gate.clone(),
             step.clone(),
             MS(500),
         );
         in_flight
             .recv_timeout(MS(1_000))
             .expect("the shell launch is in flight");
-        let release = std::thread::spawn(move || {
-            std::thread::sleep(MS(50));
-            permit.send(()).unwrap();
-        });
-        // Stop arrives while ShellExecuteExW is still running.
+        // Stop arrives while ShellExecuteExW is still running: the tray thread gets
+        // an immediate, truthful answer and the launch stays registered.
         let found = launches.call_off(7);
-        assert_eq!(found, Found::Started(step));
-        release.join().unwrap();
+        assert_eq!(found, Found::InFlight(step.clone()));
+        assert_eq!(stop_detail(&found), "Stopped. notepad may still open.");
+        permit.send(()).unwrap();
+        for _ in 0..200 {
+            if gate.started_yet() {
+                break;
+            }
+            std::thread::sleep(MS(5));
+        }
+        assert_eq!(launches.call_off(7), Found::Started(step));
         drop(open);
     }
 
@@ -1027,8 +1045,9 @@ mod tests {
             std::thread::sleep(MS(50));
             permit.send(()).unwrap();
         });
-        // Stop arrives while the switch is still settling its foreground.
-        let found = launches.call_off(8);
+        // Stop arrives while the switch is still settling its foreground: the
+        // worker waits for the answer instead of calling it "nothing".
+        let found = open.call_off();
         assert_eq!(found, Found::Started(step));
         release.join().unwrap();
         drop(open);
@@ -1060,7 +1079,7 @@ mod tests {
             .recv_timeout(MS(1_000))
             .expect("the shell launch is in flight");
         // Nothing settles within the wait, so Stop must not say nothing ran.
-        let found = launches.call_off(7);
+        let found = open.call_off();
         assert_eq!(found, Found::InFlight(step.clone()));
         assert_eq!(stop_detail(&found), "Stopped. notepad may still open.");
         // The launch is kept until it settles, so a later Stop can report it.
@@ -1073,6 +1092,100 @@ mod tests {
         }
         assert_eq!(launches.call_off(7), Found::Started(step));
         drop(open);
+    }
+
+    /// Starts `step` on an early thread whose gate is held in flight until the
+    /// returned sender releases it, so a test can stop while it is certainly in
+    /// flight, as the reviewers' probes did.
+    fn in_flight_open(
+        launches: &EarlyLaunches,
+        id: u64,
+        step: Step,
+        desktop: FixtureDesktop,
+    ) -> (EarlyOpen, mpsc::Sender<()>) {
+        let (gate, may_start) = launches.register(id, &step, &|| false);
+        assert!(may_start);
+        let (passed, entered) = mpsc::channel();
+        let (permit, held) = mpsc::channel();
+        let open = EarlyOpen::start(
+            InFlight {
+                gate: gate.clone(),
+                passed,
+                permit: held,
+                desktop,
+            },
+            gate,
+            step,
+            MS(500),
+        );
+        entered
+            .recv_timeout(MS(1_000))
+            .expect("the early step is in flight");
+        (open, permit)
+    }
+
+    #[test]
+    fn esc_twice_after_release_during_an_in_flight_launch_reports_it() {
+        // Esc twice sets the stop flag while the Shell launch is still in flight,
+        // so the worker answers first: it must wait and say the app opened.
+        let launches = EarlyLaunches::default();
+        let step = shell_step("notepad");
+        let (open, permit) = in_flight_open(
+            &launches,
+            7,
+            step.clone(),
+            FixtureDesktop::new([("notepad.exe".to_owned(), "Untitled - Notepad".to_owned())]),
+        );
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(MS(50));
+            permit.send(()).unwrap();
+        });
+        let found = open.call_off();
+        assert_eq!(found, Found::Started(step));
+        let said = stop_detail(&found);
+        assert_eq!(said, "Stopped. Opened notepad.");
+        assert!(!said.contains("Nothing"));
+        release.join().unwrap();
+        drop(open);
+    }
+
+    #[test]
+    fn a_changed_final_during_an_in_flight_launch_still_reports_it() {
+        // The final words changed ("open notepad" then "open paint") while the early
+        // launch was in flight; Stop must still name what opened.
+        let launches = EarlyLaunches::default();
+        let step = shell_step("notepad");
+        let (mut open, permit) = in_flight_open(
+            &launches,
+            7,
+            step.clone(),
+            FixtureDesktop::new([("notepad.exe".to_owned(), "Untitled - Notepad".to_owned())]),
+        );
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(MS(50));
+            permit.send(()).unwrap();
+        });
+        let found = settle(false, &mut open);
+        assert_eq!(found, Found::Started(step));
+        assert_eq!(
+            stop_result(Some(StepOutcome::Stopped), false, &found).as_deref(),
+            Some("Stopped. Opened notepad.")
+        );
+        release.join().unwrap();
+        drop(open);
+    }
+
+    #[test]
+    fn the_tray_stop_handler_returns_without_waiting() {
+        // The tray thread calls this while handling the stop key: it must answer at
+        // once, leaving the wait to the worker.
+        let launches = EarlyLaunches::default();
+        let (gate, _) = launches.register(7, &launch_step("notepad"), &|| false);
+        assert!(gate.start(), "the launch is in flight");
+        let start = std::time::Instant::now();
+        let _ = launches.call_off(7);
+        assert!(start.elapsed() < MS(500), "the tray thread does not wait");
+        gate.started();
     }
 
     fn launch_step(name: &str) -> Step {
@@ -1104,7 +1217,7 @@ mod tests {
             launch_step("notepad"),
             MS(500),
         );
-        assert_eq!(early.call_off(), None, "nothing had started");
+        assert_eq!(early.call_off(), Found::Nothing, "nothing had started");
         release.send(()).unwrap();
         assert_eq!(early.wait(), None, "the called-off launch opened nothing");
         assert!(
@@ -1293,9 +1406,10 @@ mod tests {
         assert!(open.started(), "the early app opened");
         // The final words changed ("open notepad" then "open paint"), so the early
         // open is dropped; Stop must still count it.
-        let step = settle(false, &mut open).expect("the completed open is reported");
+        let found = settle(false, &mut open);
+        assert_eq!(found, Found::Started(launch_step("notepad")));
         assert_eq!(
-            stop_result(Some(StepOutcome::Stopped), false, Some(&step)).as_deref(),
+            stop_result(Some(StepOutcome::Stopped), false, &found).as_deref(),
             Some("Stopped. Opened notepad.")
         );
         drop(open);
@@ -1366,7 +1480,7 @@ mod tests {
             Early::Dropped("notepad".into())
         );
         // The tray calls the launch off; an app that already opened stays open.
-        assert_eq!(early.call_off(), Some("notepad"));
+        assert_eq!(early.call_off(), Found::Started(launch_step("notepad")));
         drop(early);
         let windows = desktop.lock().unwrap().windows.clone();
         assert_eq!(windows.len(), 1, "the opened app stays open");
@@ -1431,32 +1545,41 @@ mod tests {
             window: window(4_100, "Untitled - Notepad", "notepad.exe"),
         };
         assert_eq!(
-            stop_result(Some(StepOutcome::Stopped), false, Some(&switched)).as_deref(),
+            stop_result(Some(StepOutcome::Stopped), false, &Found::Started(switched)).as_deref(),
             Some("Stopped. Switched to notepad.")
         );
         let launched = launch_step("notepad");
         assert_eq!(
-            stop_result(Some(StepOutcome::Stopped), false, Some(&launched)).as_deref(),
+            stop_result(Some(StepOutcome::Stopped), false, &Found::Started(launched)).as_deref(),
             Some("Stopped. Opened notepad.")
         );
     }
 
     #[test]
     fn stop_result_names_the_open_only_when_nothing_else_ran() {
-        let step = launch_step("notepad");
+        let found = Found::Started(launch_step("notepad"));
         assert_eq!(
-            stop_result(Some(StepOutcome::Stopped), false, Some(&step)).as_deref(),
+            stop_result(Some(StepOutcome::Stopped), false, &found).as_deref(),
             Some("Stopped. Opened notepad.")
         );
+        assert_eq!(stop_result(Some(StepOutcome::Stopped), true, &found), None);
         assert_eq!(
-            stop_result(Some(StepOutcome::Stopped), true, Some(&step)),
+            stop_result(Some(StepOutcome::Unmatched), false, &found),
             None
         );
         assert_eq!(
-            stop_result(Some(StepOutcome::Unmatched), false, Some(&step)),
+            stop_result(Some(StepOutcome::Stopped), false, &Found::Nothing),
             None
         );
-        assert_eq!(stop_result(Some(StepOutcome::Stopped), false, None), None);
+        assert_eq!(
+            stop_result(
+                Some(StepOutcome::Stopped),
+                false,
+                &Found::InFlight(launch_step("notepad"))
+            )
+            .as_deref(),
+            Some("Stopped. notepad may still open.")
+        );
     }
 
     #[test]
