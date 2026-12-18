@@ -2527,9 +2527,15 @@ fn ended(
         .any(|act| matches!(act.state, ActState::Verified(_) | ActState::Unverified));
     // A point action sent with no change seen, or held and never sent, stays unconfirmed,
     // even if its step was cancelled afterwards, unless a later action of its step had a
-    // confirmed effect.
+    // confirmed effect. So does the last action sent, of any kind, when it showed no change.
+    let unproven_last = queue.unproven_last().filter(|last| {
+        queue
+            .unconfirmed_points()
+            .all(|act| act.action.id != last.action.id)
+    });
     let unconfirmed: Vec<String> = queue
         .unconfirmed_points()
+        .chain(unproven_last)
         .map(|act| {
             let (verb, step) = (act.action.op.verb(), act.action.step);
             match act.state {
@@ -4645,6 +4651,29 @@ mod tests {
     }
 
     #[test]
+    fn a_done_after_cancelling_a_last_click_that_changed_nothing_is_not_confirmed() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0].silent = true;
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"The form is cleared"}"#,
+                r#"{"act":1,"step":1,"do":"click","control":4}"#,
+            ],
+            &[r#"{"cancel":1}"#, r#"{"done":"The form is clear."}"#],
+        ]);
+        let ended = rig.run(&mut task("clear the form"), &mut model, true, usize::MAX);
+        assert_eq!(rig.actions(), ["click Clear"]);
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Unknown)
+        );
+        assert_eq!(
+            ended.result.message,
+            "Not confirmed: Howl saw no change after the click in step 1. The model says: The form is clear."
+        );
+    }
+
+    #[test]
     fn a_drag_between_two_elements_outside_the_table_asks_as_a_move() {
         let mut rig = split_rig(
             Some(found("Draft.txt", Role::Other, 100)),
@@ -5461,10 +5490,15 @@ mod tests {
                 r#"{"act":3,"step":3,"do":"click","control":7}"#,
                 r#"{"done":"Typed the text and turned on Word Wrap."}"#,
             ],
+            &[r#"{"done":"Typed the text and turned on Word Wrap."}"#],
         ]);
         let result = tray_instruction(&mut rig, text, &mut model);
 
-        assert_eq!(model.prompts.len(), 2, "the planner wrote the plan");
+        assert_eq!(
+            model.prompts.len(),
+            3,
+            "the planner wrote the plan and looked at its result"
+        );
         assert!(model.prompts[0].user.contains(text));
         assert_eq!(
             rig.actions(),
@@ -5685,13 +5719,16 @@ mod tests {
 
     #[test]
     fn a_risky_step_asks_although_the_model_did_not_and_a_no_runs_nothing_more() {
-        let replies: &[&[&str]] = &[&[
-            r#"{"step":1,"goal":"Name is Asha"}"#,
-            r#"{"act":1,"step":1,"do":"type","control":1,"text":"Asha"}"#,
-            r#"{"step":2,"goal":"The message is sent"}"#,
-            r#"{"act":2,"step":2,"do":"click","control":3}"#,
-            r#"{"done":"Sent."}"#,
-        ]];
+        let replies: &[&[&str]] = &[
+            &[
+                r#"{"step":1,"goal":"Name is Asha"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":1,"text":"Asha"}"#,
+                r#"{"step":2,"goal":"The message is sent"}"#,
+                r#"{"act":2,"step":2,"do":"click","control":3}"#,
+                r#"{"done":"Sent."}"#,
+            ],
+            &[r#"{"done":"Sent."}"#],
+        ];
         let mut rig = Rig::new();
         let ended = rig.run(
             &mut task("type Asha and send it"),
@@ -7398,7 +7435,8 @@ mod tests {
                 &[(Role::Other, saved), (Role::Button, "Send")],
                 &rig.log,
             );
-            let ended = rig.run(&mut { planned }, &mut model(&[replies]), true, usize::MAX);
+            let mut model = model(&[replies, &[r#"{"done":"Sent."}"#]]);
+            let ended = rig.run(&mut { planned }, &mut model, true, usize::MAX);
             assert_eq!(
                 ended.result.outcome,
                 StepOutcome::Completed(Verification::Verified),
@@ -7777,7 +7815,8 @@ mod tests {
                 r#"{"step":2,"goal":"The message is pinned"}"#,
                 r#"{"act":2,"step":2,"do":"click","control":2,"confirm":"Check first"}"#,
                 r#"{"done":"Pinned."}"#,
-            ]]);
+            ]])
+            .lines(&[r#"{"done":"Pinned."}"#]);
             let ended = rig.run(
                 &mut task(&format!("type {secret} into the message box and pin it")),
                 &mut model,
@@ -9098,6 +9137,7 @@ mod tests {
             &format!(r#"{{"act":1,"step":1,"do":"drag","control":1,"onto":{onto}}}"#),
             r#"{"done":"Moved the report."}"#,
         ]])
+        .lines(&[r#"{"done":"Moved the report."}"#])
     }
 
     #[test]

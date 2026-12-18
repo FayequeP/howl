@@ -316,6 +316,16 @@ impl StepQueue {
         })
     }
 
+    /// The last action Howl sent, an inspect aside, when it showed no change: whatever
+    /// the plan said after it, nothing proves the screen it left.
+    pub fn unproven_last(&self) -> Option<&Act> {
+        self.acts
+            .iter()
+            .filter(|act| !matches!(act.action.op, Op::Inspect { .. }))
+            .rfind(|act| matches!(act.state, ActState::Verified(_) | ActState::Unverified))
+            .filter(|act| act.state == ActState::Unverified)
+    }
+
     /// Confirm an action Howl could see only later, such as an inspect once its
     /// screenshot was shown: its step continues as if it had been confirmed at once.
     pub fn confirm(&mut self, id: ActId, seen: String) {

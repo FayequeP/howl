@@ -236,7 +236,7 @@ fn a_sensitive_step_asks_although_the_model_did_not() {
         r#"{"act":2,"step":2,"do":"click","control":20}"#,
         r#"{"done":"Sent."}"#,
     ];
-    let mut rig = Rig::new(|model| model.lines(&reply));
+    let mut rig = Rig::new(|model| model.lines(&reply).lines(&[r#"{"done":"Sent."}"#]));
     assert_eq!(
         rig.run(&mut task("Send it from priya@example.com")),
         Outcome::Done("Sent.".into())
@@ -289,7 +289,7 @@ fn the_planner_asks_before_clicking_no_in_a_save_prompt_and_a_no_answer_leaves_i
     let rig = |question: &str, control: u32, answers: &[Approval]| {
         let lines = click(control);
         let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
-        let mut rig = Rig::new(|model| model.lines(&lines));
+        let mut rig = Rig::new(|model| model.lines(&lines).lines(&[r#"{"done":"Answered."}"#]));
         rig.screen = prompt(&rig.trace, question);
         rig.approver = ScriptedApprover::new(&rig.trace, answers);
         rig
@@ -795,13 +795,15 @@ fn a_new_instruction_lets_an_action_that_changed_nothing_run_again() {
 #[test]
 fn the_repeat_guard_does_not_count_attempts_that_changed_something() {
     let mut rig = Rig::new(|model| {
-        model.lines(&[
-            r#"{"step":1,"goal":"The focus is on the third control"}"#,
-            r#"{"act":1,"step":1,"do":"press","keys":"tab"}"#,
-            r#"{"act":2,"step":1,"do":"press","keys":"tab"}"#,
-            r#"{"act":3,"step":1,"do":"press","keys":"tab"}"#,
-            r#"{"done":"Moved the focus."}"#,
-        ])
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"The focus is on the third control"}"#,
+                r#"{"act":1,"step":1,"do":"press","keys":"tab"}"#,
+                r#"{"act":2,"step":1,"do":"press","keys":"tab"}"#,
+                r#"{"act":3,"step":1,"do":"press","keys":"tab"}"#,
+                r#"{"done":"Moved the focus."}"#,
+            ])
+            .lines(&[r#"{"done":"Moved the focus."}"#])
     });
     // The snapshot looks the same after each Tab, but each one is confirmed.
     rig.screen = rig.screen.clone().hide_focus();
@@ -828,6 +830,7 @@ fn a_retry_holds_later_steps_until_the_replacement_step_is_written() {
                 r#"{"act":4,"step":1,"do":"press","control":14,"keys":"tab"}"#,
                 r#"{"done":"Filled in the name and refreshed."}"#,
             ])
+            .lines(&[r#"{"done":"Filled in the name and refreshed."}"#])
     });
     rig.screen = rig.screen.clone().ignore(15);
     let mut task = task("Fill in the last name, then refresh");
@@ -1848,4 +1851,114 @@ fn a_guess_behind_an_opener_cancelled_before_it_played_never_plays() {
         Outcome::Asked("Open Advanced first?".into())
     );
     assert!(rig.executed().is_empty(), "{:?}", rig.executed());
+}
+
+#[test]
+fn a_screen_that_changes_by_itself_between_batched_acts_stops_the_rest_for_a_new_plan() {
+    for (name, window, controls) in [
+        (
+            "a dialog pops up",
+            "Session expired",
+            &[(30, "button", "Sign in again"), (31, "button", "Cancel")][..],
+        ),
+        (
+            "the page moves on",
+            FORM,
+            &[(50, "other", "Thanks for writing"), (51, "button", "Home")][..],
+        ),
+        (
+            "a dialog opens over the form",
+            FORM,
+            &[
+                (14, "edit", "First name"),
+                (15, "edit", "Last name"),
+                (16, "edit", "Email"),
+                (17, "edit", "Address"),
+                (20, "button", "Send message"),
+                (21, "button", "Refresh"),
+                (60, "other", "Stay signed in?"),
+                (61, "button", "Yes"),
+            ][..],
+        ),
+    ] {
+        let mut rig = Rig::new(|model| model.lines(&FILL).lines(&[r#"{"ask":"What now?"}"#]));
+        rig.screen = form(&rig.trace).pops_up(1, window, controls);
+        let mut task = task("Fill this form with Priya Sharma, priya@example.com");
+
+        assert_eq!(
+            rig.run(&mut task),
+            Outcome::Asked("What now?".into()),
+            "{name}"
+        );
+        assert_eq!(rig.executed(), [r#"exec act 1: type 14 "Priya""#], "{name}");
+        assert_eq!(
+            task.queue().step(1).unwrap().state,
+            StepState::Done,
+            "{name}"
+        );
+        assert!(
+            matches!(task.queue().step(2).unwrap().state, StepState::Failed(_)),
+            "{name}"
+        );
+        assert!(
+            task.queue().step(3).is_none(),
+            "{name}: the rest was never read"
+        );
+        let prompt = rig.prompt(2);
+        assert!(
+            prompt.contains(
+                "step 2 failed (act 2: the screen changed by itself before it played; plan again from this screen): Last name is Sharma\n"
+            ),
+            "{name}: {prompt}"
+        );
+        assert!(!prompt.contains("Email is"), "{name}: {prompt}");
+        assert!(prompt.contains(&format!("Window: {window}\n")), "{name}");
+        let (id, role, label) = controls[controls.len() - 1];
+        assert!(
+            prompt.contains(&format!("{id}|{role}|{label}\n")),
+            "{name}: {prompt}"
+        );
+    }
+}
+
+#[test]
+fn a_change_its_own_earlier_action_opened_is_no_reason_to_stop() {
+    let mut rig = in_notepad(|model| model.lines(&SAVE_AS));
+    assert_eq!(
+        rig.run(&mut task("open File, Save As, name it report")),
+        Outcome::Done("The Save As dialog names the file report.".into())
+    );
+    assert_eq!(rig.executed().len(), 3);
+}
+
+#[test]
+fn a_done_written_before_the_screen_its_last_action_opened_was_seen_waits_for_a_look() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"The form is refreshed"}"#,
+                r#"{"act":1,"step":1,"do":"click","control":21}"#,
+                r#"{"done":"Refreshed the form."}"#,
+            ])
+            .lines(&[r#"{"done":"The form is refreshed."}"#])
+    });
+    let mut task = task("Refresh the form");
+
+    assert_eq!(
+        rig.run(&mut task),
+        Outcome::Done("The form is refreshed.".into())
+    );
+    assert_eq!(rig.executed(), ["exec act 1: click 21"]);
+    assert_eq!(rig.model.prompts.len(), 2);
+    let prompt = rig.prompt(2);
+    assert!(
+        prompt.contains(
+            "you said done before seeing the screen act 1 led to. If this screen shows every step's goal, say done alone; if not, go on."
+        ),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("step 1 done (Refresh was invoked): The form is refreshed"),
+        "{prompt}"
+    );
 }

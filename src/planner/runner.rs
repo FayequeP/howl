@@ -161,6 +161,12 @@ pub struct Task {
     /// Actions planned after an action of the same reply that can change the screen,
     /// for the screen it would open, each with the last such action before it.
     guesses: HashMap<ActId, ActId>,
+    /// The latest action played since the reply being read was asked for, with the
+    /// screen right before it.
+    reply_seen: Option<(ActId, Snapshot)>,
+    /// The screen changed by itself while this reply played, so the rest of it is
+    /// planned for a screen that is gone.
+    replan: bool,
 }
 
 impl Task {
@@ -187,6 +193,8 @@ impl Task {
             pointed_in: HashMap::new(),
             looks: 0,
             guesses: HashMap::new(),
+            reply_seen: None,
+            replan: false,
         }
     }
 
@@ -365,6 +373,8 @@ impl Task {
             }
             self.feedback = None;
             self.turns += 1;
+            self.reply_seen = None;
+            self.replan = false;
 
             let mut parser = ReplyParser::new();
             let mut stream = model.reply(&prompt);
@@ -464,6 +474,7 @@ impl Task {
                     }
                     if !self.hold {
                         match self.play_ready(&mut hands) {
+                            Ok(()) if self.replan => break 'reading,
                             Ok(()) => {}
                             Err(Interrupt::Stop(outcome)) => return outcome,
                             Err(Interrupt::Correction) => {
@@ -537,7 +548,7 @@ impl Task {
             self.queue.seal_all();
             self.cancel_guesses();
             if let Some(End::Done(summary)) = end {
-                match self.queue.done_refusal() {
+                match self.queue.done_refusal().or_else(|| self.unseen_result()) {
                     None => return Outcome::Done(summary),
                     Some(refusal) => self.feedback = Some(refusal),
                 }
@@ -593,6 +604,19 @@ impl Task {
         })
     }
 
+    /// Why a done must wait for a look at the screen: the last action this reply played
+    /// can change the screen, so the model wrote done before it saw what that action led to.
+    fn unseen_result(&self) -> Option<String> {
+        let (act, _) = self.reply_seen.as_ref()?;
+        let last = self.queue.act(*act)?;
+        (!matches!(last.action.op, Op::Type { .. })).then(|| {
+            format!(
+                "Not done yet: you said done before seeing the screen act {} led to. If this screen shows every step's goal, say done alone; if not, go on.",
+                last.action.id
+            )
+        })
+    }
+
     /// Drop the guesses held behind a step that did not work.
     fn cancel_guesses(&mut self) {
         let guesses = &self.guesses;
@@ -608,6 +632,32 @@ impl Task {
             .clone();
         self.queue.seal_before(action.step);
         let mut before = hands.observer.snapshot();
+        if !self.guesses.contains_key(&act)
+            && self
+                .reply_seen
+                .as_ref()
+                .is_some_and(|(_, seen)| moved_on(seen, &before))
+        {
+            self.queue.record(
+                act,
+                ActState::Failed(
+                    "the screen changed by itself before it played; plan again from this screen"
+                        .into(),
+                ),
+            );
+            let stale: Vec<ActId> = self
+                .queue
+                .acts()
+                .iter()
+                .filter(|act| act.state == ActState::Queued)
+                .map(|act| act.action.id)
+                .collect();
+            for act in stale {
+                self.queue.drop_guess(act);
+            }
+            self.replan = true;
+            return Ok(());
+        }
         if let Some(name) = &action.name {
             match named(&action.op, name, &before) {
                 Ok(control) => {
@@ -687,6 +737,7 @@ impl Task {
 
         let (number, steps, goal) = self.progress(action.step);
         hands.executor.progress(number, steps, &goal);
+        self.reply_seen = Some((act, before.clone()));
         let execution = hands.executor.execute(&action, &before);
         if let Some(aim) = hands.executor.aimed() {
             self.queue.aim_point(act, aim);
@@ -799,6 +850,17 @@ fn unusable_target(controls: &[u32], snapshot: &Snapshot) -> Option<String> {
         Some(row) if !row.enabled => Some(format!("control {id} is disabled")),
         Some(_) => None,
     })
+}
+
+/// Whether the screen is no longer the one `seen` read: another window, or controls
+/// came or went. A control that only renamed itself, such as a clock, is the same screen.
+fn moved_on(seen: &Snapshot, now: &Snapshot) -> bool {
+    let ids = |snapshot: &Snapshot| {
+        let mut ids: Vec<ControlId> = snapshot.controls.iter().map(|control| control.id).collect();
+        ids.sort_unstable();
+        ids
+    };
+    !same_window(&(seen.window_id, seen.window.clone()), now) || ids(seen) != ids(now)
 }
 
 /// Whether `now` is the window a key press was planned in: the same window handle
