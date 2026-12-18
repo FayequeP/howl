@@ -10487,6 +10487,10 @@ mod tray {
                     // Loading the model and reading the system prompt are not the task's
                     // work, so they happen before its time limit starts.
                     if let Err(error) = local.warm(&mut || !(people.stopped)()) {
+                        self.note = Some(
+                            "planner stopped: The model stopped with an error. 0 steps done."
+                                .into(),
+                        );
                         return not_run(format!("{} {NOTHING_RUN}", sentence(&error.to_string())));
                     }
                     local_model = local;

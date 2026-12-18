@@ -261,7 +261,8 @@ Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
   Limits are per instruction: every new instruction, including a correction
   mid-task, starts them again and lets an action that changed nothing be
   tried again. Defaults: 8 replies in a row with no new action confirmed, 16 new steps,
-  48 actions and 180 seconds.
+  48 actions and 180 seconds. The tray starts the local model and has it read
+  the system prompt before the 180 seconds start.
 
 ## Errors
 

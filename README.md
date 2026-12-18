@@ -223,8 +223,12 @@ local model runs on this PC and is on by default with 8 GB of memory or more
 (off below); it downloads only when you press Download. No task data (your
 instructions or the window's controls) leaves the PC unless you switch on a
 cloud model, and ChatGPT sign-in contacts OpenAI only when you press it.
-The local model and the voice recogniser unload after five minutes without
-use and load again on the next request. To answer sooner after a start, Howl
+When the local model is the one tasks use, Howl starts it in the background
+when Howl starts, so the first task need not wait for it; a task that comes
+sooner waits with "Loading the local model...", and Esc still stops it. Loading
+the model and reading its fixed instructions do not count toward a task's
+180-second limit. The local model and the voice recogniser unload after five
+minutes without use and load again on the next request. To answer sooner after a start, Howl
 saves the model's reading of its own fixed instructions (no task data, about
 90-240 MB) in `%LOCALAPPDATA%\HowlPC\llm\prompt-state`; uninstalling with
 data removal deletes it with the rest.
