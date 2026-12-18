@@ -3079,10 +3079,6 @@ mod tests {
         );
     }
 
-    fn screen(names: &[&str]) -> Vec<String> {
-        names.iter().map(|name| (*name).to_owned()).collect()
-    }
-
     #[test]
     fn a_note_name_is_split_at_spaces_and_quotes_but_never_at_a_comma() {
         for quoted in [
