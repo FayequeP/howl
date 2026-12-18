@@ -1777,7 +1777,13 @@ impl App {
             };
             match heard {
                 Heard::Utterance { session, text } => {
-                    if self.mic.accepts(session) {
+                    // Howl's own spoken reply comes back through the microphone: what
+                    // overlaps it is dropped whole, never run as an instruction.
+                    if self.mic.accepts(session)
+                        && self
+                            .mic
+                            .takes_instructions(self.reply_ends(), Instant::now())
+                    {
                         self.mic.queue(text);
                         self.run_waiting();
                     }
@@ -1819,6 +1825,12 @@ impl App {
         if !self.send(target, Job::Heard(text)) {
             self.finish_unstarted();
         }
+    }
+
+    /// When Howl's own spoken reply may still be playing, if it may.
+    fn reply_ends(&self) -> Option<Instant> {
+        let now = Instant::now();
+        self.speech_window.left(now).map(|left| now + left)
     }
 
     fn mic_failed(&mut self) {

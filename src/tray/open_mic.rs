@@ -1,7 +1,14 @@
 //! The hands-free microphone: the tray setting that offers it, whether it is open,
 //! what it heard and has not run yet, and what the tray shows for it.
 
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
+
+/// How long after a spoken reply ends the microphone still ignores speech: the
+/// reply's own tail is in the room.
+pub const REPLY_TAIL: Duration = Duration::from_millis(300);
 
 /// "Hands-free mic" in the tray menu, and the microphone it opens on a tap of the
 /// shortcut. Off by default; the setting is saved, the open microphone is not.
@@ -93,6 +100,13 @@ impl OpenMic {
         }
         self.stopped();
         Some("The microphone stopped. Hands-free is off.")
+    }
+
+    /// Whether an utterance heard at `now` may run as an instruction: not while
+    /// Howl's own spoken reply may still play (`reply_ends` is when it may end), nor
+    /// for [`REPLY_TAIL`] after it, since the microphone hears Howl too.
+    pub fn takes_instructions(&self, reply_ends: Option<Instant>, now: Instant) -> bool {
+        reply_ends.is_none_or(|ends| now >= ends + REPLY_TAIL)
     }
 
     /// Whether Esc twice is watched: while a command can be stopped, or while the
@@ -228,6 +242,26 @@ mod tests {
         // Idle closes the mic; the utterance that follows in the same drain is stale.
         mic.stopped();
         assert!(!mic.accepts(heard));
+    }
+
+    #[test]
+    fn open_mic_ignores_speech_while_a_reply_plays() {
+        let now = Instant::now();
+        let reply_ends = Some(now + Duration::from_secs(2));
+        assert!(!OpenMic::new(true).takes_instructions(reply_ends, now));
+    }
+
+    #[test]
+    fn open_mic_takes_instructions_again_after_the_reply() {
+        let now = Instant::now();
+        let reply_ends = Some(now);
+        let mic = OpenMic::new(true);
+        assert!(!mic.takes_instructions(reply_ends, now + Duration::from_millis(299)));
+        assert!(mic.takes_instructions(reply_ends, now + REPLY_TAIL));
+        assert!(
+            mic.takes_instructions(None, now),
+            "no reply, nothing to wait for"
+        );
     }
 
     #[test]
