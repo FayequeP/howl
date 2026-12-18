@@ -256,6 +256,18 @@ mod tests {
                     value.as_ref().map(|_| "yes").map_err(|error| error.code()),
                     element.CurrentIsKeyboardFocusable(),
                 );
+                if element.CurrentControlType().map(|id| id.0) == Ok(50004) {
+                    let pattern: IUIAutomationValuePattern =
+                        element.GetCurrentPatternAs(UIA_ValuePatternId).unwrap();
+                    let before = GetForegroundWindow().0 as isize;
+                    pattern
+                        .SetValue(&windows::core::BSTR::from("probe"))
+                        .unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    let after = GetForegroundWindow().0 as isize;
+                    pattern.SetValue(&windows::core::BSTR::from("")).unwrap();
+                    println!("  probe: direct SetValue foreground {before} -> {after}");
+                }
             }
         }
     }
