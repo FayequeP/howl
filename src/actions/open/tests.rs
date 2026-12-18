@@ -563,6 +563,10 @@ fn the_log_never_holds_a_drafts_recipients_or_words_or_a_links_query() {
             "https://example.com/search?q=SyntheticQuery#top",
             "https://example.com/search?[query hidden]",
         ),
+        (
+            "Result https://example.invalid/search?q=boats&ref=PrivateRef987&contact=mailto:demo@example.invalid",
+            "Result https://example.invalid/search?[query hidden]",
+        ),
         ("https://example.com/page", "https://example.com/page"),
         ("Word", "Word"),
         (r"C:\Users\me\report.docx", r"C:\Users\me\report.docx"),
