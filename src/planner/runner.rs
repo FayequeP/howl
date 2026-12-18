@@ -273,6 +273,7 @@ impl Task {
                 self.add_instruction(text);
             }
             let table = hands.observer.snapshot();
+            let windows = hands.observer.windows();
             let plan = self.queue.summary();
             let ids: Vec<ControlId> = table.controls.iter().map(|control| control.id).collect();
             let new_controls: Vec<ControlId> = match &self.shown {
@@ -311,6 +312,7 @@ impl Task {
                 next_act: self.queue.next_act_id(),
                 blocked,
                 retry_without_keys,
+                windows: &windows,
             });
             // Reading the screen can take a while: a stop during the read sends nothing.
             if hands.inbox.stopped() {

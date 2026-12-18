@@ -3,6 +3,7 @@ pub mod explorer;
 pub mod gestures;
 pub mod guide;
 pub mod preview;
+pub mod quick;
 pub mod speech;
 
 use crate::{
