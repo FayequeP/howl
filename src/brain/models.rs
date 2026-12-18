@@ -670,6 +670,7 @@ impl Model for PlannerModel {
                     events: sse::Events::new(BufReader::new(reader)),
                     parser: sse::Parser::new(protocol),
                     failure: &mut self.last_failure,
+                    server: server_on_this_pc(&self.backend),
                     loopback,
                     pending: None,
                     finished: false,
@@ -678,7 +679,10 @@ impl Model for PlannerModel {
             }
             Err(failure) => {
                 self.last_failure = Some(failure);
-                Box::new(std::iter::once(Err(failure.into())))
+                Box::new(std::iter::once(Err(model_error(
+                    failure,
+                    server_on_this_pc(&self.backend),
+                ))))
             }
         }
     }
@@ -688,6 +692,8 @@ struct Reply<'a> {
     events: sse::Events<BufReader<ureq::BodyReader<'static>>>,
     parser: sse::Parser,
     failure: &'a mut Option<ModelFailure>,
+    /// See [`server_on_this_pc`].
+    server: Option<&'a str>,
     loopback: bool,
     pending: Option<sse::End>,
     finished: bool,
@@ -701,7 +707,7 @@ impl Reply<'_> {
             sse::End::Done => None,
             sse::End::Failed(failure) => {
                 *self.failure = Some(failure);
-                Some(Err(failure.into()))
+                Some(Err(model_error(failure, self.server)))
             }
         }
     }
@@ -766,6 +772,35 @@ fn agent(local: bool) -> Agent {
         .timeout_global(Some(Duration::from_secs(180)))
         .build()
         .into()
+}
+
+/// The address of the model server on this PC that the user switched on, which needs no
+/// key, as opposed to a cloud model or any other server with a key.
+fn server_on_this_pc(backend: &Backend) -> Option<&str> {
+    match backend {
+        Backend::OpenAiCompatible {
+            base_url,
+            key: false,
+            ..
+        } => Some(base_url),
+        _ => None,
+    }
+}
+
+/// How the planner's error for a model server on this PC that does not answer begins,
+/// before its address.
+pub const SERVER_UNREACHABLE: &str = "Howl can't reach the model server at";
+
+/// What the planner is told when a reply fails. A model server on this PC that does not
+/// answer is named by its address, with the way back to the built-in model: that switch
+/// outranks the built-in model, and Howl never falls back to another model on its own.
+fn model_error(failure: ModelFailure, server: Option<&str>) -> ModelError {
+    match (failure, server) {
+        (ModelFailure::Unreachable, Some(address)) => ModelError(format!(
+            "{SERVER_UNREACHABLE} {address}. Start it, or turn off \"A model server on this PC\" in Models to use the built-in model"
+        )),
+        _ => failure.into(),
+    }
 }
 
 fn chat_url(base_url: &str) -> String {
