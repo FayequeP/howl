@@ -888,10 +888,12 @@ impl App {
         }
     }
 
-    /// Open the command box to type a correction for the running task. The task keeps
-    /// running: nothing is abandoned, and Esc only closes the box.
+    /// Open the command box to type a correction for the running task. Nothing is
+    /// abandoned, Esc only closes the box, and the task waits while it is open.
     fn open_correction(&mut self, note: Option<&str>) {
-        if !self.corrections.takes() {
+        // A question, an approval or a preview step decides first: the text answers
+        // it, so it is never taken as a correction.
+        if !self.corrections.takes() || self.asking || self.controls.step.is_waiting() {
             return;
         }
         self.correcting = true;
@@ -1012,10 +1014,12 @@ impl App {
         if self.correction_capture.is_some() && !voice::shortcut_held() {
             let capture = self.correction_capture.take().expect("just checked");
             capture.release.store(true, Ordering::Relaxed);
-            self.resume_after_correction();
-            // A tap asks for the box instead; the capture heard nothing to keep.
+            // A tap asks for the box instead; the capture heard nothing to keep, and
+            // the box keeps the task waiting until it is sent or closed.
             if capture.pressed_at.elapsed() < TAP_LIMIT && self.corrections.takes() {
                 self.open_correction(None);
+            } else {
+                self.resume_after_correction();
             }
         }
         if let Some(deadline) = self.hide_hint_at {
@@ -1645,7 +1649,10 @@ impl App {
                     }
                     self.stop_active_audio();
                     if !IsWindowVisible(self.command).as_bool() {
-                        self.correcting = false;
+                        if self.correcting {
+                            self.correcting = false;
+                            self.resume_after_correction();
+                        }
                         self.close_typing();
                     }
                 }
