@@ -854,7 +854,8 @@ impl State<'_, '_> {
             _ => None,
         };
         if let Some((verb, program)) = to_window {
-            let window = activity_log::window_label(program, &typed);
+            let program = program.map(|program| self.unnoted(program));
+            let window = activity_log::window_label(program.as_deref(), &typed);
             return (
                 format!("{verb} {window}"),
                 "-".to_owned(),
@@ -6138,6 +6139,71 @@ mod tests {
                 path,
                 false,
             );
+            if log.matches(path).count() != 2 {
+                wrong.push(format!("unrelated {path}: {log}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn running_apps_colons_halfwidth_kana_and_path_folders_from_the_notes_stay_out_of_the_log() {
+        let mut wrong = Vec::new();
+        let note = "My spreadsheet app is SyntheticOrchid";
+        for running in [true, false] {
+            let mut rig = Rig::new();
+            let title = "Untitled workbook";
+            rig.desk.windows[1].title = title.into();
+            if running {
+                let mut info = notepad_window(1, title);
+                info.process = "SyntheticOrchid.exe".into();
+                rig.desk.selector_windows = vec![info];
+            }
+            let mut planned = task("Bring up my spreadsheet");
+            let mut context = Context::default();
+            context.notes.set_about(note);
+            planned.set_context(context);
+            let mut model = model(&[&[
+                r#"{"step":1,"goal":"The workbook is in front"}"#,
+                r#"{"act":1,"step":1,"do":"open","app":"SyntheticOrchid","confirm":"Open the workbook?"}"#,
+            ]]);
+            rig.run(&mut planned, &mut model, false, usize::MAX);
+            let log = rig.log_lines().join("\n");
+            if !log.contains("declined by you") || log.to_lowercase().contains("syntheticorchid") {
+                wrong.push(format!("running app ({running}): {log}"));
+            }
+        }
+        for (note, piece) in [
+            (
+                r"My project folder is C:\Clients\Q: keep invoices there.",
+                "Q",
+            ),
+            (r#"My project is "Case Q: Lisbon""#, "Q"),
+            (r"Use C:\Clients\7: keep invoices there.", "7"),
+            ("My client folders use 7:Lee and 8:Patel", "7"),
+            ("担当はﾀﾅｶです", "ﾀﾅｶ"),
+            (r"My documents are in C:\Users\an\Documents", "an"),
+            (r"My plans are in C:\Work\do\Plans", "do"),
+            (r"Backups go to C:\Work\it", "it"),
+        ] {
+            let label = format!("{piece} stamp");
+            let path = format!(r"D:\Backup\{piece}");
+            for (surface, text, log) in [
+                ("point", &label, point_log(note, &label, &[])),
+                ("button", &label, button_log(note, &label, false)),
+                (
+                    "open",
+                    &path,
+                    open_log(note, "Review my folder", &path, false),
+                ),
+            ] {
+                if log.contains(text.as_str()) {
+                    wrong.push(format!("{surface}: {note} -> {text}: {log}"));
+                }
+            }
+        }
+        for path in [r"C:\Reports", r"D:\Reports", r"D:\Archive\QZ"] {
+            let log = open_log(r"Use C:\Projects\Q", "Review my folder", path, false);
             if log.matches(path).count() != 2 {
                 wrong.push(format!("unrelated {path}: {log}"));
             }

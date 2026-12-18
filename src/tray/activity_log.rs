@@ -56,6 +56,7 @@ fn is_cjk(c: char) -> bool {
             | '\u{4e00}'..='\u{9fff}'
             | '\u{ac00}'..='\u{d7af}'
             | '\u{f900}'..='\u{faff}'
+            | '\u{ff65}'..='\u{ff9f}'
             | '\u{20000}'..='\u{2ffff}'
     )
 }
@@ -888,8 +889,8 @@ fn note_names(note: &str) -> Vec<String> {
 }
 
 /// The words of `note`, split at every character that is not a letter or digit, but
-/// for a drive letter, as in C:\, and a [`COMMON_WORDS`] word the note writes in
-/// lowercase.
+/// for a drive letter, as in C:\ or C:/, and a [`COMMON_WORDS`] word the note writes in
+/// lowercase outside a path.
 fn note_words(note: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut rest = note;
@@ -899,8 +900,10 @@ fn note_words(note: &str) -> Vec<String> {
             .find(|c: char| !c.is_alphanumeric())
             .unwrap_or(word_and_after.len());
         let (word, after) = word_and_after.split_at(end);
-        let drive = word.chars().nth(1).is_none() && after.starts_with(':');
-        let common = COMMON_WORDS.contains(&word);
+        let drive =
+            word.chars().nth(1).is_none() && (after.starts_with(":\\") || after.starts_with(":/"));
+        let in_a_path = rest[..start].ends_with(['\\', '/']) || after.starts_with(['\\', '/']);
+        let common = COMMON_WORDS.contains(&word) && !in_a_path;
         if !drive && !common {
             words.push(word.to_owned());
         }
