@@ -110,6 +110,13 @@ pub trait Model {
         prompt: &Prompt,
     ) -> Box<dyn Iterator<Item = Result<String, ModelError>> + 'a>;
 
+    /// Whether every reply fits the prompt's grammar, as a local llama.cpp server's
+    /// does. Such a model is a small one: it is told to change the screen at most once
+    /// per reply, while others may plan past a screen change.
+    fn follows_grammar(&self) -> bool {
+        false
+    }
+
     /// [`Model::reply`], asking `may_send` immediately before the request leaves,
     /// after any preparation such as renewing a sign-in. When it answers no,
     /// nothing is sent and the reply is [`ModelError::not_sent`]. A model that

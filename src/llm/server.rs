@@ -471,6 +471,10 @@ impl Drop for LocalModel {
 }
 
 impl Model for LocalModel {
+    fn follows_grammar(&self) -> bool {
+        true
+    }
+
     fn reply<'a>(
         &'a mut self,
         prompt: &Prompt,
@@ -804,6 +808,7 @@ mod tests {
         assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
         assert_eq!(body["messages"][0]["content"], "sys");
         assert_eq!(body["messages"][1]["content"], "user");
+        assert!(LocalModel::new(config()).follows_grammar());
     }
 
     #[test]

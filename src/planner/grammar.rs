@@ -16,15 +16,16 @@ nl      ::= "\n"
 step    ::= "{\"step\":" id ",\"goal\":" text "}"
 act     ::= "{\"act\":" id ",\"step\":" id ",\"do\":" op confirm? "}"
 op      ::= click | type | toggle | select | press | scroll | open | switch | drag
-click   ::= "\"click\",\"control\":" control
-type    ::= "\"type\",\"control\":" control ",\"text\":" text
-toggle  ::= "\"toggle\",\"control\":" control
+click   ::= "\"click\"," target
+type    ::= "\"type\"," target ",\"text\":" text
+toggle  ::= "\"toggle\"," target
 select  ::= "\"select\",\"control\":" control ",\"option\":" name
 press   ::= "\"press\"" (",\"control\":" control)? ",\"keys\":" keys
 scroll  ::= "\"scroll\",\"control\":" control ",\"lines\":" lines
 open    ::= "\"open\",\"app\":" app
 switch  ::= "\"switch\",\"window\":" name
 drag    ::= "\"drag\",\"control\":" control ",\"onto\":" control
+target  ::= "\"control\":" control | "\"name\":" name
 confirm ::= ",\"confirm\":" text
 cancel  ::= "{\"cancel\":" id "}"
 ask     ::= "{\"ask\":" text "}"
@@ -66,8 +67,8 @@ const KEPT: &[&str] = &[
     "app", "lead", "blank", "char",
 ];
 
-/// Steps one reply may add, at most.
-pub const STEPS_PER_REPLY: u32 = 8;
+/// Actions one reply may hold, at most. A turn's grammar gives each step one action.
+pub const ACTS_PER_REPLY: u32 = 8;
 
 /// Where one turn's reply starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,9 +97,10 @@ pub enum Blocked {
 ///
 /// - Step and act ids are the next ones, in order, so none is reused or skipped.
 /// - Each step has one action, right after its step line.
+/// - Every action names its control by id from this turn's table.
 /// - Only typing may be followed by another step. A click, toggle, select, key press,
 ///   scroll or app opening can change the screen, so it ends the reply and the next
-///   turn shows the new controls. At most [`STEPS_PER_REPLY`] steps fit in a reply, so
+///   turn shows the new controls. At most [`ACTS_PER_REPLY`] steps fit in a reply, so
 ///   a model that repeats itself stops and sees the screen.
 /// - When a step holds the plan, the reply starts by retrying that step with one
 ///   action, cancelling it, or asking. A step left with no action, such as after its
@@ -121,7 +123,7 @@ pub fn for_turn(snapshot: &Snapshot, turn: Turn) -> String {
                 "p",
                 next_step,
                 next_act,
-                STEPS_PER_REPLY,
+                ACTS_PER_REPLY,
                 typing,
             );
         }
@@ -146,7 +148,7 @@ pub fn for_turn(snapshot: &Snapshot, turn: Turn) -> String {
                 "p",
                 next_step,
                 next_act,
-                STEPS_PER_REPLY,
+                ACTS_PER_REPLY,
                 typing,
             );
             chain(
@@ -154,7 +156,7 @@ pub fn for_turn(snapshot: &Snapshot, turn: Turn) -> String {
                 "q",
                 next_step,
                 next_act + 1,
-                STEPS_PER_REPLY - 1,
+                ACTS_PER_REPLY - 1,
                 typing,
             );
         }
@@ -191,7 +193,7 @@ struct Ops {
     rules: String,
 }
 
-const REPLACED: &[&str] = &["type", "toggle", "select", "press"];
+const REPLACED: &[&str] = &["click", "type", "toggle", "select", "press"];
 
 impl Ops {
     fn of(snapshot: &Snapshot) -> Self {
@@ -227,6 +229,8 @@ impl Ops {
         let mut moves = Vec::new();
         if !snapshot.controls.is_empty() {
             moves.push("click");
+            rules.push_str(r#"click ::= "\"click\",\"control\":" control"#);
+            rules.push('\n');
         }
         if !fields.is_empty() {
             let _ = writeln!(
@@ -542,6 +546,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_turn_grammar_names_controls_only_by_id() {
+        for blocked in [None, Some(Blocked::Held(2))] {
+            let grammar = for_turn(
+                &table(),
+                Turn {
+                    next_step: 4,
+                    next_act: 9,
+                    blocked,
+                    retry_without_keys: false,
+                },
+            );
+            assert!(!grammar.contains(r#"\"name\":"#), "{grammar}");
+            assert!(grammar.contains(r#"click ::= "\"click\",\"control\":" control"#));
+        }
+        assert!(GRAMMAR.contains(r#"target  ::= "\"control\":" control | "\"name\":" name"#));
     }
 
     #[test]

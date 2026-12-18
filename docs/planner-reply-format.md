@@ -41,8 +41,9 @@ after a step line (rule 1).
 | `act` | act | Action id, 1 to 9999. Must be larger than every act id used before in the task; Howl gives the next free id each turn |
 | `do` | act | One of `click`, `type`, `toggle`, `select`, `press`, `scroll`, `open`, `switch`, `drag` |
 | `control` | act | Id of a control in the controls table of the current turn |
+| `name` | act (click, type, toggle), instead of `control` | The visible name of a control on a screen an earlier action of the reply will open, 1 to 100 characters. Howl finds it when the action plays (see Named controls) |
 | `onto` | act (drag) | Id of the control in the same table to drop `control` onto |
-| `text` | act (type) | The text the field should hold afterwards (replaces what is there, so Howl asks first when the field already holds text; Howl also asks first when the text, ignoring case, spacing and surrounding quotes, is not a whole run of one of the user's instructions) |
+| `text` | act (type) | The text the field should hold afterwards (replaces what is there, so Howl asks first when the field already holds text; Howl also asks first when the text, ignoring case, spacing and surrounding quotes, is not a whole run of one of the user's instructions, or when it reads as a key or chord) |
 | `option` | act (select) | The visible name of the option to choose |
 | `keys` | act (press) | A key or chord: `enter`, `tab`, `ctrl+s`, `ctrl+shift+n`, `alt+f4` |
 | `lines` | act (scroll) | Lines to scroll, -99 to 99 and not 0; negative is up |
@@ -52,7 +53,7 @@ after a step line (rule 1).
 | `cancel` | cancel | Step id |
 | `ask`, `done` | ask, done | Text, 1 to 300 characters |
 
-Text fields hold 1 to 300 characters, except `window` and `option` (1 to 100) and `app` (1 to 900).
+Text fields hold 1 to 300 characters, except `window`, `option` and `name` (1 to 100) and `app` (1 to 900).
 Keys come in the order the examples and the grammar show, each at most
 once. Unknown keys are refused.
 
@@ -60,9 +61,9 @@ once. Unknown keys are refused.
 
 | `do` | Needs | Optional | Effect |
 |---|---|---|---|
-| `click` | `control` | | Press a button, link, tab, menu item, list or tree item |
-| `type` | `control`, `text` | | Set an edit box or document to `text` |
-| `toggle` | `control` | | Flip a checkbox or switch |
+| `click` | `control` or `name` | | Press a button, link, tab, menu item, list or tree item |
+| `type` | `control` or `name`, `text` | | Set an edit box or document to `text` |
+| `toggle` | `control` or `name` | | Flip a checkbox or switch |
 | `select` | `control`, `option` | | Choose an option in a combo box or list |
 | `press` | `keys` | `control` | Press keys on `control` if given, else on the focused control |
 | `scroll` | `control`, `lines` | | Scroll a list, document or pane |
@@ -158,8 +159,11 @@ Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
    actions or cancels it.
 2. Steps run in the order they were first declared; actions within a step run
    in act id order. A new step goes to the end of the plan.
-3. Use only controls in this turn's table. To act on something that appears
-   later, end the reply; the next turn shows the new table.
+3. Use only controls in this turn's table by `control`. To act on a control
+   that an earlier action of the same reply will show, such as a menu item
+   after a click on its menu or a field of the dialog it opens, give its
+   visible `name` instead. Where the next screen cannot be foreseen, end the
+   reply; the next turn shows the new table. A reply holds at most 8 actions.
 4. A step that is done is fixed. To change course, replace or cancel steps
    that are not done.
 5. To retry a step that failed or was not confirmed, declare it again (same
@@ -186,9 +190,27 @@ Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
   actions yet also holds every step behind it: nothing later plays until the
   model replaces or cancels it. A reply that is cut off or rejected leaves
   the step it was writing open for the next reply.
+- **Named controls.** An action with `name` is aimed when it plays, on the
+  screen read just before it: the name must equal a control's whole name,
+  ignoring case, spacing, an access-key `&` and trailing `.`, `!`, `?`, `…`
+  or `:`, among the controls the action works on (a text field or document
+  for `type`, a checkbox for `toggle`, any other control for `click`). Words
+  such as "tab" or "button" are part of the name. When no control or more
+  than one has that name the action fails without playing (`no control named
+  "<name>" is on screen`, `<n> controls are named "<name>"; use the id of the
+  one you mean`), so its step holds like any failed step. Safety, proof and
+  holds then apply to the control found, as for any action.
+- **Guesses.** An action written after an action of the same reply that can
+  change the screen (anything but `type`) is planned for a screen the model
+  has not seen. It plays only if the last such action before it was seen to
+  work; otherwise Howl drops it, whatever cancel lines came before or after
+  it. Howl also drops such actions still queued behind a held step at the
+  end of each reply, before a `done` is judged. A step left with no actions
+  is cancelled; its other actions stay held.
 - **Done.** `done` is accepted only when every step is done or cancelled and
-  nothing is queued. Otherwise Howl refuses it and tells the model which
-  steps are open.
+  nothing is queued, and, once Howl has dropped a guess, only when some
+  action of the task was confirmed. Otherwise Howl refuses it and tells the
+  model which steps are open, or that nothing was confirmed.
 - **Ask.** `ask` pauses the task and shows the question. Queued steps stay
   queued, and the user's answer arrives as a new instruction.
 - **Corrections.** When the user speaks while the task runs ("actually, use
@@ -273,6 +295,7 @@ Problems, in the words Howl uses (`<...>` is filled in):
 | `"<do>" needs "<field>"` | e.g. `type` without `text` |
 | `"<do>" does not take "<field>"` | e.g. `click` with `text` |
 | `"<keys>" is not a key or chord like "enter" or "ctrl+s"` | Bad `keys` |
+| `"<text>" is a key, not text to type; use press for keys` | `type` whose whole text reads as a key or chord, such as `ctrl+a`, `Ctrl - A`, `control a`, `^a`, `{ENTER}`, `Escape`, `Page Up` or `Win+R`, unless the user's instruction holds that text; when it does, Howl asks before typing it (one character, a modifier alone, and `+` before only digits are text) |
 | `nothing may follow "<ask or done>"` | A line after `ask` or `done` |
 | `step <n> is not in the plan; write its step line first` | act for an undeclared step |
 | `step <n> is not in the plan` | cancel for an undeclared step |
@@ -281,6 +304,9 @@ Problems, in the words Howl uses (`<...>` is filled in):
 | `step <n> did not finish; write its step line again to retry it` | act for a failed, unverified or declined step |
 | `act <n> is used already; the next act id is <m>` | Act id not new |
 | `control <n> is not in the controls table` | Unknown control |
+| `"<do>" needs "control" or "name"` | click, type or toggle with neither |
+| `"<do>" takes "control" or "name", not both` | click, type or toggle with both |
+| `a reply holds at most 8 actions; the next reply goes on from here` | A ninth act line in one reply |
 
 A refused `done` is not an invalid reply. The model is told:
 
@@ -290,7 +316,10 @@ Not done yet: step 3 "Email is priya@example.com" has no actions; step 4 "Phone 
 
 ## What the model sees each turn
 
-The system message holds these rules in short form. The user message holds:
+The system message holds these rules in short form. A model that follows the
+grammar (the local llama.cpp model) is told that a screen change ends the
+reply; any other model is told it may go on past one with `name`, with an
+example. The user message holds:
 
 ```text
 Instruction 1: Fill this form with name Priya Sharma and email priya@example.com
@@ -353,6 +382,20 @@ A retry after step 2 was not confirmed, using a key instead:
 {"act":7,"step":2,"do":"press","control":15,"keys":"tab"}
 ```
 
+Across screens in one reply: open the File menu (control 2), choose its Save
+As item by name, and name the file in the dialog that opens. Each action plays
+only after the one before it was seen to work.
+
+```jsonl
+{"step":1,"goal":"The File menu is open"}
+{"act":1,"step":1,"do":"click","control":2}
+{"step":2,"goal":"The Save As dialog is open"}
+{"act":2,"step":2,"do":"click","name":"Save As..."}
+{"step":3,"goal":"The file name is report"}
+{"act":3,"step":3,"do":"type","name":"File name","text":"report"}
+{"done":"The Save As dialog names the file report."}
+```
+
 Cancel a step and ask:
 
 ```jsonl
@@ -380,9 +423,14 @@ limit with nothing done):
   control: only `press`, `open`, `switch`, `cancel`, `ask` and `done`.
 - Step and act ids are the next ones, in order, and each step has exactly one
   action, right after its step line.
-- Only typing may be followed by another step. A click, toggle, select, key
-  press, scroll, app opening, switch or drag can change the screen, so it ends the reply
-  and the next turn shows the new controls. A reply holds at most 8 steps.
+- Every action names its control by id from the table; the grammar never
+  allows `name`. Only typing may be followed by another step. A click,
+  toggle, select, key press, scroll, app opening, switch or drag can change the
+  screen, so it ends the reply and the next turn shows the new controls. A
+  reply holds at most 8 steps. Named controls on later screens are for models
+  that do not follow the grammar: given room to plan past a screen change,
+  Qwen3.5-4B repeated named clicks until the reply was full, guessed field
+  names wrongly, and queued Delete behind an unconfirmed Ctrl+A.
 - When a step holds the plan, the reply starts by retrying it (its step line
   and one action), cancelling it, or asking. A step left with no action, such
   as after its action line was rejected, may get that action line directly.
@@ -397,15 +445,16 @@ nl      ::= "\n"
 step    ::= "{\"step\":" id ",\"goal\":" text "}"
 act     ::= "{\"act\":" id ",\"step\":" id ",\"do\":" op confirm? "}"
 op      ::= click | type | toggle | select | press | scroll | open | switch | drag
-click   ::= "\"click\",\"control\":" control
-type    ::= "\"type\",\"control\":" control ",\"text\":" text
-toggle  ::= "\"toggle\",\"control\":" control
+click   ::= "\"click\"," target
+type    ::= "\"type\"," target ",\"text\":" text
+toggle  ::= "\"toggle\"," target
 select  ::= "\"select\",\"control\":" control ",\"option\":" name
 press   ::= "\"press\"" (",\"control\":" control)? ",\"keys\":" keys
 scroll  ::= "\"scroll\",\"control\":" control ",\"lines\":" lines
 open    ::= "\"open\",\"app\":" app
 switch  ::= "\"switch\",\"window\":" name
 drag    ::= "\"drag\",\"control\":" control ",\"onto\":" control
+target  ::= "\"control\":" control | "\"name\":" name
 confirm ::= ",\"confirm\":" text
 cancel  ::= "{\"cancel\":" id "}"
 ask     ::= "{\"ask\":" text "}"

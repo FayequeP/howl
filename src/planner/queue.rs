@@ -1,5 +1,5 @@
 use super::{
-    action::{ActId, Action, Op, Pointer, StepId},
+    action::{ActId, Action, ControlId, Op, Pointer, StepId},
     boundary::{Aim, Snapshot},
     reply::Record,
 };
@@ -81,6 +81,8 @@ pub struct StepQueue {
     /// it, so it does not count as complete and holds the steps behind it
     /// until the reply moves past it.
     open: Option<StepId>,
+    /// Whether `cancel_guesses` dropped any action.
+    guessed_away: bool,
 }
 
 impl StepQueue {
@@ -197,11 +199,12 @@ impl StepQueue {
                     }
                     Some(_) => {}
                 }
-                if let Some(control) = action
-                    .op
-                    .controls()
-                    .into_iter()
-                    .find(|&control| table.control(control).is_none())
+                if action.name.is_none()
+                    && let Some(control) = action
+                        .op
+                        .controls()
+                        .into_iter()
+                        .find(|&control| table.control(control).is_none())
                 {
                     return Err(format!("control {control} is not in the controls table"));
                 }
@@ -333,9 +336,51 @@ impl StepQueue {
     }
 
     /// Record where the executor found point action `id` aimed.
-    pub fn aim(&mut self, id: ActId, aim: Aim) {
+    pub fn aim_point(&mut self, id: ActId, aim: Aim) {
         if let Some(act) = self.act_mut(id) {
             act.aim = Some(aim);
+        }
+    }
+
+    /// Drop the queued actions behind a step that holds the plan that are among
+    /// `guesses`, the actions planned for a screen an earlier action would open: that
+    /// screen did not come. Other steps stay held.
+    pub fn cancel_guesses(&mut self, guesses: impl Fn(ActId) -> bool) {
+        let Some(held) = self.steps.iter().position(|step| step.state.holds()) else {
+            return;
+        };
+        let dropped: Vec<ActId> = self.steps[held + 1..]
+            .iter()
+            .filter(|step| step.state == StepState::Queued)
+            .flat_map(|step| step.acts.iter().copied())
+            .filter(|&id| guesses(id))
+            .collect();
+        for id in dropped {
+            self.drop_guess(id);
+        }
+    }
+
+    /// Drop a queued action planned for a screen that did not come. A step left with
+    /// no actions is cancelled.
+    pub fn drop_guess(&mut self, id: ActId) {
+        let Some(act) = self.act_mut(id).filter(|act| act.state == ActState::Queued) else {
+            return;
+        };
+        act.state = ActState::Dropped;
+        let step = act.action.step;
+        self.guessed_away = true;
+        if let Some(step) = self.step_mut(step) {
+            step.acts.retain(|&act| act != id);
+            if step.acts.is_empty() {
+                step.state = StepState::Cancelled;
+            }
+        }
+    }
+
+    /// Aim an action that names its control at the control found by that name.
+    pub fn aim(&mut self, id: ActId, control: ControlId) {
+        if let Some(act) = self.act_mut(id) {
+            act.action.op.aim(control);
         }
     }
 
@@ -357,8 +402,8 @@ impl StepQueue {
         }
     }
 
-    /// Why `done` cannot be accepted yet, or `None` when every step is done
-    /// or cancelled.
+    /// Why `done` cannot be accepted yet, or `None` when every step is done or
+    /// cancelled and, if guesses were dropped, some action was confirmed.
     pub fn done_refusal(&self) -> Option<String> {
         let mut blocked = false;
         let mut open = Vec::new();
@@ -381,11 +426,20 @@ impl StepQueue {
             blocked |= step.state.holds() || step.acts.is_empty();
             open.push(format!("step {} {:?} {status}", step.id, step.goal));
         }
-        (!open.is_empty()).then(|| {
-            format!(
+        if !open.is_empty() {
+            return Some(format!(
                 "Not done yet: {}. Finish or cancel these steps, then say done.",
                 open.join("; ")
-            )
+            ));
+        }
+        (self.guessed_away
+            && !self.acts.iter().any(|act| {
+                matches!(act.state, ActState::Verified(_))
+                    && !matches!(act.action.op, Op::Inspect { .. })
+            }))
+        .then(|| {
+            "Not done yet: no action was confirmed, and the actions planned for a screen that did not come were dropped. Act again, or ask the user."
+                .to_owned()
         })
     }
 
@@ -574,10 +628,10 @@ mod tests {
                 for line in [r#"{"step":1,"goal":"The button is pressed"}"#, held, later] {
                     apply(&mut queue, line).unwrap();
                 }
-                queue.aim(1, aim(200, 160, Some(5)));
+                queue.aim_point(1, aim(200, 160, Some(5)));
                 queue.record(1, held_as.clone());
                 if let Some(aimed) = aimed.clone() {
-                    queue.aim(2, aimed);
+                    queue.aim_point(2, aimed);
                 }
                 queue.record(
                     2,
@@ -630,9 +684,9 @@ mod tests {
             ] {
                 apply(&mut queue, line).unwrap();
             }
-            queue.aim(1, aim(123, Vec::new()));
+            queue.aim_point(1, aim(123, Vec::new()));
             queue.record(1, ActState::Failed("held".into()));
-            queue.aim(2, retry);
+            queue.aim_point(2, retry);
             queue.record(2, ActState::Verified("the window changed".into()));
             assert_eq!(queue.unconfirmed_points().count() == 0, cleared, "{name}");
         }

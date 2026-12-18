@@ -1723,6 +1723,10 @@ struct Gate<'m, 's, 'd, 'p> {
 }
 
 impl Model for Gate<'_, '_, '_, '_> {
+    fn follows_grammar(&self) -> bool {
+        self.model.follows_grammar()
+    }
+
     fn sees_images(&self) -> bool {
         self.model.sees_images()
     }
@@ -3812,7 +3816,7 @@ mod tests {
             model
                 .prompts
                 .iter()
-                .all(|prompt| prompt.system == howlpc::planner::prompt::SYSTEM)
+                .all(|prompt| !prompt.system.contains(howlpc::planner::prompt::SEEING))
         );
         assert!(
             !rig.actions().iter().any(|action| action == "capture"),

@@ -1,4 +1,4 @@
-use super::action::{ActId, Action, ControlId, Op, Point, Pointer, StepId, valid_keys};
+use super::action::{ActId, Action, ControlId, Op, Point, Pointer, StepId, UNAIMED, valid_keys};
 use crate::vision::Area;
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::{Map, Value};
@@ -257,9 +257,9 @@ fn parse_fields(fields: &Map<String, Value>) -> Result<Record, String> {
     Err("it must start with \"step\", \"act\", \"cancel\", \"ask\" or \"done\"".into())
 }
 
-const ACT_KEYS: [&str; 16] = [
-    "act", "step", "do", "control", "onto", "at", "to", "box", "text", "option", "keys", "lines",
-    "app", "window", "what", "confirm",
+const ACT_KEYS: [&str; 17] = [
+    "act", "step", "do", "control", "name", "onto", "at", "to", "box", "text", "option", "keys",
+    "lines", "app", "window", "what", "confirm",
 ];
 /// Largest coordinate or size a point or box may name, in screenshot pixels.
 const MAX_PIXEL: u64 = 9999;
@@ -317,8 +317,8 @@ impl Line<'_> {
             "drag" if pointed => (&["at", "to", "what"], &[]),
             "scroll" if pointed => (&["at", "lines", "what"], &[]),
             "inspect" => (&[], &["box"]),
-            "click" | "toggle" => (&["control"], &[]),
-            "type" => (&["control", "text"], &[]),
+            "click" | "toggle" => (&[], &["control", "name"]),
+            "type" => (&["text"], &["control", "name"]),
             "select" => (&["control", "option"], &[]),
             "press" => (&["keys"], &["control"]),
             "scroll" => (&["control", "lines"], &[]),
@@ -327,16 +327,18 @@ impl Line<'_> {
             "drag" => (&["control", "onto"], &[]),
             _ => return Err(format!("\"do\" must be one of {VERBS}")),
         };
-        for field in &ACT_KEYS[3..ACT_KEYS.len() - 1] {
-            let present = self.fields.contains_key(*field);
-            if needs.contains(field) && !present {
-                return Err(format!("\"{verb}\" needs \"{field}\""));
-            }
-            if present && !needs.contains(field) && !optional.contains(field) {
-                return Err(format!("\"{verb}\" does not take \"{field}\""));
-            }
+        let fields = &ACT_KEYS[3..ACT_KEYS.len() - 1];
+        if let Some(field) = fields.iter().find(|field| {
+            self.fields.contains_key(**field) && !needs.contains(field) && !optional.contains(field)
+        }) {
+            return Err(format!("\"{verb}\" does not take \"{field}\""));
         }
-        let control = |line: &Self| -> Result<ControlId, String> { line.id("control") };
+        if let Some(field) = needs
+            .iter()
+            .find(|field| !self.fields.contains_key(**field))
+        {
+            return Err(format!("\"{verb}\" needs \"{field}\""));
+        }
         let lines = |line: &Self| match line.get("lines")?.as_i64() {
             Some(lines @ -99..=99) if lines != 0 => Ok(lines as i32),
             _ => Err("\"lines\" must be a whole number from -99 to 99, not 0".to_owned()),
@@ -357,8 +359,31 @@ impl Line<'_> {
                     pointer,
                     what: self.text("what", MAX_NAME)?,
                 },
+                None,
             );
         }
+        let name = match (
+            optional.contains(&"name"),
+            self.fields.contains_key("control"),
+            self.fields.contains_key("name"),
+        ) {
+            (true, true, true) => {
+                return Err(format!(
+                    "\"{verb}\" takes \"control\" or \"name\", not both"
+                ));
+            }
+            (true, false, false) => {
+                return Err(format!("\"{verb}\" needs \"control\" or \"name\""));
+            }
+            (_, _, true) => Some(self.text("name", MAX_NAME)?),
+            _ => None,
+        };
+        let control = |line: &Self| -> Result<ControlId, String> {
+            match name {
+                Some(_) => Ok(UNAIMED),
+                None => line.id("control"),
+            }
+        };
         let op = match verb {
             "click" => Op::Click {
                 control: control(self)?,
@@ -413,7 +438,7 @@ impl Line<'_> {
                 app: self.text("app", MAX_APP)?,
             },
         };
-        self.action(id, step, op)
+        self.action(id, step, op, name)
     }
 
     /// Whole numbers from 0 to 9999 in a list of exactly `count`.
@@ -452,7 +477,13 @@ impl Line<'_> {
         })
     }
 
-    fn action(&self, id: ActId, step: StepId, op: Op) -> Result<Action, String> {
+    fn action(
+        &self,
+        id: ActId,
+        step: StepId,
+        op: Op,
+        name: Option<String>,
+    ) -> Result<Action, String> {
         let confirm = match self.fields.contains_key("confirm") {
             true => Some(self.text("confirm", MAX_TEXT)?),
             false => None,
@@ -462,6 +493,7 @@ impl Line<'_> {
             step,
             op,
             confirm,
+            name,
         })
     }
 }
@@ -489,6 +521,7 @@ mod tests {
                     step: 1,
                     op: Op::Open { app: link },
                     confirm: None,
+                    name: None,
                 })),
                 "{length}"
             );
@@ -522,6 +555,7 @@ mod tests {
                     keys: "ctrl+s".into()
                 },
                 confirm: Some("Save?".into()),
+                name: None,
             }))
         );
         assert_eq!(parse_line(r#"{"cancel":4}"#), Ok(Record::Cancel(4)));
@@ -546,6 +580,7 @@ mod tests {
                     window: "Budget.xlsx - Excel".into()
                 },
                 confirm: None,
+                name: None,
             }))
         );
         assert_eq!(
@@ -566,6 +601,7 @@ mod tests {
                     onto: 15
                 },
                 confirm: None,
+                name: None,
             }))
         );
         for (line, expected) in [
@@ -691,6 +727,53 @@ mod tests {
             (
                 r#"{"act":4,"step":2,"do":"click","what":"x","at":[1,2]}"#,
                 r#"keys must come in this order: "act", "step", "do", "at", "what""#,
+            ),
+        ] {
+            assert_eq!(problem(line), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_click_type_or_toggle_may_name_its_control_instead_of_giving_its_id() {
+        assert_eq!(
+            parse_line(r#"{"act":5,"step":4,"do":"type","name":"File name","text":"report"}"#),
+            Ok(Record::Act(Action {
+                id: 5,
+                step: 4,
+                op: Op::Type {
+                    control: UNAIMED,
+                    text: "report".into()
+                },
+                confirm: None,
+                name: Some("File name".into()),
+            }))
+        );
+        for line in [
+            r#"{"act":5,"step":4,"do":"click","name":"Save As..."}"#,
+            r#"{"act":5,"step":4,"do":"toggle","name":"Word Wrap","confirm":"Wrap?"}"#,
+        ] {
+            assert!(parse_line(line).is_ok(), "{line}");
+        }
+        for (line, expected) in [
+            (
+                r#"{"act":5,"step":4,"do":"click","control":3,"name":"Save"}"#,
+                r#""click" takes "control" or "name", not both"#,
+            ),
+            (
+                r#"{"act":5,"step":4,"do":"click"}"#,
+                r#""click" needs "control" or "name""#,
+            ),
+            (
+                r#"{"act":5,"step":4,"do":"scroll","name":"List","lines":3}"#,
+                r#""scroll" does not take "name""#,
+            ),
+            (
+                r#"{"act":5,"step":4,"do":"type","text":"report","name":"File name"}"#,
+                r#"keys must come in this order: "act", "step", "do", "name", "text""#,
+            ),
+            (
+                r#"{"act":5,"step":4,"do":"click","name":" "}"#,
+                r#""name" must not be empty"#,
             ),
         ] {
             assert_eq!(problem(line), expected, "{line}");
