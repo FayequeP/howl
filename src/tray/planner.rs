@@ -6011,13 +6011,16 @@ mod tests {
         for (note, label) in [
             ("My name is Ann", "annual report"),
             ("My name is Fay", "logo in the top corner"),
-            ("Do not send before noon", "do seal"),
             (r"My folder is C:\Cases\Orchid765", "Bluejay174 seal"),
         ] {
             let log = point_log(note, label, &[]);
             if !log.contains(label) {
                 wrong.push(format!("unrelated {label}: {log}"));
             }
+        }
+        let log = point_log("Do not send before noon", "do seal", &[]);
+        if log.contains("do seal") {
+            wrong.push(format!("sentence-start Do: {log}"));
         }
         for note in [
             r"My project is C:\Cases\Orchid765",
@@ -6080,6 +6083,64 @@ mod tests {
         );
         if unrelated.matches(r"D:\Archive\Bluejay174").count() != 2 {
             wrong.push(format!("unrelated folder: {unrelated}"));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn capitalised_words_and_single_characters_from_the_notes_never_reach_the_log() {
+        let mut wrong = Vec::new();
+        for note in ["Do Hyun is my manager.", "An Nguyen is my manager.", "An"] {
+            for name in ["Do", "An"]
+                .into_iter()
+                .filter(|name| note.starts_with(name))
+            {
+                let log = button_log(note, name, false);
+                if log.contains(&format!("\"{name}\"")) || log.contains(&format!("control: {name}"))
+                {
+                    wrong.push(format!("button {name}, {note}: {log}"));
+                }
+                let label = format!("{name} stamp");
+                let log = point_log(note, &label, &[]);
+                if log.contains(&label) {
+                    wrong.push(format!("point {label}, {note}: {log}"));
+                }
+            }
+        }
+        for (note, piece) in [
+            (r"My project folder is C:\Clients\An", "An"),
+            (r#"My full name is "An Nguyen""#, "An"),
+            (r"My project folder is C:\Clients\Smith,Do", "Do"),
+            (r"My project folder is C:\Projects\Q", "Q"),
+            (r#"My full name is "Fay Q""#, "Q"),
+            (r"My family folder is C:\Clients\王", "王"),
+            ("我的老板姓王", "王"),
+        ] {
+            let label = format!("{piece} seal");
+            let log = point_log(note, &label, &[]);
+            if log.contains(&label) {
+                wrong.push(format!("point {label}, {note}: {log}"));
+            }
+            let target = format!(r"D:\Archive\{piece}");
+            let log = open_log(note, "Review my folder", &target, false);
+            if log.contains(&target) {
+                wrong.push(format!("open {target}, {note}: {log}"));
+            }
+        }
+        let log = point_log(r"My project folder is C:\Projects\Q", "Q drive", &[]);
+        if log.contains("Q drive") {
+            wrong.push(format!("point Q drive: {log}"));
+        }
+        for path in [r"C:\Reports", r"D:\Reports", r"D:\Archive\QZ"] {
+            let log = open_log(
+                r"My project folder is C:\Projects\Q",
+                "Review my folder",
+                path,
+                false,
+            );
+            if log.matches(path).count() != 2 {
+                wrong.push(format!("unrelated {path}: {log}"));
+            }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }

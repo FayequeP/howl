@@ -832,16 +832,9 @@ fn operands(text: &str) -> Vec<String> {
 /// may hold it when the model was shown `noted` (the user's About me and app notes).
 /// - Replaced whole by [`NOTE_TEXT`] when a note's path or name (see [`note_names`]) is
 ///   inside it or it is inside one, whatever the user typed or the screen shows.
-/// - Otherwise each word of a note, but for a single character such as a drive letter
-///   and a few [`COMMON_WORDS`], is replaced where it stands whole, and any two Chinese, Japanese or Korean characters in a row of a
-///   note wherever they stand.
+/// - Otherwise each word of a note (see [`note_words`]) is replaced where it stands
+///   whole, and any Chinese, Japanese or Korean character of a note wherever it stands.
 pub fn hide_noted(text: &str, noted: &[String]) -> String {
-    let words_of = |text: &str| -> Vec<String> {
-        text.split(|c: char| !c.is_alphanumeric())
-            .filter(|word| !word.is_empty())
-            .map(str::to_owned)
-            .collect()
-    };
     // Privacy first: a target that shares a path or name with a note, either one
     // inside the other, is never logged, even when the user typed it too or the
     // screen shows it. A path is matched anywhere in the target, a name only as a
@@ -867,44 +860,53 @@ pub fn hide_noted(text: &str, noted: &[String]) -> String {
     }
     let note_words: Vec<Vec<Glyph>> = noted
         .iter()
-        .flat_map(|note| words_of(note))
-        .filter(|word| word.chars().nth(1).is_some())
-        .filter(|word| !COMMON_WORDS.contains(&fold(word).as_str()))
+        .flat_map(|note| note_words(note))
         .map(|word| self::known(&word))
         .collect();
-    // Chinese, Japanese and Korean text has no spaces between words, so every two
-    // characters in a row of it count as a word wherever they stand.
-    let note_pairs: Vec<Vec<Glyph>> = noted
+    // Chinese, Japanese and Korean text has no spaces between words, so every
+    // character of it counts as a word wherever it stands.
+    let note_chars: Vec<Vec<Glyph>> = noted
         .iter()
-        .flat_map(|note| {
-            let chars: Vec<char> = fold(note).chars().collect();
-            chars
-                .windows(2)
-                .filter(|pair| pair.iter().all(|c| is_cjk(*c)))
-                .map(|pair| pair.iter().copied().map(Glyph::Known).collect())
-                .collect::<Vec<_>>()
-        })
+        .flat_map(|note| note.chars().filter(|c| is_cjk(*c)))
+        .map(|c| vec![Glyph::Known(c)])
         .collect();
-    hide_as(text, &note_pairs, &note_words, NOTE_TEXT).0
+    hide_as(text, &note_chars, &note_words, NOTE_TEXT).0
 }
 
 /// The paths and names `note` writes, as [`operands`] finds them. A [`COMMON_WORDS`]
-/// word counts only where the note capitalises it after a sentence's first word, as
-/// in "My name is An".
+/// word counts too wherever the note capitalises it, as in "An Nguyen" or "Do".
 fn note_names(note: &str) -> Vec<String> {
-    let mut sentence_start = true;
-    let mut capitalised = Vec::new();
-    for token in note.split_whitespace() {
-        let word = token.trim_matches(|c: char| !c.is_alphanumeric());
-        if !sentence_start && word.starts_with(char::is_uppercase) {
-            capitalised.push(fold(word));
-        }
-        sentence_start = token.ends_with(['.', '!', '?']);
-    }
+    let capitalised: Vec<String> = note
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| word.starts_with(char::is_uppercase))
+        .map(fold)
+        .collect();
     operands(note)
         .into_iter()
         .filter(|name| !COMMON_WORDS.contains(&name.as_str()) || capitalised.contains(name))
         .collect()
+}
+
+/// The words of `note`, split at every character that is not a letter or digit, but
+/// for a drive letter, as in C:\, and a [`COMMON_WORDS`] word the note writes in
+/// lowercase.
+fn note_words(note: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut rest = note;
+    while let Some(start) = rest.find(char::is_alphanumeric) {
+        let word_and_after = &rest[start..];
+        let end = word_and_after
+            .find(|c: char| !c.is_alphanumeric())
+            .unwrap_or(word_and_after.len());
+        let (word, after) = word_and_after.split_at(end);
+        let drive = word.chars().nth(1).is_none() && after.starts_with(':');
+        let common = COMMON_WORDS.contains(&word);
+        if !drive && !common {
+            words.push(word.to_owned());
+        }
+        rest = after;
+    }
+    words
 }
 
 /// Whether `clause` names a sign-in or a secret, such as a password or PIN.
