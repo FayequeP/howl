@@ -966,6 +966,7 @@ fn outcome_text(outcome: StepOutcome) -> &'static str {
         StepOutcome::Stopped => "stopped before acting",
         StepOutcome::Shown => "shown, nothing was run",
         StepOutcome::Skipped => "skipped by you in preview, nothing was run",
+        StepOutcome::UnreadWindow => "the window could not be read",
     }
 }
 

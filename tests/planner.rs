@@ -1,6 +1,6 @@
 use howlpc::planner::{
-    ActState, Action, Approval, Boundaries, Clock, Evidence, Impact, Inbox, Limits, Observer,
-    Outcome, Snapshot, StepState, Stuck, Task,
+    ActState, Action, Approval, Boundaries, Clock, Evidence, Impact, Inbox, Limits, ModelError,
+    Observer, Outcome, Snapshot, StepState, Stuck, Task,
     fakes::{FakeClock, FakeScreen, ScriptedApprover, ScriptedInbox, ScriptedModel, Trace, trace},
     grammar::GRAMMAR,
     reply::parse_line,
@@ -918,7 +918,7 @@ fn a_model_that_stops_answering_leaves_the_task_stuck() {
     let mut rig = Rig::new(|model| model);
     assert_eq!(
         rig.run(&mut task("Do it")),
-        Outcome::Stuck(Stuck::Model("no scripted reply left".into()))
+        Outcome::Stuck(Stuck::Model(ModelError::new("no scripted reply left")))
     );
 }
 

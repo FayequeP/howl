@@ -23,7 +23,7 @@ pub mod safety;
 pub use action::{ActId, Action, ControlId, Op, Point, Pointer, StepId};
 pub use boundary::{
     Aim, AimEnd, Approval, Approver, Boundaries, Clock, Control, Evidence, Execution, Executor,
-    Image, Inbox, Model, ModelError, Observer, Prompt, Snapshot, SystemClock,
+    Image, Inbox, Model, ModelError, ModelFailure, Observer, Prompt, Snapshot, SystemClock,
 };
 pub use queue::{ActState, Next, StepQueue, StepState};
 pub use reply::{LineError, Record, ReplyParser, parse_reply};

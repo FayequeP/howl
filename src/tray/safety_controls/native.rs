@@ -132,6 +132,7 @@ pub fn handle_message(message: u32) -> bool {
     let stop = STOP_MESSAGE.load(Ordering::SeqCst);
     if message == stop && stop != 0 {
         controls.request_stop();
+        controls.note_asking_stop();
         release_held();
         PENDING.fetch_or(PENDING_STOP, Ordering::SeqCst);
     } else if message == PAUSE_EVENT {
@@ -1001,20 +1002,23 @@ struct Confirming {
     limit: Duration,
     timer: usize,
     stop: StopCheck,
+    /// The button id the timer sends to close the box: Cancel, or No.
+    close: usize,
 }
 
-/// Ask with OK and Cancel, Cancel the default. The caption counts down; when `limit`
-/// passes with no answer, or the request `stop` follows is stopped, the box presses
-/// Cancel itself. Only OK clicked in time, before any Stop, approves; a stopped request
-/// opens no box. `settle` runs after a close without OK, as in [`ask_timed`].
-pub unsafe fn confirm_timed(
+/// Show a timed box whose caption counts down, and return whether its first button was
+/// clicked and how long it was open. When `limit` passes with no answer, or `stop` is
+/// stopped, the timer presses the button `close` itself.
+unsafe fn timed_box(
     owner: HWND,
     question: &str,
     limit: Duration,
     stop: &StopCheck,
-    settle: impl FnOnce(),
-) -> Answer {
-    let show = || unsafe {
+    style: MESSAGEBOX_STYLE,
+    close: usize,
+    first: MESSAGEBOX_RESULT,
+) -> (bool, Duration) {
+    unsafe {
         let text: Vec<u16> = format!("{question}\r\n\r\n{}", confirm_note(limit))
             .encode_utf16()
             .chain([0])
@@ -1032,12 +1036,13 @@ pub unsafe fn confirm_timed(
             limit,
             timer,
             stop: stop.clone(),
+            close,
         });
         let result = MessageBoxW(
             Some(owner),
             PCWSTR(text.as_ptr()),
             PCWSTR(caption.as_ptr()),
-            MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
+            style,
         );
         let waited = started.elapsed();
         CONFIRMING
@@ -1048,9 +1053,56 @@ pub unsafe fn confirm_timed(
             let _ = KillTimer(None, timer);
         }
         end_asking();
-        (result == IDOK, waited)
+        (result == first, waited)
+    }
+}
+
+/// Ask with OK and Cancel, Cancel the default. The caption counts down; when `limit`
+/// passes with no answer, or the request `stop` follows is stopped, the box presses
+/// Cancel itself. Only OK clicked in time, before any Stop, approves; a stopped request
+/// opens no box. `settle` runs after a close without OK, as in [`ask_timed`].
+pub unsafe fn confirm_timed(
+    owner: HWND,
+    question: &str,
+    limit: Duration,
+    stop: &StopCheck,
+    settle: impl FnOnce(),
+) -> Answer {
+    let show = || unsafe {
+        timed_box(
+            owner,
+            question,
+            limit,
+            stop,
+            MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
+            IDCANCEL.0 as usize,
+            IDOK,
+        )
     };
     ask_timed(stop, limit, show, settle)
+}
+
+/// Ask with Yes and No, No the default, and the same countdown and stop check as
+/// [`confirm_timed`]: when `stop` is stopped while the box is open, it presses No.
+/// True only for Yes clicked in time, before any Stop.
+pub unsafe fn confirm_yes_no(
+    owner: HWND,
+    question: &str,
+    limit: Duration,
+    stop: &StopCheck,
+) -> bool {
+    let show = || unsafe {
+        timed_box(
+            owner,
+            question,
+            limit,
+            stop,
+            MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
+            IDNO.0 as usize,
+            IDYES,
+        )
+    };
+    ask_timed(stop, limit, show, || {}) == Answer::Approved
 }
 
 /// The box closed: pointer travel to and from it is not a touch, so measure the next
@@ -1068,7 +1120,7 @@ fn end_asking() {
 
 unsafe extern "system" fn confirm_tick(_: HWND, _: u32, _: usize, _: u32) {
     unsafe {
-        let (owner, left, timer, stopped) = {
+        let (owner, left, timer, stopped, close) = {
             let confirming = CONFIRMING.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(confirming) = confirming.as_ref() else {
                 return;
@@ -1078,6 +1130,7 @@ unsafe extern "system" fn confirm_tick(_: HWND, _: u32, _: usize, _: u32) {
                 seconds_left(confirming.started.elapsed(), confirming.limit),
                 confirming.timer,
                 confirming.stop.stopped(),
+                confirming.close,
             )
         };
         let Some(dialog) = find_box(owner) else {
@@ -1085,12 +1138,7 @@ unsafe extern "system" fn confirm_tick(_: HWND, _: u32, _: usize, _: u32) {
         };
         if left == 0 || stopped {
             let _ = KillTimer(None, timer);
-            let _ = PostMessageW(
-                Some(dialog),
-                WM_COMMAND,
-                WPARAM(IDCANCEL.0 as usize),
-                LPARAM(0),
-            );
+            let _ = PostMessageW(Some(dialog), WM_COMMAND, WPARAM(close), LPARAM(0));
         } else {
             let caption: Vec<u16> = confirm_caption(left).encode_utf16().chain([0]).collect();
             let _ = SetWindowTextW(dialog, PCWSTR(caption.as_ptr()));

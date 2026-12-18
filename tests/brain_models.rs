@@ -186,9 +186,12 @@ fn a_stopped_local_server_is_reported_in_plain_words() {
     let items: Vec<_> = model.reply(&prompt()).collect();
     assert_eq!(
         items,
-        vec![Err(ModelError(format!(
-            "Howl can't reach the model server at {url}. Start it, or turn off \"A model server on this PC\" in Models to use the built-in model"
-        )))]
+        vec![Err(ModelError {
+            text: format!(
+                "Howl can't reach the model server at {url}. Start it, or turn off \"A model server on this PC\" in Models to use the built-in model"
+            ),
+            failure: Some(ModelFailure::Unreachable),
+        })]
     );
     assert_eq!(model.last_failure(), Some(ModelFailure::Unreachable));
 }
