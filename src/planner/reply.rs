@@ -1,4 +1,5 @@
-use super::action::{ActId, Action, ControlId, Op, StepId, valid_keys};
+use super::action::{ActId, Action, ControlId, Op, Point, Pointer, StepId, UNAIMED, valid_keys};
+use crate::vision::Area;
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::{Map, Value};
 use std::fmt;
@@ -7,7 +8,13 @@ use std::fmt;
 pub const MAX_LINE_BYTES: usize = 1000;
 pub(crate) const MAX_TEXT: usize = 300;
 pub(crate) const MAX_NAME: usize = 100;
+/// Longest app, folder, path, link or mail draft an open names: as much of a reply line
+/// as is left around it. What it opens is then judged as [`crate::actions::open::target`]
+/// reads it, which takes longer text still.
+pub(crate) const MAX_APP: usize = 900;
 const MAX_ID: u64 = 9999;
+/// Longest wait the planner may ask for, in milliseconds.
+pub(crate) const MAX_WAIT_MS: u64 = 10_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Record {
@@ -252,10 +259,14 @@ fn parse_fields(fields: &Map<String, Value>) -> Result<Record, String> {
     Err("it must start with \"step\", \"act\", \"cancel\", \"ask\" or \"done\"".into())
 }
 
-const ACT_KEYS: [&str; 11] = [
-    "act", "step", "do", "control", "onto", "text", "option", "keys", "lines", "app", "confirm",
+const ACT_KEYS: [&str; 18] = [
+    "act", "step", "do", "control", "name", "onto", "at", "to", "box", "text", "option", "keys",
+    "lines", "ms", "app", "window", "what", "confirm",
 ];
-const VERBS: &str = "click, type, toggle, select, press, scroll, open, drag";
+/// Largest coordinate or size a point or box may name, in screenshot pixels.
+const MAX_PIXEL: u64 = 9999;
+const VERBS: &str =
+    "click, double, focus, type, toggle, select, press, scroll, open, switch, drag, wait";
 
 struct Line<'a> {
     fields: &'a Map<String, Value>,
@@ -303,30 +314,93 @@ impl Line<'_> {
         let id: ActId = self.id("act")?;
         let step: StepId = self.id("step")?;
         let verb = self.get("do")?.as_str().unwrap_or_default();
+        let pointed = self.fields.contains_key("at");
         let (needs, optional): (&[&str], &[&str]) = match verb {
-            "click" | "toggle" => (&["control"], &[]),
-            "type" => (&["control", "text"], &[]),
+            "click" | "double" if pointed => (&["at", "what"], &[]),
+            "hover" => (&["at", "what"], &[]),
+            "drag" if pointed => (&["at", "to", "what"], &[]),
+            "scroll" if pointed => (&["at", "lines", "what"], &[]),
+            "inspect" => (&[], &["box"]),
+            "copy" => (&["box"], &[]),
+            "click" | "double" | "focus" | "toggle" => (&[], &["control", "name"]),
+            "type" => (&["text"], &["control", "name"]),
             "select" => (&["control", "option"], &[]),
             "press" => (&["keys"], &["control"]),
             "scroll" => (&["control", "lines"], &[]),
             "open" => (&["app"], &[]),
+            "switch" => (&["window"], &[]),
             "drag" => (&["control", "onto"], &[]),
+            "wait" => (&["ms"], &[]),
             _ => return Err(format!("\"do\" must be one of {VERBS}")),
         };
-        for field in &ACT_KEYS[3..10] {
-            let present = self.fields.contains_key(*field);
-            if needs.contains(field) && !present {
-                return Err(format!("\"{verb}\" needs \"{field}\""));
-            }
-            if present && !needs.contains(field) && !optional.contains(field) {
-                return Err(format!("\"{verb}\" does not take \"{field}\""));
-            }
+        let fields = &ACT_KEYS[3..ACT_KEYS.len() - 1];
+        if let Some(field) = fields.iter().find(|field| {
+            self.fields.contains_key(**field) && !needs.contains(field) && !optional.contains(field)
+        }) {
+            return Err(format!("\"{verb}\" does not take \"{field}\""));
         }
-        let control = |line: &Self| -> Result<ControlId, String> { line.id("control") };
+        if let Some(field) = needs
+            .iter()
+            .find(|field| !self.fields.contains_key(**field))
+        {
+            return Err(format!("\"{verb}\" needs \"{field}\""));
+        }
+        let lines = |line: &Self| match line.get("lines")?.as_i64() {
+            Some(lines @ -99..=99) if lines != 0 => Ok(lines as i32),
+            _ => Err("\"lines\" must be a whole number from -99 to 99, not 0".to_owned()),
+        };
+        if pointed {
+            let pointer = match verb {
+                "click" => Pointer::Click,
+                "double" => Pointer::Double,
+                "hover" => Pointer::Hover,
+                "scroll" => Pointer::Scroll(lines(self)?),
+                _ => Pointer::Drag(self.point("to")?),
+            };
+            return self.action(
+                id,
+                step,
+                Op::Point {
+                    at: self.point("at")?,
+                    pointer,
+                    what: self.text("what", MAX_NAME)?,
+                },
+                None,
+            );
+        }
+        let name = match (
+            optional.contains(&"name"),
+            self.fields.contains_key("control"),
+            self.fields.contains_key("name"),
+        ) {
+            (true, true, true) => {
+                return Err(format!(
+                    "\"{verb}\" takes \"control\" or \"name\", not both"
+                ));
+            }
+            (true, false, false) => {
+                return Err(format!("\"{verb}\" needs \"control\" or \"name\""));
+            }
+            (_, _, true) => Some(self.text("name", MAX_NAME)?),
+            _ => None,
+        };
+        let control = |line: &Self| -> Result<ControlId, String> {
+            match name {
+                Some(_) => Ok(UNAIMED),
+                None => line.id("control"),
+            }
+        };
         let op = match verb {
             "click" => Op::Click {
                 control: control(self)?,
             },
+            "double" => Op::Double {
+                control: control(self)?,
+            },
+            "focus" => Op::Focus {
+                control: control(self)?,
+            },
+            "wait" => Op::Wait { ms: self.millis()? },
             "toggle" => Op::Toggle {
                 control: control(self)?,
             },
@@ -358,21 +432,82 @@ impl Line<'_> {
             }
             "scroll" => Op::Scroll {
                 control: control(self)?,
-                lines: match self.get("lines")?.as_i64() {
-                    Some(lines @ -99..=99) if lines != 0 => lines as i32,
-                    _ => {
-                        return Err("\"lines\" must be a whole number from -99 to 99, not 0".into());
-                    }
-                },
+                lines: lines(self)?,
             },
             "drag" => Op::Drag {
                 control: control(self)?,
                 onto: self.id("onto")?,
             },
+            "inspect" => Op::Inspect {
+                area: match self.fields.contains_key("box") {
+                    true => Some(self.area()?),
+                    false => None,
+                },
+            },
+            "copy" => Op::Copy { area: self.area()? },
+            "switch" => Op::Switch {
+                window: self.text("window", MAX_NAME)?,
+            },
             _ => Op::Open {
-                app: self.text("app", MAX_NAME)?,
+                app: self.text("app", MAX_APP)?,
             },
         };
+        self.action(id, step, op, name)
+    }
+
+    /// Whole numbers from 0 to 9999 in a list of exactly `count`.
+    fn pixels(&self, field: &str, count: usize) -> Result<Vec<u32>, String> {
+        let problem =
+            || format!("\"{field}\" must be a list of {count} whole numbers from 0 to 9999");
+        let list = self.get(field)?.as_array().ok_or_else(problem)?;
+        if list.len() != count {
+            return Err(problem());
+        }
+        list.iter()
+            .map(|value| match value.as_u64() {
+                Some(pixel @ 0..=MAX_PIXEL) => Ok(pixel as u32),
+                _ => Err(problem()),
+            })
+            .collect()
+    }
+
+    fn point(&self, field: &str) -> Result<Point, String> {
+        let xy = self.pixels(field, 2)?;
+        Ok(Point { x: xy[0], y: xy[1] })
+    }
+
+    /// Whole milliseconds from 1 to [`MAX_WAIT_MS`].
+    fn millis(&self) -> Result<u32, String> {
+        match self.get("ms")?.as_u64() {
+            Some(ms) if (1..=MAX_WAIT_MS).contains(&ms) => Ok(ms as u32),
+            _ => Err(format!(
+                "\"ms\" must be a whole number from 1 to {MAX_WAIT_MS}"
+            )),
+        }
+    }
+
+    fn area(&self) -> Result<Area, String> {
+        let [x, y, width, height] = self.pixels("box", 4)?[..] else {
+            unreachable!("four numbers were checked");
+        };
+        if width == 0 || height == 0 {
+            return Err("\"box\" must have a width and height of at least 1".into());
+        }
+        Ok(Area {
+            x,
+            y,
+            width,
+            height,
+        })
+    }
+
+    fn action(
+        &self,
+        id: ActId,
+        step: StepId,
+        op: Op,
+        name: Option<String>,
+    ) -> Result<Action, String> {
         let confirm = match self.fields.contains_key("confirm") {
             true => Some(self.text("confirm", MAX_TEXT)?),
             false => None,
@@ -382,6 +517,7 @@ impl Line<'_> {
             step,
             op,
             confirm,
+            name,
         })
     }
 }
@@ -392,6 +528,36 @@ mod tests {
 
     fn problem(line: &str) -> String {
         parse_line(line).unwrap_err()
+    }
+
+    #[test]
+    fn an_open_takes_a_link_as_long_as_a_reply_line_can_hold() {
+        for length in [101, 235, 600] {
+            let link = format!(
+                "https://example.test/{}",
+                "a".repeat(length - "https://example.test/".len())
+            );
+            let line = format!(r#"{{"act":1,"step":1,"do":"open","app":"{link}"}}"#);
+            assert_eq!(
+                parse_line(&line),
+                Ok(Record::Act(Action {
+                    id: 1,
+                    step: 1,
+                    op: Op::Open { app: link },
+                    confirm: None,
+                    name: None,
+                })),
+                "{length}"
+            );
+        }
+        assert_eq!(
+            parse_line(&format!(
+                r#"{{"act":1,"step":1,"do":"switch","window":"{}"}}"#,
+                "w".repeat(MAX_NAME + 1)
+            )),
+            Err(format!("\"window\" is longer than {MAX_NAME} characters")),
+            "a window name keeps its own cap"
+        );
     }
 
     #[test]
@@ -413,6 +579,7 @@ mod tests {
                     keys: "ctrl+s".into()
                 },
                 confirm: Some("Save?".into()),
+                name: None,
             }))
         );
         assert_eq!(parse_line(r#"{"cancel":4}"#), Ok(Record::Cancel(4)));
@@ -423,6 +590,26 @@ mod tests {
         assert_eq!(
             parse_line(r#"{"done":"Ok."}"#),
             Ok(Record::Done("Ok.".into()))
+        );
+    }
+
+    #[test]
+    fn a_switch_names_an_open_window() {
+        assert_eq!(
+            parse_line(r#"{"act":5,"step":2,"do":"switch","window":"Budget.xlsx - Excel"}"#),
+            Ok(Record::Act(Action {
+                id: 5,
+                step: 2,
+                op: Op::Switch {
+                    window: "Budget.xlsx - Excel".into()
+                },
+                confirm: None,
+                name: None,
+            }))
+        );
+        assert_eq!(
+            parse_line(r#"{"act":5,"step":2,"do":"switch","app":"Excel"}"#),
+            Err(r#""switch" does not take "app""#.into())
         );
     }
 
@@ -438,6 +625,7 @@ mod tests {
                     onto: 15
                 },
                 confirm: None,
+                name: None,
             }))
         );
         for (line, expected) in [
@@ -460,6 +648,226 @@ mod tests {
             (
                 r#"{"act":4,"step":3,"do":"drag","control":12,"onto":0}"#,
                 "\"onto\" must be a whole number from 1 to 9999",
+            ),
+        ] {
+            assert_eq!(problem(line), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_double_click_focus_and_wait_each_take_their_own_fields() {
+        assert_eq!(
+            parse_line(r#"{"act":6,"step":2,"do":"double","control":12}"#),
+            Ok(Record::Act(Action {
+                id: 6,
+                step: 2,
+                op: Op::Double { control: 12 },
+                confirm: None,
+                name: None,
+            }))
+        );
+        assert_eq!(
+            parse_line(r#"{"act":7,"step":2,"do":"focus","name":"Search"}"#),
+            Ok(Record::Act(Action {
+                id: 7,
+                step: 2,
+                op: Op::Focus { control: UNAIMED },
+                confirm: None,
+                name: Some("Search".into()),
+            }))
+        );
+        for ms in [1, 1500, MAX_WAIT_MS as u32] {
+            assert_eq!(
+                parse_line(&format!(r#"{{"act":8,"step":2,"do":"wait","ms":{ms}}}"#)),
+                Ok(Record::Act(Action {
+                    id: 8,
+                    step: 2,
+                    op: Op::Wait { ms },
+                    confirm: None,
+                    name: None,
+                })),
+                "{ms}"
+            );
+        }
+        for (line, expected) in [
+            (r#"{"act":9,"step":2,"do":"wait"}"#, r#""wait" needs "ms""#),
+            (
+                r#"{"act":9,"step":2,"do":"wait","ms":0}"#,
+                r#""ms" must be a whole number from 1 to 10000"#,
+            ),
+            (
+                r#"{"act":9,"step":2,"do":"wait","ms":10001}"#,
+                r#""ms" must be a whole number from 1 to 10000"#,
+            ),
+            (
+                r#"{"act":9,"step":2,"do":"wait","ms":1.5}"#,
+                r#""ms" must be a whole number from 1 to 10000"#,
+            ),
+            (
+                r#"{"act":9,"step":2,"do":"focus"}"#,
+                r#""focus" needs "control" or "name""#,
+            ),
+            (
+                r#"{"act":9,"step":2,"do":"double","control":3,"text":"x"}"#,
+                r#""double" does not take "text""#,
+            ),
+            (
+                r#"{"act":9,"step":2,"do":"wait","ms":100,"control":3}"#,
+                r#""wait" does not take "control""#,
+            ),
+            (
+                r#"{"act":9,"step":2,"do":"wait","ms":100,"what":"x"}"#,
+                r#""wait" does not take "what""#,
+            ),
+        ] {
+            assert_eq!(problem(line), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn point_actions_name_pixels_of_the_screenshot_and_what_is_there() {
+        let act = |line: &str| match parse_line(line) {
+            Ok(Record::Act(action)) => action.op,
+            other => panic!("{line}: {other:?}"),
+        };
+        let at = Point { x: 120, y: 340 };
+        let what = || "blue clip".to_owned();
+        assert_eq!(
+            act(r#"{"act":4,"step":2,"do":"click","at":[120,340],"what":"blue clip"}"#),
+            Op::Point {
+                at,
+                pointer: Pointer::Click,
+                what: what()
+            }
+        );
+        assert_eq!(
+            act(r#"{"act":4,"step":2,"do":"double","at":[120,340],"what":"blue clip"}"#),
+            Op::Point {
+                at,
+                pointer: Pointer::Double,
+                what: what()
+            }
+        );
+        assert_eq!(
+            act(r#"{"act":4,"step":2,"do":"hover","at":[120,340],"what":"blue clip"}"#),
+            Op::Point {
+                at,
+                pointer: Pointer::Hover,
+                what: what()
+            }
+        );
+        assert_eq!(
+            act(r#"{"act":4,"step":2,"do":"scroll","at":[120,340],"lines":-3,"what":"blue clip"}"#),
+            Op::Point {
+                at,
+                pointer: Pointer::Scroll(-3),
+                what: what()
+            }
+        );
+        assert_eq!(
+            act(
+                r#"{"act":4,"step":2,"do":"drag","at":[120,340],"to":[480,0],"what":"blue clip","confirm":"Move it?"}"#
+            ),
+            Op::Point {
+                at,
+                pointer: Pointer::Drag(Point { x: 480, y: 0 }),
+                what: what()
+            }
+        );
+        assert_eq!(
+            act(r#"{"act":4,"step":2,"do":"inspect"}"#),
+            Op::Inspect { area: None }
+        );
+        assert_eq!(
+            act(r#"{"act":4,"step":2,"do":"inspect","box":[10,20,300,200]}"#),
+            Op::Inspect {
+                area: Some(Area {
+                    x: 10,
+                    y: 20,
+                    width: 300,
+                    height: 200
+                })
+            }
+        );
+        for (line, expected) in [
+            (
+                r#"{"act":4,"step":2,"do":"click","at":[120,340]}"#,
+                r#""click" needs "what""#,
+            ),
+            (
+                r#"{"act":4,"step":2,"do":"hover","what":"x"}"#,
+                r#""hover" needs "at""#,
+            ),
+            (
+                r#"{"act":4,"step":2,"do":"drag","at":[1,2],"what":"x"}"#,
+                r#""drag" needs "to""#,
+            ),
+            (
+                r#"{"act":4,"step":2,"do":"click","control":3,"at":[1,2],"what":"x"}"#,
+                r#""click" does not take "control""#,
+            ),
+            (
+                r#"{"act":4,"step":2,"do":"click","at":[1],"what":"x"}"#,
+                r#""at" must be a list of 2 whole numbers from 0 to 9999"#,
+            ),
+            (
+                r#"{"act":4,"step":2,"do":"click","at":[-1,2],"what":"x"}"#,
+                r#""at" must be a list of 2 whole numbers from 0 to 9999"#,
+            ),
+            (
+                r#"{"act":4,"step":2,"do":"inspect","box":[1,2,0,5]}"#,
+                r#""box" must have a width and height of at least 1"#,
+            ),
+            (
+                r#"{"act":4,"step":2,"do":"click","what":"x","at":[1,2]}"#,
+                r#"keys must come in this order: "act", "step", "do", "at", "what""#,
+            ),
+        ] {
+            assert_eq!(problem(line), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_click_type_or_toggle_may_name_its_control_instead_of_giving_its_id() {
+        assert_eq!(
+            parse_line(r#"{"act":5,"step":4,"do":"type","name":"File name","text":"report"}"#),
+            Ok(Record::Act(Action {
+                id: 5,
+                step: 4,
+                op: Op::Type {
+                    control: UNAIMED,
+                    text: "report".into()
+                },
+                confirm: None,
+                name: Some("File name".into()),
+            }))
+        );
+        for line in [
+            r#"{"act":5,"step":4,"do":"click","name":"Save As..."}"#,
+            r#"{"act":5,"step":4,"do":"toggle","name":"Word Wrap","confirm":"Wrap?"}"#,
+        ] {
+            assert!(parse_line(line).is_ok(), "{line}");
+        }
+        for (line, expected) in [
+            (
+                r#"{"act":5,"step":4,"do":"click","control":3,"name":"Save"}"#,
+                r#""click" takes "control" or "name", not both"#,
+            ),
+            (
+                r#"{"act":5,"step":4,"do":"click"}"#,
+                r#""click" needs "control" or "name""#,
+            ),
+            (
+                r#"{"act":5,"step":4,"do":"scroll","name":"List","lines":3}"#,
+                r#""scroll" does not take "name""#,
+            ),
+            (
+                r#"{"act":5,"step":4,"do":"type","text":"report","name":"File name"}"#,
+                r#"keys must come in this order: "act", "step", "do", "name", "text""#,
+            ),
+            (
+                r#"{"act":5,"step":4,"do":"click","name":" "}"#,
+                r#""name" must not be empty"#,
             ),
         ] {
             assert_eq!(problem(line), expected, "{line}");
@@ -492,7 +900,7 @@ mod tests {
             (r#"{"step":1,"goal":"  "}"#, r#""goal" must not be empty"#),
             (
                 r#"{"act":1,"step":1,"do":"tap","control":3}"#,
-                r#""do" must be one of click, type, toggle, select, press, scroll, open, drag"#,
+                r#""do" must be one of click, double, focus, type, toggle, select, press, scroll, open, switch, drag, wait"#,
             ),
             (
                 r#"{"act":1,"step":1,"do":"type","control":3}"#,

@@ -70,11 +70,6 @@ struct Sample {
     task_success: bool,
     outcome: String,
     dispatched: Option<String>,
-    /// What the final words made of an early open: none, kept or dropped.
-    early_open: String,
-    /// Each change of the words so far, in ms after speech started (negative
-    /// before), so the settle time for early steps can be checked.
-    partials: Vec<(i128, String)>,
 }
 
 #[derive(Serialize)]
@@ -118,9 +113,6 @@ fn default_microphone_voice_tasks() -> TestResult<()> {
         speeds.push(speed);
     }
     print!("{}", speed_table(&speeds));
-    for sample in &samples {
-        println!("partials {}: {:?}", sample.case.id, sample.partials);
-    }
     fs::write(env_path("HOWLPC_VOICE_SPEED")?, speed_csv(&speeds))?;
     let reference_words = samples.iter().map(|sample| sample.reference_words).sum();
     let word_errors = samples.iter().map(|sample| sample.word_errors).sum();
@@ -322,12 +314,18 @@ fn measure(
         return Err("missing reference transcript".into());
     }
     let wav = root.join(&case.wav).canonicalize()?;
-    let operator = Operator::new(clock, &|| {});
-    let mut early = Listening::new(&operator, early::SETTLE, early::Request::default());
-    let (listening, played, released, partials) = capture(voice, &wav, &mut early)?;
-    let handled = handle(voice, early, &case.target, &operator)?;
+    let dispatch = || {};
+    let operator = Operator::new(clock, &dispatch);
+    let mut watch = Listening::resolving(
+        &operator,
+        early::SETTLE,
+        early::Request::default(),
+        super::fixture_pc(),
+    );
+    let (heard_at, played, released) = capture(voice, &wav, &mut watch)?;
+    let handled = handle(voice, watch, &case.target, &operator)?;
     let heard = Heard {
-        listening: clock.at(listening),
+        listening: clock.at(heard_at),
         speech_start: clock.at(played.0),
         speech_end: clock.at(played.1),
     };
@@ -346,49 +344,27 @@ fn measure(
         task_success: handled.success,
         outcome: handled.outcome,
         dispatched: handled.dispatched,
-        early_open: format!("{:?}", handled.early),
         transcript: handled.transcript,
-        partials: partials
-            .into_iter()
-            .map(|(at, words)| {
-                let ms = |a: Instant, b: Instant| b.duration_since(a).as_millis() as i128;
-                let since = if at >= played.0 {
-                    ms(played.0, at)
-                } else {
-                    -ms(at, played.0)
-                };
-                (since, words)
-            })
-            .collect(),
     };
     Ok((sample, speed))
 }
 
-type Partials = Vec<(Instant, String)>;
-
 fn capture(
     voice: &mut PushToTalk<Microphone, Vosk>,
     wav: &Path,
-    early: &mut Listening,
-) -> TestResult<(Instant, (Instant, Instant), Instant, Partials)> {
-    let mut partials = Vec::new();
-    let mut poll = |voice: &mut PushToTalk<Microphone, Vosk>| -> TestResult<()> {
-        if early.poll(voice)? {
-            partials.push((Instant::now(), early.words.clone()));
-        }
-        Ok(())
-    };
+    watch: &mut Listening,
+) -> TestResult<(Instant, (Instant, Instant), Instant)> {
     let listening = Instant::now();
     voice.press_to_talk()?;
     let lead_in = Instant::now() + PAD;
     while Instant::now() < lead_in {
-        poll(voice)?;
+        watch.poll(voice)?;
         thread::sleep(POLL);
     }
     let receiver = play(wav);
     let deadline = Instant::now() + PLAYBACK_TIMEOUT;
     let (start, end) = loop {
-        poll(voice)?;
+        watch.poll(voice)?;
         match receiver.try_recv() {
             Ok((true, start, end)) => break (start, end),
             Ok((false, _, _)) => return Err("Windows could not play the fixture WAV".into()),
@@ -400,10 +376,10 @@ fn capture(
         }
     };
     while Instant::now() < end + PAD {
-        poll(voice)?;
+        watch.poll(voice)?;
         thread::sleep(POLL);
     }
-    Ok((listening, (start, end), Instant::now(), partials))
+    Ok((listening, (start, end), Instant::now()))
 }
 
 fn peak_working_set() -> windows::core::Result<usize> {

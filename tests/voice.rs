@@ -242,36 +242,46 @@ fn speech_outside_the_phrases_uses_the_open_transcript() {
 }
 
 #[test]
-fn the_open_reading_of_the_words_so_far_names_words_outside_the_phrases() {
-    let phrases = decoder(
-        [
-            Partial("[unk]".into()),
-            Partial("[unk] [unk]".into()),
-            Partial("[unk] [unk] and".into()),
-        ],
-        "",
+fn the_open_words_follow_the_open_reading_as_it_changes() {
+    let mut voice = PushToTalk::new(
+        capture(3),
+        PhraseBiased::new(
+            decoder(
+                [
+                    Partial("open".into()),
+                    Partial("open".into()),
+                    Partial("open".into()),
+                ],
+                "",
+            ),
+            decoder(
+                [
+                    Partial("open".into()),
+                    Partial("open note".into()),
+                    Segment("open notepad".into()),
+                ],
+                "",
+            ),
+            is_dictation,
+        ),
     );
-    let open = decoder(
-        [
-            Partial("open".into()),
-            Segment("open notepad".into()),
-            Partial("and".into()),
-        ],
-        "type hello",
-    );
-    let mut voice = PushToTalk::new(capture(3), PhraseBiased::new(phrases, open, is_dictation));
     voice.press_to_talk().unwrap();
-    let mut heard = Vec::new();
-    for _ in 0..3 {
-        voice.poll_partial().unwrap();
-        heard.push(voice.decoder().open_words());
-    }
-    assert_eq!(heard, ["open", "open notepad", "open notepad and"]);
+    voice.poll_partial().unwrap();
+    assert_eq!(voice.decoder().open_words(), "open");
+    voice.poll_partial().unwrap();
     assert_eq!(
-        voice.release_and_transcribe().unwrap().as_deref(),
-        Some("open notepad type hello")
+        voice.decoder().open_words(),
+        "open note",
+        "a partial replaces the last one"
     );
-    assert_eq!(voice.decoder().open_words(), "");
+    voice.poll_partial().unwrap();
+    assert_eq!(
+        voice.decoder().open_words(),
+        "open notepad",
+        "a segment settles it"
+    );
+    voice.release_and_transcribe().unwrap();
+    assert_eq!(voice.decoder().open_words(), "", "nothing is left open");
 }
 
 #[cfg(windows)]

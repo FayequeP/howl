@@ -1,4 +1,7 @@
-use crate::guide::{self, GuideFollowUp, Guided, Tour};
+use crate::{
+    activity_log::Typed,
+    guide::{self, GuideFollowUp, Guided, Tour},
+};
 use howlpc::{
     actions::{
         contract::{ActionError, Operation, Route},
@@ -19,6 +22,7 @@ use howlpc::{
         contract::{Impact, Proposal},
         secret_field,
     },
+    skills::{record::Executed, task::WindowView},
     uia::contract::{Bounds, Element, ElementRef, Role, Snapshot, TreeQuality},
     verification::{EventVerifier, contract::Verification},
 };
@@ -31,6 +35,8 @@ pub struct PendingClarification {
     pub remaining: String,
     /// Set when this follows a guide answer ("where is X"), whose reply is a guide reply.
     pub guide: Option<Box<GuideFollowUp>>,
+    /// The text the command typed before the question, kept out of the log.
+    pub typed: Typed,
     /// What the instruction's clauses before the question did.
     pub earlier: Progress,
 }
@@ -47,6 +53,8 @@ pub struct ConfirmationDetail {
     pub clarification: Option<PendingClarification>,
     /// Set when the question came from a right or double click, drag or menu choice.
     pub gesture: Option<GestureApproval>,
+    /// The text the command typed before and in this step, kept out of the log.
+    pub typed: Typed,
     /// What the instruction's clauses before the question did.
     pub earlier: Progress,
 }
@@ -162,18 +170,28 @@ pub trait Presenter {
     /// `Skip` goes on with the next step, `Stop` ends the instruction.
     fn about_to_act(&mut self, preview: &Preview) -> Proceed;
 
-    /// A step of the instruction ended, run or not. `clause` is the words it came from.
-    fn step_done(&mut self, _clause: &str, _report: &Report) {}
+    /// A step of the instruction ended, run or not. `clause` is the words it came from,
+    /// and `typed` the text the instruction typed before it.
+    fn step_done(&mut self, _clause: &str, _report: &Report, _typed: &Typed) {}
 
-    /// A step ended as for [`Presenter::step_done`], and `control` is how the activity
-    /// log names its control, already decided by the caller. A presenter that wraps
-    /// another passes it on.
+    /// A step ended as for [`Presenter::step_done`], and `clause` and `control` are how
+    /// the activity log writes its instruction and names its control, already decided
+    /// by the caller. A presenter that wraps another passes them on.
     fn step_done_naming(&mut self, clause: &str, report: &Report, _control: &str) {
-        self.step_done(clause, report);
+        self.step_done(clause, report, &Typed::default());
     }
+
+    /// A task acts in `window`, with its handle, from its next step on, whichever window
+    /// is in front; `None` when its window cannot be read.
+    fn acting_in(&mut self, _window: Option<(WindowView, usize)>) {}
 
     /// What the instruction loop reported for one step, with the scope it ran in.
     fn reported(&mut self, _scope: &mut dyn Scope, _report: &Report) {}
+
+    /// A task ran `step`, a key press or an app launch, outside the instruction loop.
+    /// `impact` is the class trusted code gave it before it ran, and `outcome` how it
+    /// ended.
+    fn desk_step(&mut self, _step: &Executed, _outcome: &StepOutcome, _impact: Impact) {}
 
     /// The user pressed the stop key. A drag checks this while it holds the button.
     /// Required, so a presenter that wraps another one cannot silently drop it.
@@ -182,6 +200,13 @@ pub trait Presenter {
     /// The command is paused because the user touched the mouse or keyboard. A drag in
     /// progress cancels on it. Required for the same reason as `stopped`.
     fn paused(&self) -> bool;
+
+    /// The user turned on Drive mode for this command: text is typed in front, one
+    /// character at a time. Off unless a presenter says otherwise; it never changes
+    /// what asks first.
+    fn drive(&self) -> bool {
+        false
+    }
 }
 
 /// Runs every action without showing it first.
@@ -245,7 +270,7 @@ pub fn execute_command_in_window(
 
     match guide::intercept(scope, trimmed, spoken, pending) {
         Some(Guided::Shown(result, pointed)) => {
-            presenter.step_done(trimmed, &guide_report(&result, pointed));
+            presenter.step_done(trimmed, &guide_report(&result, pointed), &Typed::default());
             return *result;
         }
         Some(Guided::OpenMenu {
@@ -272,6 +297,10 @@ pub fn execute_command_in_window(
         if let Some(resolution) =
             resolve_clarification(&pending.original_command, trimmed, &snapshot, true)
         {
+            let mut typed = approved.map_or_else(
+                || pending.typed.clone(),
+                |confirmed| confirmed.typed.clone(),
+            );
             let mut result = match resolution {
                 Resolution::Action(proposal) => {
                     let report = run_step(
@@ -281,11 +310,13 @@ pub fn execute_command_in_window(
                         snapshot,
                         Step::new(move |_: &Snapshot| Resolved::Proposal(proposal.clone())),
                         approved,
+                        &mut typed,
                         timeout,
                     );
                     action_result(
                         report,
                         trimmed,
+                        &typed,
                         &pending.remaining,
                         Some(PendingClarification {
                             earlier: Progress::default(),
@@ -293,6 +324,7 @@ pub fn execute_command_in_window(
                             spoken: true,
                             remaining: String::new(),
                             guide: None,
+                            typed: typed.clone(),
                         }),
                     )
                 }
@@ -317,6 +349,7 @@ pub fn execute_command_in_window(
                     presenter,
                     &pending.remaining,
                     None,
+                    typed,
                     window_title,
                     timeout,
                     pending.earlier.after(&result),
@@ -336,6 +369,7 @@ pub fn execute_command_in_window(
         presenter,
         trimmed,
         approved,
+        typed_before(approved),
         window_title,
         timeout,
         Progress::default(),
@@ -465,6 +499,7 @@ fn open_guided_menu(
         spoken,
     } = opening;
     let shown_menu = brief(menu.trim(), NAME_LIMIT).replace('&', "");
+    let mut typed = typed_before(approved);
     let before = snapshot.clone();
     let report = run_step(
         scope,
@@ -473,6 +508,7 @@ fn open_guided_menu(
         snapshot,
         Step::new(move |_: &Snapshot| Resolved::Proposal(proposal.clone())),
         approved,
+        &mut typed,
         timeout,
     );
     let shown_item = brief(&item, NAME_LIMIT);
@@ -486,10 +522,15 @@ fn open_guided_menu(
             item: item.clone(),
             bounds,
         })),
+        typed: typed.clone(),
     };
-    let mut result = action_result(report, OPEN_IT, "", Some(follow_up));
+    let mut result = action_result(report, OPEN_IT, &typed, "", Some(follow_up));
     if result.outcome == StepOutcome::Completed(Verification::Verified) {
-        let item_bounds = guide::opened_item(scope, &before, &item);
+        let item_bounds =
+            guide::opened_item(scope, &before, &item, timeout, &|| presenter.stopped());
+        if presenter.stopped() {
+            return result;
+        }
         result.message = if item_bounds.is_some() {
             format!("Opened {shown_menu}. \"{shown_item}\" is in this menu.")
         } else {
@@ -524,6 +565,7 @@ pub fn execute_approved_in_window(
     window_title: Option<&str>,
     timeout: Duration,
 ) -> StepResult {
+    let mut typed = typed_before(Some(confirmed));
     let mut step = if let Some(pending) = &confirmed.clarification {
         let single_pending = PendingClarification {
             earlier: Progress::default(),
@@ -531,6 +573,7 @@ pub fn execute_approved_in_window(
             spoken: pending.spoken,
             remaining: String::new(),
             guide: pending.guide.clone(),
+            typed: pending.typed.clone(),
         };
         execute_command_in_window(
             scope,
@@ -553,6 +596,7 @@ pub fn execute_approved_in_window(
             &confirmed.clause,
             &confirmed.remaining,
             Some(confirmed),
+            &mut typed,
             timeout,
         )
     };
@@ -562,6 +606,7 @@ pub fn execute_approved_in_window(
             presenter,
             &confirmed.remaining,
             None,
+            typed,
             window_title,
             timeout,
             confirmed.earlier.after(&step),
@@ -597,12 +642,15 @@ fn goes_on(outcome: StepOutcome) -> bool {
     )
 }
 
-/// Run each clause of `transcript` in turn, after earlier clauses that did `progress`.
+/// Run each clause of `transcript` in turn, after earlier clauses that did `progress`
+/// and typed `typed`.
+#[allow(clippy::too_many_arguments)]
 fn execute_spoken(
     scope: &mut dyn Scope,
     presenter: &mut dyn Presenter,
     transcript: &str,
     mut approved: Option<&ConfirmationDetail>,
+    mut typed: Typed,
     window_title: Option<&str>,
     timeout: Duration,
     mut progress: Progress,
@@ -623,6 +671,7 @@ fn execute_spoken(
             clause,
             tail,
             clause_approval,
+            &mut typed,
             timeout,
         );
         dialog = last.dialog.take().or(dialog);
@@ -647,6 +696,7 @@ fn execute_clause(
     clause: &str,
     tail: &str,
     approved: Option<&ConfirmationDetail>,
+    typed: &mut Typed,
     timeout: Duration,
 ) -> StepResult {
     let identities = touched_identities(scope, clause, &snapshot);
@@ -665,7 +715,9 @@ fn execute_clause(
         },
         None => Step::command(clause, resolver),
     };
-    let report = run_step(scope, presenter, clause, snapshot, step, approved, timeout);
+    let report = run_step(
+        scope, presenter, clause, snapshot, step, approved, typed, timeout,
+    );
     if let (Some(gesture), StepOutcome::Unmatched | StepOutcome::Ambiguous) =
         (&report.gesture, report.outcome)
     {
@@ -682,6 +734,7 @@ fn execute_clause(
                     spoken: true,
                     remaining: tail.trim().to_string(),
                     guide: None,
+                    typed: typed.clone(),
                 }),
                 ..StepResult::simple(StepOutcome::Ambiguous, message)
             }
@@ -693,7 +746,7 @@ fn execute_clause(
         _ => {
             let earlier = approved.and_then(|confirmed| confirmed.gesture.as_ref());
             gesture_result(
-                action_result(report.clone(), clause, tail, None),
+                action_result(report.clone(), clause, typed, tail, None),
                 &report,
                 earlier,
                 &identities,
@@ -919,7 +972,9 @@ impl Operator for TrayOperator<'_> {
 
 /// Decide, show and run one step. A routine action runs without asking; send, delete,
 /// pay, install and permission changes need the user's approval of that exact action
-/// first, and administrator or UAC targets are never run.
+/// first, and administrator or UAC targets are never run. `typed` holds the text the
+/// instruction typed before this step, and then this step's too.
+#[allow(clippy::too_many_arguments)]
 fn run_step(
     scope: &mut dyn Scope,
     presenter: &mut dyn Presenter,
@@ -927,8 +982,13 @@ fn run_step(
     snapshot: Snapshot,
     step: Step<'_>,
     approved: Option<&ConfirmationDetail>,
+    typed: &mut Typed,
     timeout: Duration,
 ) -> Report {
+    let drive = presenter.drive();
+    if let Some(caption) = scope.title() {
+        typed.see_window(&caption);
+    }
     let report = InstructionLoop {
         scope: &mut *scope,
         safety: &FixedPolicy,
@@ -941,19 +1001,30 @@ fn run_step(
                 .map(|approval| approval.approved.clone())
                 .unwrap_or_default(),
         },
-        settings: tray_settings(timeout),
+        settings: tray_settings(timeout, drive),
     }
     .run_on(snapshot, step);
-    presenter.step_done(clause, &report);
+    presenter.step_done(clause, &report, typed);
+    typed.note_outcome(&report.outcome, report.operation.as_ref());
     presenter.reported(scope, &report);
     report
 }
 
-/// The tray acts in the foreground and runs routine actions on a live window without
-/// asking, after showing them.
-fn tray_settings(timeout: Duration) -> Settings {
+/// The text an approved step's command typed before it, so its log lines keep leaving
+/// it out after the approval.
+fn typed_before(approved: Option<&ConfirmationDetail>) -> Typed {
+    approved.map_or_else(Typed::default, |confirmed| confirmed.typed.clone())
+}
+
+/// The tray acts in the foreground, typing key by key when the user turned on Drive,
+/// and runs routine actions on a live window without asking, after showing them.
+pub(crate) fn tray_settings(timeout: Duration, drive: bool) -> Settings {
     Settings {
-        route: Route::ForegroundAllowed,
+        route: if drive {
+            Route::Drive
+        } else {
+            Route::ForegroundAllowed
+        },
         confirm_live: false,
         timeout,
     }
@@ -963,6 +1034,7 @@ fn tray_settings(timeout: Duration) -> Settings {
 fn action_result(
     report: Report,
     clause: &str,
+    typed: &Typed,
     remaining: &str,
     clarification: Option<PendingClarification>,
 ) -> StepResult {
@@ -996,6 +1068,9 @@ fn action_result(
         },
         StepOutcome::Shown => format!("Here is \"{shown_name}\"."),
         StepOutcome::ActionFailed(_) => format!("Could not act on \"{shown_name}\"."),
+        StepOutcome::UnreadWindow => {
+            "Howl could not read this window yet, so it did nothing. Try again.".to_string()
+        }
         StepOutcome::Completed(Verification::Verified) => match &report.gesture {
             Some(gesture) => gesture.done(&shown_name),
             None => verified_summary(&shown_name, &operation),
@@ -1018,6 +1093,7 @@ fn action_result(
             remaining: remaining.trim().to_string(),
             clarification,
             gesture: None,
+            typed: typed.clone(),
         }),
         _ => None,
     };
@@ -1100,6 +1176,8 @@ pub(crate) fn intent(target: &str, operation: &Operation) -> String {
     let shown = |text: &str| brief(text, PREVIEW_TEXT_LIMIT);
     match operation {
         Operation::Invoke => format!("Clicking \"{target}\""),
+        Operation::DoubleClick => format!("Double-clicking \"{target}\""),
+        Operation::Focus => format!("Focusing \"{target}\""),
         Operation::SetValue(text) if text.is_empty() => format!("Clearing \"{target}\""),
         Operation::SetValue(text) => format!("Typing \"{}\" into \"{target}\"", shown(text)),
         Operation::Append(text) | Operation::AppendSpoken(text) => {
@@ -1115,6 +1193,8 @@ pub(crate) fn intent(target: &str, operation: &Operation) -> String {
 fn verified_summary(target: &str, operation: &Operation) -> String {
     match operation {
         Operation::Invoke => format!("Done: clicked \"{target}\"."),
+        Operation::DoubleClick => format!("Done: double-clicked \"{target}\"."),
+        Operation::Focus => format!("Done: focused \"{target}\"."),
         Operation::SetValue(text) if text.is_empty() => format!("Done: cleared \"{target}\"."),
         Operation::SetValue(_) => format!("Done: updated \"{target}\"."),
         Operation::Append(_) | Operation::AppendSpoken(_) => {
@@ -1345,6 +1425,72 @@ mod tests {
     }
 
     #[test]
+    fn a_first_pass_command_types_in_front_only_when_the_user_turned_on_drive_and_still_asks_first()
+    {
+        struct Routes(FixtureExecutor, Rc<RefCell<Vec<Route>>>);
+        impl ActionExecutor for Routes {
+            fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError> {
+                self.1.borrow_mut().push(route);
+                self.0.execute(action, route)
+            }
+        }
+        struct Driving(bool);
+        impl Presenter for Driving {
+            fn stopped(&self) -> bool {
+                false
+            }
+            fn paused(&self) -> bool {
+                false
+            }
+            fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
+                Proceed::Act
+            }
+            fn drive(&self) -> bool {
+                self.0
+            }
+        }
+        let run = |command: &str, presenter: &mut dyn Presenter| {
+            let snapshot = form();
+            let routes = Rc::default();
+            let mut reader = PlacedUi(FixtureUi::new(snapshot.clone(), []));
+            let mut events = FixtureUi::new(snapshot.clone(), []);
+            let mut actions = Routes(
+                FixtureExecutor::new(snapshot, events.event_sink()),
+                Rc::clone(&routes),
+            );
+            let result = crate::planner::run_in_grammar(
+                &mut SplitScope {
+                    reader: &mut reader,
+                    events: &mut events,
+                    actions: &mut actions,
+                },
+                presenter,
+                command,
+                false,
+                None,
+                Duration::from_millis(200),
+                &mut || panic!("a first-pass match"),
+            );
+            (result.outcome, routes.take())
+        };
+        let typed = StepOutcome::Completed(Verification::Verified);
+        assert_eq!(
+            run("type Hello into Subject", &mut NoPresenter),
+            (typed, vec![Route::ForegroundAllowed]),
+            "Drive is off unless the user turns it on"
+        );
+        assert_eq!(
+            run("type Hello into Subject", &mut Driving(true)),
+            (typed, vec![Route::Drive])
+        );
+        assert_eq!(
+            run("type Hello into Notes", &mut Driving(true)),
+            (StepOutcome::NeedsConfirmation(Impact::Delete), vec![]),
+            "Drive still asks before replacing text"
+        );
+    }
+
+    #[test]
     fn typing_over_a_field_that_holds_text_asks_as_delete_and_an_empty_field_does_not() {
         let (asked, seen) = run_live("type Hello into Notes", usize::MAX, None);
         assert_eq!(
@@ -1435,6 +1581,63 @@ mod tests {
             StepOutcome::NeedsConfirmation(Impact::Delete)
         );
         assert_eq!(*log.borrow(), [], "the restored draft is not replaced");
+    }
+
+    /// Text typed in a step skipped in preview was never typed, so the steps after it
+    /// see the text typed before it, not the skipped text.
+    #[test]
+    fn a_step_skipped_in_preview_is_not_remembered_as_typed() {
+        struct SkipsFirst {
+            shown: usize,
+            typed: Vec<Typed>,
+        }
+        impl Presenter for SkipsFirst {
+            fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
+                self.shown += 1;
+                if self.shown == 1 {
+                    Proceed::Skip
+                } else {
+                    Proceed::Act
+                }
+            }
+            fn stopped(&self) -> bool {
+                false
+            }
+            fn paused(&self) -> bool {
+                false
+            }
+            fn step_done(&mut self, _clause: &str, _report: &Report, typed: &Typed) {
+                self.typed.push(typed.clone());
+            }
+        }
+        let snapshot = form();
+        let log = Log::default();
+        let mut reader = PlacedUi(FixtureUi::new(snapshot.clone(), []));
+        let mut events = FixtureUi::new(snapshot.clone(), []);
+        let mut actions = LiveLike {
+            inner: FixtureExecutor::new(snapshot, events.event_sink()),
+            log: log.clone(),
+        };
+        let mut presenter = SkipsFirst {
+            shown: 0,
+            typed: Vec::new(),
+        };
+        execute_command_in_window(
+            &mut SplitScope {
+                reader: &mut reader,
+                events: &mut events,
+                actions: &mut actions,
+            },
+            &mut presenter,
+            "type code4417 into Subject, then click Save",
+            false,
+            None,
+            None,
+            None,
+            Duration::from_millis(200),
+        );
+        assert_eq!(presenter.typed.len(), 2, "{:?}", log.borrow());
+        assert_eq!(presenter.typed[1], Typed::default(), "{:?}", log.borrow());
     }
 
     #[test]
@@ -1619,6 +1822,44 @@ mod tests {
         assert_eq!(
             stopped_at_question("Delete", false),
             "Stopped. Nothing was run."
+        );
+    }
+
+    #[test]
+    fn a_blocked_later_step_does_not_deny_the_earlier_one() {
+        let (result, _) = run_live(
+            "click Save then click Run as administrator",
+            usize::MAX,
+            None,
+        );
+        assert_eq!(result.outcome, StepOutcome::Blocked);
+        assert!(result.executed_any, "Save ran before the block: {result:?}");
+        let said = crate::reply_speech::sentence(
+            Some(result.outcome),
+            crate::reply_speech::step_outcome(result.outcome, result.executed_any),
+            false,
+        );
+        assert_eq!(said, crate::reply_speech::ADMIN_AFTER_RUN);
+        assert!(!said.contains("Nothing was run"), "{said}");
+    }
+
+    #[test]
+    fn a_typed_blocked_later_step_is_spoken_through_the_grammar_path() {
+        // The typed path delivers the step's sentence, then the task's reply, which
+        // the grammar path leaves empty: that empty reply must not wipe the sentence.
+        let said = |command: &str| {
+            let (result, _) = run_live(command, usize::MAX, None);
+            let step = crate::reply_speech::step_outcome(result.outcome, result.executed_any);
+            let delivered = crate::reply_speech::delivered(step, None);
+            crate::reply_speech::sentence(Some(result.outcome), delivered, false)
+        };
+        let chained = said("click Save then click Run as administrator");
+        assert_eq!(chained, crate::reply_speech::ADMIN_AFTER_RUN);
+        assert!(!chained.contains("Nothing was run"), "{chained}");
+        assert_eq!(
+            said("click Run as administrator"),
+            crate::reply_speech::ADMIN,
+            "a single administrator click says the administrator reason"
         );
     }
 
@@ -2170,7 +2411,7 @@ mod tests {
             safety: &FixedPolicy,
             verifier: &mut EventVerifier,
             operator: &mut howlpc::core::contract::NoOperator,
-            settings: tray_settings(Duration::from_millis(200)),
+            settings: tray_settings(Duration::from_millis(200), false),
         }
         .run(Step::command("click Clean up", &resolver));
         assert_eq!(report.outcome, result.outcome);

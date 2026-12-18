@@ -6,7 +6,7 @@ use super::{
     install::{Installed, LocalInstall, hide_console_window},
     memory::{Memory, check_memory, system_memory},
 };
-use crate::planner::{Model, ModelError, Prompt};
+use crate::planner::{Model, ModelError, Prompt, prompt};
 use ring::{
     digest::{SHA256, digest},
     rand::{SecureRandom, SystemRandom},
@@ -16,9 +16,11 @@ use std::{
     fs::{self, File},
     io::{self, BufRead, BufReader, Read},
     net::{Ipv4Addr, TcpListener},
+    ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    thread,
+    sync::{Arc, Mutex, MutexGuard, TryLockError},
+    thread::{self, JoinHandle},
     time::{Duration, Instant, UNIX_EPOCH},
 };
 use ureq::Agent;
@@ -29,6 +31,7 @@ pub const HOST: Ipv4Addr = Ipv4Addr::LOCALHOST;
 /// out of the process list.
 pub const API_KEY_ENV: &str = "LLAMA_API_KEY";
 const HEALTH_POLL: Duration = Duration::from_millis(100);
+const LOCK_POLL: Duration = Duration::from_millis(50);
 const EXIT_GRACE: Duration = Duration::from_secs(1);
 const LOG_FILE: &str = "llama-server.log";
 /// How long the model, and the tray's voice recogniser, stay loaded after
@@ -83,8 +86,8 @@ pub struct Endpoint {
 }
 
 /// Builds the server command from an install. Tests swap in a fake server.
-pub type Launch = Box<dyn Fn(&Installed, &LocalModelConfig, Endpoint) -> Command>;
-pub type MemoryProbe = Box<dyn Fn() -> Option<Memory>>;
+pub type Launch = Box<dyn Fn(&Installed, &LocalModelConfig, Endpoint) -> Command + Send>;
+pub type MemoryProbe = Box<dyn Fn() -> Option<Memory> + Send>;
 
 /// The llama-server command line: loopback only, offline, one slot, no web
 /// UI, no thinking, and weights left unrepacked to save memory. The model
@@ -162,8 +165,8 @@ impl Server {
     /// state is restored from disk when saved before; otherwise the system
     /// prompt is read once on its own and its state saved. Any failure only
     /// costs time: the reply then reads the whole prompt.
-    fn load_prompt_state(&mut self, dir: &Path, spec: &ModelSpec, prompt: &Prompt) {
-        let file = prompt_state_file(&self.installed, spec, &prompt.system);
+    fn load_prompt_state(&mut self, dir: &Path, spec: &ModelSpec, system: &str) {
+        let file = prompt_state_file(&self.installed, spec, system);
         let path = dir.join(&file);
         let action = |name: &str| format!("/slots/0?action={name}");
         let restored =
@@ -171,8 +174,9 @@ impl Server {
         if !restored {
             let _ = fs::remove_file(&path);
             let system_only = Prompt {
-                system: prompt.system.clone(),
+                system: system.to_owned(),
                 user: String::new(),
+                image: None,
                 grammar: String::new(),
             };
             let mut body = request_body(1, &system_only);
@@ -398,29 +402,50 @@ impl LocalModel {
         self.server = None;
     }
 
-    /// Send `prompt` with its grammar and stream the reply text. A start and
-    /// the system prompt's warm-up can take seconds, so `may_send` is asked
-    /// after both, immediately before the request; a no sends nothing and
-    /// gives `None`.
-    pub fn complete(
+    /// Start the server and put the planner's system prompt in its slot, so
+    /// a task started afterwards reads only its own part of the prompt. The
+    /// planner gives a model that follows the grammar and sees no images the
+    /// system prompt [`prompt::system`] without lookahead. `may_send` is asked
+    /// as in [`LocalModel::complete`]; a no gives `false`.
+    pub fn warm(&mut self, may_send: &mut dyn FnMut() -> bool) -> Result<bool, LocalModelError> {
+        self.prepare(&prompt::system(false), may_send)
+    }
+
+    fn prepare(
         &mut self,
-        prompt: &Prompt,
+        system: &str,
         may_send: &mut dyn FnMut() -> bool,
-    ) -> Result<Option<ReplyStream<'_>>, LocalModelError> {
+    ) -> Result<bool, LocalModelError> {
         self.start()?;
-        let body = request_body(self.config.max_reply_tokens, prompt);
-        let timeout = self.config.reply_timeout;
         let dir = prompt_state_dir(&self.config);
         let server = self.server.as_mut().expect("started");
         if server.sleeping() {
             server.prompt_state = None;
         }
         if server.prompt_state.is_none() {
-            server.load_prompt_state(&dir, &self.config.model, prompt);
+            if !may_send() {
+                return Ok(false);
+            }
+            server.load_prompt_state(&dir, &self.config.model, system);
         }
-        if !may_send() {
+        Ok(true)
+    }
+
+    /// Send `prompt` with its grammar and stream the reply text. A start and
+    /// the system prompt's warm-up can take seconds, so `may_send` is asked
+    /// immediately before the warm-up and again immediately before the
+    /// request; a no sends nothing more and gives `None`.
+    pub fn complete(
+        &mut self,
+        prompt: &Prompt,
+        may_send: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<ReplyStream<'_>>, LocalModelError> {
+        if !self.prepare(&prompt.system, may_send)? || !may_send() {
             return Ok(None);
         }
+        let body = request_body(self.config.max_reply_tokens, prompt);
+        let timeout = self.config.reply_timeout;
+        let server = self.server.as_mut().expect("started");
         let sent = server
             .agent
             .post(format!("{}/v1/chat/completions", server.base))
@@ -467,6 +492,10 @@ impl Drop for LocalModel {
 }
 
 impl Model for LocalModel {
+    fn follows_grammar(&self) -> bool {
+        true
+    }
+
     fn reply<'a>(
         &'a mut self,
         prompt: &Prompt,
@@ -484,6 +513,85 @@ impl Model for LocalModel {
             Ok(None) => Box::new(std::iter::once(Err(ModelError::not_sent()))),
             Err(error) => Box::new(std::iter::once(Err(error.into()))),
         }
+    }
+}
+
+/// The one local model a process keeps, shared by a warm-up in the
+/// background and the tasks that use the model.
+#[derive(Clone, Default)]
+pub struct SharedModel(Arc<Mutex<Option<LocalModel>>>);
+
+/// The shared local model, held by one user at a time.
+pub struct LocalGuard<'a>(MutexGuard<'a, Option<LocalModel>>);
+
+impl SharedModel {
+    /// Start `model` and read the system prompt on a thread of its own, so a
+    /// first task does not wait for either unless it comes before they end.
+    pub fn warm_in_background(
+        &self,
+        model: LocalModel,
+    ) -> JoinHandle<Result<bool, LocalModelError>> {
+        let shared = self.clone();
+        thread::spawn(move || {
+            let held = shared
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            LocalGuard::holding(held, model).warm(&mut || true)
+        })
+    }
+
+    /// The shared model, once a warm-up or another user is done with it, as
+    /// `model` configures it: a model with another configuration is stopped
+    /// and replaced. `waiting` is called once if it must wait; a stop ends
+    /// the wait with `None`.
+    pub fn lock(
+        &self,
+        model: LocalModel,
+        stopped: &dyn Fn() -> bool,
+        waiting: &dyn Fn(),
+    ) -> Option<LocalGuard<'_>> {
+        let mut said = false;
+        loop {
+            match self.0.try_lock() {
+                Ok(held) => return Some(LocalGuard::holding(held, model)),
+                Err(TryLockError::Poisoned(poisoned)) => {
+                    return Some(LocalGuard::holding(poisoned.into_inner(), model));
+                }
+                Err(TryLockError::WouldBlock) => {}
+            }
+            if !said {
+                waiting();
+                said = true;
+            }
+            if stopped() {
+                return None;
+            }
+            thread::sleep(LOCK_POLL);
+        }
+    }
+}
+
+impl<'a> LocalGuard<'a> {
+    fn holding(mut held: MutexGuard<'a, Option<LocalModel>>, model: LocalModel) -> Self {
+        if held.as_ref().is_none_or(|kept| kept.config != model.config) {
+            *held = Some(model);
+        }
+        Self(held)
+    }
+}
+
+impl Deref for LocalGuard<'_> {
+    type Target = LocalModel;
+
+    fn deref(&self) -> &LocalModel {
+        self.0.as_ref().expect("held with a model")
+    }
+}
+
+impl DerefMut for LocalGuard<'_> {
+    fn deref_mut(&mut self) -> &mut LocalModel {
+        self.0.as_mut().expect("held with a model")
     }
 }
 
@@ -684,6 +792,11 @@ mod job {
     /// which Windows does when Howl exits, crashes or is killed.
     pub struct KillOnClose(HANDLE);
 
+    // SAFETY: a job handle may be used and closed from any thread, and only
+    // `Drop` uses this one.
+    #[allow(unsafe_code)]
+    unsafe impl Send for KillOnClose {}
+
     impl KillOnClose {
         #[allow(unsafe_code)]
         pub fn assign(child: &Child) -> io::Result<Self> {
@@ -790,6 +903,7 @@ mod tests {
         let prompt = Prompt {
             system: "sys".into(),
             user: "user".into(),
+            image: None,
             grammar: "root ::= \"x\"".into(),
         };
         let body = request_body(config().max_reply_tokens, &prompt);
@@ -799,6 +913,7 @@ mod tests {
         assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
         assert_eq!(body["messages"][0]["content"], "sys");
         assert_eq!(body["messages"][1]["content"], "user");
+        assert!(LocalModel::new(config()).follows_grammar());
     }
 
     #[test]

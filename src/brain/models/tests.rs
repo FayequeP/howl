@@ -117,6 +117,7 @@ fn prompt() -> Prompt {
     Prompt {
         system: "SYSTEM RULES".into(),
         user: "Instruction 1: save the note".into(),
+        image: None,
         grammar: String::new(),
     }
 }
@@ -136,8 +137,8 @@ fn collect(model: &mut PlannerModel) -> (String, Option<ModelFailure>) {
     }
     let failure = model.last_failure();
     assert_eq!(
-        error.map(|ModelError(text)| text),
-        failure.map(|f| ModelError::from(f).0)
+        error.map(|error| error.text),
+        failure.map(|f| model_error(f, server_on_this_pc(&model.backend)).text)
     );
     (text, failure)
 }
@@ -197,9 +198,170 @@ fn every_failure_has_plain_words_and_reaches_the_planner_without_a_double_stop()
         let text = failure.message();
         assert!(text.ends_with('.') && text.len() < 140, "{text}");
         assert!(!text.contains("HTTP") && !text.contains("40"), "{text}");
-        let shown = Stuck::Model(ModelError::from(failure).0).to_string();
+        let shown = Stuck::Model(ModelError::from_failure(failure)).to_string();
         assert!(shown.ends_with('.') && !shown.ends_with(".."), "{shown}");
     }
+}
+
+fn seen_prompt() -> Prompt {
+    Prompt {
+        image: Some(crate::planner::Image {
+            png: b"\x89PNG fake".to_vec(),
+            width: 1280,
+            height: 720,
+            zoomed: false,
+        }),
+        ..prompt()
+    }
+}
+
+const PICTURE: &str = "iVBORyBmYWtl";
+
+#[test]
+fn image_capability_is_decided_per_model_and_an_unknown_model_is_text_only() {
+    let openai = |model: &str| ModelSettings::OpenAiCompatible {
+        base_url: OPENAI_BASE_URL.into(),
+        model: model.into(),
+    };
+    let chatgpt = |model: &str| ModelSettings::ChatGpt {
+        account: "account".into(),
+        model: model.into(),
+    };
+    let claude = |model: &str| ModelSettings::Anthropic {
+        model: model.into(),
+    };
+    for (settings, sees) in [
+        (openai("gpt-4o"), true),
+        (openai("gpt-4o-mini"), true),
+        (openai("gpt-4.1-mini"), true),
+        (openai("gpt-5.2"), true),
+        (openai("o3"), true),
+        (openai("o4-mini"), true),
+        (openai("o3-mini"), false),
+        (openai("o1-mini"), false),
+        (openai("gpt-audio"), false),
+        (openai("gpt-audio-1.5"), false),
+        (openai("gpt-4o-audio-preview"), false),
+        (openai("gpt-4o-mini-transcribe"), false),
+        (openai("gpt-3.5-turbo"), false),
+        (openai("some-new-model"), false),
+        (chatgpt("gpt-5-codex"), true),
+        (chatgpt("o3-mini"), false),
+        (claude("claude-sonnet-4-5"), true),
+        (claude("claude-opus-4-1-20250805"), true),
+        (claude("claude-3-5-sonnet-latest"), true),
+        (claude("claude-fable-5-2"), true),
+        (claude("claude-3-5-haiku-latest"), false),
+        (claude("claude-2.1"), false),
+        (claude("claude-instant-1.2"), false),
+    ] {
+        let notice = privacy_notice(&settings);
+        assert_eq!(
+            notice.contains("a screenshot of that window alone"),
+            sees,
+            "{settings:?}"
+        );
+        if !matches!(settings, ModelSettings::ChatGpt { .. }) {
+            let model = open(&settings, CredentialStore::default())
+                .unwrap()
+                .unwrap();
+            assert_eq!(model.sees_images(), sees, "{settings:?}");
+        }
+    }
+}
+
+#[test]
+fn only_cloud_models_known_to_read_images_see_and_are_told_so() {
+    let anthropic = ModelSettings::Anthropic {
+        model: "claude-sonnet-4-5".into(),
+    };
+    let openai = ModelSettings::OpenAiCompatible {
+        base_url: OPENAI_BASE_URL.into(),
+        model: "gpt-4o".into(),
+    };
+    let other = ModelSettings::OpenAiCompatible {
+        base_url: "https://models.example.com/v1".into(),
+        model: "text-only".into(),
+    };
+    let local = ModelSettings::Local {
+        url: "http://127.0.0.1:8080".into(),
+        model: "llama".into(),
+    };
+    for (settings, sees) in [
+        (&anthropic, true),
+        (&openai, true),
+        (&other, false),
+        (&local, false),
+    ] {
+        let model = open(settings, CredentialStore::default()).unwrap().unwrap();
+        assert_eq!(model.sees_images(), sees, "{settings:?}");
+        let notice = privacy_notice(settings);
+        assert_eq!(
+            notice.contains("a screenshot of that window alone"),
+            sees,
+            "{notice}"
+        );
+        assert_eq!(
+            notice.contains("It does not send screenshots"),
+            !sees,
+            "{notice}"
+        );
+    }
+}
+
+#[test]
+fn a_screenshot_goes_with_the_user_message_in_each_providers_format() {
+    let events = {
+        let mut events = vec![anthropic_text("{\"ask\":\"x\"}")];
+        events.extend(anthropic_stop("end_turn"));
+        events
+    };
+    let server = FakeServer::new(vec![sse(&events)]);
+    let mut model = anthropic(&server);
+    model.reply(&seen_prompt()).for_each(drop);
+    assert_eq!(
+        server.seen()[0].json()["messages"],
+        json!([{"role":"user","content":[
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":PICTURE}},
+            {"type":"text","text":"Instruction 1: save the note"},
+        ]}])
+    );
+
+    let _serial = crate::brain::test_serial();
+    let credentials = CredentialStore::default();
+    let store = ChatGptSignIn::new(credentials.clone());
+    let session = siwc::save_test_session(&store, "fresh", now() + 3600).unwrap();
+    let server = FakeServer::new(vec![sse(&[
+        json!({"type":"response.completed","response":{}}),
+    ])]);
+    let mut model = chatgpt(
+        &credentials,
+        &closed_port_url(),
+        &server.url,
+        session.registration_id(),
+    );
+    model.reply(&seen_prompt()).for_each(drop);
+    assert_eq!(
+        server.seen()[0].json()["input"][1],
+        json!({"role":"user","content":[
+            {"type":"input_text","text":"Instruction 1: save the note"},
+            {"type":"input_image","image_url":format!("data:image/png;base64,{PICTURE}")},
+        ]})
+    );
+}
+
+#[test]
+fn a_model_that_cannot_see_is_never_sent_a_screenshot() {
+    let server = FakeServer::new(vec![sse(&[chat_chunk("hi"), chat_stop()])]);
+    let (mut model, _) = keyed(&server.url);
+    assert!(!model.sees_images());
+    model.reply(&seen_prompt()).for_each(drop);
+    let seen = &server.seen()[0];
+    assert_eq!(
+        seen.json()["messages"][1]["content"],
+        "Instruction 1: save the note"
+    );
+    assert!(!seen.body.contains(PICTURE));
 }
 
 #[test]
@@ -431,6 +593,41 @@ fn local_server_gets_no_key_and_reports_its_own_failures() {
     assert_eq!(collect(&mut gone).1, Some(ModelFailure::Unreachable));
 }
 
+#[test]
+fn an_unreachable_model_server_on_this_pc_is_named_with_its_address_and_the_way_out() {
+    let url = closed_port_url();
+    let mut gone = open(
+        &ModelSettings::Local {
+            url: url.clone(),
+            model: "tiny".into(),
+        },
+        CredentialStore::default(),
+    )
+    .unwrap()
+    .unwrap();
+    let error = gone.reply(&prompt()).find_map(Result::err).unwrap();
+    assert_eq!(gone.last_failure(), Some(ModelFailure::Unreachable));
+    assert_eq!(
+        error.text,
+        format!(
+            "Howl can't reach the model server at {url}. Start it, or turn off \"A model server on this PC\" in Models to use the built-in model"
+        )
+    );
+    let shown = Stuck::Model(error).to_string();
+    assert!(
+        shown.ends_with("built-in model.") && !shown.ends_with(".."),
+        "{shown}"
+    );
+
+    let (mut keyed_local, _) = keyed(&closed_port_url());
+    let error = keyed_local.reply(&prompt()).find_map(Result::err).unwrap();
+    assert_eq!(
+        error,
+        ModelError::from_failure(ModelFailure::Unreachable),
+        "only that switch is named"
+    );
+}
+
 fn anthropic(server: &FakeServer) -> PlannerModel {
     let credentials = CredentialStore::default();
     save_api_key(
@@ -443,7 +640,7 @@ fn anthropic(server: &FakeServer) -> PlannerModel {
     PlannerModel::new(
         Backend::Anthropic {
             base_url: server.url.clone(),
-            model: "claude-test".into(),
+            model: "claude-sonnet-4-5".into(),
         },
         credentials,
     )
@@ -573,7 +770,7 @@ fn anthropic_maps_each_error_to_a_typed_failure() {
     let mut keyless = PlannerModel::new(
         Backend::Anthropic {
             base_url: closed_port_url(),
-            model: "claude-test".into(),
+            model: "claude-sonnet-4-5".into(),
         },
         credentials,
     );
@@ -602,7 +799,7 @@ fn chatgpt(
                 resource,
             ),
             account: account.into(),
-            model: "gpt-test".into(),
+            model: "gpt-5".into(),
         },
         credentials.clone(),
     )
@@ -651,7 +848,7 @@ fn chatgpt_streams_with_the_plan_token_and_reports_each_failure() {
     assert_eq!(
         seen.json(),
         json!({
-            "model": "gpt-test",
+            "model": "gpt-5",
             "input": [
                 {"role": "developer", "content": "SYSTEM RULES"},
                 {"role": "user", "content": "Instruction 1: save the note"},
@@ -815,7 +1012,7 @@ fn a_failed_reply_stops_the_task_with_its_words_and_runs_nothing() {
     });
     assert_eq!(
         outcome,
-        Outcome::Stuck(Stuck::Model(ModelError::from(ModelFailure::Quota).0))
+        Outcome::Stuck(Stuck::Model(ModelError::from_failure(ModelFailure::Quota)))
     );
     assert!(screen.invoked().is_empty());
     assert!(!trace.borrow().iter().any(|line| line.starts_with("exec ")));

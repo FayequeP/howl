@@ -1,15 +1,16 @@
 use super::{
-    action::{ActId, ControlId, Op, StepId},
+    action::{ActId, Action, ControlId, Op, Point, Pointer, StepId},
     boundary::{
-        Approval, Approver, Boundaries, Clock, Evidence, Execution, Executor, Inbox, ModelError,
-        Observer, Snapshot,
+        Approval, Approver, Boundaries, Clock, Evidence, Execution, Executor, Image, Inbox,
+        ModelError, Observer, Snapshot,
     },
-    grammar::Blocked,
+    grammar::{ACTS_PER_REPLY, Blocked},
     prompt::{self, TurnInput},
-    queue::{ActState, Next, StepQueue, StepState},
+    queue::{Act, ActState, Next, StepQueue, StepState},
     reply::{LineError, Record, ReplyParser},
-    safety::{self, ApprovalRequest},
+    safety::{self, ApprovalRequest, Impact},
 };
+use crate::{commands, vision::Area};
 use std::{collections::HashMap, fmt, time::Duration};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,7 +49,7 @@ pub enum Stuck {
     TimeLimit(Duration),
     Repeated { act: ActId, description: String },
     InvalidReplies(String),
-    Model(String),
+    Model(ModelError),
 }
 
 impl fmt::Display for Stuck {
@@ -120,6 +121,12 @@ struct Hands<'h> {
 /// the steps already done.
 pub struct Task {
     instructions: Vec<String>,
+    /// How many of the first instructions Howl wrote itself, such as the steps of a
+    /// saved task it finishes. The model reads them; they are never the user's words.
+    howls: usize,
+    /// Every action asks at least as this does, such as the strictest step left of a
+    /// saved task it finishes.
+    floor: Impact,
     queue: StepQueue,
     limits: Limits,
     turns: u32,
@@ -145,12 +152,35 @@ pub struct Task {
     /// The window each key press without a control was planned in. A key press goes
     /// wherever the focus is, so it runs only in that window.
     planned_in: HashMap<ActId, (Option<u64>, String)>,
+    /// How many times the window was looked at for a prompt, whether or not it was
+    /// shown: each look replaces the screenshot of the one before.
+    looks: u32,
+    /// The look each act that points into a screenshot was chosen on: it plays only
+    /// before the next look, a model question's answer included.
+    pointed_in: HashMap<ActId, u32>,
+    /// Actions planned after an action of the same reply that can change the screen,
+    /// for the screen it would open, each with the last such action before it.
+    guesses: HashMap<ActId, ActId>,
+    /// The latest action played since the reply being read was asked for, with the
+    /// screen right before it.
+    reply_seen: Option<(ActId, Snapshot)>,
+    /// The latest action played since the reply being read was asked for that can
+    /// change the screen: anything but typing.
+    reply_moved: Option<ActId>,
+    /// The latest point action sent, until a prompt shows a screenshot taken after it
+    /// of the window it was aimed in that holds every end of it.
+    unseen_point: Option<ActId>,
+    /// The screen changed by itself while this reply played, so the rest of it is
+    /// planned for a screen that is gone.
+    replan: bool,
 }
 
 impl Task {
     pub fn new(instruction: impl Into<String>, limits: Limits) -> Self {
         Self {
             instructions: vec![instruction.into()],
+            howls: 0,
+            floor: Impact::Routine,
             queue: StepQueue::default(),
             limits,
             turns: 0,
@@ -166,7 +196,34 @@ impl Task {
             writing: false,
             shown: None,
             planned_in: HashMap::new(),
+            pointed_in: HashMap::new(),
+            looks: 0,
+            guesses: HashMap::new(),
+            reply_seen: None,
+            reply_moved: None,
+            unseen_point: None,
+            replan: false,
         }
+    }
+
+    /// A task that finishes work Howl started, from `context` in Howl's own words, in
+    /// which every action asks at least as `floor` does.
+    pub fn resume(context: impl Into<String>, floor: Impact, limits: Limits) -> Self {
+        Self {
+            howls: 1,
+            floor,
+            ..Self::new(context, limits)
+        }
+    }
+
+    /// The instructions the user gave, without any Howl wrote itself.
+    pub fn user_instructions(&self) -> &[String] {
+        &self.instructions[self.howls..]
+    }
+
+    /// Whether the task finishes work Howl started.
+    pub fn resumes(&self) -> bool {
+        self.howls > 0
     }
 
     pub fn queue(&self) -> &StepQueue {
@@ -244,7 +301,42 @@ impl Task {
             if let Some(text) = hands.inbox.poll() {
                 self.add_instruction(text);
             }
+            self.cancel_guesses();
             let table = hands.observer.snapshot();
+            let windows = hands.observer.windows();
+            let vision = model.sees_images();
+            let image = if vision { hands.observer.look() } else { None };
+            self.looks += 1;
+            if image.is_some()
+                && let Some(shown) = hands.observer.shown()
+                && self
+                    .unseen_point
+                    .is_some_and(|point| self.shows(point, shown))
+            {
+                self.unseen_point = None;
+            }
+            // An inspect counts once its screenshot is shown, which the request proves
+            // only when the model answers it; until then the plan is kept as it was.
+            let mut unshown = None;
+            if image.is_some() {
+                let inspected: Vec<ActId> = self
+                    .queue
+                    .acts()
+                    .iter()
+                    .filter(|act| {
+                        act.state == ActState::Unverified
+                            && matches!(act.action.op, Op::Inspect { .. })
+                    })
+                    .map(|act| act.action.id)
+                    .collect();
+                if !inspected.is_empty() {
+                    unshown = Some(self.queue.clone());
+                }
+                for act in inspected {
+                    self.queue.confirm(act, "the screenshot was shown".into());
+                }
+                self.queue.seal_all();
+            }
             let plan = self.queue.summary();
             let ids: Vec<ControlId> = table.controls.iter().map(|control| control.id).collect();
             let new_controls: Vec<ControlId> = match &self.shown {
@@ -283,13 +375,23 @@ impl Task {
                 next_act: self.queue.next_act_id(),
                 blocked,
                 retry_without_keys,
+                lookahead: !model.follows_grammar(),
+                windows: &windows,
+                vision,
+                image: image.as_ref(),
             });
             // Reading the screen can take a while: a stop during the read sends nothing.
             if hands.inbox.stopped() {
+                if let Some(queue) = unshown {
+                    self.queue = queue;
+                }
                 return Outcome::Stopped;
             }
             self.feedback = None;
             self.turns += 1;
+            self.reply_seen = None;
+            self.reply_moved = None;
+            self.replan = false;
 
             let mut parser = ReplyParser::new();
             let mut stream = model.reply(&prompt);
@@ -298,6 +400,8 @@ impl Task {
             let mut end = None;
             let mut error: Option<LineError> = None;
             let mut corrected = false;
+            let mut acts = 0;
+            let mut opener = None;
             'reading: loop {
                 while let Some(item) = parser.next_record() {
                     let parsed = match item {
@@ -317,11 +421,44 @@ impl Task {
                             break 'reading;
                         }
                         record => {
+                            if matches!(record, Record::Act(_)) {
+                                acts += 1;
+                                if acts > ACTS_PER_REPLY {
+                                    error = Some(LineError {
+                                        line: parsed.line,
+                                        problem: format!(
+                                            "a reply holds at most {ACTS_PER_REPLY} actions; the next reply goes on from here"
+                                        ),
+                                    });
+                                    break 'reading;
+                                }
+                            }
                             let new_step = matches!(record, Record::Step { id, .. } if self.queue.step(id).is_none());
                             if new_step && self.new_steps >= self.limits.max_steps {
                                 return Outcome::Stuck(Stuck::StepLimit(self.limits.max_steps));
                             }
-                            if let Err(problem) = self.queue.apply(&record, &table) {
+                            if let Record::Act(Action {
+                                op: Op::Type { text, .. },
+                                ..
+                            }) = &record
+                                && safety::reads_as_keys(text)
+                                && !safety::written(text, self.user_instructions())
+                            {
+                                error = Some(LineError {
+                                    line: parsed.line,
+                                    problem: format!(
+                                        "{text:?} is a key, not text to type; use press for keys"
+                                    ),
+                                });
+                                break 'reading;
+                            }
+                            let refused = match &record {
+                                Record::Act(action) => unseen(&action.op, vision, image.as_ref()),
+                                _ => None,
+                            };
+                            if let Err(problem) =
+                                refused.map_or_else(|| self.queue.apply(&record, &table), Err)
+                            {
                                 error = Some(LineError {
                                     line: parsed.line,
                                     problem,
@@ -330,6 +467,19 @@ impl Task {
                             }
                             if new_step {
                                 self.new_steps += 1;
+                            }
+                            if let Record::Act(action) = &record {
+                                if let Some(opener) = opener {
+                                    self.guesses.insert(action.id, opener);
+                                }
+                                if !matches!(action.op, Op::Type { .. }) {
+                                    opener = Some(action.id);
+                                }
+                            }
+                            if let Record::Act(action) = &record
+                                && points_into_screenshot(&action.op)
+                            {
+                                self.pointed_in.insert(action.id, self.looks);
                             }
                             if let Record::Act(action) = &record
                                 && matches!(action.op, Op::Press { control: None, .. })
@@ -341,6 +491,7 @@ impl Task {
                     }
                     if !self.hold {
                         match self.play_ready(&mut hands) {
+                            Ok(()) if self.replan => break 'reading,
                             Ok(()) => {}
                             Err(Interrupt::Stop(outcome)) => return outcome,
                             Err(Interrupt::Correction) => {
@@ -354,12 +505,26 @@ impl Task {
                     break;
                 }
                 if hands.inbox.stopped() {
+                    if let Some(queue) = unshown.take() {
+                        self.queue = queue;
+                    }
                     return Outcome::Stopped;
                 }
                 match stream.next() {
-                    Some(Ok(chunk)) => parser.push(&chunk),
-                    Some(Err(ModelError(message))) => return Outcome::Stuck(Stuck::Model(message)),
+                    Some(Ok(chunk)) => {
+                        unshown = None;
+                        parser.push(&chunk);
+                    }
+                    Some(Err(error)) => {
+                        if let Some(queue) = unshown.take() {
+                            self.queue = queue;
+                        }
+                        return Outcome::Stuck(Stuck::Model(error));
+                    }
                     None => {
+                        if let Some(queue) = unshown.take() {
+                            self.queue = queue;
+                        }
                         parser.finish();
                         stream_ended = true;
                     }
@@ -389,6 +554,11 @@ impl Task {
             self.queue.close();
             if let Some(End::Ask(question)) = end {
                 self.queue.seal_all();
+                // A correction given during the reply is kept as an instruction, so
+                // the turn after the answer carries it: it never answers the question.
+                if let Some(text) = hands.inbox.poll() {
+                    self.add_instruction(text);
+                }
                 return Outcome::Asked(question);
             }
             self.hold = false;
@@ -398,8 +568,15 @@ impl Task {
                 Err(Interrupt::Correction) => continue,
             }
             self.queue.seal_all();
+            self.cancel_guesses();
             if let Some(End::Done(summary)) = end {
-                match self.queue.done_refusal() {
+                // A correction given during the reply gets the model one more turn
+                // with it before the task can finish.
+                if let Some(text) = hands.inbox.poll() {
+                    self.add_instruction(text);
+                    continue;
+                }
+                match self.queue.done_refusal().or_else(|| self.unseen_result()) {
                     None => return Outcome::Done(summary),
                     Some(refusal) => self.feedback = Some(refusal),
                 }
@@ -430,6 +607,10 @@ impl Task {
                 return Err(Interrupt::Correction);
             }
             self.check_time(hands.clock)?;
+            if self.unfounded(act) {
+                self.queue.drop_guess(act);
+                continue;
+            }
             if self.actions >= self.limits.max_actions {
                 return Err(Interrupt::Stop(Outcome::Stuck(Stuck::ActionLimit(
                     self.limits.max_actions,
@@ -441,8 +622,71 @@ impl Task {
         Ok(())
     }
 
+    /// Whether `act` is a guess whose screen-changing action was not seen to work.
+    fn unfounded(&self, act: ActId) -> bool {
+        self.guesses.get(&act).is_some_and(|opener| {
+            !matches!(
+                self.queue.act(*opener).map(|opener| &opener.state),
+                Some(ActState::Verified(_))
+            )
+        })
+    }
+
+    /// Why a done must wait for a look at the screen: the last action this reply played
+    /// can change the screen, so the model wrote done before it saw what that action led to.
+    fn unseen_result(&self) -> Option<String> {
+        let act = self.reply_moved?;
+        let pixels = if self.unseen_point == Some(act) {
+            format!(" Act {act} changed pixels: inspect to see them first.")
+        } else {
+            String::new()
+        };
+        Some(format!(
+            "Not done yet: you said done before seeing the screen act {act} led to. If this screen shows every step's goal, say done alone; if not, go on.{pixels}"
+        ))
+    }
+
+    /// Whether a screenshot showing `shown`, a window and part of its client area, shows
+    /// where point action `point` acted: the window it was aimed in, holding every end.
+    fn shows(&self, point: ActId, (window, area): (Option<u64>, Area)) -> bool {
+        self.queue
+            .act(point)
+            .and_then(|act| act.aim.as_ref())
+            .is_some_and(|aim| {
+                aim.window == window
+                    && !aim.ends.is_empty()
+                    && aim.ends.iter().all(|end| {
+                        (area.x..area.x + area.width).contains(&end.at.x)
+                            && (area.y..area.y + area.height).contains(&end.at.y)
+                    })
+            })
+    }
+
+    /// The latest point action whose result no screenshot shown to the model has
+    /// shown since: a done after it is not confirmed.
+    pub fn unseen_point(&self) -> Option<&Act> {
+        self.queue.act(self.unseen_point?)
+    }
+
+    /// The screen changed by itself before `act` played: stop the rest of the reply.
+    fn stop_for_new_plan(&mut self, act: ActId) {
+        self.queue.replan(
+            act,
+            format!(
+                "the screen changed by itself before act {act} played; plan again from this screen"
+            ),
+        );
+        self.replan = true;
+    }
+
+    /// Drop the guesses held behind a step that did not work.
+    fn cancel_guesses(&mut self) {
+        let guesses = &self.guesses;
+        self.queue.cancel_guesses(|act| guesses.contains_key(&act));
+    }
+
     fn play(&mut self, act: ActId, hands: &mut Hands<'_>) -> Result<(), Interrupt> {
-        let action = self
+        let mut action = self
             .queue
             .act(act)
             .expect("queued act exists")
@@ -450,6 +694,25 @@ impl Task {
             .clone();
         self.queue.seal_before(action.step);
         let mut before = hands.observer.snapshot();
+        if let Some((previous, seen)) = &self.reply_seen
+            && self.guesses.get(&act) != Some(previous)
+            && moved_on(seen, &before)
+        {
+            self.stop_for_new_plan(act);
+            return Ok(());
+        }
+        if let Some(name) = &action.name {
+            match named(&action.op, name, &before) {
+                Ok(control) => {
+                    action.op.aim(control);
+                    self.queue.aim(act, control);
+                }
+                Err(problem) => {
+                    self.queue.record(act, ActState::Failed(problem));
+                    return Ok(());
+                }
+            }
+        }
         if let Some(problem) = unusable_target(&action.op.controls(), &before) {
             self.queue.record(act, ActState::Failed(problem));
             return Ok(());
@@ -469,6 +732,20 @@ impl Task {
             return Ok(());
         }
 
+        if self
+            .pointed_in
+            .get(&act)
+            .is_some_and(|look| *look != self.looks)
+        {
+            self.queue.record(
+                act,
+                ActState::Failed(
+                    "it points into an earlier screenshot; point again into this one".into(),
+                ),
+            );
+            return Ok(());
+        }
+
         let attempt = (action.op.signature(), before.fingerprint());
         if self.attempts.get(&attempt).copied().unwrap_or_default() >= self.limits.max_repeats {
             return Err(Interrupt::Stop(Outcome::Stuck(Stuck::Repeated {
@@ -477,12 +754,15 @@ impl Task {
             })));
         }
 
-        if let Some(request) = safety::approval_for(&action, &before, &self.instructions) {
+        if let Some(request) =
+            safety::approval_for(&action, &before, self.user_instructions(), self.floor)
+        {
             if hands.approver.approve(&request) == Approval::Declined {
                 self.queue.record(act, ActState::Declined);
                 return Err(Interrupt::Stop(Outcome::Declined(request)));
             }
             let now = hands.observer.snapshot();
+            let moved = moved_on(&before, &now);
             if safety::describe(&action, &now) != request.description
                 || unusable_target(&action.op.controls(), &now).is_some()
                 || self
@@ -490,10 +770,16 @@ impl Task {
                     .get(&act)
                     .is_some_and(|planned| !same_window(planned, &now))
             {
-                self.queue.record(
-                    act,
-                    ActState::Failed("the screen changed while waiting for approval".into()),
-                );
+                let reason = "the screen changed while waiting for approval".to_owned();
+                self.queue.record(act, ActState::Failed(reason.clone()));
+                if moved {
+                    self.queue.replan(act, reason);
+                    self.replan = true;
+                }
+                return Ok(());
+            }
+            if moved {
+                self.stop_for_new_plan(act);
                 return Ok(());
             }
             before = now;
@@ -501,8 +787,27 @@ impl Task {
 
         let (number, steps, goal) = self.progress(action.step);
         hands.executor.progress(number, steps, &goal);
-        let state = match hands.executor.execute(&action, &before) {
-            Execution::Failed(reason) => ActState::Failed(reason),
+        self.reply_seen = Some((act, before.clone()));
+        let execution = hands.executor.execute(&action, &before);
+        // A correction given while the action was outlined wins: it does not run on
+        // the old plan, and stays queued for the model's next turn.
+        if hands.executor.corrected() {
+            return Err(Interrupt::Correction);
+        }
+        if !matches!(execution, Execution::Failed(_)) {
+            self.queue.send(act);
+            if !matches!(action.op, Op::Type { .. }) {
+                self.reply_moved = Some(act);
+            }
+            if matches!(action.op, Op::Point { .. }) {
+                self.unseen_point = Some(act);
+            }
+        }
+        if let Some(aim) = hands.executor.aimed() {
+            self.queue.aim_point(act, aim);
+        }
+        let state = match execution {
+            Execution::Failed(reason) | Execution::Unfinished(reason) => ActState::Failed(reason),
             Execution::Performed => match hands.observer.evidence(&action, &before) {
                 Evidence::Changed(seen) => ActState::Verified(seen),
                 Evidence::NoChange | Evidence::Unknown => ActState::Unverified,
@@ -533,12 +838,97 @@ impl Task {
     }
 }
 
+/// Whether `op` names pixels of the screenshot it was chosen on.
+fn points_into_screenshot(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Point { .. } | Op::Inspect { area: Some(_) } | Op::Copy { .. }
+    )
+}
+
+/// Why a point or inspect action cannot be planned: the model does not see images, or
+/// the screenshot it points into was not shown this turn or does not hold the point.
+fn unseen(op: &Op, vision: bool, image: Option<&Image>) -> Option<String> {
+    if !op.sees() {
+        return None;
+    }
+    if !vision {
+        return Some(format!(
+            "\"{}\" needs a model that sees the screen",
+            op.verb()
+        ));
+    }
+    let points = match op {
+        Op::Point {
+            at,
+            pointer: Pointer::Drag(to),
+            ..
+        } => vec![*at, *to],
+        Op::Point { at, .. } => vec![*at],
+        Op::Inspect { area: Some(area) } | Op::Copy { area } => vec![Point {
+            x: area.x,
+            y: area.y,
+        }],
+        _ => return None,
+    };
+    let Some(image) = image else {
+        return Some("no screenshot was shown this turn; write inspect first".into());
+    };
+    points
+        .into_iter()
+        .find(|point| point.x >= image.width || point.y >= image.height)
+        .map(|point| {
+            format!(
+                "point {},{} is outside the {}x{} screenshot",
+                point.x, point.y, image.width, image.height
+            )
+        })
+}
+
+/// The one control on `table` named `name` among the controls `op` works on: a text
+/// field or document for typing, a checkbox for a toggle, any other control for a
+/// click. The name must match exactly, ignoring case, spacing, an access-key `&` and
+/// trailing punctuation; no or several matches is an error.
+fn named(op: &Op, name: &str, table: &Snapshot) -> Result<ControlId, String> {
+    let works_on = |role: &str| match op {
+        Op::Type { .. } => matches!(role, "edit" | "document"),
+        Op::Toggle { .. } => role == "checkbox",
+        Op::Focus { .. } => true,
+        _ => !matches!(role, "edit" | "document" | "checkbox"),
+    };
+    let found: Vec<ControlId> = table
+        .controls
+        .iter()
+        .filter(|row| works_on(&row.role) && commands::same_name(&row.name, name))
+        .map(|row| row.id)
+        .collect();
+    match found.as_slice() {
+        [control] => Ok(*control),
+        [] => Err(format!("no control named {name:?} is on screen")),
+        found => Err(format!(
+            "{} controls are named {name:?}; use the id of the one you mean",
+            found.len()
+        )),
+    }
+}
+
 fn unusable_target(controls: &[u32], snapshot: &Snapshot) -> Option<String> {
     controls.iter().find_map(|&id| match snapshot.control(id) {
         None => Some(format!("control {id} is no longer on screen")),
         Some(row) if !row.enabled => Some(format!("control {id} is disabled")),
         Some(_) => None,
     })
+}
+
+/// Whether the screen is no longer the one `seen` read: another window, or controls
+/// came or went. A control that only renamed itself, such as a clock, is the same screen.
+fn moved_on(seen: &Snapshot, now: &Snapshot) -> bool {
+    let ids = |snapshot: &Snapshot| {
+        let mut ids: Vec<ControlId> = snapshot.controls.iter().map(|control| control.id).collect();
+        ids.sort_unstable();
+        ids
+    };
+    !same_window(&(seen.window_id, seen.window.clone()), now) || ids(seen) != ids(now)
 }
 
 /// Whether `now` is the window a key press was planned in: the same window handle

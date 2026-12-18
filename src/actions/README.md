@@ -3,8 +3,37 @@
 Two executors carry out actions:
 
 - [`ActionExecutor`](contract.rs) acts on one UI Automation element: invoke, set or
-  append text, toggle, select, scroll. It uses the element's pattern first and real
-  input only under a 250 ms foreground lease.
+  append text, toggle, select, scroll. It uses the element's pattern first, then a
+  window message for a classic control that has none, and real input only under a
+  250 ms foreground lease. On `Route::Drive`, which the user
+  turns on, text skips the pattern and is typed in front one character per
+  `SendInput` call, `input::TYPE_GAP` (15 ms) apart, at most 1,000 characters. The
+  lease then lasts as long as the typing. `input::drive` checks before every key,
+  the first included, that the window is still in front and that the app's
+  `input::DriveControl` (the tray's Stop and pause) has not halted the command;
+  held keys are let go, and an early end the user did not ask for pauses the
+  command.
+- A window message stands in for a missing pattern on a classic control, and only
+  when the control has none of the Invoke, Toggle or Value patterns that the
+  operation did not already try: a click for invoke or toggle on a `Button`,
+  `WM_SETTEXT` for a value on an `Edit`. The
+  native window class and style decide, never the reported UI Automation control
+  type, which a provider may get wrong: a push or check button style gets a
+  click, a check box is set to its toggled state and then reported, and any other
+  class - `Static`, a rich edit, a custom class - gets nothing. It goes only to a
+  child window of the target window, owned by the target's process, and the
+  element must be of that process too, and a click's notification goes only to a
+  parent that is the target window or its descendant, in the target's process.
+  The pointer never moves and focus is never taken: a click is the `WM_COMMAND`
+  with `BN_CLICKED` the control would send its parent, never `BM_CLICK`, which
+  delivers a mouse press and moves the keyboard focus. An automatic check box is
+  set to its toggled state first, a manual one is left to its app, and a check box
+  that did not change is not reported as acted on. A password or read-only edit is
+  never written. No key is ever sent this
+  way, so a shortcut with modifiers cannot be posted. `WM_SETTEXT` is sent, since
+  the system copies a string across processes only for the `SendMessage` family,
+  with a 1 s timeout whose expiry is reported as interrupted because the control
+  may still act. The usual event check then decides whether the effect was seen.
 - [`GestureExecutor`](gesture.rs) clicks (left, right, double), drags from one
   control to another, and opens menus to choose an item. Run gestures through
   `gesture::run`, never the executor directly: see [Gestures and menus](#gestures-and-menus).
@@ -53,6 +82,17 @@ errors. An action that ran is reported with what was observed, and
   through App Paths, then System32, the Windows directory and absolute `PATH`
   entries, never the current directory, so a URL, document or command line cannot pass
   as an app. Paths must be absolute `.exe` files. No arguments are passed.
+- `AppSpec::Shell` opens through the Windows shell, with no arguments: a Start menu app
+  (`shell:AppsFolder\<id>`), an existing folder or document, an `https:` link or a
+  `mailto:` draft, which the mail app opens and never sends. Build it with
+  `open::resolve`, which reads "open X" the way people say it: a link, mail draft,
+  known folder (Downloads, Documents, ...) or existing drive path first; for an app
+  name, its open window (so opening a running app switches to it), then its Start menu
+  entry by exact name, then App Paths and `PATH`. Network shares and other schemes are
+  refused, and a name several windows or Start menu apps share is refused as ambiguous,
+  so nothing opens on a guess. The window is found by the process the shell started, or
+  by a new window showing the item's name (`Attribution::Title`); a link opened in a
+  running browser shows none, which is no evidence either way.
 
 ## What a safety classifier needs to know
 
@@ -85,7 +125,8 @@ from the chord, the target window's title, class and process, and the app's stat
 
 **Open**
 
-- Opening a viewer or editor is routine. Opening a shell or admin tool (`cmd`,
+- Opening a viewer or editor, a known folder, a document or a mail draft is routine.
+  A script, shortcut, registry file or package, or a link to one, is not. Opening a shell or admin tool (`cmd`,
   `powershell`, `pwsh`, `wt`, `regedit`, `mmc`, `taskmgr`,
   `control`), an installer, or an unknown path is not.
 - Programs that need elevation fail with `LaunchFailed`; the adapter never elevates.
@@ -103,6 +144,13 @@ from the chord, the target window's title, class and process, and the app's stat
 
 - Has no side effects and is always routine. A wait that timed out did not happen;
   do not continue as if it had.
+
+**Focus**
+
+- Sets the keyboard focus to the control, bringing its window forward under a bounded
+  lease that is not restored afterwards, since the focus is the point. It runs only in
+  the foreground and is routine: it activates nothing, and the action that uses the
+  focus is classified on its own.
 
 ## Gestures and menus
 

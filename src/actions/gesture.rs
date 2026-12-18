@@ -12,7 +12,7 @@
 
 use super::{
     contract::{Action, ActionError, Operation},
-    input::PlayError,
+    input::{InputStep, PlayError, Unplayed},
 };
 use crate::{
     commands::{drop_impact, normalize_name},
@@ -310,6 +310,8 @@ pub enum GestureError {
     /// The drag ran, but no drop was seen to take effect, or a slider did not read back
     /// its new value.
     NothingMoved,
+    /// The system took some of the input before the gesture failed, so it may have acted.
+    Interrupted,
 }
 
 impl From<ActionError> for GestureError {
@@ -317,14 +319,16 @@ impl From<ActionError> for GestureError {
         match error {
             ActionError::StaleTarget => Self::StaleTarget,
             ActionError::Unavailable => Self::Unavailable,
+            ActionError::Interrupted => Self::Interrupted,
         }
     }
 }
 
-impl From<PlayError> for GestureError {
-    fn from(error: PlayError) -> Self {
-        match error {
+impl From<Unplayed> for GestureError {
+    fn from(unplayed: Unplayed) -> Self {
+        match unplayed.error {
             PlayError::Stopped => Self::Stopped,
+            _ if unplayed.sent => Self::Interrupted,
             PlayError::TimedOut => Self::TimedOut,
             PlayError::Rejected => Self::Unavailable,
             PlayError::StillHeld => Self::InputStuck,
@@ -392,6 +396,42 @@ pub trait GestureExecutor {
     /// When not, only UI Automation patterns are used, and a gesture that needs input
     /// (a drag, a click with no pattern) fails as `Unavailable`.
     fn allow_foreground(&mut self, _allowed: bool) {}
+
+    /// The element UI Automation finds at a screen point (physical pixels) of this
+    /// window, read now; `None` when there is none or it cannot be read.
+    fn found_at(&mut self, _point: (i32, i32)) -> Option<Found> {
+        None
+    }
+
+    /// Play pointer `steps` at screen points (physical pixels) under a foreground
+    /// lease, with `cancel` sent if they end early while a button is down. Refused with
+    /// nothing sent unless every one of `points` lies in this window and nothing
+    /// covers it once the window is in front.
+    fn play_at(
+        &mut self,
+        _points: &[(i32, i32)],
+        _steps: &[InputStep],
+        _cancel: &[InputStep],
+        _stop: &dyn Fn() -> bool,
+    ) -> Result<(), GestureError> {
+        Err(GestureError::Unavailable)
+    }
+}
+
+/// What UI Automation finds at a point of a window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Found {
+    pub name: String,
+    pub role: Role,
+    /// UI Automation's runtime id, when it can be read.
+    pub identity: Option<Vec<i32>>,
+    /// `IsPassword`, when it can be read.
+    pub password: Option<bool>,
+    /// A real click target whose name says what a click on it does: a button, menu
+    /// item, link, check box, radio button, tab, split button or combo box, or a list,
+    /// tree or grid item that can be invoked or selected. Anything else, such as text,
+    /// a list, a toolbar, a pane or a custom element, may have anything painted on it.
+    pub click_target: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

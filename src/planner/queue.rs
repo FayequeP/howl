@@ -1,6 +1,6 @@
 use super::{
-    action::{ActId, Action, StepId},
-    boundary::Snapshot,
+    action::{ActId, Action, ControlId, Op, Pointer, StepId},
+    boundary::{Aim, Snapshot},
     reply::Record,
 };
 
@@ -55,6 +55,8 @@ pub struct Step {
 pub struct Act {
     pub action: Action,
     pub state: ActState,
+    /// For a point action the executor reached, where it was aimed.
+    pub aim: Option<Aim>,
 }
 
 /// What may happen next.
@@ -79,6 +81,10 @@ pub struct StepQueue {
     /// it, so it does not count as complete and holds the steps behind it
     /// until the reply moves past it.
     open: Option<StepId>,
+    /// Whether `cancel_guesses` dropped any action.
+    guessed_away: bool,
+    /// Every action handed to the executor, in the order it was sent.
+    sent: Vec<ActId>,
 }
 
 impl StepQueue {
@@ -195,11 +201,12 @@ impl StepQueue {
                     }
                     Some(_) => {}
                 }
-                if let Some(control) = action
-                    .op
-                    .controls()
-                    .into_iter()
-                    .find(|&control| table.control(control).is_none())
+                if action.name.is_none()
+                    && let Some(control) = action
+                        .op
+                        .controls()
+                        .into_iter()
+                        .find(|&control| table.control(control).is_none())
                 {
                     return Err(format!("control {control} is not in the controls table"));
                 }
@@ -211,6 +218,7 @@ impl StepQueue {
                 self.acts.push(Act {
                     action: action.clone(),
                     state: ActState::Queued,
+                    aim: None,
                 });
                 Ok(())
             }
@@ -233,6 +241,9 @@ impl StepQueue {
     fn complete(&self, step: &Step) -> bool {
         step.state == StepState::Queued
             && self.open != Some(step.id)
+            && !self
+                .unconfirmed_points()
+                .any(|act| act.action.step == step.id)
             && !step.acts.is_empty()
             && step.acts.iter().all(|id| {
                 matches!(
@@ -290,6 +301,135 @@ impl StepQueue {
         }
     }
 
+    /// Point actions sent with no change seen, or held and never sent, that nothing has
+    /// made good since: no later action of the same step retried it with a confirmed
+    /// effect (see [`retries`]). Anything else, such as a hover or scroll there, a click
+    /// on another control, or an inspect, never makes one good.
+    pub fn unconfirmed_points(&self) -> impl Iterator<Item = &Act> {
+        self.acts.iter().filter(|act| {
+            matches!(act.state, ActState::Unverified | ActState::Failed(_))
+                && matches!(act.action.op, Op::Point { .. })
+                && !self.acts.iter().any(|later| {
+                    later.action.step == act.action.step
+                        && later.action.id > act.action.id
+                        && matches!(later.state, ActState::Verified(_))
+                        && retries(act, later)
+                })
+        })
+    }
+
+    /// The last action Howl sent, an inspect aside, when it showed no change or failed
+    /// once sent: whatever the plan said after it, nothing proves the screen it left.
+    pub fn unproven_last(&self) -> Option<&Act> {
+        self.sent
+            .iter()
+            .rev()
+            .filter_map(|id| self.act(*id))
+            .find(|act| !matches!(act.action.op, Op::Inspect { .. } | Op::Wait { .. }))
+            .filter(|act| !matches!(act.state, ActState::Verified(_)))
+    }
+
+    /// Note that action `id` is being handed to the executor.
+    pub fn send(&mut self, id: ActId) {
+        self.sent.retain(|&sent| sent != id);
+        self.sent.push(id);
+    }
+
+    /// The screen changed by itself before action `at` played: drop it and every other
+    /// queued action, all planned for a screen that is gone, and hold its step for
+    /// `reason`. Steps behind it stay in the plan with no actions, for the model to plan
+    /// again or cancel.
+    pub fn replan(&mut self, at: ActId, reason: String) {
+        let Some(held) = self.act(at).map(|act| act.action.step) else {
+            return;
+        };
+        let stale: Vec<ActId> = self
+            .acts
+            .iter()
+            .filter(|act| act.state == ActState::Queued)
+            .map(|act| act.action.id)
+            .collect();
+        for act in &mut self.acts {
+            if stale.contains(&act.action.id) {
+                act.state = ActState::Dropped;
+            }
+        }
+        for step in &mut self.steps {
+            step.acts.retain(|act| !stale.contains(act));
+            if step.id == held {
+                step.state = StepState::Failed(reason.clone());
+            }
+        }
+    }
+
+    /// Confirm an action Howl could see only later, such as an inspect once its
+    /// screenshot was shown: its step continues as if it had been confirmed at once.
+    pub fn confirm(&mut self, id: ActId, seen: String) {
+        let Some(act) = self.act_mut(id) else {
+            return;
+        };
+        if act.state != ActState::Unverified {
+            return;
+        }
+        act.state = ActState::Verified(seen);
+        let step = act.action.step;
+        if let Some(step) = self.step_mut(step)
+            && step.state == StepState::Unverified
+            && step.acts.contains(&id)
+        {
+            step.state = StepState::Queued;
+        }
+    }
+
+    /// Record where the executor found point action `id` aimed.
+    pub fn aim_point(&mut self, id: ActId, aim: Aim) {
+        if let Some(act) = self.act_mut(id) {
+            act.aim = Some(aim);
+        }
+    }
+
+    /// Drop the queued actions behind a step that holds the plan that are among
+    /// `guesses`, the actions planned for a screen an earlier action would open: that
+    /// screen did not come. Other steps stay held.
+    pub fn cancel_guesses(&mut self, guesses: impl Fn(ActId) -> bool) {
+        let Some(held) = self.steps.iter().position(|step| step.state.holds()) else {
+            return;
+        };
+        let dropped: Vec<ActId> = self.steps[held + 1..]
+            .iter()
+            .filter(|step| step.state == StepState::Queued)
+            .flat_map(|step| step.acts.iter().copied())
+            .filter(|&id| guesses(id))
+            .collect();
+        for id in dropped {
+            self.drop_guess(id);
+        }
+    }
+
+    /// Drop a queued action planned for a screen that did not come. A step left with
+    /// no actions is cancelled.
+    pub fn drop_guess(&mut self, id: ActId) {
+        let Some(act) = self.act_mut(id).filter(|act| act.state == ActState::Queued) else {
+            return;
+        };
+        act.state = ActState::Dropped;
+        let step = act.action.step;
+        self.guessed_away = true;
+        if let Some(step) = self.step_mut(step) {
+            step.acts.retain(|&act| act != id);
+            if step.acts.is_empty() {
+                step.state = StepState::Cancelled;
+            }
+        }
+    }
+
+    /// Aim an action that names its control at the control found by that name.
+    pub fn aim(&mut self, id: ActId, control: ControlId) {
+        if let Some(act) = self.act_mut(id) {
+            act.action.op.aim(control);
+        }
+    }
+
     /// Record what happened to an action that was tried.
     pub fn record(&mut self, id: ActId, state: ActState) {
         let Some(act) = self.act_mut(id) else {
@@ -308,8 +448,8 @@ impl StepQueue {
         }
     }
 
-    /// Why `done` cannot be accepted yet, or `None` when every step is done
-    /// or cancelled.
+    /// Why `done` cannot be accepted yet, or `None` when every step is done or
+    /// cancelled and, if guesses were dropped, some action was confirmed.
     pub fn done_refusal(&self) -> Option<String> {
         let mut blocked = false;
         let mut open = Vec::new();
@@ -317,9 +457,13 @@ impl StepQueue {
             if step.state.finished() {
                 continue;
             }
+            let unconfirmed = self
+                .unconfirmed_points()
+                .any(|act| act.action.step == step.id);
             let status = match &step.state {
                 StepState::Failed(_) => "failed",
                 StepState::Unverified => "was not confirmed",
+                _ if unconfirmed => "has a point action that was not confirmed",
                 StepState::Declined => "was declined",
                 _ if step.acts.is_empty() => "has no actions",
                 _ if blocked => "is held",
@@ -328,11 +472,20 @@ impl StepQueue {
             blocked |= step.state.holds() || step.acts.is_empty();
             open.push(format!("step {} {:?} {status}", step.id, step.goal));
         }
-        (!open.is_empty()).then(|| {
-            format!(
+        if !open.is_empty() {
+            return Some(format!(
                 "Not done yet: {}. Finish or cancel these steps, then say done.",
                 open.join("; ")
-            )
+            ));
+        }
+        (self.guessed_away
+            && !self.acts.iter().any(|act| {
+                matches!(act.state, ActState::Verified(_))
+                    && !matches!(act.action.op, Op::Inspect { .. })
+            }))
+        .then(|| {
+            "Not done yet: no action was confirmed, and the actions planned for a screen that did not come were dropped. Act again, or ask the user."
+                .to_owned()
         })
     }
 
@@ -394,10 +547,60 @@ impl StepQueue {
     }
 }
 
+/// How far apart, in pixels of the window's client area, a point action and its retry
+/// may be.
+const RETRY_REACH: u32 = 16;
+/// How far apart they may be on a container, such as a canvas, where a painted
+/// neighbour a few pixels further is a different target.
+const CONTAINER_REACH: u32 = 4;
+
+/// Whether `later` retries point action `held`: the same use of the pointer, a click
+/// or double click for either, aimed, as the executor found both, into the same window
+/// at about the same pixel of it and the same UI element, at both ends for a drag. Where
+/// that element is no click target but a container, such as a canvas, `later` must also
+/// be aimed within a few pixels of it and have changed the held end's own pixels from
+/// right before its press, as a click on a painted neighbour, or a hover tint, does not.
+/// Where either was never aimed or no element was identified, nothing shows it is a
+/// retry.
+fn retries(held: &Act, later: &Act) -> bool {
+    let (Op::Point { pointer: first, .. }, Op::Point { pointer: again, .. }) =
+        (&held.action.op, &later.action.op)
+    else {
+        return false;
+    };
+    let same_use = match (first, again) {
+        (Pointer::Click | Pointer::Double, Pointer::Click | Pointer::Double)
+        | (Pointer::Hover, Pointer::Hover)
+        | (Pointer::Drag(_), Pointer::Drag(_)) => true,
+        (Pointer::Scroll(a), Pointer::Scroll(b)) => a.signum() == b.signum(),
+        _ => false,
+    };
+    let (Some(first), Some(again)) = (&held.aim, &later.aim) else {
+        return false;
+    };
+    same_use
+        && first.window == again.window
+        && first.ends.len() == again.ends.len()
+        && first.ends.iter().zip(&again.ends).all(|(one, other)| {
+            one.at.x.abs_diff(other.at.x) <= RETRY_REACH
+                && one.at.y.abs_diff(other.at.y) <= RETRY_REACH
+                && one.element.is_some()
+                && one.element == other.element
+                && (one.click_target
+                    || one.at.x.abs_diff(other.at.x) <= CONTAINER_REACH
+                        && one.at.y.abs_diff(other.at.y) <= CONTAINER_REACH
+                        && again.changed.contains(&one.at))
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::planner::{action::Op, boundary::Control, reply::parse_line};
+    use crate::planner::{
+        action::{Op, Point},
+        boundary::{AimEnd, Control},
+        reply::parse_line,
+    };
 
     fn table() -> Snapshot {
         Snapshot {
@@ -419,6 +622,120 @@ mod tests {
 
     fn apply(queue: &mut StepQueue, line: &str) -> Result<(), String> {
         queue.apply(&parse_line(line).unwrap(), &table())
+    }
+
+    #[test]
+    fn only_a_confirmed_retry_on_the_same_element_makes_good_a_held_point() {
+        let aim = |x: u32, y: u32, element: Option<i32>| Aim {
+            window: Some(7),
+            ends: vec![AimEnd {
+                at: Point { x, y },
+                element: element.map(|id| vec![id]),
+                click_target: true,
+            }],
+            changed: Vec::new(),
+        };
+        let held = r#"{"act":1,"step":1,"do":"click","at":[100,80],"what":"blue button"}"#;
+        let click = r#"{"act":2,"step":1,"do":"click","at":[104,77],"what":"button"}"#;
+        for (later, aimed, confirmed, cleared) in [
+            (
+                r#"{"act":2,"step":1,"do":"hover","at":[100,80],"what":"blue button"}"#,
+                Some(aim(200, 160, Some(5))),
+                true,
+                false,
+            ),
+            (
+                r#"{"act":2,"step":1,"do":"scroll","at":[100,80],"lines":3,"what":"list"}"#,
+                Some(aim(200, 160, Some(5))),
+                true,
+                false,
+            ),
+            (
+                r#"{"act":2,"step":1,"do":"click","control":1}"#,
+                None,
+                true,
+                false,
+            ),
+            (click, Some(aim(214, 160, Some(6))), true, false),
+            (click, Some(aim(260, 160, Some(5))), true, false),
+            (click, Some(aim(200, 160, None)), true, false),
+            (click, None, true, false),
+            (click, Some(aim(208, 154, Some(5))), false, false),
+            (click, Some(aim(208, 154, Some(5))), true, true),
+            (
+                r#"{"act":2,"step":1,"do":"double","at":[300,30],"what":"button"}"#,
+                Some(aim(195, 165, Some(5))),
+                true,
+                true,
+            ),
+        ] {
+            for held_as in [ActState::Failed("held".into()), ActState::Unverified] {
+                let mut queue = StepQueue::default();
+                for line in [r#"{"step":1,"goal":"The button is pressed"}"#, held, later] {
+                    apply(&mut queue, line).unwrap();
+                }
+                queue.aim_point(1, aim(200, 160, Some(5)));
+                queue.record(1, held_as.clone());
+                if let Some(aimed) = aimed.clone() {
+                    queue.aim_point(2, aimed);
+                }
+                queue.record(
+                    2,
+                    if confirmed {
+                        ActState::Verified("the window changed".into())
+                    } else {
+                        ActState::Unverified
+                    },
+                );
+                assert_eq!(
+                    queue.unconfirmed_points().count() == 0,
+                    cleared,
+                    "{later} aimed {aimed:?} after {held_as:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_retry_on_a_canvas_counts_only_once_it_changed_the_held_points_own_pixels() {
+        let held_at = Point { x: 123, y: 60 };
+        let aim = |x: u32, changed: Vec<Point>| Aim {
+            window: Some(7),
+            ends: vec![AimEnd {
+                at: Point { x, y: 60 },
+                element: Some(vec![-1]),
+                click_target: false,
+            }],
+            changed,
+        };
+        for (name, retry, cleared) in [
+            ("a painted neighbour changed", aim(133, Vec::new()), false),
+            ("the held target changed", aim(121, vec![held_at]), true),
+            (
+                "a neighbour 5 px away shaded the held target",
+                aim(118, vec![held_at]),
+                false,
+            ),
+            (
+                "another earlier point changed",
+                aim(121, vec![Point { x: 300, y: 60 }]),
+                false,
+            ),
+        ] {
+            let mut queue = StepQueue::default();
+            for line in [
+                r#"{"step":1,"goal":"The square is red"}"#,
+                r#"{"act":1,"step":1,"do":"click","at":[123,60],"what":"square"}"#,
+                r#"{"act":2,"step":1,"do":"click","at":[125,60],"what":"square"}"#,
+            ] {
+                apply(&mut queue, line).unwrap();
+            }
+            queue.aim_point(1, aim(123, Vec::new()));
+            queue.record(1, ActState::Failed("held".into()));
+            queue.aim_point(2, retry);
+            queue.record(2, ActState::Verified("the window changed".into()));
+            assert_eq!(queue.unconfirmed_points().count() == 0, cleared, "{name}");
+        }
     }
 
     #[test]

@@ -13,7 +13,8 @@ use std::{
         Arc,
         atomic::{AtomicU8, Ordering},
     },
-    time::Duration,
+    thread,
+    time::{Duration, Instant},
 };
 
 /// The longest wait or launch timeout an action may ask for.
@@ -22,40 +23,111 @@ pub const MAX_WAIT: Duration = Duration::from_secs(60);
 /// Lets another thread call off a launch until its program starts. An executor given a
 /// gate passes it, through [`LaunchGate::start`], right before it starts the program and
 /// after every slower step (finding the program, listing windows), so a launch called
-/// off at any point before then starts nothing.
+/// off at any point before then starts nothing. Only a program that really started is
+/// reported as started: a failed spawn counts as nothing.
 #[derive(Debug, Default)]
 pub struct LaunchGate(AtomicU8);
 
 const GATE_OPEN: u8 = 0;
-const GATE_STARTED: u8 = 1;
-const GATE_CALLED_OFF: u8 = 2;
+const GATE_TRYING: u8 = 1;
+const GATE_STARTED: u8 = 2;
+const GATE_CALLED_OFF: u8 = 3;
 
 impl LaunchGate {
     /// Passes the gate right before the program starts: false when the launch was called
     /// off first, and then the program must not start.
     pub fn start(&self) -> bool {
         self.0
-            .compare_exchange(GATE_OPEN, GATE_STARTED, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(GATE_OPEN, GATE_TRYING, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     }
 
-    /// Calls the launch off unless its program already started. Returns whether it had
-    /// started, so the caller can say that the app was opened.
-    pub fn call_off(&self) -> bool {
-        match self.0.compare_exchange(
-            GATE_OPEN,
+    /// The program started. From now on the launch cannot be called off.
+    pub fn started(&self) {
+        let _ = self.0.compare_exchange(
+            GATE_TRYING,
+            GATE_STARTED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    /// The program could not start, so nothing ran.
+    pub fn failed(&self) {
+        let _ = self.0.compare_exchange(
+            GATE_TRYING,
             GATE_CALLED_OFF,
             Ordering::AcqRel,
             Ordering::Acquire,
-        ) {
-            Ok(_) => false,
-            Err(state) => state == GATE_STARTED,
+        );
+    }
+
+    /// Whether the program had started.
+    pub fn started_yet(&self) -> bool {
+        self.0.load(Ordering::Acquire) == GATE_STARTED
+    }
+
+    /// Calls the launch off unless its program already started, and says what it
+    /// found. A launch between [`start`](Self::start) and its result cannot be called
+    /// off any more, but may still fail: that is [`CalledOff::InFlight`], never
+    /// [`CalledOff::NotStarted`].
+    pub fn call_off(&self) -> CalledOff {
+        loop {
+            match self.0.load(Ordering::Acquire) {
+                GATE_STARTED => return CalledOff::Started,
+                GATE_CALLED_OFF => return CalledOff::NotStarted,
+                GATE_TRYING => return CalledOff::InFlight,
+                GATE_OPEN => {
+                    if self
+                        .0
+                        .compare_exchange(
+                            GATE_OPEN,
+                            GATE_CALLED_OFF,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        return CalledOff::NotStarted;
+                    }
+                }
+                _ => unreachable!("every gate state is handled"),
+            }
+        }
+    }
+
+    /// Waits up to `timeout` for an in-flight launch to settle: `Some(true)` when it
+    /// started, `Some(false)` when it failed, `None` when it is still in flight.
+    pub fn wait_settled(&self, timeout: Duration) -> Option<bool> {
+        let start = Instant::now();
+        loop {
+            match self.0.load(Ordering::Acquire) {
+                GATE_STARTED => return Some(true),
+                GATE_CALLED_OFF => return Some(false),
+                _ => {}
+            }
+            if start.elapsed() >= timeout {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(10));
         }
     }
 }
 
+/// What calling a launch off found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalledOff {
+    /// Nothing had started, and the gate now refuses to start.
+    NotStarted,
+    /// The launch or switch was between its gate check and its result: it cannot be
+    /// called off any more, but it may still fail.
+    InFlight,
+    /// The program had started, so it could not be called off.
+    Started,
+}
+
 /// Whether a launch behind `gate`, if any, may start its program now.
-pub(crate) fn gate_passes(gate: Option<&LaunchGate>) -> bool {
+pub fn gate_passes(gate: Option<&LaunchGate>) -> bool {
     gate.is_none_or(LaunchGate::start)
 }
 
@@ -584,6 +656,86 @@ pub enum AppSpec {
     Name(String),
     /// An absolute path to an existing `.exe`.
     Path(PathBuf),
+    /// Something the Windows shell opens: a Start menu app (`shell:AppsFolder\<id>`), an
+    /// existing folder or document, an `https:` link or a `mailto:` draft, which the mail
+    /// app opens unsent. Resolve it with [`crate::actions::open::resolve`]. `window` tells
+    /// the window it opens apart from others.
+    Shell { target: String, window: ShellWindow },
+}
+
+/// How the window an [`AppSpec::Shell`] open produces is told apart from other windows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShellWindow {
+    /// A window of this program, by its image name's stem, such as `winword`.
+    Program(String),
+    /// A window with this app user model id, as a Store app's frame has.
+    App(String),
+    /// A window whose title starts with this folder or file name (`report.docx - Word`),
+    /// or with its stem when the title leaves the extension out.
+    Named(String),
+    /// Nothing tells its window apart, as for a link opened in a running browser.
+    Unknown,
+}
+
+impl ShellWindow {
+    /// Whether `window` is one; `app_id` reads a window's app user model id.
+    pub fn shows(
+        &self,
+        window: &WindowInfo,
+        app_id: &dyn Fn(&WindowInfo) -> Option<String>,
+    ) -> bool {
+        self.closeness(window, app_id).is_some()
+    }
+
+    /// How surely `window` is one: 0 by its program, its app id, or a title that starts
+    /// with the whole file or folder name; 1 by a title that leaves the extension out
+    /// (`Budget - Excel` for `Budget.xlsx`); `None` when it is not one.
+    pub fn closeness(
+        &self,
+        window: &WindowInfo,
+        app_id: &dyn Fn(&WindowInfo) -> Option<String>,
+    ) -> Option<u8> {
+        const SEPARATORS: [&str; 3] = [" - ", " — ", " – "];
+        // The title is `name`, or `name` then a separator and only the app's name.
+        let names = |title: &str, name: &str, whole: bool| {
+            title == name
+                || SEPARATORS.iter().any(|separator| {
+                    title
+                        .strip_prefix(name)
+                        .and_then(|rest| rest.strip_prefix(separator))
+                        .is_some_and(|app| {
+                            whole || !SEPARATORS.iter().any(|other| app.contains(other))
+                        })
+                })
+        };
+        let found = match self {
+            ShellWindow::Program(program) => {
+                !program.is_empty() && process_stem(&window.process) == *program
+            }
+            ShellWindow::App(id) => {
+                app_id(window).is_some_and(|found| found.eq_ignore_ascii_case(id))
+            }
+            ShellWindow::Named(name) => {
+                let name = name.trim().to_lowercase();
+                let title = window.title.trim().to_lowercase();
+                if name.is_empty() {
+                    return None;
+                }
+                if names(&title, &name, true) {
+                    return Some(0);
+                }
+                let stem = name
+                    .rsplit_once('.')
+                    .filter(|(stem, extension)| {
+                        !stem.is_empty() && (1..=5).contains(&extension.len())
+                    })
+                    .map(|(stem, _)| stem);
+                return stem.filter(|stem| names(&title, stem, false)).map(|_| 1);
+            }
+            ShellWindow::Unknown => false,
+        };
+        found.then_some(0)
+    }
 }
 
 impl AppSpec {
@@ -626,6 +778,7 @@ impl AppSpec {
             AppSpec::Path(path) if usable(path) => Ok(path.clone()),
             AppSpec::Path(path) if !path.is_absolute() => Err(DesktopError::InvalidApp),
             AppSpec::Path(_) => Err(DesktopError::AppNotFound),
+            AppSpec::Shell { .. } => Err(DesktopError::InvalidApp),
             AppSpec::Name(name) => {
                 let file = Self::executable_name(name)?;
                 registered(&file)
@@ -653,6 +806,9 @@ pub enum Attribution {
     /// No new window; an existing window of the program came to the foreground
     /// (a single-instance app such as Windows 11 Notepad opening a tab).
     Reused,
+    /// A new window that names what the shell opened: a Store app's frame by its app
+    /// user model id, or a folder or document by the title it starts with.
+    Title,
 }
 
 /// Attribute a window to a launch from the windows before and after it, both in Z-order.
@@ -706,6 +862,43 @@ pub fn attribute_launch(
             .map(|window| (window.clone(), Attribution::Reused));
     }
     None
+}
+
+/// Attribute a window to a shell open, from the windows before and after it: by the
+/// process the shell started (`launched` is 0 when it started none), else by a new
+/// window that `window` says is the one opened. A title that only mentions the name, as
+/// "Word count - Notepad" mentions Word, is no evidence.
+pub fn attribute_opened(
+    before: &[WindowInfo],
+    after: &[WindowInfo],
+    launched: u32,
+    window: &ShellWindow,
+    app_id: &dyn Fn(&WindowInfo) -> Option<String>,
+) -> Option<(WindowInfo, Attribution)> {
+    if launched != 0
+        && let Some(found) = attribute_launch(before, after, launched, "", None, false)
+    {
+        return Some(found);
+    }
+    let new = after
+        .iter()
+        .filter(|found| !before.iter().any(|old| old.window == found.window))
+        .filter_map(|found| Some((window.closeness(found, app_id)?, found)))
+        .collect::<Vec<_>>();
+    let closest = new.iter().map(|(closeness, _)| *closeness).min();
+    let new = new
+        .into_iter()
+        .filter(|(closeness, _)| Some(*closeness) == closest)
+        .map(|(_, found)| found)
+        .collect::<Vec<_>>();
+    let attribution = match window {
+        ShellWindow::Program(_) => Attribution::ProcessName,
+        _ => Attribution::Title,
+    };
+    new.iter()
+        .find(|found| found.owner.is_none())
+        .or(new.first())
+        .map(|found| ((*found).clone(), attribution))
 }
 
 /// Window-level changes after a key press. `title_now` is the target's current title, or
@@ -908,6 +1101,8 @@ pub enum DesktopError {
     NoMatch,
     /// A query matched several windows, listed in Z-order; name one with `WindowSelector::Window`.
     Ambiguous(Vec<WindowInfo>),
+    /// Several Start menu apps have the name that was asked for.
+    AmbiguousApp(Vec<crate::actions::open::InstalledApp>),
     /// The window closed, is hidden, or its handle now belongs to another process or thread.
     StaleWindow,
     /// The window is not an app window: the desktop, the taskbar, a cloaked, tool or
@@ -930,6 +1125,9 @@ pub enum DesktopError {
     FocusLost,
     /// Windows accepted only part of the input; any held modifiers were released.
     InputRejected,
+    /// Windows took none of the input, or only modifier keys, so no key was pressed.
+    /// Any held modifiers were released.
+    InputBlocked,
     /// The chord would type or paste into the focused control, which is a password field
     /// or could not be shown not to be one. Nothing was sent.
     PasswordField(PasswordRefused),
@@ -939,12 +1137,36 @@ pub enum DesktopError {
     CalledOff,
 }
 
+impl DesktopError {
+    /// How sending a chord's `strokes` ended when Windows accepted the first `accepted`
+    /// of them. Its key was pressed only once its key-down, the last stroke down, was.
+    pub fn from_sent(accepted: usize, strokes: &[KeyStroke]) -> Result<(), DesktopError> {
+        let key_down = strokes.iter().filter(|stroke| !stroke.up).count();
+        match accepted {
+            _ if accepted >= strokes.len() => Ok(()),
+            _ if accepted < key_down => Err(DesktopError::InputBlocked),
+            _ => Err(DesktopError::InputRejected),
+        }
+    }
+
+    /// Whether the action was refused before any input reached Windows or any program
+    /// was started. When it failed later, such as with input Windows took only part of,
+    /// some of it may have arrived.
+    pub fn sent_nothing(&self) -> bool {
+        !matches!(
+            self,
+            DesktopError::InputRejected | DesktopError::LaunchFailed(_)
+        )
+    }
+}
+
 impl fmt::Display for DesktopError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             DesktopError::Ambiguous(windows) => {
                 write!(f, "{} windows match", windows.len())
             }
+            DesktopError::AmbiguousApp(apps) => write!(f, "{} apps match", apps.len()),
             DesktopError::InvalidChord(error) => write!(f, "{error}"),
             DesktopError::LaunchFailed(reason) => write!(f, "launch failed: {reason}"),
             DesktopError::PasswordField(refused) => write!(f, "{refused}"),
@@ -1023,21 +1245,38 @@ impl DesktopExecutor for FixtureDesktop {
                 if *timeout > MAX_WAIT {
                     return Err(DesktopError::TimeoutTooLong);
                 }
-                let name = match app {
-                    AppSpec::Name(name) => AppSpec::executable_name(name)?,
-                    AppSpec::Path(path) => path
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .ok_or(DesktopError::InvalidApp)?,
+                let opens = |program: &str, title: &str| match app {
+                    AppSpec::Name(name) => AppSpec::executable_name(name)
+                        .is_ok_and(|name| process_stem(program) == process_stem(&name)),
+                    AppSpec::Path(path) => path.file_name().is_some_and(|name| {
+                        process_stem(program) == process_stem(&name.to_string_lossy())
+                    }),
+                    AppSpec::Shell { window, .. } => match window {
+                        ShellWindow::Program(stem) => process_stem(program) == *stem,
+                        ShellWindow::App(name) | ShellWindow::Named(name) => {
+                            name.eq_ignore_ascii_case(title)
+                        }
+                        ShellWindow::Unknown => false,
+                    },
                 };
+                match app {
+                    AppSpec::Name(name) => drop(AppSpec::executable_name(name)?),
+                    AppSpec::Path(path) if path.file_name().is_none() => {
+                        return Err(DesktopError::InvalidApp);
+                    }
+                    _ => {}
+                }
                 let (program, title) = self
                     .programs
                     .iter()
-                    .find(|(program, _)| process_stem(program) == process_stem(&name))
+                    .find(|(program, title)| opens(program, title))
                     .cloned()
                     .ok_or(DesktopError::AppNotFound)?;
                 if !gate_passes(self.gate.as_deref()) {
                     return Err(DesktopError::CalledOff);
+                }
+                if let Some(gate) = self.gate.as_deref() {
+                    gate.started();
                 }
                 self.next_handle += 4;
                 let process_id = self.next_handle as u32;
@@ -1063,6 +1302,12 @@ impl DesktopExecutor for FixtureDesktop {
             }
             DesktopAction::SwitchTo(selector) => {
                 let window = select_window(&self.windows, selector)?;
+                if !gate_passes(self.gate.as_deref()) {
+                    return Err(DesktopError::CalledOff);
+                }
+                if let Some(gate) = self.gate.as_deref() {
+                    gate.started();
+                }
                 self.windows.retain(|other| other.window != window.window);
                 self.windows.insert(0, window.clone());
                 Ok(DesktopReport::Switched(SwitchReport {

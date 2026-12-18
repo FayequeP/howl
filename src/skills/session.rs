@@ -8,13 +8,17 @@ use super::{
     StoreError, TaskStore,
     contract::Anchor,
     matching,
-    record::{Executed, JournalEntry, Outcome, RecordError, record_task},
+    record::{Executed, JournalEntry, Outcome, record_task},
     replay::{
         CONTROLS_UNREADABLE, Confirmation, DesktopOperation, ReplayHost, ReplayOutcome, SKIPPED,
-        StopReason, replay_task,
+        StopReason, replay_task, typed_value,
     },
-    task::{AppRef, Place, Task, TaskStep, TitleMatch, WindowMatch, WindowView, parameter_key},
+    task::{
+        AppRef, Description, Place, Task, TaskStep, TitleMatch, WindowMatch, WindowView,
+        parameter_key,
+    },
 };
+use crate::planner::prompt::INSTRUCTION_CHARS;
 use crate::{
     actions::{
         contract::{Action, ActionError, ExplorerCommand, Route},
@@ -177,8 +181,6 @@ pub struct Journal {
     entries: Vec<JournalEntry>,
     /// Typing steps left out because the field may be a password field, to tell.
     withheld: Vec<String>,
-    /// A multi-step planner task ran steps since the journal last cleared.
-    planned: bool,
     last: Option<Instant>,
 }
 
@@ -209,11 +211,8 @@ impl Journal {
         is_password: Option<bool>,
         now: Instant,
     ) {
-        let outcome = match report.outcome {
-            StepOutcome::Completed(Verification::Verified) => Outcome::Verified,
-            StepOutcome::Completed(Verification::Unknown) => Outcome::Unconfirmed,
-            StepOutcome::ActionFailed(_) => Outcome::Failed,
-            _ => return,
+        let Some(outcome) = journal_outcome(&report.outcome) else {
+            return;
         };
         let (Some(target), Some(operation)) = (&report.target, &report.operation) else {
             return;
@@ -234,10 +233,7 @@ impl Journal {
             self.last = Some(now);
             return;
         }
-        if self.entries.len() == Self::LIMIT {
-            self.entries.remove(0);
-        }
-        self.entries.push(JournalEntry {
+        self.push(JournalEntry {
             window,
             step: Executed::Control {
                 action: Action {
@@ -253,11 +249,41 @@ impl Journal {
         self.last = Some(now);
     }
 
-    /// A multi-step planner task ran steps at `now`. Its steps are not kept: saving says
-    /// they were left out.
-    pub fn note_planned(&mut self, now: Instant) {
-        self.planned = true;
+    /// Note a step a task ran outside the instruction loop, such as a key press or
+    /// opening an app, as [`Journal::note`] notes a control step. `window` is the window
+    /// in front just before it ran, when there was one: opening an app needs none, as
+    /// right after sign-in, but a step that goes to a window is kept only with it.
+    /// `impact` is the class trusted code gave the step before it ran.
+    pub fn note_step(
+        &mut self,
+        window: Option<WindowView>,
+        step: Executed,
+        outcome: &StepOutcome,
+        impact: Impact,
+        now: Instant,
+    ) {
+        let Some(outcome) = journal_outcome(outcome) else {
+            return;
+        };
+        let window = match (window, &step) {
+            (Some(window), _) => window,
+            (None, Executed::Open { window, .. }) => window.clone().unwrap_or_default(),
+            (None, _) => return,
+        };
+        self.push(JournalEntry {
+            window,
+            step,
+            outcome,
+            impact,
+        });
         self.last = Some(now);
+    }
+
+    fn push(&mut self, entry: JournalEntry) {
+        if self.entries.len() == Self::LIMIT {
+            self.entries.remove(0);
+        }
+        self.entries.push(entry);
     }
 
     pub fn entries(&self) -> &[JournalEntry] {
@@ -267,8 +293,17 @@ impl Journal {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.withheld.clear();
-        self.planned = false;
         self.last = None;
+    }
+}
+
+/// How a step that ran ended, for the journal; `None` for a step that never ran.
+fn journal_outcome(outcome: &StepOutcome) -> Option<Outcome> {
+    match outcome {
+        StepOutcome::Completed(Verification::Verified) => Some(Outcome::Verified),
+        StepOutcome::Completed(Verification::Unknown) => Some(Outcome::Unconfirmed),
+        StepOutcome::ActionFailed(_) => Some(Outcome::Failed),
+        _ => None,
     }
 }
 
@@ -343,22 +378,6 @@ fn steps(count: usize) -> String {
     }
 }
 
-/// The most characters of a task's name the reply after a planner task shows, so the
-/// whole reply stays in the tray's one-line label.
-const PLANNED_NAME_LIMIT: usize = 20;
-
-/// `text`, cut to `limit` characters with an ellipsis when longer.
-fn shortened(text: &str, limit: usize) -> String {
-    if text.chars().count() <= limit {
-        return text.to_owned();
-    }
-    let head: String = text.chars().take(limit - 1).collect();
-    format!("{}…", head.trim_end())
-}
-
-/// Why the steps a multi-step planner task ran are not saved.
-const PLANNER_NOT_SAVED: &str = "planner tasks can't be saved yet";
-
 /// Save the journal's steps as `name`, replacing a saved task with the same name. The
 /// journal is cleared once the task is saved.
 pub fn save(store: &mut dyn TaskStore, journal: &mut Journal, name: &str) -> SkillReply {
@@ -370,12 +389,7 @@ pub fn save(store: &mut dyn TaskStore, journal: &mut Journal, name: &str) -> Ski
     let recording = match record_task(&name, &journal.entries, &[]) {
         Ok(recording) => recording,
         Err(error) => {
-            let mut message = match error {
-                RecordError::NothingToSave if journal.planned => {
-                    format!("Nothing saved: {PLANNER_NOT_SAVED}.")
-                }
-                error => format!("Nothing saved: {error}."),
-            };
+            let mut message = format!("Nothing saved: {error}.");
             if !withheld.is_empty() {
                 let _ = write!(message, " Left out {}.", withheld.join("; "));
             }
@@ -388,21 +402,12 @@ pub fn save(store: &mut dyn TaskStore, journal: &mut Journal, name: &str) -> Ski
     if let Err(error) = store.save_task(task) {
         return SkillReply::error(format!("Nothing saved: {error}."));
     }
-    let planned = journal.planned;
     journal.clear();
     let saved = if replaced { "Replaced" } else { "Saved" };
-    let mut message = if planned {
-        format!(
-            "Planner steps were left out. {saved} \"{}\" ({}).",
-            shortened(&name, PLANNED_NAME_LIMIT),
-            steps(count)
-        )
-    } else {
-        format!(
-            "{saved} \"{name}\" ({}). Say \"run {name}\" to do it again.",
-            steps(count)
-        )
-    };
+    let mut message = format!(
+        "{saved} \"{name}\" ({}). Say \"run {name}\" to do it again.",
+        steps(count)
+    );
     let skipped: Vec<String> = withheld.into_iter().chain(recording.skipped).collect();
     if !skipped.is_empty() {
         let _ = write!(
@@ -475,6 +480,9 @@ pub trait ReplayUi {
     fn ask(&mut self, request: &Confirmation) -> bool;
     /// Note what the replay did, such as for an activity log.
     fn record(&mut self, _event: ReplayEvent<'_>) {}
+    /// The replay reads the controls of the window titled `caption`, in front, which a
+    /// record of it never names.
+    fn in_window(&mut self, _caption: &str) {}
 }
 
 /// What a replay did, in order: it started, ran actions, and ended.
@@ -489,12 +497,14 @@ pub enum ReplayEvent<'a> {
     },
     /// A window action ran for the zero-based `step`, including opening an app or
     /// switching to a window before a step. `verification` is `None` when the action
-    /// could not be carried out.
+    /// could not be carried out; `sent` is whether any of its input may still have
+    /// reached the window, as it always has when it was carried out.
     Desktop {
         step: usize,
         operation: &'a DesktopOperation,
         approved: bool,
         verification: Option<Verification>,
+        sent: bool,
     },
     /// The zero-based `step` finished without an action of its own: a check, or a switch
     /// to a window that was already in front.
@@ -520,6 +530,7 @@ const STOPPED: &str = "you stopped the replay";
 const NOT_APPROVED: &str = "it was not approved";
 const NO_ADMIN: &str = "Howl never runs administrator actions";
 const CONTROL_CHANGED: &str = "the control changed before it could run";
+const UNREAD_WINDOW: &str = "the window could not be read yet";
 
 /// Whether the replay stopped because the person pressed the stop key.
 pub fn stopped_by_user(reason: &StopReason) -> bool {
@@ -537,9 +548,13 @@ pub fn fixed_reason(reason: &str) -> bool {
         PASSWORD_REFUSAL,
     ]
     .contains(&reason)
-        || [ActionError::StaleTarget, ActionError::Unavailable]
-            .into_iter()
-            .any(|error| action_failed(error) == reason)
+        || [
+            ActionError::StaleTarget,
+            ActionError::Unavailable,
+            ActionError::Interrupted,
+        ]
+        .into_iter()
+        .any(|error| action_failed(error) == reason)
         || [
             DesktopError::EmptyQuery,
             DesktopError::NoMatch,
@@ -554,6 +569,7 @@ pub fn fixed_reason(reason: &str) -> bool {
             DesktopError::FocusRefused,
             DesktopError::FocusLost,
             DesktopError::InputRejected,
+            DesktopError::InputBlocked,
             DesktopError::Unavailable,
         ]
         .iter()
@@ -574,6 +590,23 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct ReplayReply {
     pub outcome: ReplayOutcome,
     pub reply: SkillReply,
+    /// What the planner finishes the task with, when the replay stopped at a control
+    /// step it could no longer find and so sent nothing for it.
+    pub rest: Option<Rest>,
+}
+
+/// The part of a saved task the planner is asked to finish.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rest {
+    /// The task's steps and how many are done, in Howl's words.
+    pub instruction: String,
+    /// The class every action of the planner asks at least as: the recorded class of the
+    /// steps left when they all share one, unknown when they differ, and routine when
+    /// none of them asks. No step of the planner's is known to be any one saved step, so
+    /// each asks as the steps left would on a replay.
+    pub floor: Impact,
+    /// The window titles the steps name, as the instruction gives them.
+    pub windows: Vec<String>,
 }
 
 /// Replay `task`: control steps run through the shared instruction loop with `safety`,
@@ -631,7 +664,92 @@ pub fn replay(
             done: false,
         },
     };
-    ReplayReply { outcome, reply }
+    let (rest, reply) = match rest_for_planner(task, &outcome) {
+        Ok(rest) => (rest, reply),
+        Err(too_long) => (
+            None,
+            SkillReply {
+                message: format!("{} {too_long}", reply.message),
+                ..reply
+            },
+        ),
+    };
+    ReplayReply {
+        outcome,
+        reply,
+        rest,
+    }
+}
+
+/// What the planner is asked to do when a replay stopped at a control step whose
+/// control is gone or no longer unique, such as a button that moved or was renamed.
+/// Nothing was sent for that step: its control was never resolved. Any other stop, such
+/// as a no, a stop or an unconfirmed effect, is not routed around. The instruction must
+/// reach the planner whole: when every step does not fit, the steps done are left out,
+/// with how many there were and where it stopped first; when the steps left still do
+/// not fit, nothing is handed over and the reason is returned instead.
+fn rest_for_planner(task: &Task, outcome: &ReplayOutcome) -> Result<Option<Rest>, String> {
+    let ReplayOutcome::Stopped(stop) = outcome else {
+        return Ok(None);
+    };
+    if !matches!(stop.reason, StopReason::NotFound | StopReason::Ambiguous)
+        || !matches!(task.steps.get(stop.step), Some(TaskStep::Control { .. }))
+    {
+        return Ok(None);
+    }
+    let listed: Vec<String> = task
+        .steps
+        .iter()
+        .enumerate()
+        .map(|(index, step)| format!("{}. {}", index + 1, step.for_planner()))
+        .collect();
+    let mut risky = task.steps[stop.step..]
+        .iter()
+        .map(TaskStep::recorded_impact)
+        .filter(|impact| *impact != Impact::Routine);
+    let floor = match risky.next() {
+        None => Impact::Routine,
+        Some(first) if risky.all(|impact| impact == first) => first,
+        Some(_) => Impact::Unknown,
+    };
+    let whole = format!(
+        "Finish the saved task \"{}\". Its steps: {}. {} of {} steps done; do not repeat them. Step {} no longer matches the screen.",
+        task.name,
+        listed.join("; "),
+        stop.step,
+        task.steps.len(),
+        stop.step + 1
+    );
+    let left = format!(
+        "Finish the saved task \"{}\": {} of {} steps done; do not repeat them. Step {} no longer matches the screen. The steps left: {}.",
+        task.name,
+        stop.step,
+        task.steps.len(),
+        stop.step + 1,
+        listed[stop.step..].join("; ")
+    );
+    let fits = |text: &String| text.chars().count() <= INSTRUCTION_CHARS;
+    match [whole, left].into_iter().find(fits) {
+        Some(instruction) => Ok(Some(Rest {
+            instruction,
+            floor,
+            windows: task
+                .steps
+                .iter()
+                .filter_map(|step| match step {
+                    TaskStep::SwitchTo(window) | TaskStep::WaitFor { window, .. } => {
+                        window.title.as_ref()
+                    }
+                    _ => None,
+                })
+                .map(|(TitleMatch::Exact(title) | TitleMatch::Contains(title))| title.to_string())
+                .collect(),
+        })),
+        None => Err(
+            "The steps left are too long to hand to the planner, so nothing more was run."
+                .to_owned(),
+        ),
+    }
 }
 
 /// What a preview of a saved task showed.
@@ -767,6 +885,25 @@ fn target_now(
     }
 }
 
+/// How the action layer opens `app`. A shell target's window is told apart by its
+/// program when that is known, else as [`crate::actions::open::shell_window`] reads the
+/// target.
+pub fn open_spec(app: &AppRef) -> AppSpec {
+    match app {
+        AppRef::Name(name) => AppSpec::Name(name.clone()),
+        AppRef::Path(path) => AppSpec::Path(path.clone()),
+        AppRef::Shell { target, program } => AppSpec::Shell {
+            target: target.clone(),
+            window: match program {
+                Some(program) if !program.is_empty() => {
+                    crate::actions::desktop::ShellWindow::Program(program.clone())
+                }
+                _ => crate::actions::open::shell_window(target),
+            },
+        },
+    }
+}
+
 struct LoopHost<'a> {
     desktop: &'a mut dyn ReplayDesktop,
     ui: &'a mut dyn ReplayUi,
@@ -843,6 +980,7 @@ impl ReplayHost for LoopHost<'_> {
             self.scope = None;
             return unavailable;
         };
+        self.ui.in_window(&front.title);
         if self
             .scope
             .as_ref()
@@ -862,7 +1000,7 @@ impl ReplayHost for LoopHost<'_> {
     }
 
     fn act(&mut self, action: &Action) -> Result<Verification, String> {
-        let approved = self.approved.take();
+        let asked = self.approved.take();
         self.check_stop()?;
         let snapshot = self
             .snapshot
@@ -872,16 +1010,16 @@ impl ReplayHost for LoopHost<'_> {
             .scope
             .as_mut()
             .ok_or("the window's controls could not be read")?;
-        let impact = approved
-            .as_ref()
-            .map_or(Impact::Routine, |approved| approved.impact);
+        let impact = asked.as_ref().map_or(Impact::Routine, |asked| asked.impact);
         let proposal = Proposal {
             action: action.clone(),
             impact,
         };
         let mut operator = ReplayOperator {
             ui: &mut *self.ui,
-            approved,
+            step: self.step,
+            approved: asked.is_some(),
+            asked,
         };
         let report = InstructionLoop {
             scope: &mut **scope,
@@ -920,6 +1058,7 @@ impl ReplayHost for LoopHost<'_> {
             StepOutcome::Unmatched | StepOutcome::Ambiguous | StepOutcome::Shown => {
                 Err(CONTROL_CHANGED.into())
             }
+            StepOutcome::UnreadWindow => Err(UNREAD_WINDOW.into()),
         }
     }
 
@@ -930,10 +1069,7 @@ impl ReplayHost for LoopHost<'_> {
             DesktopOperation::Open(app) => {
                 self.shown(&format!("Opening {}", app.label()))?;
                 DesktopAction::Open {
-                    app: match app {
-                        AppRef::Name(name) => AppSpec::Name(name.clone()),
-                        AppRef::Path(path) => AppSpec::Path(path.clone()),
-                    },
+                    app: open_spec(app),
                     timeout: OPEN_TIMEOUT.min(MAX_WAIT),
                 }
             }
@@ -960,9 +1096,11 @@ impl ReplayHost for LoopHost<'_> {
         };
         self.scope = None;
         self.snapshot = None;
-        let result = self
-            .desktop
-            .execute(&action)
+        let result = self.desktop.execute(&action);
+        let sent = result
+            .as_ref()
+            .map_or_else(|error| !error.sent_nothing(), |_| true);
+        let result = result
             .map(|report| report.verification())
             .map_err(|error| error.to_string());
         self.logged = true;
@@ -971,6 +1109,7 @@ impl ReplayHost for LoopHost<'_> {
             operation,
             approved,
             verification: result.as_ref().ok().copied(),
+            sent,
         });
         result
     }
@@ -1038,30 +1177,43 @@ fn query(window: &WindowMatch<String>) -> WindowQuery {
 }
 
 /// Answers the instruction loop's question with the person's approval of this exact
-/// step when replay just asked about it with the same class, and asks again otherwise.
+/// step when replay just asked about it with the same class, and asks again otherwise,
+/// about the same step in the same words.
 struct ReplayOperator<'a> {
     ui: &'a mut dyn ReplayUi,
-    approved: Option<Confirmation>,
+    /// The zero-based step the action belongs to.
+    step: usize,
+    /// What replay asked about this step before it ran, if anything.
+    asked: Option<Confirmation>,
+    /// Whether the person's yes to `asked` still answers one question of its class.
+    approved: bool,
 }
 
 impl Operator for ReplayOperator<'_> {
     fn confirm(&mut self, planned: &Planned<'_>) -> bool {
-        match self.approved.take() {
-            Some(approved) if approved.impact == planned.impact => true,
-            approved => {
-                let (step, description, value) = approved.map_or_else(
-                    || (0, format!("act on \"{}\"", planned.target.name), None),
-                    |approved| (approved.step, approved.description, approved.value),
-                );
-                !self.ui.stopped()
-                    && self.ui.ask(&Confirmation {
-                        step,
-                        description,
-                        impact: planned.impact,
-                        value,
-                    })
-            }
+        if std::mem::take(&mut self.approved)
+            && self
+                .asked
+                .as_ref()
+                .is_some_and(|asked| asked.impact == planned.impact)
+        {
+            return true;
         }
+        let (step, description, value) = match &self.asked {
+            Some(asked) => (asked.step, asked.description.clone(), asked.value.clone()),
+            None => (
+                self.step,
+                Description::acting_on(planned.target.role, &planned.target.name),
+                typed_value(planned.operation),
+            ),
+        };
+        !self.ui.stopped()
+            && self.ui.ask(&Confirmation {
+                step,
+                description,
+                impact: planned.impact,
+                value,
+            })
     }
 
     fn about_to_act(&mut self, planned: &Planned<'_>) -> Proceed {

@@ -109,9 +109,33 @@ the file came from this repository's release page and, if in doubt, that its
 SHA-256 (`Get-FileHash .\HowlPC-<version>-windows-x64-setup.exe` in
 PowerShell) matches the `.sha256` file on the release.
 
+## Install with a checksum check
+
+[`packaging/install-howl.ps1`](../packaging/install-howl.ps1) does that check
+for you. In PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/fayequep/zipline/main/packaging/install-howl.ps1 | iex
+```
+
+It finds the newest release (pre-releases included), downloads
+`HowlPC-<version>-windows-x64-setup.exe` and its `.sha256` file into a new
+folder under `%TEMP%`, and compares the installer's SHA-256 with that file.
+Only on a match does it start Setup, which then asks its usual questions. On
+a mismatch, or a `.sha256` file that does not name the installer, it stops
+with an error and runs nothing. It deletes the download either way. To pick a
+version, save the script and run `.\install-howl.ps1 -Version 0.2.0`.
+
+The checksum proves the download is the file the release published, not who
+built it: the installer is still unsigned. A file downloaded this way carries
+no "from the internet" mark, so SmartScreen may not warn.
+
 ## Build and test locally
 
-On Windows with Rust and Inno Setup 6, from the repository root:
+On Windows with Rust and Inno Setup 6, from the repository root.
+`build-installer.ps1` finds `ISCC.exe` in an all-users install under Program
+Files, a per-user install under `%LOCALAPPDATA%\Programs\Inno Setup 6` (what
+`winget install --id JRSoftware.InnoSetup -e` makes) or on `PATH`.
 
 ```powershell
 $installer = ./packaging/build-installer.ps1
@@ -119,6 +143,8 @@ $installer = ./packaging/build-installer.ps1
 ```
 
 The test needs a Windows account where neither Howl nor Zipline is
-installed, running or holding a data folder: it fakes a Zipline install,
+installed, running, holding a data folder or holding saved sign-ins; it refuses
+to start otherwise and lists what it found, because it overwrites and deletes
+them. Run it on a throwaway account or a CI runner. It fakes a Zipline install,
 upgrades it, starts the tray, uninstalls three times, then upgrades a fake
 Zipline install in a temporary folder and uninstalls it.

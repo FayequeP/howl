@@ -1,6 +1,6 @@
 use howlpc::planner::{
-    ActState, Action, Approval, Boundaries, Clock, Evidence, Impact, Inbox, Limits, Observer,
-    Outcome, Snapshot, StepState, Stuck, Task,
+    ActState, Action, Approval, Boundaries, Clock, Evidence, Impact, Inbox, Limits, ModelError,
+    Observer, Outcome, Snapshot, StepState, Stuck, Task,
     fakes::{FakeClock, FakeScreen, ScriptedApprover, ScriptedInbox, ScriptedModel, Trace, trace},
     grammar::GRAMMAR,
     reply::parse_line,
@@ -123,6 +123,116 @@ fn a_multi_step_form_fill_runs_to_done() {
 }
 
 #[test]
+fn a_double_click_focus_and_wait_each_play_and_are_proven() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"The item is open"}"#,
+                r#"{"act":1,"step":1,"do":"double","control":21}"#,
+            ])
+            .lines(&[
+                r#"{"step":2,"goal":"The first name field has the focus"}"#,
+                r#"{"act":2,"step":2,"do":"focus","control":14}"#,
+            ])
+            .lines(&[
+                r#"{"step":3,"goal":"A moment has passed"}"#,
+                r#"{"act":3,"step":3,"do":"wait","ms":250}"#,
+            ])
+            .lines(&[r#"{"done":"Opened it, focused the field and waited."}"#])
+    });
+    let mut task = task("Open it, focus the first name field, then wait a moment");
+
+    assert_eq!(
+        rig.run(&mut task),
+        Outcome::Done("Opened it, focused the field and waited.".into())
+    );
+    assert_eq!(
+        rig.executed(),
+        [
+            "exec act 1: double 21",
+            "exec act 2: focus 14",
+            "exec act 3: wait 250",
+        ]
+    );
+    assert_eq!(
+        rig.screen.snapshot().focus,
+        Some(14),
+        "the focus stays where the model put it"
+    );
+    let states: Vec<ActState> = task
+        .queue()
+        .acts()
+        .iter()
+        .map(|act| act.state.clone())
+        .collect();
+    assert_eq!(
+        states,
+        [
+            ActState::Verified("Refresh was opened".into()),
+            ActState::Verified("First name is focused".into()),
+            ActState::Verified("waited 250 ms".into()),
+        ]
+    );
+}
+
+#[test]
+fn wait_then_done_in_one_reply_gets_a_fresh_look() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"The page has loaded"}"#,
+                r#"{"act":1,"step":1,"do":"wait","ms":5}"#,
+                r#"{"done":"The page has loaded."}"#,
+            ])
+            .lines(&[r#"{"done":"The page has loaded."}"#])
+    });
+    let mut task = task("wait for the page");
+
+    assert_eq!(
+        rig.run(&mut task),
+        Outcome::Done("The page has loaded.".into())
+    );
+    assert_eq!(
+        rig.model.prompts.len(),
+        2,
+        "the model must see the screen again after the wait"
+    );
+}
+
+#[test]
+fn focus_by_name_finds_a_text_field() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"The first name field has the focus"}"#,
+                r#"{"act":1,"step":1,"do":"focus","name":"First name"}"#,
+            ])
+            .lines(&[r#"{"done":"Focused it."}"#])
+    });
+    let mut task = task("focus the first name field");
+
+    assert_eq!(rig.run(&mut task), Outcome::Done("Focused it.".into()));
+    assert_eq!(rig.executed(), ["exec act 1: focus 14"]);
+}
+
+#[test]
+fn a_wait_is_proven_even_though_nothing_on_the_screen_changed() {
+    let mut rig = Rig::new(|model| {
+        model.lines(&[
+            r#"{"step":1,"goal":"The page has settled"}"#,
+            r#"{"act":1,"step":1,"do":"wait","ms":100}"#,
+        ])
+    });
+    let mut task = task("wait for the page");
+
+    rig.run(&mut task);
+    assert_eq!(
+        task.queue().acts()[0].state,
+        ActState::Verified("waited 100 ms".into())
+    );
+}
+
+#[test]
 fn the_first_action_starts_before_the_reply_has_ended() {
     let mut rig = Rig::new(|model| model.lines(&FILL));
     rig.run(&mut task(
@@ -236,7 +346,7 @@ fn a_sensitive_step_asks_although_the_model_did_not() {
         r#"{"act":2,"step":2,"do":"click","control":20}"#,
         r#"{"done":"Sent."}"#,
     ];
-    let mut rig = Rig::new(|model| model.lines(&reply));
+    let mut rig = Rig::new(|model| model.lines(&reply).lines(&[r#"{"done":"Sent."}"#]));
     assert_eq!(
         rig.run(&mut task("Send it from priya@example.com")),
         Outcome::Done("Sent.".into())
@@ -289,7 +399,7 @@ fn the_planner_asks_before_clicking_no_in_a_save_prompt_and_a_no_answer_leaves_i
     let rig = |question: &str, control: u32, answers: &[Approval]| {
         let lines = click(control);
         let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
-        let mut rig = Rig::new(|model| model.lines(&lines));
+        let mut rig = Rig::new(|model| model.lines(&lines).lines(&[r#"{"done":"Answered."}"#]));
         rig.screen = prompt(&rig.trace, question);
         rig.approver = ScriptedApprover::new(&rig.trace, answers);
         rig
@@ -513,7 +623,7 @@ fn a_malformed_reply_gets_one_specific_error_and_the_next_reply_recovers() {
     assert!(rig.position("model 1: cancelled") < rig.position("model 2: chunk 1"));
     let second = rig.prompt(2);
     assert!(second.contains(
-        r#"Last reply: Line 2 was rejected: "do" must be one of click, type, toggle, select, press, scroll, open, drag. Lines before it were kept; nothing after it was read. Reply again from that line."#
+        r#"Last reply: Line 2 was rejected: "do" must be one of click, double, focus, type, toggle, select, press, scroll, open, switch, drag, wait. Lines before it were kept; nothing after it was read. Reply again from that line."#
     ));
     assert!(second.contains("step 1 queued, no actions yet: First name is Priya"));
 }
@@ -795,13 +905,15 @@ fn a_new_instruction_lets_an_action_that_changed_nothing_run_again() {
 #[test]
 fn the_repeat_guard_does_not_count_attempts_that_changed_something() {
     let mut rig = Rig::new(|model| {
-        model.lines(&[
-            r#"{"step":1,"goal":"The focus is on the third control"}"#,
-            r#"{"act":1,"step":1,"do":"press","keys":"tab"}"#,
-            r#"{"act":2,"step":1,"do":"press","keys":"tab"}"#,
-            r#"{"act":3,"step":1,"do":"press","keys":"tab"}"#,
-            r#"{"done":"Moved the focus."}"#,
-        ])
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"The focus is on the third control"}"#,
+                r#"{"act":1,"step":1,"do":"press","keys":"tab"}"#,
+                r#"{"act":2,"step":1,"do":"press","keys":"tab"}"#,
+                r#"{"act":3,"step":1,"do":"press","keys":"tab"}"#,
+                r#"{"done":"Moved the focus."}"#,
+            ])
+            .lines(&[r#"{"done":"Moved the focus."}"#])
     });
     // The snapshot looks the same after each Tab, but each one is confirmed.
     rig.screen = rig.screen.clone().hide_focus();
@@ -828,6 +940,7 @@ fn a_retry_holds_later_steps_until_the_replacement_step_is_written() {
                 r#"{"act":4,"step":1,"do":"press","control":14,"keys":"tab"}"#,
                 r#"{"done":"Filled in the name and refreshed."}"#,
             ])
+            .lines(&[r#"{"done":"Filled in the name and refreshed."}"#])
     });
     rig.screen = rig.screen.clone().ignore(15);
     let mut task = task("Fill in the last name, then refresh");
@@ -915,7 +1028,7 @@ fn a_model_that_stops_answering_leaves_the_task_stuck() {
     let mut rig = Rig::new(|model| model);
     assert_eq!(
         rig.run(&mut task("Do it")),
-        Outcome::Stuck(Stuck::Model("no scripted reply left".into()))
+        Outcome::Stuck(Stuck::Model(ModelError::new("no scripted reply left")))
     );
 }
 
@@ -940,7 +1053,7 @@ fn the_specification_matches_the_code() {
     };
     assert_eq!(block("gbnf"), [GRAMMAR.to_owned()]);
     let examples = block("jsonl");
-    assert_eq!(examples.len(), 5);
+    assert_eq!(examples.len(), 6);
     for example in examples {
         for line in example.lines() {
             assert!(parse_line(line).is_ok(), "{line}");
@@ -1257,4 +1370,998 @@ fn a_stop_during_the_screen_read_sends_no_request() {
     assert_eq!(outcome, Outcome::Stopped);
     assert!(rig.model.prompts.is_empty(), "the model got no request");
     assert!(rig.executed().is_empty());
+}
+
+#[test]
+fn a_seeing_model_points_only_into_the_screenshot_it_was_shown_and_needs_a_change_to_count() {
+    let mut rig = Rig::new(|model| {
+        model
+            .seeing()
+            .lines(&[
+                r#"{"step":1,"goal":"The square is drawn"}"#,
+                r#"{"act":1,"step":1,"do":"click","at":[640,10],"what":"canvas"}"#,
+            ])
+            .lines(&[
+                r#"{"step":1,"goal":"The square is drawn"}"#,
+                r#"{"act":1,"step":1,"do":"click","at":[600,10],"what":"canvas"}"#,
+            ])
+            .lines(&[r#"{"done":"Drew it."}"#])
+    });
+    rig.screen = rig.screen.clone().canvas(640, 360);
+    let outcome = rig.run(&mut Task::new("draw a square", Limits::default()));
+    assert_eq!(outcome, Outcome::Done("Drew it.".into()));
+    assert!(
+        rig.prompt(2)
+            .contains("point 640,10 is outside the 640x360 screenshot"),
+        "{}",
+        rig.prompt(2)
+    );
+    assert_eq!(rig.executed(), ["exec act 1: click at 600,10 Click"]);
+
+    let mut still = Rig::new(|model| {
+        model
+            .seeing()
+            .lines(&[
+                r#"{"step":1,"goal":"The square is drawn"}"#,
+                r#"{"act":1,"step":1,"do":"click","at":[10,10],"what":"canvas"}"#,
+                r#"{"done":"Drew it."}"#,
+            ])
+            .lines(&[r#"{"ask":"It did not change. What now?"}"#])
+    });
+    still.screen = still.screen.clone().canvas(640, 360).still();
+    let mut task = Task::new("draw a square", Limits::default());
+    let outcome = still.run(&mut task);
+    assert_eq!(
+        outcome,
+        Outcome::Asked("It did not change. What now?".into())
+    );
+    assert_eq!(task.queue().acts()[0].state, ActState::Unverified);
+}
+
+const NOTEPAD: &str = "Untitled - Notepad";
+
+/// Notepad whose File menu opens on a click and whose Save As item opens its dialog.
+fn notepad(trace: &Trace) -> FakeScreen {
+    FakeScreen::new(
+        trace,
+        NOTEPAD,
+        &[(1, "document", "Text editor"), (2, "other", "File")],
+    )
+    .reveals(2, &[(20, "other", "Save As..."), (21, "other", "Print...")])
+    .reveals(
+        20,
+        &[
+            (40, "edit", "File name:"),
+            (41, "button", "Save"),
+            (42, "button", "Cancel"),
+        ],
+    )
+}
+
+fn in_notepad(model: impl FnOnce(ScriptedModel) -> ScriptedModel) -> Rig {
+    let mut rig = Rig::new(model);
+    rig.screen = notepad(&rig.trace);
+    rig
+}
+
+const SAVE_AS: [&str; 7] = [
+    r#"{"step":1,"goal":"The File menu is open"}"#,
+    r#"{"act":1,"step":1,"do":"click","control":2}"#,
+    r#"{"step":2,"goal":"The Save As dialog is open"}"#,
+    r#"{"act":2,"step":2,"do":"click","name":"Save As"}"#,
+    r#"{"step":3,"goal":"The file name is report"}"#,
+    r#"{"act":3,"step":3,"do":"type","name":"File name","text":"report"}"#,
+    r#"{"done":"The Save As dialog names the file report."}"#,
+];
+
+#[test]
+fn one_reply_reaches_controls_on_screens_its_earlier_actions_open() {
+    let mut rig = in_notepad(|model| model.lines(&SAVE_AS).lines(&[SAVE_AS[6]]));
+    assert_eq!(
+        rig.run(&mut task("open File, Save As, name it report")),
+        Outcome::Done("The Save As dialog names the file report.".into())
+    );
+    assert_eq!(
+        rig.model.prompts.len(),
+        2,
+        "one look at the dialog it reached"
+    );
+    assert_eq!(
+        rig.executed(),
+        [
+            "exec act 1: click 2",
+            "exec act 2: click 20",
+            "exec act 3: type 40 \"report\""
+        ]
+    );
+    assert_eq!(rig.screen.value(40), "report");
+}
+
+#[test]
+fn a_name_that_is_not_on_screen_when_its_act_plays_holds_the_step_and_sends_nothing() {
+    let mut reply = SAVE_AS;
+    reply[3] = r#"{"act":2,"step":2,"do":"click","name":"Export"}"#;
+    let mut rig = in_notepad(|model| model.lines(&reply).lines(&[r#"{"ask":"Export how?"}"#]));
+    let mut task = task("open File, Export, name it report");
+    assert_eq!(rig.run(&mut task), Outcome::Asked("Export how?".into()));
+    assert_eq!(rig.executed(), ["exec act 1: click 2"]);
+    assert!(matches!(
+        task.queue().step(2).unwrap().state,
+        StepState::Failed(_)
+    ));
+    assert_eq!(task.queue().act(3).unwrap().state, ActState::Dropped);
+    assert!(
+        rig.prompt(2)
+            .contains(r#"step 2 failed (act 2: no control named "Export" is on screen): The Save As dialog is open
+step 3 cancelled: The file name is report"#),
+        "{}",
+        rig.prompt(2)
+    );
+}
+
+#[test]
+fn a_name_two_controls_share_holds_the_step_and_sends_nothing() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"The File menu is open"}"#,
+                r#"{"act":1,"step":1,"do":"click","control":2}"#,
+                r#"{"step":2,"goal":"Saved"}"#,
+                r#"{"act":2,"step":2,"do":"click","name":"Save"}"#,
+            ])
+            .lines(&[r#"{"ask":"Which Save?"}"#])
+    });
+    rig.screen = FakeScreen::new(&rig.trace, NOTEPAD, &[(2, "other", "File")])
+        .reveals(2, &[(20, "other", "Save"), (21, "other", "Save")]);
+    let mut task = task("open File and save");
+    assert_eq!(rig.run(&mut task), Outcome::Asked("Which Save?".into()));
+    assert_eq!(rig.executed(), ["exec act 1: click 2"]);
+    assert!(
+        rig.prompt(2).contains(
+            r#"step 2 failed (act 2: 2 controls are named "Save"; use the id of the one you mean)"#
+        ),
+        "{}",
+        rig.prompt(2)
+    );
+}
+
+#[test]
+fn a_risky_control_named_for_a_later_screen_still_asks_when_its_act_plays() {
+    let mut rig = Rig::new(|model| {
+        model.lines(&[
+            r#"{"step":1,"goal":"The View menu is open"}"#,
+            r#"{"act":1,"step":1,"do":"click","control":2}"#,
+            r#"{"step":2,"goal":"Sent"}"#,
+            r#"{"act":2,"step":2,"do":"click","name":"Send"}"#,
+        ])
+    });
+    rig.screen = FakeScreen::new(&rig.trace, NOTEPAD, &[(2, "other", "View")])
+        .reveals(2, &[(30, "button", "Send")]);
+    rig.approver = ScriptedApprover::new(&rig.trace, &[Approval::Declined]);
+    let mut task = task("send it");
+    let Outcome::Declined(request) = rig.run(&mut task) else {
+        panic!("expected a decline");
+    };
+    assert_eq!((request.act, request.impact), (2, Impact::Send));
+    assert_eq!(
+        request.description,
+        format!(r#"Click "Send" (button) in "{NOTEPAD}""#)
+    );
+    assert_eq!(rig.executed(), ["exec act 1: click 2"]);
+}
+
+#[test]
+fn an_unconfirmed_act_holds_the_named_acts_behind_it() {
+    let mut rig = in_notepad(|model| model.lines(&SAVE_AS).lines(&[r#"{"ask":"Stuck"}"#]));
+    rig.screen = notepad(&rig.trace).ignore(2);
+    let mut task = task("open File, Save As, name it report");
+    assert_eq!(rig.run(&mut task), Outcome::Asked("Stuck".into()));
+    assert_eq!(rig.executed(), ["exec act 1: click 2"]);
+    assert_eq!(task.queue().step(1).unwrap().state, StepState::Unverified);
+    assert_eq!(task.queue().act(2).unwrap().state, ActState::Dropped);
+    assert_eq!(task.queue().step(3).unwrap().state, StepState::Cancelled);
+}
+
+#[test]
+fn steps_planned_after_an_action_that_did_not_work_are_cancelled() {
+    let reply = [
+        r#"{"step":1,"goal":"The File menu is open"}"#,
+        r#"{"act":1,"step":1,"do":"click","control":2}"#,
+        r#"{"step":2,"goal":"Text is typed"}"#,
+        r#"{"act":2,"step":2,"do":"type","control":1,"text":"Hi"}"#,
+        r#"{"step":3,"goal":"The Save As dialog is open"}"#,
+        r#"{"act":3,"step":3,"do":"click","name":"Save As"}"#,
+    ];
+    let mut rig = in_notepad(|model| model.lines(&reply).lines(&[r#"{"ask":"Stuck"}"#]));
+    rig.screen = notepad(&rig.trace).ignore(2);
+    let mut task = task("open File, then type Hi and Save As");
+    assert_eq!(rig.run(&mut task), Outcome::Asked("Stuck".into()));
+    assert_eq!(rig.executed(), ["exec act 1: click 2"]);
+    assert_eq!(task.queue().act(2).unwrap().state, ActState::Dropped);
+    assert_eq!(task.queue().step(3).unwrap().state, StepState::Cancelled);
+    assert!(
+        rig.prompt(2)
+            .contains("step 2 cancelled: Text is typed\nstep 3 cancelled")
+    );
+}
+
+#[test]
+fn a_reply_holds_at_most_eight_actions() {
+    let mut lines = Vec::new();
+    for n in 1..=9 {
+        lines.push(format!(r#"{{"step":{n},"goal":"Field is {n}"}}"#));
+        lines.push(format!(
+            r#"{{"act":{n},"step":{n},"do":"type","control":17,"text":"{n}"}}"#
+        ));
+    }
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let mut rig = Rig::new(|model| model.lines(&lines).lines(&[r#"{"ask":"More?"}"#]));
+    assert_eq!(rig.run(&mut task("Count")), Outcome::Asked("More?".into()));
+    assert_eq!(rig.executed().len(), 8);
+    assert!(
+        rig.prompt(2).contains(
+            "Line 18 was rejected: a reply holds at most 8 actions; the next reply goes on"
+        ),
+        "{}",
+        rig.prompt(2)
+    );
+}
+
+#[test]
+fn typing_a_key_chord_sends_nothing_and_tells_the_model_to_press_it() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"All text is selected"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":17,"text":"ctrl+a"}"#,
+            ])
+            .lines(&[r#"{"ask":"Select it how?"}"#])
+    });
+    assert_eq!(
+        rig.run(&mut task("select all the text")),
+        Outcome::Asked("Select it how?".into())
+    );
+    assert!(rig.executed().is_empty());
+    assert!(rig.prompt(2).contains(
+        r#"Last reply: Line 2 was rejected: "ctrl+a" is a key, not text to type; use press for keys."#
+    ));
+}
+
+fn typed(text: &str, instruction: &str) -> Rig {
+    let act = format!(r#"{{"act":1,"step":1,"do":"type","control":17,"text":"{text}"}}"#);
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[r#"{"step":1,"goal":"The address is set"}"#, &act])
+            .lines(&[r#"{"ask":"How?"}"#])
+    });
+    rig.run(&mut task(instruction));
+    rig
+}
+
+#[test]
+fn a_key_name_the_user_asked_for_is_typed_as_text() {
+    for (text, instruction) in [
+        ("Home", "Type Home into the Address field"),
+        ("End", "put End in the address"),
+        ("Delete", "set the address to delete"),
+        ("F5", "address: F5"),
+        ("Ctrl + A", "type Ctrl + A into the address"),
+        ("Ctrl+A", "Type Ctrl+A into the address"),
+    ] {
+        let rig = typed(text, instruction);
+        assert_eq!(rig.screen.value(17), text, "{instruction:?}");
+    }
+    assert_eq!(
+        typed("Shift", "fill in the address").screen.value(17),
+        "Shift"
+    );
+}
+
+#[test]
+fn a_key_or_chord_in_any_spelling_is_refused_unless_the_user_wrote_it() {
+    for text in [
+        "ctrl+a",
+        "Ctrl + A",
+        "Ctrl - A",
+        "Ctrl-A",
+        "control+a",
+        "^a",
+        "{ENTER}",
+        "Escape",
+        "Return",
+        "Del",
+        "Home",
+        "Page Up",
+        "Ctrl Shift S",
+        "alt+tab",
+        "Win+R",
+        "win+r",
+        "Win+E",
+    ] {
+        let rig = typed(text, "select all the text in the address");
+        assert!(rig.executed().is_empty(), "{text:?} was typed");
+        assert!(
+            rig.prompt(2).contains(&format!(
+                "Line 2 was rejected: {text:?} is a key, not text to type; use press for keys."
+            )),
+            "{text:?}: {}",
+            rig.prompt(2)
+        );
+    }
+    for text in [
+        "a",
+        "5",
+        "-",
+        "--",
+        "+1",
+        "+44",
+        "Win",
+        "Windows",
+        "Windows settings",
+        "Delete the old draft",
+        "Tab B",
+        "e-mail",
+        "ctrl+a is select all",
+    ] {
+        assert_eq!(typed(text, "fill in the address").screen.value(17), text);
+    }
+}
+
+#[test]
+fn cancelling_an_unconfirmed_opener_in_the_same_reply_drops_its_guesses() {
+    let mut rig = Rig::new(|model| {
+        model.lines(&[
+            r#"{"step":1,"goal":"The dialog is open"}"#,
+            r#"{"act":1,"step":1,"do":"click","control":2}"#,
+            r#"{"step":2,"goal":"Name is Ada"}"#,
+            r#"{"act":2,"step":2,"do":"type","name":"Name","text":"Ada"}"#,
+            r#"{"cancel":1}"#,
+            r#"{"done":"Named it Ada"}"#,
+        ])
+    });
+    rig.screen = FakeScreen::new(
+        &rig.trace,
+        NOTEPAD,
+        &[(2, "other", "File"), (5, "edit", "Name")],
+    )
+    .ignore(2);
+    let mut task = task("open the dialog and name it Ada");
+    let outcome = rig.run(&mut task);
+    assert_eq!(rig.executed(), ["exec act 1: click 2"]);
+    assert_eq!(rig.screen.value(5), "");
+    assert_eq!(task.queue().step(2).unwrap().state, StepState::Cancelled);
+    assert!(!matches!(outcome, Outcome::Done(_)), "{outcome:?}");
+}
+
+#[test]
+fn a_guess_added_to_an_earlier_step_is_dropped_and_the_earlier_work_kept() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"Filter is set"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":1,"text":"sample"}"#,
+                r#"{"step":2,"goal":"Label is set"}"#,
+                r#"{"act":2,"step":2,"do":"type","control":3,"text":"sample"}"#,
+            ])
+            .lines(&[
+                r#"{"step":1,"goal":"Open the Advanced panel instead"}"#,
+                r#"{"act":3,"step":1,"do":"click","control":2}"#,
+                r#"{"act":4,"step":2,"do":"click","name":"Apply"}"#,
+            ])
+            .lines(&[r#"{"cancel":1}"#, r#"{"done":"Label is set."}"#])
+    });
+    rig.screen = FakeScreen::new(
+        &rig.trace,
+        "Settings",
+        &[
+            (1, "edit", "Filter"),
+            (2, "button", "Advanced"),
+            (3, "edit", "Label"),
+            (4, "button", "Apply"),
+        ],
+    )
+    .ignore(1)
+    .ignore(2);
+    let mut task = task("Set the filter and label to sample");
+    assert_eq!(rig.run(&mut task), Outcome::Done("Label is set.".into()));
+    assert_eq!(rig.screen.value(3), "sample");
+    assert!(
+        rig.screen.invoked().is_empty(),
+        "{:?}",
+        rig.screen.invoked()
+    );
+    assert_eq!(task.queue().act(4).unwrap().state, ActState::Dropped);
+}
+
+#[test]
+fn done_after_no_action_was_confirmed_is_refused() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"Cleared"}"#,
+                r#"{"act":1,"step":1,"do":"click","control":2}"#,
+                r#"{"step":2,"goal":"Name is Ada"}"#,
+                r#"{"act":2,"step":2,"do":"type","name":"Name","text":"Ada"}"#,
+                r#"{"done":"Cleared and typed Ada"}"#,
+            ])
+            .lines(&[r#"{"cancel":1}"#, r#"{"done":"Cleared and typed Ada"}"#])
+            .lines(&[r#"{"ask":"Clear did nothing. Try again?"}"#])
+    });
+    rig.screen = FakeScreen::new(&rig.trace, NOTEPAD, &[(2, "button", "Clear")])
+        .ignore(2)
+        .reveals(2, &[(40, "edit", "Name")]);
+    let mut task = task("clear it and type Ada");
+    assert_eq!(
+        rig.run(&mut task),
+        Outcome::Asked("Clear did nothing. Try again?".into())
+    );
+    assert_eq!(rig.executed(), ["exec act 1: click 2"]);
+    let second = rig.prompt(2);
+    assert!(second.contains("step 2 cancelled: Name is Ada"), "{second}");
+    assert!(
+        second.contains(r#"Not done yet: step 1 "Cleared" was not confirmed. Finish or cancel"#),
+        "{second}"
+    );
+    assert!(
+        rig.prompt(3).contains(
+            "Not done yet: no action was confirmed, and the actions planned for a screen that did not come were dropped."
+        ),
+        "{}",
+        rig.prompt(3)
+    );
+}
+
+#[test]
+fn a_name_shared_by_controls_of_different_roles_holds_and_sends_nothing() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"The File menu is open"}"#,
+                r#"{"act":1,"step":1,"do":"click","control":2}"#,
+                r#"{"step":2,"goal":"Saved"}"#,
+                r#"{"act":2,"step":2,"do":"click","name":"Save"}"#,
+            ])
+            .lines(&[r#"{"ask":"Which Save?"}"#])
+    });
+    rig.screen = FakeScreen::new(
+        &rig.trace,
+        NOTEPAD,
+        &[(2, "other", "File"), (9, "button", "Save")],
+    )
+    .reveals(2, &[(20, "other", "Save")]);
+    assert_eq!(
+        rig.run(&mut task("open File and save")),
+        Outcome::Asked("Which Save?".into())
+    );
+    assert_eq!(rig.executed(), ["exec act 1: click 2"]);
+    assert!(
+        rig.prompt(2).contains(
+            r#"step 2 failed (act 2: 2 controls are named "Save"; use the id of the one you mean)"#
+        ),
+        "{}",
+        rig.prompt(2)
+    );
+}
+
+#[test]
+fn a_name_must_match_exactly_and_a_missing_one_holds() {
+    for name in ["New tab", "the New", "New item", "New link", "New button"] {
+        let reply = [
+            r#"{"step":1,"goal":"The File menu is open"}"#.to_owned(),
+            r#"{"act":1,"step":1,"do":"click","control":2}"#.to_owned(),
+            r#"{"step":2,"goal":"A new tab is open"}"#.to_owned(),
+            format!(r#"{{"act":2,"step":2,"do":"click","name":"{name}"}}"#),
+        ];
+        let reply: Vec<&str> = reply.iter().map(String::as_str).collect();
+        let mut rig = Rig::new(|model| model.lines(&reply).lines(&[r#"{"ask":"Which?"}"#]));
+        rig.screen = FakeScreen::new(&rig.trace, NOTEPAD, &[(2, "other", "File")])
+            .reveals(2, &[(20, "other", "New"), (21, "other", "Open")]);
+        assert_eq!(
+            rig.run(&mut task("open a new tab")),
+            Outcome::Asked("Which?".into())
+        );
+        assert_eq!(rig.executed(), ["exec act 1: click 2"], "{name:?}");
+        assert!(
+            rig.prompt(2).contains(&format!(
+                "step 2 failed (act 2: no control named {name:?} is on screen)"
+            )),
+            "{}",
+            rig.prompt(2)
+        );
+    }
+}
+
+#[test]
+fn a_key_the_instruction_names_is_typed_only_after_a_question() {
+    for (text, instruction) in [
+        ("Ctrl + A", "Clear and press Ctrl + A"),
+        ("Ctrl+A", "press down Ctrl+A"),
+        ("Ctrl+A", "use Ctrl+A to select all"),
+        ("Ctrl+A", "Ctrl+A to select all"),
+        ("Enter", "tap Enter"),
+        ("Escape", "push Escape"),
+        ("Ctrl+A", "select all the text with Ctrl+A"),
+        ("Ctrl+A", r#"Press "Ctrl+A""#),
+        ("Ctrl+A", "Type Ctrl+A into the address"),
+        ("Home", "Type Home into the Address field"),
+    ] {
+        let rig = typed(text, instruction);
+        let asked: Vec<Impact> = rig.approver.requests.iter().map(|r| r.impact).collect();
+        assert_eq!(asked, [Impact::Unrequested], "{instruction:?}");
+        assert_eq!(rig.screen.value(17), text, "{instruction:?}");
+
+        let act = format!(r#"{{"act":1,"step":1,"do":"type","control":17,"text":"{text}"}}"#);
+        let mut rig =
+            Rig::new(|model| model.lines(&[r#"{"step":1,"goal":"The address is set"}"#, &act]));
+        rig.approver = ScriptedApprover::new(&rig.trace, &[Approval::Declined]);
+        assert!(matches!(
+            rig.run(&mut task(instruction)),
+            Outcome::Declined(_)
+        ));
+        assert_eq!(rig.screen.value(17), "", "{instruction:?}");
+        assert!(rig.executed().is_empty(), "{instruction:?}");
+    }
+}
+
+#[test]
+fn a_guess_after_a_cancelled_opener_never_plays_whatever_the_line_order() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"The dialog is open"}"#,
+                r#"{"act":1,"step":1,"do":"click","control":2}"#,
+                r#"{"cancel":1}"#,
+                r#"{"step":2,"goal":"Name is Ada"}"#,
+                r#"{"act":2,"step":2,"do":"type","name":"Name","text":"Ada"}"#,
+                r#"{"done":"Named it Ada"}"#,
+            ])
+            .lines(&[r#"{"ask":"New did nothing. Try again?"}"#])
+    });
+    rig.screen = FakeScreen::new(
+        &rig.trace,
+        NOTEPAD,
+        &[(2, "other", "File"), (5, "edit", "Name")],
+    )
+    .ignore(2)
+    .reveals(2, &[(40, "edit", "Name")]);
+    let mut task = task("open the dialog and name it Ada");
+    assert_eq!(
+        rig.run(&mut task),
+        Outcome::Asked("New did nothing. Try again?".into())
+    );
+    assert_eq!(rig.executed(), ["exec act 1: click 2"]);
+    assert_eq!(rig.screen.value(5), "");
+    assert_eq!(task.queue().act(2).unwrap().state, ActState::Dropped);
+}
+
+#[test]
+fn a_guess_behind_an_opener_cancelled_before_it_played_never_plays() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[r#"{"ask":"Which settings panel?"}"#])
+            .lines(&[
+                r#"{"step":1,"goal":"The Advanced panel is open"}"#,
+                r#"{"act":1,"step":1,"do":"click","control":2}"#,
+                r#"{"step":2,"goal":"Apply in Advanced"}"#,
+                r#"{"act":2,"step":2,"do":"click","name":"Apply"}"#,
+                r#"{"cancel":1}"#,
+                r#"{"done":"Applied in Advanced"}"#,
+            ])
+            .lines(&[r#"{"ask":"Open Advanced first?"}"#])
+    });
+    rig.screen = FakeScreen::new(
+        &rig.trace,
+        "Settings",
+        &[(2, "button", "Advanced"), (3, "button", "Apply")],
+    );
+    let mut task = task("Apply the settings");
+    assert_eq!(
+        rig.run(&mut task),
+        Outcome::Asked("Which settings panel?".into())
+    );
+    task.instruct("Use Advanced and apply there");
+    assert_eq!(
+        rig.run(&mut task),
+        Outcome::Asked("Open Advanced first?".into())
+    );
+    assert!(rig.executed().is_empty(), "{:?}", rig.executed());
+}
+
+#[test]
+fn a_screen_that_changes_by_itself_between_batched_acts_stops_the_rest_for_a_new_plan() {
+    for (name, window, controls) in [
+        (
+            "a dialog pops up",
+            "Session expired",
+            &[(30, "button", "Sign in again"), (31, "button", "Cancel")][..],
+        ),
+        (
+            "the page moves on",
+            FORM,
+            &[(50, "other", "Thanks for writing"), (51, "button", "Home")][..],
+        ),
+        (
+            "a dialog opens over the form",
+            FORM,
+            &[
+                (14, "edit", "First name"),
+                (15, "edit", "Last name"),
+                (16, "edit", "Email"),
+                (17, "edit", "Address"),
+                (20, "button", "Send message"),
+                (21, "button", "Refresh"),
+                (60, "other", "Stay signed in?"),
+                (61, "button", "Yes"),
+            ][..],
+        ),
+    ] {
+        let mut rig = Rig::new(|model| model.lines(&FILL).lines(&[r#"{"ask":"What now?"}"#]));
+        rig.screen = form(&rig.trace).pops_up(1, window, controls);
+        let mut task = task("Fill this form with Priya Sharma, priya@example.com");
+
+        assert_eq!(
+            rig.run(&mut task),
+            Outcome::Asked("What now?".into()),
+            "{name}"
+        );
+        assert_eq!(rig.executed(), [r#"exec act 1: type 14 "Priya""#], "{name}");
+        assert_eq!(
+            task.queue().step(1).unwrap().state,
+            StepState::Done,
+            "{name}"
+        );
+        assert!(
+            matches!(task.queue().step(2).unwrap().state, StepState::Failed(_)),
+            "{name}"
+        );
+        assert!(
+            task.queue().step(3).is_none(),
+            "{name}: the rest was never read"
+        );
+        let prompt = rig.prompt(2);
+        assert!(
+            prompt.contains(
+                "step 2 failed (the screen changed by itself before act 2 played; plan again from this screen): Last name is Sharma\n"
+            ),
+            "{name}: {prompt}"
+        );
+        assert!(!prompt.contains("Email is"), "{name}: {prompt}");
+        assert!(prompt.contains(&format!("Window: {window}\n")), "{name}");
+        let (id, role, label) = controls[controls.len() - 1];
+        assert!(
+            prompt.contains(&format!("{id}|{role}|{label}\n")),
+            "{name}: {prompt}"
+        );
+    }
+}
+
+#[test]
+fn a_change_its_own_earlier_action_opened_is_no_reason_to_stop() {
+    let mut rig = in_notepad(|model| model.lines(&SAVE_AS).lines(&[SAVE_AS[6]]));
+    assert_eq!(
+        rig.run(&mut task("open File, Save As, name it report")),
+        Outcome::Done("The Save As dialog names the file report.".into())
+    );
+    assert_eq!(rig.executed().len(), 3);
+}
+
+#[test]
+fn a_done_written_before_the_screen_its_last_action_opened_was_seen_waits_for_a_look() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"The form is refreshed"}"#,
+                r#"{"act":1,"step":1,"do":"click","control":21}"#,
+                r#"{"done":"Refreshed the form."}"#,
+            ])
+            .lines(&[r#"{"done":"The form is refreshed."}"#])
+    });
+    let mut task = task("Refresh the form");
+
+    assert_eq!(
+        rig.run(&mut task),
+        Outcome::Done("The form is refreshed.".into())
+    );
+    assert_eq!(rig.executed(), ["exec act 1: click 21"]);
+    assert_eq!(rig.model.prompts.len(), 2);
+    let prompt = rig.prompt(2);
+    assert!(
+        prompt.contains(
+            "you said done before seeing the screen act 1 led to. If this screen shows every step's goal, say done alone; if not, go on."
+        ),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("step 1 done (Refresh was invoked): The form is refreshed"),
+        "{prompt}"
+    );
+}
+
+#[test]
+fn a_replan_keeps_the_steps_it_never_ran_in_the_plan_until_the_model_plans_them_again() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"Last name is Sharma"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":15,"text":"Sharma"}"#,
+                r#"{"step":2,"goal":"Email is priya@example.com"}"#,
+                r#"{"act":2,"step":2,"do":"type","control":16,"text":"priya@example.com"}"#,
+                r#"{"step":3,"goal":"Address is 12 Old Road"}"#,
+                r#"{"act":3,"step":3,"do":"type","control":17,"text":"12 Old Road"}"#,
+            ])
+            .lines(&[
+                r#"{"step":1,"goal":"Last name is Sharma"}"#,
+                r#"{"act":4,"step":1,"do":"type","control":14,"text":"Sharma"}"#,
+            ])
+            .lines(&[
+                r#"{"step":2,"goal":"Email is priya@example.com"}"#,
+                r#"{"act":5,"step":2,"do":"type","control":16,"text":"priya@example.com"}"#,
+                r#"{"done":"Filled in the form."}"#,
+            ])
+            .lines(&[r#"{"ask":"The address too?"}"#])
+    });
+    rig.screen = form(&rig.trace).ignore(15).pops_up(
+        4,
+        FORM,
+        &[
+            (14, "edit", "First name"),
+            (15, "edit", "Last name"),
+            (16, "edit", "Email"),
+            (17, "edit", "Address"),
+            (20, "button", "Send message"),
+            (21, "button", "Refresh"),
+            (60, "other", "Saved as draft"),
+        ],
+    );
+    let mut task = task("Fill in Sharma, priya@example.com and 12 Old Road");
+
+    assert_eq!(
+        rig.run(&mut task),
+        Outcome::Asked("The address too?".into())
+    );
+    assert_eq!(rig.screen.value(17), "");
+    assert!(
+        rig.prompt(3)
+            .contains("step 3 queued, no actions yet: Address is 12 Old Road"),
+        "{}",
+        rig.prompt(3)
+    );
+    assert!(
+        rig.prompt(4)
+            .contains(r#"step 3 "Address is 12 Old Road" has no actions"#),
+        "{}",
+        rig.prompt(4)
+    );
+}
+
+#[test]
+fn a_window_that_replaces_the_one_an_action_opened_stops_the_rest_of_the_reply() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"The profile form is open"}"#,
+                r#"{"act":1,"step":1,"do":"click","control":1}"#,
+                r#"{"step":2,"goal":"Name is Ada"}"#,
+                r#"{"act":2,"step":2,"do":"type","name":"Name","text":"Ada"}"#,
+                r#"{"step":3,"goal":"Email is ada@example.com"}"#,
+                r#"{"act":3,"step":3,"do":"type","name":"Email","text":"ada@example.com"}"#,
+                r#"{"done":"Filled the profile."}"#,
+            ])
+            .lines(&[r#"{"ask":"Which account?"}"#])
+    });
+    rig.screen = FakeScreen::new(&rig.trace, "Home", &[(1, "button", "Profile")])
+        .reveals(1, &[(2, "edit", "Name"), (3, "edit", "Email")])
+        .pops_up(
+            2,
+            "Session expired",
+            &[(6, "edit", "Email"), (7, "edit", "Password")],
+        );
+
+    assert_eq!(
+        rig.run(&mut task("Open Profile and enter Ada and ada@example.com")),
+        Outcome::Asked("Which account?".into())
+    );
+    assert_eq!(rig.screen.value(6), "", "{:?}", rig.executed());
+    assert!(rig.prompt(2).contains("Window: Session expired\n"));
+}
+
+#[test]
+fn a_screen_that_changes_while_the_user_approves_is_planned_again_not_clicked() {
+    use howlpc::planner::{ApprovalRequest, Approver, Control};
+    struct Approving(Rc<Cell<bool>>);
+    impl Approver for Approving {
+        fn approve(&mut self, _request: &ApprovalRequest) -> Approval {
+            self.0.set(true);
+            Approval::Approved
+        }
+    }
+    struct PopsUpOnApproval(FakeScreen, Rc<Cell<bool>>);
+    impl Observer for PopsUpOnApproval {
+        fn snapshot(&mut self) -> Snapshot {
+            let mut snapshot = self.0.snapshot();
+            if self.1.get() {
+                snapshot.controls.push(Control {
+                    id: 99,
+                    role: "other".into(),
+                    name: "Session expired".into(),
+                    value: String::new(),
+                    enabled: true,
+                });
+            }
+            snapshot
+        }
+        fn evidence(&mut self, action: &Action, before: &Snapshot) -> Evidence {
+            self.0.evidence(action, before)
+        }
+    }
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"Name is Ada"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":14,"text":"Ada"}"#,
+                r#"{"step":2,"goal":"The message is sent"}"#,
+                r#"{"act":2,"step":2,"do":"click","control":20}"#,
+            ])
+            .lines(&[r#"{"ask":"Sign in again?"}"#])
+    });
+    let approved = Rc::new(Cell::new(false));
+    let outcome = task("Enter Ada and send the message").run(&mut Boundaries {
+        model: &mut rig.model,
+        executor: &mut rig.screen.clone(),
+        observer: &mut PopsUpOnApproval(rig.screen.clone(), approved.clone()),
+        approver: &mut Approving(approved.clone()),
+        inbox: &mut (),
+        clock: &rig.clock,
+    });
+    assert!(approved.get());
+    assert_eq!(outcome, Outcome::Asked("Sign in again?".into()));
+    assert!(rig.screen.invoked().is_empty(), "{:?}", rig.executed());
+    assert!(rig.prompt(2).contains("99|other|Session expired\n"));
+}
+
+#[test]
+fn typing_after_a_click_does_not_skip_the_look_at_what_the_click_led_to() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"The preview is refreshed"}"#,
+                r#"{"act":1,"step":1,"do":"click","control":21}"#,
+                r#"{"step":2,"goal":"First name is Priya"}"#,
+                r#"{"act":2,"step":2,"do":"type","name":"First name","text":"Priya"}"#,
+                r#"{"done":"Refreshed the preview and entered the first name."}"#,
+            ])
+            .lines(&[r#"{"ask":"The preview failed; try again?"}"#])
+    });
+    rig.screen = form(&rig.trace).pops_up(
+        1,
+        FORM,
+        &[
+            (14, "edit", "First name"),
+            (21, "button", "Refresh"),
+            (30, "other", "Preview unavailable"),
+        ],
+    );
+
+    assert_eq!(
+        rig.run(&mut task("refresh the preview and enter Priya")),
+        Outcome::Asked("The preview failed; try again?".into())
+    );
+    assert_eq!(rig.screen.value(14), "Priya");
+    assert!(
+        rig.prompt(2)
+            .contains("you said done before seeing the screen act 1 led to")
+    );
+}
+
+#[test]
+fn a_local_cancel_that_releases_a_held_click_also_waits_for_a_look() {
+    use howlpc::planner::{Model, ModelError, Prompt};
+    struct Local(ScriptedModel);
+    impl Model for Local {
+        fn follows_grammar(&self) -> bool {
+            true
+        }
+
+        fn reply<'a>(
+            &'a mut self,
+            prompt: &Prompt,
+        ) -> Box<dyn Iterator<Item = Result<String, ModelError>> + 'a> {
+            self.0.reply(prompt)
+        }
+    }
+    let t = trace();
+    let mut model = Local(
+        ScriptedModel::new(&t)
+            .lines(&[
+                r#"{"step":1,"goal":"Name filled"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":14,"text":"Ada"}"#,
+                r#"{"step":2,"goal":"Refreshed"}"#,
+                r#"{"act":2,"step":2,"do":"click","control":21}"#,
+            ])
+            .lines(&[r#"{"cancel":1}"#, r#"{"done":"Refreshed."}"#])
+            .lines(&[r#"{"done":"Refreshed after looking."}"#]),
+    );
+    let screen = form(&t).ignore(14);
+    let outcome = task("try to enter Ada, then refresh").run(&mut Boundaries {
+        model: &mut model,
+        executor: &mut screen.clone(),
+        observer: &mut screen.clone(),
+        approver: &mut ScriptedApprover::new(&t, &[]),
+        inbox: &mut (),
+        clock: &FakeClock::default(),
+    });
+    assert_eq!(screen.invoked(), ["Refresh"]);
+    assert_eq!(model.0.prompts.len(), 3);
+    assert!(
+        model.0.prompts[2]
+            .user
+            .contains("before seeing the screen act 2 led to")
+    );
+    assert_eq!(outcome, Outcome::Done("Refreshed after looking.".into()));
+}
+
+#[test]
+fn an_approval_that_ends_in_another_window_drops_the_rest_of_the_reply() {
+    use howlpc::planner::{ApprovalRequest, Approver, Execution, Executor};
+    struct Approving(Rc<Cell<bool>>);
+    impl Approver for Approving {
+        fn approve(&mut self, _request: &ApprovalRequest) -> Approval {
+            self.0.set(true);
+            Approval::Approved
+        }
+    }
+    #[derive(Clone)]
+    struct Desk(FakeScreen, FakeScreen, Rc<Cell<bool>>);
+    impl Desk {
+        fn current(&mut self) -> &mut FakeScreen {
+            if self.2.get() {
+                &mut self.1
+            } else {
+                &mut self.0
+            }
+        }
+    }
+    impl Executor for Desk {
+        fn execute(&mut self, action: &Action, table: &Snapshot) -> Execution {
+            self.current().execute(action, table)
+        }
+    }
+    impl Observer for Desk {
+        fn snapshot(&mut self) -> Snapshot {
+            self.current().snapshot()
+        }
+        fn evidence(&mut self, action: &Action, before: &Snapshot) -> Evidence {
+            self.current().evidence(action, before)
+        }
+    }
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"The optional name is entered"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":14,"text":"Ada","confirm":"Include the name?"}"#,
+                r#"{"step":2,"goal":"The email is entered"}"#,
+                r#"{"act":2,"step":2,"do":"type","name":"Email","text":"ada@example.com"}"#,
+                r#"{"cancel":1}"#,
+                r#"{"done":"Filled in the contact form."}"#,
+            ])
+            .lines(&[r#"{"ask":"Sign in again?"}"#])
+    });
+    let approved = Rc::new(Cell::new(false));
+    let desk = Desk(
+        rig.screen.clone(),
+        FakeScreen::new(&rig.trace, "Session expired", &[(30, "edit", "Email")]),
+        approved.clone(),
+    );
+    let outcome =
+        task("Fill in Ada and ada@example.com on the contact form").run(&mut Boundaries {
+            model: &mut rig.model,
+            executor: &mut desk.clone(),
+            observer: &mut desk.clone(),
+            approver: &mut Approving(approved.clone()),
+            inbox: &mut (),
+            clock: &rig.clock,
+        });
+    assert!(approved.get());
+    assert_eq!(desk.1.value(30), "", "{:?}", rig.executed());
+    assert_eq!(outcome, Outcome::Asked("Sign in again?".into()));
 }

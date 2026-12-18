@@ -39,11 +39,8 @@ to WinMM `waveInOpen`). The test drives the production `PushToTalk` and Vosk
 decoder; it automates press/release instead of synthesizing console
 keyboard events. It does not feed source PCM to the recognizer.
 
-While a clip plays, the words so far go to the same early-start rule as the
-tray's (`howlpc::planner::early`), which may send an early open of a safe app
-such as Notepad, through the same desktop call the tray makes, to a simulated
-desktop once they settle. The final transcript alone goes
-to Howl's actual Grammar, safety policy, Engine and event verifier. A successful task must dispatch the expected
+The final transcript alone goes to Howl's actual Grammar, safety policy,
+Engine and event verifier. A successful task must dispatch the expected
 operation on the expected target and receive `Verified`. The test uses an
 isolated UI/action fixture, with a decoy button, so a bad transcript cannot
 operate the desktop. This scores the voice-to-verified-action pipeline on a
@@ -51,6 +48,8 @@ simulated target. It does not cover native UI Automation, the tray app, its
 global shortcut or a physical microphone.
 
 Each of six requests has a clean and a seeded pink-noise variant. The
+SAPI "Open Notepad" pair is the request that may start early, so its "first
+action" and "without early" columns show what the early start saves. The
 noise gain targets +10 dB SNR over the clip using FFmpeg RMS measurements
 and both signals are scaled equally for headroom. Pink noise is controlled
 background interference, not an approximation of any particular room.
@@ -69,23 +68,20 @@ accent benchmark.
   capture window and polling; don't compare them directly with the spoken
   release gates' speech-end timing.
 - **Speed:** for each clip, the time from when speech started to the end
-  of speech, to the first call the simulated desktop or controls received,
-  to the final step's first call ("without early", the same clip as it would
-  run with no early start) and to the task finishing or failing, plus how
-  long after listening began speech started. Every early open and every
-  action goes through one recorder, so the harness tests also check that
-  nothing but a safe open reaches it before the final words. The run
-  prints these as a table with the median of each column and writes them
-  to `voice-speed.csv`, one row per clip id with its outcome (`done` or
-  `failed`). The file holds no audio and no transcript text. All times come
-  from one monotonic clock. An early open counts as the first action only
-  when the final words keep it; the report says for each clip whether one was
-  kept or dropped (`early_open`) and lists when the words so far changed
-  (`partials`, ms after speech start). Speech start and end are when the Windows
-  playback call starts and returns, not the first and last voiced samples,
-  so a clip's leading silence counts as speech. A clip that dispatched no
-  action has no first-action time, and that column's median covers only
-  the clips that did.
+  of speech, to the first call the operator received and to the task
+  finishing or failing, plus how long after listening began speech started.
+  A call is an app open on the desktop or an action on a control; the
+  first-action time counts an early app open only when the final words keep
+  it, and the `without early` column shows the final step's own first call so
+  the gain is visible per clip. The run prints these as a table with the
+  median of each column and writes them to `voice-speed.csv`, one row per
+  clip id with its outcome (`done` or `failed`). The file holds no audio and
+  no transcript text. All times come from one monotonic clock. Speech start
+  and end are when the Windows playback call starts and returns, not the
+  first and last voiced samples, so a clip's leading silence counts as
+  speech. A clip that dispatched no action has no first-action time, and
+  that column's median covers only the clips that did. Measuring changes
+  nothing the harness does.
 - **Task success:** report the intended-action match and engine outcome,
   per case and aggregated. Only the clean “Click Save” control gates the
   live test; the other samples characterize accuracy rather than set

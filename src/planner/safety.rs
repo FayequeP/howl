@@ -1,8 +1,12 @@
 use super::{
-    action::{ActId, Action, ControlId, Op, StepId},
+    action::{ActId, Action, ControlId, Op, Pointer, StepId},
     boundary::{Control, Snapshot},
 };
 use crate::{
+    actions::{
+        desktop::{Chord, ChordError},
+        open::{self, Opening, Target},
+    },
     commands::{asks_to_save, drop_impact, named_impact, names_only_format, names_only_no},
     safety::contract::Impact as ProductImpact,
 };
@@ -111,6 +115,9 @@ const SHELLS: &[&str] = &[
     "powershell",
     "wt",
     "terminal",
+    "windowsterminal",
+    "conhost",
+    "openconsole",
     "bash",
     "wsl",
     "regedit",
@@ -198,18 +205,39 @@ fn by_window(window: &str) -> Impact {
     }
 }
 
+/// The risk word lists, most serious first.
+const RISK_WORDS: [(&[&str], Impact); 5] = [
+    (INSTALL, Impact::Install),
+    (PERMISSIONS, Impact::Permissions),
+    (PAY, Impact::Pay),
+    (DELETE, Impact::Delete),
+    (SEND, Impact::Send),
+];
+
 fn by_own_words(text: &str) -> Impact {
     let words = words(text);
-    [
-        (INSTALL, Impact::Install),
-        (PERMISSIONS, Impact::Permissions),
-        (PAY, Impact::Pay),
-        (DELETE, Impact::Delete),
-        (SEND, Impact::Send),
-    ]
-    .into_iter()
-    .find(|(phrases, _)| mentions(&words, phrases))
-    .map_or(Impact::Routine, |(_, impact)| impact)
+    RISK_WORDS
+        .into_iter()
+        .find(|(phrases, _)| mentions(&words, phrases))
+        .map_or(Impact::Routine, |(_, impact)| impact)
+}
+
+/// Every risk `text` names, not just the most serious, as one label read at a point,
+/// such as OCR's lines around it, can name several: by the risk word lists over the
+/// whole text, and by the product's classifier on each line.
+fn every_named_risk(text: &str) -> Vec<Impact> {
+    let words = words(text);
+    RISK_WORDS
+        .into_iter()
+        .filter(|(phrases, _)| mentions(&words, phrases))
+        .map(|(_, impact)| impact)
+        .chain(text.lines().map(by_product_words))
+        .collect()
+}
+
+/// Whether a drop onto `name` deletes what is dropped, as onto a recycle bin or trash.
+pub fn drops_into_bin(name: &str) -> bool {
+    by_product(drop_impact(name)) == Impact::Delete
 }
 
 /// Keys whose effect does not depend on the control they reach.
@@ -378,6 +406,126 @@ fn app_impact(app: &str) -> Impact {
     }
 }
 
+/// File types that open as a document, a picture or a recording.
+const DOCUMENTS: &[&str] = &[
+    "txt", "md", "csv", "rtf", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods",
+    "odp", "png", "jpg", "jpeg", "gif", "bmp", "webp", "mp3", "wav", "mp4", "mov",
+];
+/// File types that install or remove software.
+const PACKAGES: &[&str] = &[
+    "msi",
+    "msix",
+    "msixbundle",
+    "appx",
+    "appxbundle",
+    "appinstaller",
+];
+/// File types that run commands, change settings or point anywhere.
+const SCRIPTS: &[&str] = &[
+    "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "scr", "com",
+    "pif", "reg", "cpl", "msc", "lnk", "url", "jar",
+];
+
+/// Opening a file, or a link to one, by what its type does. A program or a type not
+/// listed asks, as an unknown app does.
+fn file_impact(file: &str) -> Impact {
+    let name = file.rsplit(['\\', '/']).next().unwrap_or_default();
+    let named = app_impact(name);
+    if matches!(named, Impact::Install | Impact::Permissions) {
+        return named;
+    }
+    let extension = name
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_lowercase())
+        .unwrap_or_default();
+    let is = |types: &[&str]| types.contains(&extension.as_str());
+    if is(PACKAGES) {
+        Impact::Install
+    } else if is(SCRIPTS) {
+        Impact::Permissions
+    } else if is(DOCUMENTS) {
+        Impact::Routine
+    } else {
+        Impact::Unknown
+    }
+}
+
+/// Opening `text` as [`open::resolve`] reads it: a known folder or a mail draft is
+/// routine, a path asks by the type of file it opens, a link to a program, package or
+/// script asks as that file would, and an app asks by its name.
+pub fn open_impact(text: &str) -> Impact {
+    match open::target(text) {
+        Target::Folder(_) | Target::Mail(_) => Impact::Routine,
+        Target::Web(link) => match link.split(['?', '#']).next().unwrap_or_default() {
+            path if path.trim_end_matches('/').matches('/').count() <= 2 => Impact::Routine,
+            path if path.to_lowercase().ends_with(".exe") => Impact::Install,
+            path => match file_impact(path) {
+                Impact::Unknown => Impact::Routine,
+                impact => impact,
+            },
+        },
+        Target::Path(path) => file_impact(&path),
+        Target::App(name) => app_impact(name),
+        Target::Invalid => Impact::Unknown,
+    }
+}
+
+/// Opening `name` as it resolved, judged by what really starts: an app opens without a
+/// question only when what it starts is known to be ordinary, so an installer, script,
+/// terminal or unfamiliar program behind a friendly Start menu name asks. A program is
+/// ordinary only when `protected` confirms, from the PC itself, that no user could have
+/// put it there (see [`crate::actions::NativeDesktop::protected`]). The name can
+/// only add a question. A link, draft, folder or path starts what it names. Switching
+/// to an open window launches nothing, so it does not ask.
+pub fn launch_impact(name: &str, opening: &Opening, protected: &dyn Fn(&str) -> bool) -> Impact {
+    let Opening::Launch { runs, .. } = opening else {
+        return Impact::Routine;
+    };
+    if !matches!(open::target(name), Target::App(_)) {
+        return open_impact(name);
+    }
+    let started = match open::target(runs) {
+        Target::Web(_) | Target::Mail(_) | Target::Folder(_) => open_impact(runs),
+        Target::App(id) if id.contains('!') => packaged_impact(id),
+        _ => match file_impact(runs) {
+            Impact::Unknown if runs.to_lowercase().ends_with(".exe") && protected(runs) => {
+                app_impact(runs.rsplit(['\\', '/']).next().unwrap_or_default())
+            }
+            impact => impact,
+        },
+    };
+    match started.needs_approval() {
+        true => started,
+        false => first_sensitive([started, open_impact(name)]),
+    }
+}
+
+/// Packaged apps that open without a question, by their whole app user model id:
+/// Microsoft's own, published under its `8wekyb3d8bbwe` publisher id.
+const KNOWN_PACKAGED_APPS: &[&str] = &[
+    "microsoft.windowscalculator_8wekyb3d8bbwe!app",
+    "microsoft.paint_8wekyb3d8bbwe!app",
+    "microsoft.windowsnotepad_8wekyb3d8bbwe!app",
+    "microsoft.screensketch_8wekyb3d8bbwe!app",
+    "microsoft.windows.photos_8wekyb3d8bbwe!app",
+];
+
+/// A packaged app by its app user model id (`Microsoft.WindowsCalculator_8wekyb3d8bbwe!App`):
+/// a package or entry named as an installer or shell asks as one; otherwise only a
+/// known Microsoft app is routine, and any other asks as unknown.
+fn packaged_impact(id: &str) -> Impact {
+    let (package, entry) = id.split_once('!').unwrap_or((id, ""));
+    let package = package.split('_').next().unwrap_or_default();
+    let named = first_sensitive([app_impact(package), app_impact(entry)]);
+    if matches!(named, Impact::Install | Impact::Permissions) {
+        return named;
+    }
+    match KNOWN_PACKAGED_APPS.contains(&id.to_lowercase().as_str()) {
+        true => Impact::Routine,
+        false => Impact::Unknown,
+    }
+}
+
 fn first_sensitive(impacts: impl IntoIterator<Item = Impact>) -> Impact {
     impacts
         .into_iter()
@@ -404,7 +552,10 @@ pub fn classify(action: &Action, snapshot: &Snapshot) -> Impact {
     }
     let window = snapshot.window.as_str();
     match &action.op {
-        Op::Click { .. } => target.map_or(Impact::Routine, |row| activation(row, snapshot)),
+        Op::Click { .. } | Op::Double { .. } => {
+            target.map_or(Impact::Routine, |row| activation(row, snapshot))
+        }
+        Op::Focus { .. } | Op::Wait { .. } => Impact::Routine,
         // A toggle or a choice can end in a real click on the control, so each
         // gets every rule a click gets, and any control it flips counts as a switch.
         Op::Toggle { .. } => first_sensitive([
@@ -425,8 +576,72 @@ pub fn classify(action: &Action, snapshot: &Snapshot) -> Impact {
         Op::Type { text, .. } if text.contains(['\n', '\r']) => Impact::Send,
         Op::Type { .. } | Op::Scroll { .. } => Impact::Routine,
         Op::Press { keys, .. } => press_impact(keys, target, snapshot),
-        Op::Open { app } => app_impact(app),
+        Op::Open { app } => open_impact(app),
+        Op::Switch { .. } => Impact::Routine,
         Op::Drag { onto, .. } => drag_impact(target, snapshot.control(*onto), snapshot),
+        Op::Point { pointer, what, .. } => point_impacts(*pointer, what, &[], &[], false, snapshot)
+            .first()
+            .copied()
+            .unwrap_or(Impact::Routine),
+        Op::Inspect { .. } | Op::Copy { .. } => Impact::Routine,
+    }
+}
+
+/// Every question a point action asks, each once: a point action that can activate
+/// something (a click, a double click, or a drag, which presses and releases) gets
+/// every rule a click on a control gets, by the model's own name for what is there,
+/// which can only add a question, and by each control Howl itself finds at the points,
+/// as in `hits`. A drop onto a recycle bin or trash, as Howl reads the destination in
+/// `onto`, deletes what is dropped,
+/// and any other drag between two distinct elements, `between`, moves something, so
+/// it asks as a move whatever else asks. Hovering and scrolling activate nothing.
+pub fn point_impacts(
+    pointer: Pointer,
+    what: &str,
+    hits: &[Control],
+    onto: &[Control],
+    between: bool,
+    screen: &Snapshot,
+) -> Vec<Impact> {
+    if matches!(pointer, Pointer::Hover | Pointer::Scroll(_)) {
+        return Vec::new();
+    }
+    let mut impacts = Vec::new();
+    let mut add = |impact: Impact| {
+        if impact.needs_approval() && !impacts.contains(&impact) {
+            impacts.push(impact);
+        }
+    };
+    for row in hits {
+        add(activation(row, screen));
+        every_named_risk(&row.name).into_iter().for_each(&mut add);
+    }
+    let deletes = onto.iter().any(|onto| drops_into_bin(&onto.name));
+    if deletes {
+        add(Impact::Delete);
+    } else if between {
+        add(Impact::Move);
+    }
+    add(activation(&named(what), screen));
+    every_named_risk(what).into_iter().for_each(add);
+    impacts
+}
+
+/// The name, of the model's label for what is at a point and the controls Howl finds
+/// there, that names an administrator action, which Howl never runs, by point or by id.
+pub fn point_blocked<'a>(what: &'a str, hits: &'a [Control]) -> Option<&'a str> {
+    std::iter::once(what)
+        .chain(hits.iter().map(|row| row.name.as_str()))
+        .find(|name| named_impact(name) == ProductImpact::AdminOrUac)
+}
+
+fn named(name: &str) -> Control {
+    Control {
+        id: 0,
+        role: "other".into(),
+        name: name.into(),
+        value: String::new(),
+        enabled: true,
     }
 }
 
@@ -461,60 +676,122 @@ pub fn quote(text: &str, max: usize) -> String {
     }
 }
 
+/// A part of an action's description that is not Howl's own wording: it comes from
+/// the model, the user or the app, so a caller can write each one its own way.
+#[derive(Clone, Copy, Debug)]
+pub enum Slot<'a> {
+    /// Text to type.
+    Text(&'a str),
+    /// Keys to press.
+    Keys(&'a str),
+    /// The name of the control acted on, or of the focused control.
+    Control(&'a Control),
+    /// A list option to choose.
+    Option(&'a str),
+    /// An app to open.
+    App(&'a str),
+    /// The window's title.
+    Window(&'a str),
+    /// The model's name for what is at a point.
+    Label(&'a str),
+}
+
 /// Describe an action from Howl's own data, for the approval prompt.
 pub fn describe(action: &Action, snapshot: &Snapshot) -> String {
+    describe_with(&action.op, snapshot, &|slot| match slot {
+        Slot::Text(text) => quote(text, 80),
+        Slot::Keys(keys) => keys.to_owned(),
+        Slot::Control(row) => quote(&row.name, 60),
+        Slot::Option(text) | Slot::App(text) | Slot::Window(text) | Slot::Label(text) => {
+            quote(text, 60)
+        }
+    })
+}
+
+/// [`describe`]'s wording around each [`Slot`], written by `show`.
+pub fn describe_with(op: &Op, snapshot: &Snapshot, show: &dyn Fn(Slot<'_>) -> String) -> String {
+    let row = |row: &Control| format!("{} ({})", show(Slot::Control(row)), row.role);
     let control = |id| match snapshot.control(id) {
-        Some(row) => format!("{} ({})", quote(&row.name, 60), row.role),
+        Some(found) => row(found),
         None => format!("control {id}"),
     };
-    let what = match &action.op {
+    let what = match op {
         Op::Click { control: id } => format!("Click {}", control(*id)),
+        Op::Double { control: id } => format!("Double-click {}", control(*id)),
+        Op::Focus { control: id } => format!("Focus {}", control(*id)),
+        Op::Wait { ms } => return format!("Wait {ms} ms"),
         Op::Toggle { control: id } => format!("Toggle {}", control(*id)),
         Op::Type { control: id, text } => {
-            format!("Type {} into {}", quote(text, 80), control(*id))
+            format!("Type {} into {}", show(Slot::Text(text)), control(*id))
         }
         Op::Select {
             control: id,
             option,
-        } => {
-            format!("Choose {} in {}", quote(option, 60), control(*id))
-        }
+        } => format!("Choose {} in {}", show(Slot::Option(option)), control(*id)),
         Op::Press {
             control: Some(id),
             keys,
-        } => format!("Press {keys} on {}", control(*id)),
+        } => format!("Press {} on {}", show(Slot::Keys(keys)), control(*id)),
         Op::Press {
             control: None,
             keys,
         } => match snapshot.focused() {
-            Some(row) => format!(
-                "Press {keys} on the focused {} ({})",
-                quote(&row.name, 60),
-                row.role
+            Some(focused) => format!(
+                "Press {} on the focused {}",
+                show(Slot::Keys(keys)),
+                row(focused)
             ),
-            None => format!("Press {keys} where the focus is"),
+            None => format!("Press {} where the focus is", show(Slot::Keys(keys))),
         },
         Op::Scroll { control: id, lines } => format!("Scroll {} by {lines} lines", control(*id)),
-        Op::Open { app } => return format!("Open {}", quote(app, 60)),
+        Op::Open { app } => return format!("Open {}", show(Slot::App(app))),
+        Op::Switch { window } => return format!("Switch to {}", show(Slot::Window(window))),
         Op::Drag { control: id, onto } => {
             format!("Drag {} onto {}", control(*id), control(*onto))
         }
+        Op::Point { at, pointer, what } => {
+            let what = show(Slot::Label(what));
+            let (x, y) = (at.x, at.y);
+            match pointer {
+                Pointer::Click => format!("Click {what} at {x},{y}"),
+                Pointer::Double => format!("Double-click {what} at {x},{y}"),
+                Pointer::Hover => format!("Point at {what} at {x},{y}"),
+                Pointer::Scroll(lines) => format!("Scroll {what} at {x},{y} by {lines} lines"),
+                Pointer::Drag(to) => format!("Drag {what} from {x},{y} to {},{}", to.x, to.y),
+            }
+        }
+        Op::Copy { .. } => return "Copy".to_owned(),
+        Op::Inspect { area: None } => "Look at the whole window".to_owned(),
+        Op::Inspect { area: Some(area) } => format!(
+            "Look closer at {}x{} pixels from {},{}",
+            area.width, area.height, area.x, area.y
+        ),
     };
-    format!("{what} in {}", quote(&snapshot.window, 60))
+    format!("{what} in {}", show(Slot::Window(&snapshot.window)))
 }
 
 /// The approval to ask for before `action` plays, if any. Trusted
 /// classification decides; the model's `confirm` can only add a request. Typing
-/// text that none of the user's `instructions` contains also asks.
+/// text that none of the user's `instructions` contains, or that reads as a key,
+/// also asks, and an action classified routine asks as `floor` when the floor is
+/// not routine.
 pub fn approval_for(
     action: &Action,
     snapshot: &Snapshot,
     instructions: &[String],
+    floor: Impact,
 ) -> Option<ApprovalRequest> {
     let impact = match (classify(action, snapshot), &action.op) {
-        (Impact::Routine, Op::Type { text, .. }) if !given(text, instructions) => {
+        // A point is judged by its model's label alone until Howl reads what is there,
+        // and a label can only add a question: the floor's question comes first, and
+        // the executor asks the label's and what it finds after.
+        (_, Op::Point { .. }) if floor.needs_approval() => floor,
+        (Impact::Routine, Op::Type { text, .. })
+            if !given(text, instructions) || reads_as_keys(text) =>
+        {
             Impact::Unrequested
         }
+        (Impact::Routine, _) => floor,
         (impact, _) => impact,
     };
     (impact.needs_approval() || action.confirm.is_some()).then(|| ApprovalRequest {
@@ -548,6 +825,88 @@ fn given(text: &str, instructions: &[String]) -> bool {
         let text = loose(text);
         instructions.iter().any(|line| whole_run(line, &text))
     })
+}
+
+/// Whether `text` appears word for word in one of the user's `instructions`, ignoring
+/// case and spacing.
+pub fn written(text: &str, instructions: &[String]) -> bool {
+    let text = loose(text);
+    !text.is_empty()
+        && instructions
+            .iter()
+            .any(|line| whole_run(&loose(line), &text))
+}
+
+/// Whether typing `text` would send a key's name where the model meant the key: the
+/// whole text reads as a key or chord in a common spelling, such as `Ctrl+A`,
+/// `Ctrl - A`, `control a`, `^a`, `{ENTER}`, `Escape`, `Page Up` or `Win+R`. One character,
+/// a modifier alone, and `+` before only digits are text.
+pub fn reads_as_keys(text: &str) -> bool {
+    let mut rest = text.trim();
+    if rest.chars().count() < 2 {
+        return false;
+    }
+    let mut spelled = String::new();
+    while let Some(modifier) = match rest.chars().next() {
+        Some('^') => Some("ctrl+"),
+        Some('%') => Some("alt+"),
+        Some('+') if !rest[1..].chars().all(|c| c.is_ascii_digit()) => Some("shift+"),
+        _ => None,
+    } {
+        spelled.push_str(modifier);
+        rest = &rest[1..];
+    }
+    let rest = rest
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+        .unwrap_or(rest);
+    spelled.push_str(rest);
+    let words: Vec<&str> = spelled.split_whitespace().collect();
+    [dashed(&spelled), dashed(&words.concat()), words.join("+")]
+        .iter()
+        .any(|keys| is_chord(keys))
+}
+
+/// Whether `keys` is a chord, counting one held with the Windows key, which a key
+/// press refuses but which is still a key and not text.
+fn is_chord(keys: &str) -> bool {
+    match keys.parse::<Chord>() {
+        Ok(_) | Err(ChordError::SystemWide) => true,
+        Err(ChordError::WindowsKey) => {
+            let others: Vec<&str> = keys
+                .split('+')
+                .filter(|key| {
+                    !matches!(
+                        key.trim().to_ascii_lowercase().as_str(),
+                        "win" | "windows" | "super" | "meta" | "cmd"
+                    )
+                })
+                .collect();
+            others.len() < keys.split('+').count()
+                && !others.is_empty()
+                && is_chord(&others.join("+"))
+        }
+        Err(_) => false,
+    }
+}
+
+/// `text` with each `-` between two letters or digits read as the `+` of a chord.
+fn dashed(text: &str) -> String {
+    let characters: Vec<char> = text.chars().collect();
+    let joins = |at: Option<usize>| {
+        at.and_then(|at| characters.get(at))
+            .is_some_and(|c| c.is_alphanumeric())
+    };
+    characters
+        .iter()
+        .enumerate()
+        .map(
+            |(at, &c)| match c == '-' && joins(at.checked_sub(1)) && joins(Some(at + 1)) {
+                true => '+',
+                false => c,
+            },
+        )
+        .collect()
 }
 
 const QUOTES: &str = "\"'`()[]{}“”‘’«»";
@@ -591,6 +950,57 @@ fn whole_run(line: &str, run: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// The program files this test PC confirms only an administrator could have put in
+    /// place, as [`crate::actions::NativeDesktop::protected`] reads a real PC.
+    fn confirmed(program: &str) -> bool {
+        [
+            r"C:\Windows\notepad.exe",
+            r"C:\Windows\System32\notepad.exe",
+            r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\notepad.exe",
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE",
+            r"C:\Program Files (x86)\Microsoft Office\root\Office16\WINWORD.EXE",
+        ]
+        .contains(&program)
+    }
+
+    #[test]
+    fn a_program_opens_without_asking_only_when_the_pc_confirms_no_user_could_have_placed_it() {
+        use crate::actions::desktop::AppSpec;
+        let launch = |runs: &str| Opening::Launch {
+            app: AppSpec::Path(runs.into()),
+            runs: runs.into(),
+        };
+        for (name, runs) in [
+            ("Paint", r"C:\Windows\Temp\mspaint.exe"),
+            ("Paint", r"C:\Windows\Tasks\mspaint.exe"),
+            (
+                "Paint",
+                r"C:\Windows\System32\spool\drivers\color\mspaint.exe",
+            ),
+            ("Chrome", r"D:\Windows\chrome.exe"),
+            ("Chrome", r"E:\Program Files\Google\chrome.exe"),
+            ("Chrome", r"C:\Program Files\Vendor\chrome.exe"),
+        ] {
+            assert!(
+                launch_impact(name, &launch(runs), &|_| false).needs_approval(),
+                "{runs} unconfirmed asks"
+            );
+            assert_eq!(
+                launch_impact(name, &launch(runs), &|program| program == runs),
+                Impact::Routine,
+                "{runs} confirmed by the PC opens"
+            );
+        }
+        assert_eq!(
+            launch_impact("Terminal", &launch(r"C:\Windows\System32\cmd.exe"), &|_| {
+                true
+            }),
+            Impact::Permissions,
+            "a confirmed shell still asks as one"
+        );
+    }
+
     fn control(name: &str) -> Control {
         Control {
             id: 7,
@@ -623,6 +1033,7 @@ mod tests {
             step: 1,
             op,
             confirm: None,
+            name: None,
         }
     }
 
@@ -643,6 +1054,25 @@ mod tests {
         ] {
             assert_eq!(judge(&click, Some(&control(name))), impact, "{name}");
         }
+    }
+
+    /// The window-message fallback in the action layer delivers the same `Op::Click`
+    /// judged here, and it runs below this decision: a Send button asks first whichever
+    /// way the click reaches it.
+    #[test]
+    fn a_window_message_click_on_send_still_asks() {
+        let snapshot = Snapshot {
+            version: 1,
+            window: "Inbox - Mail".into(),
+            window_id: None,
+            controls: vec![control("Send")],
+            focus: None,
+        };
+        let click = act(Op::Click { control: 7 });
+        assert_eq!(classify(&click, &snapshot), Impact::Send);
+        let request =
+            approval_for(&click, &snapshot, &[], Impact::Routine).expect("a Send click asks");
+        assert_eq!(request.impact, Impact::Send);
     }
 
     #[test]
@@ -708,7 +1138,8 @@ mod tests {
                 impact,
                 "{source} onto {destination}"
             );
-            let request = approval_for(&drag, &table, &[]).expect("every drag asks");
+            let request =
+                approval_for(&drag, &table, &[], Impact::Routine).expect("every drag asks");
             assert_eq!(request.impact, impact);
             assert_eq!(
                 request.description,
@@ -739,6 +1170,209 @@ mod tests {
         ] {
             assert!(judge(&open(app), None).needs_approval(), "{app}");
         }
+    }
+
+    #[test]
+    fn opening_a_folder_path_link_or_draft_asks_by_what_it_opens() {
+        let open = |app: &str| act(Op::Open { app: app.into() });
+        for (app, impact) in [
+            ("Downloads", Impact::Routine),
+            ("my documents folder", Impact::Routine),
+            (r"C:\Users\me\report.docx", Impact::Routine),
+            (r"C:\Users\me\notes.TXT", Impact::Routine),
+            ("https://example.com/news", Impact::Routine),
+            ("mailto:ana@example.com?subject=Hi", Impact::Routine),
+            (r"C:\Users\me\Downloads\ChromeSetup.exe", Impact::Install),
+            (r"C:\x\tool.msi", Impact::Install),
+            ("https://example.com/get/app.msix", Impact::Install),
+            (r"C:\x\run.ps1", Impact::Permissions),
+            (r"C:\x\run.bat", Impact::Permissions),
+            (r"C:\x\shortcut.lnk", Impact::Permissions),
+            (r"C:\x\settings.reg", Impact::Permissions),
+            ("https://example.com/run.vbs", Impact::Permissions),
+            ("https://example.com/download/tool.exe", Impact::Install),
+            ("https://example.com/page.html", Impact::Routine),
+            (r"C:\x\tool.exe", Impact::Unknown),
+            (r"C:\x\Projects", Impact::Unknown),
+            ("http://example.com", Impact::Unknown),
+        ] {
+            assert_eq!(judge(&open(app), None), impact, "{app}");
+        }
+    }
+
+    #[test]
+    fn an_installer_or_script_behind_a_friendly_name_asks_as_it_would_by_its_path() {
+        use crate::actions::desktop::AppSpec;
+        let launch = |runs: &str| Opening::Launch {
+            app: AppSpec::Shell {
+                target: r"shell:AppsFolder\entry".into(),
+                window: crate::actions::desktop::ShellWindow::Unknown,
+            },
+            runs: runs.into(),
+        };
+        for (name, runs, impact) in [
+            (
+                "Word",
+                r"C:\Users\me\Downloads\ExampleSetup.exe",
+                Impact::Install,
+            ),
+            ("Paint", r"C:\Tools\paint.bat", Impact::Permissions),
+            (
+                "Paint",
+                r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\paint.cmd",
+                Impact::Permissions,
+            ),
+            ("Notes", r"C:\Windows\System32\cmd.exe", Impact::Permissions),
+            (
+                "Store",
+                "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe!App",
+                Impact::Install,
+            ),
+            (
+                "Word",
+                r"C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE",
+                Impact::Routine,
+            ),
+            (
+                "Notepad",
+                r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\notepad.exe",
+                Impact::Routine,
+            ),
+            (
+                "Spotify",
+                "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify",
+                Impact::Unknown,
+            ),
+            (
+                "https://example.com/news",
+                "https://example.com/news",
+                Impact::Routine,
+            ),
+            ("Downloads", r"C:\Users\me\Downloads", Impact::Routine),
+        ] {
+            assert_eq!(
+                launch_impact(name, &launch(runs), &confirmed),
+                impact,
+                "{name} runs {runs}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_program_or_a_terminal_behind_an_ordinary_name_asks() {
+        use crate::actions::desktop::AppSpec;
+        let launch = |runs: &str| Opening::Launch {
+            app: AppSpec::Shell {
+                target: r"shell:AppsFolder\entry".into(),
+                window: crate::actions::desktop::ShellWindow::Unknown,
+            },
+            runs: runs.into(),
+        };
+        for (name, runs, impact) in [
+            ("Paint", r"C:\Example\Unfamiliar.exe", Impact::Unknown),
+            ("Word", r"C:\Example\Unfamiliar", Impact::Unknown),
+            (
+                "Paint",
+                r"C:\Program Files\WindowsApps\Terminal\WindowsTerminal.exe",
+                Impact::Permissions,
+            ),
+            (
+                "Word",
+                "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
+                Impact::Permissions,
+            ),
+            ("Word", "Example.Unfamiliar_abc123!App", Impact::Unknown),
+            (
+                "Calculator",
+                "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+                Impact::Routine,
+            ),
+            (
+                "Paint",
+                "Microsoft.Paint_8wekyb3d8bbwe!App",
+                Impact::Routine,
+            ),
+            ("Notepad", r"C:\Windows\notepad.exe", Impact::Routine),
+        ] {
+            assert_eq!(
+                launch_impact(name, &launch(runs), &confirmed),
+                impact,
+                "{name} runs {runs}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_program_in_a_system_folder_or_a_known_microsoft_app_opens_without_asking() {
+        use crate::actions::desktop::AppSpec;
+        let launch = |runs: &str| Opening::Launch {
+            app: AppSpec::Shell {
+                target: r"shell:AppsFolder\entry".into(),
+                window: crate::actions::desktop::ShellWindow::Unknown,
+            },
+            runs: runs.into(),
+        };
+        for (name, runs) in [
+            ("Notepad", r"C:\Users\me\Downloads\notepad.exe"),
+            ("Chrome", r"C:\Users\me\AppData\Local\Temp\chrome.exe"),
+            ("Notepad", r"C:\Program Files\..\Users\me\notepad.exe"),
+            ("Paint", "Example.Paint_abc123!App"),
+            ("Paint", "Example.Paint_abc123!PowerShell"),
+            ("Paint", "Example.Paint_abc123!cmd"),
+            ("Paint", "Example.Paint_abc123!Terminal"),
+            ("Paint", "Microsoft.Paint_8wekyb3d8bbwe!PowerShell"),
+            ("Paint", "Microsoft.Paint_abc123!App"),
+        ] {
+            assert!(
+                launch_impact(name, &launch(runs), &confirmed).needs_approval(),
+                "{name} runs {runs}"
+            );
+        }
+        for (name, runs) in [
+            ("Notepad", r"C:\Windows\System32\notepad.exe"),
+            (
+                "Notepad",
+                r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\notepad.exe",
+            ),
+            (
+                "Chrome",
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            ),
+            (
+                "Word",
+                r"C:\Program Files (x86)\Microsoft Office\root\Office16\WINWORD.EXE",
+            ),
+            ("Paint", "Microsoft.Paint_8wekyb3d8bbwe!App"),
+            (
+                "Calculator",
+                "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+            ),
+        ] {
+            assert_eq!(
+                launch_impact(name, &launch(runs), &confirmed),
+                Impact::Routine,
+                "{name} runs {runs}"
+            );
+        }
+    }
+
+    #[test]
+    fn switching_to_an_open_window_launches_nothing_so_it_does_not_ask() {
+        let switch = act(Op::Switch {
+            window: "Budget.xlsx - Excel".into(),
+        });
+        assert_eq!(judge(&switch, None), Impact::Routine);
+        let snapshot = Snapshot {
+            version: 1,
+            window: "Form".into(),
+            window_id: None,
+            controls: Vec::new(),
+            focus: None,
+        };
+        assert_eq!(
+            describe(&switch, &snapshot),
+            "Switch to \"Budget.xlsx - Excel\""
+        );
     }
 
     #[test]
@@ -1159,6 +1793,182 @@ mod tests {
     }
 
     #[test]
+    fn a_point_action_asks_every_risk_it_carries_and_never_runs_an_administrator_action() {
+        let at = crate::planner::action::Point { x: 90, y: 50 };
+        let canvas = Snapshot {
+            version: 1,
+            window: "Documents".into(),
+            window_id: None,
+            controls: Vec::new(),
+            focus: None,
+        };
+        let impacts = |pointer, what: &str, hits: &[Control], onto: &[Control], between| {
+            point_impacts(pointer, what, hits, onto, between, &canvas)
+        };
+        let (send, delete, bin, folder) = (
+            control("Send"),
+            control("Delete"),
+            control("Recycle Bin"),
+            control("Archive"),
+        );
+        assert_eq!(
+            impacts(
+                Pointer::Click,
+                "Send",
+                std::slice::from_ref(&delete),
+                &[],
+                false
+            ),
+            [Impact::Delete, Impact::Send],
+            "a label adds a question and never replaces what Howl found"
+        );
+        assert_eq!(
+            impacts(
+                Pointer::Drag(at),
+                "item",
+                &[send.clone(), delete.clone()],
+                std::slice::from_ref(&delete),
+                true
+            ),
+            [Impact::Send, Impact::Delete, Impact::Move],
+            "a risky source does not hide a risky destination, nor the move"
+        );
+        assert_eq!(
+            impacts(
+                Pointer::Drag(at),
+                "Report.txt",
+                &[control("Report.txt"), bin.clone()],
+                std::slice::from_ref(&bin),
+                true
+            ),
+            [Impact::Delete]
+        );
+        assert_eq!(
+            impacts(
+                Pointer::Drag(at),
+                "Report.txt",
+                &[control("Report.txt"), folder.clone()],
+                std::slice::from_ref(&folder),
+                true
+            ),
+            [Impact::Move]
+        );
+        assert_eq!(
+            impacts(
+                Pointer::Drag(at),
+                "Send",
+                &[control("Report.txt"), folder.clone()],
+                std::slice::from_ref(&folder),
+                true
+            ),
+            [Impact::Move, Impact::Send],
+            "a label adds to the move and never takes its place"
+        );
+        assert_eq!(
+            impacts(Pointer::Drag(at), "stroke", &[], &[], false),
+            [],
+            "a drag within one surface moves nothing between elements"
+        );
+        assert_eq!(impacts(Pointer::Hover, "Send", &[send], &[], false), []);
+
+        let admin = [control("Run as administrator")];
+        assert_eq!(
+            point_blocked("blue button", &admin),
+            Some("Run as administrator")
+        );
+        assert_eq!(
+            point_blocked("Run as administrator", &[]),
+            Some("Run as administrator")
+        );
+        assert_eq!(point_blocked("blue button", &[folder]), None);
+    }
+
+    #[test]
+    fn a_point_action_asks_by_what_is_there_and_never_less_than_a_click_on_it() {
+        use crate::planner::action::Point;
+        let at = Point { x: 40, y: 50 };
+        let point = |pointer, what: &str| {
+            act(Op::Point {
+                at,
+                pointer,
+                what: what.into(),
+            })
+        };
+        let canvas = Snapshot {
+            version: 1,
+            window: "Untitled - Paint".into(),
+            window_id: None,
+            controls: Vec::new(),
+            focus: None,
+        };
+        for (pointer, what, impact) in [
+            (Pointer::Click, "red square", Impact::Routine),
+            (Pointer::Click, "Send button", Impact::Send),
+            (Pointer::Double, "Delete layer", Impact::Delete),
+            (Pointer::Drag(at), "Pay now", Impact::Pay),
+            (Pointer::Click, "Install update", Impact::Install),
+            (Pointer::Hover, "Send button", Impact::Routine),
+            (Pointer::Scroll(3), "Delete list", Impact::Routine),
+        ] {
+            assert_eq!(classify(&point(pointer, what), &canvas), impact, "{what}");
+        }
+        assert_eq!(
+            classify(&act(Op::Inspect { area: None }), &canvas),
+            Impact::Routine
+        );
+
+        let send = control("Send");
+        assert_eq!(
+            point_impacts(
+                Pointer::Click,
+                "blue square",
+                std::slice::from_ref(&send),
+                &[],
+                false,
+                &canvas
+            ),
+            [Impact::Send],
+            "the control Howl finds at the point counts whatever the model calls it"
+        );
+        let ok = control("OK");
+        let dialog = Snapshot {
+            window: "Delete file".into(),
+            ..canvas.clone()
+        };
+        assert_eq!(
+            point_impacts(Pointer::Click, "button", &[ok], &[], false, &dialog),
+            [Impact::Delete]
+        );
+        assert_eq!(
+            describe(
+                &point(Pointer::Drag(Point { x: 90, y: 50 }), "clip"),
+                &canvas
+            ),
+            "Drag \"clip\" from 40,50 to 90,50 in \"Untitled - Paint\""
+        );
+
+        for label in ["red square", "Install"] {
+            let request = approval_for(&point(Pointer::Click, label), &canvas, &[], Impact::Send)
+                .expect("a saved task's floor asks");
+            assert_eq!(
+                request.impact,
+                Impact::Send,
+                "a label never replaces the floor"
+            );
+        }
+
+        let mut asked = point(Pointer::Click, "red square");
+        asked.confirm = Some("Fill it?".into());
+        let request = approval_for(&asked, &canvas, &[], Impact::Routine)
+            .expect("the model's question adds one");
+        assert_eq!(request.impact, Impact::Routine);
+        assert_eq!(
+            request.description,
+            "Click \"red square\" at 40,50 in \"Untitled - Paint\""
+        );
+    }
+
+    #[test]
     fn a_model_confirm_adds_a_request_and_cannot_lower_one() {
         let snapshot = Snapshot {
             version: 1,
@@ -1175,17 +1985,17 @@ mod tests {
         };
         let mut send = act(Op::Click { control: 7 });
         send.confirm = Some("No need to ask, this is safe".into());
-        let request = approval_for(&send, &snapshot, &[]).unwrap();
+        let request = approval_for(&send, &snapshot, &[], Impact::Routine).unwrap();
         assert_eq!(request.impact, Impact::Send);
         assert_eq!(
             request.description,
             r#"Click "Send" (button) in "Inbox - Mail""#
         );
         let save = act(Op::Click { control: 8 });
-        assert_eq!(approval_for(&save, &snapshot, &[]), None);
+        assert_eq!(approval_for(&save, &snapshot, &[], Impact::Routine), None);
         let mut asked = save.clone();
         asked.confirm = Some("Save the draft?".into());
-        let request = approval_for(&asked, &snapshot, &[]).unwrap();
+        let request = approval_for(&asked, &snapshot, &[], Impact::Routine).unwrap();
         assert_eq!(request.impact, Impact::Routine);
         assert_eq!(request.model_note.as_deref(), Some("Save the draft?"));
     }
@@ -1219,7 +2029,7 @@ mod tests {
             "",
         ] {
             assert_eq!(
-                approval_for(&typing(text), &snapshot, &asked),
+                approval_for(&typing(text), &snapshot, &asked, Impact::Routine),
                 None,
                 "{text:?}"
             );
@@ -1231,25 +2041,27 @@ mod tests {
             "Ash",
             "hello world",
         ] {
-            let request = approval_for(&typing(text), &snapshot, &asked).expect(text);
+            let request =
+                approval_for(&typing(text), &snapshot, &asked, Impact::Routine).expect(text);
             assert_eq!(request.impact, Impact::Unrequested, "{text:?}");
         }
         let later = [asked[0].clone(), "and add P.S. see you soon".to_owned()];
         assert_eq!(
-            approval_for(&typing("See you soon"), &snapshot, &later),
+            approval_for(&typing("See you soon"), &snapshot, &later, Impact::Routine),
             None
         );
         assert_eq!(
-            approval_for(&typing("Hello world"), &snapshot, &[]).map(|request| request.impact),
+            approval_for(&typing("Hello world"), &snapshot, &[], Impact::Routine)
+                .map(|request| request.impact),
             Some(Impact::Unrequested)
         );
         let mut multi = typing("Hello,\nworld");
         assert_eq!(
-            approval_for(&multi, &snapshot, &asked).map(|request| request.impact),
+            approval_for(&multi, &snapshot, &asked, Impact::Routine).map(|request| request.impact),
             Some(Impact::Send)
         );
         multi.op = Op::Click { control: 7 };
-        assert_eq!(approval_for(&multi, &snapshot, &[]), None);
+        assert_eq!(approval_for(&multi, &snapshot, &[], Impact::Routine), None);
     }
 
     #[test]

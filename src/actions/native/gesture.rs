@@ -4,22 +4,22 @@
 //! releases it on every path.
 
 use super::{
-    ForegroundLease, LEASE_DURATION, NativeExecutor, absolute_point, action_error, key, mouse,
-    pattern, user_input_held,
+    ForegroundLease, LEASE_DURATION, NativeExecutor, absolute_point, action_error, dispatch_failed,
+    key, mouse, pattern, user_input_held,
 };
 use crate::{
     actions::{
         gesture::{
-            Click, Effect, Field, GestureError, GestureExecutor, GestureReport, MenuSource, Method,
-            OpenedMenu,
+            Click, Effect, Field, Found, GestureError, GestureExecutor, GestureReport, MenuSource,
+            Method, OpenedMenu,
         },
         input::{self, Button, Held, InputSink, InputStep},
     },
     commands::same_name,
     safety::windows::is_password_field,
     uia::{
-        contract::{Bounds, ElementRef},
-        native::Observation,
+        contract::{Bounds, ElementRef, Role},
+        native::{Observation, current_runtime_id},
     },
 };
 use std::{
@@ -66,6 +66,11 @@ fn failed(error: windows::core::Error) -> GestureError {
     action_error(error).into()
 }
 
+/// A pattern call that acts, failed or timed out: the app may have acted on it first.
+fn dispatched(error: windows::core::Error) -> GestureError {
+    dispatch_failed(error).into()
+}
+
 /// Poll until `seen` holds, the check times out, or the user stops.
 fn wait_for(timeout: Duration, stop: &dyn Fn() -> bool, mut seen: impl FnMut() -> bool) -> bool {
     let start = Instant::now();
@@ -84,8 +89,8 @@ fn wait_for(timeout: Duration, stop: &dyn Fn() -> bool, mut seen: impl FnMut() -
 /// go only while `window` is in front; releases always go. Cleanup after an early end
 /// moves the pointer wherever the window is, presses a key only while it is in front,
 /// and never presses a mouse button.
-struct Sink {
-    window: HWND,
+pub(super) struct Sink {
+    pub(super) window: HWND,
 }
 
 impl Sink {
@@ -133,11 +138,34 @@ impl InputSink for Sink {
                     Held::Key(code) => key(VIRTUAL_KEY(code), 0, KEYBD_EVENT_FLAGS(0)),
                 }
             }
+            InputStep::Wheel(lines) => {
+                if !self.in_front() {
+                    return false;
+                }
+                mouse(0, 0, (-120 * lines) as u32, MOUSEEVENTF_WHEEL)
+            }
             InputStep::Release(held) => match held {
                 Held::Mouse(Button::Left) => mouse(0, 0, 0, MOUSEEVENTF_LEFTUP),
                 Held::Mouse(Button::Right) => mouse(0, 0, 0, MOUSEEVENTF_RIGHTUP),
                 Held::Key(code) => key(VIRTUAL_KEY(code), 0, KEYEVENTF_KEYUP),
             },
+            InputStep::Type(character) => {
+                if !self.in_front() {
+                    return false;
+                }
+                let inputs: Vec<INPUT> = character
+                    .encode_utf16(&mut [0; 2])
+                    .iter()
+                    .flat_map(|&unit| {
+                        [
+                            key(VIRTUAL_KEY(0), unit, KEYEVENTF_UNICODE),
+                            key(VIRTUAL_KEY(0), unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP),
+                        ]
+                    })
+                    .collect();
+                return unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) } as usize
+                    == inputs.len();
+            }
         };
         submit(input)
     }
@@ -457,7 +485,86 @@ impl NativeExecutor {
     }
 }
 
+/// Whether `point` lies in `window` with no other window over it.
+fn in_window(window: HWND, (x, y): (i32, i32)) -> bool {
+    unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) == window }
+}
+
+/// See [`Found::click_target`].
+#[allow(non_upper_case_globals)]
+fn is_click_target(element: &IUIAutomationElement) -> bool {
+    match control_type(element) {
+        Some(
+            UIA_ButtonControlTypeId
+            | UIA_MenuItemControlTypeId
+            | UIA_HyperlinkControlTypeId
+            | UIA_CheckBoxControlTypeId
+            | UIA_RadioButtonControlTypeId
+            | UIA_TabItemControlTypeId
+            | UIA_SplitButtonControlTypeId
+            | UIA_ComboBoxControlTypeId,
+        ) => true,
+        Some(UIA_ListItemControlTypeId | UIA_TreeItemControlTypeId | UIA_DataItemControlTypeId) => {
+            pattern::<IUIAutomationInvokePattern>(element, UIA_InvokePatternId)
+                .is_ok_and(|invoke| invoke.is_some())
+                || pattern::<IUIAutomationSelectionItemPattern>(element, UIA_SelectionItemPatternId)
+                    .is_ok_and(|select| select.is_some())
+        }
+        _ => false,
+    }
+}
+
+#[allow(non_upper_case_globals)]
+fn found_role(element: &IUIAutomationElement) -> Role {
+    match control_type(element) {
+        Some(UIA_ButtonControlTypeId) => Role::Button,
+        Some(UIA_EditControlTypeId) => Role::Edit,
+        Some(UIA_DocumentControlTypeId) => Role::Document,
+        Some(UIA_CheckBoxControlTypeId) => Role::Checkbox,
+        _ => Role::Other,
+    }
+}
+
 impl GestureExecutor for NativeExecutor {
+    fn found_at(&mut self, point: (i32, i32)) -> Option<Found> {
+        if !in_window(self.session.window, point) {
+            return None;
+        }
+        let element = unsafe {
+            self.session.automation.ElementFromPoint(POINT {
+                x: point.0,
+                y: point.1,
+            })
+        }
+        .ok()?;
+        Some(Found {
+            name: unsafe { element.CurrentName() }
+                .map(|name| name.to_string())
+                .unwrap_or_default(),
+            role: found_role(&element),
+            identity: current_runtime_id(&element),
+            password: is_password_field(&element),
+            click_target: is_click_target(&element),
+        })
+    }
+
+    fn play_at(
+        &mut self,
+        points: &[(i32, i32)],
+        steps: &[InputStep],
+        cancel: &[InputStep],
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(), GestureError> {
+        let (lease, _) = self.lease_and_observe(DRAG_LEASE)?;
+        if !points
+            .iter()
+            .all(|point| in_window(self.session.window, *point))
+        {
+            return Err(GestureError::Unavailable);
+        }
+        self.play(&lease, steps, cancel, stop)
+    }
+
     fn click(
         &mut self,
         target: ElementRef,
@@ -484,7 +591,7 @@ impl GestureExecutor for NativeExecutor {
             .filter(|_| click == Click::Left || invoke_is_activation(&element));
         let (method, before) = if let Some(invoke) = invoke {
             let before = self.session.observe_before();
-            unsafe { invoke.Invoke() }.map_err(failed)?;
+            unsafe { invoke.Invoke() }.map_err(dispatched)?;
             (Method::Invoke, before)
         } else {
             let clicks = if click == Click::Double { 2 } else { 1 };
@@ -555,7 +662,7 @@ impl GestureExecutor for NativeExecutor {
         if read_only || !(minimum..=maximum).contains(&value) {
             return Err(GestureError::Unavailable);
         }
-        unsafe { range.SetValue(value) }.map_err(failed)?;
+        unsafe { range.SetValue(value) }.map_err(dispatched)?;
         let tolerance = 1e-6 * value.abs().max(1.0);
         let observed = wait_for(EFFECT_TIMEOUT, &|| false, || {
             unsafe { range.CurrentValue() }.is_ok_and(|now| (now - value).abs() <= tolerance)
@@ -585,7 +692,7 @@ impl GestureExecutor for NativeExecutor {
                     .map_err(failed)?
             {
                 let before = self.session.observe_before();
-                unsafe { expand.Expand() }.map_err(failed)?;
+                unsafe { expand.Expand() }.map_err(dispatched)?;
                 (Method::ExpandCollapse, before)
             } else {
                 let before = self.input_click(&opener, Button::Left, 1, false, stop)?;
@@ -641,7 +748,7 @@ impl GestureExecutor for NativeExecutor {
         if list {
             // A plain list: select the named item itself, never a click on the list.
             let select = select.ok_or(GestureError::Unavailable)?;
-            unsafe { select.Select() }.map_err(failed)?;
+            unsafe { select.Select() }.map_err(dispatched)?;
             let observed = wait_for(EFFECT_TIMEOUT, stop, || {
                 unsafe { select.CurrentIsSelected() }.is_ok_and(|selected| selected.as_bool())
             });
@@ -674,7 +781,7 @@ impl GestureExecutor for NativeExecutor {
                         Method::Input
                     }
                     Err(GestureError::Unavailable) => {
-                        unsafe { select.Select() }.map_err(failed)?;
+                        unsafe { select.Select() }.map_err(dispatched)?;
                         if let Ok(Some(expand)) = pattern::<IUIAutomationExpandCollapsePattern>(
                             &opener,
                             UIA_ExpandCollapsePatternId,
@@ -688,15 +795,15 @@ impl GestureExecutor for NativeExecutor {
                 }
             }
             (_, Some(select)) if list_item => {
-                unsafe { select.Select() }.map_err(failed)?;
+                unsafe { select.Select() }.map_err(dispatched)?;
                 Method::SelectionItem
             }
             (Some(invoke), _) => {
-                unsafe { invoke.Invoke() }.map_err(failed)?;
+                unsafe { invoke.Invoke() }.map_err(dispatched)?;
                 Method::Invoke
             }
             (None, Some(select)) => {
-                unsafe { select.Select() }.map_err(failed)?;
+                unsafe { select.Select() }.map_err(dispatched)?;
                 Method::SelectionItem
             }
             (None, None) => {
@@ -756,5 +863,18 @@ impl GestureExecutor for NativeExecutor {
 
     fn allow_foreground(&mut self, allowed: bool) {
         self.gesture_foreground = allowed;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A failed gesture pattern call may have acted; a failed check before it sent nothing.
+    #[test]
+    fn a_failed_pattern_call_may_have_acted_and_a_failed_check_sent_nothing() {
+        let timed_out = || windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL);
+        assert_eq!(dispatched(timed_out()), GestureError::Interrupted);
+        assert_eq!(failed(timed_out()), GestureError::Unavailable);
     }
 }

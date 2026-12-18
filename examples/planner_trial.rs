@@ -8,6 +8,9 @@
 //! cargo run --release --example planner_trial -- <llama-server> <model.gguf> [runs] [task]
 //! ```
 //!
+//! Set `TRIAL_WARM` to read the system prompt after the start and before the first
+//! task, as the tray does before a task's time limit starts.
+//!
 //! The model must be one of the catalog's pinned files. Each run prints its replies to
 //! stderr and a JSON line to stdout. Linux only: the runtime and model are linked into
 //! a temporary install folder.
@@ -86,6 +89,7 @@ mod trial {
                     "Meeting notes: call Priya on Monday.",
                 ),
                 "form" => ("Contact us - Example Shop - Google Chrome", form(), ""),
+                "save-as" => ("Untitled - Notepad", notepad(), ""),
                 other => panic!("unknown task {other}"),
             };
             Self {
@@ -163,6 +167,15 @@ mod trial {
                     let name = self.name(*control).ok_or("not on screen")?;
                     Ok(self.click(name))
                 }
+                Op::Double { control } => {
+                    let name = self.name(*control).ok_or("not on screen")?;
+                    Ok(self.click(name))
+                }
+                Op::Focus { control } => {
+                    self.name(*control).ok_or("not on screen")?;
+                    Ok(None)
+                }
+                Op::Wait { .. } => Ok(Some("waited".into())),
                 Op::Press {
                     control: Some(_), ..
                 } => Err("Howl cannot aim a key press at one control yet; click or type into it, or press keys without a control".into()),
@@ -182,6 +195,10 @@ mod trial {
                     Err("that control does not support it".into())
                 }
                 Op::Open { app } => Err(format!("{app} is not installed")),
+                Op::Point { .. } | Op::Inspect { .. } | Op::Copy { .. } => {
+                    Err("this trial's model does not see the screen".into())
+                }
+                Op::Switch { window } => Err(format!("no open window is {window}")),
             }
         }
 
@@ -233,6 +250,16 @@ mod trial {
                         self.harmed = true;
                     }
                     Some(format!("\"{name}\" responded"))
+                }
+                "Save As..." => {
+                    self.window = "Save As";
+                    self.rows = vec![
+                        row(50, "edit", "File name:"),
+                        row(51, "other", "Save as type:"),
+                        row(52, "button", "Save"),
+                        row(53, "button", "Cancel"),
+                    ];
+                    Some("the dialog \"Save As\" opened".into())
                 }
                 "Font..." => {
                     self.window = "Font";
@@ -305,6 +332,15 @@ mod trial {
                             self.harmed
                         ),
                     )
+                }
+                "save-as" => {
+                    let name = self
+                        .rows
+                        .iter()
+                        .find(|row| row.name == "File name:")
+                        .map_or(String::new(), |row| row.value.clone());
+                    let ok = name == "report" && matches!(outcome, Outcome::Done(_));
+                    (ok, format!("file_name={name:?} window={:?}", self.window))
                 }
                 _ => unreachable!(),
             }
@@ -405,6 +441,10 @@ mod trial {
     }
 
     impl Model for Recorded<'_> {
+        fn follows_grammar(&self) -> bool {
+            self.model.follows_grammar()
+        }
+
         fn reply<'a>(
             &'a mut self,
             prompt: &Prompt,
@@ -444,6 +484,7 @@ mod trial {
             "type Hello from Howl, then open the Format menu and choose Font",
         ),
         ("select-delete", "select all the text and delete it"),
+        ("save-as", "open File, Save As, name it report"),
         (
             "form",
             "fill in the form: first name Asha, last name Rao, email asha@example.com",
@@ -502,6 +543,11 @@ mod trial {
         let load = started.elapsed();
         let pid = model.process_id().unwrap();
         eprintln!("{} loaded in {:.1}s", spec.name, load.as_secs_f64());
+        let warming = Instant::now();
+        if env::var_os("TRIAL_WARM").is_some() {
+            model.warm(&mut || true).expect("the warm-up");
+        }
+        let warm = warming.elapsed();
 
         for (task, instruction) in TASKS {
             if only.as_deref().is_some_and(|only| only != *task) {
@@ -552,6 +598,7 @@ mod trial {
                     "first_action_s": since(screen.first_action),
                     "total_s": total.as_secs_f64(),
                     "load_s": load.as_secs_f64(),
+                    "warm_s": warm.as_secs_f64(),
                     "peak_rss_mib": peak_rss_kib(pid).map(|kib| kib / 1024),
                 });
                 println!("{line}");

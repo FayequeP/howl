@@ -196,6 +196,7 @@ fn encode_app(app: &AppRef) -> (&'static str, String) {
     match app {
         AppRef::Name(name) => ("name", escape(name)),
         AppRef::Path(path) => ("path", escape(&path.to_string_lossy())),
+        AppRef::Shell { target, .. } => ("shell", escape(target)),
     }
 }
 
@@ -203,6 +204,10 @@ fn decode_app(kind: &str, app: &str) -> Option<AppRef> {
     match kind {
         "name" if !app.trim().is_empty() => Some(AppRef::Name(app.to_owned())),
         "path" if !app.trim().is_empty() => Some(AppRef::Path(PathBuf::from(app))),
+        "shell" if !app.trim().is_empty() => Some(AppRef::Shell {
+            target: app.to_owned(),
+            program: None,
+        }),
         _ => None,
     }
 }
@@ -240,6 +245,8 @@ fn encode_operation(operation: &TaskOperation) -> Vec<String> {
     let text = |template: &Template| escape(&template.to_string());
     match operation {
         TaskOperation::Invoke => vec!["invoke".into()],
+        TaskOperation::DoubleClick => vec!["double-click".into()],
+        TaskOperation::Focus => vec!["focus".into()],
         TaskOperation::Set(value) => vec!["set".into(), text(value)],
         TaskOperation::Append(value) => vec!["append".into(), text(value)],
         TaskOperation::AppendSpoken(value) => vec!["spoken-append".into(), text(value)],
@@ -256,6 +263,8 @@ fn decode_operation(fields: &[&str]) -> Option<TaskOperation> {
     let text = |value: &str| Template::parse(value);
     Some(match *fields {
         ["invoke"] => TaskOperation::Invoke,
+        ["double-click"] => TaskOperation::DoubleClick,
+        ["focus"] => TaskOperation::Focus,
         ["set", value] => TaskOperation::Set(text(value)?),
         ["append", value] => TaskOperation::Append(text(value)?),
         ["spoken-append", value] => TaskOperation::AppendSpoken(text(value)?),

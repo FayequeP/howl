@@ -164,14 +164,16 @@ impl<C: PcmCapture, D: SpeechDecoder> PushToTalk<C, D> {
         }
     }
 
-    pub fn decoder(&self) -> &D {
-        &self.decoder
-    }
-
     pub fn cancel(&mut self) {
         self.active = None;
         self.capture.discard();
         self.decoder.discard();
+    }
+
+    /// The decoder below, for what only it can say, such as the open-vocabulary
+    /// words so far.
+    pub fn decoder(&self) -> &D {
+        &self.decoder
     }
 
     fn decode_chunk(&mut self) -> Result<bool, VoiceUnavailable> {

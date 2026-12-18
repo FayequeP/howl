@@ -2,6 +2,8 @@ pub mod contract;
 pub mod desktop;
 pub mod gesture;
 pub mod input;
+mod messages;
+pub mod open;
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -79,7 +81,8 @@ impl ActionExecutor for FixtureExecutor {
 
 fn receipt_for(action: &Action) -> Receipt {
     let kind = match action.operation {
-        Operation::Invoke => ChangeKind::Invoked,
+        Operation::Invoke | Operation::DoubleClick => ChangeKind::Invoked,
+        Operation::Focus => ChangeKind::FocusChanged,
         Operation::SetValue(_) | Operation::Append(_) | Operation::AppendSpoken(_) => {
             ChangeKind::ValueChanged
         }

@@ -431,6 +431,8 @@ fn decode_anchor(role: &str, name: &str) -> Option<Anchor> {
 fn encode_operation(operation: &Operation) -> String {
     match operation {
         Operation::Invoke => "invoke".into(),
+        Operation::DoubleClick => "double-click".into(),
+        Operation::Focus => "focus".into(),
         Operation::SetValue(value) => format!("set\t{}", escape(value)),
         Operation::Append(value) => format!("append\t{}", escape(value)),
         Operation::AppendSpoken(value) => format!("spoken-append\t{}", escape(value)),
@@ -444,6 +446,8 @@ fn encode_operation(operation: &Operation) -> String {
 fn decode_operation(fields: &[&str]) -> Option<Operation> {
     Some(match fields {
         ["invoke"] => Operation::Invoke,
+        ["double-click"] => Operation::DoubleClick,
+        ["focus"] => Operation::Focus,
         ["set", value] => Operation::SetValue(value.to_string()),
         ["append", value] => Operation::Append(value.to_string()),
         ["spoken-append", value] => Operation::AppendSpoken(value.to_string()),

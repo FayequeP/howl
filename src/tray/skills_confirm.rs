@@ -4,16 +4,26 @@
 //! for that answer.
 
 use crate::{
-    activity_log::{Answer, Entry, HIDDEN_INSTRUCTION, HIDDEN_TEXT, STOPPED_ANSWER},
+    activity_log::{
+        Answer, CHARACTER_KEY, Entry, HIDDEN_INSTRUCTION, STOPPED_ANSWER, Typed, control_text,
+        types_a_character,
+    },
     shell::brief,
 };
-use howlpc::{safety::contract::Impact, skills::replay::Confirmation};
+use howlpc::{
+    actions::{contract::Operation, open},
+    safety::contract::Impact,
+    skills::{replay::Confirmation, task::Part},
+    uia::contract::Role,
+};
 use std::{sync::mpsc, time::SystemTime};
 
 /// One replay step waiting for the person's answer.
 pub struct SavedStepQuestion {
     pub task: String,
     pub request: Confirmation,
+    /// The text the replay typed before this step.
+    pub typed: Typed,
     pub reply: mpsc::Sender<Answer>,
 }
 
@@ -40,24 +50,19 @@ impl SavedStepQuestion {
         text
     }
 
-    /// The activity log's record of the answer. Text the step would type is never in it.
+    /// The activity log's record of the answer. Text the step would type, or the replay
+    /// typed before it, is never in it.
     pub fn entry(&self, answer: Answer, limit_seconds: u64) -> Entry {
-        let description = &self.request.description;
-        let description = match self.request.value.as_deref() {
-            Some(value) if !value.is_empty() && description.contains(value) => {
-                description.replace(value, HIDDEN_TEXT)
-            }
-            Some(_) => HIDDEN_INSTRUCTION.to_owned(),
-            None => match opens_first(description) {
-                Some(app) => format!("open {app} first"),
-                None => description.clone(),
-            },
-        };
+        let description = logged(
+            self.request.description.parts(),
+            &self.typed,
+            self.request.value.as_deref(),
+        );
         Entry {
             at: SystemTime::now(),
             instruction: format!(
                 "replay \"{}\", step {}: {description}",
-                self.task,
+                open::for_log(&self.task),
                 self.request.step + 1
             ),
             control: "-".into(),
@@ -79,21 +84,59 @@ impl SavedStepQuestion {
     }
 }
 
-/// The app in a question about opening it before a step, "open <app> for <step>". The
-/// step's own description can hold the text it types, so only the app is kept.
-fn opens_first(description: &str) -> Option<&str> {
-    description
-        .strip_prefix("open ")?
-        .split_once(" for ")
-        .map(|(app, _)| app)
+/// A step's description as the log writes it, built one part at a time: Howl's own
+/// words as they are, each part the person or an app gave without the text in `typed`
+/// or `value`, which the step types, and a control named as a step line names it. A
+/// question about opening an app first keeps only the app, since the step after it can
+/// hold the text it types; a character key is never named; and a step whose value is in
+/// none of its given parts is hidden whole.
+fn logged(parts: &[Part], typed: &Typed, value: Option<&str>) -> String {
+    if let [Part::Words(open), Part::Given(app), Part::Words(then), ..] = parts
+        && open == "open "
+        && then == " for "
+    {
+        return format!("open {} first", typed.hide(app));
+    }
+    let keys = |part: &Part| matches!(part, Part::Keys(keys) if types_a_character(keys));
+    if parts.iter().any(keys) {
+        return CHARACTER_KEY.to_owned();
+    }
+    let holds = |part: &Part| match (part, value) {
+        (Part::Given(text), Some(value)) => {
+            Typed::default().hide_with(text, Some(value)) != Typed::default().hide(text)
+        }
+        _ => false,
+    };
+    if value.is_some() && !parts.iter().any(holds) {
+        return HIDDEN_INSTRUCTION.to_owned();
+    }
+    let typing = value.map(|value| Operation::SetValue(value.to_owned()));
+    parts
+        .iter()
+        .map(|part| match part {
+            Part::Given(text) => typed.hide_with(text, value),
+            Part::Words(text) | Part::Keys(text) => text.clone(),
+            Part::Control { role, name } => {
+                let label = control_text(name, *role, typing.as_ref(), typed, "");
+                match role {
+                    _ if typed.names_a_window(name) => label,
+                    Role::Button => format!("button \"{label}\""),
+                    Role::Checkbox => format!("checkbox \"{label}\""),
+                    Role::Edit | Role::Document | Role::Other => label,
+                }
+            }
+        })
+        .collect()
 }
 
 /// Hand the question to the window thread through `post` and wait for the answer. Only
 /// OK clicked in time approves; a question the window thread drops counts as no. A
 /// stopped replay asks nothing, and a yes that arrives once it is stopped is no.
+/// `typed` is the text the replay typed before, kept out of the log's record.
 pub fn ask_through(
     task: &str,
     request: &Confirmation,
+    typed: &Typed,
     stopped: &dyn Fn() -> bool,
     post: &dyn Fn(Box<SavedStepQuestion>),
 ) -> bool {
@@ -104,6 +147,7 @@ pub fn ask_through(
     post(Box::new(SavedStepQuestion {
         task: task.to_owned(),
         request: request.clone(),
+        typed: typed.clone(),
         reply,
     }));
     answer.recv() == Ok(Answer::Approved) && !stopped()
@@ -113,13 +157,22 @@ pub fn ask_through(
 mod tests {
     use super::*;
     use crate::safety_controls::CONFIRM_TIMEOUT;
+    use howlpc::skills::task::{Description, TaskOperation, TaskStep, Template};
 
     fn request(value: Option<&str>) -> Confirmation {
         Confirmation {
             step: 1,
             description: match value {
-                Some(value) => format!("type \"{value}\" into field \"Message\""),
-                None => "press button \"Delete draft\"".into(),
+                Some(value) => TaskStep::Control {
+                    anchor: howlpc::skills::contract::Anchor {
+                        role: howlpc::uia::contract::Role::Edit,
+                        name: "Message".into(),
+                    },
+                    operation: TaskOperation::Set(Template::literal(value)),
+                    impact: Impact::Send,
+                }
+                .description(),
+                None => press("Delete draft").description(),
             },
             impact: if value.is_some() {
                 Impact::Send
@@ -130,17 +183,179 @@ mod tests {
         }
     }
 
+    /// The log line of a declined question about `step`, after the replay typed `typed`.
+    fn logged_question(step: &TaskStep, typed: &[&str]) -> String {
+        question_line(
+            Confirmation {
+                step: 2,
+                description: step.description(),
+                impact: Impact::Delete,
+                value: None,
+            },
+            typed,
+        )
+    }
+
+    /// The log line of a declined question described by `description`.
+    fn logged_question_about(description: Description) -> String {
+        question_line(
+            Confirmation {
+                step: 2,
+                description,
+                impact: Impact::Delete,
+                value: None,
+            },
+            &[],
+        )
+    }
+
+    /// The log line of a declined question about opening `app` before `step`.
+    fn logged_open_first(app: &str, step: &TaskStep, typed: &[&str]) -> String {
+        question_line(
+            Confirmation {
+                step: 2,
+                description: open_first(app, step),
+                impact: Impact::Unknown,
+                value: None,
+            },
+            typed,
+        )
+    }
+
+    fn question_line(request: Confirmation, values: &[&str]) -> String {
+        let mut typed = Typed::default();
+        for value in values {
+            typed.note(Some(&howlpc::actions::contract::Operation::SetValue(
+                (*value).into(),
+            )));
+        }
+        SavedStepQuestion {
+            task: "weekly note".into(),
+            request,
+            typed,
+            reply: mpsc::channel().0,
+        }
+        .entry(Answer::Declined, 30)
+        .line()
+    }
+
+    fn open_first(app: &str, step: &TaskStep) -> Description {
+        Description::default()
+            .words("open ")
+            .given(app)
+            .words(" for ")
+            .then(step.description())
+    }
+
+    fn press(name: &str) -> TaskStep {
+        TaskStep::Control {
+            anchor: howlpc::skills::contract::Anchor {
+                role: howlpc::uia::contract::Role::Button,
+                name: name.into(),
+            },
+            operation: TaskOperation::Invoke,
+            impact: Impact::Delete,
+        }
+    }
+
+    #[test]
+    fn a_replay_question_never_logs_mailto_data_in_the_task_name_or_a_control() {
+        let line = SavedStepQuestion {
+            task: "Weekly draft mailto:demo@example.invalid?body=SyntheticDraftBody".into(),
+            request: Confirmation {
+                step: 2,
+                description: press("Send mailto:demo@example.invalid?body=SyntheticDraftBody")
+                    .description(),
+                impact: Impact::Send,
+                value: None,
+            },
+            typed: Typed::default(),
+            reply: mpsc::channel().0,
+        }
+        .entry(Answer::Declined, 30)
+        .line();
+        assert!(line.contains("declined by you"), "{line}");
+        for value in ["demo@example.invalid", "SyntheticDraftBody"] {
+            assert!(!line.contains(value), "{line}");
+        }
+    }
+
+    /// A saved name that holds quotes is still one slot.
+    #[test]
+    fn a_replay_question_hides_typed_text_in_a_name_that_holds_quotes() {
+        let line = logged_question(&press("Search for \"4417\""), &["4417"]);
+        assert!(!line.contains("4417"), "{line}");
+        assert!(
+            line.contains("step 3: press button \"Search for \"[typed text hidden]\"\""),
+            "{line}"
+        );
+    }
+
+    /// The app a question would open first is its own slot, hidden from typed text too.
+    #[test]
+    fn a_replay_question_hides_typed_text_in_the_app_it_opens_first() {
+        let line = logged_open_first(
+            "C:\\Users\\me\\budget\\report.exe",
+            &press("Save"),
+            &["budget"],
+        );
+        assert!(!line.contains("budget"), "{line}");
+        assert!(
+            line.contains("step 3: open C:\\Users\\me\\[typed text hidden]\\report.exe first |"),
+            "{line}"
+        );
+    }
+
+    /// An edit is named by its kind, as a step line names it, since its saved name can be
+    /// what it held.
+    #[test]
+    fn a_replay_question_names_an_edit_by_its_kind() {
+        let client = howlpc::skills::contract::Anchor {
+            role: howlpc::uia::contract::Role::Edit,
+            name: "Client 5973".into(),
+        };
+        let typing = TaskStep::Control {
+            anchor: client.clone(),
+            operation: TaskOperation::Set(Template::literal("x1y2")),
+            impact: Impact::Send,
+        };
+        let typing = question_line(
+            Confirmation {
+                step: 2,
+                description: typing.description(),
+                impact: Impact::Send,
+                value: Some("x1y2".into()),
+            },
+            &[],
+        );
+        let acting = logged_question_about(Description::acting_on(client.role, &client.name));
+        for line in [&typing, &acting] {
+            assert!(!line.contains("5973"), "{line}");
+        }
+        assert!(
+            typing.contains("step 3: type \"[typed text hidden]\" into edit box |"),
+            "{typing}"
+        );
+        assert!(acting.contains("step 3: act on edit box |"), "{acting}");
+    }
+
     /// The window thread: answers each question with `answer`, keeping the log line.
     fn answer_with(answer: Option<Answer>, request: &Confirmation) -> (bool, Option<String>) {
         let logged = std::sync::Mutex::new(None);
-        let approved = ask_through("weekly note", request, &|| false, &|question| {
-            let Some(answer) = answer else {
-                return;
-            };
-            *logged.lock().unwrap() =
-                Some(question.entry(answer, CONFIRM_TIMEOUT.as_secs()).line());
-            question.reply.send(answer).unwrap();
-        });
+        let approved = ask_through(
+            "weekly note",
+            request,
+            &Typed::default(),
+            &|| false,
+            &|question| {
+                let Some(answer) = answer else {
+                    return;
+                };
+                *logged.lock().unwrap() =
+                    Some(question.entry(answer, CONFIRM_TIMEOUT.as_secs()).line());
+                question.reply.send(answer).unwrap();
+            },
+        );
         (approved, logged.into_inner().unwrap())
     }
 
@@ -153,6 +368,80 @@ mod tests {
         assert!(line.contains("canceled, nothing was run"), "{line}");
         assert!(
             line.contains("replay \"weekly note\", step 2: press button \"Delete draft\""),
+            "{line}"
+        );
+    }
+
+    /// Text the replay typed before is hidden where the question repeats it as a whole
+    /// word or phrase; Howl's own words around it stay whole.
+    #[test]
+    fn a_replay_question_hides_earlier_typed_text_and_keeps_howls_words() {
+        let mut typed = Typed::default();
+        for value in ["e", "code 4417"] {
+            typed.note(Some(&howlpc::actions::contract::Operation::SetValue(
+                value.into(),
+            )));
+        }
+        let question = SavedStepQuestion {
+            task: "weekly note".into(),
+            request: Confirmation {
+                step: 2,
+                description: press("Delete code 4417").description(),
+                impact: Impact::Delete,
+                value: None,
+            },
+            typed,
+            reply: mpsc::channel().0,
+        };
+        let line = question.entry(Answer::Declined, 30).line();
+        assert!(
+            line.contains("step 3: press button \"Delete [typed text hidden]\" |"),
+            "{line}"
+        );
+    }
+
+    /// Text typed earlier is hidden only in the question's quoted parts, never in
+    /// Howl's own words around them.
+    #[test]
+    fn a_replay_question_keeps_howls_words_whole_after_short_typed_text() {
+        let mut typed = Typed::default();
+        typed.note(Some(&howlpc::actions::contract::Operation::SetValue(
+            "pre".into(),
+        )));
+        let question = SavedStepQuestion {
+            task: "weekly note".into(),
+            request: request(None),
+            typed,
+            reply: mpsc::channel().0,
+        };
+        let line = question.entry(Answer::Declined, 30).line();
+        assert!(
+            line.contains("step 2: press button \"Delete draft\" |"),
+            "{line}"
+        );
+    }
+
+    /// A replay question about a character key never names the key.
+    #[test]
+    fn a_replay_question_about_a_character_key_leaves_the_key_out() {
+        let question = SavedStepQuestion {
+            task: "weekly note".into(),
+            request: Confirmation {
+                step: 1,
+                description: TaskStep::Press {
+                    chord: "7".into(),
+                    impact: Impact::Unknown,
+                }
+                .description(),
+                impact: Impact::Unknown,
+                value: None,
+            },
+            typed: Typed::default(),
+            reply: mpsc::channel().0,
+        };
+        let line = question.entry(Answer::Declined, 30).line();
+        assert!(
+            line.contains("step 2: press 1 character key (key not logged) |"),
             "{line}"
         );
     }
@@ -173,9 +462,15 @@ mod tests {
     #[test]
     fn a_stopped_replay_asks_nothing_and_an_ok_after_stop_is_no() {
         let posted = std::cell::Cell::new(false);
-        let approved = ask_through("weekly note", &request(None), &|| true, &|_| {
-            posted.set(true);
-        });
+        let approved = ask_through(
+            "weekly note",
+            &request(None),
+            &Typed::default(),
+            &|| true,
+            &|_| {
+                posted.set(true);
+            },
+        );
         assert!(!approved);
         assert!(!posted.get(), "a stopped replay opens no question");
 
@@ -183,6 +478,7 @@ mod tests {
         let approved = ask_through(
             "weekly note",
             &request(None),
+            &Typed::default(),
             &|| stopped.get(),
             &|question| {
                 stopped.set(true);
@@ -209,16 +505,24 @@ mod tests {
         let (_, line) = answer_with(Some(Answer::Declined), &request(Some("hunter2-secret")));
         let line = line.unwrap();
         assert!(!line.contains("hunter2-secret"), "{line}");
-        assert!(line.contains(HIDDEN_TEXT), "{line}");
+        assert!(line.contains(crate::activity_log::HIDDEN_TEXT), "{line}");
     }
 
     #[test]
     fn a_question_to_open_an_app_first_never_logs_the_step_text() {
         let open_first = Confirmation {
             step: 0,
-            description:
-                "open powershell for type \"meet me at 5, code 4417\" into field \"Text editor\""
-                    .into(),
+            description: open_first(
+                "powershell",
+                &TaskStep::Control {
+                    anchor: howlpc::skills::contract::Anchor {
+                        role: howlpc::uia::contract::Role::Edit,
+                        name: "Text editor".into(),
+                    },
+                    operation: TaskOperation::Set(Template::literal("meet me at 5, code 4417")),
+                    impact: Impact::Routine,
+                },
+            ),
             impact: Impact::Unknown,
             value: None,
         };

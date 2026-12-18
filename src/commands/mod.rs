@@ -2,7 +2,9 @@ pub mod contract;
 pub mod explorer;
 pub mod gestures;
 pub mod guide;
+pub mod instant;
 pub mod preview;
+pub mod quick;
 pub mod speech;
 
 use crate::{
@@ -369,6 +371,7 @@ pub fn vocabulary(snapshot: &Snapshot) -> Vec<String> {
         GRAMMAR_WORDS,
         guide::GUIDE_WORDS,
         gestures::GESTURE_WORDS,
+        instant::Instant::WORDS,
         preview::PREVIEW_WORDS,
     ]
     .concat()
@@ -395,6 +398,7 @@ pub fn reads_as_instruction(text: &str) -> bool {
     }
     let window = every_control_named_in(text);
     gestures::resolve_gesture(text, &window) != gestures::GestureResolution::Unmatched
+        || instant::parse(text).is_some()
         || Grammar.resolve(text, &window) != Resolution::Unmatched
         || speech::SpeechResolver::default().resolve(text, &window) != Resolution::Unmatched
 }

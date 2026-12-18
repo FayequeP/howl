@@ -214,13 +214,34 @@ pub enum AppRef {
     Name(String),
     /// An absolute path to the program.
     Path(PathBuf),
+    /// What the shell opens, as a Start menu entry (`shell:AppsFolder\<id>`), folder,
+    /// file or link is opened. `program` is the process its window shows up in, when
+    /// known: a replay takes it from the window the step expects, so the window is told
+    /// apart by the same evidence the recorded launch used.
+    Shell {
+        target: String,
+        program: Option<String>,
+    },
 }
 
 impl AppRef {
+    /// The app exactly as it opens, for the planner finishing a replay; never for a log,
+    /// a question or a notice, which use [`AppRef::label`].
+    pub fn operand(&self) -> String {
+        match self {
+            AppRef::Shell { target, .. } => target.clone(),
+            app => app.label(),
+        }
+    }
+
+    /// The app as people and the activity log are told it: a shell target with a mail
+    /// draft's recipients and words, or a link's query, hidden (see
+    /// [`crate::actions::open::for_log`]).
     pub fn label(&self) -> String {
         match self {
             AppRef::Name(name) => name.clone(),
             AppRef::Path(path) => path.display().to_string(),
+            AppRef::Shell { target, .. } => crate::actions::open::for_log(target),
         }
     }
 }
@@ -290,14 +311,27 @@ impl WindowMatch<String> {
     }
 }
 
+impl<T: fmt::Display> WindowMatch<T> {
+    /// The window in words, with its title or program kept apart.
+    pub fn description(&self) -> Description {
+        let quoted = |before: &str, title: &T, after: &str| {
+            Description::default()
+                .words(format!("\"{before}"))
+                .given(title.to_string())
+                .words(format!("{after}\""))
+        };
+        match (&self.process, &self.title) {
+            (_, Some(TitleMatch::Exact(title))) => quoted("", title, ""),
+            (_, Some(TitleMatch::Contains(title))) => quoted("…", title, "…"),
+            (Some(process), None) => Description::default().given(process_stem(process)),
+            (None, None) => Description::default().words("any window"),
+        }
+    }
+}
+
 impl<T: fmt::Display> fmt::Display for WindowMatch<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match (&self.process, &self.title) {
-            (_, Some(TitleMatch::Exact(title))) => write!(f, "\"{title}\""),
-            (_, Some(TitleMatch::Contains(title))) => write!(f, "\"…{title}…\""),
-            (Some(process), None) => f.write_str(&process_stem(process)),
-            (None, None) => f.write_str("any window"),
-        }
+        self.description().fmt(f)
     }
 }
 
@@ -329,6 +363,8 @@ pub struct Place {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TaskOperation {
     Invoke,
+    DoubleClick,
+    Focus,
     Set(Template),
     Append(Template),
     AppendSpoken(Template),
@@ -346,6 +382,8 @@ impl TaskOperation {
         let text = |value: &str| Template::from_values(value, parameters);
         match operation {
             Operation::Invoke => TaskOperation::Invoke,
+            Operation::DoubleClick => TaskOperation::DoubleClick,
+            Operation::Focus => TaskOperation::Focus,
             Operation::SetValue(value) => TaskOperation::Set(text(value)),
             Operation::Append(value) => TaskOperation::Append(text(value)),
             Operation::AppendSpoken(value) => TaskOperation::AppendSpoken(text(value)),
@@ -369,6 +407,8 @@ impl TaskOperation {
     pub fn fill(&self, values: &Values) -> Result<Operation, MissingParameters> {
         Ok(match self {
             TaskOperation::Invoke => Operation::Invoke,
+            TaskOperation::DoubleClick => Operation::DoubleClick,
+            TaskOperation::Focus => Operation::Focus,
             TaskOperation::Set(value) => Operation::SetValue(value.fill(values)?),
             TaskOperation::Append(value) => Operation::Append(value.fill(values)?),
             TaskOperation::AppendSpoken(value) => Operation::AppendSpoken(value.fill(values)?),
@@ -401,6 +441,8 @@ impl TaskOperation {
                 folder: other,
             } => vec![item, other],
             TaskOperation::Invoke
+            | TaskOperation::DoubleClick
+            | TaskOperation::Focus
             | TaskOperation::Toggle
             | TaskOperation::Select
             | TaskOperation::Scroll { .. } => Vec::new(),
@@ -465,61 +507,165 @@ impl TaskStep {
     }
 }
 
-impl fmt::Display for TaskStep {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl TaskStep {
+    /// The step in words, with the text the person or an app gave kept apart.
+    pub fn description(&self) -> Description {
         match self {
             TaskStep::Control {
                 anchor, operation, ..
             } => {
-                let target = AnchorLabel(anchor);
+                let target = anchor_label(anchor.role, &anchor.name);
+                let quoted = |words: &str, text: String| {
+                    Description::default()
+                        .words(format!("{words} \""))
+                        .given(text)
+                        .words("\"")
+                };
                 match operation {
-                    TaskOperation::Invoke => write!(f, "press {target}"),
-                    TaskOperation::Set(value) => write!(f, "type \"{value}\" into {target}"),
+                    TaskOperation::Invoke => Description::default().words("press ").then(target),
+                    TaskOperation::DoubleClick => {
+                        Description::default().words("double-click ").then(target)
+                    }
+                    TaskOperation::Focus => Description::default().words("focus ").then(target),
+                    TaskOperation::Set(value) => quoted("type", value.to_string())
+                        .words(" into ")
+                        .then(target),
                     TaskOperation::Append(value) | TaskOperation::AppendSpoken(value) => {
-                        write!(f, "add \"{value}\" to {target}")
+                        quoted("add", value.to_string()).words(" to ").then(target)
                     }
-                    TaskOperation::Toggle => write!(f, "toggle {target}"),
-                    TaskOperation::Select => write!(f, "select {target}"),
-                    TaskOperation::Scroll { lines } => write!(f, "scroll {target} by {lines}"),
-                    TaskOperation::CreateFolder(name) => {
-                        write!(f, "create folder \"{name}\" in {target}")
-                    }
-                    TaskOperation::Rename { item, name } => {
-                        write!(f, "rename \"{item}\" to \"{name}\" in {target}")
-                    }
-                    TaskOperation::Move { item, folder } => {
-                        write!(f, "move \"{item}\" to \"{folder}\" in {target}")
-                    }
+                    TaskOperation::Toggle => Description::default().words("toggle ").then(target),
+                    TaskOperation::Select => Description::default().words("select ").then(target),
+                    TaskOperation::Scroll { lines } => Description::default()
+                        .words("scroll ")
+                        .then(target)
+                        .words(format!(" by {lines}")),
+                    TaskOperation::CreateFolder(name) => quoted("create folder", name.to_string())
+                        .words(" in ")
+                        .then(target),
+                    TaskOperation::Rename { item, name } => quoted("rename", item.to_string())
+                        .then(quoted(" to", name.to_string()))
+                        .words(" in ")
+                        .then(target),
+                    TaskOperation::Move { item, folder } => quoted("move", item.to_string())
+                        .then(quoted(" to", folder.to_string()))
+                        .words(" in ")
+                        .then(target),
                 }
             }
-            TaskStep::Check { role, name } => write!(
-                f,
-                "check that {} appears",
-                AnchorLabel(&Anchor {
-                    role: *role,
-                    name: name.to_string(),
-                })
-            ),
-            TaskStep::Open { app, .. } => write!(f, "open {}", app.label()),
-            TaskStep::SwitchTo(window) => write!(f, "switch to {window}"),
-            TaskStep::Press { chord, .. } => write!(f, "press {chord}"),
-            TaskStep::WaitFor { window, .. } => write!(f, "wait for window {window}"),
+            TaskStep::Check { role, name } => Description::default()
+                .words("check that ")
+                .then(anchor_label(*role, &name.to_string()))
+                .words(" appears"),
+            TaskStep::Open { app, .. } => Description::default().words("open ").given(app.label()),
+            TaskStep::SwitchTo(window) => Description::default()
+                .words("switch to ")
+                .then(window.description()),
+            TaskStep::Press { chord, .. } => Description::default().words("press ").keys(chord),
+            TaskStep::WaitFor { window, .. } => Description::default()
+                .words("wait for window ")
+                .then(window.description()),
         }
     }
 }
 
-struct AnchorLabel<'a>(&'a Anchor);
+impl TaskStep {
+    /// The step as the planner is told it when it finishes a replay: as it is described,
+    /// but with what an open opens exactly, so a link's query or a draft's words survive.
+    pub fn for_planner(&self) -> String {
+        match self {
+            TaskStep::Open { app, .. } => Description::default()
+                .words("open ")
+                .given(app.operand())
+                .to_string(),
+            step => step.to_string(),
+        }
+    }
+}
 
-impl fmt::Display for AnchorLabel<'_> {
+impl fmt::Display for TaskStep {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let role = match self.0.role {
-            Role::Button => "button",
-            Role::Edit => "field",
-            Role::Checkbox => "checkbox",
-            Role::Document => "document",
-            Role::Other => "item",
-        };
-        write!(f, "{role} \"{}\"", self.0.name)
+        self.description().fmt(f)
+    }
+}
+
+/// A control by its kind and its quoted name.
+fn anchor_label(role: Role, name: &str) -> Description {
+    Description::default().control(role, name)
+}
+
+/// A description in parts: Howl's own words, and the text the person or an app gave or
+/// the keys a step presses, kept apart so a record of it can write each one its own way.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Description(Vec<Part>);
+
+/// One part of a [`Description`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Part {
+    /// Howl's own words.
+    Words(String),
+    /// A name, value, title, app or path that the person or an app gave.
+    Given(String),
+    /// Keys a step presses.
+    Keys(String),
+    /// A control by its kind and its quoted name, which an app or the recording gave.
+    Control { role: Role, name: String },
+}
+
+impl Description {
+    /// Acting on the control `name`, of kind `role`, that a step was not saved with.
+    pub fn acting_on(role: Role, name: &str) -> Self {
+        Description::default().words("act on ").control(role, name)
+    }
+
+    pub fn words(self, words: impl Into<String>) -> Self {
+        self.push(Part::Words(words.into()))
+    }
+
+    pub fn given(self, text: impl Into<String>) -> Self {
+        self.push(Part::Given(text.into()))
+    }
+
+    pub fn control(self, role: Role, name: impl Into<String>) -> Self {
+        self.push(Part::Control {
+            role,
+            name: name.into(),
+        })
+    }
+
+    pub fn keys(self, keys: impl Into<String>) -> Self {
+        self.push(Part::Keys(keys.into()))
+    }
+
+    pub fn then(mut self, rest: Description) -> Self {
+        self.0.extend(rest.0);
+        self
+    }
+
+    pub fn parts(&self) -> &[Part] {
+        &self.0
+    }
+
+    fn push(mut self, part: Part) -> Self {
+        self.0.push(part);
+        self
+    }
+}
+
+impl fmt::Display for Description {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|part| match part {
+            Part::Words(text) | Part::Given(text) | Part::Keys(text) => f.write_str(text),
+            Part::Control { role, name } => {
+                let kind = match role {
+                    Role::Button => "button",
+                    Role::Edit => "field",
+                    Role::Checkbox => "checkbox",
+                    Role::Document => "document",
+                    Role::Other => "item",
+                };
+                write!(f, "{kind} \"{name}\"")
+            }
+        })
     }
 }
 

@@ -1,8 +1,29 @@
+use crate::vision::Area;
+
 /// Step and action ids are small whole numbers the model writes; control ids come
 /// from the controls table the observer produced for the current turn.
 pub type StepId = u32;
 pub type ActId = u32;
 pub type ControlId = u32;
+
+/// A pixel of the screenshot the model was shown this turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Point {
+    pub x: u32,
+    pub y: u32,
+}
+
+/// What the pointer does at a point of the screenshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pointer {
+    Click,
+    Double,
+    Hover,
+    /// Scroll by this many lines; negative scrolls up.
+    Scroll(i32),
+    /// Press at the point, move to this one and release.
+    Drag(Point),
+}
 
 /// The planner's own action vocabulary. It maps onto the executor's operations
 /// at the boundary, so the planner does not depend on any one executor.
@@ -10,6 +31,18 @@ pub type ControlId = u32;
 pub enum Op {
     Click {
         control: ControlId,
+    },
+    /// Double-click `control`, to open the item or file it stands for.
+    Double {
+        control: ControlId,
+    },
+    /// Put the keyboard focus on `control`, such as a field before pressing keys.
+    Focus {
+        control: ControlId,
+    },
+    /// Do nothing for `ms` milliseconds, then look at the screen again.
+    Wait {
+        ms: u32,
     },
     Type {
         control: ControlId,
@@ -33,10 +66,31 @@ pub enum Op {
     Open {
         app: String,
     },
+    /// Bring an open window to the front by its title or app name, launching nothing.
+    Switch {
+        window: String,
+    },
     /// Drag `control` and drop it onto `onto`.
     Drag {
         control: ControlId,
         onto: ControlId,
+    },
+    /// Use the pointer at a point of the screenshot. `what` is the model's name for
+    /// what is there; it can make Howl ask, never keep it from asking.
+    Point {
+        at: Point,
+        pointer: Pointer,
+        what: String,
+    },
+    /// Show the model a fresh screenshot next turn: the whole window, or that part of
+    /// this turn's screenshot enlarged.
+    Inspect {
+        area: Option<Area>,
+    },
+    /// Put a picture of `area` of the screenshot on the clipboard, for the user to
+    /// paste, only when the user asked to copy.
+    Copy {
+        area: Area,
     },
 }
 
@@ -44,26 +98,54 @@ impl Op {
     pub fn verb(&self) -> &'static str {
         match self {
             Op::Click { .. } => "click",
+            Op::Double { .. } => "double",
+            Op::Focus { .. } => "focus",
+            Op::Wait { .. } => "wait",
             Op::Type { .. } => "type",
             Op::Toggle { .. } => "toggle",
             Op::Select { .. } => "select",
             Op::Press { .. } => "press",
             Op::Scroll { .. } => "scroll",
             Op::Open { .. } => "open",
+            Op::Switch { .. } => "switch",
             Op::Drag { .. } => "drag",
+            Op::Point { pointer, .. } => match pointer {
+                Pointer::Click => "click",
+                Pointer::Double => "double",
+                Pointer::Hover => "hover",
+                Pointer::Scroll(_) => "scroll",
+                Pointer::Drag(_) => "drag",
+            },
+            Op::Inspect { .. } => "inspect",
+            Op::Copy { .. } => "copy",
         }
+    }
+
+    /// Whether the action needs a model that sees the screenshot.
+    pub fn sees(&self) -> bool {
+        matches!(
+            self,
+            Op::Point { .. } | Op::Inspect { .. } | Op::Copy { .. }
+        )
     }
 
     pub fn control(&self) -> Option<ControlId> {
         match self {
             Op::Click { control }
+            | Op::Double { control }
+            | Op::Focus { control }
             | Op::Type { control, .. }
             | Op::Toggle { control }
             | Op::Select { control, .. }
             | Op::Scroll { control, .. }
             | Op::Drag { control, .. } => Some(*control),
             Op::Press { control, .. } => *control,
-            Op::Open { .. } => None,
+            Op::Open { .. }
+            | Op::Switch { .. }
+            | Op::Wait { .. }
+            | Op::Point { .. }
+            | Op::Inspect { .. }
+            | Op::Copy { .. } => None,
         }
     }
 
@@ -75,16 +157,38 @@ impl Op {
         }
     }
 
+    /// Aim a click, double-click, focus, typing or toggle at `id`, once its named
+    /// control is found.
+    pub fn aim(&mut self, id: ControlId) {
+        if let Op::Click { control }
+        | Op::Double { control }
+        | Op::Focus { control }
+        | Op::Type { control, .. }
+        | Op::Toggle { control } = self
+        {
+            *control = id;
+        }
+    }
+
     /// What the action does, independent of its id and step, for the repeat guard.
     pub fn signature(&self) -> String {
         match self {
             Op::Click { control } | Op::Toggle { control } => format!("{} {control}", self.verb()),
+            Op::Double { control } => format!("double {control}"),
+            Op::Focus { control } => format!("focus {control}"),
+            Op::Wait { ms } => format!("wait {ms}"),
             Op::Type { control, text } => format!("type {control} {text:?}"),
             Op::Select { control, option } => format!("select {control} {option:?}"),
             Op::Press { control, keys } => format!("press {control:?} {keys}"),
             Op::Scroll { control, lines } => format!("scroll {control} {lines}"),
             Op::Open { app } => format!("open {app:?}"),
+            Op::Switch { window } => format!("switch {window:?}"),
             Op::Drag { control, onto } => format!("drag {control} {onto}"),
+            Op::Point { at, pointer, .. } => {
+                format!("{} at {},{} {pointer:?}", self.verb(), at.x, at.y)
+            }
+            Op::Inspect { area } => format!("inspect {area:?}"),
+            Op::Copy { area } => format!("copy {area:?}"),
         }
     }
 }
@@ -97,7 +201,15 @@ pub struct Action {
     /// A question the model wants asked first. It can add an approval prompt,
     /// never remove one.
     pub confirm: Option<String>,
+    /// The visible name of the control, for a control on a screen an earlier action
+    /// will open. Until the action plays and the name is found on screen, `op` is
+    /// aimed at [`UNAIMED`].
+    pub name: Option<String>,
 }
+
+/// The control of an action that names its control and has not been aimed yet. No
+/// control has this id.
+pub const UNAIMED: ControlId = 0;
 
 pub(crate) const MODIFIERS: [&str; 4] = ["ctrl", "alt", "shift", "win"];
 

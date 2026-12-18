@@ -452,7 +452,7 @@ fn a_menu_without_the_item_is_reported_as_opened_and_not_retried() {
 
 #[test]
 fn the_log_names_every_control_a_gesture_touches() {
-    use crate::activity_log::Entry;
+    use crate::activity_log::{Entry, Typed};
     let mut desk = Desk::new(
         &[
             ("File", Role::Other),
@@ -475,8 +475,8 @@ fn the_log_names_every_control_a_gesture_touches() {
         fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
             Proceed::Act
         }
-        fn step_done(&mut self, clause: &str, report: &Report) {
-            let entry = Entry::step(clause, report);
+        fn step_done(&mut self, clause: &str, report: &Report, typed: &Typed) {
+            let entry = Entry::step_after(clause, report, typed);
             self.0.push((entry.action, entry.control));
         }
     }
@@ -598,7 +598,7 @@ fn a_drag_that_moved_nothing_says_it_failed_not_done() {
     let result = approve(&mut desk, &asked.confirmation.expect("a move asks"));
     assert_eq!(
         result.outcome,
-        StepOutcome::ActionFailed(ActionError::Unavailable)
+        StepOutcome::ActionFailed(ActionError::Interrupted)
     );
     assert!(!result.message.contains("Done"), "{}", result.message);
 }

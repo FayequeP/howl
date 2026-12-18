@@ -2,7 +2,10 @@
 
 use std::{
     cell::RefCell,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -31,6 +34,11 @@ pub enum InputStep {
     Press(Held),
     Release(Held),
     Pause(Duration),
+    /// Turn the mouse wheel where the pointer is by this many lines; negative scrolls up.
+    Wheel(i32),
+    /// Type one character as a Unicode key press and release in one call, so nothing
+    /// stays held and a surrogate pair is never split.
+    Type(char),
 }
 
 pub trait InputSink {
@@ -59,12 +67,84 @@ pub enum PlayError {
     StillHeld,
 }
 
+/// How played input ended early, and whether any of it went out first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unplayed {
+    pub error: PlayError,
+    /// The system took at least one step, so the input may have acted.
+    pub sent: bool,
+}
+
 const PAUSE_SLICE: Duration = Duration::from_millis(10);
 const RELEASE_ATTEMPTS: usize = 5;
 const RELEASE_RETRY: Duration = Duration::from_millis(10);
 
 /// How many input sequences are being played right now, on any thread.
 static PLAYING: AtomicUsize = AtomicUsize::new(0);
+
+/// What typing in front asks the app that runs the command, and tells it.
+pub trait DriveControl: Send + Sync {
+    /// The user stopped or paused the command, so no further key may go out.
+    fn halted(&self) -> bool;
+    /// Howl started (`true`) or ended (`false`) typing in front.
+    fn driving(&self, on: bool);
+    /// The typing ended before its last key though the user neither stopped nor paused
+    /// it, such as when its window left the front. The command pauses.
+    fn interrupted(&self);
+}
+
+static DRIVE_CONTROL: Mutex<Option<Arc<dyn DriveControl>>> = Mutex::new(None);
+
+/// Set what [`drive`] checks between keys; `None` when no app watches the command.
+pub fn set_drive_control(control: Option<Arc<dyn DriveControl>>) {
+    *DRIVE_CONTROL.lock().unwrap_or_else(PoisonError::into_inner) = control;
+}
+
+/// Play `steps` that type in front, with [`play_cancellable`]'s guarantees. Before every
+/// step, the first included, the command must not be stopped or paused and `in_front`
+/// must hold. An early end the user did not ask for pauses the command.
+pub fn drive(
+    sink: &mut dyn InputSink,
+    steps: &[InputStep],
+    in_front: &dyn Fn() -> bool,
+    ready: &dyn Fn() -> bool,
+    deadline: Instant,
+) -> Result<(), Unplayed> {
+    let control = DRIVE_CONTROL
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    drive_with(control.as_deref(), sink, steps, in_front, ready, deadline)
+}
+
+fn drive_with(
+    control: Option<&dyn DriveControl>,
+    sink: &mut dyn InputSink,
+    steps: &[InputStep],
+    in_front: &dyn Fn() -> bool,
+    ready: &dyn Fn() -> bool,
+    deadline: Instant,
+) -> Result<(), Unplayed> {
+    let halted = || control.is_some_and(|control| control.halted());
+    if let Some(control) = control {
+        control.driving(true);
+    }
+    let played = play_cancellable(
+        sink,
+        steps,
+        &[],
+        &|| !halted() && in_front() && ready(),
+        &|| halted() || !in_front(),
+        deadline,
+    );
+    if let Some(control) = control {
+        control.driving(false);
+        if played.is_err() && !control.halted() {
+            control.interrupted();
+        }
+    }
+    played
+}
 
 /// Whether input steps are being played. While they are, the player owns every key and
 /// button it pressed and releases them itself, cancelling first when it ends early (a
@@ -91,6 +171,17 @@ impl Drop for Playing {
 }
 
 thread_local! {
+    /// Set while `stop` is asked whether Howl may let go of a mouse button.
+    static RELEASING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the steps on this thread are about to let go of a mouse button, while they
+/// ask whether to stop: where the pointer is now is where a drag drops.
+pub fn releasing() -> bool {
+    RELEASING.with(std::cell::Cell::get)
+}
+
+thread_local! {
     /// Releases the system refused, retried before the next input on this thread. An
     /// executor sends all its input from the one thread its UI Automation objects live on.
     static UNRELEASED: RefCell<Vec<Held>> = const { RefCell::new(Vec::new()) };
@@ -106,7 +197,7 @@ pub fn play(
     stop: &dyn Fn() -> bool,
     deadline: Instant,
 ) -> Result<(), PlayError> {
-    play_cancellable(sink, steps, &[], &|| true, stop, deadline)
+    play_cancellable(sink, steps, &[], &|| true, stop, deadline).map_err(|unplayed| unplayed.error)
 }
 
 /// [`play`], with `cancel` sent before the releases when the steps end early while
@@ -125,25 +216,31 @@ pub fn play_cancellable(
     ready: &dyn Fn() -> bool,
     stop: &dyn Fn() -> bool,
     deadline: Instant,
-) -> Result<(), PlayError> {
+) -> Result<(), Unplayed> {
     let _playing = Playing::start();
+    let unsent = |error| Unplayed { error, sent: false };
     if !release_unreleased(sink) {
-        return Err(PlayError::StillHeld);
+        return Err(unsent(PlayError::StillHeld));
     }
     if !ready() {
-        return Err(PlayError::Rejected);
+        return Err(unsent(PlayError::Rejected));
     }
     let mut holding = Holding {
         sink,
         held: Vec::new(),
         cancel,
         finished: false,
+        sent: false,
     };
     let result = holding.run(steps, stop, deadline);
-    if !holding.finish(result.is_err()) {
-        return Err(PlayError::StillHeld);
-    }
-    result
+    let result = match holding.finish(result.is_err()) {
+        true => result,
+        false => Err(PlayError::StillHeld),
+    };
+    result.map_err(|error| Unplayed {
+        error,
+        sent: holding.sent,
+    })
 }
 
 /// Retry releases refused earlier. True when nothing is left held.
@@ -163,6 +260,8 @@ struct Holding<'a> {
     held: Vec<Held>,
     cancel: &'a [InputStep],
     finished: bool,
+    /// The system took at least one of the steps.
+    sent: bool,
 }
 
 impl Holding<'_> {
@@ -173,7 +272,11 @@ impl Holding<'_> {
         deadline: Instant,
     ) -> Result<(), PlayError> {
         for &step in steps {
-            if stop() {
+            let releasing = matches!(step, InputStep::Release(Held::Mouse(_)));
+            RELEASING.with(|flag| flag.set(releasing));
+            let stopped = stop();
+            RELEASING.with(|flag| flag.set(false));
+            if stopped {
                 return Err(PlayError::Stopped);
             }
             if Instant::now() >= deadline {
@@ -200,23 +303,25 @@ impl Holding<'_> {
                     if !self.held.contains(&input) {
                         self.held.push(input);
                     }
-                    if !self.sink.send(step) {
-                        return Err(PlayError::Rejected);
-                    }
+                    self.send(step)?;
                 }
                 InputStep::Release(input) => {
-                    if !self.sink.send(step) {
-                        return Err(PlayError::Rejected);
-                    }
+                    self.send(step)?;
                     self.held.retain(|&other| other != input);
                 }
-                InputStep::MoveTo { .. } => {
-                    if !self.sink.send(step) {
-                        return Err(PlayError::Rejected);
-                    }
+                InputStep::MoveTo { .. } | InputStep::Wheel(_) | InputStep::Type(_) => {
+                    self.send(step)?
                 }
             }
         }
+        Ok(())
+    }
+
+    fn send(&mut self, step: InputStep) -> Result<(), PlayError> {
+        if !self.sink.send(step) {
+            return Err(PlayError::Rejected);
+        }
+        self.sent = true;
         Ok(())
     }
 
@@ -242,6 +347,7 @@ impl Holding<'_> {
                     InputStep::MoveTo { .. } => {
                         self.sink.send_cleanup(step);
                     }
+                    InputStep::Wheel(_) | InputStep::Type(_) => {}
                 }
             }
         }
@@ -327,6 +433,39 @@ pub fn drag_steps(from: (i32, i32), to: (i32, i32)) -> Vec<InputStep> {
         InputStep::Release(Held::Mouse(Button::Left)),
     ]);
     steps
+}
+
+/// The pause between typed characters. Text sent as one burst of Unicode key events
+/// lost and repeated characters in Windows 11 Notepad, while one character per call
+/// this far apart arrived exactly (freefall issue 939).
+pub const TYPE_GAP: Duration = Duration::from_millis(15);
+
+/// The most characters one action types in front: about 15 s at one per [`TYPE_GAP`].
+pub const MAX_TYPED_CHARS: usize = 1_000;
+
+/// Type `text` one character at a time, [`TYPE_GAP`] apart; `None` when that is more than
+/// [`MAX_TYPED_CHARS`] characters.
+pub fn typing_steps(text: &str) -> Option<Vec<InputStep>> {
+    if text.chars().count() > MAX_TYPED_CHARS {
+        return None;
+    }
+    let mut steps = Vec::new();
+    for character in text.chars() {
+        if !steps.is_empty() {
+            steps.push(InputStep::Pause(TYPE_GAP));
+        }
+        steps.push(InputStep::Type(character));
+    }
+    Some(steps)
+}
+
+/// Move to a point and turn the wheel there.
+pub fn scroll_steps(at: (i32, i32), lines: i32) -> Vec<InputStep> {
+    vec![
+        InputStep::MoveTo { x: at.0, y: at.1 },
+        InputStep::Pause(Duration::from_millis(30)),
+        InputStep::Wheel(lines),
+    ]
 }
 
 /// Move to a point and click once or twice with one button.
@@ -435,6 +574,177 @@ mod tests {
     }
 
     #[test]
+    fn typed_text_goes_out_one_character_at_a_time_at_least_a_gap_apart() {
+        struct Timed(Vec<(InputStep, Instant)>);
+        impl InputSink for Timed {
+            fn send(&mut self, step: InputStep) -> bool {
+                self.0.push((step, Instant::now()));
+                true
+            }
+        }
+        let mut sink = Timed(Vec::new());
+        let text = "Hi \u{1F43A}!";
+        assert_eq!(
+            play(&mut sink, &typing_steps(text).unwrap(), &|| false, later()),
+            Ok(())
+        );
+        let typed: Vec<_> = sink.0.iter().map(|(step, _)| *step).collect();
+        assert_eq!(
+            typed,
+            text.chars().map(InputStep::Type).collect::<Vec<_>>(),
+            "one step per character, a surrogate pair included"
+        );
+        for pair in sink.0.windows(2) {
+            assert!(pair[1].1 - pair[0].1 >= TYPE_GAP);
+        }
+    }
+
+    #[test]
+    fn at_most_the_cap_is_typed_counting_every_character_that_goes_out() {
+        let most = "b".repeat(MAX_TYPED_CHARS);
+        assert_eq!(
+            typing_steps(&most).map(|steps| typed(&steps).len()),
+            Some(MAX_TYPED_CHARS)
+        );
+        assert_eq!(
+            typing_steps(&format!(" {most}")),
+            None,
+            "a separator counts too"
+        );
+    }
+
+    #[test]
+    fn a_stop_while_typing_leaves_the_rest_untyped() {
+        let mut sink = Recorder::default();
+        let sent = sink.sent.clone();
+        let stop = || sent.borrow().len() == 2;
+        assert_eq!(
+            play(&mut sink, &typing_steps("hello").unwrap(), &stop, later()),
+            Err(PlayError::Stopped)
+        );
+        assert_eq!(
+            sent.borrow().as_slice(),
+            [InputStep::Type('h'), InputStep::Type('e')]
+        );
+    }
+
+    #[derive(Default)]
+    struct Command {
+        halted: std::sync::atomic::AtomicBool,
+        events: Mutex<Vec<&'static str>>,
+    }
+
+    impl Command {
+        fn halt(&self) {
+            self.halted.store(true, Ordering::SeqCst);
+        }
+
+        fn events(&self) -> Vec<&'static str> {
+            self.events.lock().unwrap().clone()
+        }
+    }
+
+    impl DriveControl for Command {
+        fn halted(&self) -> bool {
+            self.halted.load(Ordering::SeqCst)
+        }
+        fn driving(&self, on: bool) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(if on { "driving" } else { "done" });
+        }
+        fn interrupted(&self) {
+            self.events.lock().unwrap().push("paused");
+        }
+    }
+
+    fn drive_text(command: &Command, sink: &mut Recorder, in_front: &dyn Fn() -> bool) -> bool {
+        let mut steps = vec![
+            InputStep::Press(Held::Key(0x11)),
+            InputStep::Press(Held::Key(0x41)),
+            InputStep::Release(Held::Key(0x41)),
+            InputStep::Release(Held::Key(0x11)),
+        ];
+        steps.extend(typing_steps("abc").unwrap());
+        drive_with(Some(command), sink, &steps, in_front, &|| true, later()).is_ok()
+    }
+
+    fn typed(sent: &[InputStep]) -> String {
+        sent.iter()
+            .filter_map(|step| match step {
+                InputStep::Type(character) => Some(*character),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_stop_or_pause_before_the_first_key_sends_nothing() {
+        let command = Command::default();
+        command.halt();
+        let mut sink = Recorder::default();
+        assert!(!drive_text(&command, &mut sink, &|| true));
+        assert!(sink.sent.borrow().is_empty());
+        assert_eq!(command.events(), ["driving", "done"]);
+    }
+
+    #[test]
+    fn a_stop_or_pause_mid_line_types_nothing_further_and_lets_go_of_keys() {
+        let command = Command::default();
+        let mut sink = Recorder::default();
+        let sent = sink.sent.clone();
+        let mut steps = typing_steps("abc").unwrap();
+        steps.insert(0, InputStep::Press(Held::Key(0x10)));
+        steps.push(InputStep::Release(Held::Key(0x10)));
+        let stop_after_a = || {
+            if typed(&sent.borrow()) == "a" {
+                command.halt();
+            }
+            true
+        };
+        assert!(
+            drive_with(
+                Some(&command),
+                &mut sink,
+                &steps,
+                &stop_after_a,
+                &|| true,
+                later()
+            )
+            .is_err()
+        );
+        assert_eq!(typed(&sent.borrow()), "a");
+        assert!(still_held(&sent.borrow()).is_empty());
+        assert_eq!(
+            command.events(),
+            ["driving", "done"],
+            "the user's own stop or pause needs no second pause"
+        );
+    }
+
+    #[test]
+    fn the_window_leaving_the_front_ends_the_typing_and_pauses_the_command() {
+        let command = Command::default();
+        let mut sink = Recorder::default();
+        let sent = sink.sent.clone();
+        let in_front = || typed(&sent.borrow()).len() < 2;
+        assert!(!drive_text(&command, &mut sink, &in_front));
+        assert_eq!(typed(&sent.borrow()), "ab");
+        assert!(still_held(&sent.borrow()).is_empty());
+        assert_eq!(command.events(), ["driving", "done", "paused"]);
+    }
+
+    #[test]
+    fn finished_typing_says_so_and_pauses_nothing() {
+        let command = Command::default();
+        let mut sink = Recorder::default();
+        assert!(drive_text(&command, &mut sink, &|| true));
+        assert_eq!(typed(&sink.sent.borrow()), "abc");
+        assert_eq!(command.events(), ["driving", "done"]);
+    }
+
+    #[test]
     fn a_deadline_during_a_drag_releases_the_button() {
         let mut sink = Recorder::default();
         let sent = sink.sent.clone();
@@ -468,6 +778,40 @@ mod tests {
             }
             assert_eq!(result, Err(PlayError::Rejected));
         }
+    }
+
+    /// Input that ended early says whether the system took any of it first.
+    #[test]
+    fn input_that_ended_early_says_whether_any_of_it_went_out() {
+        let steps = drag_steps((0, 0), (40, 40));
+        let played = |sink: &mut Recorder, deadline| {
+            play_cancellable(sink, &steps, &[], &|| true, &|| false, deadline)
+        };
+        let refused = |refuse_at| Recorder {
+            refuse_at: Some(refuse_at),
+            ..Recorder::default()
+        };
+        assert_eq!(
+            played(&mut refused(0), later()),
+            Err(Unplayed {
+                error: PlayError::Rejected,
+                sent: false
+            })
+        );
+        assert_eq!(
+            played(&mut refused(2), later()),
+            Err(Unplayed {
+                error: PlayError::Rejected,
+                sent: true
+            })
+        );
+        assert_eq!(
+            played(&mut Recorder::default(), Instant::now()),
+            Err(Unplayed {
+                error: PlayError::TimedOut,
+                sent: false
+            })
+        );
     }
 
     #[test]
@@ -534,7 +878,13 @@ mod tests {
             &stop,
             later(),
         );
-        assert_eq!(result, Err(PlayError::Stopped));
+        assert_eq!(
+            result,
+            Err(Unplayed {
+                error: PlayError::Stopped,
+                sent: true
+            })
+        );
         let sent = sent.borrow();
         let escape = Held::Key(0x1B);
         assert_eq!(
@@ -636,7 +986,10 @@ mod tests {
         };
         assert_eq!(
             play_cancellable(&mut sink, &click, &[], &held_by_user, &|| false, later()),
-            Err(PlayError::StillHeld),
+            Err(Unplayed {
+                error: PlayError::StillHeld,
+                sent: false
+            }),
             "the button Howl left down is reported, not taken for the user's"
         );
         assert!(
@@ -648,7 +1001,10 @@ mod tests {
         sink.sent.clear();
         assert_eq!(
             play_cancellable(&mut sink, &click, &[], &held_by_user, &|| false, later()),
-            Err(PlayError::Rejected)
+            Err(Unplayed {
+                error: PlayError::Rejected,
+                sent: false
+            })
         );
         assert!(asked.get());
         assert_eq!(
@@ -684,7 +1040,13 @@ mod tests {
             },
             later(),
         );
-        assert_eq!(result, Err(PlayError::Stopped));
+        assert_eq!(
+            result,
+            Err(Unplayed {
+                error: PlayError::Stopped,
+                sent: true
+            })
+        );
         assert!(!sink.0.is_empty());
         assert!(
             sink.0.iter().all(|&owned| owned),
