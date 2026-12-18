@@ -1513,15 +1513,11 @@ impl State<'_, '_> {
             people,
             progress,
             timeout,
-            words,
-            typed,
             ..
         } = self;
         let mut operator = TaskOperator {
             people,
             progress,
-            words,
-            typed,
             approved,
             description,
             log_description,
@@ -1623,10 +1619,6 @@ impl State<'_, '_> {
 struct TaskOperator<'a, 'p> {
     people: &'a mut People<'p>,
     progress: &'a str,
-    /// The user's own instructions, as [`State`] keeps them.
-    words: &'a str,
-    /// The text the task typed before this step, as [`State`] keeps it.
-    typed: &'a Typed,
     approved: Option<Impact>,
     description: String,
     /// `description` as the activity log writes it: without the text it types or the
