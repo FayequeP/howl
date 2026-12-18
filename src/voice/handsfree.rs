@@ -12,8 +12,9 @@ use super::{
     streaming::{DecodeUpdate, MAX_SECONDS, PcmCapture, SAMPLE_RATE, SpeechDecoder},
 };
 
-/// What stops a running command when it is said on its own. The stop recognizer hears
-/// only these phrases, so all other speech is `[unk]`.
+/// What stops a running command when it is said on its own. The stop check runs on an
+/// open-vocabulary transcript and compares the whole utterance with these, so a stop
+/// word inside a longer sentence never matches.
 pub const STOP_PHRASES: [&str; 5] = ["stop", "cancel", "howl stop", "stop howl", "stop it"];
 
 /// A frame of audio the level is measured over: 30 ms.
@@ -133,9 +134,9 @@ pub enum ListenEvent {
 /// Listens on one microphone, in one [`Mode`] at a time.
 ///
 /// In [`Mode::Open`] the voice activity detector cuts the audio into utterances and
-/// each one is decoded as an instruction. In [`Mode::Stop`] every frame goes to a
-/// recognizer that knows only the stop phrases, and a segment that is exactly one of
-/// them stops the command. The microphone stays open across modes; the caller changes
+/// each one is decoded as an instruction. In [`Mode::Stop`] every frame goes to an
+/// open-vocabulary recognizer, and a segment that is exactly one of the stop phrases
+/// stops the command. The microphone stays open across modes; the caller changes
 /// the mode when the tray's state changes.
 pub struct Listen<C, O, S> {
     capture: C,
@@ -148,6 +149,9 @@ pub struct Listen<C, O, S> {
     events: VecDeque<ListenEvent>,
     /// Samples of the open microphone still to drop before listening.
     settle: usize,
+    /// Audio was heard while settling since the last stop segment, so that whole
+    /// segment is dropped, never cut in half.
+    segment_in_settle: bool,
     /// Quiet samples since the last speech with the microphone open.
     idle: usize,
     /// Samples fed to the open recognizer for this utterance.
@@ -169,6 +173,7 @@ impl<C: PcmCapture, O: SpeechDecoder, S: SpeechDecoder> Listen<C, O, S> {
             pre_roll: VecDeque::new(),
             events: VecDeque::new(),
             settle: 0,
+            segment_in_settle: false,
             idle: 0,
             utterance: 0,
             stop_started: false,
@@ -204,6 +209,7 @@ impl<C: PcmCapture, O: SpeechDecoder, S: SpeechDecoder> Listen<C, O, S> {
         self.pre_roll.clear();
         self.events.clear();
         self.settle = 0;
+        self.segment_in_settle = false;
         self.idle = 0;
         self.utterance = 0;
         self.stop_started = false;
@@ -220,11 +226,13 @@ impl<C: PcmCapture, O: SpeechDecoder, S: SpeechDecoder> Listen<C, O, S> {
             return Ok(Some(event));
         }
         while let Some(pcm) = self.capture.read()? {
-            let pcm = self.after_settle(&pcm);
             match self.mode {
                 Mode::Off => {}
-                Mode::Stop => self.accept_stop(pcm)?,
-                Mode::Open => self.accept_open(pcm)?,
+                Mode::Stop => self.accept_stop(&pcm)?,
+                Mode::Open => {
+                    let pcm = self.after_settle(&pcm);
+                    self.accept_open(pcm)?;
+                }
             }
             if let Some(event) = self.events.pop_front() {
                 return Ok(Some(event));
@@ -248,12 +256,21 @@ impl<C: PcmCapture, O: SpeechDecoder, S: SpeechDecoder> Listen<C, O, S> {
             self.stop.start()?;
             self.stop_started = true;
         }
-        if let DecodeUpdate::Segment(text) = self.stop.accept(pcm)?
-            && !self.stopped
-            && is_stop_phrase(&text)
-        {
-            self.stopped = true;
-            self.events.push_back(ListenEvent::Stop);
+        if self.settle > 0 {
+            // Speech in the settle window may still be running into a segment after
+            // it, so a segment that follows is dropped whole, never cut in half. With
+            // no speech there, nothing was cut.
+            if pcm_level_percent(pcm) >= SPEECH_LEVEL_THRESHOLD {
+                self.segment_in_settle = true;
+            }
+            self.settle = self.settle.saturating_sub(pcm.len());
+        }
+        if let DecodeUpdate::Segment(text) = self.stop.accept(pcm)? {
+            let cut = mem::take(&mut self.segment_in_settle);
+            if !cut && !self.stopped && is_stop_phrase(&text) {
+                self.stopped = true;
+                self.events.push_back(ListenEvent::Stop);
+            }
         }
         Ok(())
     }

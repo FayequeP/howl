@@ -125,6 +125,16 @@ fn settled() -> Vec<i16> {
     silence(500)
 }
 
+/// A stop decoder's answers: five quiet partials, one per 100 ms chunk of the settle
+/// window, then `updates`.
+fn after_settle(updates: impl IntoIterator<Item = DecodeUpdate>) -> Decoder {
+    Decoder::answering(
+        (0..5)
+            .map(|_| DecodeUpdate::Partial(String::new()))
+            .chain(updates),
+    )
+}
+
 fn drain(listen: &mut Listen<Capture, Decoder, Decoder>) -> Vec<ListenEvent> {
     let mut events = Vec::new();
     while let Some(event) = listen.poll().expect("the fake microphone never fails") {
@@ -191,7 +201,7 @@ fn the_start_of_an_utterance_is_kept_from_just_before_it_was_heard() {
 fn the_tail_of_the_instruction_that_started_the_task_is_not_a_stop() {
     // The microphone opens for the stop watch right after the user let go of the
     // shortcut; what they were still saying must not stop the task it just started.
-    let stop = Decoder::answering([
+    let stop = after_settle([
         DecodeUpdate::Segment("stop".into()),
         DecodeUpdate::Segment("stop".into()),
     ]);
@@ -211,8 +221,32 @@ fn the_tail_of_the_instruction_that_started_the_task_is_not_a_stop() {
 }
 
 #[test]
+fn a_segment_cut_by_the_tail_discard_is_dropped_whole() {
+    // The first segment began inside the half second thrown away after the mode
+    // changed, so it is dropped whole rather than cut down to its second half, which
+    // could turn "don't stop" into "stop".
+    let stop = Decoder::answering((0..6).map(|n| match n {
+        4 | 5 => DecodeUpdate::Segment("stop".into()),
+        _ => DecodeUpdate::Partial(String::new()),
+    }));
+    let capture = Capture::default();
+    let mut listen = Listen::new(capture.clone(), Decoder::default(), stop);
+    listen.start().unwrap();
+    listen.set_mode(Mode::Stop);
+    // Speech in the discard window: the segment it runs into is dropped whole.
+    for _ in 0..4 {
+        capture.feed(speech(100));
+    }
+    // This chunk straddles the end of the discard window.
+    capture.feed(silence(200));
+    assert_eq!(drain(&mut listen), [], "a cut segment is no stop");
+    capture.feed(silence(100));
+    assert_eq!(drain(&mut listen), [ListenEvent::Stop]);
+}
+
+#[test]
 fn saying_stop_while_a_task_runs_stops_it() {
-    let stop = Decoder::answering([
+    let stop = after_settle([
         DecodeUpdate::Partial("stop".into()),
         DecodeUpdate::Segment("stop the music".into()),
         DecodeUpdate::Segment("howl".into()),
@@ -282,7 +316,7 @@ fn the_open_mic_closes_after_30s_idle() {
 fn changing_mode_forgets_the_utterance_it_was_hearing() {
     let capture = Capture::with([settled(), speech(300), silence(100)]);
     let open = Decoder::saying("half a sentence");
-    let stop = Decoder::answering([DecodeUpdate::Segment("stop".into())]);
+    let stop = after_settle([DecodeUpdate::Segment("stop".into())]);
     let mut listen = Listen::new(capture.clone(), open, stop);
     listen.start().unwrap();
     listen.set_mode(Mode::Open);
@@ -311,4 +345,87 @@ fn an_utterance_cut_at_thirty_seconds_is_still_sent() {
         drain(&mut listen),
         [ListenEvent::Utterance("a long instruction".into())]
     );
+}
+
+/// The real recognizer, as the roundtable probe ran it: a whole stop phrase stops, and
+/// a sentence with a stop word in it does not.
+#[cfg(windows)]
+mod real_vosk {
+    use super::*;
+    use howlpc::voice::{
+        pcm::{AudioFormat, PcmResampler, parse_wave_format},
+        windows::Vosk,
+    };
+    use std::{env, path::PathBuf, process::Command};
+
+    fn path(key: &str) -> PathBuf {
+        PathBuf::from(env::var_os(key).unwrap_or_else(|| panic!("missing {key}")))
+    }
+
+    /// The PCM of a WAV written by espeak-ng, resampled to the microphone's rate.
+    fn speech(text: &str) -> Vec<i16> {
+        let wav = Command::new("espeak-ng")
+            .args(["-v", "en-us", "-s", "150", "--stdout", text])
+            .output()
+            .expect("espeak-ng is installed")
+            .stdout;
+        let (format, data) = wav_pcm(&wav).expect("a WAV from espeak-ng");
+        PcmResampler::new(format, SAMPLE_RATE).convert_bytes(data)
+    }
+
+    fn wav_pcm(wav: &[u8]) -> Option<(AudioFormat, &[u8])> {
+        if wav.get(..4)? != b"RIFF" || wav.get(8..12)? != b"WAVE" {
+            return None;
+        }
+        let mut format = None;
+        let mut at = 12;
+        while at + 8 <= wav.len() {
+            let id = wav.get(at..at + 4)?;
+            let size = u32::from_le_bytes(wav.get(at + 4..at + 8)?.try_into().ok()?) as usize;
+            let body = wav.get(at + 8..at + 8 + size)?;
+            let field = |n: usize| body.get(n..n + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+            match id {
+                b"fmt " => {
+                    format = parse_wave_format(
+                        field(0)?,
+                        field(2)?,
+                        u32::from_le_bytes(body.get(4..8)?.try_into().ok()?),
+                        field(14)?,
+                        field(12)?,
+                        None,
+                    );
+                }
+                b"data" => return format.map(|format| (format, body)),
+                _ => {}
+            }
+            at += 8 + size + (size & 1);
+        }
+        None
+    }
+
+    #[test]
+    #[ignore = "requires the local Vosk runtime and model (VOSK_DLL, VOSK_MODEL) and espeak-ng"]
+    fn the_real_recognizer_only_stops_on_a_whole_stop_phrase() {
+        let open = Vosk::load(&path("VOSK_DLL"), &path("VOSK_MODEL")).unwrap();
+        let silence = vec![0; SAMPLE_RATE as usize];
+        for (text, stops) in [("stop", true), ("stop the music", false)] {
+            let mut audio = silence.clone();
+            audio.extend(speech(text));
+            audio.extend(&silence);
+            audio.extend(&silence);
+            let capture = Capture::with(audio.chunks(FRAME).map(<[i16]>::to_vec));
+            let mut listen = Listen::new(capture, open.open_vocabulary(), open.open_vocabulary());
+            listen.start().unwrap();
+            listen.set_mode(Mode::Stop);
+            let mut events = Vec::new();
+            while let Some(event) = listen.poll().unwrap() {
+                events.push(event);
+            }
+            assert_eq!(
+                events.contains(&ListenEvent::Stop),
+                stops,
+                "{text:?} -> {events:?}"
+            );
+        }
+    }
 }

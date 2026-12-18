@@ -8,7 +8,7 @@ use howlpc::{
     uia::contract::{Snapshot, TreeQuality},
     voice::{
         PhraseBiased,
-        handsfree::{Listen, ListenEvent, Mode, STOP_PHRASES},
+        handsfree::{Listen, ListenEvent, Mode},
         windows::{Microphone, Vosk},
     },
 };
@@ -42,7 +42,7 @@ pub enum Heard {
     /// The open microphone heard nothing for its idle limit.
     Idle,
     /// The microphone or the voice engine could not be used.
-    Failed(String),
+    Failed,
 }
 
 /// The tray's handle on the listener thread. Dropping it closes the thread.
@@ -168,7 +168,8 @@ fn listen(
 /// watch that cannot start must not disturb the command it runs beside.
 fn report(heard: &Sender<Heard>, mode: Mode, detail: String) {
     if mode == Mode::Open {
-        let _ = heard.send(Heard::Failed(detail));
+        howlpc::voice::diag::record_error("tray.hands-free", &detail);
+        let _ = heard.send(Heard::Failed);
     } else {
         howlpc::voice::diag::record_error("tray.spoken-stop", &detail);
     }
@@ -191,9 +192,9 @@ impl Engine {
         });
         let engine = Vosk::load(&dll, &model)
             .map_err(|error| format!("Could not load the offline voice engine: {error}"))?;
-        let stop = engine
-            .with_phrases(&STOP_PHRASES.map(str::to_owned))
-            .map_err(|error| format!("Could not load the offline voice engine: {error}"))?;
+        // The stop check reads an open-vocabulary transcript: a recognizer limited to
+        // the stop phrases would force "don't stop" or "shop" into one of them.
+        let stop = engine.open_vocabulary();
         let phrases = engine
             .with_phrases(&vocabulary)
             .map_err(|error| format!("Could not load the offline voice engine: {error}"))?;

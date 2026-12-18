@@ -80,9 +80,9 @@ use windows::{
                 UnregisterHotKey, VK_ESCAPE, VK_SPACE,
             },
             Shell::{
-                NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-                NIM_SETVERSION, NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
-                Shell_NotifyIconW, ShellExecuteW,
+                NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_WARNING, NIM_ADD,
+                NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NOTIFYICON_VERSION_4,
+                NOTIFYICONDATAW, Shell_NotifyIconW, ShellExecuteW,
             },
             WindowsAndMessaging::*,
         },
@@ -130,6 +130,9 @@ fn listening_mode(working: bool, asking: bool, mic_open: bool) -> ListenMode {
 const STILL_WORKING: &str = "Still working on the last command. Press Esc twice to stop it.";
 const TYPING_PROMPT: &str = "Type what to do, then press Enter. Esc closes this box.";
 const VOICE_TIMER: usize = 1;
+/// The result hint's deadline, kept apart from the voice polling so a hide never
+/// stops the microphone from being polled.
+const HINT_TIMER: usize = 2;
 const SETTINGS: usize = 102;
 const OPEN: usize = 104;
 const EXIT: usize = 105;
@@ -685,6 +688,9 @@ impl App {
                     WM_TIMER if msg.hwnd == self.command && msg.wParam.0 == VOICE_TIMER => {
                         self.poll_voice();
                     }
+                    WM_TIMER if msg.hwnd == self.command && msg.wParam.0 == HINT_TIMER => {
+                        self.hide_hint();
+                    }
                     TRAY_EVENT if msg.hwnd == self.command => {
                         match (msg.lParam.0 as u32) & 0xffff {
                             NIN_SELECT | NIN_KEYSELECT => self.open_command(),
@@ -920,29 +926,28 @@ impl App {
         }
     }
 
-    fn poll_voice(&mut self) {
-        self.drain_heard();
-        if let Some(deadline) = self.hide_hint_at {
-            if Instant::now() >= deadline {
-                self.hide_hint_at = None;
-                if self.voice_status.is_active() {
-                    // The running command keeps its own timer.
-                } else if self.mic.is_open() {
-                    let _ = unsafe {
-                        SetTimer(Some(self.command), VOICE_TIMER, OPEN_MIC_POLL_MS, None)
-                    };
-                } else {
-                    let _ = unsafe { KillTimer(Some(self.command), VOICE_TIMER) };
-                }
-                if self.voice_status.update(Event::Dismissed) {
-                    self.voice_hint_detail = None;
-                    self.hint_target = None;
-                    self.hint_tour = None;
-                    self.render_voice_status();
-                }
-            }
+    /// The result hint's deadline passed: hide it, and keep polling only while
+    /// something still needs the poll.
+    fn hide_hint(&mut self) {
+        let _ = unsafe { KillTimer(Some(self.command), HINT_TIMER) };
+        if self.hide_hint_at.take().is_none() {
             return;
         }
+        if self.mic.is_open() {
+            let _ = unsafe { SetTimer(Some(self.command), VOICE_TIMER, OPEN_MIC_POLL_MS, None) };
+        } else if !self.voice_status.is_active() {
+            let _ = unsafe { KillTimer(Some(self.command), VOICE_TIMER) };
+        }
+        if self.voice_status.update(Event::Dismissed) {
+            self.voice_hint_detail = None;
+            self.hint_target = None;
+            self.hint_tour = None;
+            self.render_voice_status();
+        }
+    }
+
+    fn poll_voice(&mut self) {
+        self.drain_heard();
         if let Some(pressed) = self.shortcut_pressed_at {
             let tap = pressed.elapsed() < TAP_LIMIT;
             if tap && !voice::shortcut_held() {
@@ -1120,6 +1125,7 @@ impl App {
         } else {
             6
         });
+        self.run_waiting();
     }
 
     /// A multi-step task waits for a yes or no before a step runs.
@@ -1140,7 +1146,7 @@ impl App {
 
     fn schedule_hide(&mut self, seconds: u64) {
         self.hide_hint_at = Some(Instant::now() + Duration::from_secs(seconds));
-        let _ = unsafe { SetTimer(Some(self.command), VOICE_TIMER, seconds as u32 * 1000, None) };
+        let _ = unsafe { SetTimer(Some(self.command), HINT_TIMER, seconds as u32 * 1000, None) };
     }
 
     fn run_approved(&mut self, target: TargetWindow, confirmed: ConfirmationDetail) {
@@ -1347,7 +1353,7 @@ impl App {
         };
         unsafe { set_text(self.talk_button, button_label) };
         let stop_applies = self.voice_status.stop_applies(self.asking);
-        self.set_stop_keys(stop_applies || self.mic.is_open());
+        self.set_stop_keys(self.mic.watches_stop(stop_applies));
         self.safety.sync(
             stop_applies,
             self.voice_status == Status::Working,
@@ -1420,22 +1426,33 @@ impl App {
                 _ => return,
             };
             match heard {
-                Heard::Utterance(text) => self.heard(text),
+                Heard::Utterance(text) => {
+                    self.mic.queue(text);
+                    self.run_waiting();
+                }
                 Heard::Idle => self.close_mic(),
-                Heard::Failed(detail) => self.mic_failed(detail),
+                Heard::Failed => self.mic_failed(),
             }
         }
     }
 
+    /// Run the utterances that waited: one at a time, while the microphone is open
+    /// and no command runs.
+    fn run_waiting(&mut self) {
+        while let Some(text) = self.mic.next(self.voice_status.stop_applies(self.asking)) {
+            self.run_heard(text);
+        }
+    }
+
     /// A complete hands-free utterance runs like a spoken push-to-talk one.
-    fn heard(&mut self, text: String) {
+    fn run_heard(&mut self, text: String) {
         if self.voice_status.is_active() {
             return;
         }
         if self.voice_status != Status::Typing && !self.voice_status.update(Event::TypingOpened) {
             return;
         }
-        let target = self.user_window();
+        let target = self.capture_target();
         self.abandon_request();
         self.voice_status.update(Event::Submitted);
         self.clear_hint();
@@ -1449,14 +1466,31 @@ impl App {
         }
     }
 
-    fn mic_failed(&mut self, detail: String) {
+    fn mic_failed(&mut self) {
         // A stop watch that could not start is not the user's business; the command
         // runs on without a spoken stop.
         if self.voice_status.is_active() || !self.mic.is_open() {
             return;
         }
+        // The microphone failed on its own: say so in the tray and take no focus.
         self.close_mic();
-        self.open_typing(Some(&detail));
+        self.tray_notice("The microphone stopped. Hands-free is off.");
+    }
+
+    /// A tray notice from the icon: no window, no focus, and it goes away by itself.
+    fn tray_notice(&mut self, notice: &str) {
+        let mut data = self.tray;
+        data.uFlags = NIF_INFO;
+        data.dwInfoFlags = NIIF_WARNING;
+        let title = wide("Howl");
+        let title_len = title.len().min(data.szInfoTitle.len());
+        data.szInfoTitle[..title_len].copy_from_slice(&title[..title_len]);
+        let text = wide(notice);
+        let len = text.len().min(data.szInfo.len());
+        data.szInfo[..len].copy_from_slice(&text[..len]);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+        }
     }
 
     /// The listen a tap started is dropped before it ran, leaving no command and no
@@ -1508,11 +1542,7 @@ impl App {
     }
 
     fn set_tray_tip(&mut self, tip: &str) {
-        let text = wide(tip);
-        self.tray.szTip = [0; 128];
-        let len = text.len().min(self.tray.szTip.len());
-        self.tray.szTip[..len].copy_from_slice(&text[..len]);
-        self.tray.uFlags = NIF_TIP | NIF_SHOWTIP;
+        set_tip(&mut self.tray, tip);
         unsafe {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &self.tray);
         }
@@ -2679,6 +2709,16 @@ unsafe fn set_text(window: HWND, value: &str) {
     }
 }
 
+/// Sets the tray's tooltip, keeping the icon, callback and version flags: after
+/// Explorer restarts, the icon is re-added from this same struct.
+fn set_tip(tray: &mut NOTIFYICONDATAW, tip: &str) {
+    let text = wide(tip);
+    tray.szTip = [0; 128];
+    let len = text.len().min(tray.szTip.len());
+    tray.szTip[..len].copy_from_slice(&text[..len]);
+    tray.uFlags |= NIF_TIP | NIF_SHOWTIP;
+}
+
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
@@ -3079,5 +3119,136 @@ mod tests {
         assert_eq!(listening_mode(false, true, false), ListenMode::Stop);
         assert_eq!(listening_mode(false, false, true), ListenMode::Open);
         assert_eq!(listening_mode(true, false, true), ListenMode::Stop);
+    }
+
+    /// A microphone that fails after the mic was opened says so in the tray, closes the
+    /// mic, and opens nothing: no typed box, no focus taken from the app in front.
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn a_late_mic_failure_closes_the_mic_and_opens_no_box() {
+        let mut app = unsafe {
+            App::new(LaunchOptions {
+                open_setup: false,
+                setup_step: None,
+            })
+        }
+        .expect("start the tray");
+        app.mic.set_enabled(true);
+        app.mic.toggle();
+        assert!(app.mic.is_open());
+        let showing = unsafe { IsWindowVisible(app.command).as_bool() };
+        app.mic_failed();
+        assert!(!app.mic.is_open(), "the failed mic is closed");
+        assert!(app.mic.enabled(), "the setting stays on");
+        assert_eq!(
+            unsafe { IsWindowVisible(app.command).as_bool() },
+            showing,
+            "no box is opened or closed"
+        );
+        assert_eq!(
+            app.mic.tooltip(app.hotkey),
+            "Howl · Ctrl+Alt+Space: tap to type, hold to talk"
+        );
+    }
+
+    /// Two Esc taps, as the low-level keyboard hook sees them.
+    unsafe fn double_escape() {
+        let key = |time: u32| KBDLLHOOKSTRUCT {
+            vkCode: u32::from(VK_ESCAPE.0),
+            time,
+            ..Default::default()
+        };
+        let now = unsafe { GetTickCount() };
+        for (message, time) in [
+            (WM_KEYDOWN, now),
+            (WM_KEYUP, now),
+            (WM_KEYDOWN, now + 100),
+            (WM_KEYUP, now + 100),
+        ] {
+            let key = key(time);
+            unsafe {
+                stop_key_hook(
+                    0,
+                    WPARAM(message as usize),
+                    LPARAM(&key as *const _ as isize),
+                );
+            }
+        }
+    }
+
+    /// A spoken stop and Esc twice cancel the same way and show the same "Stopped": the
+    /// listener posts STOP_EVENT for a stop phrase, and the Esc-twice hook posts that
+    /// same message. Both routes are driven here and must leave the tray alike.
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn a_spoken_stop_matches_esc_twice() {
+        let mut app = unsafe {
+            App::new(LaunchOptions {
+                open_setup: false,
+                setup_step: None,
+            })
+        }
+        .expect("start the tray");
+        app.mic.set_enabled(true);
+        app.mic.toggle();
+        assert!(app.mic.is_open());
+        let mut outcomes = Vec::new();
+        for spoken in [true, false] {
+            app.voice_status = Status::Listening;
+            app.render_voice_status();
+            unsafe {
+                if spoken {
+                    // What the listener does when it hears a stop phrase.
+                    let _ = PostMessageW(Some(app.command), STOP_EVENT, WPARAM(0), LPARAM(0));
+                } else {
+                    double_escape();
+                }
+            }
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while app.voice_status.is_active() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the stop landed, spoken: {spoken}"
+                );
+                unsafe {
+                    let mut msg = MSG::default();
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                app.show_safety_changes();
+                thread::sleep(Duration::from_millis(10));
+            }
+            let text = unsafe { window_text(app.result) };
+            assert_eq!(text, "Stopped. Nothing was run.", "spoken: {spoken}");
+            assert!(
+                !app.mic.is_open(),
+                "the stop closed the mic, spoken: {spoken}"
+            );
+            outcomes.push((text, app.mic.is_open()));
+        }
+        assert_eq!(outcomes[0], outcomes[1]);
+    }
+
+    #[test]
+    fn updating_the_tooltip_keeps_the_tray_icon_and_menu_after_explorer_restarts() {
+        // Explorer's restart re-adds the icon from the same data, so a tooltip change
+        // must keep the icon and callback flags.
+        let mut tray = NOTIFYICONDATAW {
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP,
+            ..Default::default()
+        };
+        set_tip(&mut tray, "Howl is listening");
+        for flag in [NIF_MESSAGE, NIF_ICON, NIF_TIP, NIF_SHOWTIP] {
+            assert!(tray.uFlags.contains(flag), "kept {flag:?}");
+        }
+        let tip: String = tray
+            .szTip
+            .iter()
+            .take_while(|c| **c != 0)
+            .map(|c| char::from(*c as u8))
+            .collect();
+        assert_eq!(tip, "Howl is listening");
     }
 }

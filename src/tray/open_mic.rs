@@ -1,12 +1,16 @@
-//! The hands-free microphone: the tray setting that offers it, whether it is open, and
-//! what the tray shows for it.
+//! The hands-free microphone: the tray setting that offers it, whether it is open,
+//! what it heard and has not run yet, and what the tray shows for it.
+
+use std::collections::VecDeque;
 
 /// "Hands-free mic" in the tray menu, and the microphone it opens on a tap of the
 /// shortcut. Off by default; the setting is saved, the open microphone is not.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OpenMic {
     enabled: bool,
     open: bool,
+    /// Utterances heard but not run yet, oldest first.
+    waiting: VecDeque<String>,
 }
 
 impl OpenMic {
@@ -14,6 +18,7 @@ impl OpenMic {
         Self {
             enabled,
             open: false,
+            waiting: VecDeque::new(),
         }
     }
 
@@ -29,7 +34,7 @@ impl OpenMic {
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         if !enabled {
-            self.open = false;
+            self.stopped();
         }
     }
 
@@ -41,10 +46,30 @@ impl OpenMic {
         }
     }
 
-    /// Esc twice, the Stop bar or a spoken stop: the microphone closes and the setting
-    /// stays on.
+    /// Esc twice, the Stop bar or a spoken stop: the microphone closes, what it heard
+    /// but had not run is forgotten, and the setting stays on.
     pub fn stopped(&mut self) {
         self.open = false;
+        self.waiting.clear();
+    }
+
+    /// A complete utterance waits its turn instead of being dropped while a command runs.
+    pub fn queue(&mut self, text: String) {
+        self.waiting.push_back(text);
+    }
+
+    /// The next utterance to run, if nothing else runs.
+    pub fn next(&mut self, command_active: bool) -> Option<String> {
+        if command_active {
+            return None;
+        }
+        self.waiting.pop_front()
+    }
+
+    /// Whether Esc twice is watched: while a command can be stopped, or while the
+    /// microphone is open on its own.
+    pub fn watches_stop(&self, stop_applies: bool) -> bool {
+        stop_applies || self.open
     }
 
     /// The tray icon's tooltip.
@@ -80,6 +105,15 @@ mod tests {
         let mut mic = OpenMic::new(false);
         mic.toggle();
         assert!(!mic.is_open(), "a tap still opens the typed box instead");
+        assert!(
+            !mic.watches_stop(false),
+            "no Esc-twice watch is added for a mic that never opened"
+        );
+        assert_eq!(
+            mic.tooltip(true),
+            "Howl · Ctrl+Alt+Space: tap to type, hold to talk",
+            "the tray tip is push-to-talk's"
+        );
     }
 
     #[test]
@@ -108,8 +142,41 @@ mod tests {
     fn esc_twice_closes_the_open_mic() {
         let mut mic = OpenMic::new(true);
         mic.toggle();
+        assert!(
+            mic.watches_stop(false),
+            "Esc twice is watched with only the mic open"
+        );
+        mic.stopped();
+        assert!(!mic.is_open(), "the stop closed the mic");
+        assert!(!mic.watches_stop(false), "and the watch went with it");
+        assert!(mic.enabled(), "the setting stays on");
+
+        // While a command runs the watch is there anyway, and a stop still closes the
+        // mic it was opened from.
+        mic.toggle();
+        assert!(mic.watches_stop(true));
         mic.stopped();
         assert!(!mic.is_open());
-        assert!(mic.enabled());
+    }
+
+    #[test]
+    fn speech_queued_before_the_mic_closes_never_runs() {
+        let mut mic = OpenMic::new(true);
+        mic.toggle();
+        mic.queue("click Save".into());
+        mic.stopped();
+        assert_eq!(mic.next(false), None);
+        assert_eq!(mic.next(false), None);
+    }
+
+    #[test]
+    fn a_second_utterance_after_a_result_is_not_dropped() {
+        let mut mic = OpenMic::new(true);
+        mic.toggle();
+        mic.queue("click Save".into());
+        mic.queue("click Cancel".into());
+        assert_eq!(mic.next(true), None, "a running command keeps them queued");
+        assert_eq!(mic.next(false), Some("click Save".into()));
+        assert_eq!(mic.next(false), Some("click Cancel".into()));
     }
 }
