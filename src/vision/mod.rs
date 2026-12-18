@@ -361,20 +361,10 @@ pub fn restructured_near(
             return true;
         }
         let (before, after) = (crop(before, area), crop(after, area));
-        let (frame_width, frame_height) = (width, height);
-        let mut after_edges = edges(&after);
-        // Past the window's own border lies what was there before, so a shape that
-        // appears against the border has an edge along it, as it would mid-window.
-        for (at, (old, new)) in luma(&before).into_iter().zip(luma(&after)).enumerate() {
-            let x = left as usize + at % area_width as usize;
-            let y = top as usize + at / area_width as usize;
-            if x == 0 || y == 0 || x + 1 == frame_width || y + 1 == frame_height {
-                after_edges[at] = after_edges[at].max(old.abs_diff(new));
-            }
-        }
+        let needed = edges_needed(area, size);
         edges(&before)
             .iter()
-            .zip(&after_edges)
+            .zip(&edges(&after))
             .enumerate()
             .filter(|&(at, (&a, &b))| {
                 ((a < NO_EDGE && b > EDGE) || (a > EDGE && b < NO_EDGE))
@@ -383,10 +373,19 @@ pub fn restructured_near(
                         top as usize + at / area_width as usize,
                     )
             })
-            .take(MIN_CHANGED_EDGES)
+            .take(needed)
             .count()
-            >= MIN_CHANGED_EDGES
+            >= needed
     })
+}
+
+/// [`MIN_CHANGED_EDGES`] in proportion to the share of the area of `size` that lies
+/// inside the window: a shape against the window's border shows only the sides that
+/// lie inside it, so where the area is trimmed fewer edges are needed.
+fn edges_needed((_, _, width, height): (u32, u32, u32, u32), size: (u32, u32)) -> usize {
+    let inside = MIN_CHANGED_EDGES as u64 * u64::from(width) * u64::from(height);
+    let whole = (u64::from(size.0) * u64::from(size.1)).max(1);
+    (inside.div_ceil(whole) as usize).clamp(1, MIN_CHANGED_EDGES)
 }
 
 /// Whether the pixels marked in `flickers`, one flag per pixel of a frame `width`
@@ -476,7 +475,15 @@ fn crop(frame: &Frame, (left, top, width, height): (u32, u32, u32, u32)) -> Fram
 
 /// How sharply each pixel's brightness differs from its right and lower neighbours.
 fn edges(frame: &Frame) -> Vec<u8> {
-    let luma = luma(frame);
+    let luma: Vec<u8> = frame
+        .bgra
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|[b, g, r, _]| {
+            ((29 * u16::from(*b) + 150 * u16::from(*g) + 77 * u16::from(*r)) >> 8) as u8
+        })
+        .collect();
     let (width, height) = (frame.width as usize, frame.height as usize);
     (0..width * height)
         .map(|at| {
@@ -487,22 +494,11 @@ fn edges(frame: &Frame) -> Vec<u8> {
         .collect()
 }
 
-/// Each pixel's brightness.
-fn luma(frame: &Frame) -> Vec<u8> {
-    frame
-        .bgra
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|[b, g, r, _]| {
-            ((29 * u16::from(*b) + 150 * u16::from(*g) + 77 * u16::from(*r)) >> 8) as u8
-        })
-        .collect()
-}
-
 /// Wait up to `timeout` for the window to change from `before` and settle, capturing it
 /// every `poll`: the capture that agrees with the one before it and still differs from
-/// `before`, once there is one. A change that returns to `before`, or never settles in
+/// `before`, once there is one, with any pixel the two captures differ on beyond noise
+/// shown as it was in `before`, so a pixel that changed in only one of them never
+/// counts as changed. A change that returns to `before`, or never settles in
 /// time, is no confirmation. A capture that fails counts as no change; `stop` ends the
 /// wait at once.
 pub fn wait_for_change(
@@ -517,16 +513,37 @@ pub fn wait_for_change(
     while Instant::now() < deadline && !stop() {
         thread::sleep(poll);
         let Some(now) = capture() else { continue };
-        if last
-            .as_ref()
-            .is_some_and(|previous| !changed(previous, &now))
+        if let Some(previous) = &last
+            && !changed(previous, &now)
             && changed(before, &now)
         {
-            return Some(now);
+            return Some(settled(before, previous, now));
         }
         last = Some(now);
     }
     None
+}
+
+/// `now`, with each pixel that differs beyond noise from `previous` put back as it was
+/// in `before`.
+fn settled(before: &Frame, previous: &Frame, mut now: Frame) -> Frame {
+    for ((pixel, previous), before) in now
+        .bgra
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(previous.bgra.as_chunks::<4>().0)
+        .zip(before.bgra.as_chunks::<4>().0)
+    {
+        if pixel[..3]
+            .iter()
+            .zip(&previous[..3])
+            .any(|(a, b)| a.abs_diff(*b) > CHANNEL_NOISE)
+        {
+            *pixel = *before;
+        }
+    }
+    now
 }
 
 #[cfg(test)]
@@ -592,6 +609,39 @@ mod tests {
             !restructured_near(&blank, &tint, &[], &[(4, 4)], (240, 120)),
             "a tint over the whole window, its border included"
         );
+    }
+
+    #[test]
+    fn a_row_against_the_window_border_that_only_changes_colour_keeps_its_shapes() {
+        let row = |flush_left: bool, fill: [u8; 3]| {
+            let (left, top) = if flush_left { (0, 80) } else { (80, 0) };
+            frame(500, 250, move |x, y| {
+                let inside = (left..left + 300).contains(&x) && (top..top + 32).contains(&y);
+                let outline = x == left + 299
+                    || y == top + 31
+                    || if flush_left { y == top } else { x == left };
+                match (inside, outline) {
+                    (false, _) => [255; 3],
+                    (true, true) => [0; 3],
+                    (true, false) => fill,
+                }
+            })
+        };
+        for flush_left in [false, true] {
+            let point = if flush_left { (10, 96) } else { (230, 16) };
+            for fill in [[0, 120, 215], [213, 232, 255], [176; 3], [175; 3]] {
+                assert!(
+                    !restructured_near(
+                        &row(flush_left, [240; 3]),
+                        &row(flush_left, fill),
+                        &[],
+                        &[point],
+                        (240, 120)
+                    ),
+                    "flush left: {flush_left}, {fill:?}"
+                );
+            }
+        }
     }
 
     fn rgb(frame: &Frame, x: u32, y: u32) -> [u8; 3] {
@@ -800,6 +850,20 @@ mod tests {
             "the capture that agreed, never a later one"
         );
         assert_eq!(captures, 3, "waited until two captures agreed");
+
+        let mut blip = after.clone();
+        blip.bgra[(10 * 100 + 75) * 4] = 255 - 25;
+        let mut frames = vec![after.clone(), blip].into_iter();
+        let settled = wait_for_change(
+            &before,
+            Duration::from_secs(5),
+            poll,
+            &mut || frames.next(),
+            &never,
+        )
+        .unwrap();
+        assert_eq!(settled, after, "a pixel only one capture changed");
+        assert!(!changed_at(&before, &settled, (75, 10)));
 
         let mut same = || Some(before.clone());
         assert!(
