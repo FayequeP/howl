@@ -14,16 +14,23 @@ mod correction;
 #[allow(unsafe_code)]
 mod demo_note;
 #[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod guide;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod instance;
 #[cfg(windows)]
 #[allow(unsafe_code)]
+mod listen;
+#[cfg(windows)]
+#[allow(unsafe_code)]
 mod live;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod models_window;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod open_mic;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod planner;
@@ -35,6 +42,9 @@ mod reply_speech;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod safety_controls;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod settings;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod shell;

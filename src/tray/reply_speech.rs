@@ -37,6 +37,8 @@ use std::{
 pub trait Speaker: Send {
     fn say(&mut self, text: &str);
     fn stop(&mut self);
+    /// Whether the voice may still be speaking, asked of the engine itself.
+    fn speaking(&self) -> bool;
 }
 
 /// The reply voice: one speaker, and whether the user turned spoken replies on.
@@ -82,6 +84,14 @@ impl ReplyVoice {
     pub fn switched_off(&self, window: &mut SpeakingWindow) {
         self.set_enabled(false);
         window.silenced();
+    }
+
+    /// Whether the reply may still be playing, from the engine, not a guess.
+    pub fn speaking(&self) -> bool {
+        self.speaker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .speaking()
     }
 
     /// Silence the reply being spoken, and any waiting behind it. Works even when
@@ -521,6 +531,10 @@ impl Speaker for howlpc::voice::windows::Speech {
     fn stop(&mut self) {
         let _ = howlpc::voice::windows::Speech::stop(self);
     }
+
+    fn speaking(&self) -> bool {
+        howlpc::voice::windows::Speech::speaking(self)
+    }
 }
 
 #[cfg(test)]
@@ -784,6 +798,9 @@ mod tests {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push("stop".into());
+        }
+        fn speaking(&self) -> bool {
+            false
         }
     }
 

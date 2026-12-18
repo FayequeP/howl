@@ -44,6 +44,47 @@ pub struct VoicePaths {
     pub model: PathBuf,
 }
 
+/// How loading one source of voice files failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoadFailure {
+    /// The microphone or its permission: other files cannot fix that.
+    Microphone(String),
+    /// The voice files themselves, so the next source may still work.
+    Files(String),
+}
+
+/// The voice file pairs to try, best first: the detected install, then the flat
+/// profile folder or the environment's overrides.
+pub fn voice_sources(
+    detected: Option<VoicePaths>,
+    environment: Option<(PathBuf, PathBuf)>,
+) -> Vec<(PathBuf, PathBuf)> {
+    detected
+        .map(|paths| (paths.dll, paths.model))
+        .into_iter()
+        .chain(environment)
+        .collect()
+}
+
+/// Loads the first source that works, trying the next one only when a source's files
+/// fail for a reason other than the microphone. The error is the microphone's message,
+/// or the last file failure, or `missing` when there is no source at all.
+pub fn load_first_working<T>(
+    sources: impl IntoIterator<Item = (PathBuf, PathBuf)>,
+    missing: impl FnOnce() -> String,
+    mut load: impl FnMut(&Path, &Path) -> Result<T, LoadFailure>,
+) -> Result<T, String> {
+    let mut last = None;
+    for (dll, model) in sources {
+        match load(&dll, &model) {
+            Ok(voice) => return Ok(voice),
+            Err(LoadFailure::Microphone(detail)) => return Err(detail),
+            Err(LoadFailure::Files(detail)) => last = Some(detail),
+        }
+    }
+    Err(last.unwrap_or_else(missing))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VoiceInstallStatus {
     Ready(VoicePaths),
@@ -772,5 +813,51 @@ mod tests {
 
         let offline = SetupError::NoInternet("dns".into());
         assert!(offline.recovery_hint().contains("Wi-Fi"));
+    }
+
+    #[test]
+    fn push_to_talk_falls_back_to_the_flat_vosk_when_the_nested_one_fails() {
+        let nested = VoicePaths {
+            dll: PathBuf::from("nested/libvosk.dll"),
+            model: PathBuf::from("nested/model"),
+        };
+        let flat = (
+            PathBuf::from("voice/libvosk.dll"),
+            PathBuf::from("voice/model"),
+        );
+        let sources = voice_sources(Some(nested.clone()), Some(flat.clone()));
+        assert_eq!(
+            sources,
+            [(nested.dll.clone(), nested.model.clone()), flat.clone()]
+        );
+
+        let mut tried = Vec::new();
+        let loaded: Result<&str, String> = load_first_working(
+            sources,
+            || "unavailable".into(),
+            |dll, _| {
+                tried.push(dll.to_path_buf());
+                if dll == nested.dll {
+                    Err(LoadFailure::Files("broken install".into()))
+                } else {
+                    Ok("voice")
+                }
+            },
+        );
+        assert_eq!(loaded, Ok("voice"));
+        assert_eq!(tried, [nested.dll.clone(), flat.0.clone()]);
+
+        // A microphone failure is not fixed by other files, so it stops at once.
+        let mut tried = Vec::new();
+        let failed: Result<(), String> = load_first_working(
+            voice_sources(Some(nested.clone()), Some(flat)),
+            || "unavailable".into(),
+            |dll, _| {
+                tried.push(dll.to_path_buf());
+                Err(LoadFailure::Microphone("no microphone".into()))
+            },
+        );
+        assert_eq!(failed, Err("no microphone".into()));
+        assert_eq!(tried, [nested.dll]);
     }
 }

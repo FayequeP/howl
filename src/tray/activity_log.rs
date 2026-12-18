@@ -1207,6 +1207,25 @@ mod tests {
     }
 
     #[test]
+    fn hands_free_transcripts_are_masked_in_the_activity_log() {
+        // A hands-free utterance is a spoken instruction: it reaches the log as the
+        // step's clause, and what it typed is hidden by the shared masker.
+        let secret = "SECRET-7731";
+        let step = report(
+            StepOutcome::Completed(Verification::Verified),
+            Role::Edit,
+            "Name",
+            Operation::SetValue(secret.into()),
+            false,
+        );
+        let mut typed = Typed::default();
+        typed.note(step.operation.as_ref());
+        let line = Entry::step_after(&format!("type {secret} into Name"), &step, &typed).line();
+        assert!(!line.contains(secret), "{line}");
+        assert!(line.contains(HIDDEN_TEXT), "{line}");
+    }
+
+    #[test]
     fn a_typed_password_never_reaches_the_log_file() {
         let (log, path) = temp_log("secret");
         let secret = "Hunter2-Correct-Horse";
