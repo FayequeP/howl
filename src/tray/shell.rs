@@ -978,6 +978,9 @@ fn run_step(
     typed: &mut Typed,
     timeout: Duration,
 ) -> Report {
+    if let Some(caption) = scope.title() {
+        typed.see_window(&caption);
+    }
     let report = InstructionLoop {
         scope: &mut *scope,
         safety: &FixedPolicy,

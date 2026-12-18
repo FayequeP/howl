@@ -329,7 +329,7 @@ impl Entry {
     /// program, never by its title, which can hold a filled-in parameter. `typed` holds
     /// the text the replay typed before, and notes any this event typed.
     pub fn replay(task: &str, event: &ReplayEvent<'_>, typed: &mut Typed) -> Self {
-        let replay = format!("replay \"{task}\"");
+        let replay = format!("replay \"{}\"", open::for_log(task));
         let step = |index: usize| format!("{replay}, step {}", index + 1);
         match event {
             ReplayEvent::Started => Self {
@@ -431,17 +431,32 @@ fn instruction_text(clause: &str, operation: Option<&Operation>) -> String {
 /// replaced, and an instruction whose typed text cannot be picked out is hidden whole.
 /// Text the request typed before, in `typed`, is hidden from the user's words too, as
 /// [`Typed::hide`] hides it.
+/// A mail draft or a link's query is hidden first, and an instruction that names a window
+/// the run acted in is hidden whole.
 fn instruction_after(clause: &str, operation: Option<&Operation>, typed: &Typed) -> String {
-    let clause = clause.trim();
+    if typed.names_a_window(clause) {
+        return HIDDEN_INSTRUCTION.to_string();
+    }
+    let instruction = typed_hidden(clause.trim(), operation, typed);
+    let (parts, _) = typed.split(operation.and_then(typed_text));
+    if leaks(&instruction, &parts) {
+        return HIDDEN_INSTRUCTION.to_string();
+    }
+    instruction
+}
+
+/// `clause` with the value `operation` types, and the text in `typed`, hidden, as
+/// [`instruction_after`] hides them before a mail draft or a link's query.
+fn typed_hidden(clause: &str, operation: Option<&Operation>, typed: &Typed) -> String {
     let (parts, words) = typed.split(None);
-    let earlier = || hide(clause, &parts, &words).unwrap_or_else(|| clause.to_string());
+    let earlier = || hide(clause, &parts, &words).0;
     match operation.and_then(typed_text).map(str::trim) {
-        Some(value) if !value.is_empty() => match hide(clause, &[known(value)], &[]) {
-            Some(_) => {
+        Some(value) if !value.is_empty() => match hide(clause, &[known(value)], &[]).1 {
+            true => {
                 let parts: Vec<Vec<Glyph>> = parts.iter().cloned().chain([known(value)]).collect();
-                hide(clause, &parts, &words).unwrap_or_else(|| HIDDEN_INSTRUCTION.to_string())
+                hide(clause, &parts, &words).0
             }
-            None => HIDDEN_INSTRUCTION.to_string(),
+            false => HIDDEN_INSTRUCTION.to_string(),
         },
         Some(_) => earlier(),
         None if operation.is_none() => NOT_UNDERSTOOD.to_string(),
@@ -466,61 +481,19 @@ pub fn remembered_instruction(clause: &str, typed: &Typed) -> String {
     }
     let clause = clause.trim();
     let (parts, words) = typed.split(None);
-    let mut spans: Vec<(usize, usize)> = Vec::new();
-    for (at, _) in clause.char_indices() {
-        let lengths = parts
-            .iter()
-            .filter_map(|part| prefix_match(&clause[at..], part))
-            .chain(
-                words
-                    .iter()
-                    .filter_map(|word| whole_match(clause, at, word, "")),
-            );
-        spans.extend(
-            lengths
-                .filter(|length| *length > 0)
-                .map(|length| (at, at + length)),
-        );
-    }
-    let typed_found = !spans.is_empty();
-    let logged = open::for_log(clause);
-    let private = ["[draft hidden]", "[query hidden]"]
-        .into_iter()
-        .find_map(|marker| logged.strip_suffix(marker).map(|head| (head.len(), marker)));
-    if let Some((cut, _)) = private {
-        spans.push((cut, clause.len()));
-    }
-    spans.sort_unstable();
-    let mut merged: Vec<(usize, usize)> = Vec::new();
-    for (start, end) in spans {
-        match merged.last_mut() {
-            Some(last) if start <= last.1 => last.1 = last.1.max(end),
-            _ => merged.push((start, end)),
-        }
-    }
-    let mut kept = String::with_capacity(clause.len());
-    let mut at = 0;
-    for &(start, end) in &merged {
-        kept.push_str(&clause[at..start]);
-        kept.push_str(match private {
-            Some((cut, marker)) if (start, end) == (cut, clause.len()) => marker,
-            _ => HIDDEN_TEXT,
-        });
-        at = end;
-    }
-    kept.push_str(&clause[at..]);
-    let rest = kept
-        .replace(HIDDEN_TEXT, "\0")
-        .replace("[draft hidden]", "\0")
-        .replace("[query hidden]", "\0");
-    let found = |value: &[Glyph]| {
-        rest.char_indices()
-            .any(|(at, _)| prefix_match(&rest[at..], value).is_some())
-    };
-    let still_typed = parts
+    let (kept, typed_found) = hide(clause, &parts, &words);
+    let values: Vec<Vec<Glyph>> = parts.into_iter().chain(words).collect();
+    let rest = [HIDDEN_TEXT, open::DRAFT_HIDDEN, open::QUERY_HIDDEN]
         .iter()
-        .chain(&words)
-        .any(|value| found(value) || value.len() >= 4 && value.windows(4).any(&found));
+        .fold(kept.clone(), |rest, mark| rest.replace(mark, "\0"));
+    let still_typed = leaks(&kept, &values)
+        || values.iter().any(|value| {
+            let found = |value: &[Glyph]| {
+                rest.char_indices()
+                    .any(|(at, _)| prefix_match(&rest[at..], value).is_some())
+            };
+            found(value) || value.len() >= 4 && value.windows(4).any(found)
+        });
     match typed_found {
         _ if still_typed => HIDDEN_INSTRUCTION.to_string(),
         false if is_dictation(clause) || mentions_typing(clause) => HIDDEN_INSTRUCTION.to_string(),
@@ -543,6 +516,9 @@ pub fn control_text(
     typed: &Typed,
     instruction: &str,
 ) -> String {
+    if typed.names_a_window(name) {
+        return window_label(None, typed);
+    }
     let label = typed.hide_with(name, operation.and_then(typed_text));
     match role {
         Role::Edit => "edit box".into(),
@@ -577,10 +553,14 @@ fn gesture_controls(
 
 /// The text a task, replay or command has typed so far, so text an app shows later,
 /// such as a label or a title that repeats it, is logged without it. A run of character
-/// key presses counts as one typed value.
+/// key presses counts as one typed value. It also keeps the captions of the windows the
+/// run acted in, which a control's name or the instruction may repeat but the log never
+/// names.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Typed {
     values: Vec<Vec<Glyph>>,
+    /// The captions of the windows the run acted in.
+    windows: Vec<String>,
     /// The values that are runs of key presses the next character key extends.
     open: Vec<usize>,
     /// A step that may have moved the focus came after the open runs: the next character
@@ -589,6 +569,19 @@ pub struct Typed {
 }
 
 impl Typed {
+    /// Remember `caption`, a window the run acts in, so the log never names it.
+    pub fn see_window(&mut self, caption: &str) {
+        if !caption.trim().is_empty() && !self.windows.iter().any(|seen| seen == caption) {
+            self.windows.push(caption.to_owned());
+        }
+    }
+
+    /// Whether `text` repeats or holds a window caption this run acted in, as
+    /// [`names_a_window`] judges it.
+    pub fn names_a_window(&self, text: &str) -> bool {
+        names_a_window(&self.windows, text)
+    }
+
     /// Remember the text `operation` types, if any. Any action ends a run of keys.
     pub fn note(&mut self, operation: Option<&Operation>) {
         self.end_runs();
@@ -663,9 +656,12 @@ impl Typed {
         }
     }
 
-    /// `text`, which an app wrote, with every value typed so far replaced: one of three
-    /// or more characters wherever it occurs, a shorter one where it stands as a whole
-    /// word, so a single letter never garbles the words around it.
+    /// `text`, which an app or the model wrote, as the log may hold it: every value typed
+    /// so far replaced, one of three or more characters wherever it occurs, a shorter one
+    /// where it stands as a whole word, so a single letter never garbles the words around
+    /// it; and a mail draft or a link's query hidden, as [`open::for_log`] hides it. All of
+    /// them are found on `text` as written and hidden in one pass. When a trace of either
+    /// is still left, [`leaks`], the whole text is hidden.
     pub fn hide(&self, text: &str) -> String {
         self.hide_with(text, None)
     }
@@ -673,7 +669,11 @@ impl Typed {
     /// [`Typed::hide`], with `current` typed too.
     pub fn hide_with(&self, text: &str, current: Option<&str>) -> String {
         let (parts, words) = self.split(current);
-        hide(text, &parts, &words).unwrap_or_else(|| text.to_string())
+        let (hidden, _) = hide(text, &parts, &words);
+        if leaks(&hidden, &parts) {
+            return HIDDEN_TEXT.to_string();
+        }
+        hidden
     }
 
     /// The values typed so far and `current`, split into those [`Typed::hide`] hides
@@ -854,7 +854,7 @@ pub fn hide_noted(text: &str, noted: &[String], known: &str) -> String {
         .filter(|pair| !folded_known.contains(&pair.iter().collect::<String>()))
         .map(|pair| pair.into_iter().map(Glyph::Known).collect())
         .collect();
-    hide_as(text, &note_pairs, &note_words, NOTE_TEXT).unwrap_or_else(|| text.to_string())
+    hide_as(text, &note_pairs, &note_words, NOTE_TEXT).0
 }
 
 /// Whether `clause` names a sign-in or a secret, such as a password or PIN.
@@ -926,9 +926,12 @@ fn joined(edge: Option<&Glyph>, mut beside: impl Iterator<Item = char>, joiners:
 
 /// Replace in `clause` every case-insensitive occurrence of any of `parts`, and of any
 /// of `words` where no letter or digit is joined to it, the longest first where they
-/// overlap, in one pass, so a replacement is never searched again; `None` when none
-/// occurs, so the caller can hide the whole instruction.
-fn hide(clause: &str, parts: &[Vec<Glyph>], words: &[Vec<Glyph>]) -> Option<String> {
+/// overlap, and a mail draft or a link's query from where [`open::private_part`] finds
+/// it, all found on `clause` as written and hidden in one pass, so a replacement is
+/// never searched again and a typed value that runs into the draft or query hides it
+/// too. Also returns whether any typed value occurs, so the caller can hide the whole
+/// instruction when it does not.
+fn hide(clause: &str, parts: &[Vec<Glyph>], words: &[Vec<Glyph>]) -> (String, bool) {
     hide_as(clause, parts, words, HIDDEN_TEXT)
 }
 
@@ -938,7 +941,9 @@ fn hide_as(
     parts: &[Vec<Glyph>],
     words: &[Vec<Glyph>],
     marker: &str,
-) -> Option<String> {
+) -> (String, bool) {
+    let private = open::private_part(clause);
+    let cut = private.map_or(clause.len(), |(at, _)| at);
     let mut hidden = String::with_capacity(clause.len());
     let mut found = false;
     let mut at = 0;
@@ -954,16 +959,50 @@ fn hide_as(
             .filter(|length| *length > 0)
             .max();
         if let Some(length) = longest {
-            hidden.push_str(marker);
+            if at < cut {
+                hidden.push_str(marker);
+            }
             at += length;
             found = true;
             continue;
         }
         let next = clause[at..].chars().next().map_or(1, char::len_utf8);
-        hidden.push_str(&clause[at..at + next]);
+        if at < cut {
+            hidden.push_str(&clause[at..at + next]);
+        }
         at += next;
     }
-    found.then_some(hidden)
+    if let Some((_, private)) = private {
+        hidden.push_str(private);
+    }
+    (hidden, found)
+}
+
+/// Whether `logged`, without the marks that stand for hidden text, still holds a trace of
+/// what the log never keeps: a mail draft or a link's query, or four characters in a
+/// row, with no space among them, of any of `values`.
+fn leaks(logged: &str, values: &[Vec<Glyph>]) -> bool {
+    let left = [HIDDEN_TEXT, open::DRAFT_HIDDEN, open::QUERY_HIDDEN]
+        .iter()
+        .fold(logged.to_owned(), |left, mark| left.replace(mark, " "));
+    if open::private_part(&left).is_some_and(|(at, _)| !left[at..].trim().is_empty()) {
+        return true;
+    }
+    let left = left.to_lowercase();
+    values.iter().any(|value| {
+        value.windows(4).any(|run| {
+            let run: Option<String> = run
+                .iter()
+                .map(|glyph| match glyph {
+                    Glyph::Known(c) if !c.is_whitespace() => {
+                        Some(c.to_lowercase().collect::<String>())
+                    }
+                    _ => None,
+                })
+                .collect();
+            run.is_some_and(|run| left.contains(&run))
+        })
+    })
 }
 
 /// The byte length of the start of `haystack` that equals `needle`, ignoring case.
@@ -1132,6 +1171,26 @@ pub fn whole(text: &str) -> String {
         "" => "-".into(),
         clean => clean.to_owned(),
     }
+}
+
+/// Whether `text`, as the activity log would write it, repeats or holds a window caption
+/// in `seen`, as a control's name, a point's label or the element under a point can. Case
+/// and runs of spaces are ignored.
+pub fn names_a_window(seen: &[String], text: &str) -> bool {
+    let logged = |text: &str| {
+        whole(text)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    let text = logged(text);
+    seen.iter().any(|caption| {
+        open::quotes_caption(&text, caption) || {
+            let caption = logged(caption);
+            caption != "-" && text.contains(&caption)
+        }
+    })
 }
 
 /// UTC, to the second: `2026-12-16T05:12:03Z`.
@@ -2172,12 +2231,15 @@ mod tests {
 
         const TASK: &str = "weekly note";
         const SECRET: &str = "meet me at 5, code 4417";
-        const CONTROLS: [(Role, &str); 4] = [
+        const CONTROLS: [(Role, &str); 5] = [
             (Role::Edit, "Text editor"),
             (Role::Button, "Save"),
             (Role::Button, "Delete draft"),
             (Role::Button, ECHO),
+            (Role::Button, MAILTO),
         ];
+        /// A risky button whose label holds a mail draft.
+        const MAILTO: &str = "Send mailto:demo@example.invalid?body=SyntheticDraftBody";
         /// A risky button whose label repeats the text the replay types.
         const ECHO: &str = "Delete meet me at 5, code 4417";
 
@@ -2192,6 +2254,7 @@ mod tests {
                     quality: TreeQuality::Usable,
                     elements: CONTROLS
                         .iter()
+                        .chain([(Role::Button, "Delete PrivateRoster")].iter())
                         .zip(1..)
                         .map(|((role, name), id)| Element {
                             reference: ElementRef { snapshot: 1, id },
@@ -2307,6 +2370,10 @@ mod tests {
                 self.log
                     .record(Entry::replay(TASK, &event, &mut self.typed));
             }
+
+            fn in_window(&mut self, caption: &str) {
+                self.typed.see_window(caption);
+            }
         }
 
         fn control(role: Role, name: &str, operation: TaskOperation) -> TaskStep {
@@ -2357,6 +2424,118 @@ mod tests {
                 person.stop_at = stop_at;
                 replay(task, desk, person, &FixedPolicy, Duration::from_millis(50));
             })
+        }
+
+        #[test]
+        fn a_replay_never_logs_a_saved_control_named_like_the_window_in_front() {
+            let caption = "Delete PrivateRoster";
+            let lines = logged("replay-caption", |desk, person| {
+                desk.0.programs[0].1 = caption.into();
+                person.answer = Answer::Approved;
+                replay(
+                    &task(caption),
+                    desk,
+                    person,
+                    &FixedPolicy,
+                    Duration::from_millis(50),
+                );
+                assert_eq!(desk.windows()[0].title, caption);
+            });
+            assert!(
+                lines.iter().any(|line| line.contains("approved by you")),
+                "{lines:#?}"
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("action: click | result: done")),
+                "{lines:#?}"
+            );
+            assert!(
+                !lines.iter().any(|line| line.contains("PrivateRoster")),
+                "{lines:#?}"
+            );
+        }
+
+        #[test]
+        fn a_replay_question_hides_a_typed_value_that_holds_a_mail_draft_whole() {
+            let text = "PrivateCode9841 mailto:demo@example.invalid?body=SyntheticDraftBody";
+            let mut saved = task("Save");
+            saved.steps[1] = TaskStep::Control {
+                anchor: Anchor {
+                    role: Role::Edit,
+                    name: "Text editor".into(),
+                },
+                operation: TaskOperation::Set(Template::literal(text)),
+                impact: Impact::Unknown,
+            };
+            saved.steps.truncate(2);
+            let lines = replay_logged("replay-typed-draft", &saved, Answer::Declined, None);
+            assert!(
+                lines.iter().any(|line| line.contains("declined by you")),
+                "{lines:#?}"
+            );
+            for value in [
+                "PrivateCode9841",
+                "demo@example.invalid",
+                "SyntheticDraftBody",
+            ] {
+                assert!(!lines.iter().any(|line| line.contains(value)), "{lines:#?}");
+            }
+        }
+
+        #[test]
+        fn a_replayed_mail_address_never_uncovers_the_draft_of_a_link_that_repeats_it() {
+            let mut saved = task(MAILTO);
+            saved.steps[1] = control(
+                Role::Edit,
+                "Text editor",
+                TaskOperation::Set(Template::literal("mailto:demo@example.invalid")),
+            );
+            let lines = replay_logged("replay-address", &saved, Answer::Approved, None);
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("action: click") && line.contains("result: done")),
+                "{lines:#?}"
+            );
+            assert!(
+                !lines.iter().any(|line| line.contains("SyntheticDraftBody")),
+                "{lines:#?}"
+            );
+        }
+
+        #[test]
+        fn a_replay_never_logs_mailto_data_from_a_saved_control() {
+            for answer in [Answer::Approved, Answer::Declined] {
+                let lines = replay_logged("replay-mailto", &task(MAILTO), answer, None);
+                assert!(
+                    lines.iter().any(|line| line.contains("by you")),
+                    "{lines:#?}"
+                );
+                for value in ["demo@example.invalid", "SyntheticDraftBody"] {
+                    assert!(!lines.iter().any(|line| line.contains(value)), "{lines:#?}");
+                }
+            }
+        }
+
+        #[test]
+        fn a_replay_never_logs_mailto_data_from_the_saved_tasks_name() {
+            let name = "Weekly draft mailto:demo@example.invalid?body=SyntheticDraftBody";
+            let lines = [
+                Entry::replay(name, &ReplayEvent::Started, &mut Typed::default()).line(),
+                Entry::replay(
+                    name,
+                    &ReplayEvent::Skipped { step: 0 },
+                    &mut Typed::default(),
+                )
+                .line(),
+            ];
+            assert!(lines[0].contains("result: started"), "{lines:#?}");
+            assert!(lines[1].contains("step 1"), "{lines:#?}");
+            for value in ["demo@example.invalid", "SyntheticDraftBody"] {
+                assert!(!lines.iter().any(|line| line.contains(value)), "{lines:#?}");
+            }
         }
 
         /// Run `run` on Notepad's desk with a person who declines, and return the log's

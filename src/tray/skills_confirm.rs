@@ -11,7 +11,7 @@ use crate::{
     shell::brief,
 };
 use howlpc::{
-    actions::contract::Operation,
+    actions::{contract::Operation, open},
     safety::contract::Impact,
     skills::{replay::Confirmation, task::Part},
     uia::contract::Role,
@@ -62,7 +62,7 @@ impl SavedStepQuestion {
             at: SystemTime::now(),
             instruction: format!(
                 "replay \"{}\", step {}: {description}",
-                self.task,
+                open::for_log(&self.task),
                 self.request.step + 1
             ),
             control: "-".into(),
@@ -102,7 +102,9 @@ fn logged(parts: &[Part], typed: &Typed, value: Option<&str>) -> String {
         return CHARACTER_KEY.to_owned();
     }
     let holds = |part: &Part| match (part, value) {
-        (Part::Given(text), Some(value)) => Typed::default().hide_with(text, Some(value)) != *text,
+        (Part::Given(text), Some(value)) => {
+            Typed::default().hide_with(text, Some(value)) != Typed::default().hide(text)
+        }
         _ => false,
     };
     if value.is_some() && !parts.iter().any(holds) {
@@ -117,6 +119,7 @@ fn logged(parts: &[Part], typed: &Typed, value: Option<&str>) -> String {
             Part::Control { role, name } => {
                 let label = control_text(name, *role, typing.as_ref(), typed, "");
                 match role {
+                    _ if typed.names_a_window(name) => label,
                     Role::Button => format!("button \"{label}\""),
                     Role::Checkbox => format!("checkbox \"{label}\""),
                     Role::Edit | Role::Document | Role::Other => label,
@@ -252,6 +255,28 @@ mod tests {
             },
             operation: TaskOperation::Invoke,
             impact: Impact::Delete,
+        }
+    }
+
+    #[test]
+    fn a_replay_question_never_logs_mailto_data_in_the_task_name_or_a_control() {
+        let line = SavedStepQuestion {
+            task: "Weekly draft mailto:demo@example.invalid?body=SyntheticDraftBody".into(),
+            request: Confirmation {
+                step: 2,
+                description: press("Send mailto:demo@example.invalid?body=SyntheticDraftBody")
+                    .description(),
+                impact: Impact::Send,
+                value: None,
+            },
+            typed: Typed::default(),
+            reply: mpsc::channel().0,
+        }
+        .entry(Answer::Declined, 30)
+        .line();
+        assert!(line.contains("declined by you"), "{line}");
+        for value in ["demo@example.invalid", "SyntheticDraftBody"] {
+            assert!(!line.contains(value), "{line}");
         }
     }
 
