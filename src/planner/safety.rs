@@ -1049,6 +1049,25 @@ mod tests {
         }
     }
 
+    /// The window-message fallback in the action layer delivers the same `Op::Click`
+    /// judged here, and it runs below this decision: a Send button asks first whichever
+    /// way the click reaches it.
+    #[test]
+    fn a_window_message_click_on_send_still_asks() {
+        let snapshot = Snapshot {
+            version: 1,
+            window: "Inbox - Mail".into(),
+            window_id: None,
+            controls: vec![control("Send")],
+            focus: None,
+        };
+        let click = act(Op::Click { control: 7 });
+        assert_eq!(classify(&click, &snapshot), Impact::Send);
+        let request =
+            approval_for(&click, &snapshot, &[], Impact::Routine).expect("a Send click asks");
+        assert_eq!(request.impact, Impact::Send);
+    }
+
     #[test]
     fn keys_text_and_apps_are_classified() {
         let row = control("Message");
