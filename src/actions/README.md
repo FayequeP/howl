@@ -53,6 +53,17 @@ errors. An action that ran is reported with what was observed, and
   through App Paths, then System32, the Windows directory and absolute `PATH`
   entries, never the current directory, so a URL, document or command line cannot pass
   as an app. Paths must be absolute `.exe` files. No arguments are passed.
+- `AppSpec::Shell` opens through the Windows shell, with no arguments: a Start menu app
+  (`shell:AppsFolder\<id>`), an existing folder or document, an `https:` link or a
+  `mailto:` draft, which the mail app opens and never sends. Build it with
+  `open::resolve`, which reads "open X" the way people say it: a link, mail draft,
+  known folder (Downloads, Documents, ...) or existing drive path first; for an app
+  name, its open window (so opening a running app switches to it), then its Start menu
+  entry by exact name, then App Paths and `PATH`. Network shares and other schemes are
+  refused, and a name several windows or Start menu apps share is refused as ambiguous,
+  so nothing opens on a guess. The window is found by the process the shell started, or
+  by a new window showing the item's name (`Attribution::Title`); a link opened in a
+  running browser shows none, which is no evidence either way.
 
 ## What a safety classifier needs to know
 
@@ -85,7 +96,8 @@ from the chord, the target window's title, class and process, and the app's stat
 
 **Open**
 
-- Opening a viewer or editor is routine. Opening a shell or admin tool (`cmd`,
+- Opening a viewer or editor, a known folder, a document or a mail draft is routine.
+  A script, shortcut, registry file or package, or a link to one, is not. Opening a shell or admin tool (`cmd`,
   `powershell`, `pwsh`, `wt`, `regedit`, `mmc`, `taskmgr`,
   `control`), an installer, or an unknown path is not.
 - Programs that need elevation fail with `LaunchFailed`; the adapter never elevates.

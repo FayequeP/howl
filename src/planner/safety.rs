@@ -3,6 +3,7 @@ use super::{
     boundary::{Control, Snapshot},
 };
 use crate::{
+    actions::open::{self, Opening, Target},
     commands::{asks_to_save, drop_impact, named_impact, names_only_format, names_only_no},
     safety::contract::Impact as ProductImpact,
 };
@@ -111,6 +112,9 @@ const SHELLS: &[&str] = &[
     "powershell",
     "wt",
     "terminal",
+    "windowsterminal",
+    "conhost",
+    "openconsole",
     "bash",
     "wsl",
     "regedit",
@@ -378,6 +382,126 @@ fn app_impact(app: &str) -> Impact {
     }
 }
 
+/// File types that open as a document, a picture or a recording.
+const DOCUMENTS: &[&str] = &[
+    "txt", "md", "csv", "rtf", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods",
+    "odp", "png", "jpg", "jpeg", "gif", "bmp", "webp", "mp3", "wav", "mp4", "mov",
+];
+/// File types that install or remove software.
+const PACKAGES: &[&str] = &[
+    "msi",
+    "msix",
+    "msixbundle",
+    "appx",
+    "appxbundle",
+    "appinstaller",
+];
+/// File types that run commands, change settings or point anywhere.
+const SCRIPTS: &[&str] = &[
+    "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "scr", "com",
+    "pif", "reg", "cpl", "msc", "lnk", "url", "jar",
+];
+
+/// Opening a file, or a link to one, by what its type does. A program or a type not
+/// listed asks, as an unknown app does.
+fn file_impact(file: &str) -> Impact {
+    let name = file.rsplit(['\\', '/']).next().unwrap_or_default();
+    let named = app_impact(name);
+    if matches!(named, Impact::Install | Impact::Permissions) {
+        return named;
+    }
+    let extension = name
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_lowercase())
+        .unwrap_or_default();
+    let is = |types: &[&str]| types.contains(&extension.as_str());
+    if is(PACKAGES) {
+        Impact::Install
+    } else if is(SCRIPTS) {
+        Impact::Permissions
+    } else if is(DOCUMENTS) {
+        Impact::Routine
+    } else {
+        Impact::Unknown
+    }
+}
+
+/// Opening `text` as [`open::resolve`] reads it: a known folder or a mail draft is
+/// routine, a path asks by the type of file it opens, a link to a program, package or
+/// script asks as that file would, and an app asks by its name.
+pub fn open_impact(text: &str) -> Impact {
+    match open::target(text) {
+        Target::Folder(_) | Target::Mail(_) => Impact::Routine,
+        Target::Web(link) => match link.split(['?', '#']).next().unwrap_or_default() {
+            path if path.trim_end_matches('/').matches('/').count() <= 2 => Impact::Routine,
+            path if path.to_lowercase().ends_with(".exe") => Impact::Install,
+            path => match file_impact(path) {
+                Impact::Unknown => Impact::Routine,
+                impact => impact,
+            },
+        },
+        Target::Path(path) => file_impact(&path),
+        Target::App(name) => app_impact(name),
+        Target::Invalid => Impact::Unknown,
+    }
+}
+
+/// Opening `name` as it resolved, judged by what really starts: an app opens without a
+/// question only when what it starts is known to be ordinary, so an installer, script,
+/// terminal or unfamiliar program behind a friendly Start menu name asks. A program is
+/// ordinary only when `protected` confirms, from the PC itself, that no user could have
+/// put it there (see [`crate::actions::NativeDesktop::protected`]). The name can
+/// only add a question. A link, draft, folder or path starts what it names. Switching
+/// to an open window launches nothing, so it does not ask.
+pub fn launch_impact(name: &str, opening: &Opening, protected: &dyn Fn(&str) -> bool) -> Impact {
+    let Opening::Launch { runs, .. } = opening else {
+        return Impact::Routine;
+    };
+    if !matches!(open::target(name), Target::App(_)) {
+        return open_impact(name);
+    }
+    let started = match open::target(runs) {
+        Target::Web(_) | Target::Mail(_) | Target::Folder(_) => open_impact(runs),
+        Target::App(id) if id.contains('!') => packaged_impact(id),
+        _ => match file_impact(runs) {
+            Impact::Unknown if runs.to_lowercase().ends_with(".exe") && protected(runs) => {
+                app_impact(runs.rsplit(['\\', '/']).next().unwrap_or_default())
+            }
+            impact => impact,
+        },
+    };
+    match started.needs_approval() {
+        true => started,
+        false => first_sensitive([started, open_impact(name)]),
+    }
+}
+
+/// Packaged apps that open without a question, by their whole app user model id:
+/// Microsoft's own, published under its `8wekyb3d8bbwe` publisher id.
+const KNOWN_PACKAGED_APPS: &[&str] = &[
+    "microsoft.windowscalculator_8wekyb3d8bbwe!app",
+    "microsoft.paint_8wekyb3d8bbwe!app",
+    "microsoft.windowsnotepad_8wekyb3d8bbwe!app",
+    "microsoft.screensketch_8wekyb3d8bbwe!app",
+    "microsoft.windows.photos_8wekyb3d8bbwe!app",
+];
+
+/// A packaged app by its app user model id (`Microsoft.WindowsCalculator_8wekyb3d8bbwe!App`):
+/// a package or entry named as an installer or shell asks as one; otherwise only a
+/// known Microsoft app is routine, and any other asks as unknown.
+fn packaged_impact(id: &str) -> Impact {
+    let (package, entry) = id.split_once('!').unwrap_or((id, ""));
+    let package = package.split('_').next().unwrap_or_default();
+    let named = first_sensitive([app_impact(package), app_impact(entry)]);
+    if matches!(named, Impact::Install | Impact::Permissions) {
+        return named;
+    }
+    match KNOWN_PACKAGED_APPS.contains(&id.to_lowercase().as_str()) {
+        true => Impact::Routine,
+        false => Impact::Unknown,
+    }
+}
+
 fn first_sensitive(impacts: impl IntoIterator<Item = Impact>) -> Impact {
     impacts
         .into_iter()
@@ -425,7 +549,8 @@ pub fn classify(action: &Action, snapshot: &Snapshot) -> Impact {
         Op::Type { text, .. } if text.contains(['\n', '\r']) => Impact::Send,
         Op::Type { .. } | Op::Scroll { .. } => Impact::Routine,
         Op::Press { keys, .. } => press_impact(keys, target, snapshot),
-        Op::Open { app } => app_impact(app),
+        Op::Open { app } => open_impact(app),
+        Op::Switch { .. } => Impact::Routine,
         Op::Drag { onto, .. } => drag_impact(target, snapshot.control(*onto), snapshot),
     }
 }
@@ -523,6 +648,7 @@ pub fn describe_with(op: &Op, snapshot: &Snapshot, show: &dyn Fn(Slot<'_>) -> St
         },
         Op::Scroll { control: id, lines } => format!("Scroll {} by {lines} lines", control(*id)),
         Op::Open { app } => return format!("Open {}", show(Slot::App(app))),
+        Op::Switch { window } => return format!("Switch to {}", show(Slot::Window(window))),
         Op::Drag { control: id, onto } => {
             format!("Drag {} onto {}", control(*id), control(*onto))
         }
@@ -620,6 +746,57 @@ fn whole_run(line: &str, run: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The program files this test PC confirms only an administrator could have put in
+    /// place, as [`crate::actions::NativeDesktop::protected`] reads a real PC.
+    fn confirmed(program: &str) -> bool {
+        [
+            r"C:\Windows\notepad.exe",
+            r"C:\Windows\System32\notepad.exe",
+            r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\notepad.exe",
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE",
+            r"C:\Program Files (x86)\Microsoft Office\root\Office16\WINWORD.EXE",
+        ]
+        .contains(&program)
+    }
+
+    #[test]
+    fn a_program_opens_without_asking_only_when_the_pc_confirms_no_user_could_have_placed_it() {
+        use crate::actions::desktop::AppSpec;
+        let launch = |runs: &str| Opening::Launch {
+            app: AppSpec::Path(runs.into()),
+            runs: runs.into(),
+        };
+        for (name, runs) in [
+            ("Paint", r"C:\Windows\Temp\mspaint.exe"),
+            ("Paint", r"C:\Windows\Tasks\mspaint.exe"),
+            (
+                "Paint",
+                r"C:\Windows\System32\spool\drivers\color\mspaint.exe",
+            ),
+            ("Chrome", r"D:\Windows\chrome.exe"),
+            ("Chrome", r"E:\Program Files\Google\chrome.exe"),
+            ("Chrome", r"C:\Program Files\Vendor\chrome.exe"),
+        ] {
+            assert!(
+                launch_impact(name, &launch(runs), &|_| false).needs_approval(),
+                "{runs} unconfirmed asks"
+            );
+            assert_eq!(
+                launch_impact(name, &launch(runs), &|program| program == runs),
+                Impact::Routine,
+                "{runs} confirmed by the PC opens"
+            );
+        }
+        assert_eq!(
+            launch_impact("Terminal", &launch(r"C:\Windows\System32\cmd.exe"), &|_| {
+                true
+            }),
+            Impact::Permissions,
+            "a confirmed shell still asks as one"
+        );
+    }
 
     fn control(name: &str) -> Control {
         Control {
@@ -770,6 +947,209 @@ mod tests {
         ] {
             assert!(judge(&open(app), None).needs_approval(), "{app}");
         }
+    }
+
+    #[test]
+    fn opening_a_folder_path_link_or_draft_asks_by_what_it_opens() {
+        let open = |app: &str| act(Op::Open { app: app.into() });
+        for (app, impact) in [
+            ("Downloads", Impact::Routine),
+            ("my documents folder", Impact::Routine),
+            (r"C:\Users\me\report.docx", Impact::Routine),
+            (r"C:\Users\me\notes.TXT", Impact::Routine),
+            ("https://example.com/news", Impact::Routine),
+            ("mailto:ana@example.com?subject=Hi", Impact::Routine),
+            (r"C:\Users\me\Downloads\ChromeSetup.exe", Impact::Install),
+            (r"C:\x\tool.msi", Impact::Install),
+            ("https://example.com/get/app.msix", Impact::Install),
+            (r"C:\x\run.ps1", Impact::Permissions),
+            (r"C:\x\run.bat", Impact::Permissions),
+            (r"C:\x\shortcut.lnk", Impact::Permissions),
+            (r"C:\x\settings.reg", Impact::Permissions),
+            ("https://example.com/run.vbs", Impact::Permissions),
+            ("https://example.com/download/tool.exe", Impact::Install),
+            ("https://example.com/page.html", Impact::Routine),
+            (r"C:\x\tool.exe", Impact::Unknown),
+            (r"C:\x\Projects", Impact::Unknown),
+            ("http://example.com", Impact::Unknown),
+        ] {
+            assert_eq!(judge(&open(app), None), impact, "{app}");
+        }
+    }
+
+    #[test]
+    fn an_installer_or_script_behind_a_friendly_name_asks_as_it_would_by_its_path() {
+        use crate::actions::desktop::AppSpec;
+        let launch = |runs: &str| Opening::Launch {
+            app: AppSpec::Shell {
+                target: r"shell:AppsFolder\entry".into(),
+                window: crate::actions::desktop::ShellWindow::Unknown,
+            },
+            runs: runs.into(),
+        };
+        for (name, runs, impact) in [
+            (
+                "Word",
+                r"C:\Users\me\Downloads\ExampleSetup.exe",
+                Impact::Install,
+            ),
+            ("Paint", r"C:\Tools\paint.bat", Impact::Permissions),
+            (
+                "Paint",
+                r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\paint.cmd",
+                Impact::Permissions,
+            ),
+            ("Notes", r"C:\Windows\System32\cmd.exe", Impact::Permissions),
+            (
+                "Store",
+                "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe!App",
+                Impact::Install,
+            ),
+            (
+                "Word",
+                r"C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE",
+                Impact::Routine,
+            ),
+            (
+                "Notepad",
+                r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\notepad.exe",
+                Impact::Routine,
+            ),
+            (
+                "Spotify",
+                "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify",
+                Impact::Unknown,
+            ),
+            (
+                "https://example.com/news",
+                "https://example.com/news",
+                Impact::Routine,
+            ),
+            ("Downloads", r"C:\Users\me\Downloads", Impact::Routine),
+        ] {
+            assert_eq!(
+                launch_impact(name, &launch(runs), &confirmed),
+                impact,
+                "{name} runs {runs}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_program_or_a_terminal_behind_an_ordinary_name_asks() {
+        use crate::actions::desktop::AppSpec;
+        let launch = |runs: &str| Opening::Launch {
+            app: AppSpec::Shell {
+                target: r"shell:AppsFolder\entry".into(),
+                window: crate::actions::desktop::ShellWindow::Unknown,
+            },
+            runs: runs.into(),
+        };
+        for (name, runs, impact) in [
+            ("Paint", r"C:\Example\Unfamiliar.exe", Impact::Unknown),
+            ("Word", r"C:\Example\Unfamiliar", Impact::Unknown),
+            (
+                "Paint",
+                r"C:\Program Files\WindowsApps\Terminal\WindowsTerminal.exe",
+                Impact::Permissions,
+            ),
+            (
+                "Word",
+                "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
+                Impact::Permissions,
+            ),
+            ("Word", "Example.Unfamiliar_abc123!App", Impact::Unknown),
+            (
+                "Calculator",
+                "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+                Impact::Routine,
+            ),
+            (
+                "Paint",
+                "Microsoft.Paint_8wekyb3d8bbwe!App",
+                Impact::Routine,
+            ),
+            ("Notepad", r"C:\Windows\notepad.exe", Impact::Routine),
+        ] {
+            assert_eq!(
+                launch_impact(name, &launch(runs), &confirmed),
+                impact,
+                "{name} runs {runs}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_program_in_a_system_folder_or_a_known_microsoft_app_opens_without_asking() {
+        use crate::actions::desktop::AppSpec;
+        let launch = |runs: &str| Opening::Launch {
+            app: AppSpec::Shell {
+                target: r"shell:AppsFolder\entry".into(),
+                window: crate::actions::desktop::ShellWindow::Unknown,
+            },
+            runs: runs.into(),
+        };
+        for (name, runs) in [
+            ("Notepad", r"C:\Users\me\Downloads\notepad.exe"),
+            ("Chrome", r"C:\Users\me\AppData\Local\Temp\chrome.exe"),
+            ("Notepad", r"C:\Program Files\..\Users\me\notepad.exe"),
+            ("Paint", "Example.Paint_abc123!App"),
+            ("Paint", "Example.Paint_abc123!PowerShell"),
+            ("Paint", "Example.Paint_abc123!cmd"),
+            ("Paint", "Example.Paint_abc123!Terminal"),
+            ("Paint", "Microsoft.Paint_8wekyb3d8bbwe!PowerShell"),
+            ("Paint", "Microsoft.Paint_abc123!App"),
+        ] {
+            assert!(
+                launch_impact(name, &launch(runs), &confirmed).needs_approval(),
+                "{name} runs {runs}"
+            );
+        }
+        for (name, runs) in [
+            ("Notepad", r"C:\Windows\System32\notepad.exe"),
+            (
+                "Notepad",
+                r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\notepad.exe",
+            ),
+            (
+                "Chrome",
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            ),
+            (
+                "Word",
+                r"C:\Program Files (x86)\Microsoft Office\root\Office16\WINWORD.EXE",
+            ),
+            ("Paint", "Microsoft.Paint_8wekyb3d8bbwe!App"),
+            (
+                "Calculator",
+                "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+            ),
+        ] {
+            assert_eq!(
+                launch_impact(name, &launch(runs), &confirmed),
+                Impact::Routine,
+                "{name} runs {runs}"
+            );
+        }
+    }
+
+    #[test]
+    fn switching_to_an_open_window_launches_nothing_so_it_does_not_ask() {
+        let switch = act(Op::Switch {
+            window: "Budget.xlsx - Excel".into(),
+        });
+        assert_eq!(judge(&switch, None), Impact::Routine);
+        let snapshot = Snapshot {
+            version: 1,
+            window: "Form".into(),
+            window_id: None,
+            controls: Vec::new(),
+            focus: None,
+        };
+        assert_eq!(
+            describe(&switch, &snapshot),
+            "Switch to \"Budget.xlsx - Excel\""
+        );
     }
 
     #[test]

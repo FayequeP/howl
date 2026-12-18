@@ -33,6 +33,10 @@ pub enum Op {
     Open {
         app: String,
     },
+    /// Bring an open window to the front by its title or app name, launching nothing.
+    Switch {
+        window: String,
+    },
     /// Drag `control` and drop it onto `onto`.
     Drag {
         control: ControlId,
@@ -50,6 +54,7 @@ impl Op {
             Op::Press { .. } => "press",
             Op::Scroll { .. } => "scroll",
             Op::Open { .. } => "open",
+            Op::Switch { .. } => "switch",
             Op::Drag { .. } => "drag",
         }
     }
@@ -63,7 +68,7 @@ impl Op {
             | Op::Scroll { control, .. }
             | Op::Drag { control, .. } => Some(*control),
             Op::Press { control, .. } => *control,
-            Op::Open { .. } => None,
+            Op::Open { .. } | Op::Switch { .. } => None,
         }
     }
 
@@ -84,6 +89,7 @@ impl Op {
             Op::Press { control, keys } => format!("press {control:?} {keys}"),
             Op::Scroll { control, lines } => format!("scroll {control} {lines}"),
             Op::Open { app } => format!("open {app:?}"),
+            Op::Switch { window } => format!("switch {window:?}"),
             Op::Drag { control, onto } => format!("drag {control} {onto}"),
         }
     }

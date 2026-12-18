@@ -317,7 +317,7 @@ pub fn open(
 /// What leaves the PC with this choice, in plain words, for the settings
 /// surface to show before the user switches a provider on.
 pub fn privacy_notice(settings: &ModelSettings) -> String {
-    const SENT: &str = "Each time the planner needs a reply (once per instruction and again after steps while a task runs) Howl sends your instruction and the controls table of the window you are working in: the window title, each control's role, name, current value and whether it is enabled, and the plan so far. It does not send screenshots, files or other windows.";
+    const SENT: &str = "Each time the planner needs a reply (once per instruction and again after steps while a task runs) Howl sends your instruction and the controls table of the window you are working in: the window title, each control's role, name, current value and whether it is enabled, the titles of your open app windows so it can switch between them, and the plan so far. It does not send screenshots, files or what other windows hold.";
     match settings {
         ModelSettings::Off => "No model is on. Nothing is sent anywhere.".into(),
         ModelSettings::Local { url, .. } => format!(

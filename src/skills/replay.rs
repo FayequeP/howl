@@ -293,6 +293,13 @@ impl Replay<'_> {
             } => {
                 let live = stricter(*impact, classify_open(app));
                 self.approve(live, || ask(live, None))?;
+                let app = match app {
+                    AppRef::Shell { target, .. } => AppRef::Shell {
+                        target: target.clone(),
+                        program: window.process.as_deref().map(process_stem),
+                    },
+                    app => app.clone(),
+                };
                 confirmed(self.host.desktop(&DesktopOperation::Open(app.clone())))?;
                 self.context = Some(Place {
                     app: Some(app.clone()),
@@ -549,10 +556,10 @@ pub fn classify_control(name: &str, operation: &Operation, window: Option<&Windo
 }
 
 /// Class a program launch. Shells, admin tools, installers and programs given only by
-/// path are not routine.
+/// path or shell target are not routine; the class it was saved with still applies.
 pub fn classify_open(app: &AppRef) -> Impact {
     match app {
-        AppRef::Path(_) => Impact::Unknown,
+        AppRef::Path(_) | AppRef::Shell { .. } => Impact::Unknown,
         AppRef::Name(name) => {
             let stem = process_stem(name);
             if SHELLS.contains(&stem.as_str()) || ADMIN_TOOLS.contains(&stem.as_str()) {

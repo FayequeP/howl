@@ -226,7 +226,7 @@ impl ReplayHost for Desktop {
                     .ok_or("not installed")?;
                 self.windows.insert(0, opened.clone());
             }
-            DesktopOperation::Open(AppRef::Path(_)) => return Err("not installed".into()),
+            DesktopOperation::Open(_) => return Err("not installed".into()),
             DesktopOperation::SwitchTo(target) => {
                 let index = self
                     .windows
@@ -2429,6 +2429,159 @@ mod tray_skills {
     }
 
     #[test]
+    fn the_planner_gets_a_pending_link_or_draft_exactly_while_the_log_stays_masked() {
+        let link = "https://example.test/search?q=SyntheticQuery";
+        let draft = "mailto:review@example.test?body=SyntheticDraftBody";
+        let mut desk = desk(&[]);
+        let store = saved_store(
+            "tray-handoff-operands",
+            &mut desk,
+            &[("Save", Operation::Invoke)],
+        );
+        let mut task = store.task("weekly note").unwrap().clone();
+        for target in [link, draft] {
+            task.steps.push(TaskStep::Open {
+                app: AppRef::Shell {
+                    target: target.into(),
+                    program: None,
+                },
+                window: WindowMatch::default(),
+                impact: Impact::Routine,
+            });
+        }
+        desk.windows
+            .borrow_mut()
+            .get_mut(&NOTEPAD)
+            .unwrap()
+            .elements
+            .iter_mut()
+            .filter(|(_, name)| name == "Save")
+            .for_each(|(_, name)| *name = "Save as".into());
+        let result = replay(
+            &task,
+            &mut desk,
+            &mut Person::default(),
+            &FixedPolicy,
+            TIMEOUT,
+        );
+        let rest = result.rest.expect("handed over");
+        assert!(
+            rest.instruction.contains(&format!("open {link}"))
+                && rest.instruction.contains(&format!("open {draft}")),
+            "{}",
+            rest.instruction
+        );
+        for step in &task.steps[1..] {
+            let shown = step.to_string();
+            assert!(
+                shown.contains("hidden]") && !shown.contains("Synthetic"),
+                "{shown}"
+            );
+        }
+        assert!(
+            !result.reply.message.contains("Synthetic"),
+            "{}",
+            result.reply.message
+        );
+        std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
+    }
+
+    /// Replays "weekly note" (type into the editor, press Save) with `targets` opened
+    /// after it, once Save has moved, and returns what was handed to the planner and
+    /// the reply.
+    fn handed_over_with(name: &str, targets: &[String]) -> (Option<String>, String) {
+        let mut desk = desk(&[]);
+        let store = saved_store(
+            name,
+            &mut desk,
+            &[
+                ("Text editor", typed("Monday notes")),
+                ("Save", Operation::Invoke),
+            ],
+        );
+        let mut task = store.task("weekly note").unwrap().clone();
+        for target in targets {
+            task.steps.push(TaskStep::Open {
+                app: AppRef::Shell {
+                    target: target.clone(),
+                    program: None,
+                },
+                window: WindowMatch::default(),
+                impact: Impact::Routine,
+            });
+        }
+        task.steps.push(TaskStep::Open {
+            app: AppRef::Name("notepad".into()),
+            window: WindowMatch::process("notepad"),
+            impact: Impact::Routine,
+        });
+        desk.windows
+            .borrow_mut()
+            .get_mut(&NOTEPAD)
+            .unwrap()
+            .elements
+            .iter_mut()
+            .filter(|(_, name)| name == "Save")
+            .for_each(|(_, name)| *name = "Save as".into());
+        let result = replay(
+            &task,
+            &mut desk,
+            &mut Person::default(),
+            &FixedPolicy,
+            TIMEOUT,
+        );
+        std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
+        (
+            result.rest.map(|rest| rest.instruction),
+            result.reply.message,
+        )
+    }
+
+    #[test]
+    fn a_long_handoff_keeps_its_progress_its_mismatch_and_every_step_left() {
+        let long = format!(
+            "https://example.test/documents/{}",
+            "quarterly-report-".repeat(12)
+        );
+        let draft = "mailto:review@example.test?subject=Q4&body=Please%20review".to_owned();
+        let short: Vec<String> = (1..=5)
+            .map(|n| format!("https://example.test/reports/2026/q{n}/summary-final"))
+            .collect();
+        for targets in [vec![long, draft], short] {
+            let (instruction, reply) = handed_over_with("tray-handoff-long", &targets);
+            let instruction = instruction.unwrap_or_else(|| panic!("handed over: {reply}"));
+            assert!(
+                instruction.chars().count() <= howlpc::planner::prompt::INSTRUCTION_CHARS,
+                "the prompt keeps it whole: {} characters",
+                instruction.chars().count()
+            );
+            for kept in [
+                "Step 2 no longer matches the screen",
+                "1 of",
+                "do not repeat them",
+                "press button \"Save\"",
+                "open notepad",
+            ] {
+                assert!(instruction.contains(kept), "{kept}: {instruction}");
+            }
+            for target in &targets {
+                assert!(
+                    instruction.contains(&format!("open {target}")),
+                    "{target}: {instruction}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_handoff_too_long_for_the_planner_stops_and_says_why() {
+        let huge = format!("https://example.test/{}", "x".repeat(600));
+        let (instruction, reply) = handed_over_with("tray-handoff-huge", &[huge]);
+        assert_eq!(instruction, None, "nothing goes on with part of the plan");
+        assert!(reply.contains("too long to hand to the planner"), "{reply}");
+    }
+
+    #[test]
     fn a_risky_step_left_to_the_planner_carries_its_recorded_class() {
         let mut desk = desk(&[]);
         let store = saved_store(
@@ -3164,4 +3317,80 @@ mod tray_skills {
         assert_eq!(*desk.log.borrow(), ["Invoke Save"]);
         std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
     }
+}
+
+#[test]
+fn a_saved_start_menu_open_keeps_its_route_and_class_and_says_why_it_cannot_open() {
+    let paint = AppRef::Shell {
+        target: r"shell:AppsFolder\Microsoft.Paint_8wekyb3d8bbwe!App".into(),
+        program: None,
+    };
+    let task = Task {
+        name: "draw".into(),
+        home: None,
+        steps: vec![TaskStep::Open {
+            app: paint,
+            window: WindowMatch::process("mspaint"),
+            impact: Impact::Install,
+        }],
+    };
+    let tasks = vec![task.clone()];
+    assert_eq!(decode_tasks(&encode_tasks(&tasks)), Ok(tasks));
+
+    let mut desktop = Desktop::new(vec![browser()]);
+    let outcome = replay_task(&task, &[], &mut desktop, TIMEOUT);
+    assert_eq!(desktop.asked.len(), 1, "a saved installer asks again");
+    assert_eq!(desktop.asked[0].impact, Impact::Install);
+    assert_eq!(
+        desktop.desktop,
+        [DesktopOperation::Open(AppRef::Shell {
+            target: r"shell:AppsFolder\Microsoft.Paint_8wekyb3d8bbwe!App".into(),
+            program: Some("mspaint".into()),
+        })]
+    );
+    let said = outcome.to_string();
+    assert!(
+        said.contains("Stopped at step 1") && said.contains("not installed"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_saved_start_menu_open_finds_its_window_by_the_program_the_recording_saw() {
+    use howlpc::actions::desktop::{AppSpec, WindowInfo, WindowRef, attribute_opened};
+    let task = Task {
+        name: "write".into(),
+        home: None,
+        steps: vec![TaskStep::Open {
+            app: AppRef::Shell {
+                target: r"shell:AppsFolder\Microsoft.Office.WINWORD.EXE.15".into(),
+                program: None,
+            },
+            window: WindowMatch::process("winword"),
+            impact: Impact::Routine,
+        }],
+    };
+    let mut desktop = Desktop::new(vec![browser()]);
+    replay_task(&task, &[], &mut desktop, TIMEOUT);
+    let [DesktopOperation::Open(app)] = desktop.desktop.as_slice() else {
+        panic!("{:?}", desktop.desktop);
+    };
+    let AppSpec::Shell { window, .. } = howlpc::skills::session::open_spec(app) else {
+        panic!("{app:?}");
+    };
+    let word = WindowInfo {
+        window: WindowRef {
+            handle: 7,
+            process_id: 70,
+            thread_id: 71,
+        },
+        title: "Document1 - Word".into(),
+        class: "OpusApp".into(),
+        process: "WINWORD.EXE".into(),
+        owner: None,
+    };
+    assert!(
+        attribute_opened(&[], std::slice::from_ref(&word), 0, &window, &|_| None).is_some(),
+        "with no process handle or app id, Word's window is still found: {window:?}"
+    );
 }

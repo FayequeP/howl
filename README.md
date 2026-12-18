@@ -378,8 +378,9 @@ planner needs a reply (once per instruction, and again after steps while a
 task runs): the planner's fixed rules, your instruction and any later
 corrections, and the controls table of the window being worked in (its
 title, and each control's id, role, name, current value and whether it is
-enabled), the plan so far and the last error. Screenshots, files and other
-windows are not sent. `models::privacy_notice` returns this text for the
+enabled), the titles of the open app windows (so it can switch between them),
+the plan so far and the last error. Screenshots, files and what other windows
+hold are not sent. `models::privacy_notice` returns this text for the
 chosen provider so the settings surface can show it before switching on.
 Immediately before each request the tray checks again that the task was not
 stopped and that its cloud model is still the one switched on; if not, the
