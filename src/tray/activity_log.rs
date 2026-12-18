@@ -894,7 +894,7 @@ fn field(text: &str) -> String {
 
 /// A field as [`field`] writes it, but whole: the result is always Howl's own words, such
 /// as why a task stopped, and is kept to the end.
-fn whole(text: &str) -> String {
+pub fn whole(text: &str) -> String {
     let clean: String = text
         .chars()
         .map(|c| if c.is_control() || c == '|' { ' ' } else { c })

@@ -642,14 +642,22 @@ impl State<'_, '_> {
             .any(|caption| open::quotes_caption(app, caption))
     }
 
-    /// Whether `text` repeats or holds a window title the task listed or read, as a
-    /// point's label or the element under a point can.
+    /// Whether `text`, as the activity log would write it, repeats or holds a window
+    /// title the task listed or read, as a point's label or the element under a point
+    /// can. Case and runs of spaces are ignored.
     fn names_a_window(&self, text: &str) -> bool {
-        let text = text.to_lowercase();
+        let logged = |text: &str| {
+            activity_log::whole(text)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase()
+        };
+        let text = logged(text);
         self.quotes_a_window(&text)
             || self.seen_windows.iter().any(|caption| {
-                let caption = caption.trim().to_lowercase();
-                !caption.is_empty() && text.contains(&caption)
+                let caption = logged(caption);
+                caption != "-" && text.contains(&caption)
             })
     }
 
@@ -1085,13 +1093,17 @@ impl State<'_, '_> {
         let hits: Vec<Control> = read.iter().flatten().cloned().collect();
         if let Some(name) = safety::point_blocked(what, &hits) {
             let name = name.to_owned();
-            let logged = log_label(activity_log::control_text(
-                &name,
-                Role::Other,
-                None,
-                &self.typed,
-                &self.words,
-            ));
+            let logged = if self.names_a_window(&name) {
+                activity_log::window_label(None, &self.typed)
+            } else {
+                log_label(activity_log::control_text(
+                    &name,
+                    Role::Other,
+                    None,
+                    &self.typed,
+                    &self.words,
+                ))
+            };
             self.halt = Some(Halt::Blocked { name, logged });
             return Execution::Failed("Howl never runs administrator actions".into());
         }
@@ -3827,30 +3839,44 @@ mod tests {
     #[test]
     fn a_point_logs_no_window_caption_its_label_or_the_element_under_it_repeats() {
         let caption = "Quarterly forecast - Sketch";
-        for (instruction, what) in [
-            ("paint the square red", caption),
+        for (instruction, what, element) in [
+            ("paint the square red", caption, caption),
             (
                 "paint the square red",
                 "Square in Quarterly forecast - Sketch",
+                caption,
             ),
             (
                 "in Quarterly forecast - Sketch, paint the square red",
                 "blue square",
+                caption,
+            ),
+            (
+                "paint the square red",
+                "Square in QUARTERLY forecast\t- sketch",
+                "blue square",
+            ),
+            (
+                "paint the square red",
+                "blue square",
+                "Square in Quarterly forecast|- Sketch",
             ),
         ] {
             let mut rig = Rig::new();
             rig.desk.windows[0] = Window::new(caption, &[], &rig.log);
             let mut canvas = Canvas::blank(800, 600);
             canvas.found = Some(Found {
-                name: caption.into(),
+                name: element.into(),
                 role: Role::Other,
                 identity: Some(vec![77]),
                 password: Some(false),
                 click_target: false,
             });
             rig.desk.canvas = Some(canvas);
-            let click =
-                format!(r#"{{"act":1,"step":1,"do":"click","at":[100,100],"what":"{what}"}}"#);
+            let click = format!(
+                r#"{{"act":1,"step":1,"do":"click","at":[100,100],"what":{}}}"#,
+                serde_json::to_string(what).unwrap()
+            );
             let mut model = model(&[
                 &[r#"{"step":1,"goal":"The square is red"}"#, &click],
                 &[r#"{"done":"Done."}"#],
@@ -3866,7 +3892,58 @@ mod tests {
                 "{lines:#?}"
             );
             assert!(
-                lines.iter().all(|line| !line.contains("Quarterly")),
+                lines
+                    .iter()
+                    .all(|line| !line.to_lowercase().contains("quarterly")),
+                "{lines:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_point_refused_as_an_administrator_action_logs_no_window_caption() {
+        let name = "Run as administrator Atlas Quarterly";
+        for (caption, what, element) in [
+            ("Atlas Quarterly", name, None),
+            ("Atlas Quarterly", "blue button", Some(name)),
+            (name, name, None),
+            (name, "blue button", Some(name)),
+        ] {
+            let mut rig = Rig::new();
+            rig.desk.windows[0] = Window::new(caption, &[], &rig.log);
+            let mut canvas = Canvas::blank(800, 600);
+            canvas.found = element.map(|element| Found {
+                name: element.into(),
+                role: Role::Button,
+                identity: Some(vec![501]),
+                password: Some(false),
+                click_target: true,
+            });
+            rig.desk.canvas = Some(canvas);
+            let click =
+                format!(r#"{{"act":1,"step":1,"do":"click","at":[100,100],"what":"{what}"}}"#);
+            let mut model = model(&[
+                &[r#"{"step":1,"goal":"Run it"}"#, &click],
+                &[r#"{"done":"Done."}"#],
+            ])
+            .seeing();
+            let ended = rig.run(
+                &mut task("Click Run as administrator Atlas Quarterly"),
+                &mut model,
+                true,
+                usize::MAX,
+            );
+            assert!(!pointed(&rig), "{:?}", rig.actions());
+            let mut lines = rig.log_lines();
+            lines.push(Entry::note(&ended.note.expect("a stop note")).line());
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("never runs administrator actions")),
+                "{lines:#?}"
+            );
+            assert!(
+                lines.iter().all(|line| !line.contains("Atlas Quarterly")),
                 "{lines:#?}"
             );
         }
