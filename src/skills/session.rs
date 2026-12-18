@@ -18,6 +18,7 @@ use super::{
         parameter_key,
     },
 };
+use crate::planner::prompt::INSTRUCTION_CHARS;
 use crate::{
     actions::{
         contract::{Action, ActionError, ExplorerCommand, Route},
@@ -657,7 +658,16 @@ pub fn replay(
             done: false,
         },
     };
-    let rest = rest_for_planner(task, &outcome);
+    let (rest, reply) = match rest_for_planner(task, &outcome) {
+        Ok(rest) => (rest, reply),
+        Err(too_long) => (
+            None,
+            SkillReply {
+                message: format!("{} {too_long}", reply.message),
+                ..reply
+            },
+        ),
+    };
     ReplayReply {
         outcome,
         reply,
@@ -668,15 +678,18 @@ pub fn replay(
 /// What the planner is asked to do when a replay stopped at a control step whose
 /// control is gone or no longer unique, such as a button that moved or was renamed.
 /// Nothing was sent for that step: its control was never resolved. Any other stop, such
-/// as a no, a stop or an unconfirmed effect, is not routed around.
-fn rest_for_planner(task: &Task, outcome: &ReplayOutcome) -> Option<Rest> {
+/// as a no, a stop or an unconfirmed effect, is not routed around. The instruction must
+/// reach the planner whole: when every step does not fit, the steps done are left out,
+/// with how many there were and where it stopped first; when the steps left still do
+/// not fit, nothing is handed over and the reason is returned instead.
+fn rest_for_planner(task: &Task, outcome: &ReplayOutcome) -> Result<Option<Rest>, String> {
     let ReplayOutcome::Stopped(stop) = outcome else {
-        return None;
+        return Ok(None);
     };
     if !matches!(stop.reason, StopReason::NotFound | StopReason::Ambiguous)
         || !matches!(task.steps.get(stop.step), Some(TaskStep::Control { .. }))
     {
-        return None;
+        return Ok(None);
     }
     let listed: Vec<String> = task
         .steps
@@ -693,17 +706,30 @@ fn rest_for_planner(task: &Task, outcome: &ReplayOutcome) -> Option<Rest> {
         Some(first) if risky.all(|impact| impact == first) => first,
         Some(_) => Impact::Unknown,
     };
-    Some(Rest {
-        instruction: format!(
-            "Finish the saved task \"{}\". Its steps: {}. {} of {} steps done; do not repeat them. Step {} no longer matches the screen.",
-            task.name,
-            listed.join("; "),
-            stop.step,
-            task.steps.len(),
-            stop.step + 1
+    let whole = format!(
+        "Finish the saved task \"{}\". Its steps: {}. {} of {} steps done; do not repeat them. Step {} no longer matches the screen.",
+        task.name,
+        listed.join("; "),
+        stop.step,
+        task.steps.len(),
+        stop.step + 1
+    );
+    let left = format!(
+        "Finish the saved task \"{}\": {} of {} steps done; do not repeat them. Step {} no longer matches the screen. The steps left: {}.",
+        task.name,
+        stop.step,
+        task.steps.len(),
+        stop.step + 1,
+        listed[stop.step..].join("; ")
+    );
+    let fits = |text: &String| text.chars().count() <= INSTRUCTION_CHARS;
+    match [whole, left].into_iter().find(fits) {
+        Some(instruction) => Ok(Some(Rest { instruction, floor })),
+        None => Err(
+            "The steps left are too long to hand to the planner, so nothing more was run."
+                .to_owned(),
         ),
-        floor,
-    })
+    }
 }
 
 /// What a preview of a saved task showed.

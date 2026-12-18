@@ -95,6 +95,9 @@ fn cell(text: &str, max: usize) -> String {
     }
 }
 
+/// The most characters of an instruction a prompt holds; the rest is cut.
+pub const INSTRUCTION_CHARS: usize = 500;
+
 /// Build one turn's prompt from the instruction, the controls table and the
 /// plan so far.
 pub fn build(input: &TurnInput<'_>) -> Prompt {
@@ -104,7 +107,7 @@ pub fn build(input: &TurnInput<'_>) -> Prompt {
         user.push(format!(
             "Instruction {}{label}: {}",
             index + 1,
-            cell(text, 500)
+            cell(text, INSTRUCTION_CHARS)
         ));
     }
     user.push(format!("Window: {}", cell(&input.snapshot.window, 100)));
