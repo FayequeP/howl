@@ -206,8 +206,9 @@ impl Engine {
             .map_err(|error| format!("Could not load the offline voice engine: {error}"))?;
         // The stop check pairs the stop grammar with an open-vocabulary transcript:
         // the grammar can only propose a stop phrase, and the open one vetoes it.
-        let stop = StopCheck::new(&engine)
-            .map_err(|error| format!("Could not load the offline voice engine: {error}"))?;
+        // The stop check hears with the whole vocabulary: only an exact stop phrase,
+        // judged whole, stops a task.
+        let stop = StopCheck::new(&engine);
         let phrases = engine
             .with_phrases(&vocabulary)
             .map_err(|error| format!("Could not load the offline voice engine: {error}"))?;

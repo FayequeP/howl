@@ -31,6 +31,9 @@ const PRE_ROLL_FRAMES: usize = 10;
 const SETTLE_SAMPLES: usize = SAMPLE_RATE as usize * 500 / 1000;
 /// Quiet this long closes the open microphone.
 pub const IDLE_SECONDS: u64 = 30;
+/// A heard stop waits this long for more words before it fires, so "stop that" is
+/// not taken for "stop".
+const STOP_HOLD_SAMPLES: usize = SAMPLE_RATE as usize / 2;
 
 /// Whether `utterance`, one complete thing heard while a command runs, is a stop
 /// command and nothing else. It is compared whole, after lowercasing and trimming
@@ -44,53 +47,24 @@ pub fn is_stop_phrase(utterance: &str) -> bool {
     !heard.is_empty() && STOP_PHRASES.contains(&heard.as_str())
 }
 
-/// What the open recognizer may say when the stop grammar heard a stop phrase: the
-/// sounds it makes of the stop phrases themselves, measured on the shipped model
-/// ("howl stop" comes out "how old", "how stop", "how will stop" or "i'll stop";
-/// "cancel" comes out "cancel", "console", "so" or "or"; "stop howl" comes out
-/// "stop out", "stop power" or "stop oh"; "stop it" comes out "stop it" or "saw it").
-const STOP_SOUNDS: [&str; 15] = [
-    "stop", "it", "cancel", "or", "console", "so", "how", "old", "will", "i'll", "out", "power",
-    "oh", "saw", "howl",
-];
-
-/// Words that turn a stop into a request to keep going.
-const NEGATIONS: [&str; 5] = ["don't", "dont", "not", "never", "no"];
-
-/// Whether an open transcript contradicts a stop the constrained grammar heard. The
-/// grammar can only say stop phrases, so it proposes one for "stop and save" or
-/// "shop" too; the open transcript is what tells them apart. It vetoes on a negation
-/// ("don't stop") or on any word the stop phrases do not sound like.
-pub fn stop_contradicted(open: &str) -> bool {
-    open.split_whitespace().any(|word| {
-        let word = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'');
-        let word = word.to_lowercase();
-        !word.is_empty()
-            && (NEGATIONS.contains(&word.as_str()) || !STOP_SOUNDS.contains(&word.as_str()))
-    })
-}
-
-/// What the stop check heard in one segment.
+/// What the stop check heard in one segment of open-vocabulary speech.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StopHearing {
-    /// What the constrained grammar heard.
-    pub constrained: String,
-    /// What the open recognizer heard for the same audio by then.
+    /// The whole utterance the open recognizer heard.
     pub open: String,
-    /// When the first word of the segment began, in ms of the stop stream.
+    /// When its last word began, in ms of the stop stream.
     pub started_ms: Option<u64>,
 }
 
 impl StopHearing {
-    /// A stop: the grammar heard exactly a stop phrase, and the open transcript does
-    /// not contradict it.
+    /// A stop: the open transcript is exactly one of the stop phrases. Sound-alikes
+    /// never stop, so some real stops are missed.
     pub fn is_stop(&self) -> bool {
-        is_stop_phrase(&self.constrained) && !stop_contradicted(&self.open)
+        is_stop_phrase(&self.open)
     }
 }
 
-/// The stop check's decoder: the constrained grammar and the open recognizer of the
-/// same audio, in the platform's words.
+/// The stop check's decoder: an open-vocabulary recognizer, in the platform's words.
 pub trait StopDecoder {
     fn start(&mut self) -> Result<(), VoiceUnavailable>;
     fn accept(&mut self, pcm: &[i16]) -> Result<Option<StopHearing>, VoiceUnavailable>;
@@ -205,6 +179,10 @@ pub struct Listen<C, O, S> {
     settle: usize,
     /// Quiet samples since the last speech with the microphone open.
     idle: usize,
+    /// Samples fed to the stop recognizer since the mode changed, and when the stop
+    /// it last heard was heard, waiting on the rest of the sentence.
+    fed: usize,
+    pending_stop: Option<usize>,
     /// Samples fed to the open recognizer for this utterance.
     utterance: usize,
     stop_started: bool,
@@ -225,6 +203,8 @@ impl<C: PcmCapture, O: SpeechDecoder, S: StopDecoder> Listen<C, O, S> {
             events: VecDeque::new(),
             settle: 0,
             idle: 0,
+            fed: 0,
+            pending_stop: None,
             utterance: 0,
             stop_started: false,
             stopped: false,
@@ -241,16 +221,32 @@ impl<C: PcmCapture, O: SpeechDecoder, S: StopDecoder> Listen<C, O, S> {
         self.mode
     }
 
-    /// Listen for `mode` from now on. A change forgets what the other mode heard.
+    /// Listen for `mode` from now on. A change forgets what the other mode heard,
+    /// settling a stop that was still waiting or only in the recognizer's final result.
     pub fn set_mode(&mut self, mode: Mode) {
         if mode == self.mode {
             return;
         }
+        let settled = self.settle_stop();
         self.mode = mode;
         self.forget();
+        if let Some(event) = settled {
+            self.events.push_back(event);
+        }
         if mode != Mode::Off {
             self.settle = SETTLE_SAMPLES;
         }
+    }
+
+    /// Leaving the stop watch: the recognizer's final result is judged, and a stop
+    /// still waiting for the rest of its sentence is forgotten with the mode.
+    fn settle_stop(&mut self) -> Option<ListenEvent> {
+        if self.mode != Mode::Stop {
+            return None;
+        }
+        self.pending_stop = None;
+        let hearing = self.stop.finish().ok().flatten()?;
+        hearing.is_stop().then_some(ListenEvent::Stop)
     }
 
     fn forget(&mut self) {
@@ -260,6 +256,8 @@ impl<C: PcmCapture, O: SpeechDecoder, S: StopDecoder> Listen<C, O, S> {
         self.events.clear();
         self.settle = 0;
         self.idle = 0;
+        self.fed = 0;
+        self.pending_stop = None;
         self.utterance = 0;
         self.stop_started = false;
         self.stopped = false;
@@ -306,7 +304,13 @@ impl<C: PcmCapture, O: SpeechDecoder, S: StopDecoder> Listen<C, O, S> {
             self.stop_started = true;
         }
         self.settle = self.settle.saturating_sub(pcm.len());
+        self.fed += pcm.len();
         if let Some(hearing) = self.stop.accept(pcm)? {
+            // Any further words settle a stop that was waiting: "stop that" is not
+            // "stop".
+            if !hearing.open.is_empty() {
+                self.pending_stop = None;
+            }
             // Only a segment that actually overlaps the settle window is dropped: its
             // words began before the window ended, so it may hold the tail of what was
             // said before. A segment whose words begin later is judged on its own,
@@ -314,9 +318,15 @@ impl<C: PcmCapture, O: SpeechDecoder, S: StopDecoder> Listen<C, O, S> {
             let settled_ms = (SETTLE_SAMPLES * 1000 / SAMPLE_RATE as usize) as u64;
             let cut = hearing.started_ms.is_some_and(|ms| ms < settled_ms);
             if !cut && !self.stopped && hearing.is_stop() {
-                self.stopped = true;
-                self.events.push_back(ListenEvent::Stop);
+                self.pending_stop = Some(self.fed);
             }
+        }
+        if let Some(at) = self.pending_stop
+            && self.fed > at + STOP_HOLD_SAMPLES
+        {
+            self.pending_stop = None;
+            self.stopped = true;
+            self.events.push_back(ListenEvent::Stop);
         }
         Ok(())
     }
@@ -400,40 +410,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_what_the_stop_phrases_sound_like_passes_the_veto() {
-        // What the open recognizer said for the five stop phrases on the shipped
-        // model, three voices at two speeds: never done, always a user asking to stop.
+    fn only_an_exact_stop_phrase_stops() {
         for heard in [
             "stop",
+            "Stop!",
+            "cancel.",
+            "howl stop",
+            "stop howl",
             "stop it",
-            "saw it",
-            "cancel",
+        ] {
+            let hearing = StopHearing {
+                open: heard.into(),
+                started_ms: Some(2000),
+            };
+            assert!(hearing.is_stop(), "{heard:?}");
+        }
+        for heard in [
+            "i'll stop",
+            "oh stop",
             "console",
             "so",
             "or",
-            "how old",
-            "how stop",
-            "how will stop",
-            "i'll stop",
-            "stop out",
-            "stop power",
-            "stop oh",
-        ] {
-            assert!(!stop_contradicted(heard), "{heard:?}");
-        }
-        // And for what must not stop, whatever the stop grammar proposed.
-        for heard in [
+            "how",
+            "oh",
             "don't stop",
             "stop and save",
-            "stop and say",
-            "stop on save",
-            "stop and gave",
-            "stop and game",
-            "stop this",
-            "stop nice",
             "shop",
+            "stop this",
+            "stop that",
+            "stop the music",
+            "how old",
+            "stop out",
         ] {
-            assert!(stop_contradicted(heard), "{heard:?}");
+            let hearing = StopHearing {
+                open: heard.into(),
+                started_ms: Some(2000),
+            };
+            assert!(!hearing.is_stop(), "{heard:?}");
         }
     }
 

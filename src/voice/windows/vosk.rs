@@ -14,7 +14,7 @@ use serde_json::Value;
 use super::super::{
     DecodeUpdate, SAMPLE_RATE, SpeechDecoder, UNKNOWN_WORD,
     contract::VoiceUnavailable,
-    handsfree::{STOP_PHRASES, StopDecoder, StopHearing},
+    handsfree::{StopDecoder, StopHearing},
 };
 
 type NewModel = unsafe extern "C" fn(*const c_char) -> *mut c_void;
@@ -187,7 +187,7 @@ impl Vosk {
                 1 => {
                     let json = (api.segment)(recognizer);
                     let text = text_field(json, "text")?;
-                    Ok(Some((text, first_word_ms(json))))
+                    Ok(Some((text, last_word_ms(json))))
                 }
                 _ => Err(VoiceUnavailable),
             }
@@ -195,76 +195,39 @@ impl Vosk {
     }
 }
 
-/// The stop check on the loaded model: the constrained grammar proposes a stop
-/// phrase, the open recognizer says what was really heard, and word timings say when
-/// it began. Both recognizers share the one loaded model.
+/// The stop check on the loaded model: an open-vocabulary recognizer whose whole
+/// utterance must be a stop phrase. Word timings say when its last word began, so a
+/// segment that began inside the startup window is dropped.
 pub struct StopCheck {
-    constrained: Vosk,
     open: Vosk,
-    /// The open recognizer's finished segments and its running one, since the last
-    /// segment the grammar returned.
-    open_done: String,
-    open_partial: String,
 }
 
 impl StopCheck {
-    pub fn new(engine: &Vosk) -> Result<Self, Box<dyn Error>> {
-        let phrases: Vec<String> = STOP_PHRASES
-            .iter()
-            .map(|phrase| phrase.to_string())
-            .collect();
-        Ok(Self {
-            constrained: engine.with_phrases(&phrases)?,
+    pub fn new(engine: &Vosk) -> Self {
+        Self {
             open: engine.open_vocabulary(),
-            open_done: String::new(),
-            open_partial: String::new(),
-        })
-    }
-
-    /// Everything the open recognizer has heard since the last grammar segment.
-    fn open_text(&mut self) -> String {
-        let text = format!("{} {}", self.open_done, self.open_partial);
-        self.open_done.clear();
-        self.open_partial.clear();
-        text.trim().to_string()
+        }
     }
 }
 
 impl StopDecoder for StopCheck {
     fn start(&mut self) -> Result<(), VoiceUnavailable> {
-        self.open_done.clear();
-        self.open_partial.clear();
-        self.open.start()?;
-        self.constrained.start()
+        self.open.start()
     }
 
     fn accept(&mut self, pcm: &[i16]) -> Result<Option<StopHearing>, VoiceUnavailable> {
-        match self.open.accept(pcm)? {
-            DecodeUpdate::Segment(text) => {
-                self.open_done.push_str(&text);
-                self.open_done.push(' ');
-                self.open_partial.clear();
-            }
-            DecodeUpdate::Partial(text) => self.open_partial = text,
-        }
-        let Some((constrained, started_ms)) = self.constrained.accept_words(pcm)? else {
+        let Some((open, started_ms)) = self.open.accept_words(pcm)? else {
             return Ok(None);
         };
-        Ok(Some(StopHearing {
-            constrained,
-            open: self.open_text(),
-            started_ms,
-        }))
+        Ok(Some(StopHearing { open, started_ms }))
     }
 
     fn finish(&mut self) -> Result<Option<StopHearing>, VoiceUnavailable> {
-        let constrained = self.constrained.finish()?;
-        let open = self.open_text();
-        if constrained.is_empty() {
+        let open = self.open.finish()?;
+        if open.is_empty() {
             return Ok(None);
         }
         Ok(Some(StopHearing {
-            constrained,
             open,
             started_ms: None,
         }))
@@ -272,9 +235,6 @@ impl StopDecoder for StopCheck {
 
     fn discard(&mut self) {
         self.open.discard();
-        self.constrained.discard();
-        self.open_done.clear();
-        self.open_partial.clear();
     }
 }
 
@@ -285,14 +245,15 @@ impl Drop for Vosk {
 }
 
 /// When the first word of a Vosk result began, in ms.
-fn first_word_ms(json: *const c_char) -> Option<u64> {
+fn last_word_ms(json: *const c_char) -> Option<u64> {
     if json.is_null() {
         return None;
     }
     // Vosk owns the result until the next call.
     let json = unsafe { CStr::from_ptr(json) };
     let value: Value = serde_json::from_slice(json.to_bytes()).ok()?;
-    let start = value["result"].get(0)?["start"].as_f64()?;
+    let words = value["result"].as_array()?;
+    let start = words.last()?["start"].as_f64()?;
     Some((start * 1000.0).round() as u64)
 }
 
