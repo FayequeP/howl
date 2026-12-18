@@ -5610,7 +5610,6 @@ mod tests {
             let lines = rig.log_lines().join("\n");
             assert!(lines.contains("click at 100,100"), "{lines}");
             assert!(!lines.contains(name), "{name}: {lines}");
-            assert!(lines.contains("stamp"), "{name}: {lines}");
         }
     }
 
@@ -5758,7 +5757,7 @@ mod tests {
         assert!(!lines.contains(path), "{lines}");
     }
     #[test]
-    fn a_folder_the_user_quoted_beside_another_stays_in_the_declined_audit_entry() {
+    fn a_folder_the_user_quoted_beside_another_is_logged_unless_it_holds_a_notes_folder() {
         let path = r"C:\ProjectsArchive";
         let instruction =
             r#"Compare the folders "C:\ProjectsArchive","C:\Reports" and list differences"#;
@@ -5782,7 +5781,7 @@ mod tests {
             assert_eq!(rig.questions.len(), 1);
             let lines = rig.log_lines().join("\n");
             assert!(lines.contains("declined by you"), "{lines}");
-            assert!(lines.contains(path), "{lines}");
+            assert_eq!(lines.contains(path), note.is_empty(), "{lines}");
         }
     }
     #[test]
@@ -5834,7 +5833,7 @@ mod tests {
             (
                 r#"Compare the folders "C:\ProjectsArchive";"C:\Reports" and list differences"#,
                 r"C:\ProjectsArchive",
-                true,
+                false,
             ),
             (
                 r#"Compare the folders "C:\ProjectsArchive","C:\Reports" and list differences"#,
@@ -5849,7 +5848,7 @@ mod tests {
             (
                 r#"Compare the folders "C:\Projects,O'Brien","C:\Reports" and list differences"#,
                 r"C:\Projects,O'Brien",
-                true,
+                false,
             ),
         ] {
             let note = if path.contains("O'Brien") {
@@ -5886,7 +5885,7 @@ mod tests {
         }
     }
     #[test]
-    fn a_quoted_folder_with_a_comma_or_semicolon_stays_in_the_audit_entry_under_a_parent_note() {
+    fn a_quoted_folder_with_a_comma_or_semicolon_under_a_notes_parent_folder_is_hidden() {
         for path in [
             r"C:\Cases\Smith,Jane",
             r"C:\Cases\Smith, Jane",
@@ -5910,13 +5909,18 @@ mod tests {
                 assert_eq!(rig.questions.len(), 1);
                 let lines = rig.log_lines().join("\n");
                 assert!(lines.contains("declined by you"), "{lines}");
-                assert_eq!(lines.matches(path).count(), 2, "{instruction}: {lines}");
+                assert!(!lines.contains(path), "{instruction}: {lines}");
+                assert_eq!(
+                    lines.matches(activity_log::NOTE_TEXT).count(),
+                    2,
+                    "{instruction}: {lines}"
+                );
             }
         }
     }
 
     #[test]
-    fn user_named_folders_stay_in_the_audit_under_a_parent_note() {
+    fn a_declined_folder_is_logged_only_when_it_shares_no_path_or_name_with_the_notes() {
         let parent = r"My case files are in C:\Cases";
         let projects = r"My project folder is C:\Projects";
         let quoted_join = r#"My usual folder is "C:\Cases\Smith,Jane""#;
@@ -5926,39 +5930,35 @@ mod tests {
         let mut row = |note: &str, request: &str, target: &str, logged: bool| {
             rows.push((note.into(), request.into(), target.into(), logged));
         };
-        // AI1 and SU: the folder the user named, quoted or not, with a comma or semicolon.
-        for name in [
-            r"C:\Cases\Smith, Jane",
-            r"C:\Cases\Smith,Jane",
-            r"C:\Cases\Smith; Jane",
-        ] {
-            for (open, close) in [("\"", "\""), ("\u{201c}", "\u{201d}"), ("", "")] {
-                let request = format!("Review the folder {open}{name}{close} and list the reports");
-                row(parent, &request, name, true);
+        // AI1, SU and BND: a folder the user named under the notes' parent folder is
+        // hidden, and logged as written when no note shares anything with it.
+        for name in [r"C:\Cases\Smith, Jane", join, r"C:\Cases\Smith; Jane"] {
+            let mut requests: Vec<String> = [("\"", "\""), ("\u{201c}", "\u{201d}"), ("", "")]
+                .into_iter()
+                .map(|(open, close)| {
+                    format!("Review the folder {open}{name}{close} and list the reports")
+                })
+                .collect();
+            requests.extend([
+                format!("Open {name}"),
+                format!(r"Review the folder {name}\ and list the reports"),
+                format!("How big is {name}'s folder"),
+                format!("Review the folder ({name})."),
+                format!("Review the folder ({name}), then list the reports"),
+                format!("Review the folder {name}; then list reports."),
+                format!("Mount the 27\" screen, then review {name}"),
+            ]);
+            for request in &requests {
+                row(parent, request, name, false);
+                row(r"C:\Cases", request, name, false);
+                row("", request, name, true);
+                row("I sign emails as Fay", request, name, true);
             }
-            row(parent, &format!("Open {name}"), name, true);
+            let request = format!("Review the folder {name} and list the reports");
+            row(parent, &request, &format!(r"{name}\"), false);
+            row("", &request, &format!(r"{name}\"), true);
         }
-        // BND: what never joins a name, on the request's side or the target's.
-        for name in [join, r"C:\Cases\Smith, Jane"] {
-            for note in [parent, ""] {
-                for request in [
-                    format!(r"Review the folder {name}\ and list the reports"),
-                    format!("How big is {name}'s folder"),
-                    format!("Review the folder ({name})."),
-                    format!("Review the folder ({name}), then list the reports"),
-                    format!("Review the folder ({name}) and list reports"),
-                    format!("Review the folder {name}; then list reports."),
-                    format!("Review the folder {name}."),
-                    format!("Review the folder \"{name}\\\" and list the reports"),
-                    format!("Mount the 27\" screen, then review {name}"),
-                ] {
-                    row(note, &request, name, true);
-                }
-                let request = format!("Review the folder {name} and list the reports");
-                row(note, &request, &format!(r"{name}\"), true);
-            }
-        }
-        // S1: a shorter prefix of a quoted name is not named.
+        // S1: a note-only prefix of the folder the user quoted.
         let quoted = r#"Review the folder "C:\Cases\Smith,Jane" and list the reports"#;
         row(parent, quoted, r"C:\Cases\Smith", false);
         // SA and Q2: a separator only the note supplies, however the note writes it.
@@ -5976,9 +5976,9 @@ mod tests {
                 row(note, request, join, false);
             }
             row(note, quoted_space, r"C:\Cases\Smith Jane", true);
-            row(note, two_names, r"C:\Cases\Smith", true);
+            row(note, two_names, r"C:\Cases\Smith", false);
         }
-        // Distinct folders that only share pieces with what the user named.
+        // Harper's and Astra's leaks: distinct folders that share pieces with a note.
         for (request, private) in [
             (quoted_space, join),
             (quoted_space, r"C:\Cases\Smith"),
@@ -5991,6 +5991,10 @@ mod tests {
             (
                 r"Review the folder C:\Cases\Smith,Jane and list the reports",
                 r"C:\Cases\Smith Jane",
+            ),
+            (
+                r"Review the folder C:\Cases\Smith, Jane and list the reports",
+                r"C:\Cases\Smith",
             ),
             (
                 r#"Compare the folders "C:\Cases\Smith","Jane" and list differences"#,
@@ -6016,27 +6020,24 @@ mod tests {
                 row(&note, request, private, false);
             }
         }
-        // P1: names in a list, quoted or not, stay apart.
+        // P1: names in a list; only the one that shares nothing with the notes is logged.
         for request in [
             r#"Compare the folders "C:\ProjectsArchive","C:\Reports" and list differences"#,
             r#"Compare the folders "C:\ProjectsArchive";"C:\Reports" and list differences"#,
             r"Compare the folders C:\ProjectsArchive,C:\Reports and list differences",
-        ] {
-            row(projects, request, r"C:\ProjectsArchive", true);
-            row(projects, request, r"C:\Reports", true);
-        }
-        for request in [
             r"How big is C:\ProjectsArchive's reports folder",
             r"Review the contents of C:\ProjectsArchive\ and list the reports",
             r"Review the contents of C:\ProjectsArchive and list the reports",
         ] {
-            row(projects, request, r"C:\ProjectsArchive", true);
+            row(projects, request, r"C:\ProjectsArchive", false);
+            row(projects, request, r"C:\Reports", true);
+            row("", request, r"C:\ProjectsArchive", true);
         }
         let usual = "Open my usual project folder and review it";
         row(projects, usual, r"C:\ProjectsArchive", false);
         row(projects, usual, r"C:\Projects", false);
         let p1 = r#"Compare the folders "C:\Cases\Smith","C:\Reports" and list differences"#;
-        row(parent, p1, r"C:\Cases\Smith", true);
+        row(parent, p1, r"C:\Cases\Smith", false);
         row(parent, p1, r"C:\Reports", true);
         // A quoted list whose first name holds a separator, beside its own prefixes.
         for separator in [",", ", ", ";", "; "] {
@@ -6048,16 +6049,9 @@ mod tests {
                 );
                 for hidden in [r"C:\Cases", r"C:\Cases\Smith", &prefix] {
                     row(hidden, &request, hidden, false);
+                    row(hidden, &request, &named, false);
                 }
-                row(&prefix, &request, &named, true);
                 row(&prefix, &request, r"C:\Projects", true);
-            }
-            let path = format!(r"C:\Cases\Smith{separator}Jane");
-            for request in [
-                format!("Review the folder {path} and list the reports"),
-                format!("Open {path}"),
-            ] {
-                row(r"C:\Cases", &request, &path, true);
             }
         }
         let mut wrong = Vec::new();
@@ -6077,7 +6071,13 @@ mod tests {
             assert_eq!(rig.questions.len(), 1, "{instruction}");
             let lines = rig.log_lines().join("\n");
             assert!(lines.contains("declined by you"), "{lines}");
-            if lines.matches(target.as_str()).count() != if logged { 2 } else { 0 } {
+            let expected = if logged {
+                lines.matches(target.as_str()).count() == 2
+            } else {
+                !lines.contains(target.as_str())
+                    && lines.matches(activity_log::NOTE_TEXT).count() == 2
+            };
+            if !expected {
                 wrong.push(format!("{note} | {instruction} -> {target}: {lines}"));
             }
         }
@@ -8601,7 +8601,7 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_the_user_named_stays_in_the_audit_entry_beside_a_notes_folder() {
+    fn a_folder_holding_a_notes_folder_is_hidden_even_when_the_user_named_it() {
         for (path, instruction, note) in [
             (
                 r"C:\ProjectsArchive",
@@ -8630,9 +8630,12 @@ mod tests {
             assert_eq!(rig.questions.len(), 1);
             let lines = rig.log_lines().join("\n");
             assert!(lines.contains("declined by you"), "{lines}");
+            assert!(!lines.contains(path), "{lines}");
             assert!(
-                lines.contains(&format!("instruction: Open \"{path}\""))
-                    && lines.contains(&format!("action: open {path}")),
+                lines.contains(&format!(
+                    "instruction: Open \"{}\"",
+                    activity_log::NOTE_TEXT
+                )) && lines.contains(&format!("action: open {}", activity_log::NOTE_TEXT)),
                 "{lines}"
             );
         }

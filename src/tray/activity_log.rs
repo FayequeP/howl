@@ -828,59 +828,6 @@ fn operands(text: &str) -> Vec<String> {
     names
 }
 
-/// Whether `text` names `name`, both in [`name_form`]: as a whole quoted span, or
-/// written the same way outside quotes with nothing joined to either end. Before it
-/// may stand a space, an opening bracket or, before a path, a list's comma or
-/// semicolon; after it a closing backslash, a possessive 's and closing marks, then a
-/// space, the end, or, after a comma or semicolon, the next path or quoted name of a
-/// list. So "C:\Cases\Smith,Jane" names neither C:\Cases\Smith nor
-/// Jane, while C:\ProjectsArchive,C:\Reports names both.
-fn names_whole(text: &str, name: &str) -> bool {
-    let name = name_form(name);
-    let text = fold(text);
-    let spans = quoted_spans(&text);
-    !name.is_empty()
-        && (spans
-            .iter()
-            .any(|&(start, end)| name_form(&text[start..end]) == name)
-            || text.match_indices(&name).any(|(at, _)| {
-                let end = at + name.len();
-                !spans
-                    .iter()
-                    .any(|&(start, close)| at < close && end > start)
-                    && text[..at].chars().next_back().is_none_or(|c| {
-                        c.is_whitespace()
-                            || "([\u{2018}'".contains(c)
-                            || ",;".contains(c) && starts_a_path(&name)
-                    })
-                    && ends_a_name(&text[end..])
-            }))
-}
-
-/// Whether `after`, the text right after a name, leaves nothing joined to its end.
-fn ends_a_name(after: &str) -> bool {
-    let after = after.strip_prefix('\\').unwrap_or(after);
-    let after = ["'s", "\u{2019}s"]
-        .into_iter()
-        .find_map(|mark| after.strip_prefix(mark))
-        .unwrap_or(after);
-    let rest = after.trim_start_matches(|c: char| ".,;:!?)]'\u{2019}".contains(c));
-    let marks = &after[..after.len() - rest.len()];
-    rest.chars().next().is_none_or(char::is_whitespace)
-        || marks.ends_with([',', ';'])
-            && (rest.starts_with(|c: char| DOUBLE_QUOTES.contains(c)) || starts_a_path(rest))
-}
-
-/// Whether `text` starts with a drive or network path, as the next name of a list does.
-fn starts_a_path(text: &str) -> bool {
-    let mut chars = text.chars();
-    match (chars.next(), chars.next(), chars.next()) {
-        (Some('\\'), Some('\\'), _) => true,
-        (Some(drive), Some(':'), Some('\\')) => drive.is_alphabetic(),
-        _ => false,
-    }
-}
-
 /// `text`, a target or label a model wrote, as the activity log may hold it when the
 /// model was shown `noted` (the user's notes and recent tasks). Text is split into
 /// words before each word is folded with [`fold`], on both sides.
@@ -908,15 +855,30 @@ pub fn hide_noted(text: &str, noted: &[String], said: &str, shown: &[String]) ->
                 .trim_matches(|c: char| QUOTES.contains(c) || c.is_whitespace()),
         )
     };
-    let bare = text
-        .trim()
-        .trim_matches(|c: char| QUOTES.contains(c) || c.is_whitespace());
-    let whole = fold(bare);
-    // Said only as a whole name of the request (see [`names_whole`]) and shown only as a
-    // control's whole name or value, so C:\R&D is not known from C:\R&D\Plans,
-    // C:\R&D(2026) or C:\R&D Plans.
-    let on_screen = !whole.is_empty() && shown.iter().any(|shown| unquoted(shown) == whole);
-    if names_whole(said, bare) || on_screen {
+    // Privacy first: a target that shares a path or name with a note, either one
+    // inside the other, is never logged, even when the user typed it too. A path is
+    // matched anywhere in the target, a name only as a whole word.
+    let target = name_form(text);
+    let inside = |outer: &str, inner: &str| {
+        if inner.contains(|c: char| c.is_ascii_punctuation()) {
+            outer.contains(inner)
+        } else {
+            let inner = self::known(inner);
+            outer
+                .char_indices()
+                .any(|(at, _)| whole_match(outer, at, &inner, "").is_some())
+        }
+    };
+    let overlaps = !target.is_empty()
+        && noted
+            .iter()
+            .flat_map(|note| operands(note))
+            .filter(|name| !COMMON_WORDS.contains(&name.as_str()))
+            .any(|name| inside(&target, &name) || inside(&name, &target));
+    if overlaps {
+        return NOTE_TEXT.to_string();
+    }
+    if shown.iter().any(|shown| unquoted(shown) == unquoted(text)) {
         return text.to_string();
     }
     let known = shown
@@ -924,30 +886,6 @@ pub fn hide_noted(text: &str, noted: &[String], said: &str, shown: &[String]) ->
         .fold(said.to_owned(), |known, shown| known + "\n" + shown);
     let folded_known = fold(&known);
     let known_words: Vec<String> = words_of(&known).into_iter().map(|(_, word)| word).collect();
-    let folded = fold(text);
-    // A note's paths are judged as the note writes them, never as pieces split at a
-    // comma, so a separator only the note supplies is never logged.
-    let note_paths = noted
-        .iter()
-        .flat_map(|note| operands(note))
-        .filter(|name| name.chars().count() >= 2)
-        .filter(|name| name.contains(|c: char| c.is_ascii_punctuation() && c != '\''))
-        .any(|name| {
-            folded.contains(&name)
-                && !names_whole(said, &name)
-                && !shown.iter().any(|shown| name_form(shown) == name)
-        });
-    let in_a_note = !whole.is_empty()
-        && noted.iter().any(|note| {
-            names_whole(note, bare)
-                || fold(note).contains(&whole)
-                    && words_of(bare)
-                        .iter()
-                        .any(|(_, word)| !known_words.contains(word))
-        });
-    if note_paths || in_a_note {
-        return NOTE_TEXT.to_string();
-    }
     let note_words: Vec<Vec<Glyph>> = noted
         .iter()
         .flat_map(|note| words_of(note))
@@ -3131,20 +3069,22 @@ mod tests {
     }
 
     #[test]
-    fn a_comma_splits_names_only_outside_double_quotes() {
+    fn a_note_name_is_split_at_spaces_and_quotes_but_never_at_a_comma() {
         for quoted in [
-            r#"Review "C:\Cases\Smith,Jane""#,
-            "Review \u{201c}C:\\Cases\\Smith,Jane\u{201d}",
+            r#"My folder is "C:\Cases\Smith,Jane""#,
+            "My folder is \u{201c}C:\\Cases\\Smith,Jane\u{201d}",
+            r"My folder is C:\Cases\Smith,Jane.",
         ] {
-            assert!(names_whole(quoted, r"C:\Cases\Smith,Jane"), "{quoted}");
-            assert!(!names_whole(quoted, r"C:\Cases\Smith"), "{quoted}");
-        }
-        for name in [r"C:\Cases\Smith", r"C:\Reports"] {
-            assert!(
-                names_whole(r"Compare C:\Cases\Smith,C:\Reports", name),
-                "{name}"
+            assert_eq!(
+                operands(quoted),
+                ["my", "folder", "is", r"c:\cases\smith,jane"],
+                "{quoted}"
             );
         }
+        assert_eq!(
+            operands(r"Compare C:\Cases\Smith, C:\Reports"),
+            ["compare", r"c:\cases\smith", r"c:\reports"]
+        );
     }
 
     #[test]
@@ -3159,7 +3099,7 @@ mod tests {
     }
 
     #[test]
-    fn words_from_the_notes_are_hidden_unless_the_user_or_the_screen_says_them() {
+    fn a_label_sharing_a_notes_path_or_name_is_hidden_even_when_the_user_says_it() {
         let noted = [
             r"My project folder is C:\Projects\SyntheticOrchid".to_owned(),
             "\"export report\" (done)".to_owned(),
@@ -3211,7 +3151,7 @@ mod tests {
                 "Open the annual report",
                 &[]
             ),
-            format!("{NOTE_TEXT} stamp")
+            NOTE_TEXT
         );
         let about = ["I live in Pune and sign emails as Fay".to_owned()];
         assert_eq!(
@@ -3220,7 +3160,7 @@ mod tests {
         );
         assert_eq!(
             hide_noted("Fay logo", &about, "click the logo", &[]),
-            format!("{NOTE_TEXT} logo")
+            NOTE_TEXT
         );
         for (name, label) in [
             ("FP", "FP stamp"),
@@ -3238,7 +3178,7 @@ mod tests {
         }
         assert_eq!(
             hide_noted("张三 stamp", &["张三".to_owned()], "stamp 张三's page", &[]),
-            "张三 stamp"
+            NOTE_TEXT
         );
         assert_eq!(
             hide_noted(
@@ -3251,7 +3191,7 @@ mod tests {
         );
         assert_eq!(
             hide_noted(r"C:\R&D", &[r"C:\R&D".to_owned()], r"Open C:\R&D.", &[]),
-            r"C:\R&D"
+            NOTE_TEXT
         );
         for nested in [r"C:\R&D\PrivatePlans", r"C:\R&D(2026)", r"C:\R&D Plans"] {
             assert_eq!(
@@ -3272,7 +3212,7 @@ mod tests {
         for shown in [r"C:\R&D", r"'C:\R&D'"] {
             assert_eq!(
                 hide_noted(r"C:\R&D", &[r"C:\R&D".to_owned()], "", &screen(&[shown])),
-                r"C:\R&D",
+                NOTE_TEXT,
                 "{shown}"
             );
         }
@@ -3307,10 +3247,10 @@ mod tests {
             ),
         ] {
             let notes = [r"My project folder is C:\Projects".to_owned()];
-            assert_eq!(hide_noted(path, &notes, said, &[]), path);
+            assert_eq!(hide_noted(path, &notes, said, &[]), NOTE_TEXT);
             assert_eq!(
                 hide_noted(&format!("\"{path}\""), &notes, said, &[]),
-                format!("\"{path}\"")
+                NOTE_TEXT
             );
             assert_eq!(hide_noted(path, &notes, "Open my folder", &[]), NOTE_TEXT);
         }
@@ -3321,7 +3261,7 @@ mod tests {
                 "open Downloads",
                 &[]
             ),
-            "Downloads"
+            NOTE_TEXT
         );
     }
 
