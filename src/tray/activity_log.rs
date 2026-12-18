@@ -291,7 +291,7 @@ impl Entry {
     /// instruction is: text the task typed before is hidden, and a line that may hold
     /// typed text Howl cannot pick out is hidden whole.
     pub fn correction(text: &str, typed: &Typed) -> Self {
-        let text = if is_dictation(text) || mentions_typing(text) {
+        let text = if typed.names_a_window(text) || is_dictation(text) || mentions_typing(text) {
             HIDDEN_INSTRUCTION.to_owned()
         } else {
             typed.hide(text)
@@ -2793,6 +2793,14 @@ mod tests {
         let line = entry.line();
         assert!(!line.contains("SECRET-7731"), "{line}");
         assert!(line.contains("Correction received:"), "{line}");
+    }
+
+    #[test]
+    fn a_correction_never_names_the_window_the_task_acted_in() {
+        let mut typed = Typed::default();
+        typed.see_window("Invoice 2026 - Private Bank");
+        let entry = Entry::correction("click Save in Invoice 2026 - Private Bank", &typed);
+        assert!(!entry.line().contains("Private Bank"), "{}", entry.line());
     }
 
     #[test]
