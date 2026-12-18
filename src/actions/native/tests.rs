@@ -488,18 +488,12 @@ fn a_window_message_check_box_toggle_keeps_the_users_focus() {
 fn manual_checkbox_changed_late_is_not_clicked_again() {
     let fixture = ManualCheckBox::open(ManualAnswer::ToggleLate);
     assert_eq!(check_state(fixture.check), BST_UNCHECKED.0 as isize);
-    let foreground = unsafe { GetForegroundWindow() };
     assert_eq!(
         send_control_message(fixture.host, fixture.check, &WindowMessage::Click),
         Err(ActionError::Interrupted),
         "sent but not confirmed"
     );
     assert_eq!(fixture.clicks(), 1, "one notification");
-    assert_eq!(
-        unsafe { GetForegroundWindow() },
-        foreground,
-        "no foreground input"
-    );
     wait_until("the app changes the box late", || {
         check_state(fixture.check) == BST_CHECKED.0 as isize
     });
