@@ -6029,6 +6029,34 @@ mod tests {
     }
 
     #[test]
+    fn sol_r14_unquoted_path_keeps_name_after_literal_comma_private() {
+        let mut leaked = Vec::new();
+        let path = r"D:\Backup\an";
+        let label = "an stamp";
+        for note in [
+            r"My case folder is C:\Clients\nguyen, an le\Invoices",
+            r"My case folder is C:\Clients\nguyen an le\Invoices",
+            r#"My case folder is "C:\Clients\nguyen, an le\Invoices""#,
+        ] {
+            for (surface, text, log) in [
+                ("point", label, point_log(note, label, &[])),
+                ("button", label, button_log(note, label, false)),
+                (
+                    "open",
+                    path,
+                    open_log(note, "Review my folder", path, false),
+                ),
+            ] {
+                println!("{note} [{surface}] -> {log}");
+                if log.contains(text) {
+                    leaked.push((note, surface, log.matches(text).count()));
+                }
+            }
+        }
+        assert!(leaked.is_empty(), "{leaked:?}");
+    }
+
+    #[test]
     fn nothing_from_the_notes_reaches_the_log_through_a_label_control_or_echo() {
         let mut wrong = Vec::new();
         for name in ["Fay", "An", "Do", "AM"] {
@@ -6392,6 +6420,136 @@ mod tests {
                     wrong.push(format!("control {path}: {note} -> {log}"));
                 }
             }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    fn astrat_client_names(rows: &[(&str, &str)]) {
+        let mut visible = Vec::new();
+        for &(note, name) in rows {
+            let label = format!("{name} stamp");
+            let target = format!(r"D:\Backup\{name}");
+            for (text, log) in [
+                (&label, point_log(note, &label, &[])),
+                (&label, button_log(note, &label, false)),
+                (&target, open_log(note, "Review my folder", &target, false)),
+            ] {
+                println!("{note} -> {log}");
+                if log.contains(text.as_str()) {
+                    visible.push(format!("{note} -> {text}"));
+                }
+            }
+        }
+        assert!(visible.is_empty(), "{visible:#?}");
+    }
+
+    #[test]
+    fn astrat_curly_double_quotes() {
+        astrat_client_names(&[
+            (r"My client folder is “C:\Clients\2026 - an do”.", "an do"),
+            (r"My home folder is “C:\Users\nguyen an”.", "an"),
+            (r"My case files are in “C:\Clients\smith, do”.", "do"),
+            (
+                r"My invoices are in “C:\Clients\nguyen, an (2026)\Invoices”.",
+                "an",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn astrat_between_path_separators_after_a_comma() {
+        astrat_client_names(&[
+            (
+                r"My invoices are in C:\Clients\nguyen, an (2026)\Invoices",
+                "an",
+            ),
+            (
+                r"My invoices are in C:\Clients\smith, do (2026)\Invoices",
+                "do",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn astrat_between_path_separators_controls() {
+        astrat_client_names(&[
+            (
+                r"My invoices are in C:\Clients\nguyen an (2026)\Invoices",
+                "an",
+            ),
+            (
+                r"My invoices are in C:\Clients\smith do (2026)\Invoices",
+                "do",
+            ),
+            (
+                r#"My invoices are in "C:\Clients\nguyen, an (2026)\Invoices""#,
+                "an",
+            ),
+            (
+                r#"My invoices are in "C:\Clients\smith, do (2026)\Invoices""#,
+                "do",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn every_word_after_a_path_on_its_line_stays_out_of_the_log() {
+        let mut wrong = Vec::new();
+        for (note, piece) in [
+            (r"My folder is C:\Clients\nguyen, an", "an"),
+            (r"My folder is C:\Clients\smith; do", "do"),
+            (r"My folder is C:\Clients\J. an\x", "an"),
+            (r"My folder is C:\Clients\Lee: an\x", "an"),
+        ] {
+            let label = format!("{piece} stamp");
+            let path = format!(r"D:\Backup\{piece}");
+            for (surface, text, log) in [
+                ("point", &label, point_log(note, &label, &[])),
+                ("button", &label, button_log(note, &label, false)),
+                (
+                    "open",
+                    &path,
+                    open_log(note, "Review my folder", &path, false),
+                ),
+            ] {
+                if log.contains(text.as_str()) {
+                    wrong.push(format!("{surface}: {note} -> {text}: {log}"));
+                }
+            }
+        }
+        for note in [r"My folder is C:\Clients\nguyen, an", "My client is Nguyen"] {
+            let labels: &[&str] = if note.contains('\\') {
+                &["Send", "Run button"]
+            } else {
+                &["Send", "Run button", "Sign in"]
+            };
+            for label in labels {
+                let log = button_log(note, label, false);
+                if !log.contains(&format!("control: {label}")) {
+                    wrong.push(format!("control {label}: {note} -> {log}"));
+                }
+            }
+            for path in [
+                "Notepad",
+                r"C:\Reports",
+                r"D:\Reports",
+                r"D:\Archive\QZ",
+                r"D:\Backup\anne",
+            ] {
+                let log = open_log(note, "Review my folder", path, false);
+                if log.matches(path).count() != 2 {
+                    wrong.push(format!("control {path}: {note} -> {log}"));
+                }
+            }
+        }
+        let log = open_log(
+            r"Use C:\Projects",
+            "Review my folder",
+            r"D:\Archive\C",
+            false,
+        );
+        if log.matches(r"D:\Archive\C").count() != 2 {
+            wrong.push(format!("control D:\\Archive\\C: {log}"));
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }

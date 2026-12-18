@@ -938,8 +938,7 @@ fn note_words(note: &str) -> Vec<String> {
 }
 
 /// Whether the word at `start..end` of `note` lies inside a path: inside a quoted
-/// span that holds a \ or /, or after such a run in the same clause, which ends at a
-/// . , ; : ! or ? followed by a space, or at the end of the line.
+/// span that holds a \ or /, or in or after a run holding one on its line.
 fn in_a_path(note: &str, start: usize, end: usize) -> bool {
     let has_separator = |text: &str| text.contains(['\\', '/']);
     let quoted = quoted_spans(note)
@@ -947,17 +946,10 @@ fn in_a_path(note: &str, start: usize, end: usize) -> bool {
         .chain(single_quoted_spans(note))
         .any(|(open, close)| open < start && end < close && has_separator(&note[open..close]));
     let line_start = note[..start].rfind('\n').map_or(0, |at| at + 1);
-    let clause_start = note[line_start..start]
-        .char_indices()
-        .rev()
-        .find(|&(at, c)| {
-            ".,;:!?".contains(c) && note[line_start + at + 1..].starts_with(char::is_whitespace)
-        })
-        .map_or(line_start, |(at, _)| line_start + at + 1);
     let run_end = note[end..]
         .find(char::is_whitespace)
         .map_or(note.len(), |at| end + at);
-    quoted || has_separator(&note[clause_start..run_end])
+    quoted || has_separator(&note[line_start..run_end])
 }
 
 /// The byte ranges of `text` from each single quote that opens a run to the next one
