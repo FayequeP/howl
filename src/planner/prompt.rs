@@ -24,6 +24,9 @@ pub struct TurnInput<'a> {
     pub blocked: Option<Blocked>,
     /// The held step's last action was a key press that showed no change.
     pub retry_without_keys: bool,
+    /// The model may plan past a screen change, as one that does not follow the
+    /// grammar may: see [`system`].
+    pub lookahead: bool,
     /// The open app windows, front first, named as [`crate::actions::open::selectors`] names them,
     /// when the observer can list them.
     pub windows: &'a [String],
@@ -78,6 +81,40 @@ Example 2. Instruction: Open the View menu and choose Zoom. Controls: 6|other|Vi
 {"step":1,"goal":"The View menu is open"}
 {"act":1,"step":1,"do":"click","control":6}
 The next turn shows the menu's items, so the next reply clicks Zoom."#;
+
+const ONE_SCREEN: &str = "- A click, toggle, select, press, scroll, open, switch or drag can change the screen, so it is the last line of your reply; the next turn shows the new screen. Only typing can be followed by another step.";
+const PLAN_AHEAD: &str = r#"- A key press is the last line of your reply. A reply holds at most 8 actions.
+- A click, toggle, select, scroll, open, switch or drag can change the screen. After one, you may go on with steps for the screen it opens: give a click, type or toggle "name" with the control's exact visible name instead of "control". Howl finds it by name when the action plays, after the action before it worked. Stop the reply where you cannot tell what the screen will show; the next turn shows it."#;
+const MENU_NEXT_TURN: &str =
+    "To choose one, click the menu; the next turn shows its items to click.";
+const MENU_BY_NAME: &str = "To choose one, click the menu, then click the item by its name.";
+const ZOOM_NEXT_TURN: &str = "The next turn shows the menu's items, so the next reply clicks Zoom.";
+const ZOOM_BY_NAME: &str = r#"{"step":2,"goal":"Zoom is chosen"}
+{"act":2,"step":2,"do":"click","name":"Zoom"}
+
+Example 3. Instruction: Open File, Save As and name it report. Controls: 2|other|File and 3|document|Text editor. Reply:
+{"step":1,"goal":"The File menu is open"}
+{"act":1,"step":1,"do":"click","control":2}
+{"step":2,"goal":"The Save As dialog is open"}
+{"act":2,"step":2,"do":"click","name":"Save As..."}
+{"step":3,"goal":"The file name is report"}
+{"act":3,"step":3,"do":"type","name":"File name","text":"report"}
+{"done":"The Save As dialog names the file report."}"#;
+
+/// The system message. A model that follows the grammar gets [`SYSTEM`], with one
+/// screen change per reply, as the grammar allows. With `lookahead`, the rules let the
+/// reply go on past a screen change, naming the controls of the screens its actions
+/// open: a small local model guesses those screens badly, while one that does not
+/// follow the grammar may plan the whole way.
+pub fn system(lookahead: bool) -> String {
+    if !lookahead {
+        return SYSTEM.to_owned();
+    }
+    SYSTEM
+        .replace(ONE_SCREEN, PLAN_AHEAD)
+        .replace(MENU_NEXT_TURN, MENU_BY_NAME)
+        .replace(ZOOM_NEXT_TURN, ZOOM_BY_NAME)
+}
 
 const NAME_CHARS: usize = 60;
 const VALUE_CHARS: usize = 40;
@@ -169,7 +206,7 @@ pub fn build(input: &TurnInput<'_>) -> Prompt {
     ));
 
     Prompt {
-        system: SYSTEM.to_owned(),
+        system: system(input.lookahead),
         user: user.join("\n"),
         grammar: grammar::for_turn(
             input.snapshot,
@@ -205,6 +242,30 @@ mod tests {
     }
 
     #[test]
+    fn only_a_model_that_does_not_follow_the_grammar_is_told_to_plan_past_a_screen_change() {
+        assert_eq!(system(false), SYSTEM);
+        for part in [ONE_SCREEN, MENU_NEXT_TURN, ZOOM_NEXT_TURN] {
+            assert!(SYSTEM.contains(part), "{part}");
+        }
+        let ahead = system(true);
+        for (gone, added) in [
+            (ONE_SCREEN, PLAN_AHEAD),
+            (MENU_NEXT_TURN, MENU_BY_NAME),
+            (ZOOM_NEXT_TURN, ZOOM_BY_NAME),
+        ] {
+            assert!(!ahead.contains(gone) && ahead.contains(added), "{added}");
+        }
+        let example: Vec<&str> = ahead.lines().filter(|line| line.starts_with('{')).collect();
+        assert_eq!(example.len(), 16);
+        let save_as = parse_reply(&example[9..].join("\n")).unwrap();
+        assert!(matches!(
+            &save_as[5].record,
+            Record::Act(action) if action.name.as_deref() == Some("File name")
+        ));
+        assert!(parse_reply(&example[5..9].join("\n")).is_ok());
+    }
+
+    #[test]
     fn the_user_message_lists_open_windows_to_switch_to_after_the_window() {
         let snapshot = Snapshot {
             version: 1,
@@ -229,6 +290,7 @@ mod tests {
             blocked: None,
             retry_without_keys: false,
             windows: &windows,
+            lookahead: false,
         });
         let line = prompt
             .user
@@ -305,6 +367,7 @@ mod tests {
             next_act: 1,
             blocked: None,
             retry_without_keys: false,
+            lookahead: false,
             windows: &[],
         });
         assert_eq!(
