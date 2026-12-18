@@ -2311,6 +2311,45 @@ mod tests {
         }
 
         #[test]
+        fn a_replayed_mail_draft_or_link_never_logs_its_recipient_words_or_query() {
+            for target in [
+                "mailto:review@example.test?body=SyntheticDraftBody",
+                "https://example.test/search?q=SyntheticQuery#SyntheticFragment",
+            ] {
+                let saved = Task {
+                    name: TASK.into(),
+                    home: None,
+                    steps: vec![TaskStep::Open {
+                        app: AppRef::Shell {
+                            target: target.into(),
+                            program: None,
+                        },
+                        window: WindowMatch::default(),
+                        impact: Impact::Routine,
+                    }],
+                };
+                for answer in [Answer::Declined, Answer::Approved] {
+                    let lines = replay_logged("replay-shell", &saved, answer, None);
+                    assert!(
+                        lines.iter().any(|line| line.contains("hidden]")),
+                        "{lines:#?}"
+                    );
+                    for private in [
+                        "review@",
+                        "SyntheticDraftBody",
+                        "SyntheticQuery",
+                        "SyntheticFragment",
+                    ] {
+                        assert!(
+                            !lines.iter().any(|line| line.contains(private)),
+                            "{answer:?} {target}: {lines:#?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
         fn a_risky_step_question_is_logged_once_beside_its_step_or_the_decline() {
             let question = "replay \"weekly note\", step 3: press button \"Delete draft\"";
             let lines = replay_logged(

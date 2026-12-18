@@ -225,11 +225,14 @@ pub enum AppRef {
 }
 
 impl AppRef {
+    /// The app as people and the activity log are told it: a shell target with a mail
+    /// draft's recipients and words, or a link's query, hidden (see
+    /// [`crate::actions::open::for_log`]).
     pub fn label(&self) -> String {
         match self {
             AppRef::Name(name) => name.clone(),
             AppRef::Path(path) => path.display().to_string(),
-            AppRef::Shell { target, .. } => target.clone(),
+            AppRef::Shell { target, .. } => crate::actions::open::for_log(target),
         }
     }
 }
