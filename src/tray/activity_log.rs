@@ -805,8 +805,10 @@ fn quoted_spans(text: &str) -> Vec<(usize, usize)> {
         .map(|(at, c)| (at, at + c.len_utf8()))
         .collect();
     marks
-        .chunks_exact(2)
-        .map(|pair| (pair[0].0, pair[1].1))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[open, close]| (open.0, close.1))
         .collect()
 }
 
