@@ -5,7 +5,10 @@
 use howlpc::{
     brain::{
         CredentialStore,
-        models::{self, KeyProvider, ModelFailure, ModelSettings, OPENAI_BASE_URL, SettingsFile},
+        models::{
+            self, KeyProvider, ModelFailure, ModelSettings, OPENAI_BASE_URL, OPENCODE_BASE_URL,
+            OPENCODE_KEYS_URL, OpenCodeModel, SettingsFile, SignInFailure,
+        },
     },
     llm::{
         LocalModelError, LocalSettings, ModelSpec,
@@ -25,14 +28,16 @@ pub enum Provider {
     OpenAiKey,
     AnthropicKey,
     LocalServer,
+    OpenCode,
 }
 
-pub const PROVIDERS: [Provider; 5] = [
+pub const PROVIDERS: [Provider; 6] = [
     Provider::Off,
     Provider::ChatGpt,
     Provider::OpenAiKey,
     Provider::AnthropicKey,
     Provider::LocalServer,
+    Provider::OpenCode,
 ];
 
 impl Provider {
@@ -43,6 +48,7 @@ impl Provider {
             Provider::OpenAiKey => "My key for an OpenAI-compatible service",
             Provider::AnthropicKey => "My Anthropic key",
             Provider::LocalServer => "A model server on this PC",
+            Provider::OpenCode => "Sign in with OpenCode",
         }
     }
 
@@ -53,6 +59,7 @@ impl Provider {
             ModelSettings::OpenAiCompatible { .. } => Provider::OpenAiKey,
             ModelSettings::Anthropic { .. } => Provider::AnthropicKey,
             ModelSettings::Local { .. } => Provider::LocalServer,
+            ModelSettings::OpenCode { .. } => Provider::OpenCode,
         }
     }
 
@@ -65,7 +72,10 @@ impl Provider {
     }
 
     pub fn uses_key(self) -> bool {
-        matches!(self, Provider::OpenAiKey | Provider::AnthropicKey)
+        matches!(
+            self,
+            Provider::OpenAiKey | Provider::AnthropicKey | Provider::OpenCode
+        )
     }
 
     pub fn default_address(self) -> &'static str {
@@ -80,8 +90,17 @@ impl Provider {
         match self {
             Provider::OpenAiKey => Some(KeyProvider::OpenAiCompatible),
             Provider::AnthropicKey => Some(KeyProvider::Anthropic),
+            Provider::OpenCode => Some(KeyProvider::OpenCode),
             _ => None,
         }
+    }
+}
+
+/// The label beside the key box: OpenCode's own words when it is chosen.
+pub fn key_label(provider: Provider) -> &'static str {
+    match provider {
+        Provider::OpenCode => "Paste your OpenCode API key",
+        _ => "API &key:",
     }
 }
 
@@ -94,6 +113,8 @@ pub struct Form {
     pub key: String,
     /// The ChatGPT account signed in for this choice.
     pub account: Option<String>,
+    /// The OpenCode models the last sign-in listed, as the model list shows them.
+    pub opencode: Vec<OpenCodeModel>,
 }
 
 impl Form {
@@ -108,6 +129,7 @@ impl Form {
                 (model.clone(), base_url.clone(), None)
             }
             ModelSettings::Anthropic { model } => (model.clone(), String::new(), None),
+            ModelSettings::OpenCode { model, .. } => (model.clone(), String::new(), None),
             ModelSettings::Local { url, model } => (model.clone(), url.clone(), None),
         };
         Self {
@@ -116,6 +138,7 @@ impl Form {
             address,
             key: String::new(),
             account,
+            opencode: Vec::new(),
         }
     }
 
@@ -123,6 +146,9 @@ impl Form {
     pub fn choose(&mut self, provider: Provider) {
         if provider == self.provider {
             return;
+        }
+        if provider != Provider::OpenCode {
+            self.opencode.clear();
         }
         if self.provider.uses_address() || self.address.trim().is_empty() {
             self.address = provider.default_address().to_owned();
@@ -134,6 +160,7 @@ impl Form {
     fn base_url(&self) -> String {
         match self.provider {
             Provider::AnthropicKey => models::ANTHROPIC_BASE_URL.to_owned(),
+            Provider::OpenCode => OPENCODE_BASE_URL.to_owned(),
             _ => self.address.trim().to_owned(),
         }
     }
@@ -160,6 +187,16 @@ impl Form {
                 url: address,
                 model,
             },
+            Provider::OpenCode => {
+                let chosen = self
+                    .opencode
+                    .iter()
+                    .find(|listed| listed.display() == model || listed.id == model);
+                ModelSettings::OpenCode {
+                    model: chosen.map_or(model, |listed| listed.id.clone()),
+                    go: chosen.is_some_and(|listed| listed.go),
+                }
+            }
         };
         settings.validate().map_err(|_| self.invalid())?;
         Ok(settings)
@@ -191,6 +228,53 @@ impl Form {
             Err(failure) => failure.message().into(),
         }
     }
+
+    /// Whether an OpenCode key is saved, so the window offers sign-out.
+    pub fn has_opencode_key(&self, credentials: &CredentialStore) -> bool {
+        models::has_api_key(credentials, KeyProvider::OpenCode, OPENCODE_BASE_URL).unwrap_or(false)
+    }
+
+    /// What the OpenCode button says for the saved state.
+    pub fn opencode_button(&self, credentials: &CredentialStore, opened: bool) -> &'static str {
+        if self.has_opencode_key(credentials) {
+            "Sign out of OpenCode"
+        } else if opened {
+            "Sign in"
+        } else {
+            "Sign in with OpenCode"
+        }
+    }
+
+    /// The result of pressing Sign in, as the label to show. A success fills the
+    /// model list and clears the key box, since the key is now saved.
+    pub fn opencode_signed_in(
+        &mut self,
+        result: Result<Vec<OpenCodeModel>, SignInFailure>,
+    ) -> String {
+        match result {
+            Ok(listed) => {
+                self.model = listed
+                    .first()
+                    .map(OpenCodeModel::display)
+                    .unwrap_or_default();
+                self.opencode = listed;
+                self.key.clear();
+                "Signed in to OpenCode".into()
+            }
+            Err(failure) => failure.message().into(),
+        }
+    }
+
+    /// Sign out: forget the saved key and the models it listed.
+    pub fn sign_out_opencode(&mut self, credentials: &CredentialStore) -> String {
+        match models::forget_api_key(credentials, KeyProvider::OpenCode, OPENCODE_BASE_URL) {
+            Ok(_) => {
+                self.opencode.clear();
+                "Signed out of OpenCode.".into()
+            }
+            Err(failure) => failure.message().into(),
+        }
+    }
 }
 
 /// What saving the form does next.
@@ -208,7 +292,18 @@ pub fn check(form: &Form, credentials: &CredentialStore) -> Result<Next, String>
     if settings == ModelSettings::Off {
         return Ok(Next::SwitchOff);
     }
-    if let Some(provider) = form.provider.key_provider()
+    if form.provider == Provider::OpenCode {
+        // The key is checked, and saved, by Sign in only; a pasted key is not
+        // saved unchecked.
+        if !form.key.trim().is_empty() {
+            return Err("Press Sign in to check your OpenCode key first.".into());
+        }
+        match models::has_api_key(credentials, KeyProvider::OpenCode, &form.base_url()) {
+            Ok(true) => {}
+            Ok(false) => return Err("Sign in with OpenCode first.".into()),
+            Err(failure) => return Err(failure.message().into()),
+        }
+    } else if let Some(provider) = form.provider.key_provider()
         && form.key.trim().is_empty()
     {
         match models::has_api_key(credentials, provider, &form.base_url()) {
@@ -636,6 +731,176 @@ mod tests {
             "The local model is not set up: Qwen3.5-4B is not downloaded."
         );
     }
+
+    #[test]
+    fn opencode_is_offered_next_to_the_other_providers() {
+        assert!(PROVIDERS.contains(&Provider::OpenCode));
+        assert_eq!(Provider::OpenCode.label(), "Sign in with OpenCode");
+        assert_eq!(key_label(Provider::OpenCode), "Paste your OpenCode API key");
+        assert_eq!(key_label(Provider::OpenAiKey), "API &key:");
+        assert_eq!(OPENCODE_KEYS_URL, "https://opencode.ai/console");
+        assert_eq!(
+            Form::from_settings(&ModelSettings::OpenCode {
+                model: "m".into(),
+                go: true
+            })
+            .provider,
+            Provider::OpenCode
+        );
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn opencode_signed_in_fills_the_model_list() {
+        let mut form = Form::default();
+        form.choose(Provider::OpenCode);
+        form.key = "oc_sk_test".into();
+        let listed = vec![
+            OpenCodeModel {
+                id: "kimi-k3".into(),
+                name: "Kimi K3".into(),
+                go: true,
+            },
+            OpenCodeModel {
+                id: "claude-sonnet-5-5".into(),
+                name: "Claude Sonnet 5.5".into(),
+                go: false,
+            },
+        ];
+        assert_eq!(
+            form.opencode_signed_in(Ok(listed.clone())),
+            "Signed in to OpenCode"
+        );
+        assert_eq!(form.opencode, listed);
+        assert_eq!(form.model, "Kimi K3 (Go)");
+        assert!(form.key.is_empty(), "the saved key leaves the box");
+        assert_eq!(
+            form.settings().unwrap(),
+            ModelSettings::OpenCode {
+                model: "kimi-k3".into(),
+                go: true
+            }
+        );
+        form.model = "Claude Sonnet 5.5".into();
+        assert_eq!(
+            form.settings().unwrap(),
+            ModelSettings::OpenCode {
+                model: "claude-sonnet-5-5".into(),
+                go: false
+            }
+        );
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn sign_out_of_opencode_removes_the_key_and_models() {
+        let credentials = CredentialStore::default();
+        models::save_api_key(
+            &credentials,
+            KeyProvider::OpenCode,
+            OPENCODE_BASE_URL,
+            "oc_sk_test",
+        )
+        .unwrap();
+        let mut form = Form::default();
+        form.choose(Provider::OpenCode);
+        form.opencode = vec![OpenCodeModel {
+            id: "kimi-k3".into(),
+            name: "Kimi K3".into(),
+            go: true,
+        }];
+        form.model = "Kimi K3 (Go)".into();
+
+        assert_eq!(
+            form.opencode_button(&credentials, false),
+            "Sign out of OpenCode"
+        );
+        assert_eq!(
+            form.sign_out_opencode(&credentials),
+            "Signed out of OpenCode."
+        );
+        assert!(
+            !models::has_api_key(&credentials, KeyProvider::OpenCode, OPENCODE_BASE_URL).unwrap()
+        );
+        assert!(form.opencode.is_empty());
+        assert_eq!(
+            form.opencode_button(&credentials, false),
+            "Sign in with OpenCode"
+        );
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn opencode_key_never_reaches_the_log() {
+        const SECRET: &str = "SECRET-7731";
+        let mut form = Form::default();
+        form.choose(Provider::OpenCode);
+
+        form.key = SECRET.into();
+        let refused = form.opencode_signed_in(Err(SignInFailure::WrongKey));
+        assert_eq!(
+            refused,
+            "That key didn't work. Check it in your OpenCode Console."
+        );
+
+        form.key = SECRET.into();
+        let accepted = form.opencode_signed_in(Ok(vec![OpenCodeModel {
+            id: "kimi-k3".into(),
+            name: "Kimi K3".into(),
+            go: true,
+        }]));
+        assert_eq!(accepted, "Signed in to OpenCode");
+        assert!(
+            form.key.is_empty(),
+            "the key leaves the box once it is saved"
+        );
+
+        // Model settings write no activity-log line; even recorded as one, the
+        // text the window shows never holds the key.
+        let dir = std::env::temp_dir().join(format!("howlpc-opencode-log-{}", std::process::id()));
+        let path = dir.join("activity.log");
+        let log = crate::activity_log::ActivityLog::new(Some(path.clone()));
+        for shown in [&refused, &accepted] {
+            assert!(!shown.contains(SECRET), "{shown}");
+            log.record(crate::activity_log::Entry::note(shown.as_str()));
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains(SECRET), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn other_providers_keep_a_typed_model_name() {
+        let file = settings_file("typed");
+        let credentials = CredentialStore::default();
+        for (provider, typed, key) in [
+            (Provider::OpenAiKey, "gpt-custom-7", "sk-test"),
+            (Provider::AnthropicKey, "claude-custom-9", "sk-ant-test"),
+            (Provider::ChatGpt, "chatgpt-custom-5", ""),
+        ] {
+            let mut form = Form::default();
+            form.choose(provider);
+            form.model = typed.into();
+            form.key = key.into();
+            if provider == Provider::ChatGpt {
+                form.account = Some("account".into());
+            }
+            assert_eq!(
+                Form::from_settings(&form.settings().unwrap()).model,
+                typed,
+                "{provider:?}"
+            );
+            if provider != Provider::ChatGpt {
+                apply(&form, &file, &credentials, |_| true).unwrap();
+                assert_eq!(
+                    Form::from_settings(&file.load().unwrap()).model,
+                    typed,
+                    "{provider:?} saved"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -693,12 +958,14 @@ mod ui {
     const LOCAL_MODEL: usize = 1009;
     const DOWNLOAD: usize = 1010;
     const CLOSE: usize = 1011;
+    const OPENCODE: usize = 1012;
     /// One line of body text (15 px Segoe UI) in 96-dpi units; scaled with the rest.
     const LINE: i32 = 21;
 
     /// Results from the sign-in and download threads.
     enum Event {
         SignedIn(Result<(String, String, Option<String>), String>),
+        OpenCodeSignedIn(Result<Vec<OpenCodeModel>, SignInFailure>),
         Progress(String),
         Downloaded(Result<(), String>),
     }
@@ -756,7 +1023,9 @@ mod ui {
         model: HWND,
         address: HWND,
         key: HWND,
+        key_label: HWND,
         sign_in: HWND,
+        opencode: HWND,
         forget: HWND,
         account: HWND,
         apply: HWND,
@@ -768,6 +1037,8 @@ mod ui {
         form: Form,
         local: LocalSettings,
         busy: bool,
+        /// The OpenCode button opened the Console and waits for a pasted key.
+        opencode_opened: bool,
         _fonts: [HFONT; 2],
     }
 
@@ -842,7 +1113,7 @@ mod ui {
                 return false;
             }
             if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_ESCAPE.0 as usize {
-                let combo_open = [PROVIDER, LOCAL_MODEL].into_iter().any(|id| {
+                let combo_open = [PROVIDER, MODEL, LOCAL_MODEL].into_iter().any(|id| {
                     GetDlgItem(Some(window), id as i32).is_ok_and(|combo| {
                         SendMessageW(combo, CB_GETDROPPEDSTATE, None, None).0 != 0
                     })
@@ -970,6 +1241,7 @@ mod ui {
             let tab = WS_TABSTOP.0;
             let edit = tab | WS_BORDER.0 | ES_AUTOHSCROLL as u32;
             let combo = tab | WS_VSCROLL.0 | CBS_DROPDOWNLIST as u32;
+            let model_combo = tab | WS_VSCROLL.0 | ES_AUTOHSCROLL as u32 | CBS_DROPDOWN as u32;
             let push = tab | BS_PUSHBUTTON as u32;
 
             label("Model for multi-step tasks", [24, 16, 572, 22], heading)?;
@@ -988,15 +1260,22 @@ mod ui {
                 body,
             )?;
             label("Model &name:", [24, 122, 120, 20], body)?;
-            let model = control(w!("EDIT"), "", edit, [150, 118, 446, 26], MODEL, body)?;
+            let model = control(
+                w!("COMBOBOX"),
+                "",
+                model_combo,
+                [150, 118, 446, 200],
+                MODEL,
+                body,
+            )?;
             label("Server &address:", [24, 152, 120, 20], body)?;
             let address = control(w!("EDIT"), "", edit, [150, 148, 446, 26], ADDRESS, body)?;
-            label("API &key:", [24, 182, 120, 20], body)?;
+            let key_label = label("API &key:", [24, 182, 172, 20], body)?;
             let key = control(
                 w!("EDIT"),
                 "",
                 edit | ES_PASSWORD as u32,
-                [150, 178, 446, 26],
+                [204, 178, 392, 26],
                 KEY,
                 body,
             )?;
@@ -1005,15 +1284,23 @@ mod ui {
                 w!("BUTTON"),
                 "&Sign in with ChatGPT...",
                 push,
-                [24, 256, 200, BUTTON_HEIGHT],
+                [24, 256, 160, BUTTON_HEIGHT],
                 SIGN_IN,
+                body,
+            )?;
+            let opencode = control(
+                w!("BUTTON"),
+                "Sign in with OpenCode",
+                push,
+                [192, 256, 160, BUTTON_HEIGHT],
+                OPENCODE,
                 body,
             )?;
             let forget = control(
                 w!("BUTTON"),
                 "&Forget saved key",
                 push,
-                [232, 256, 180, BUTTON_HEIGHT],
+                [360, 256, 140, BUTTON_HEIGHT],
                 FORGET,
                 body,
             )?;
@@ -1021,7 +1308,7 @@ mod ui {
                 w!("BUTTON"),
                 "S&witch on",
                 tab | BS_DEFPUSHBUTTON as u32,
-                [446, 256, 150, BUTTON_HEIGHT],
+                [508, 256, 88, BUTTON_HEIGHT],
                 APPLY,
                 body,
             )?;
@@ -1088,7 +1375,9 @@ mod ui {
                 model,
                 address,
                 key,
+                key_label,
                 sign_in,
+                opencode,
                 forget,
                 account,
                 apply,
@@ -1100,6 +1389,7 @@ mod ui {
                 form: Form::default(),
                 local: LocalSettings::default_for(None),
                 busy: false,
+                opencode_opened: false,
                 _fonts: [body, heading],
             })
         }
@@ -1147,29 +1437,74 @@ mod ui {
             unsafe {
                 SendMessageW(self.provider, CB_SETCURSEL, Some(WPARAM(index)), None);
             }
-            self.set(self.model, &self.form.model);
+            self.fill_model();
             self.set(self.address, &self.form.address);
             self.set(self.key, "");
             self.enable();
         }
 
+        /// Fill the model list with this provider's models, then the chosen name.
+        /// It is an editable combo, so a typed name still works for every provider.
+        fn fill_model(&self) {
+            unsafe {
+                SendMessageW(self.model, CB_RESETCONTENT, None, None);
+            }
+            if self.form.provider == Provider::OpenCode {
+                for listed in &self.form.opencode {
+                    let text = wide(&listed.display());
+                    unsafe {
+                        SendMessageW(
+                            self.model,
+                            CB_ADDSTRING,
+                            None,
+                            Some(LPARAM(text.as_ptr() as isize)),
+                        );
+                    }
+                }
+            }
+            self.set(self.model, &self.form.model);
+        }
+
         fn enable(&self) {
             let provider = self.form.provider;
+            let credentials = CredentialStore::default();
+            let signed_in = self.form.has_opencode_key(&credentials);
             unsafe {
                 let _ = EnableWindow(self.model, provider.uses_model() && !self.busy);
                 let _ = EnableWindow(self.address, provider.uses_address() && !self.busy);
                 let _ = EnableWindow(self.key, provider.uses_key() && !self.busy);
-                let _ = EnableWindow(self.forget, provider.uses_key() && !self.busy);
+                let _ = EnableWindow(
+                    self.forget,
+                    provider.uses_key()
+                        && !self.busy
+                        && (provider != Provider::OpenCode || signed_in),
+                );
                 let _ = EnableWindow(self.sign_in, provider == Provider::ChatGpt && !self.busy);
+                let _ = EnableWindow(self.opencode, !signed_in && !self.busy);
                 let _ = EnableWindow(self.apply, !self.busy);
                 let _ = EnableWindow(self.download, !self.busy);
             }
+            self.set(self.key_label, key_label(provider));
+            self.set(
+                self.forget,
+                if provider == Provider::OpenCode {
+                    "Sign out of OpenCode"
+                } else {
+                    "&Forget saved key"
+                },
+            );
+            self.set(
+                self.opencode,
+                self.form
+                    .opencode_button(&credentials, self.opencode_opened),
+            );
             let account = match provider {
                 Provider::ChatGpt => match &self.form.account {
                     Some(_) => "Signed in with ChatGPT.".to_owned(),
                     None => "Not signed in yet.".to_owned(),
                 },
-                _ => self.form.key_status(&CredentialStore::default()),
+                Provider::OpenCode if signed_in => "Signed in to OpenCode".to_owned(),
+                _ => self.form.key_status(&credentials),
             };
             self.set(self.account, &account);
             self.set(
@@ -1221,13 +1556,18 @@ mod ui {
                     self.read_form();
                     let index = unsafe { SendMessageW(self.provider, CB_GETCURSEL, None, None) }.0;
                     if let Some(provider) = PROVIDERS.get(index as usize) {
+                        if *provider != Provider::OpenCode {
+                            self.opencode_opened = false;
+                        }
                         self.form.choose(*provider);
                         self.set(self.address, &self.form.address);
                         self.set(self.key, "");
                         self.set(self.status, "");
+                        self.fill_model();
                         self.enable();
                     }
                 }
+                MODEL => self.form.model = self.text(self.model),
                 ADDRESS => {
                     self.form.address = self.text(self.address);
                     self.enable();
@@ -1235,11 +1575,19 @@ mod ui {
                 APPLY => return self.apply(),
                 FORGET => {
                     self.read_form();
-                    let status = forget_key(&self.form, &CredentialStore::default());
+                    let credentials = CredentialStore::default();
+                    let status = if self.form.provider == Provider::OpenCode {
+                        self.opencode_opened = false;
+                        self.form.sign_out_opencode(&credentials)
+                    } else {
+                        forget_key(&self.form, &credentials)
+                    };
                     self.set(self.status, &status);
+                    self.fill_model();
                     self.enable();
                 }
                 SIGN_IN => self.sign_in(),
+                OPENCODE => self.opencode(),
                 LOCAL_ON | LOCAL_MODEL => self.save_local(),
                 DOWNLOAD => return self.download(),
                 CLOSE => unsafe {
@@ -1288,6 +1636,66 @@ mod ui {
             let status = result.unwrap_or_else(|problem| problem);
             self.set(self.status, &status);
             self.enable();
+        }
+
+        /// Sign in with OpenCode: first open the Console, then check the pasted
+        /// key on a thread, or sign out when a key is saved.
+        fn opencode(&mut self) {
+            let credentials = CredentialStore::default();
+            if self.form.has_opencode_key(&credentials) {
+                self.opencode_opened = false;
+                let status = self.form.sign_out_opencode(&credentials);
+                self.set(self.status, &status);
+                self.fill_model();
+                self.enable();
+                return;
+            }
+            if !self.opencode_opened {
+                self.form.choose(Provider::OpenCode);
+                let index = PROVIDERS
+                    .iter()
+                    .position(|p| *p == Provider::OpenCode)
+                    .unwrap_or(0);
+                unsafe {
+                    SendMessageW(self.provider, CB_SETCURSEL, Some(WPARAM(index)), None);
+                    self.set(self.address, &self.form.address);
+                    let url = wide(OPENCODE_KEYS_URL);
+                    let opened = ShellExecuteW(
+                        None,
+                        w!("open"),
+                        PCWSTR(url.as_ptr()),
+                        None,
+                        None,
+                        SW_SHOWNORMAL,
+                    );
+                    self.opencode_opened = true;
+                    self.set(self.key, "");
+                    self.set(
+                        self.status,
+                        if opened.0 as isize > 32 {
+                            "Create an API key in your OpenCode Console, then paste it above and press Sign in."
+                        } else {
+                            "Howl could not open your browser. Go to https://opencode.ai/console, create an API key, then paste it above and press Sign in."
+                        },
+                    );
+                    self.fill_model();
+                    self.enable();
+                    let _ = SetFocus(Some(self.key));
+                }
+                return;
+            }
+            let key = self.text(self.key);
+            if key.trim().is_empty() {
+                self.set(self.status, "Paste your OpenCode API key first.");
+                return;
+            }
+            self.busy = true;
+            self.enable();
+            self.set(self.status, "Checking your OpenCode key...");
+            thread::spawn(move || {
+                let result = models::sign_in_opencode(&CredentialStore::default(), &key);
+                post(Event::OpenCodeSignedIn(result));
+            });
         }
 
         fn sign_in(&mut self) {
@@ -1431,6 +1839,16 @@ mod ui {
                     }
                     self.enable();
                 }
+                Event::OpenCodeSignedIn(result) => {
+                    self.busy = false;
+                    if result.is_ok() {
+                        self.opencode_opened = false;
+                    }
+                    let status = self.form.opencode_signed_in(result);
+                    self.set(self.status, &status);
+                    self.fill_model();
+                    self.enable();
+                }
                 Event::Progress(text) => self.set(self.local_status, &text),
                 Event::Downloaded(result) => {
                     self.busy = false;
@@ -1508,9 +1926,9 @@ mod ui {
                     let id = wparam.0 & 0xffff;
                     let code = (wparam.0 >> 16) as u32;
                     let wanted = match id {
-                        PROVIDER | LOCAL_MODEL => code == CBN_SELCHANGE,
+                        PROVIDER | MODEL | LOCAL_MODEL => code == CBN_SELCHANGE,
                         ADDRESS => code == EN_KILLFOCUS,
-                        MODEL | KEY => false,
+                        KEY => false,
                         _ => code == BN_CLICKED,
                     };
                     if wanted {

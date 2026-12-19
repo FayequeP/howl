@@ -1160,6 +1160,10 @@ mod tests {
                 account: "account".into(),
                 model: "gpt-5".into(),
             },
+            ModelSettings::OpenCode {
+                model: "a-long-opencode/model-name-v2".into(),
+                go: true,
+            },
         ] {
             state.models = Some(settings.clone());
             assert!(

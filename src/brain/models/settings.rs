@@ -11,6 +11,8 @@ use super::{ModelFailure, validate_model};
 
 pub const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 pub const ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
+/// OpenCode's inference gateway. An OpenCode key is saved for this address.
+pub const OPENCODE_BASE_URL: &str = "https://opencode.ai/inference";
 
 /// The user's model choice. Holds no key or token: those live in Windows
 /// Credential Manager. `Off` is the default and sends nothing.
@@ -26,6 +28,13 @@ pub enum ModelSettings {
     OpenAiCompatible { base_url: String, model: String },
     /// Anthropic's Messages API with the user's key.
     Anthropic { model: String },
+    /// Sign in with OpenCode: a Console API key and a model from its live list.
+    /// `go` is true for a model of the OpenCode Go subscription.
+    OpenCode {
+        model: String,
+        #[serde(default)]
+        go: bool,
+    },
     /// An OpenAI-compatible server on this PC, such as Ollama or LM Studio.
     Local { url: String, model: String },
 }
@@ -44,7 +53,7 @@ impl ModelSettings {
                 normalize_base(base_url)?;
                 model
             }
-            Self::Anthropic { model } => model,
+            Self::Anthropic { model } | Self::OpenCode { model, .. } => model,
             Self::Local { url, model } => {
                 normalize_base(url)?;
                 if !is_loopback_url(url) {
@@ -61,7 +70,7 @@ impl ModelSettings {
         match self {
             Self::Off | Self::Local { .. } => false,
             Self::OpenAiCompatible { base_url, .. } => !is_loopback_url(base_url),
-            Self::ChatGpt { .. } | Self::Anthropic { .. } => true,
+            Self::ChatGpt { .. } | Self::Anthropic { .. } | Self::OpenCode { .. } => true,
         }
     }
 
@@ -79,6 +88,8 @@ impl ModelSettings {
                 format!("{host} · {model}")
             }
             Self::Anthropic { model } => format!("Anthropic · {model}"),
+            Self::OpenCode { model, go: false } => format!("OpenCode · {model}"),
+            Self::OpenCode { model, go: true } => format!("OpenCode Go · {model}"),
             Self::Local { model, .. } => format!("This PC · {model}"),
         }
     }
