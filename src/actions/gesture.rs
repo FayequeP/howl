@@ -399,6 +399,15 @@ pub trait GestureExecutor {
     /// (a drag, a click with no pattern) fails as `Unavailable`.
     fn allow_foreground(&mut self, _allowed: bool) {}
 
+    /// Focus-following on for a gesture that may take the foreground, off again when
+    /// the guard drops; `None` when the executor has no UI Automation to tell.
+    // The guard is crate-internal: the trait is only implemented inside this crate.
+    #[cfg(windows)]
+    #[allow(private_interfaces)]
+    fn foreground_focus(&mut self) -> Option<crate::uia::native::ForegroundFocus> {
+        None
+    }
+
     /// The element UI Automation finds at a screen point (physical pixels) of this
     /// window, read now; `None` when there is none or it cannot be read.
     fn found_at(&mut self, _point: (i32, i32)) -> Option<Found> {
