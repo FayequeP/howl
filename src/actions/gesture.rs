@@ -319,6 +319,8 @@ impl From<ActionError> for GestureError {
         match error {
             ActionError::StaleTarget => Self::StaleTarget,
             ActionError::Unavailable => Self::Unavailable,
+            // Nothing was sent, and a gesture never types.
+            ActionError::NoFocusSafeWay => Self::Unavailable,
             ActionError::Interrupted => Self::Interrupted,
         }
     }

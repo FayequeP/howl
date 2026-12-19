@@ -4,7 +4,9 @@ use super::{
 };
 use crate::{
     actions::{
-        contract::{Action, ActionError, ExplorerCommand, Operation, Receipt, Route},
+        contract::{
+            Action, ActionError, ExplorerCommand, NO_FOCUS_SAFE_WAY, Operation, Receipt, Route,
+        },
         gesture::GestureWords,
     },
     brain::{
@@ -1125,6 +1127,9 @@ impl AppSession {
                         "Nothing chosen: {sentence}. The menu opened, but no item has that name."
                     )
                 });
+            }
+            StepReport::ActionFailed(ActionError::NoFocusSafeWay) => {
+                io.eprintln(NO_FOCUS_SAFE_WAY);
             }
             StepReport::ActionFailed(error) => {
                 io.eprintln(&format!("Action failed: {error:?}"));

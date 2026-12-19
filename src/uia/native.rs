@@ -484,6 +484,10 @@ impl NativeUi {
         unsafe {
             automation2.SetConnectionTimeout(500)?;
             automation2.SetTransactionTimeout(500)?;
+            // UI Automation pattern methods, Invoke and ValuePattern.SetValue among
+            // them, set the focus by default. Howl's actions must never take it on
+            // their own; Drive mode focuses explicitly where it needs to.
+            automation2.SetAutoSetFocus(false)?;
         }
         let root = unsafe { automation.ElementFromHandle(window)? };
         let index = EventIndex::default();
