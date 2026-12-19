@@ -566,6 +566,9 @@ mod tests {
     }
 
     impl Presenter for Inner {
+        fn waits(&self) -> u64 {
+            0
+        }
         fn about_to_act(&mut self, preview: &Preview) -> Proceed {
             self.calls.note(&format!("act {}", preview.text));
             Proceed::Act

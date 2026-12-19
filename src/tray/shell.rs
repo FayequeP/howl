@@ -202,11 +202,9 @@ pub trait Presenter {
     fn paused(&self) -> bool;
 
     /// How many times this command has waited for the user so far: a Go for a step in
-    /// preview, or a Continue after a pause. A presenter that wraps another passes the
-    /// count on; off unless it can.
-    fn waits(&self) -> u64 {
-        0
-    }
+    /// preview, or a Continue after a pause. Required, so a presenter that wraps
+    /// another one cannot silently drop the count.
+    fn waits(&self) -> u64;
 
     /// The user turned on Drive mode for this command: text is typed in front, one
     /// character at a time. Off unless a presenter says otherwise; it never changes
@@ -220,6 +218,9 @@ pub trait Presenter {
 pub struct NoPresenter;
 
 impl Presenter for NoPresenter {
+    fn waits(&self) -> u64 {
+        0
+    }
     fn stopped(&self) -> bool {
         false
     }
@@ -934,9 +935,10 @@ struct TrayOperator<'a> {
     approved: Option<&'a ConfirmationDetail>,
     /// A gesture's approvals not yet used in this run. Each covers one control once.
     unused: Vec<(String, Impact)>,
-    /// How many times the command had waited for the user when this outline started:
-    /// only a wait during the outline means the screen may have changed under it.
-    waited_at: u64,
+    /// How many times the command had waited for the user when this step's first
+    /// outline started: only a wait after that means the screen may have changed under
+    /// it. Taken once, because a drag outlines twice.
+    waited_at: Option<u64>,
 }
 
 impl Operator for TrayOperator<'_> {
@@ -964,7 +966,7 @@ impl Operator for TrayOperator<'_> {
     }
 
     fn about_to_act(&mut self, planned: &Planned<'_>) -> Proceed {
-        self.waited_at = self.presenter.waits();
+        self.waited_at.get_or_insert_with(|| self.presenter.waits());
         self.presenter.about_to_act(&Preview {
             text: planned_text(planned),
             bounds: planned.bounds,
@@ -975,7 +977,7 @@ impl Operator for TrayOperator<'_> {
     /// The screen is read again only when the outline waited for the user, in a preview
     /// or a pause: a step that ran straight through acted on the screen it was planned on.
     fn waits_for_screen(&self) -> bool {
-        self.presenter.waits() > self.waited_at
+        self.waited_at.is_some_and(|at| self.presenter.waits() > at)
     }
 
     /// The control changed while the outline waited: a risky one ends the step as
@@ -1044,7 +1046,7 @@ fn run_step(
         operator: &mut TrayOperator {
             presenter: &mut *presenter,
             approved,
-            waited_at: 0,
+            waited_at: None,
             unused: approved
                 .and_then(|confirmed| confirmed.gesture.as_ref())
                 .map(|approval| approval.approved.clone())
@@ -1342,6 +1344,9 @@ mod tests {
     }
 
     impl Presenter for Watcher {
+        fn waits(&self) -> u64 {
+            0
+        }
         fn stopped(&self) -> bool {
             false
         }
@@ -1492,6 +1497,9 @@ mod tests {
         }
         struct Driving(bool);
         impl Presenter for Driving {
+            fn waits(&self) -> u64 {
+                0
+            }
             fn stopped(&self) -> bool {
                 false
             }
@@ -1598,6 +1606,9 @@ mod tests {
         }
         struct LoadsDraft(Shared);
         impl Presenter for LoadsDraft {
+            fn waits(&self) -> u64 {
+                0
+            }
             fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
                 *self.0.borrow_mut() = "Draft the app restored".into();
                 Proceed::Act
@@ -1648,6 +1659,9 @@ mod tests {
             typed: Vec<Typed>,
         }
         impl Presenter for SkipsFirst {
+            fn waits(&self) -> u64 {
+                0
+            }
             fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
                 self.shown += 1;
                 if self.shown == 1 {
@@ -1784,6 +1798,9 @@ mod tests {
     struct Reports(Vec<(StepOutcome, Option<String>)>);
 
     impl Presenter for Reports {
+        fn waits(&self) -> u64 {
+            0
+        }
         fn stopped(&self) -> bool {
             false
         }

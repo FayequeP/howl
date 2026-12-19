@@ -1824,7 +1824,7 @@ impl State<'_, '_> {
             log_control: log_control.clone(),
             model_note: action.confirm.clone(),
             halt: None,
-            waited_at: 0,
+            waited_at: None,
             last,
             typed,
             words,
@@ -1957,9 +1957,11 @@ struct TaskOperator<'a, 'p> {
     model_note: Option<String>,
     /// Why the task stops after the user did not say yes.
     halt: Option<Halt>,
-    /// How many times the command had waited for the user when this outline started:
-    /// only a wait during the outline means the screen may have changed under it.
-    waited_at: u64,
+    /// How many times the command had waited for the user when this step's first
+    /// outline started: only a wait after that means the screen may have changed under
+    /// it. Taken once, because a drag outlines twice and a pause during the first
+    /// outline must not be wiped by the second.
+    waited_at: Option<u64>,
     /// The read the activity log's words come from: a changed control's current name
     /// is written into it before the words are made.
     last: &'a mut Option<Read>,
@@ -2029,7 +2031,8 @@ impl Operator for TaskOperator<'_, '_> {
         if (self.people.stopped)() {
             return Proceed::Stop;
         }
-        self.waited_at = self.people.presenter.waits();
+        self.waited_at
+            .get_or_insert_with(|| self.people.presenter.waits());
         let shown = self.people.presenter.about_to_act(&Preview {
             text: format!("{}: {}", self.progress, shell::planned_text(planned)),
             bounds: planned.bounds,
@@ -2046,7 +2049,10 @@ impl Operator for TaskOperator<'_, '_> {
     /// The screen is read again only when the outline waited for the user, in a preview
     /// or a pause: a step that ran straight through acted on the screen it was planned on.
     fn waits_for_screen(&self) -> bool {
-        self.action.op.control().is_some() && self.people.presenter.waits() > self.waited_at
+        self.action.op.control().is_some()
+            && self
+                .waited_at
+                .is_some_and(|at| self.people.presenter.waits() > at)
     }
 
     /// The target was read again right before acting, after a preview or a pause:
@@ -3632,6 +3638,9 @@ mod quick_tests {
     }
 
     impl Presenter for Shown {
+        fn waits(&self) -> u64 {
+            0
+        }
         fn about_to_act(&mut self, preview: &Preview) -> Proceed {
             self.previews.push(preview.text.clone());
             self.proceed
@@ -4875,6 +4884,9 @@ mod tests {
     }
 
     impl Presenter for Recorder<'_> {
+        fn waits(&self) -> u64 {
+            0
+        }
         fn stopped(&self) -> bool {
             false
         }
@@ -10375,6 +10387,9 @@ mod tests {
     fn a_routine_label_change_without_preview_or_pause_still_runs() {
         struct Renaming(Option<Rc<RefCell<Option<Live>>>>);
         impl Presenter for Renaming {
+            fn waits(&self) -> u64 {
+                0
+            }
             fn stopped(&self) -> bool {
                 false
             }
@@ -10854,6 +10869,9 @@ mod tests {
     }
 
     impl Presenter for SkipNth<'_> {
+        fn waits(&self) -> u64 {
+            0
+        }
         fn stopped(&self) -> bool {
             false
         }
@@ -12229,6 +12247,9 @@ mod tests {
     }
 
     impl Presenter for Journaling {
+        fn waits(&self) -> u64 {
+            0
+        }
         fn stopped(&self) -> bool {
             false
         }
@@ -12399,6 +12420,9 @@ mod tests {
     ) -> (Rig, Vec<&'static str>) {
         struct ChangingInPreview(Rc<RefCell<Option<String>>>, bool);
         impl Presenter for ChangingInPreview {
+            fn waits(&self) -> u64 {
+                0
+            }
             fn stopped(&self) -> bool {
                 false
             }
@@ -15794,6 +15818,74 @@ mod tests {
     }
 
     /// The drop target disappeared while the preview waited: nothing is dragged.
+    /// The drop target was renamed to a bin while the task was paused at the drag's
+    /// first outline: the recheck still runs when it continues, so it asks as a delete.
+    #[test]
+    fn a_drop_target_renamed_to_a_bin_during_a_pause_asks_as_a_delete_before_continue() {
+        let mut rig = explorer_rig();
+        let live = changes_while_waiting(&mut rig, 1);
+        let controls = std::sync::Arc::new(TaskControls::new(ActivityLog::new(None)));
+        controls.pause.arm();
+        let resumer = {
+            let controls = controls.clone();
+            std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while !controls.pause.is_paused() {
+                    if std::time::Instant::now() > deadline {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                controls.pause.resume();
+            })
+        };
+        let shows = Cell::new(0);
+        let show = |_: Preview| {
+            shows.set(shows.get() + 1);
+            if shows.get() == 1 {
+                *live.borrow_mut() = Some(Live::Renamed("Recycle Bin".into()));
+                assert!(controls.pause.touched(), "the user touched the mouse");
+            }
+        };
+        let mut presenter = GuardedPresenter {
+            show: &show,
+            stopped: &|| false,
+            controls: controls.as_ref(),
+            dwell: Duration::from_millis(5),
+            poll: Duration::from_millis(2),
+            preview: None,
+        };
+        let questions = RefCell::new(Vec::new());
+        let mut ask = |question: &Question| {
+            questions.borrow_mut().push(question.reason);
+            Some(Answer::Approved)
+        };
+        let ended = run(
+            &mut task("move Report.txt into Archive"),
+            &mut drag_onto(2),
+            &mut rig.desk,
+            People {
+                presenter: &mut presenter,
+                ask: &mut ask,
+                log: &|_| {},
+                stopped: &|| false,
+                model_on: &|| true,
+            },
+            &mut (),
+            &CorrectionLine::default(),
+            &SystemClock::default(),
+            Duration::from_millis(50),
+        );
+        resumer.join().unwrap();
+        assert!(
+            questions.borrow().contains(&Impact::Delete.reason()),
+            "{:?} {}",
+            questions.borrow(),
+            ended.result.message
+        );
+    }
+
     #[test]
     fn a_drag_whose_target_disappeared_while_waiting_is_not_run() {
         let mut rig = explorer_rig();
@@ -16270,6 +16362,9 @@ mod tests {
     }
 
     impl Presenter for ShownPress {
+        fn waits(&self) -> u64 {
+            0
+        }
         fn about_to_act(&mut self, preview: &Preview) -> Proceed {
             self.previews.push(preview.text.clone());
             self.proceed
