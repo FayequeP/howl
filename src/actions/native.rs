@@ -645,8 +645,9 @@ fn append_control_text(handle: HWND, text: &str, spoken: bool) -> Result<bool, A
     if control_style(handle) & (ES_PASSWORD | ES_READONLY) as u32 != 0 {
         return Ok(false);
     }
-    let length = unsafe { GetWindowTextLengthW(handle) };
-    let length = usize::try_from(length).map_err(|_| ActionError::Unavailable)?;
+    // GetWindowTextLength reads the caption of another process's window, and an
+    // edit's content is not its caption; WM_GETTEXTLENGTH reaches the control itself.
+    let length = send_bounded(handle, WM_GETTEXTLENGTH, WPARAM(0), LPARAM(0))?;
     if length > MAX_APPEND_DOCUMENT as usize {
         return Ok(false);
     }
