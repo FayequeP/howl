@@ -1595,6 +1595,7 @@ Add-Type -AssemblyName PresentationFramework
     <TextBox Name="Name" AutomationProperties.Name="Name box" Margin="10" Height="30"
              Text="{Binding Text, ElementName=Mirror, UpdateSourceTrigger=LostFocus}"/>
     <TextBox Name="Mirror" Text="old" Margin="10" Height="30"/>
+    <TextBox Name="Park" AutomationProperties.Name="Park box" Margin="10" Height="30"/>
     <Button Name="Save" Content="Save" Margin="10" Height="30"/>
   </StackPanel>
 </Window>
@@ -1622,9 +1623,9 @@ $window.Add_ContentRendered({ [void]$window.Activate(); [void]$mirror.Focus() })
         }
     }
 
-    /// The WPF fixture's Name box and Save button, both from one snapshot: a new
-    /// snapshot invalidates the old references.
-    fn wpf_name_and_save(reader: &mut NativeUi) -> (ElementRef, ElementRef) {
+    /// The WPF fixture's Name box, park box and Save button, all from one snapshot:
+    /// a new snapshot invalidates the old references.
+    fn wpf_controls(reader: &mut NativeUi) -> (ElementRef, ElementRef, ElementRef) {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let elements = reader.snapshot().elements;
@@ -1634,10 +1635,12 @@ $window.Add_ContentRendered({ [void]$window.Activate(); [void]$mirror.Focus() })
                     .find(|element| element.name == name && element.role == role)
                     .map(|element| element.reference)
             };
-            if let (Some(name), Some(save)) =
-                (find("Name box", Role::Edit), find("Save", Role::Button))
-            {
-                return (name, save);
+            if let (Some(name), Some(park), Some(save)) = (
+                find("Name box", Role::Edit),
+                find("Park box", Role::Edit),
+                find("Save", Role::Button),
+            ) {
+                return (name, park, save);
             }
             if Instant::now() >= deadline {
                 panic!("the WPF fixture's controls are in the tree");
@@ -1697,7 +1700,7 @@ $window.Add_ContentRendered({ [void]$window.Activate(); [void]$mirror.Focus() })
         // A tray call keeps focus-following on, as on main, so the binding commits.
         {
             let (mut reader, _events, mut executor) = wpf_ui(&process);
-            let (name, save) = wpf_name_and_save(&mut reader);
+            let (name, _park, save) = wpf_controls(&mut reader);
             executor
                 .execute(
                     &Action {
@@ -1723,7 +1726,7 @@ $window.Add_ContentRendered({ [void]$window.Activate(); [void]$mirror.Focus() })
         // it may move neither the focused control nor the foreground window.
         {
             let (mut reader, _events, mut executor) = wpf_ui(&process);
-            let (name, _save) = wpf_name_and_save(&mut reader);
+            let (name, _park, _save) = wpf_controls(&mut reader);
             let focused = focused_name(&executor.session);
             let foreground = unsafe { GetForegroundWindow() };
             executor
@@ -1753,7 +1756,7 @@ $window.Add_ContentRendered({ [void]$window.Activate(); [void]$mirror.Focus() })
                 let _ = unsafe { SetForegroundWindow(window) };
             }
             let (mut reader, _events, mut executor) = wpf_ui(&process);
-            let (name, save) = wpf_name_and_save(&mut reader);
+            let (name, park, save) = wpf_controls(&mut reader);
             executor
                 .execute(
                     &Action {
@@ -1763,6 +1766,20 @@ $window.Add_ContentRendered({ [void]$window.Activate(); [void]$mirror.Focus() })
                     Route::ForegroundAllowed,
                 )
                 .expect("the tray types into the WPF box again");
+            assert_eq!(
+                focused_name(&executor.session).as_deref(),
+                Some("Name box"),
+                "the tray call after a background one focused the box"
+            );
+            executor
+                .execute(
+                    &Action {
+                        target: park,
+                        operation: Operation::SetValue("park".into()),
+                    },
+                    Route::ForegroundAllowed,
+                )
+                .expect("the tray moves the focus off the bound box");
             executor
                 .execute(
                     &Action {
