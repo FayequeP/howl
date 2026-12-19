@@ -1,6 +1,6 @@
-//! Opt-in models for the task planner: ChatGPT sign-in, your own API key for
-//! an OpenAI-compatible service or Anthropic, or a local OpenAI-compatible
-//! server. Each implements [`planner::Model`](crate::planner::Model).
+//! Opt-in models for the task planner: ChatGPT sign-in, OpenCode sign-in, your
+//! own API key for an OpenAI-compatible service or Anthropic, or a local
+//! OpenAI-compatible server. Each implements [`planner::Model`](crate::planner::Model).
 //!
 //! The default is [`ModelSettings::Off`]: nothing is constructed and nothing
 //! is sent until the user switches a provider on. Every failure becomes a
@@ -8,6 +8,7 @@
 //! [`ModelError`]; a failure is never turned into reply text, so it can never
 //! become a planned action.
 
+mod opencode;
 mod settings;
 mod sse;
 // The tests use the in-memory credential store; on Windows it is the real one.
@@ -24,12 +25,17 @@ use ureq::{Agent, http::Uri};
 
 use super::{BrainError, ChatGptSignIn, CredentialStore, providers::validate_model};
 use crate::planner::{Model, ModelError, Prompt};
-pub use settings::{ANTHROPIC_BASE_URL, ModelSettings, OPENAI_BASE_URL, SettingsFile};
+pub use opencode::{OPENCODE_KEYS_URL, OpenCodeModel, SignInFailure, sign_in_opencode};
+pub use settings::{
+    ANTHROPIC_BASE_URL, ModelSettings, OPENAI_BASE_URL, OPENCODE_BASE_URL, SettingsFile,
+};
 
 const MAX_REPLY_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: u64 = 1024 * 1024;
 const MAX_ERROR_BYTES: u64 = 16 * 1024;
 const ANTHROPIC_MAX_TOKENS: u32 = 4096;
+/// How Howl names itself to OpenCode, which asks clients not to send a generic one.
+const USER_AGENT: &str = concat!("Howl/", env!("CARGO_PKG_VERSION"));
 
 /// Why a model could not reply, as the planner's boundary defines it.
 pub use crate::planner::ModelFailure;
@@ -53,11 +59,13 @@ fn sign_in_failure(error: BrainError) -> ModelFailure {
     }
 }
 
-/// The two providers that use a key of the user's own.
+/// The providers that use a key of the user's own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyProvider {
     OpenAiCompatible,
     Anthropic,
+    /// An OpenCode Console API key, saved by [`sign_in_opencode`].
+    OpenCode,
 }
 
 impl KeyProvider {
@@ -65,6 +73,7 @@ impl KeyProvider {
         match self {
             Self::OpenAiCompatible => "models/openai-compatible",
             Self::Anthropic => "models/anthropic",
+            Self::OpenCode => "models/opencode",
         }
     }
 }
@@ -85,18 +94,23 @@ pub fn save_api_key(
     base_url: &str,
     key: &str,
 ) -> Result<(), ModelFailure> {
-    let key = key.trim();
-    if key.is_empty() || key.len() > 2048 || !key.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err(ModelFailure::WrongKey);
-    }
     let saved = SavedKey {
         base_url: settings::normalize_base(base_url)?,
-        key: key.to_owned(),
+        key: checked_key(key)?.to_owned(),
     };
     let bytes = serde_json::to_vec(&saved).map_err(|_| ModelFailure::CredentialStore)?;
     credentials
         .put(provider.credential_name(), &bytes)
         .map_err(|_| ModelFailure::CredentialStore)
+}
+
+/// The key without surrounding spaces, or `WrongKey` when it cannot be one.
+fn checked_key(key: &str) -> Result<&str, ModelFailure> {
+    let key = key.trim();
+    if key.is_empty() || key.len() > 2048 || !key.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(ModelFailure::WrongKey);
+    }
+    Ok(key)
 }
 
 /// Forgets the key saved for this provider and this exact server. Returns
@@ -171,6 +185,12 @@ pub fn switch_on(
             ANTHROPIC_BASE_URL,
             api_key,
         )?,
+        ModelSettings::OpenCode { .. } => ensure_key(
+            credentials,
+            KeyProvider::OpenCode,
+            OPENCODE_BASE_URL,
+            api_key,
+        )?,
         ModelSettings::ChatGpt { account, .. } => {
             let sign_in = ChatGptSignIn::new(credentials.clone());
             let accounts = sign_in.accounts().map_err(sign_in_failure)?;
@@ -230,6 +250,11 @@ pub fn open(
             base_url: ANTHROPIC_BASE_URL.into(),
             model: model.clone(),
         },
+        ModelSettings::OpenCode { model, go } => Backend::OpenCode {
+            base_url: opencode::chat_base(*go),
+            model: model.clone(),
+            session: super::siwc::random_id().map_err(|_| ModelFailure::InvalidSettings)?,
+        },
         ModelSettings::ChatGpt { account, model } => Backend::ChatGpt {
             sign_in: ChatGptSignIn::new(credentials.clone()),
             account: account.clone(),
@@ -242,7 +267,7 @@ pub fn open(
 /// What leaves the PC with this choice, in plain words, for the settings
 /// surface to show before the user switches a provider on.
 pub fn privacy_notice(settings: &ModelSettings) -> String {
-    const TABLE: &str = "Each time the planner needs a reply (once per instruction and again after steps while a task runs) Howl sends your instruction, the controls table of the window you are working in (its title and each control's role, name, value and whether it is enabled), your open app windows' titles and the plan so far.";
+    const TABLE: &str = "Each time the planner needs a reply (once per instruction and again after steps while a task runs) Howl sends your instruction, the controls table of the window you are working in (its title and each control's role, name, value and whether it is enabled), your open app windows' titles, the plan so far, your notes and your recent tasks.";
     let pictures = if sees_images(settings) {
         "For a window it cannot read well, it also sends a screenshot of that window alone, listed in the activity log."
     } else {
@@ -259,6 +284,9 @@ pub fn privacy_notice(settings: &ModelSettings) -> String {
         ),
         ModelSettings::Anthropic { .. } => format!(
             "{sent} It goes to Anthropic ({ANTHROPIC_BASE_URL}) with your API key. Anthropic's terms and charges apply."
+        ),
+        ModelSettings::OpenCode { .. } => format!(
+            "{sent} It goes to OpenCode ({OPENCODE_BASE_URL}) with your OpenCode API key. OpenCode's terms and charges apply."
         ),
         ModelSettings::ChatGpt { .. } => format!(
             "{sent} It goes to OpenAI using your ChatGPT sign-in and counts toward your ChatGPT plan's usage."
@@ -277,7 +305,7 @@ fn sees_images(settings: &ModelSettings) -> bool {
             settings::normalize_base(base_url).is_ok_and(|base| base == OPENAI_BASE_URL)
                 && openai_sees(model)
         }
-        ModelSettings::Off | ModelSettings::Local { .. } => false,
+        ModelSettings::Off | ModelSettings::Local { .. } | ModelSettings::OpenCode { .. } => false,
     }
 }
 
@@ -360,6 +388,13 @@ enum Backend {
         base_url: String,
         model: String,
     },
+    /// OpenCode's chat completions endpoint for the model's plan, with the saved
+    /// OpenCode key and one session ID for every request of this model.
+    OpenCode {
+        base_url: String,
+        model: String,
+        session: String,
+    },
     ChatGpt {
         sign_in: ChatGptSignIn,
         account: String,
@@ -408,6 +443,7 @@ impl PlannerModel {
                 key,
                 model,
             } => *key && base_url == OPENAI_BASE_URL && openai_sees(model),
+            Backend::OpenCode { .. } => false,
         }
     }
 
@@ -415,7 +451,7 @@ impl PlannerModel {
     pub fn is_remote(&self) -> bool {
         match &self.backend {
             Backend::OpenAiCompatible { base_url, .. } => !settings::is_loopback_url(base_url),
-            Backend::Anthropic { .. } | Backend::ChatGpt { .. } => true,
+            Backend::Anthropic { .. } | Backend::ChatGpt { .. } | Backend::OpenCode { .. } => true,
         }
     }
 
@@ -434,6 +470,23 @@ impl PlannerModel {
             .filter(|_| self.sees())
             .map(|image| BASE64_STANDARD.encode(&image.png));
         let data_url = |data: &str| format!("data:image/png;base64,{data}");
+        let chat_body = |model: &str| {
+            let user = match &picture {
+                Some(data) => json!([
+                    { "type": "text", "text": prompt.user },
+                    { "type": "image_url", "image_url": { "url": data_url(data) } },
+                ]),
+                None => json!(prompt.user),
+            };
+            json!({
+                "model": model,
+                "messages": [
+                    { "role": "system", "content": prompt.system },
+                    { "role": "user", "content": user },
+                ],
+                "stream": true,
+            })
+        };
         let (url, headers, body, protocol) = match &self.backend {
             Backend::OpenAiCompatible {
                 base_url,
@@ -445,22 +498,31 @@ impl PlannerModel {
                     let key = load_key(&self.credentials, KeyProvider::OpenAiCompatible, base_url)?;
                     headers.push(("authorization", format!("Bearer {key}")));
                 }
-                let user = match &picture {
-                    Some(data) => json!([
-                        { "type": "text", "text": prompt.user },
-                        { "type": "image_url", "image_url": { "url": data_url(data) } },
-                    ]),
-                    None => json!(prompt.user),
-                };
-                let body = json!({
-                    "model": model,
-                    "messages": [
-                        { "role": "system", "content": prompt.system },
-                        { "role": "user", "content": user },
-                    ],
-                    "stream": true,
-                });
-                (chat_url(base_url), headers, body, Protocol::ChatCompletions)
+                (
+                    chat_url(base_url),
+                    headers,
+                    chat_body(model),
+                    Protocol::ChatCompletions,
+                )
+            }
+            Backend::OpenCode {
+                base_url,
+                model,
+                session,
+            } => {
+                let key = load_key(&self.credentials, KeyProvider::OpenCode, OPENCODE_BASE_URL)?;
+                let headers = vec![
+                    ("accept", "text/event-stream".to_owned()),
+                    ("authorization", format!("Bearer {key}")),
+                    ("user-agent", USER_AGENT.to_owned()),
+                    ("x-opencode-session", session.clone()),
+                ];
+                (
+                    chat_url(base_url),
+                    headers,
+                    chat_body(model),
+                    Protocol::ChatCompletions,
+                )
             }
             Backend::Anthropic { base_url, model } => {
                 let key = load_key(
@@ -680,6 +742,18 @@ impl Iterator for Reply<'_> {
 }
 
 fn agent(local: bool) -> Agent {
+    agent_with(
+        Duration::from_secs(if local { 3 } else { 15 }),
+        Duration::from_secs(180),
+    )
+}
+
+/// A request that must give up sooner than a model reply, such as checking a key.
+pub(super) fn agent_with_timeout(timeout: Duration) -> Agent {
+    agent_with(timeout, timeout)
+}
+
+fn agent_with(connect: Duration, global: Duration) -> Agent {
     // Same TLS setup as the other Brain requests; see transport::agent.
     #[allow(deprecated)]
     let crypto = rustls::crypto::ring::default_provider();
@@ -691,8 +765,8 @@ fn agent(local: bool) -> Agent {
         .proxy(None)
         .max_redirects(0)
         .http_status_as_error(false)
-        .timeout_connect(Some(Duration::from_secs(if local { 3 } else { 15 })))
-        .timeout_global(Some(Duration::from_secs(180)))
+        .timeout_connect(Some(connect))
+        .timeout_global(Some(global))
         .build()
         .into()
 }

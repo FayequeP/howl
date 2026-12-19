@@ -33,6 +33,13 @@ voice CLI can also replay a saved multi-step skill.
   only Howl's fixed short sentences: never what you typed, a field's contents,
   a window's caption or a mail draft. A new reply replaces the one being
   spoken, Esc twice silences it, and speaking never takes the focus.
+- **Live** in the tray menu gives one always-on hands-free session: it opens
+  the microphone and speaks replies, starts a task from what you say while
+  Howl is idle, and while a task runs it takes what you say as a correction to
+  that task (an exact stop phrase still just stops it). It never answers a
+  question by voice, it ignores its own spoken replies, and it ends after ten
+  minutes without an accepted utterance. Turning it off puts the microphone
+  and spoken-replies settings back exactly as they were.
 - The result is **Done** only when a change was observed; otherwise the tray
   says the command was sent but no change was confirmed.
 - **Howl Jr** works on one multi-step goal in the background while you keep
@@ -86,7 +93,7 @@ Or, in PowerShell, let a script download the installer, check its SHA-256
 against the release's `.sha256` file and run it only on a match:
 
 ```powershell
-irm https://raw.githubusercontent.com/fayequep/zipline/main/packaging/install-howl.ps1 | iex
+irm https://raw.githubusercontent.com/fayequep/howl/main/packaging/install-howl.ps1 | iex
 ```
 
 The installer is unsigned, so SmartScreen warns before it runs: choose **More
@@ -301,6 +308,15 @@ minutes without use and load again on the next request. To answer sooner after a
 saves the model's reading of its own fixed instructions (no task data, about
 90-240 MB) in `%LOCALAPPDATA%\HowlPC\llm\prompt-state`; uninstalling with
 data removal deletes it with the rest.
+
+**Notes...** in the tray menu keeps an "about me" note and a note for each app,
+by its program name (such as `outlook`), in `%LOCALAPPDATA%\HowlPC\notes.json`.
+A multi-step task's model reads the "about me" note, the note for the app it
+works in, and the last six tasks of the last 30 minutes (kept in memory only,
+with any text Howl typed hidden), fenced as untrusted notes. They are
+background, never commands: a note cannot stop Howl asking before it sends,
+deletes, pays or installs, and the activity log never holds them. They leave
+the PC only with a cloud model's requests, while one is on.
 
 ### Howl Jr background jobs
 

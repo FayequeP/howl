@@ -12,7 +12,7 @@ use howlpc::{
     app::{cli::DEFAULT_TIMEOUT_MS, driver::window::WindowScope},
     browser::{
         CdpBrowser, CdpConfig,
-        contract::{Browser, BrowserDriver},
+        contract::{Browser, BrowserDriver, NavigateError},
     },
     commands::{
         Grammar,
@@ -57,6 +57,10 @@ use windows::Win32::{
 const STARTUP: Duration = Duration::from_secs(20);
 const COLD_BROWSER_STARTUP: Duration = Duration::from_secs(60);
 const EVENT_WAIT: Duration = Duration::from_millis(DEFAULT_TIMEOUT_MS);
+/// The form server must outlive the whole test: Chrome's cold start, the navigation
+/// wait and every field action. The test's own `recv_timeout` is the real bound on the
+/// submission; this only keeps a failed test's listener from living forever.
+const FORM_SERVER_LIFETIME: Duration = Duration::from_secs(300);
 
 fn until<T>(description: &str, mut probe: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + STARTUP;
@@ -65,6 +69,27 @@ fn until<T>(description: &str, mut probe: impl FnMut() -> Option<T>) -> T {
             return value;
         }
         assert!(Instant::now() < deadline, "timed out: {description}");
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Like `until`, with a caller's bound and the last attempt's error in the message,
+/// so a timeout says what the last try saw instead of only the description.
+fn until_ready<T>(
+    timeout: Duration,
+    description: &str,
+    mut probe: impl FnMut() -> Result<T, String>,
+) -> T {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let last = match probe() {
+            Ok(value) => return value,
+            Err(error) => error,
+        };
+        assert!(
+            Instant::now() < deadline,
+            "timed out after {timeout:?}: {description}; last error: {last}"
+        );
         thread::sleep(Duration::from_millis(100));
     }
 }
@@ -413,7 +438,7 @@ fn notepad_writes_and_saves_a_document() {
             },
             Route::BackgroundOnly,
         ),
-        Err(ActionError::NeedsForeground)
+        Err(ActionError::NoFocusSafeWay)
     );
     native_step(&mut save, "append .txt to File name");
     wait_for(&mut save.0, "Save As exposes the Save button", |element| {
@@ -1003,7 +1028,7 @@ const FORM: &str = r#"<!doctype html><title>Howl local form</title>
 
 fn serve_form(listener: TcpListener, received: mpsc::Sender<String>) -> io::Result<()> {
     listener.set_nonblocking(true)?;
-    let deadline = Instant::now() + STARTUP;
+    let deadline = Instant::now() + FORM_SERVER_LIFETIME;
     while Instant::now() < deadline {
         let (mut socket, _) = match listener.accept() {
             Ok(connection) => connection,
@@ -1111,9 +1136,26 @@ fn chrome_fills_and_submits_a_local_form() {
         }
         result
     });
-    until("Chrome accepts navigation to the loopback form", || {
-        browser.navigate(&url).ok()
-    });
+    until_ready(
+        COLD_BROWSER_STARTUP,
+        "Chrome accepts navigation to the loopback form",
+        || match browser.navigate(&url) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                // A transport error drops the CDP session, so reconnect before the
+                // next try instead of polling a dead session.
+                let recovered = if matches!(error, NavigateError::Transport(_)) {
+                    browser.connect_agent_profile(Browser::Chrome)
+                } else {
+                    Ok(())
+                };
+                Err(match recovered {
+                    Ok(()) => error.to_string(),
+                    Err(_) => format!("{error}; reconnecting to Chrome failed"),
+                })
+            }
+        },
+    );
     let browser = RefCell::new(browser);
     let mut reader = BrowserAdapter(&browser);
     let mut events = BrowserAdapter(&browser);

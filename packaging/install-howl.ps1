@@ -2,11 +2,11 @@
 # installer's SHA-256 and runs it only when it matches. On a mismatch it deletes the
 # download and stops. It never runs anything else. See docs/installer-and-releases.md.
 #
-#   irm https://raw.githubusercontent.com/fayequep/zipline/main/packaging/install-howl.ps1 | iex
+#   irm https://raw.githubusercontent.com/fayequep/howl/main/packaging/install-howl.ps1 | iex
 param(
     # A release version such as 0.2.0; the newest release, pre-releases included, when empty.
     [string] $Version,
-    [string] $Repository = 'fayequep/zipline'
+    [string] $Repository = 'fayequep/howl'
 )
 
 $ErrorActionPreference = 'Stop'

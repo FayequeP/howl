@@ -52,7 +52,7 @@ pub fn is_stop_phrase(utterance: &str) -> bool {
 pub struct StopHearing {
     /// The whole utterance the open recognizer heard.
     pub open: String,
-    /// When its last word began, in ms of the stop stream.
+    /// When its first word began, in ms of the stop stream.
     pub started_ms: Option<u64>,
 }
 
@@ -72,6 +72,16 @@ pub trait StopDecoder {
     fn discard(&mut self);
 }
 
+/// An exact stop phrase heard, waiting to see whether more words follow during the
+/// hold: "stop" then "the music" is one utterance, not a stop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HeldStop {
+    /// The stream position when it was heard.
+    at: usize,
+    text: String,
+    began: Duration,
+}
+
 /// What the listener should do with the audio it hears.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
@@ -82,6 +92,9 @@ pub enum Mode {
     Open,
     /// A command runs: only a stop phrase matters.
     Stop,
+    /// A hands-free session with a command running: the stop watch, and every other
+    /// word is offered to the task as a correction.
+    Live,
 }
 
 /// How the voice activity detector reads one frame.
@@ -162,6 +175,10 @@ pub enum ListenEvent {
     Utterance { text: String, began: Duration },
     /// A stop phrase was said on its own.
     Stop,
+    /// What was said while a command runs, when it was not a stop phrase: the words
+    /// a hands-free session offers the running task as a correction, and how long
+    /// into the stream their sound began.
+    Spoken { text: String, began: Duration },
     /// Nothing was said for [`IDLE_SECONDS`] while the microphone was open.
     Idle,
 }
@@ -186,10 +203,10 @@ pub struct Listen<C, O, S> {
     settle: usize,
     /// Quiet samples since the last speech with the microphone open.
     idle: usize,
-    /// Samples fed to the stop recognizer since the mode changed, and when the stop
-    /// it last heard was heard, waiting on the rest of the sentence.
+    /// Samples fed to the stop recognizer since the mode changed, and the stop it
+    /// last heard, waiting on the rest of the sentence.
     fed: usize,
-    pending_stop: Option<usize>,
+    pending_stop: Option<HeldStop>,
     /// Samples fed to the open recognizer for this utterance.
     utterance: usize,
     /// Samples taken in this mode, dropped or heard, so an utterance can be stamped
@@ -197,6 +214,8 @@ pub struct Listen<C, O, S> {
     heard: usize,
     /// Where the sound of the utterance being heard began, in samples.
     utterance_began: usize,
+    /// The open microphone's session: it changes when the mic closed and reopened.
+    session: u64,
     stop_started: bool,
     stopped: bool,
     idle_sent: bool,
@@ -220,6 +239,7 @@ impl<C: PcmCapture, O: SpeechDecoder, S: StopDecoder> Listen<C, O, S> {
             utterance: 0,
             heard: 0,
             utterance_began: 0,
+            session: 0,
             stop_started: false,
             stopped: false,
             idle_sent: false,
@@ -252,10 +272,28 @@ impl<C: PcmCapture, O: SpeechDecoder, S: StopDecoder> Listen<C, O, S> {
         }
     }
 
+    /// The open microphone's session. It changes when the microphone closes and
+    /// reopens, even when the mode looks the same both times: words heard under the
+    /// old session belong to a microphone that is gone, so the segment in progress
+    /// is dropped rather than delivered as the new session's.
+    pub fn set_session(&mut self, session: u64) {
+        if std::mem::replace(&mut self.session, session) == session {
+            return;
+        }
+        self.open.discard();
+        self.vad.reset();
+        self.carry.clear();
+        self.pre_roll.clear();
+        self.utterance = 0;
+        self.utterance_began = 0;
+        self.events
+            .retain(|event| !matches!(event, ListenEvent::Utterance { .. }));
+    }
+
     /// Leaving the stop watch: the recognizer's final result is judged, and a stop
     /// still waiting for the rest of its sentence is forgotten with the mode.
     fn settle_stop(&mut self) -> Option<ListenEvent> {
-        if self.mode != Mode::Stop {
+        if !matches!(self.mode, Mode::Stop | Mode::Live) {
             return None;
         }
         self.pending_stop = None;
@@ -291,7 +329,7 @@ impl<C: PcmCapture, O: SpeechDecoder, S: StopDecoder> Listen<C, O, S> {
         while let Some(pcm) = self.capture.read()? {
             match self.mode {
                 Mode::Off => {}
-                Mode::Stop => self.accept_stop(&pcm)?,
+                Mode::Stop | Mode::Live => self.accept_stop(&pcm)?,
                 Mode::Open => {
                     let pcm = self.after_settle(&pcm);
                     self.accept_open(pcm)?;
@@ -324,24 +362,49 @@ impl<C: PcmCapture, O: SpeechDecoder, S: StopDecoder> Listen<C, O, S> {
         self.settle = self.settle.saturating_sub(pcm.len());
         self.fed += pcm.len();
         if let Some(hearing) = self.stop.accept(pcm)? {
-            // Any further words settle a stop that was waiting: "stop that" is not
-            // "stop".
-            if !hearing.open.is_empty() {
-                self.pending_stop = None;
-            }
+            // More words settle a stop that was waiting: "stop that" is not "stop".
+            // In Live they are kept with it, as the one utterance that was heard.
+            let held = if hearing.open.is_empty() {
+                None
+            } else {
+                self.pending_stop.take()
+            };
             // Only a segment that actually overlaps the settle window is dropped: its
             // words began before the window ended, so it may hold the tail of what was
             // said before. A segment whose words begin later is judged on its own,
             // whatever noise came before it.
             let settled_ms = (SETTLE_SAMPLES * 1000 / SAMPLE_RATE as usize) as u64;
             let cut = hearing.started_ms.is_some_and(|ms| ms < settled_ms);
-            if !cut && !self.stopped && hearing.is_stop() {
-                self.pending_stop = Some(self.fed);
+            if !cut && !self.stopped {
+                // Without word timings, the segment's end is the only time known,
+                // and it errs late, never early.
+                let began = Duration::from_millis(
+                    hearing
+                        .started_ms
+                        .unwrap_or((self.fed * 1000 / SAMPLE_RATE as usize) as u64),
+                );
+                if hearing.is_stop() {
+                    self.pending_stop = Some(HeldStop {
+                        at: self.fed,
+                        text: hearing.open,
+                        began,
+                    });
+                } else if self.mode == Mode::Live && !hearing.open.is_empty() {
+                    // Not a stop: a hands-free session hands it to the running task
+                    // as a correction, with the stop it followed, if any.
+                    let (text, began) = match held {
+                        Some(held) => (format!("{} {}", held.text, hearing.open), held.began),
+                        None => (hearing.open, began),
+                    };
+                    self.events.push_back(ListenEvent::Spoken { text, began });
+                }
             }
         }
-        if let Some(at) = self.pending_stop
-            && self.fed > at + STOP_HOLD_SAMPLES
-        {
+        let held_too_long = self
+            .pending_stop
+            .as_ref()
+            .is_some_and(|held| self.fed > held.at + STOP_HOLD_SAMPLES);
+        if held_too_long {
             self.pending_stop = None;
             self.stopped = true;
             self.events.push_back(ListenEvent::Stop);
@@ -423,6 +486,14 @@ impl<C: PcmCapture, O: SpeechDecoder, S: StopDecoder> Listen<C, O, S> {
         Ok(())
     }
 
+    /// Forget how long it has been quiet: the automatic close of an open microphone
+    /// starts over. A session that keeps listening consumes the idle report this
+    /// way, so the ordinary close works again once it ends.
+    pub fn reset_idle(&mut self) {
+        self.idle = 0;
+        self.idle_sent = false;
+    }
+
     /// Release the microphone and forget what was heard.
     pub fn cancel(&mut self) {
         self.capture.discard();
@@ -434,6 +505,7 @@ impl<C: PcmCapture, O: SpeechDecoder, S: StopDecoder> Listen<C, O, S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::voice::DecodeUpdate;
 
     #[test]
     fn only_an_exact_stop_phrase_stops() {
@@ -531,5 +603,234 @@ mod tests {
         assert_eq!(vad.push(&vec![0; FRAME]), Speech::Quiet);
         assert_eq!(vad.push(&vec![12_000; FRAME]), Speech::Quiet);
         assert!(!vad.speaking());
+    }
+
+    /// A microphone that hands out the frames it was given, one read each.
+    struct Frames(Vec<Vec<i16>>);
+
+    impl PcmCapture for Frames {
+        fn start(&mut self) -> Result<(), VoiceUnavailable> {
+            Ok(())
+        }
+        fn read(&mut self) -> Result<Option<Vec<i16>>, VoiceUnavailable> {
+            Ok(if self.0.is_empty() {
+                None
+            } else {
+                Some(self.0.remove(0))
+            })
+        }
+        fn stop(&mut self) -> Result<(), VoiceUnavailable> {
+            Ok(())
+        }
+        fn discard(&mut self) {}
+    }
+
+    /// An instruction decoder that is never used in the stop watch.
+    struct NoWords;
+
+    impl SpeechDecoder for NoWords {
+        fn start(&mut self) -> Result<(), VoiceUnavailable> {
+            Ok(())
+        }
+        fn accept(&mut self, _pcm: &[i16]) -> Result<DecodeUpdate, VoiceUnavailable> {
+            Ok(DecodeUpdate::Partial(String::new()))
+        }
+        fn finish(&mut self) -> Result<String, VoiceUnavailable> {
+            Ok(String::new())
+        }
+        fn discard(&mut self) {}
+    }
+
+    /// An instruction decoder that names each utterance it finishes, in order.
+    #[derive(Default)]
+    struct Words(usize);
+
+    impl SpeechDecoder for Words {
+        fn start(&mut self) -> Result<(), VoiceUnavailable> {
+            Ok(())
+        }
+        fn accept(&mut self, _pcm: &[i16]) -> Result<DecodeUpdate, VoiceUnavailable> {
+            Ok(DecodeUpdate::Partial(String::new()))
+        }
+        fn finish(&mut self) -> Result<String, VoiceUnavailable> {
+            self.0 += 1;
+            Ok(format!("utterance {}", self.0))
+        }
+        fn discard(&mut self) {}
+    }
+
+    /// The stop check with one scripted hearing per frame fed to it.
+    struct Script(VecDeque<Option<StopHearing>>);
+
+    impl StopDecoder for Script {
+        fn start(&mut self) -> Result<(), VoiceUnavailable> {
+            Ok(())
+        }
+        fn accept(&mut self, _pcm: &[i16]) -> Result<Option<StopHearing>, VoiceUnavailable> {
+            Ok(self.0.pop_front().flatten())
+        }
+        fn finish(&mut self) -> Result<Option<StopHearing>, VoiceUnavailable> {
+            Ok(None)
+        }
+        fn discard(&mut self) {}
+    }
+
+    /// Half a second of audio per frame, so the stop hold settles in a few frames.
+    fn half_second() -> Vec<i16> {
+        vec![0; SAMPLE_RATE as usize / 2]
+    }
+
+    fn events<O: SpeechDecoder>(listen: &mut Listen<Frames, O, Script>) -> Vec<ListenEvent> {
+        let mut events = Vec::new();
+        while let Ok(Some(event)) = listen.poll() {
+            events.push(event);
+        }
+        events
+    }
+
+    #[test]
+    fn live_stop_phrase_during_a_task_stops_it() {
+        let hearing = |text: &str| {
+            Some(StopHearing {
+                open: text.into(),
+                started_ms: Some(600),
+            })
+        };
+        let mut listen = Listen::new(
+            Frames(vec![half_second(), half_second(), half_second()]),
+            NoWords,
+            Script(VecDeque::from([hearing("stop"), None, None])),
+        );
+        listen.set_mode(Mode::Live);
+        let events = events(&mut listen);
+        assert_eq!(
+            events,
+            [ListenEvent::Stop],
+            "the stop phrase stops the task, and is never offered as a correction"
+        );
+    }
+
+    #[test]
+    fn the_plain_stop_watch_reports_no_other_words() {
+        let mut listen = Listen::new(
+            Frames(vec![half_second()]),
+            NoWords,
+            Script(VecDeque::from([Some(StopHearing {
+                open: "click save".into(),
+                started_ms: Some(600),
+            })])),
+        );
+        listen.set_mode(Mode::Stop);
+        assert_eq!(
+            events(&mut listen),
+            [],
+            "without a Live session, a running command hears nothing but stops"
+        );
+    }
+
+    #[test]
+    fn a_quick_close_and_reopen_moves_the_listener_to_the_new_session() {
+        let loud = || vec![12_000; SAMPLE_RATE as usize / 2];
+        let quiet = || vec![0; SAMPLE_RATE as usize / 2];
+        let mut listen = Listen::new(
+            Frames(Vec::new()),
+            Words::default(),
+            Script(VecDeque::new()),
+        );
+        listen.set_mode(Mode::Open);
+        listen.set_session(1);
+        // The settle window after the mode change.
+        listen.capture.0.push(quiet());
+        assert_eq!(events(&mut listen), []);
+        // A segment begins under session 1...
+        listen.capture.0.extend([loud(), quiet()]);
+        assert_eq!(events(&mut listen), [], "it is still being heard");
+        // ...and the microphone closes and reopens before it ends. The mode looks
+        // the same both times, but the session changed.
+        listen.set_session(2);
+        // Silence now belongs to the new session: the old segment never ends, so it
+        // is never delivered.
+        listen.capture.0.extend([quiet(), quiet()]);
+        assert_eq!(
+            events(&mut listen),
+            [],
+            "the segment that began before the change is dropped"
+        );
+        // The three utterances after the reopen are delivered, in order.
+        for n in 1..=3 {
+            listen.capture.0.extend([loud(), quiet(), quiet()]);
+            let heard = events(&mut listen);
+            assert_eq!(heard.len(), 1, "{heard:?}");
+            let ListenEvent::Utterance { text, .. } = &heard[0] else {
+                panic!("{heard:?}")
+            };
+            assert_eq!(text, &format!("utterance {n}"));
+        }
+    }
+
+    #[test]
+    fn the_restored_open_mic_closes_after_30s_of_silence() {
+        let quiet = || vec![0; SAMPLE_RATE as usize / 2];
+        let mut listen = Listen::new(Frames(vec![quiet(); 61]), NoWords, Script(VecDeque::new()));
+        listen.set_mode(Mode::Open);
+        assert_eq!(events(&mut listen), [ListenEvent::Idle]);
+        // Live consumed that report by starting the count over; once it ends the
+        // ordinary 30-second close comes back.
+        listen.reset_idle();
+        listen.capture.0.extend(vec![quiet(); 61]);
+        assert_eq!(
+            events(&mut listen),
+            [ListenEvent::Idle],
+            "the automatic close works again after Live"
+        );
+    }
+
+    #[test]
+    fn a_held_stop_followed_by_words_is_kept_whole() {
+        let hearing = |text: &str, ms: u64| {
+            Some(StopHearing {
+                open: text.into(),
+                started_ms: Some(ms),
+            })
+        };
+        let mut listen = Listen::new(
+            Frames(vec![half_second(), half_second()]),
+            NoWords,
+            Script(VecDeque::from([
+                hearing("stop", 600),
+                hearing("the music", 1300),
+            ])),
+        );
+        listen.set_mode(Mode::Live);
+        assert_eq!(
+            events(&mut listen),
+            [ListenEvent::Spoken {
+                text: "stop the music".into(),
+                began: Duration::from_millis(600),
+            }],
+            "the held stop is part of the correction, not dropped, and nothing stopped"
+        );
+    }
+
+    #[test]
+    fn other_words_while_a_task_runs_are_reported_for_a_correction() {
+        let mut listen = Listen::new(
+            Frames(vec![half_second()]),
+            NoWords,
+            Script(VecDeque::from([Some(StopHearing {
+                open: "click save".into(),
+                started_ms: Some(600),
+            })])),
+        );
+        listen.set_mode(Mode::Live);
+        let events = events(&mut listen);
+        assert_eq!(
+            events,
+            [ListenEvent::Spoken {
+                text: "click save".into(),
+                began: Duration::from_millis(600),
+            }],
+            "what is not a stop is handed over as the running task's correction"
+        );
     }
 }

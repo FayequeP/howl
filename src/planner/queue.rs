@@ -85,6 +85,9 @@ pub struct StepQueue {
     guessed_away: bool,
     /// Every action handed to the executor, in the order it was sent.
     sent: Vec<ActId>,
+    /// The steps that held the plan when the reply being read began: only these has
+    /// the model seen fail, so only these may be retried by an action alone.
+    held_at_start: Vec<StepId>,
 }
 
 impl StepQueue {
@@ -143,6 +146,16 @@ impl StepQueue {
         result
     }
 
+    /// A reply begins: remember the steps it has been told did not finish.
+    pub fn begin_reply(&mut self) {
+        self.held_at_start = self
+            .steps
+            .iter()
+            .filter(|step| step.state.holds())
+            .map(|step| step.id)
+            .collect();
+    }
+
     /// The reply has ended: no step is still being written.
     pub fn close(&mut self) {
         self.open = None;
@@ -156,6 +169,7 @@ impl StepQueue {
                         return Err(format!("step {id} is done and cannot change"));
                     }
                     Some(_) => {
+                        self.held_at_start.retain(|&held| held != *id);
                         self.drop_queued(*id);
                         let step = self.step_mut(*id).expect("step exists");
                         step.goal.clone_from(goal);
@@ -180,27 +194,6 @@ impl StepQueue {
                     ));
                 }
                 let step = action.step;
-                match self.step(step).map(|step| &step.state) {
-                    None => {
-                        return Err(format!(
-                            "step {step} is not in the plan; write its step line first"
-                        ));
-                    }
-                    Some(StepState::Done) => {
-                        return Err(format!("step {step} is done and cannot change"));
-                    }
-                    Some(StepState::Cancelled) => {
-                        return Err(format!(
-                            "step {step} is cancelled; write its step line again to reuse it"
-                        ));
-                    }
-                    Some(state) if state.holds() => {
-                        return Err(format!(
-                            "step {step} did not finish; write its step line again to retry it"
-                        ));
-                    }
-                    Some(_) => {}
-                }
                 if action.name.is_none()
                     && let Some(control) = action
                         .op
@@ -209,6 +202,35 @@ impl StepQueue {
                         .find(|&control| table.control(control).is_none())
                 {
                     return Err(format!("control {control} is not in the controls table"));
+                }
+                match self.step(step).map(|step| step.state.clone()) {
+                    None => self.steps.push(Step {
+                        id: step,
+                        goal: String::new(),
+                        state: StepState::Queued,
+                        acts: Vec::new(),
+                    }),
+                    Some(StepState::Done) => {
+                        return Err(format!("step {step} is done and cannot change"));
+                    }
+                    Some(StepState::Cancelled) => {
+                        return Err(format!(
+                            "step {step} is cancelled; write its step line again to reuse it"
+                        ));
+                    }
+                    Some(state) if state.holds() && !self.held_at_start.contains(&step) => {
+                        return Err(format!(
+                            "step {step} did not finish; write its step line again to retry it"
+                        ));
+                    }
+                    Some(state) if state.holds() => {
+                        self.held_at_start.retain(|&held| held != step);
+                        self.drop_queued(step);
+                        let held = self.step_mut(step).expect("step exists");
+                        held.state = StepState::Queued;
+                        held.acts.clear();
+                    }
+                    Some(_) => {}
                 }
                 self.last_act = action.id;
                 self.step_mut(step)
@@ -327,6 +349,14 @@ impl StepQueue {
             .filter_map(|id| self.act(*id))
             .find(|act| !matches!(act.action.op, Op::Inspect { .. } | Op::Wait { .. }))
             .filter(|act| !matches!(act.state, ActState::Verified(_)))
+    }
+
+    /// Whether any action of step `step` was handed to the executor.
+    pub fn sent_in_step(&self, step: StepId) -> bool {
+        self.sent
+            .iter()
+            .filter_map(|id| self.act(*id))
+            .any(|act| act.action.step == step)
     }
 
     /// Note that action `id` is being handed to the executor.
@@ -541,7 +571,22 @@ impl StepQueue {
                     }
                 }
             };
-            lines.push(format!("step {} {status}: {}", step.id, step.goal));
+            let goal = if step.goal.is_empty() {
+                step.acts
+                    .iter()
+                    .rev()
+                    .find_map(|id| match self.act(*id).map(|act| &act.state) {
+                        Some(ActState::Verified(seen)) => Some(seen.replace('\n', " ")),
+                        _ => None,
+                    })
+                    .filter(|seen| !status.contains(seen.as_str()))
+            } else {
+                Some(step.goal.clone())
+            };
+            match goal {
+                Some(goal) => lines.push(format!("step {} {status}: {goal}", step.id)),
+                None => lines.push(format!("step {} {status}", step.id)),
+            }
         }
         lines.join("\n")
     }
@@ -752,19 +797,12 @@ mod tests {
         assert_eq!(queue.next(), Next::Run(1));
         queue.record(1, ActState::Unverified);
         assert_eq!(queue.next(), Next::Held(1));
-        assert_eq!(
-            apply(&mut queue, r#"{"act":3,"step":1,"do":"click","control":1}"#),
-            Err("step 1 did not finish; write its step line again to retry it".into())
-        );
-        apply(&mut queue, r#"{"step":1,"goal":"A again"}"#).unwrap();
-        assert_eq!(queue.next(), Next::Waiting(1));
-        apply(
-            &mut queue,
-            r#"{"act":3,"step":1,"do":"type","control":1,"text":"x"}"#,
-        )
-        .unwrap();
+        // A retry without the step line, in the next reply, resets the held step and
+        // takes the next act.
+        queue.begin_reply();
+        apply(&mut queue, r#"{"act":3,"step":1,"do":"click","control":1}"#).unwrap();
         assert_eq!(queue.next(), Next::Run(3));
-        queue.record(3, ActState::Verified("value is x".into()));
+        queue.record(3, ActState::Verified("clicked".into()));
         assert_eq!(
             queue.next(),
             Next::Waiting(1),
@@ -781,6 +819,26 @@ mod tests {
     }
 
     #[test]
+    fn an_act_declares_its_step_and_the_summary_names_what_it_verified() {
+        let mut queue = StepQueue::default();
+        apply(&mut queue, r#"{"act":1,"step":2,"do":"click","control":1}"#).unwrap();
+        let step = queue.step(2).unwrap();
+        assert_eq!(
+            (step.goal.as_str(), step.state.clone()),
+            ("", StepState::Queued)
+        );
+        assert_eq!(step.acts, [1]);
+        assert_eq!(queue.summary(), "Plan:\nstep 2 queued (act 1 to play)");
+        queue.record(1, ActState::Verified("the Save dialog is open".into()));
+        queue.close();
+        queue.seal_all();
+        assert_eq!(
+            queue.summary(),
+            "Plan:\nstep 2 done (the Save dialog is open)"
+        );
+    }
+
+    #[test]
     fn edits_name_the_problem() {
         let mut queue = StepQueue::default();
         apply(&mut queue, r#"{"step":1,"goal":"A"}"#).unwrap();
@@ -789,10 +847,6 @@ mod tests {
             (
                 r#"{"act":4,"step":1,"do":"click","control":1}"#,
                 "act 4 is used already; the next act id is 5",
-            ),
-            (
-                r#"{"act":5,"step":2,"do":"click","control":1}"#,
-                "step 2 is not in the plan; write its step line first",
             ),
             (
                 r#"{"act":5,"step":1,"do":"click","control":9}"#,

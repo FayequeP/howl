@@ -124,6 +124,13 @@ impl NativeExecutor {
         route: Route,
         dispatch: impl FnOnce(&IUIAutomationElement, &Operation) -> Result<bool, ActionError>,
     ) -> Result<Receipt, ActionError> {
+        // Patterns may set the focus; only a foreground call may let them, and the
+        // setting goes back off when this call ends.
+        let _foreground_focus = if route.allows_foreground() {
+            self.session.foreground_focus()
+        } else {
+            None
+        };
         let element = self
             .session
             .element(action.target)
@@ -228,7 +235,9 @@ impl NativeExecutor {
                 route == Route::Drive,
             )?;
         } else {
-            return Err(ActionError::NeedsForeground);
+            // Nothing focus-safe could carry the action, and the background route may
+            // never take the focus, move the pointer or send keys.
+            return Err(ActionError::NoFocusSafeWay);
         }
         Ok(receipt)
     }

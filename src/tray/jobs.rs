@@ -109,7 +109,7 @@ fn suffix_goal(text: &str) -> Option<&str> {
 
 /// A desk a background job acts through. Every control action runs with
 /// [`Route::BackgroundOnly`], whatever route the caller asked for, so an action with no
-/// UI Automation pattern or window message fails as [`ActionError::NeedsForeground`]
+/// UI Automation pattern or window message fails as [`ActionError::NoFocusSafeWay`]
 /// instead of moving the pointer, the keyboard focus or the clipboard. Opening or
 /// switching windows, pressing keys, pointing and copying always need the screen, and
 /// so do clicks, drags and menus, which have no gesture executor here. Reading the
@@ -328,6 +328,11 @@ impl Presenter for JobPresenter<'_> {
 
     fn stopped(&self) -> bool {
         (self.stopped)()
+    }
+
+    // A job has no preview and no pause, so it never waits for a Go or a Continue.
+    fn waits(&self) -> u64 {
+        0
     }
 
     fn paused(&self) -> bool {

@@ -101,6 +101,12 @@ impl TaskControls {
         }
     }
 
+    /// How many times this command waited for the user so far: a Go in preview, or a
+    /// Continue after a pause.
+    pub fn waits(&self) -> u64 {
+        self.step.goes() + self.pause.holds()
+    }
+
     /// A check for a box that belongs to no running request, such as the tray menu's
     /// delete question: Esc twice while it is open counts as a Stop.
     pub fn any_stop_check(&self) -> StopCheck {
@@ -221,7 +227,7 @@ const PAUSED: u8 = 2;
 /// Off while nothing runs; armed while a command acts; paused once the user touched the
 /// mouse or keyboard, until they choose Continue or Stop.
 #[derive(Debug, Default)]
-pub struct PauseLatch(AtomicU8);
+pub struct PauseLatch(AtomicU8, AtomicU64);
 
 impl PauseLatch {
     pub fn arm(&self) {
@@ -259,13 +265,23 @@ impl PauseLatch {
 
     /// Wait while paused. False when the command was stopped meanwhile.
     pub fn hold(&self, stopped: &dyn Fn() -> bool, poll: Duration) -> bool {
+        let mut waited = false;
         while self.is_paused() {
+            waited = true;
             if stopped() {
                 return false;
             }
             thread::sleep(poll);
         }
+        if waited {
+            self.1.fetch_add(1, Ordering::SeqCst);
+        }
         !stopped()
+    }
+
+    /// How many pauses were waited out so far.
+    pub fn holds(&self) -> u64 {
+        self.1.load(Ordering::SeqCst)
     }
 }
 
@@ -297,7 +313,7 @@ const SKIP: u8 = 3;
 /// The answer to a step shown in preview. Go and Skip count only while a step waits for
 /// them, so a late or repeated click never answers the step after it.
 #[derive(Debug, Default)]
-pub struct StepGate(AtomicU8);
+pub struct StepGate(AtomicU8, AtomicU64);
 
 impl StepGate {
     fn open(&self) {
@@ -308,16 +324,26 @@ impl StepGate {
         self.0.load(Ordering::SeqCst) == WAITING
     }
 
+    /// How many times the user picked Go so far.
+    pub fn goes(&self) -> u64 {
+        self.1.load(Ordering::SeqCst)
+    }
+
     /// The user picked Go (`true`) or Skip. True when a step was waiting for it.
     pub fn answer(&self, go: bool) -> bool {
-        self.0
+        let answered = self
+            .0
             .compare_exchange(
                 WAITING,
                 if go { GO } else { SKIP },
                 Ordering::SeqCst,
                 Ordering::SeqCst,
             )
-            .is_ok()
+            .is_ok();
+        if answered && go {
+            self.1.fetch_add(1, Ordering::SeqCst);
+        }
+        answered
     }
 
     fn take(&self) -> Option<Proceed> {
@@ -473,6 +499,10 @@ impl Presenter for GuardedPresenter<'_> {
 
     fn paused(&self) -> bool {
         paused_now(&self.controls.pause, moved_off)
+    }
+
+    fn waits(&self) -> u64 {
+        self.controls.waits()
     }
 
     fn about_to_act(&mut self, preview: &Preview) -> Proceed {
@@ -1614,6 +1644,7 @@ mod tests {
             suggested: false,
             dialog: None,
             menu_opened: false,
+            changed_while_waiting: false,
         };
         let mut presenter = GuardedPresenter {
             show: &|_| {},

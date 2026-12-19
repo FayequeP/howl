@@ -3,7 +3,7 @@ use std::{
     net::TcpListener,
     sync::{Arc, Mutex},
     thread,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use serde_json::{Value, json};
@@ -1017,4 +1017,372 @@ fn a_failed_reply_stops_the_task_with_its_words_and_runs_nothing() {
     assert!(screen.invoked().is_empty());
     assert!(!trace.borrow().iter().any(|line| line.starts_with("exec ")));
     assert_eq!(model.last_failure(), Some(ModelFailure::Quota));
+}
+
+const OPENCODE_KEY: &str = "oc_sk_test_secret_1234";
+
+/// One answer of the Console's model list: a Go model, a paid model, a free chat
+/// model, a non-chat entry and a connected provider.
+fn opencode_list() -> String {
+    let chat = |price: f64| {
+        json!({
+            "type": "chat",
+            "cost": { "text": { "input": { "price": price }, "output": { "price": price } } },
+        })
+    };
+    http(
+        "200 OK",
+        "application/json",
+        &json!({
+            "opencode": {
+                "id": "opencode",
+                "models": {
+                    "claude-sonnet-5-5": chat(2.0),
+                    "free-chat": chat(0.0),
+                    "qwen3-embedding-8b": { "type": "embedding" },
+                },
+            },
+            "opencode-go": {
+                "id": "opencode-go",
+                "models": { "kimi-k3": chat(0.0) },
+            },
+            "console-openai": {
+                "id": "console-openai",
+                "models": { "gpt-5": chat(1.0) },
+            },
+        })
+        .to_string(),
+    )
+}
+
+fn opencode_sign_in(
+    server: &FakeServer,
+    credentials: &CredentialStore,
+    key: &str,
+) -> Result<Vec<OpenCodeModel>, SignInFailure> {
+    opencode::sign_in_at(
+        &agent(false),
+        &format!("{}/console/api/v1/models", server.url),
+        credentials,
+        key,
+    )
+}
+
+/// A server that accepts one connection and never answers, keeping it open.
+fn silent_server() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        let (_stream, _) = listener.accept().unwrap();
+        thread::sleep(Duration::from_secs(3));
+    });
+    url
+}
+
+#[test]
+fn opencode_key_that_works_signs_in_and_lists_models() {
+    let server = FakeServer::new(vec![opencode_list()]);
+    let credentials = CredentialStore::default();
+
+    let models = opencode_sign_in(&server, &credentials, &format!("  {OPENCODE_KEY}\n")).unwrap();
+
+    let model = |id: &str, go: bool| OpenCodeModel { id: id.into(), go };
+    assert_eq!(
+        models,
+        [model("kimi-k3", true), model("claude-sonnet-5-5", false),],
+        "paid chat models, Go first; the embedding, the free model and the connected provider left out"
+    );
+    let seen = server.seen();
+    assert_eq!(seen.len(), 1, "one call checks the key");
+    assert_eq!(seen[0].line, "GET /console/api/v1/models HTTP/1.1");
+    assert_eq!(
+        seen[0].header("authorization"),
+        Some(format!("Bearer {OPENCODE_KEY}").as_str())
+    );
+    assert!(seen[0].header("user-agent").unwrap().starts_with("Howl/"));
+    assert_eq!(KeyProvider::OpenCode.credential_name(), "models/opencode");
+    assert!(has_api_key(&credentials, KeyProvider::OpenCode, OPENCODE_BASE_URL).unwrap());
+}
+
+#[test]
+fn opencode_key_rejected_says_check_your_console() {
+    for status in ["401 Unauthorized", "403 Forbidden"] {
+        let echo = json!({ "error": { "message": format!("key {OPENCODE_KEY} rejected") } });
+        let server = FakeServer::new(vec![error(status, echo)]);
+        let credentials = CredentialStore::default();
+
+        let failure = opencode_sign_in(&server, &credentials, OPENCODE_KEY).unwrap_err();
+
+        assert_eq!(failure, SignInFailure::WrongKey, "{status}");
+        assert_eq!(
+            failure.message(),
+            "That key didn't work. Check it in your OpenCode Console."
+        );
+        assert!(
+            !has_api_key(&credentials, KeyProvider::OpenCode, OPENCODE_BASE_URL).unwrap(),
+            "{status}: a refused key is not saved"
+        );
+    }
+
+    let server = FakeServer::new(vec![opencode_list()]);
+    let credentials = CredentialStore::default();
+    assert_eq!(
+        opencode_sign_in(&server, &credentials, "has a space"),
+        Err(SignInFailure::WrongKey)
+    );
+    assert!(server.seen().is_empty(), "a malformed key is never sent");
+}
+
+#[test]
+fn opencode_unreachable_says_check_your_connection() {
+    let credentials = CredentialStore::default();
+    let unreachable = opencode::sign_in_at(
+        &agent(false),
+        &format!("{}/console/api/v1/models", closed_port_url()),
+        &credentials,
+        OPENCODE_KEY,
+    );
+    assert_eq!(unreachable, Err(SignInFailure::Unreachable));
+    assert_eq!(
+        unreachable.unwrap_err().message(),
+        "Couldn't reach OpenCode. Check your connection."
+    );
+
+    // A server that accepts the connection and never answers: the call gives up.
+    let quick = ureq::Agent::config_builder()
+        .proxy(None)
+        .http_status_as_error(false)
+        .timeout_connect(Some(Duration::from_millis(250)))
+        .timeout_global(Some(Duration::from_millis(250)))
+        .build()
+        .into();
+    let stalled = opencode::sign_in_at(
+        &quick,
+        &format!("{}/console/api/v1/models", silent_server()),
+        &credentials,
+        OPENCODE_KEY,
+    );
+    assert_eq!(stalled, Err(SignInFailure::Unreachable));
+}
+
+#[test]
+fn an_opencode_error_body_never_comes_back_with_the_key() {
+    const SECRET: &str = "SECRET-7731";
+    let echo = json!({ "error": { "message": format!("the key {SECRET} was rejected") } });
+    let server = FakeServer::new(vec![error("401 Unauthorized", echo)]);
+    let credentials = CredentialStore::default();
+
+    let failure = opencode_sign_in(&server, &credentials, SECRET).unwrap_err();
+
+    for shown in [failure.message().to_owned(), format!("{failure:?}")] {
+        assert!(!shown.contains(SECRET), "{shown}");
+    }
+    let seen = server.seen();
+    assert_eq!(
+        seen[0].header("authorization"),
+        Some(format!("Bearer {SECRET}").as_str()),
+        "the key travels only in its header"
+    );
+    assert!(!seen[0].line.contains(SECRET), "{}", seen[0].line);
+    assert!(!seen[0].body.contains(SECRET), "{}", seen[0].body);
+    assert!(!has_api_key(&credentials, KeyProvider::OpenCode, OPENCODE_BASE_URL).unwrap());
+}
+
+fn opencode_model(url: &str, credentials: &CredentialStore, go: bool) -> PlannerModel {
+    PlannerModel::new(
+        Backend::OpenCode {
+            base_url: format!("{url}/inference{}/openai/v1", if go { "/go" } else { "" }),
+            model: "claude-sonnet-5-5".into(),
+            session: "session-1".into(),
+        },
+        credentials.clone(),
+    )
+}
+
+#[test]
+fn opencode_model_requests_go_to_the_openai_compatible_endpoint() {
+    let server = FakeServer::new(vec![
+        sse(&[chat_chunk("{\"done\":\"Done.\"}"), chat_stop()]),
+        sse(&[chat_chunk("{\"done\":\"Again.\"}"), chat_stop()]),
+        sse(&[chat_chunk("{\"done\":\"Go.\"}"), chat_stop()]),
+    ]);
+    let credentials = CredentialStore::default();
+    save_api_key(
+        &credentials,
+        KeyProvider::OpenCode,
+        OPENCODE_BASE_URL,
+        OPENCODE_KEY,
+    )
+    .unwrap();
+    let mut model = opencode_model(&server.url, &credentials, false);
+
+    assert_eq!(collect(&mut model), ("{\"done\":\"Done.\"}".into(), None));
+    assert_eq!(collect(&mut model), ("{\"done\":\"Again.\"}".into(), None));
+    let mut go = opencode_model(&server.url, &credentials, true);
+    assert_eq!(collect(&mut go), ("{\"done\":\"Go.\"}".into(), None));
+
+    assert_eq!(
+        opencode::chat_base(false),
+        "https://opencode.ai/inference/openai/v1"
+    );
+    assert_eq!(
+        opencode::chat_base(true),
+        "https://opencode.ai/inference/go/openai/v1"
+    );
+    let seen = server.seen();
+    assert_eq!(seen.len(), 3);
+    for request in &seen[..2] {
+        assert_eq!(
+            request.line,
+            "POST /inference/openai/v1/chat/completions HTTP/1.1"
+        );
+    }
+    assert_eq!(
+        seen[2].line,
+        "POST /inference/go/openai/v1/chat/completions HTTP/1.1"
+    );
+    for request in &seen {
+        assert_eq!(
+            request.header("authorization"),
+            Some(format!("Bearer {OPENCODE_KEY}").as_str())
+        );
+        assert_eq!(request.header("x-opencode-session"), Some("session-1"));
+        assert!(request.header("user-agent").unwrap().starts_with("Howl/"));
+        let body = request.json();
+        assert_eq!(body["model"], "claude-sonnet-5-5");
+        assert_eq!(body["stream"], true);
+        assert!(!request.body.contains(OPENCODE_KEY));
+    }
+}
+
+#[test]
+fn opencode_sends_nothing_while_the_cloud_model_is_off() {
+    let credentials = CredentialStore::default();
+    save_api_key(
+        &credentials,
+        KeyProvider::OpenCode,
+        OPENCODE_BASE_URL,
+        OPENCODE_KEY,
+    )
+    .unwrap();
+    let dir = std::env::temp_dir().join(format!("howlpc-opencode-off-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let file = SettingsFile::at(dir.join("models.json"));
+    switch_off(&file).unwrap();
+
+    let saved = file.load().unwrap();
+    assert_eq!(saved, ModelSettings::Off);
+    assert!(
+        open(&saved, credentials).unwrap().is_none(),
+        "a saved OpenCode key alone builds no model: the cloud model must be switched on"
+    );
+}
+
+#[test]
+fn opencode_free_models_are_not_listed() {
+    let server = FakeServer::new(vec![opencode_list()]);
+    let credentials = CredentialStore::default();
+    let models = opencode_sign_in(&server, &credentials, OPENCODE_KEY).unwrap();
+    assert!(!models.iter().any(|model| model.id == "free-chat"));
+    assert!(
+        models.iter().any(|model| model.id == "kimi-k3" && model.go),
+        "a Go model is kept even when its price is zero"
+    );
+}
+
+/// Headers arrive, then the list body stalls past the bound: that is a timeout too.
+#[test]
+fn opencode_list_that_stalls_mid_body_says_check_your_connection() {
+    use std::io::{Read, Write};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf);
+        let _ = stream.write_all(
+            b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 1000\r\n\r\n{\"opencode\":",
+        );
+        let _ = stream.flush();
+        thread::sleep(Duration::from_secs(3));
+    });
+    let quick = agent_with_timeout(Duration::from_millis(500));
+    let stalled = opencode::sign_in_at(
+        &quick,
+        &format!("{url}/console/api/v1/models"),
+        &CredentialStore::default(),
+        OPENCODE_KEY,
+    );
+    assert_eq!(stalled, Err(SignInFailure::Unreachable));
+    assert_eq!(
+        stalled.unwrap_err().message(),
+        "Couldn't reach OpenCode. Check your connection."
+    );
+}
+
+#[test]
+fn opencode_key_check_gives_up_within_ten_seconds() {
+    assert_eq!(
+        opencode::CHECK_TIMEOUT,
+        Duration::from_secs(10),
+        "the brief fixes the key check at ten seconds"
+    );
+    let quick = agent_with_timeout(opencode::CHECK_TIMEOUT);
+    let stalled = opencode::sign_in_at(
+        &quick,
+        &format!("{}/console/api/v1/models", silent_server()),
+        &CredentialStore::default(),
+        OPENCODE_KEY,
+    );
+    assert_eq!(stalled, Err(SignInFailure::Unreachable));
+}
+
+#[test]
+fn opencode_is_a_remote_text_only_choice_that_needs_a_sign_in() {
+    let paid = ModelSettings::OpenCode {
+        model: "claude-sonnet-5-5".into(),
+        go: false,
+    };
+    let go = ModelSettings::OpenCode {
+        model: "kimi-k3".into(),
+        go: true,
+    };
+    assert!(paid.is_remote() && go.is_remote());
+    assert_eq!(paid.label(), "OpenCode · claude-sonnet-5-5");
+    assert_eq!(go.label(), "OpenCode Go · kimi-k3");
+    let notice = privacy_notice(&paid);
+    assert!(
+        notice.contains("OpenCode (https://opencode.ai/inference)"),
+        "{notice}"
+    );
+    assert!(
+        !notice.contains("a screenshot of that window alone"),
+        "{notice}"
+    );
+    let opened = open(&paid, CredentialStore::default()).unwrap().unwrap();
+    assert!(!opened.sees_images() && opened.is_remote());
+
+    let dir = std::env::temp_dir().join(format!("howlpc-opencode-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let file = SettingsFile::at(dir.join("models.json"));
+    let credentials = CredentialStore::default();
+    assert_eq!(
+        switch_on(&file, &credentials, &go, None),
+        Err(ModelFailure::MissingKey)
+    );
+    assert_eq!(file.load(), Ok(ModelSettings::Off));
+    save_api_key(
+        &credentials,
+        KeyProvider::OpenCode,
+        OPENCODE_BASE_URL,
+        OPENCODE_KEY,
+    )
+    .unwrap();
+    switch_on(&file, &credentials, &go, None).unwrap();
+    assert_eq!(file.load(), Ok(go));
+    let saved = std::fs::read_to_string(file.path()).unwrap();
+    assert!(
+        !saved.contains(OPENCODE_KEY),
+        "the key is never written to the file"
+    );
 }

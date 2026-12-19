@@ -3,7 +3,7 @@
 use howlpc::{
     actions::{
         NativeDesktop,
-        contract::{Action, ActionExecutor, Operation, Route},
+        contract::{Action, ActionError, ActionExecutor, Operation, Route},
         desktop::{
             AppSpec, Attribution, Chord, DesktopAction, DesktopError, DesktopExecutor,
             DesktopReport, OpenReport, PressReport, ShellWindow, SwitchReport, TitleMatch,
@@ -39,6 +39,10 @@ use windows::Win32::{
 };
 
 const STARTUP: Duration = Duration::from_secs(20);
+/// A PowerShell + WinForms fixture JITs its assemblies on first launch, which on a
+/// loaded runner can outlast the normal window wait; later launches reuse the
+/// warmed images.
+const FIXTURE_STARTUP: Duration = Duration::from_secs(60);
 
 fn until<T>(description: &str, mut probe: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + STARTUP;
@@ -47,6 +51,27 @@ fn until<T>(description: &str, mut probe: impl FnMut() -> Option<T>) -> T {
             return value;
         }
         assert!(Instant::now() < deadline, "timed out: {description}");
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Like `until`, with a caller's bound and the last attempt's error in the message,
+/// so a timeout says what the last try saw instead of only the description.
+fn until_ready<T>(
+    timeout: Duration,
+    description: &str,
+    mut probe: impl FnMut() -> Result<T, String>,
+) -> T {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let last = match probe() {
+            Ok(value) => return value,
+            Err(error) => error,
+        };
+        assert!(
+            Instant::now() < deadline,
+            "timed out after {timeout:?}: {description}; last error: {last}"
+        );
         thread::sleep(Duration::from_millis(100));
     }
 }
@@ -303,15 +328,24 @@ fn ctrl_s_saves_the_document_to_disk() {
             .find(|element| matches!(element.role, Role::Edit | Role::Document))
     });
     let text = "Howl saved this with Ctrl+S";
-    executor
-        .execute(
+    let mut tries = 0;
+    until_ready(STARTUP, "Notepad accepts the document text", || {
+        tries += 1;
+        match executor.execute(
             &Action {
                 target: editor.reference,
                 operation: Operation::SetValue(text.into()),
             },
             Route::BackgroundOnly,
-        )
-        .expect("set the document text through UI Automation");
+        ) {
+            Ok(_) => Ok(()),
+            // `Interrupted` means the UIA call timed out after the app may already
+            // have acted. `SetValue` writes an absolute value, so a repeat cannot
+            // double-apply it, and the saved file is still asserted below.
+            Err(ActionError::Interrupted) if tries < 3 => Err(format!("try {tries}: interrupted")),
+            Err(error) => panic!("set the document text through UI Automation: {error:?}"),
+        }
+    });
     assert_eq!(
         fs::read_to_string(&document).unwrap(),
         "",
@@ -661,29 +695,38 @@ impl GestureFixture {
 
     /// Start `script` in PowerShell and wait until its window lists `ready`.
     fn launch_script(script: &str, ready: &str) -> Self {
-        let process = Launched(
+        let mut process = Launched(
             Command::new("powershell.exe")
                 .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
                 .spawn()
                 .expect("launch the gesture fixture"),
         );
         let pid = process.0.id();
-        let (reader, _events, executor) = until("the gesture fixture window", || {
-            NativeUi::for_process(pid).ok()
-        });
+        let (reader, _events, executor) =
+            until_ready(FIXTURE_STARTUP, "the gesture fixture window", || {
+                if let Ok(Some(status)) = process.0.try_wait() {
+                    return Err(format!("the fixture process exited: {status}"));
+                }
+                NativeUi::for_process(pid).map_err(|error| format!("{error:?}"))
+            });
         let mut fixture = Self {
             _process: process,
             reader,
             executor,
         };
-        until("the fixture's controls", || {
-            fixture
+        until_ready(FIXTURE_STARTUP, "the fixture's controls", || {
+            let shown: Vec<String> = fixture
                 .reader
                 .snapshot()
                 .elements
+                .into_iter()
+                .map(|element| element.name)
+                .collect();
+            shown
                 .iter()
-                .any(|element| element.name == ready)
+                .any(|name| name.as_str() == ready)
                 .then_some(())
+                .ok_or_else(|| format!("{ready:?} is not listed; listed: {shown:?}"))
         });
         fixture
     }
@@ -1156,6 +1199,94 @@ fn paste_from_a_menu_is_refused_into_a_wpf_password_box_behind_another_window() 
     thread::sleep(Duration::from_millis(300));
     assert!(windows_with_title("Howl pasted").is_empty());
     drop(process);
+}
+
+const WPF_BINDING_FIXTURE: &str = r#"
+Add-Type -AssemblyName PresentationFramework
+[xml]$xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Howl WPF binding fixture" Width="420" Height="240"
+        WindowStartupLocation="CenterScreen">
+  <StackPanel>
+    <TextBox Name="Name" AutomationProperties.Name="Name box" Margin="10" Height="30"
+             Text="{Binding Text, ElementName=Mirror, UpdateSourceTrigger=LostFocus}"/>
+    <TextBox Name="Mirror" Text="old" Margin="10" Height="30"/>
+    <Button Name="Save" Content="Save" Margin="10" Height="30"/>
+  </StackPanel>
+</Window>
+'@
+$window = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $xaml))
+$mirror = $window.FindName('Mirror')
+$window.FindName('Save').Add_Click({
+    [System.IO.File]::WriteAllText($env:HOWL_SAVED, 'saved:' + $mirror.Text)
+})
+$window.Add_ContentRendered({ [void]$window.Activate(); [void]$mirror.Focus() })
+[void]$window.ShowDialog()
+"#;
+
+/// A WPF TextBox.Text binding commits on LostFocus by default. Before, UI Automation
+/// focused the box on SetValue and the button on Invoke, so "type, then click Save"
+/// committed. With that focus gone, the old value may be saved instead.
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn typing_then_invoking_save_commits_a_lost_focus_binding() {
+    let workspace = Workspace::new();
+    let saved = workspace.0.join("saved.txt");
+    let process = Launched(
+        Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-STA",
+                "-Command",
+                WPF_BINDING_FIXTURE,
+            ])
+            .env("HOWL_SAVED", &saved)
+            .spawn()
+            .expect("launch the WPF binding fixture"),
+    );
+    let pid = process.0.id();
+    let (mut reader, _events, mut executor) =
+        until("the WPF fixture window", || NativeUi::for_process(pid).ok());
+    // Both references come from one snapshot: a new snapshot invalidates the old ones.
+    let (name, save) = until("the WPF fixture's controls", || {
+        let elements = reader.snapshot().elements;
+        let find = |name: &str, role: Role| {
+            elements
+                .iter()
+                .find(|element| element.name == name && element.role == role)
+                .map(|element| element.reference)
+        };
+        Some((find("Name box", Role::Edit)?, find("Save", Role::Button)?))
+    });
+
+    executor
+        .execute(
+            &Action {
+                target: name,
+                operation: Operation::SetValue("Ada".into()),
+            },
+            Route::ForegroundAllowed,
+        )
+        .expect("the WPF box takes the text");
+    executor
+        .execute(
+            &Action {
+                target: save,
+                operation: Operation::Invoke,
+            },
+            Route::ForegroundAllowed,
+        )
+        .expect("the WPF button is invoked");
+
+    let written = until("Save writes the bound value", || {
+        fs::read_to_string(&saved).ok()
+    });
+    assert_eq!(
+        written, "saved:Ada",
+        "typing then Save commits the lost-focus binding"
+    );
 }
 
 #[test]

@@ -193,6 +193,7 @@ fn said(events: &[ListenEvent]) -> Vec<&str> {
         .iter()
         .map(|event| match event {
             ListenEvent::Utterance { text, .. } => text.as_str(),
+            ListenEvent::Spoken { text, .. } => text.as_str(),
             ListenEvent::Stop => "<stop>",
             ListenEvent::Idle => "<idle>",
         })

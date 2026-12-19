@@ -37,3 +37,5 @@ for behavior-first verification and benchmarking, and
 [taste-skill](https://github.com/leonxlnx/taste-skill) for reviewing real rendered
 UI and keeping its visual system consistent. Howl does not require either
 plugin, a browser design toolchain, or website assets.
+
+Quality skills live in .claude/skills (see its README).

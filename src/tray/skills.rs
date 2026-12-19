@@ -11,7 +11,7 @@ use crate::{
     reply_speech,
     safety_controls::{CONFIRM_TIMEOUT, StopCheck, native::confirm_yes_no},
     shell::{NAME_LIMIT, Presenter, Preview, brief, intent},
-    skills_confirm::ask_through,
+    skills_confirm::{ask_delete_through, ask_through},
     voice::{Finished, UpdateKind},
 };
 use howlpc::{
@@ -55,8 +55,7 @@ use windows::{
             UIA_DocumentControlTypeId, UIA_EditControlTypeId,
         },
         UI::WindowsAndMessaging::{
-            AppendMenuW, CreatePopupMenu, HMENU, IDYES, MB_DEFBUTTON2, MB_ICONWARNING,
-            MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MF_GRAYED, MF_POPUP, MF_STRING, MessageBoxW,
+            AppendMenuW, CreatePopupMenu, HMENU, MF_GRAYED, MF_POPUP, MF_STRING,
         },
     },
     core::{PCWSTR, w},
@@ -136,11 +135,13 @@ pub(super) fn menu_choice(id: usize, names: &[String]) -> Option<MenuChoice> {
 pub(super) fn delete_asking(
     owner: Option<HWND>,
     name: &str,
+    hint: Option<&str>,
     say: &dyn Fn(&'static str),
     stop: &StopCheck,
 ) -> SkillReply {
     delete_asking_with(name, say, &|question| unsafe {
-        confirm_yes_no(owner.unwrap_or_default(), question, CONFIRM_TIMEOUT, stop)
+        let question = crate::live_session::prompt(question, hint);
+        confirm_yes_no(owner.unwrap_or_default(), &question, CONFIRM_TIMEOUT, stop)
     })
 }
 
@@ -165,18 +166,6 @@ fn delete_asking_with(
             wolf: WolfState::Error,
             done: false,
         },
-    }
-}
-
-fn ask_yes_no(owner: Option<HWND>, question: &str, title: PCWSTR) -> bool {
-    let text = wide(question);
-    unsafe {
-        MessageBoxW(
-            owner,
-            PCWSTR(text.as_ptr()),
-            title,
-            MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
-        ) == IDYES
     }
 }
 
@@ -264,7 +253,9 @@ pub(super) fn handle(
             Some(task) => delete_asking_with(
                 &task.name.clone(),
                 &|text| post(UpdateKind::Speech(text)),
-                &|question| ask_yes_no(None, question, w!("Howl · Delete saved task")),
+                &|question| {
+                    ask_delete_through(question, &|question| post(UpdateKind::Delete(question)))
+                },
             ),
             None => SkillReply {
                 message: format!("No saved task is called \"{name}\"."),
@@ -325,6 +316,9 @@ fn replay(
         })
         .into();
     };
+    if let Some(reply) = session::needs_saving_again_reply(store, &task.name) {
+        return finished(reply).into();
+    }
     journal.clear();
     let mut desktop = NativeReplay(NativeDesktop::new());
     let mut ui = TrayReplay {
@@ -470,6 +464,10 @@ impl Presenter for Recorder<'_> {
 
     fn paused(&self) -> bool {
         self.inner.paused()
+    }
+
+    fn waits(&self) -> u64 {
+        self.inner.waits()
     }
 
     fn drive(&self) -> bool {
@@ -712,6 +710,10 @@ mod tests {
     }
 
     impl Presenter for Controls {
+        fn waits(&self) -> u64 {
+            0
+        }
+
         fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
             self.outlines.set(self.outlines.get() + 1);
             Proceed::Act
@@ -743,10 +745,38 @@ mod tests {
         .outcome
     }
 
+    /// The tray wraps every command in a Recorder: the waits that reopen the recheck
+    /// must pass through it, or a renamed control runs with no question.
+    #[test]
+    fn the_recorder_passes_on_the_waits_of_the_presenter_it_wraps() {
+        struct Waited;
+        impl Presenter for Waited {
+            fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
+                Proceed::Act
+            }
+            fn stopped(&self) -> bool {
+                false
+            }
+            fn paused(&self) -> bool {
+                false
+            }
+            fn waits(&self) -> u64 {
+                3
+            }
+        }
+        let mut waited = Waited;
+        let mut journal = Journal::default();
+        assert_eq!(Recorder::new(&mut waited, &mut journal).waits(), 3);
+    }
+
     #[test]
     fn a_command_run_through_the_recorder_drives_only_when_drive_is_on() {
         struct Driving(bool);
         impl Presenter for Driving {
+            fn waits(&self) -> u64 {
+                0
+            }
+
             fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
                 Proceed::Act
             }
@@ -889,5 +919,92 @@ mod tests {
                 .any(|step| matches!(step, FixtureStep::Chose(_))),
             "nothing was chosen"
         );
+    }
+
+    /// A saved-task file written by a build before writes carried marks, from
+    /// tests/fixtures: `control routine edit Name set Ada`.
+    fn old_format_file(name: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!("howl-old-format-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("skills.txt");
+        fs::copy(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/skills-before-write-marks.txt"),
+            &path,
+        )
+        .unwrap();
+        path
+    }
+
+    fn replay_saved(store: &dyn TaskStore, journal: &mut Journal) -> Ran {
+        replay(
+            store,
+            "my saved task",
+            false,
+            journal,
+            &mut NoPresenter,
+            &ActivityLog::new(None),
+            &|_| {},
+            &|| false,
+        )
+    }
+
+    #[test]
+    fn an_old_format_saved_task_does_not_replay() {
+        let path = old_format_file("no-replay");
+        let store = FileSkills::open(&path).unwrap();
+        assert_eq!(store.list().len(), 1, "the saved-task list still shows it");
+        let mut journal = Journal::default();
+        let ran = replay_saved(&store, &mut journal);
+        assert_eq!(ran.finished.outcome, Some(StepOutcome::Stopped));
+        assert_eq!(ran.finished.detail, session::SAVE_IT_AGAIN);
+        assert!(journal.entries().is_empty(), "no step ran");
+        assert!(ran.rest.is_none());
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn an_old_format_saved_task_says_save_it_again() {
+        let path = old_format_file("says");
+        let store = FileSkills::open(&path).unwrap();
+        let ran = replay_saved(&store, &mut Journal::default());
+        assert_eq!(
+            ran.finished.detail,
+            "This saved task was made by an older version of Howl. Run it once yourself and save it again."
+        );
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn an_old_format_saved_task_keeps_the_steps_just_run() {
+        let path = old_format_file("keeps-journal");
+        let store = FileSkills::open(&path).unwrap();
+        let mut journal = Journal::default();
+        journal.note_step(
+            Some(WindowView {
+                title: "Untitled - Notepad".into(),
+                class: "Notepad".into(),
+                process: "notepad.exe".into(),
+            }),
+            Executed::Press("Ctrl+S".into()),
+            &StepOutcome::Completed(Verification::Verified),
+            Impact::Routine,
+            Instant::now(),
+        );
+        assert_eq!(journal.entries().len(), 1);
+        let _ = replay_saved(&store, &mut journal);
+        assert_eq!(journal.entries().len(), 1, "the steps just run are kept");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn an_old_format_saved_task_file_is_left_unchanged() {
+        let path = old_format_file("unchanged");
+        let before = fs::read(&path).unwrap();
+        let store = FileSkills::open(&path).unwrap();
+        let _ = replay_saved(&store, &mut Journal::default());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }
