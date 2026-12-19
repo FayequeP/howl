@@ -2463,8 +2463,13 @@ pub fn remembered(planned: &PlanTask, result: &StepResult) -> Option<String> {
 
 /// A fresh task for `instruction` with the planner's default limits.
 pub fn task(instruction: &str) -> PlanTask {
+    task_within(instruction, Limits::default())
+}
+
+/// A fresh task for `instruction` within `limits`.
+pub fn task_within(instruction: &str, limits: Limits) -> PlanTask {
     PlanTask {
-        task: Task::new(instruction, Limits::default()),
+        task: Task::new(instruction, limits),
         ids: Ids::default(),
         typed: Typed::default(),
         pointed: Vec::new(),
@@ -17000,7 +17005,7 @@ pub(super) use tray::{
 #[allow(unsafe_code)]
 mod tray {
     use super::*;
-    use crate::jobs::{EndKind, JobEnd, JobPeople, run_job};
+    use crate::jobs::{EndKind, JobContext, JobEnd, JobLimits, JobPeople, run_job};
     use crate::{
         correction::CorrectionLine,
         live::{self, TargetWindow},
@@ -18117,16 +18122,21 @@ mod tray {
             (window, ended.result, ended.asked)
         }
     }
-    /// Run Howl Jr job `number` toward `goal` in `target`, with its own model, so the
-    /// tray's command thread stays free. Runs on the job's own thread.
+    /// Run Howl Jr job `context` toward `goal` in `target`, with its own model, so the
+    /// tray's command thread stays free, within `limits`. Runs on the job's own thread.
     pub fn run_background(
-        number: u64,
+        context: &JobContext,
         goal: &str,
         target: &TargetWindow,
         ask: &mut dyn FnMut(&str, &'static str) -> Option<Answer>,
         log: &dyn Fn(Entry),
-        stopped: &dyn Fn() -> bool,
+        limits: JobLimits,
+        changed: &dyn Fn(),
     ) -> JobEnd {
+        let number = context.number;
+        // The time limit counts from here, so a slow model start counts too.
+        let clock = SystemClock::default();
+        let stopped = || context.stopped() || clock.now() >= limits.time();
         let not_run = |message: String| {
             log(Entry::note(EndKind::DidNotFinish.words()).in_job(number));
             JobEnd {
@@ -18165,7 +18175,7 @@ mod tray {
                     return not_run(NOT_DOWNLOADED.into());
                 };
                 let wanted = LocalModel::new(LocalModelConfig::new(install, spec.clone()));
-                match ready_local(&slot, wanted, stopped, &|_| {}) {
+                match ready_local(&slot, wanted, &stopped, &|_| {}) {
                     Ok(local) => {
                         local_model = local;
                         &mut *local_model
@@ -18188,10 +18198,13 @@ mod tray {
             JobPeople {
                 ask,
                 log,
-                stopped,
+                stopped: &|| context.stopped(),
                 model_on: &model_on,
+                limits,
+                progress: context.progress(),
+                changed,
             },
-            &SystemClock::default(),
+            &clock,
             VERIFY_TIMEOUT,
         )
     }
