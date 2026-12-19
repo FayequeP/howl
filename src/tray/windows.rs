@@ -1640,6 +1640,9 @@ impl App {
     fn stop_command(&mut self) {
         // A stop is the end of the hands-free session too: Live never lingers deaf.
         self.end_live(LiveEnd::Off);
+        // And a microphone that was open before Live is not reopened later: an
+        // explicit stop keeps it closed.
+        self.reopen_mic = false;
         self.hush();
         self.question.clear();
         if let Some(capture) = self.correction_capture.take() {
@@ -3734,7 +3737,11 @@ fn pending_for(
     hwnd: isize,
 ) -> Option<PendingClarification> {
     pending
-        .filter(|(saved_hwnd, _, _)| *saved_hwnd == hwnd)
+        .filter(|(saved_hwnd, asked, _)| {
+            // After its window the planner takes no answer, so it is not attached
+            // to the next request either.
+            *saved_hwnd == hwnd && live_session::question_open(Some(*asked), Instant::now())
+        })
         .map(|(_, _, pending)| pending.clone())
 }
 
@@ -3803,14 +3810,7 @@ mod tests {
             hwnd: 200,
             title: "Clean up".into(),
         };
-        let question = PendingClarification {
-            earlier: Default::default(),
-            original_command: "click Delete".into(),
-            spoken: false,
-            remaining: String::new(),
-            guide: None,
-            typed: crate::activity_log::Typed::default(),
-        };
+        let question = clarification();
         let mut target = Some(parent.clone());
         let mut pending = None;
 
@@ -4396,6 +4396,66 @@ mod tests {
         );
     }
 
+    fn clarification() -> PendingClarification {
+        PendingClarification {
+            earlier: Default::default(),
+            original_command: "click Delete".into(),
+            spoken: false,
+            remaining: String::new(),
+            guide: None,
+            typed: crate::activity_log::Typed::default(),
+        }
+    }
+
+    #[test]
+    fn a_clarification_older_than_300s_is_not_attached_to_the_next_request() {
+        let target = TargetWindow {
+            hwnd: 100,
+            title: "Untitled - Notepad".into(),
+        };
+        let mut current = Some(target.clone());
+        let mut pending = None;
+        remember_finished(
+            &mut current,
+            &mut pending,
+            Some(&target),
+            Some(clarification()),
+        );
+        // An answer inside the window still resolves the clarification.
+        assert!(pending_for(pending.as_ref(), target.hwnd).is_some());
+        // At +301 s the planner takes no answer, so the next request does not get it.
+        if let Some((_, asked, _)) = &mut pending {
+            *asked = Instant::now() - planner::ANSWER_WINDOW - Duration::from_secs(1);
+        }
+        assert!(pending_for(pending.as_ref(), target.hwnd).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn a_stop_during_a_live_typed_run_keeps_the_mic_closed_after_finish() {
+        let _stop = stop_test();
+        let mut app = test_app();
+        app.mic.set_enabled(true);
+        // A mic was open before Live, and the typed run is holding the listener.
+        app.live.start(
+            Instant::now(),
+            Session {
+                mic: true,
+                mic_open: true,
+                speak: false,
+            },
+        );
+        app.voice_status = Status::Working;
+        app.end_live(LiveEnd::Off);
+        assert!(app.reopen_mic, "the mic waits for the typed run");
+        // Esc twice (or the Stop bar) stops it.
+        unsafe { app.control_event(STOP, 0) };
+        assert!(!app.reopen_mic, "an explicit stop keeps it closed");
+        // The stopped run finishes.
+        app.live_after_finish();
+        assert!(!app.mic.is_open(), "nothing reopens it after the finish");
+    }
+
     #[test]
     #[ignore = "requires an interactive Windows desktop"]
     fn an_expired_or_dismissed_clarification_no_longer_blocks_live_speech() {
@@ -4412,14 +4472,7 @@ mod tests {
             hwnd: 100,
             title: "Untitled - Notepad".into(),
         };
-        let question = PendingClarification {
-            earlier: Default::default(),
-            original_command: "click Delete".into(),
-            spoken: false,
-            remaining: String::new(),
-            guide: None,
-            typed: crate::activity_log::Typed::default(),
-        };
+        let question = clarification();
         // A clarification waits for the typed answer...
         remember_finished(
             &mut app.target,
