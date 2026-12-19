@@ -1018,16 +1018,20 @@ impl App {
     /// Say one fixed sentence and keep the Esc-twice watch on for as long as it may
     /// play. A reply is never spoken when the user turned spoken replies off.
     /// Nothing is said for a request the user stopped, even when its end arrives before
-    /// the tray has handled the Stop itself.
+    /// the tray has handled the Stop itself. A preview step that timed out stopped the
+    /// request without the user, so its ending is still said.
     fn say(&mut self, text: &'static str) {
         if !self.speech.enabled() {
             return;
         }
-        if self.active_request != 0 && self.controls.stop_check(self.active_request).stopped() {
-            self.speech.stopped_by_user();
-            return;
+        let stopped_by_user = self.active_request != 0
+            && self
+                .controls
+                .stop_check(self.active_request)
+                .stopped_by_user();
+        if self.speech.ending(stopped_by_user) == reply_speech::Ending::Say {
+            self.speak(text);
         }
-        self.speak(text);
     }
 
     /// Say one fixed sentence that belongs to no request, and keep the Esc-twice watch
@@ -2419,7 +2423,9 @@ impl App {
         if reason == LiveEnd::Quiet {
             // Said first: putting replies back can switch the voice off, and a
             // default install had them off before Live turned them on.
-            // About no request, so a Stop of an earlier one does not keep it quiet.
+            // About no request, so a Stop of an earlier one does not keep it quiet:
+            // the hush clears with the Live end as it does with the next request.
+            self.speech.live_ended();
             self.speak(live_session::ENDED);
             self.show_live_notice(live_session::ENDED);
             // The setting goes back without cutting the sentence just spoken.
