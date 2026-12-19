@@ -417,6 +417,7 @@ impl Task {
             self.reply_moved = None;
             self.replan = false;
 
+            self.queue.begin_reply();
             let mut parser = ReplyParser::new();
             let mut stream = model.reply(&prompt);
             self.writing = true;
@@ -457,7 +458,11 @@ impl Task {
                                     break 'reading;
                                 }
                             }
-                            let new_step = matches!(record, Record::Step { id, .. } if self.queue.step(id).is_none());
+                            let new_step = match &record {
+                                Record::Step { id, .. } => self.queue.step(*id).is_none(),
+                                Record::Act(action) => self.queue.step(action.step).is_none(),
+                                _ => false,
+                            };
                             if new_step && self.new_steps >= self.limits.max_steps {
                                 return Outcome::Stuck(Stuck::StepLimit(self.limits.max_steps));
                             }
