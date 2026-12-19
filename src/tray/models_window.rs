@@ -1838,7 +1838,7 @@ mod ui {
         /// Sign in with OpenCode: first open the Console, then check the pasted
         /// key on a thread. What it does is decided by [`Form::opencode_press`].
         fn opencode(&mut self) {
-            let switched = self.form.provider != Provider::OpenCode;
+            self.read_form();
             match self.form.opencode_press(self.opencode_opened) {
                 OpenCodePress::Refuse => {}
                 OpenCodePress::Empty => self.set(self.status, "Paste your OpenCode API key first."),
@@ -1851,9 +1851,6 @@ mod ui {
                     unsafe {
                         SendMessageW(self.provider, CB_SETCURSEL, Some(WPARAM(index)), None);
                         self.set(self.address, &self.form.address);
-                        if switched {
-                            self.set(self.key, "");
-                        }
                         let url = wide(OPENCODE_KEYS_URL);
                         let opened = ShellExecuteW(
                             None,
