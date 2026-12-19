@@ -1697,9 +1697,10 @@ $window.Add_ContentRendered({ [void]$window.Activate(); [void]$mirror.Focus() })
                 .expect("launch the WPF binding fixture"),
         );
 
+        let (mut reader, _events, mut executor) = wpf_ui(&process);
+
         // A tray call keeps focus-following on, as on main, so the binding commits.
         {
-            let (mut reader, _events, mut executor) = wpf_ui(&process);
             let (name, _park, save) = wpf_controls(&mut reader);
             executor
                 .execute(
@@ -1725,7 +1726,6 @@ $window.Add_ContentRendered({ [void]$window.Activate(); [void]$mirror.Focus() })
         // A background-only call in the same session must not see that setting on:
         // it may move neither the focused control nor the foreground window.
         {
-            let (mut reader, _events, mut executor) = wpf_ui(&process);
             let (name, _park, _save) = wpf_controls(&mut reader);
             let focused = focused_name(&executor.session);
             let foreground = unsafe { GetForegroundWindow() };
@@ -1752,10 +1752,6 @@ $window.Add_ContentRendered({ [void]$window.Activate(); [void]$mirror.Focus() })
 
         // And the tray again: the background call must leave the setting off.
         {
-            if let Ok(window) = unsafe { FindWindowW(None, w!("Howl WPF leak fixture")) } {
-                let _ = unsafe { SetForegroundWindow(window) };
-            }
-            let (mut reader, _events, mut executor) = wpf_ui(&process);
             let (name, park, save) = wpf_controls(&mut reader);
             executor
                 .execute(
