@@ -352,6 +352,22 @@ pub struct SkillReply {
     pub done: bool,
 }
 
+/// What replay says when a saved task's text write says nothing about who gave the
+/// text: it may hold a write the model chose, so it must be run once and saved again.
+pub const SAVE_IT_AGAIN: &str =
+    "This saved task was made by an older version of Howl. Run it once yourself and save it again.";
+
+/// The reply that refuses a saved task until it is saved again, when it must be.
+/// Nothing has run when it is returned, and the task's file is not touched.
+pub fn needs_saving_again_reply(store: &dyn TaskStore, name: &str) -> Option<SkillReply> {
+    let task = store.task(name)?;
+    store.needs_saving_again(&task.name).then(|| SkillReply {
+        message: SAVE_IT_AGAIN.to_owned(),
+        wolf: WolfState::Error,
+        done: false,
+    })
+}
+
 impl SkillReply {
     fn done(message: impl Into<String>) -> Self {
         Self {

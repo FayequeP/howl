@@ -477,3 +477,33 @@ fn skills_round_trip_through_text_and_file_storage() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "corrupt");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn rerecording_an_old_skill_without_a_write_replaces_it() {
+    use howlpc::skills::TaskStore;
+
+    let dir = std::env::temp_dir().join(format!("howlpc-rerecord-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("skills.txt");
+    std::fs::write(
+        &path,
+        "howlpc-skills 2\ntask\tfill form\ncontrol\troutine\tedit\tName\tset\tAda\n",
+    )
+    .unwrap();
+    let mut store = FileSkills::open(&path).unwrap();
+    assert!(store.needs_saving_again("fill form"));
+    let rerecorded = Skill {
+        name: "fill form".into(),
+        steps: vec![SkillStep::CheckPresent(anchor(Role::Button, "Save"))],
+    };
+    store.save(rerecorded.clone());
+    assert!(
+        store.take_write_error().is_none(),
+        "the re-recorded skill is written"
+    );
+    assert_eq!(store.find("fill form"), Some(&rerecorded));
+    let reopened = FileSkills::open(&path).unwrap();
+    assert_eq!(reopened.find("fill form"), Some(&rerecorded));
+    assert!(!reopened.needs_saving_again("fill form"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
