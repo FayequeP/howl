@@ -197,6 +197,15 @@ impl NativeExecutor {
         } else {
             None
         };
+        // UI Automation moves the focus to the element before a pattern call unless told
+        // not to, which brings its window to the front. A background-only action must
+        // leave the user's focus where it is, so it fails rather than risk that.
+        let automation = self
+            .session
+            .automation
+            .cast::<IUIAutomation2>()
+            .map_err(action_error)?;
+        unsafe { automation.SetAutoSetFocus(route.allows_foreground()) }.map_err(action_error)?;
         let typing = matches!(
             action.operation,
             Operation::SetValue(_) | Operation::Append(_) | Operation::AppendSpoken(_)
@@ -225,12 +234,10 @@ impl NativeExecutor {
                 receipt.expected,
                 route == Route::Drive,
             )?;
-        } else if typing && !filename {
-            // Nothing focus-safe could carry the text, and the background route may
-            // never take the focus.
-            return Err(ActionError::NoFocusSafeWay);
         } else {
-            return Err(ActionError::Unavailable);
+            // Nothing focus-safe could carry the action, and the background route may
+            // never take the focus, move the pointer or send keys.
+            return Err(ActionError::NoFocusSafeWay);
         }
         Ok(receipt)
     }

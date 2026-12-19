@@ -59,14 +59,15 @@ pub enum ActionError {
     StaleTarget,
     /// Nothing was sent.
     Unavailable,
-    /// Nothing was sent: Howl has no way to do this without taking the focus.
+    /// Nothing was sent: no UI Automation pattern or window message carries the
+    /// action, and the route does not allow the pointer, keyboard, focus or clipboard.
     NoFocusSafeWay,
     /// Windows took only part of the input, so some of it may have reached the window.
     Interrupted,
 }
 
-/// What a person is told when Howl can't type without taking over the screen.
-pub const NO_FOCUS_SAFE_WAY: &str = "Howl can't type here without taking over your screen.";
+/// What a person is told when Howl can't act without taking over the screen.
+pub const NO_FOCUS_SAFE_WAY: &str = "Howl can't do this here without taking over your screen.";
 
 impl ActionError {
     /// How sending `total` input events ended when Windows accepted `accepted` of them.

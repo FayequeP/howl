@@ -1738,10 +1738,10 @@ mod tests {
         std::fs::remove_dir_all(root).ok();
     }
     #[test]
-    fn cli_says_it_cannot_type_without_taking_the_screen() {
+    fn cli_says_it_cannot_act_without_taking_the_screen() {
         assert_eq!(
             failure_words(ActionError::NoFocusSafeWay),
-            "Howl can't type here without taking over your screen."
+            "Howl can't do this here without taking over your screen."
         );
         assert_eq!(
             failure_words(ActionError::Unavailable),

@@ -2652,7 +2652,7 @@ mod tests {
         );
         assert_eq!(
             result.message,
-            "Howl can't type here without taking over your screen."
+            "Howl can't do this here without taking over your screen."
         );
     }
 }

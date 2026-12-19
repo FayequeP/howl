@@ -567,6 +567,7 @@ pub fn fixed_reason(reason: &str) -> bool {
         || [
             ActionError::StaleTarget,
             ActionError::Unavailable,
+            ActionError::NoFocusSafeWay,
             ActionError::Interrupted,
         ]
         .into_iter()
