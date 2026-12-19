@@ -909,7 +909,7 @@ mod tests {
             false,
             &mut journal,
             &mut NoPresenter,
-            &ActivityLog::default(),
+            &ActivityLog::new(None),
             &|_| {},
             &|| false,
         );
