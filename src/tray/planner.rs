@@ -26,7 +26,8 @@ use howlpc::{
         speech::SpeechResolver,
     },
     core::contract::{
-        InstructionLoop, Operator, Planned, Proceed, Report, Resolved, Scope, Step, StepOutcome,
+        AfterWait, InstructionLoop, Operator, Planned, Proceed, Report, Resolved, Scope, Step,
+        StepOutcome,
     },
     llm::{
         LocalModel, LocalModelError, LocalSettings, LocalSettingsFile, ModelSpec,
@@ -35,7 +36,8 @@ use howlpc::{
     planner::{
         ActState, Action, Aim, AimEnd, Approval, ApprovalRequest, Approver, Boundaries, Clock,
         Control, Evidence, Execution, Executor, Image, Impact, Inbox, Limits, Model, ModelError,
-        Observer, Op, Outcome, Point, Pointer, Prompt, Snapshot as Table, StepState, Stuck, Task,
+        Observer, Op, Outcome, Point, Pointer, Prompt, Snapshot as Table, StepId, StepState, Stuck,
+        Task,
         notes::{self, Context},
         safety::{self, Slot},
     },
@@ -453,6 +455,11 @@ enum Halt {
     },
     Password,
     ModelOff,
+    /// The control a step was about to act on was gone or renamed while Howl waited
+    /// for the user, so the step did not run. `step` is the step it belonged to.
+    ScreenChanged {
+        step: StepId,
+    },
 }
 
 /// Control ids for the whole task. An id is bound to the control's identity (UI
@@ -768,11 +775,20 @@ struct Shot {
     frame: Frame,
 }
 
-impl State<'_, '_> {
-    fn stopped(&self) -> bool {
-        (self.people.stopped)()
-    }
+/// The state the activity log names controls with, borrowed together: the latest read
+/// and the text a name is masked against. It runs where the whole task state cannot be
+/// borrowed, such as while its presenter is.
+struct Naming<'a> {
+    last: &'a Option<Read>,
+    typed: &'a Typed,
+    words: &'a str,
+    seen_windows: &'a [String],
+    noted: &'a [String],
+    switched: Option<&'a String>,
+    opens_window: Option<&'a (String, Option<String>)>,
+}
 
+impl Naming<'_> {
     /// The control with `id` in the latest read.
     fn element_of(&self, id: u32) -> Option<&Element> {
         let read = self.last.as_ref()?;
@@ -798,7 +814,7 @@ impl State<'_, '_> {
     /// Whether `text` repeats or holds a window title the task listed or read, as
     /// [`activity_log::names_a_window`] judges it.
     fn names_a_window(&self, text: &str) -> bool {
-        activity_log::names_a_window(&self.seen_windows, text)
+        activity_log::names_a_window(self.seen_windows, text)
     }
 
     /// A control's name as [`log_control`] names it in this task.
@@ -807,47 +823,22 @@ impl State<'_, '_> {
             name,
             role,
             operation,
-            &self.typed,
-            &self.words,
-            &self.seen_windows,
-            &self.noted,
+            self.typed,
+            self.words,
+            self.seen_windows,
+            self.noted,
         )
     }
 
-    fn saw_windows<'a>(&mut self, titles: impl IntoIterator<Item = &'a String>) {
-        for title in titles {
-            if !self.seen_windows.contains(title) {
-                self.seen_windows.push(title.clone());
-            }
-        }
-    }
-
-    /// The activity log's instruction, control and action for `op`. The instruction is
-    /// worded as [`safety::describe`] words it on the latest table, with each part that
-    /// is not Howl's own wording written for the log in its own place: text to type and
-    /// a character key hidden, a control named as [`log_target`] names it, an option or
-    /// app without the text the task typed, this step's included, and the window as
-    /// "a window", never by its title. An open or switch to a window, or an open that
-    /// repeats a title the model was shown, names the window by its program or as
-    /// "a window". Nothing else is searched.
-    /// `text`, which the model wrote, with any word of the notes or recent tasks its
-    /// planner was shown hidden, unless the user's words or the screen say it too (see
-    /// [`activity_log::hide_noted`]).
-    fn unnoted(&self, text: &str) -> String {
-        if self.noted.is_empty() {
-            return text.to_owned();
-        }
-        activity_log::hide_noted(text, &self.noted)
-    }
-
+    /// The activity log's instruction, control and action for `op`, as [`State::log_words`]
+    /// documents it.
     fn log_words(&self, op: &Op) -> (String, String, String) {
         let mut typed = self.typed.clone();
         typed.note(loop_operation(op).as_ref());
         let to_window = match op {
-            Op::Switch { .. } => Some(("Switch to", self.switched.as_deref())),
+            Op::Switch { .. } => Some(("Switch to", self.switched.map(String::as_str))),
             Op::Open { app } => self
                 .opens_window
-                .as_ref()
                 .filter(|(opened, _)| opened == app)
                 .map(|(_, program)| ("Open", program.as_deref()))
                 .or_else(|| self.quotes_a_window(app).then_some(("Open", None))),
@@ -869,15 +860,15 @@ impl State<'_, '_> {
                     log_target(
                         element,
                         op,
-                        &self.words,
-                        &self.typed,
-                        &self.seen_windows,
-                        &self.noted,
+                        self.words,
+                        self.typed,
+                        self.seen_windows,
+                        self.noted,
                     )
                 },
             )
         };
-        let instruction = match &self.last {
+        let instruction = match self.last {
             None => activity_log::HIDDEN_INSTRUCTION.to_owned(),
             Some(read) => safety::describe_with(op, &read.table, &|slot| match slot {
                 Slot::Text(_) => safety::quote(activity_log::HIDDEN_TEXT, 80),
@@ -940,13 +931,66 @@ impl State<'_, '_> {
     fn log_controls(&self, controls: &[(&str, Role)], operation: Option<&Operation>) -> String {
         let names: Vec<&str> = controls.iter().map(|(name, _)| *name).collect();
         if self.names_a_window(&names.join(" onto ")) {
-            return activity_log::window_label(None, &self.typed);
+            return activity_log::window_label(None, self.typed);
         }
         let labels: Vec<String> = controls
             .iter()
             .map(|(name, role)| self.log_control(name, *role, operation))
             .collect();
-        unless_a_window(labels.join(" onto "), &self.typed, &self.seen_windows)
+        unless_a_window(labels.join(" onto "), self.typed, self.seen_windows)
+    }
+
+    /// `text`, which the model wrote, with any word of the notes or recent tasks its
+    /// planner was shown hidden, unless the user's words or the screen say it too (see
+    /// [`activity_log::hide_noted`]).
+    fn unnoted(&self, text: &str) -> String {
+        if self.noted.is_empty() {
+            return text.to_owned();
+        }
+        activity_log::hide_noted(text, self.noted)
+    }
+}
+
+impl State<'_, '_> {
+    fn stopped(&self) -> bool {
+        (self.people.stopped)()
+    }
+
+    /// A control's name as [`log_control`] names it in this task.
+    fn log_control(&self, name: &str, role: Role, operation: Option<&Operation>) -> String {
+        self.naming().log_control(name, role, operation)
+    }
+
+    fn saw_windows<'a>(&mut self, titles: impl IntoIterator<Item = &'a String>) {
+        for title in titles {
+            if !self.seen_windows.contains(title) {
+                self.seen_windows.push(title.clone());
+            }
+        }
+    }
+
+    /// The fields the activity log names controls with, borrowed together.
+    fn naming(&self) -> Naming<'_> {
+        Naming {
+            last: &self.last,
+            typed: &self.typed,
+            words: &self.words,
+            seen_windows: &self.seen_windows,
+            noted: &self.noted,
+            switched: self.switched.as_ref(),
+            opens_window: self.opens_window.as_ref(),
+        }
+    }
+
+    /// The activity log's instruction, control and action for `op`, as [`Naming::log_words`]
+    /// documents it.
+    fn log_words(&self, op: &Op) -> (String, String, String) {
+        self.naming().log_words(op)
+    }
+
+    /// `controls`, by name and role, named for the activity log.
+    fn log_controls(&self, controls: &[(&str, Role)], operation: Option<&Operation>) -> String {
+        self.naming().log_controls(controls, operation)
     }
 
     /// Write the user's answer about `op` to the activity log.
@@ -1760,6 +1804,11 @@ impl State<'_, '_> {
             drive,
             corrections,
             corrected,
+            last,
+            typed,
+            words,
+            seen_windows,
+            noted,
             ..
         } = self;
         let mut operator = TaskOperator {
@@ -1768,11 +1817,19 @@ impl State<'_, '_> {
             corrections,
             corrected,
             approved,
+            action,
+            table: table.clone(),
             description,
             log_description,
             log_control: log_control.clone(),
             model_note: action.confirm.clone(),
             halt: None,
+            waited_at: None,
+            last,
+            typed,
+            words,
+            seen_windows,
+            noted,
         };
         let approved_by_you = approved.is_some();
         let settings = shell::tray_settings(*timeout, *drive);
@@ -1800,7 +1857,7 @@ impl State<'_, '_> {
             operator.people.presenter.step_done_naming(
                 &operator.log_description,
                 &report,
-                &log_control,
+                &operator.log_control,
             );
             // A write asked about as text the user did not give is saved at least as
             // unknown, so its replay asks again; the live step keeps its own class.
@@ -1887,6 +1944,10 @@ struct TaskOperator<'a, 'p> {
     /// Set when this outline is given up for a correction (see [`State::corrected`]).
     corrected: &'a Cell<bool>,
     approved: Option<Impact>,
+    /// The act being run, judged again if its control changed while outlined.
+    action: &'a Action,
+    /// The table it was checked against, with a changed control's current name and role.
+    table: Table,
     description: String,
     /// `description` as the activity log writes it: without the text it types or the
     /// control's name where it may hold field contents.
@@ -1896,6 +1957,34 @@ struct TaskOperator<'a, 'p> {
     model_note: Option<String>,
     /// Why the task stops after the user did not say yes.
     halt: Option<Halt>,
+    /// How many times the command had waited for the user when this step's first
+    /// outline started: only a wait after that means the screen may have changed under
+    /// it. Taken once, because a drag outlines twice and a pause during the first
+    /// outline must not be wiped by the second.
+    waited_at: Option<u64>,
+    /// The read the activity log's words come from: a changed control's current name
+    /// is written into it before the words are made.
+    last: &'a mut Option<Read>,
+    typed: &'a Typed,
+    words: &'a str,
+    seen_windows: &'a [String],
+    noted: &'a [String],
+}
+
+impl<'a, 'p> TaskOperator<'a, 'p> {
+    /// The read and text the activity log names this step's control with. A control
+    /// action never names a window by its program, so those are left out.
+    fn naming(&self) -> Naming<'_> {
+        Naming {
+            last: &*self.last,
+            typed: self.typed,
+            words: self.words,
+            seen_windows: self.seen_windows,
+            noted: self.noted,
+            switched: None,
+            opens_window: None,
+        }
+    }
 }
 
 impl Operator for TaskOperator<'_, '_> {
@@ -1942,6 +2031,8 @@ impl Operator for TaskOperator<'_, '_> {
         if (self.people.stopped)() {
             return Proceed::Stop;
         }
+        self.waited_at
+            .get_or_insert_with(|| self.people.presenter.waits());
         let shown = self.people.presenter.about_to_act(&Preview {
             text: format!("{}: {}", self.progress, shell::planned_text(planned)),
             bounds: planned.bounds,
@@ -1953,6 +2044,107 @@ impl Operator for TaskOperator<'_, '_> {
             return Proceed::Stop;
         }
         shown
+    }
+
+    /// The screen is read again only when the outline waited for the user, in a preview
+    /// or a pause: a step that ran straight through acted on the screen it was planned on.
+    fn waits_for_screen(&self) -> bool {
+        self.action.op.control().is_some()
+            && self
+                .waited_at
+                .is_some_and(|at| self.people.presenter.waits() > at)
+    }
+
+    /// The target was read again right before acting, after a preview or a pause:
+    /// judge the control as it is now. A risky name asks the usual question, with the
+    /// current name; a gone or renamed control runs nothing.
+    fn recheck(
+        &mut self,
+        planned: &Planned<'_>,
+        now: Option<&Element>,
+        _screen: &Snapshot,
+    ) -> AfterWait {
+        let Some(now) = now else {
+            self.halt = Some(Halt::ScreenChanged {
+                step: self.action.step,
+            });
+            return AfterWait::Stop;
+        };
+        if now.name == planned.target.name && now.role == planned.target.role {
+            return AfterWait::Act;
+        }
+        // The control the outline was about: for a drag end, the one the fresh
+        // element belongs to, not the drag's first control.
+        let Some(control) = self.last.as_ref().and_then(|read| {
+            read.refs
+                .iter()
+                .find(|(_, reference)| **reference == planned.target.reference)
+                .map(|(id, _)| *id)
+        }) else {
+            return AfterWait::Act;
+        };
+        let mut table = self.table.clone();
+        if let Some(row) = table.controls.iter_mut().find(|row| row.id == control) {
+            row.name = now.name.clone();
+            row.role = role_name(now.role).into();
+        }
+        // The activity log must name the control the user is asked about, as it is
+        // now: the read its words come from gets the current name first, and the
+        // words are made again with the same masking as any control name.
+        if let Some(read) = self.last.as_mut() {
+            if let Some(reference) = read.refs.get(&control).copied()
+                && let Some(element) = read
+                    .snapshot
+                    .elements
+                    .iter_mut()
+                    .find(|element| element.reference == reference)
+            {
+                element.name = now.name.clone();
+                element.role = now.role;
+            }
+            if let Some(row) = read.table.controls.iter_mut().find(|row| row.id == control) {
+                row.name = now.name.clone();
+                row.role = role_name(now.role).into();
+            }
+        }
+        let (log_description, log_control, log_action) = self.naming().log_words(&self.action.op);
+        self.log_description = log_description;
+        self.log_control = log_control;
+        let impact = safety::classify(self.action, &table);
+        if !impact.needs_approval() {
+            self.halt = Some(Halt::ScreenChanged {
+                step: self.action.step,
+            });
+            return AfterWait::Stop;
+        }
+        if (self.people.stopped)() {
+            return AfterWait::Stop;
+        }
+        let description = safety::describe(self.action, &table);
+        let answer = (self.people.ask)(&Question {
+            description: description.clone(),
+            reason: impact.reason(),
+            model_note: self.model_note.clone(),
+        });
+        // Stop logs its own line where it closed the question.
+        if let Some(answer) = answer.filter(|answer| *answer != Answer::Stopped) {
+            (self.people.log)(Entry::answered(
+                self.log_description.clone(),
+                self.log_control.clone(),
+                log_action,
+                answer,
+                CONFIRM_TIMEOUT.as_secs(),
+            ));
+        }
+        self.halt = match answer {
+            Some(Answer::Approved) => None,
+            Some(Answer::TimedOut) => Some(Halt::NoAnswer(description)),
+            Some(Answer::Declined | Answer::Stopped) | None => Some(Halt::Declined(description)),
+        };
+        match answer {
+            Some(Answer::Approved) => AfterWait::Approved,
+            _ => AfterWait::Stop,
+        }
     }
 }
 
@@ -2960,6 +3152,10 @@ impl Presenter for HoldMisses<'_> {
     fn paused(&self) -> bool {
         self.inner.paused()
     }
+
+    fn waits(&self) -> u64 {
+        self.inner.waits()
+    }
 }
 
 /// Run `planned` until it is done or needs the user. While it runs, the tray hands it
@@ -3091,6 +3287,9 @@ fn stop_note(
         (_, Some(Halt::Password)) => secret_field::PASSWORD_REFUSAL.to_owned(),
         // Stop closes an open step question as a no; the user stopped, not declined.
         _ if stopped => return None,
+        (_, Some(Halt::ScreenChanged { .. })) => {
+            "The screen changed while Howl was waiting.".to_owned()
+        }
         (_, Some(Halt::Declined(_))) => declined(latest()),
         (_, Some(Halt::NoAnswer(_))) => format!(
             "No answer in {} s, so Howl did not {}.",
@@ -3230,6 +3429,14 @@ fn ended(
         ),
         // Stop closes an open step question as a no; the user stopped, not declined.
         _ if stopped => stop(format!("Stopped. {progress}"), Some(reply_speech::STOPPED)),
+        (_, Some(Halt::ScreenChanged { step })) => (
+            StepOutcome::Stopped,
+            // An act of the stopping step that ran is not an earlier step, and says
+            // something ran after all, so the message never claims otherwise.
+            screen_changed_message(done, queue.sent_in_step(step)),
+            false,
+            Some(reply_speech::STOPPED),
+        ),
         (_, Some(Halt::NoAnswer(description))) => stop(
             format!(
                 "Stopped: no answer in {} s, so Howl did not {}. {progress}",
@@ -3327,6 +3534,25 @@ fn lowercase_first(text: &str) -> String {
     }
 }
 
+/// Why a step did not run: the control it was about to act on was gone or renamed
+/// while Howl waited for the user. It says what did run, an act of that step or whole
+/// steps before it, so it stays true either way.
+fn screen_changed_message(steps: usize, in_step: bool) -> String {
+    let head = "The screen changed while Howl was waiting.";
+    let this = if in_step {
+        "Nothing more was run for this step"
+    } else {
+        "Nothing was run for this step"
+    };
+    match steps {
+        0 => format!("{head} {this}."),
+        steps => format!(
+            "{head} {this}; {steps} earlier step{} ran.",
+            if steps == 1 { "" } else { "s" }
+        ),
+    }
+}
+
 #[cfg(test)]
 mod quick_tests {
     use super::*;
@@ -3412,6 +3638,9 @@ mod quick_tests {
     }
 
     impl Presenter for Shown {
+        fn waits(&self) -> u64 {
+            0
+        }
         fn about_to_act(&mut self, preview: &Preview) -> Proceed {
             self.previews.push(preview.text.clone());
             self.proceed
@@ -3749,6 +3978,10 @@ mod quick_tests {
 mod tests {
     use super::*;
     use crate::correction::CorrectionLine;
+    use crate::{
+        activity_log::ActivityLog,
+        safety_controls::{GuardedPresenter, TaskControls},
+    };
     use howlpc::planner::notes::Notes;
     use howlpc::{
         actions::{
@@ -3816,6 +4049,18 @@ mod tests {
         handle: Option<u64>,
         /// Its own pixels, captured instead of the desk's canvas.
         pixels: Option<Frame>,
+        /// A change to one control, by identity, applied at the next read: the button
+        /// renamed or gone while Howl waits.
+        live: Option<(i32, Rc<RefCell<Option<Live>>>)>,
+        /// Called just before an action runs, to watch what the dispatch window covers.
+        at_action: Option<Rc<dyn Fn()>>,
+    }
+
+    /// What happens to a control while Howl waits, applied once at the next read.
+    #[derive(Clone)]
+    enum Live {
+        Renamed(String),
+        Gone,
     }
 
     impl Window {
@@ -3846,6 +4091,8 @@ mod tests {
                 routes: Vec::new(),
                 handle: None,
                 pixels: None,
+                live: None,
+                at_action: None,
             }
         }
 
@@ -3860,6 +4107,19 @@ mod tests {
     impl UiReader for Window {
         fn snapshot(&mut self) -> Snapshot {
             self.version += 1;
+            if let Some((at, live)) = &self.live
+                && let Some(change) = live.borrow_mut().take()
+            {
+                match change {
+                    Live::Renamed(name) => {
+                        if let Some(control) = self.controls.iter_mut().find(|(id, ..)| *id == *at)
+                        {
+                            control.2 = name;
+                        }
+                    }
+                    Live::Gone => self.controls.retain(|(id, ..)| *id != *at),
+                }
+            }
             if self.version > 1
                 && let Some(title) = self.title_after_first_read.take()
             {
@@ -3913,6 +4173,10 @@ mod tests {
             )
         }
 
+        fn identity(&mut self, element: ElementRef) -> Option<Vec<i32>> {
+            self.at(element).map(|(id, ..)| vec![*id])
+        }
+
         fn focus_is_password(&mut self) -> Option<bool> {
             self.focus.as_ref().map(|focus| focus.get())
         }
@@ -3935,6 +4199,9 @@ mod tests {
 
         fn execute(&mut self, action: &UiAction, route: Route) -> Result<Receipt, ActionError> {
             self.routes.push(route);
+            if let Some(at_action) = &self.at_action {
+                at_action();
+            }
             let (_, _, name) = self
                 .at(action.target)
                 .ok_or(ActionError::StaleTarget)?
@@ -3995,6 +4262,14 @@ mod tests {
     /// A drag moves its source out of the window, unless the window is silent: then
     /// nothing moves. Other gestures are not used here.
     impl GestureExecutor for Window {
+        fn identity(&mut self, element: ElementRef) -> Option<Vec<i32>> {
+            self.at(element).map(|(id, ..)| vec![*id])
+        }
+
+        fn screen(&mut self) -> Option<Snapshot> {
+            Some(self.snapshot())
+        }
+
         fn click(
             &mut self,
             _: ElementRef,
@@ -4609,6 +4884,9 @@ mod tests {
     }
 
     impl Presenter for Recorder<'_> {
+        fn waits(&self) -> u64 {
+            0
+        }
         fn stopped(&self) -> bool {
             false
         }
@@ -9855,6 +10133,734 @@ mod tests {
         );
     }
 
+    /// The control at `index` of the first window, by identity, changed while Howl
+    /// waits as the shared cell says.
+    fn changes_while_waiting(rig: &mut Rig, index: usize) -> Rc<RefCell<Option<Live>>> {
+        let cell = Rc::new(RefCell::new(None));
+        let at = rig.desk.windows[0].controls[index].0;
+        rig.desk.windows[0].live = Some((at, cell.clone()));
+        cell
+    }
+
+    /// Runs `task` through the tray's real preview presenter, which waits for Go on
+    /// `controls` before every action. `during` is called at each preview shown
+    /// (1-based), where a test renames a control, presses Go or pauses. Every question
+    /// is answered `answer`; stopping there stops the task, as in the app. Returns the
+    /// end, the questions and the activity-log lines.
+    fn preview_run(
+        rig: &mut Rig,
+        task: &mut PlanTask,
+        model: &mut dyn Model,
+        answer: Answer,
+        controls: &std::sync::Arc<TaskControls>,
+        during: impl Fn(&TaskControls, usize),
+    ) -> (Ended, Vec<Question>, Vec<String>) {
+        preview_run_asking(rig, task, model, controls, during, |_| Some(answer))
+    }
+
+    /// [`preview_run`] with the answer to each question decided by `answer`, which can
+    /// take its time as the user can.
+    fn preview_run_asking(
+        rig: &mut Rig,
+        task: &mut PlanTask,
+        model: &mut dyn Model,
+        controls: &std::sync::Arc<TaskControls>,
+        during: impl Fn(&TaskControls, usize),
+        mut answer: impl FnMut(&Question) -> Option<Answer>,
+    ) -> (Ended, Vec<Question>, Vec<String>) {
+        let shows = Cell::new(0);
+        let show = |_: Preview| {
+            shows.set(shows.get() + 1);
+            during(controls, shows.get());
+        };
+        let stopped = Cell::new(false);
+        let mut presenter = GuardedPresenter {
+            show: &show,
+            stopped: &|| stopped.get(),
+            controls: controls.as_ref(),
+            dwell: Duration::from_millis(5),
+            poll: Duration::from_millis(2),
+            preview: Some(Duration::from_secs(5)),
+        };
+        let questions = RefCell::new(Vec::new());
+        let mut ask = |question: &Question| {
+            questions.borrow_mut().push(question.clone());
+            let answer = answer(question);
+            if answer == Some(Answer::Stopped) {
+                stopped.set(true);
+            }
+            answer
+        };
+        let logged = RefCell::new(Vec::new());
+        let ended = run(
+            task,
+            model,
+            &mut rig.desk,
+            People {
+                presenter: &mut presenter,
+                ask: &mut ask,
+                log: &|entry| logged.borrow_mut().push(entry),
+                stopped: &|| stopped.get(),
+                model_on: &|| true,
+            },
+            &mut (),
+            &CorrectionLine::default(),
+            &SystemClock::default(),
+            Duration::from_millis(50),
+        );
+        (
+            ended,
+            questions.into_inner(),
+            logged.into_inner().iter().map(Entry::line).collect(),
+        )
+    }
+
+    /// The user presses Go on each preview that waits, after `change` at the `at`th.
+    fn go_on_every(at: usize, change: impl FnOnce()) -> impl Fn(&TaskControls, usize) {
+        let change = Cell::new(Some(change));
+        let gos = Cell::new(0);
+        move |controls, _shown| {
+            if controls.step.is_waiting() {
+                gos.set(gos.get() + 1);
+                if gos.get() == at
+                    && let Some(change) = change.take()
+                {
+                    change();
+                }
+                assert!(controls.step.answer(true), "a step was waiting for Go");
+            }
+        }
+    }
+
+    /// The user presses Go on each preview that waits, after `change` at the first.
+    fn go_after(change: impl FnOnce()) -> impl Fn(&TaskControls, usize) {
+        let change = Cell::new(Some(change));
+        move |controls, shown| {
+            if !controls.step.is_waiting() {
+                return;
+            }
+            if shown == 1
+                && let Some(change) = change.take()
+            {
+                change();
+            }
+            assert!(controls.step.answer(true), "a step was waiting for Go");
+        }
+    }
+
+    /// The replies for a task that clicks the "Clear" button once.
+    fn clearing_model() -> ScriptedModel {
+        model(&[
+            &[
+                r#"{"step":1,"goal":"The form is cleared"}"#,
+                r#"{"act":1,"step":1,"do":"click","control":4}"#,
+            ],
+            &[r#"{"done":"Cleared the form."}"#],
+        ])
+    }
+
+    #[test]
+    fn a_button_renamed_to_delete_during_preview_asks_before_go() {
+        let mut rig = Rig::new();
+        let live = changes_while_waiting(&mut rig, 3);
+        let controls = std::sync::Arc::new(TaskControls::new(ActivityLog::new(None)));
+        let (ended, questions, _) = preview_run(
+            &mut rig,
+            &mut task("clear the form"),
+            &mut clearing_model(),
+            Answer::Approved,
+            &controls,
+            go_after(|| *live.borrow_mut() = Some(Live::Renamed("Delete".into()))),
+        );
+        assert_eq!(questions.len(), 1, "one question, for the renamed button");
+        assert!(
+            questions[0].description.contains("\"Delete\""),
+            "the question shows the current name: {}",
+            questions[0].description
+        );
+        assert_eq!(questions[0].reason, Impact::Delete.reason());
+        assert_eq!(rig.actions(), ["click Delete"]);
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+    }
+
+    #[test]
+    fn a_button_renamed_to_delete_during_pause_asks_before_resume() {
+        let mut rig = Rig::new();
+        let live = changes_while_waiting(&mut rig, 3);
+        let controls = std::sync::Arc::new(TaskControls::new(ActivityLog::new(None)));
+        controls.pause.arm();
+        let resumer = {
+            let controls = controls.clone();
+            std::thread::spawn(move || {
+                while !controls.pause.is_paused() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                controls.pause.resume();
+            })
+        };
+        let (ended, questions, _) = preview_run(
+            &mut rig,
+            &mut task("clear the form"),
+            &mut clearing_model(),
+            Answer::Approved,
+            &controls,
+            |controls, shown| match shown {
+                1 => assert!(controls.step.answer(true), "a step was waiting for Go"),
+                // The user touches the mouse while the action is outlined, and the
+                // button is renamed while the task waits for Continue.
+                2 => {
+                    *live.borrow_mut() = Some(Live::Renamed("Delete".into()));
+                    assert!(controls.pause.touched());
+                }
+                // The approved action is outlined again and waits for Go again.
+                _ if controls.step.is_waiting() => {
+                    assert!(controls.step.answer(true), "a step was waiting for Go");
+                }
+                _ => {}
+            },
+        );
+        resumer.join().unwrap();
+        assert_eq!(questions.len(), 1, "one question, after the pause");
+        assert!(
+            questions[0].description.contains("\"Delete\""),
+            "{}",
+            questions[0].description
+        );
+        assert_eq!(rig.actions(), ["click Delete"]);
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+    }
+
+    #[test]
+    fn a_target_that_disappeared_while_waiting_is_not_run() {
+        let mut rig = Rig::new();
+        let live = changes_while_waiting(&mut rig, 3);
+        let controls = std::sync::Arc::new(TaskControls::new(ActivityLog::new(None)));
+        let (ended, questions, _) = preview_run(
+            &mut rig,
+            &mut task("clear the form"),
+            &mut clearing_model(),
+            Answer::Approved,
+            &controls,
+            go_after(|| *live.borrow_mut() = Some(Live::Gone)),
+        );
+        assert!(
+            questions.is_empty(),
+            "nothing to ask about a control that is gone"
+        );
+        assert!(rig.actions().is_empty(), "{:?}", rig.actions());
+        assert_eq!(
+            ended.result.message,
+            "The screen changed while Howl was waiting. Nothing was run for this step."
+        );
+    }
+
+    #[test]
+    fn a_button_renamed_to_a_routine_name_while_waiting_is_not_run() {
+        let mut rig = Rig::new();
+        let live = changes_while_waiting(&mut rig, 3);
+        let controls = std::sync::Arc::new(TaskControls::new(ActivityLog::new(None)));
+        let (ended, questions, _) = preview_run(
+            &mut rig,
+            &mut task("clear the form"),
+            &mut clearing_model(),
+            Answer::Approved,
+            &controls,
+            go_after(|| *live.borrow_mut() = Some(Live::Renamed("Save".into()))),
+        );
+        assert!(questions.is_empty(), "a routine rename asks nothing");
+        assert!(rig.actions().is_empty(), "{:?}", rig.actions());
+        assert_eq!(
+            ended.result.message,
+            "The screen changed while Howl was waiting. Nothing was run for this step."
+        );
+    }
+
+    /// The button's label changes while it is outlined, with no preview and no pause:
+    /// nothing waited for the user, so a routine task runs on.
+    #[test]
+    fn a_routine_label_change_without_preview_or_pause_still_runs() {
+        struct Renaming(Option<Rc<RefCell<Option<Live>>>>);
+        impl Presenter for Renaming {
+            fn waits(&self) -> u64 {
+                0
+            }
+            fn stopped(&self) -> bool {
+                false
+            }
+            fn paused(&self) -> bool {
+                false
+            }
+            fn about_to_act(&mut self, _: &Preview) -> Proceed {
+                if let Some(live) = self.0.take() {
+                    *live.borrow_mut() = Some(Live::Renamed("Save".into()));
+                }
+                Proceed::Act
+            }
+        }
+        let mut rig = Rig::new();
+        let live = changes_while_waiting(&mut rig, 3);
+        let mut questions = Vec::new();
+        let ended = run(
+            &mut task("clear the form"),
+            &mut clearing_model(),
+            &mut rig.desk,
+            People {
+                presenter: &mut Renaming(Some(live.clone())),
+                ask: &mut |question: &Question| {
+                    questions.push(question.reason);
+                    Some(Answer::Approved)
+                },
+                log: &|_| {},
+                stopped: &|| false,
+                model_on: &|| true,
+            },
+            &mut (),
+            &CorrectionLine::default(),
+            &SystemClock::default(),
+            Duration::from_millis(50),
+        );
+        assert!(questions.is_empty(), "{questions:?}");
+        assert_eq!(rig.actions(), ["click Clear"]);
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified),
+            "{}",
+            ended.result.message
+        );
+    }
+
+    #[test]
+    fn an_unchanged_button_runs_on_go_with_no_new_question() {
+        let mut rig = Rig::new();
+        changes_while_waiting(&mut rig, 3);
+        let controls = std::sync::Arc::new(TaskControls::new(ActivityLog::new(None)));
+        let (ended, questions, _) = preview_run(
+            &mut rig,
+            &mut task("clear the form"),
+            &mut clearing_model(),
+            Answer::Approved,
+            &controls,
+            go_after(|| {}),
+        );
+        assert!(questions.is_empty(), "no new question: {questions:?}");
+        assert_eq!(rig.actions(), ["click Clear"]);
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified),
+            "{}",
+            ended.result.message
+        );
+    }
+
+    #[test]
+    fn a_no_at_the_new_question_does_not_run_it() {
+        let mut rig = Rig::new();
+        let live = changes_while_waiting(&mut rig, 3);
+        let controls = std::sync::Arc::new(TaskControls::new(ActivityLog::new(None)));
+        let mut model = clearing_model().lines(&[r#"{"done":"Stopped."}"#]);
+        let (_, questions, _) = preview_run(
+            &mut rig,
+            &mut task("clear the form"),
+            &mut model,
+            Answer::Declined,
+            &controls,
+            go_after(|| *live.borrow_mut() = Some(Live::Renamed("Delete".into()))),
+        );
+        assert_eq!(questions.len(), 1);
+        assert!(rig.actions().is_empty(), "{:?}", rig.actions());
+    }
+
+    /// The user pauses while the new question is open and answers yes: the action
+    /// still waits for Continue before it runs.
+    #[test]
+    fn a_pause_at_the_new_question_holds_the_step_until_continue() {
+        let mut rig = Rig::new();
+        let live = changes_while_waiting(&mut rig, 3);
+        let controls = std::sync::Arc::new(TaskControls::new(ActivityLog::new(None)));
+        controls.pause.arm();
+        let resumer = {
+            let controls = controls.clone();
+            std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while !controls.pause.is_paused() {
+                    if std::time::Instant::now() > deadline {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                controls.pause.resume();
+            })
+        };
+        let waits = Cell::new(0);
+        let (ended, questions, _) = preview_run(
+            &mut rig,
+            &mut task("clear the form"),
+            &mut clearing_model(),
+            Answer::Approved,
+            &controls,
+            |controls, _| {
+                if !controls.step.is_waiting() {
+                    return;
+                }
+                waits.set(waits.get() + 1);
+                if waits.get() == 1 {
+                    *live.borrow_mut() = Some(Live::Renamed("Delete".into()));
+                } else {
+                    // The approved action is outlined again: a touch here pauses it.
+                    assert!(controls.pause.touched());
+                }
+                assert!(controls.step.answer(true), "a step was waiting for Go");
+            },
+        );
+        resumer.join().unwrap();
+        assert_eq!(questions.len(), 1);
+        assert_eq!(waits.get(), 2, "the approved action waits again");
+        assert_eq!(controls.pause.holds(), 1, "the pause was waited out");
+        assert_eq!(controls.pause.holds(), 1, "the pause was waited out");
+        assert_eq!(rig.actions(), ["click Delete"]);
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+    }
+
+    /// The click approved at the new question is sent inside a dispatch window opened
+    /// for it, not the one that ran out while the question was open.
+    #[test]
+    fn an_approved_recheck_is_sent_inside_a_fresh_dispatch_window() {
+        let mut rig = Rig::new();
+        let live = changes_while_waiting(&mut rig, 3);
+        let controls = std::sync::Arc::new(TaskControls::new(ActivityLog::new(None)));
+        let covered = Rc::new(RefCell::new(Vec::new()));
+        rig.desk.windows[0].at_action = Some({
+            let controls = controls.clone();
+            let covered = covered.clone();
+            Rc::new(move || {
+                covered
+                    .borrow_mut()
+                    .push(controls.dispatch.covers(std::time::Instant::now()))
+            })
+        });
+        let gos = Cell::new(0);
+        let (_, _, _) = preview_run_asking(
+            &mut rig,
+            &mut task("clear the form"),
+            &mut clearing_model(),
+            &controls,
+            |controls, _| {
+                if controls.step.is_waiting() {
+                    gos.set(gos.get() + 1);
+                    if gos.get() == 1 {
+                        *live.borrow_mut() = Some(Live::Renamed("Delete".into()));
+                    }
+                    assert!(controls.step.answer(true), "a step was waiting for Go");
+                }
+            },
+            |_| {
+                // A slow answer: the window opened at the Go has run out by now.
+                std::thread::sleep(Duration::from_millis(2_100));
+                Some(Answer::Approved)
+            },
+        );
+        assert_eq!(rig.actions(), ["click Delete"]);
+        assert_eq!(
+            covered.borrow().as_slice(),
+            [true],
+            "the approved click is sent inside a fresh dispatch window"
+        );
+    }
+
+    /// Runs one single command through the tray's grammar path, with the real preview
+    /// presenter: `during` is called at each preview shown (1-based).
+    fn grammar_preview_run(
+        rig: &mut Rig,
+        text: &str,
+        controls: &std::sync::Arc<TaskControls>,
+        during: impl Fn(&TaskControls, usize),
+    ) -> StepResult {
+        let shows = Cell::new(0);
+        let show = |_: Preview| {
+            shows.set(shows.get() + 1);
+            during(controls, shows.get());
+        };
+        let stopped = Cell::new(false);
+        let mut presenter = GuardedPresenter {
+            show: &show,
+            stopped: &|| stopped.get(),
+            controls: controls.as_ref(),
+            dwell: Duration::from_millis(5),
+            poll: Duration::from_millis(2),
+            preview: Some(Duration::from_secs(5)),
+        };
+        run_in_grammar(
+            rig.desk.scope(),
+            &mut presenter,
+            text,
+            false,
+            None,
+            Duration::from_millis(50),
+            &mut || {},
+        )
+    }
+
+    #[test]
+    fn a_single_command_renamed_to_delete_during_preview_asks_before_go() {
+        let mut rig = Rig::new();
+        let live = changes_while_waiting(&mut rig, 3);
+        let controls = std::sync::Arc::new(TaskControls::new(ActivityLog::new(None)));
+        let result = grammar_preview_run(
+            &mut rig,
+            "click Clear",
+            &controls,
+            go_after(|| *live.borrow_mut() = Some(Live::Renamed("Delete".into()))),
+        );
+        assert!(rig.actions().is_empty(), "{:?}", rig.actions());
+        assert_eq!(
+            result.outcome,
+            StepOutcome::NeedsConfirmation(ProductImpact::Delete)
+        );
+        let confirmation = result.confirmation.expect("the tray asks about it");
+        assert_eq!(confirmation.target, "Delete");
+        assert_eq!(confirmation.impact, ProductImpact::Delete);
+    }
+
+    #[test]
+    fn a_single_command_renamed_to_delete_during_pause_asks_before_resume() {
+        let mut rig = Rig::new();
+        let live = changes_while_waiting(&mut rig, 3);
+        let controls = std::sync::Arc::new(TaskControls::new(ActivityLog::new(None)));
+        controls.pause.arm();
+        let resumer = {
+            let controls = controls.clone();
+            std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while !controls.pause.is_paused() {
+                    if std::time::Instant::now() > deadline {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                controls.pause.resume();
+            })
+        };
+        let result = grammar_preview_run(&mut rig, "click Clear", &controls, |controls, shown| {
+            match shown {
+                1 => assert!(controls.step.answer(true), "a step was waiting for Go"),
+                // The user touches the mouse while the action is outlined, and the
+                // button is renamed while the task waits for Continue.
+                2 => {
+                    *live.borrow_mut() = Some(Live::Renamed("Delete".into()));
+                    assert!(controls.pause.touched());
+                }
+                _ => {}
+            }
+        });
+        resumer.join().unwrap();
+        assert!(rig.actions().is_empty(), "{:?}", rig.actions());
+        assert_eq!(
+            result.outcome,
+            StepOutcome::NeedsConfirmation(ProductImpact::Delete)
+        );
+        let confirmation = result.confirmation.expect("the tray asks about it");
+        assert_eq!(confirmation.target, "Delete");
+    }
+
+    #[test]
+    fn a_single_command_whose_target_disappeared_while_waiting_is_not_run() {
+        let mut rig = Rig::new();
+        let live = changes_while_waiting(&mut rig, 3);
+        let controls = std::sync::Arc::new(TaskControls::new(ActivityLog::new(None)));
+        let result = grammar_preview_run(
+            &mut rig,
+            "click Clear",
+            &controls,
+            go_after(|| *live.borrow_mut() = Some(Live::Gone)),
+        );
+        assert!(rig.actions().is_empty(), "{:?}", rig.actions());
+        assert_eq!(result.outcome, StepOutcome::Stopped);
+        assert_eq!(
+            result.message,
+            "The screen changed while Howl was waiting. Nothing was run for this step."
+        );
+    }
+
+    #[test]
+    fn stop_at_the_new_question_stops_the_task() {
+        let mut rig = Rig::new();
+        let live = changes_while_waiting(&mut rig, 3);
+        let controls = std::sync::Arc::new(TaskControls::new(ActivityLog::new(None)));
+        let (ended, questions, _) = preview_run(
+            &mut rig,
+            &mut task("clear the form"),
+            &mut clearing_model(),
+            Answer::Stopped,
+            &controls,
+            go_after(|| *live.borrow_mut() = Some(Live::Renamed("Delete".into()))),
+        );
+        assert_eq!(questions.len(), 1);
+        assert!(rig.actions().is_empty(), "{:?}", rig.actions());
+        assert_eq!(ended.result.outcome, StepOutcome::Stopped);
+    }
+
+    /// A step with two acts, the first of which ran: the message must not claim that
+    /// nothing ran or that an earlier step did.
+    #[test]
+    fn the_screen_changed_message_is_true_when_an_earlier_act_of_this_step_ran() {
+        let mut rig = Rig::new();
+        let live = changes_while_waiting(&mut rig, 3);
+        let controls = std::sync::Arc::new(TaskControls::new(ActivityLog::new(None)));
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"The form is filled and cleared"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":1,"text":"Ada"}"#,
+                r#"{"act":2,"step":1,"do":"click","control":4}"#,
+            ],
+            &[r#"{"done":"Done."}"#],
+        ]);
+        let gos = Cell::new(0);
+        let (ended, _, _) = preview_run(
+            &mut rig,
+            &mut task("fill and clear the form"),
+            &mut model,
+            Answer::Approved,
+            &controls,
+            |controls, _| {
+                if controls.step.is_waiting() {
+                    gos.set(gos.get() + 1);
+                    if gos.get() == 2 {
+                        *live.borrow_mut() = Some(Live::Renamed("Save".into()));
+                    }
+                    assert!(controls.step.answer(true), "a step was waiting for Go");
+                }
+            },
+        );
+        assert_eq!(rig.actions(), ["type \"Ada\" into Name"]);
+        assert_eq!(
+            ended.result.message,
+            "The screen changed while Howl was waiting. Nothing more was run for this step."
+        );
+    }
+
+    /// A whole step ran before the one that stopped: the message counts it.
+    #[test]
+    fn the_screen_changed_message_counts_an_earlier_step_that_ran() {
+        let mut rig = Rig::new();
+        let live = changes_while_waiting(&mut rig, 3);
+        let controls = std::sync::Arc::new(TaskControls::new(ActivityLog::new(None)));
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"The name is filled"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":1,"text":"Ada"}"#,
+            ],
+            &[
+                r#"{"step":2,"goal":"The form is cleared"}"#,
+                r#"{"act":2,"step":2,"do":"click","control":4}"#,
+            ],
+            &[r#"{"done":"Done."}"#],
+        ]);
+        let gos = Cell::new(0);
+        let (ended, _, _) = preview_run(
+            &mut rig,
+            &mut task("fill and clear the form"),
+            &mut model,
+            Answer::Approved,
+            &controls,
+            |controls, _| {
+                if controls.step.is_waiting() {
+                    gos.set(gos.get() + 1);
+                    if gos.get() == 2 {
+                        *live.borrow_mut() = Some(Live::Renamed("Save".into()));
+                    }
+                    assert!(controls.step.answer(true), "a step was waiting for Go");
+                }
+            },
+        );
+        assert_eq!(rig.actions(), ["type \"Ada\" into Name"]);
+        assert_eq!(
+            ended.result.message,
+            "The screen changed while Howl was waiting. Nothing was run for this step; 1 earlier step ran."
+        );
+    }
+
+    /// The question was about "Delete": the log's answer names "Delete", not the
+    /// button's first name.
+    #[test]
+    fn the_log_names_the_renamed_control_the_user_approved() {
+        let mut rig = Rig::new();
+        let live = changes_while_waiting(&mut rig, 3);
+        let controls = std::sync::Arc::new(TaskControls::new(ActivityLog::new(None)));
+        let (_, questions, lines) = preview_run(
+            &mut rig,
+            &mut task("clear the form"),
+            &mut clearing_model(),
+            Answer::Approved,
+            &controls,
+            go_after(|| *live.borrow_mut() = Some(Live::Renamed("Delete".into()))),
+        );
+        assert!(
+            questions[0].description.contains("\"Delete\""),
+            "{}",
+            questions[0].description
+        );
+        let answer = lines
+            .iter()
+            .find(|line| line.contains("result: will run"))
+            .expect("the answer is logged");
+        assert!(answer.contains("Delete"), "{answer}");
+        assert!(!answer.contains("Clear"), "{answer}");
+    }
+
+    #[test]
+    fn the_renamed_control_is_masked_in_the_activity_log() {
+        let mut rig = Rig::new();
+        let live = changes_while_waiting(&mut rig, 3);
+        let controls = std::sync::Arc::new(TaskControls::new(ActivityLog::new(None)));
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"The name is filled"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":1,"text":"SECRET-7731"}"#,
+            ],
+            &[
+                r#"{"step":2,"goal":"The form is cleared"}"#,
+                r#"{"act":2,"step":2,"do":"click","control":4}"#,
+            ],
+            &[r#"{"done":"Cleared the form."}"#],
+        ]);
+        let gos = Cell::new(0);
+        let (_, questions, lines) = preview_run(
+            &mut rig,
+            &mut task("fill and clear the form"),
+            &mut model,
+            Answer::Approved,
+            &controls,
+            |controls, _| {
+                if controls.step.is_waiting() {
+                    gos.set(gos.get() + 1);
+                    // The button is renamed while the click waits, after the write.
+                    if gos.get() == 2 {
+                        *live.borrow_mut() = Some(Live::Renamed("Delete SECRET-7731".into()));
+                    }
+                    assert!(controls.step.answer(true), "a step was waiting for Go");
+                }
+            },
+        );
+        assert_eq!(questions.len(), 2, "the write and the rename each ask");
+        assert!(
+            lines.iter().any(|line| line.contains("Delete")),
+            "the renamed control is named in the log: {lines:#?}"
+        );
+        assert!(
+            lines.iter().all(|line| !line.contains("SECRET-7731")),
+            "{lines:#?}"
+        );
+    }
+
     /// Picks Skip for the `n`th step shown in preview and Go for every other.
     struct SkipNth<'a> {
         logged: &'a RefCell<Vec<Entry>>,
@@ -9863,6 +10869,9 @@ mod tests {
     }
 
     impl Presenter for SkipNth<'_> {
+        fn waits(&self) -> u64 {
+            0
+        }
         fn stopped(&self) -> bool {
             false
         }
@@ -11238,6 +12247,9 @@ mod tests {
     }
 
     impl Presenter for Journaling {
+        fn waits(&self) -> u64 {
+            0
+        }
         fn stopped(&self) -> bool {
             false
         }
@@ -11408,6 +12420,9 @@ mod tests {
     ) -> (Rig, Vec<&'static str>) {
         struct ChangingInPreview(Rc<RefCell<Option<String>>>, bool);
         impl Presenter for ChangingInPreview {
+            fn waits(&self) -> u64 {
+                0
+            }
             fn stopped(&self) -> bool {
                 false
             }
@@ -14767,6 +15782,130 @@ mod tests {
         }
     }
 
+    /// The drop target was renamed to a bin while the preview waited: Howl asks as a
+    /// delete, with the current name, before Go runs the drag.
+    #[test]
+    fn a_drop_target_renamed_to_a_bin_during_preview_asks_as_a_delete_before_go() {
+        let mut rig = explorer_rig();
+        let live = changes_while_waiting(&mut rig, 1);
+        let controls = std::sync::Arc::new(TaskControls::new(ActivityLog::new(None)));
+        let (ended, questions, _) = preview_run(
+            &mut rig,
+            &mut task("move Report.txt into Archive"),
+            &mut drag_onto(2),
+            Answer::Approved,
+            &controls,
+            go_on_every(1, || {
+                *live.borrow_mut() = Some(Live::Renamed("Recycle Bin".into()))
+            }),
+        );
+        let asked = questions
+            .iter()
+            .find(|question| question.reason == Impact::Delete.reason())
+            .unwrap_or_else(|| panic!("no delete question: {questions:?}"));
+        assert!(
+            asked.description.contains("\"Recycle Bin\""),
+            "the question shows the current name: {}",
+            asked.description
+        );
+        assert_eq!(rig.actions(), ["drag Report.txt onto Recycle Bin"]);
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified),
+            "{}",
+            ended.result.message
+        );
+    }
+
+    /// The drop target disappeared while the preview waited: nothing is dragged.
+    /// The drop target was renamed to a bin while the task was paused at the drag's
+    /// first outline: the recheck still runs when it continues, so it asks as a delete.
+    #[test]
+    fn a_drop_target_renamed_to_a_bin_during_a_pause_asks_as_a_delete_before_continue() {
+        let mut rig = explorer_rig();
+        let live = changes_while_waiting(&mut rig, 1);
+        let controls = std::sync::Arc::new(TaskControls::new(ActivityLog::new(None)));
+        controls.pause.arm();
+        let resumer = {
+            let controls = controls.clone();
+            std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while !controls.pause.is_paused() {
+                    if std::time::Instant::now() > deadline {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                controls.pause.resume();
+            })
+        };
+        let shows = Cell::new(0);
+        let show = |_: Preview| {
+            shows.set(shows.get() + 1);
+            if shows.get() == 1 {
+                *live.borrow_mut() = Some(Live::Renamed("Recycle Bin".into()));
+                assert!(controls.pause.touched(), "the user touched the mouse");
+            }
+        };
+        let mut presenter = GuardedPresenter {
+            show: &show,
+            stopped: &|| false,
+            controls: controls.as_ref(),
+            dwell: Duration::from_millis(5),
+            poll: Duration::from_millis(2),
+            preview: None,
+        };
+        let questions = RefCell::new(Vec::new());
+        let mut ask = |question: &Question| {
+            questions.borrow_mut().push(question.reason);
+            Some(Answer::Approved)
+        };
+        let ended = run(
+            &mut task("move Report.txt into Archive"),
+            &mut drag_onto(2),
+            &mut rig.desk,
+            People {
+                presenter: &mut presenter,
+                ask: &mut ask,
+                log: &|_| {},
+                stopped: &|| false,
+                model_on: &|| true,
+            },
+            &mut (),
+            &CorrectionLine::default(),
+            &SystemClock::default(),
+            Duration::from_millis(50),
+        );
+        resumer.join().unwrap();
+        assert!(
+            questions.borrow().contains(&Impact::Delete.reason()),
+            "{:?} {}",
+            questions.borrow(),
+            ended.result.message
+        );
+    }
+
+    #[test]
+    fn a_drag_whose_target_disappeared_while_waiting_is_not_run() {
+        let mut rig = explorer_rig();
+        let live = changes_while_waiting(&mut rig, 1);
+        let controls = std::sync::Arc::new(TaskControls::new(ActivityLog::new(None)));
+        let (ended, _, _) = preview_run(
+            &mut rig,
+            &mut task("move Report.txt into Archive"),
+            &mut drag_onto(2),
+            Answer::Approved,
+            &controls,
+            go_on_every(1, || *live.borrow_mut() = Some(Live::Gone)),
+        );
+        assert!(rig.actions().is_empty(), "{:?}", rig.actions());
+        assert_eq!(
+            ended.result.message,
+            "The screen changed while Howl was waiting. Nothing was run for this step."
+        );
+    }
+
     #[test]
     fn a_planner_drag_that_moved_nothing_fails_and_is_never_done() {
         let mut rig = explorer_rig();
@@ -15223,6 +16362,9 @@ mod tests {
     }
 
     impl Presenter for ShownPress {
+        fn waits(&self) -> u64 {
+            0
+        }
         fn about_to_act(&mut self, preview: &Preview) -> Proceed {
             self.previews.push(preview.text.clone());
             self.proceed

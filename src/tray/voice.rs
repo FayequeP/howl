@@ -345,6 +345,10 @@ impl Presenter for LivePresenter<'_> {
         self.guarded().paused()
     }
 
+    fn waits(&self) -> u64 {
+        self.guarded().waits()
+    }
+
     fn drive(&self) -> bool {
         self.drive
     }

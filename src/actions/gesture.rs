@@ -403,6 +403,18 @@ pub trait GestureExecutor {
         None
     }
 
+    /// The identity of a control of the latest snapshot, as UI Automation gives it,
+    /// when the executor can read it.
+    fn identity(&mut self, _element: ElementRef) -> Option<Vec<i32>> {
+        None
+    }
+
+    /// This window's controls, read again now, when the executor can read them: a
+    /// gesture that waited for the user can then judge its controls as they are.
+    fn screen(&mut self) -> Option<Snapshot> {
+        None
+    }
+
     /// Play pointer `steps` at screen points (physical pixels) under a foreground
     /// lease, with `cancel` sent if they end early while a button is down. Refused with
     /// nothing sent unless every one of `points` lies in this window and nothing
@@ -499,6 +511,18 @@ pub trait GestureOperator {
     fn paused(&self) -> bool {
         false
     }
+
+    /// The ends of a drag were outlined and the user may have waited there: judge them
+    /// again on the screen as it is now, read through `executor`. `Ok(None)` keeps the
+    /// planned controls, `Ok(Some(ends))` runs the drag on the current ones, and `Err`
+    /// stops it.
+    fn recheck_ends(
+        &mut self,
+        _executor: &mut dyn GestureExecutor,
+        _ends: &[ElementRef],
+    ) -> Result<Option<Vec<ElementRef>>, GestureStop> {
+        Ok(None)
+    }
 }
 
 /// What trusted code supplies to run a gesture.
@@ -573,9 +597,15 @@ pub fn run(
             refuse_password(executor.is_password(Field::Control(*to)))?;
             outline(executor, source, "drag", &mut guard)?;
             outline(executor, destination, "drop onto", &mut guard)?;
-            refuse_password(executor.is_password(Field::Control(*to)))?;
+            // The outlines may have waited for the user, in a preview or a pause,
+            // while the screen changed: judge the ends as they are now.
+            let (from, to) = match guard.operator.recheck_ends(executor, &[*from, *to])? {
+                Some(ends) => (ends[0], ends[1]),
+                None => (*from, *to),
+            };
+            refuse_password(executor.is_password(Field::Control(to)))?;
             let stop = || guard.operator.stopped() || guard.operator.paused();
-            let report = executor.drag(*from, *to, &stop)?;
+            let report = executor.drag(from, to, &stop)?;
             if !report.observed {
                 return Err(GestureStop::Failed(GestureError::NothingMoved));
             }

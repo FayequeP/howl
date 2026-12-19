@@ -171,6 +171,10 @@ impl Presenter for Speaking<'_> {
         self.inner.paused()
     }
 
+    fn waits(&self) -> u64 {
+        self.inner.waits()
+    }
+
     fn drive(&self) -> bool {
         self.inner.drive()
     }
@@ -562,6 +566,9 @@ mod tests {
     }
 
     impl Presenter for Inner {
+        fn waits(&self) -> u64 {
+            0
+        }
         fn about_to_act(&mut self, preview: &Preview) -> Proceed {
             self.calls.note(&format!("act {}", preview.text));
             Proceed::Act
@@ -620,6 +627,7 @@ mod tests {
             suggested: false,
             dialog: None,
             menu_opened: false,
+            changed_while_waiting: false,
         }
     }
 

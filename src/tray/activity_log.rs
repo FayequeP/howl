@@ -1543,6 +1543,7 @@ mod tests {
             suggested: false,
             dialog: None,
             menu_opened: false,
+            changed_while_waiting: false,
         }
     }
 

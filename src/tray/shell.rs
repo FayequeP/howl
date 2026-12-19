@@ -4,7 +4,7 @@ use crate::{
 };
 use howlpc::{
     actions::{
-        contract::{ActionError, Operation, Route},
+        contract::{Action, ActionError, Operation, Route},
         gesture::{Gesture, GestureWords, MenuSource},
     },
     commands::{
@@ -14,12 +14,12 @@ use howlpc::{
         speech::{SpeechResolver, next_clause},
     },
     core::contract::{
-        InstructionLoop, Operator, Planned, Proceed, Report, Resolved, Scope, Settings, Step,
-        StepOutcome,
+        AfterWait, InstructionLoop, Operator, Planned, Proceed, Report, Resolved, Scope, Settings,
+        Step, StepOutcome,
     },
     safety::{
-        FixedPolicy,
-        contract::{Impact, Proposal},
+        FixedPolicy, assess_resolved_target,
+        contract::{Decision, Impact, Proposal, SafetyGate},
         secret_field,
     },
     skills::{record::Executed, task::WindowView},
@@ -201,6 +201,11 @@ pub trait Presenter {
     /// progress cancels on it. Required for the same reason as `stopped`.
     fn paused(&self) -> bool;
 
+    /// How many times this command has waited for the user so far: a Go for a step in
+    /// preview, or a Continue after a pause. Required, so a presenter that wraps
+    /// another one cannot silently drop the count.
+    fn waits(&self) -> u64;
+
     /// The user turned on Drive mode for this command: text is typed in front, one
     /// character at a time. Off unless a presenter says otherwise; it never changes
     /// what asks first.
@@ -213,6 +218,9 @@ pub trait Presenter {
 pub struct NoPresenter;
 
 impl Presenter for NoPresenter {
+    fn waits(&self) -> u64 {
+        0
+    }
     fn stopped(&self) -> bool {
         false
     }
@@ -927,6 +935,10 @@ struct TrayOperator<'a> {
     approved: Option<&'a ConfirmationDetail>,
     /// A gesture's approvals not yet used in this run. Each covers one control once.
     unused: Vec<(String, Impact)>,
+    /// How many times the command had waited for the user when this step's first
+    /// outline started: only a wait after that means the screen may have changed under
+    /// it. Taken once, because a drag outlines twice.
+    waited_at: Option<u64>,
 }
 
 impl Operator for TrayOperator<'_> {
@@ -954,11 +966,49 @@ impl Operator for TrayOperator<'_> {
     }
 
     fn about_to_act(&mut self, planned: &Planned<'_>) -> Proceed {
+        self.waited_at.get_or_insert_with(|| self.presenter.waits());
         self.presenter.about_to_act(&Preview {
             text: planned_text(planned),
             bounds: planned.bounds,
             approved: planned.approved,
         })
+    }
+
+    /// The screen is read again only when the outline waited for the user, in a preview
+    /// or a pause: a step that ran straight through acted on the screen it was planned on.
+    fn waits_for_screen(&self) -> bool {
+        self.waited_at.is_some_and(|at| self.presenter.waits() > at)
+    }
+
+    /// The control changed while the outline waited: a risky one ends the step as
+    /// needing the user's confirmation of what it is now, which the tray asks about;
+    /// a gone or routine one runs nothing.
+    fn recheck(
+        &mut self,
+        planned: &Planned<'_>,
+        now: Option<&Element>,
+        screen: &Snapshot,
+    ) -> AfterWait {
+        let Some(now) = now else {
+            return AfterWait::Stop;
+        };
+        if now.name == planned.target.name && now.role == planned.target.role {
+            return AfterWait::Act;
+        }
+        let proposal = Proposal {
+            action: Action {
+                target: now.reference,
+                operation: planned.operation.clone(),
+            },
+            impact: Impact::Routine,
+        };
+        let Ok((proposal, _)) = assess_resolved_target(screen, proposal, false) else {
+            return AfterWait::Stop;
+        };
+        match FixedPolicy.assess(&proposal) {
+            Decision::Confirm(impact) => AfterWait::Confirm(impact),
+            _ => AfterWait::Stop,
+        }
     }
 
     fn stopped(&self) -> bool {
@@ -996,6 +1046,7 @@ fn run_step(
         operator: &mut TrayOperator {
             presenter: &mut *presenter,
             approved,
+            waited_at: None,
             unused: approved
                 .and_then(|confirmed| confirmed.gesture.as_ref())
                 .map(|approval| approval.approved.clone())
@@ -1030,6 +1081,10 @@ pub(crate) fn tray_settings(timeout: Duration, drive: bool) -> Settings {
     }
 }
 
+/// What a step that stopped says when its control changed while the user was waited for.
+const SCREEN_CHANGED: &str =
+    "The screen changed while Howl was waiting. Nothing was run for this step.";
+
 /// What the tray tells the user about a step that resolved to an action.
 fn action_result(
     report: Report,
@@ -1041,6 +1096,7 @@ fn action_result(
     let Some(target) = report.target else {
         let message = match report.outcome {
             StepOutcome::ActionFailed(_) => "The target changed before the action could run.",
+            _ if report.changed_while_waiting => SCREEN_CHANGED,
             _ => "No matching control found in the active window.",
         };
         return StepResult::simple(report.outcome, message);
@@ -1057,6 +1113,7 @@ fn action_result(
             ),
             None => format!("Confirm \"{shown_name}\" to run."),
         },
+        StepOutcome::Stopped if report.changed_while_waiting => SCREEN_CHANGED.to_string(),
         StepOutcome::Stopped => format!("Stopped before acting on \"{shown_name}\"."),
         StepOutcome::Skipped => match &report.gesture {
             Some(Gesture::Choose { menu, item }) if report.menu_opened => format!(
@@ -1133,6 +1190,7 @@ fn guide_report(result: &StepResult, pointed: Option<Element>) -> Report {
         suggested: false,
         dialog: None,
         menu_opened: false,
+        changed_while_waiting: false,
     }
 }
 
@@ -1286,6 +1344,9 @@ mod tests {
     }
 
     impl Presenter for Watcher {
+        fn waits(&self) -> u64 {
+            0
+        }
         fn stopped(&self) -> bool {
             false
         }
@@ -1436,6 +1497,9 @@ mod tests {
         }
         struct Driving(bool);
         impl Presenter for Driving {
+            fn waits(&self) -> u64 {
+                0
+            }
             fn stopped(&self) -> bool {
                 false
             }
@@ -1542,6 +1606,9 @@ mod tests {
         }
         struct LoadsDraft(Shared);
         impl Presenter for LoadsDraft {
+            fn waits(&self) -> u64 {
+                0
+            }
             fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
                 *self.0.borrow_mut() = "Draft the app restored".into();
                 Proceed::Act
@@ -1592,6 +1659,9 @@ mod tests {
             typed: Vec<Typed>,
         }
         impl Presenter for SkipsFirst {
+            fn waits(&self) -> u64 {
+                0
+            }
             fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
                 self.shown += 1;
                 if self.shown == 1 {
@@ -1728,6 +1798,9 @@ mod tests {
     struct Reports(Vec<(StepOutcome, Option<String>)>);
 
     impl Presenter for Reports {
+        fn waits(&self) -> u64 {
+            0
+        }
         fn stopped(&self) -> bool {
             false
         }

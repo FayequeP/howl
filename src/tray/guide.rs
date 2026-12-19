@@ -498,6 +498,9 @@ mod tests {
     struct Shown(Vec<Preview>, Vec<(String, Report)>);
 
     impl Presenter for Shown {
+        fn waits(&self) -> u64 {
+            0
+        }
         fn stopped(&self) -> bool {
             false
         }
@@ -1070,6 +1073,9 @@ mod tests {
         /// The user presses Esc twice once the menu has opened.
         struct StopsAfterTheMenuOpens(bool);
         impl Presenter for StopsAfterTheMenuOpens {
+            fn waits(&self) -> u64 {
+                0
+            }
             fn stopped(&self) -> bool {
                 self.0
             }

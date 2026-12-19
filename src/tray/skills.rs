@@ -466,6 +466,10 @@ impl Presenter for Recorder<'_> {
         self.inner.paused()
     }
 
+    fn waits(&self) -> u64 {
+        self.inner.waits()
+    }
+
     fn drive(&self) -> bool {
         self.inner.drive()
     }
@@ -706,6 +710,10 @@ mod tests {
     }
 
     impl Presenter for Controls {
+        fn waits(&self) -> u64 {
+            0
+        }
+
         fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
             self.outlines.set(self.outlines.get() + 1);
             Proceed::Act
@@ -737,10 +745,38 @@ mod tests {
         .outcome
     }
 
+    /// The tray wraps every command in a Recorder: the waits that reopen the recheck
+    /// must pass through it, or a renamed control runs with no question.
+    #[test]
+    fn the_recorder_passes_on_the_waits_of_the_presenter_it_wraps() {
+        struct Waited;
+        impl Presenter for Waited {
+            fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
+                Proceed::Act
+            }
+            fn stopped(&self) -> bool {
+                false
+            }
+            fn paused(&self) -> bool {
+                false
+            }
+            fn waits(&self) -> u64 {
+                3
+            }
+        }
+        let mut waited = Waited;
+        let mut journal = Journal::default();
+        assert_eq!(Recorder::new(&mut waited, &mut journal).waits(), 3);
+    }
+
     #[test]
     fn a_command_run_through_the_recorder_drives_only_when_drive_is_on() {
         struct Driving(bool);
         impl Presenter for Driving {
+            fn waits(&self) -> u64 {
+                0
+            }
+
             fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
                 Proceed::Act
             }
