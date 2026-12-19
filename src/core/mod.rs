@@ -17,8 +17,8 @@ use crate::{
     verification::contract::Verification,
 };
 use contract::{
-    Engine, InstructionLoop, NoOperator, Operator, Planned, Proceed, Report, Resolved, Scope,
-    Settings, SkillOutcome, SkillStop, SplitScope, Stage, Step, StepOutcome,
+    AfterWait, Engine, InstructionLoop, NoOperator, Operator, Planned, Proceed, Report, Resolved,
+    Scope, Settings, SkillOutcome, SkillStop, SplitScope, Stage, Step, StepOutcome,
 };
 use std::time::{Duration, Instant};
 
@@ -200,7 +200,7 @@ impl InstructionLoop<'_> {
                     return report;
                 }
             };
-        let target = proposal.action.target;
+        let mut target = proposal.action.target;
         if self.pastes_into_password(&element, &proposal.action.operation) {
             report.target = Some(element);
             report.outcome = StepOutcome::PasswordField;
@@ -235,7 +235,15 @@ impl InstructionLoop<'_> {
             }
         }
 
-        let bounds = self.scope.bounds(target);
+        // The identity of the target, kept so it can be found again when the outline
+        // waits for the user, in a preview or a pause, while the screen may change.
+        let identity = self
+            .operator
+            .waits_for_screen()
+            .then(|| self.scope.identity(element.reference))
+            .flatten();
+        let mut bounds = self.scope.bounds(target);
+        let mut fresh_element: Option<Element> = None;
         let shown =
             self.operator
                 .about_to_act(&planned(&element, &proposal, bounds, report.approved));
@@ -275,14 +283,69 @@ impl InstructionLoop<'_> {
             }
         }
         self.operator.stage(Stage::Outlined);
+        // The outline may have waited for the user, in a preview or a pause, while
+        // the screen changed under it: find the target again and let the operator
+        // judge what it is now before anything runs.
+        if self.operator.waits_for_screen() {
+            let fresh = self.scope.snapshot();
+            let found = match identity {
+                Some(identity) => fresh
+                    .elements
+                    .iter()
+                    .filter(|candidate| candidate.role == element.role)
+                    .find(|candidate| {
+                        self.scope.identity(candidate.reference) == Some(identity.clone())
+                    })
+                    .cloned(),
+                // Without an identity, one control of the same name and role is
+                // taken as the same one; anything else is treated as gone.
+                None => match fresh
+                    .elements
+                    .iter()
+                    .filter(|candidate| {
+                        candidate.name == element.name && candidate.role == element.role
+                    })
+                    .collect::<Vec<_>>()
+                    .as_slice()
+                {
+                    [only] => Some((*only).clone()),
+                    _ => None,
+                },
+            };
+            let after = self.operator.recheck(
+                &planned(&element, &proposal, bounds, report.approved),
+                found.as_ref(),
+            );
+            match after {
+                AfterWait::Act | AfterWait::Approved => {
+                    report.approved |= matches!(after, AfterWait::Approved);
+                    if let Some(found) = found {
+                        proposal.action.target = found.reference;
+                        target = found.reference;
+                        bounds = self.scope.bounds(target);
+                        // The report is of the screen the action ran on, so what it
+                        // saved or logged resolves against that screen.
+                        report.before = fresh;
+                        report.target = Some(found.clone());
+                        fresh_element = Some(found);
+                    }
+                }
+                AfterWait::Stop => {
+                    report.bounds = bounds;
+                    report.outcome = StepOutcome::Stopped;
+                    return report;
+                }
+            }
+        }
+        let element: &Element = fresh_element.as_ref().unwrap_or(&element);
         // The focus may have moved to a password field while the action was outlined.
-        if self.pastes_into_password(&element, &proposal.action.operation) {
+        if self.pastes_into_password(element, &proposal.action.operation) {
             report.bounds = bounds;
             report.outcome = StepOutcome::PasswordField;
             return report;
         }
 
-        self.scope.before_action(&proposal.action, &element);
+        self.scope.before_action(&proposal.action, element);
         self.scope.discard_pending();
         let mut verification = match self.scope.execute(&proposal.action, self.settings.route) {
             Ok(receipt) => {

@@ -198,6 +198,18 @@ pub enum Proceed {
     Stop,
 }
 
+/// What the operator decided about an action whose target was read again right
+/// before it runs, after it was outlined.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterWait {
+    /// Run it as shown.
+    Act,
+    /// Run it: the user approved a question asked after the outline.
+    Approved,
+    /// End the step.
+    Stop,
+}
+
 impl From<bool> for Proceed {
     /// `true` acts, `false` stops.
     fn from(act: bool) -> Self {
@@ -223,6 +235,20 @@ pub trait Operator {
     /// The user asked to stop. A gesture checks this while it holds a key or button.
     fn stopped(&self) -> bool {
         false
+    }
+
+    /// Whether the screen is read again after the action was outlined and before it
+    /// runs, because the outline may have waited for the user (a preview, or a pause)
+    /// while the screen changed. Off by default.
+    fn waits_for_screen(&self) -> bool {
+        false
+    }
+
+    /// `now` is the control the outlined action reaches, found again by identity on a
+    /// fresh screen, or `None` when it is gone. Returns whether the action may still
+    /// run.
+    fn recheck(&mut self, _planned: &Planned<'_>, _now: Option<&Element>) -> AfterWait {
+        AfterWait::Act
     }
 
     /// The command is paused because the user touched the mouse or keyboard. A drag in
