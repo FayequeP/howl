@@ -1646,6 +1646,12 @@ $window.Add_ContentRendered({ [void]$window.Activate(); [void]$mirror.Focus() })
         }
     }
 
+    /// The name of the control UI Automation says has the focus.
+    fn focused_name(session: &Session) -> Option<String> {
+        let focused = unsafe { session.automation.GetFocusedElement() }.ok()?;
+        Some(unsafe { focused.CurrentName() }.ok()?.to_string())
+    }
+
     /// Waits for Save to write `expected`.
     #[track_caller]
     fn saved_text(saved: &std::path::Path, expected: &str) {
@@ -1713,19 +1719,25 @@ $window.Add_ContentRendered({ [void]$window.Activate(); [void]$mirror.Focus() })
         }
         saved_text(&saved, "saved:Ada");
 
-        // A background-only call must not see that setting on: typing into the
-        // multi-line edit may move neither the focused control nor the foreground.
+        // A background-only call in the same session must not see that setting on:
+        // it may move neither the focused control nor the foreground window.
         {
-            let desktop = Desktop::open();
-            let (mut reader, _events, mut executor) = NativeUi::for_window(desktop.target).unwrap();
-            let target = element_at(&mut reader, desktop.multi);
-            let focus = focus_of(desktop.target);
+            let (mut reader, _events, mut executor) = wpf_ui(&process);
+            let (name, _save) = wpf_name_and_save(&mut reader);
+            let focused = focused_name(&executor.session);
             let foreground = unsafe { GetForegroundWindow() };
-            type_into(&mut executor, target, "background text")
-                .expect("the multi-line edit takes the text");
+            executor
+                .execute(
+                    &Action {
+                        target: name,
+                        operation: Operation::SetValue("background".into()),
+                    },
+                    Route::BackgroundOnly,
+                )
+                .expect("the WPF box takes background text");
             assert_eq!(
-                focus_of(desktop.target),
-                focus,
+                focused_name(&executor.session),
+                focused,
                 "the background type kept the focused control"
             );
             assert_eq!(
@@ -1737,6 +1749,9 @@ $window.Add_ContentRendered({ [void]$window.Activate(); [void]$mirror.Focus() })
 
         // And the tray again: the background call must leave the setting off.
         {
+            if let Ok(window) = unsafe { FindWindowW(None, w!("Howl WPF leak fixture")) } {
+                let _ = unsafe { SetForegroundWindow(window) };
+            }
             let (mut reader, _events, mut executor) = wpf_ui(&process);
             let (name, save) = wpf_name_and_save(&mut reader);
             executor
