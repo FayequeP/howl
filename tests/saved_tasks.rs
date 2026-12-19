@@ -416,7 +416,7 @@ fn a_recorded_three_step_task_replays_with_a_different_parameter() {
     let path = temp_file("record");
     FileSkills::open(&path).unwrap().save_task(task).unwrap();
     let saved = std::fs::read_to_string(&path).unwrap();
-    assert!(saved.starts_with("howlpc-skills 2\n"));
+    assert!(saved.starts_with("howlpc-skills 3\n"));
     assert!(!saved.contains(date));
 
     let store = FileSkills::open(&path).unwrap();
@@ -834,7 +834,7 @@ fn every_step_kind_round_trips_through_the_versioned_format() {
         task.steps.last().unwrap().to_string(),
         "check that item \"{file} {{saved}}\" appears"
     );
-    assert!(decode_tasks("howlpc-skills 3\n").is_err());
+    assert!(decode_tasks("howlpc-skills 4\n").is_err());
     assert!(decode_tasks("howlpc-skills 2\ncheck\tbutton\tSave").is_err());
     assert!(decode_tasks("howlpc-skills 2\ntask\tx\npress\tmaybe\tCtrl+S").is_err());
     assert!(
@@ -867,6 +867,104 @@ fn a_tasks_file_saved_by_zipline_loads_and_is_saved_with_the_howl_header() {
     let saved = std::fs::read_to_string(&path).unwrap();
     assert!(saved.starts_with("howlpc-skills 2\n"), "{saved}");
     let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn a_new_save_marks_user_given_writes() {
+    let path = temp_file("marks");
+    let task = notepad_task(vec![routine(
+        anchor(Role::Edit, "File name"),
+        TaskOperation::Set(Template::literal("notes.txt")),
+    )]);
+    FileSkills::open(&path).unwrap().save_task(task).unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.starts_with("howlpc-skills 3\n"), "{saved}");
+    assert!(
+        saved.contains("write\troutine\tgiven\tedit\tFile name\tset\tnotes.txt"),
+        "{saved}"
+    );
+}
+
+#[test]
+fn a_current_format_saved_task_still_replays() {
+    let path = temp_file("current");
+    let task = notepad_task(vec![routine(
+        anchor(Role::Edit, "File name"),
+        TaskOperation::Set(Template::literal("notes.txt")),
+    )]);
+    FileSkills::open(&path).unwrap().save_task(task).unwrap();
+    let store = FileSkills::open(&path).unwrap();
+    assert!(!store.needs_saving_again("file a report"));
+    let task = store.task("file a report").unwrap().clone();
+    let mut desktop = Desktop::new(vec![notepad()]);
+    assert_eq!(
+        replay_task(&task, &[], &mut desktop, TIMEOUT),
+        ReplayOutcome::Completed
+    );
+    assert_eq!(desktop.typed(), ["notes.txt"]);
+}
+
+#[test]
+fn a_saved_unrequested_write_still_asks_at_replay() {
+    let path = temp_file("unrequested");
+    let task = notepad_task(vec![TaskStep::Control {
+        anchor: anchor(Role::Edit, "File name"),
+        operation: TaskOperation::Set(Template::literal("Ada")),
+        impact: Impact::Unknown,
+    }]);
+    FileSkills::open(&path).unwrap().save_task(task).unwrap();
+    let store = FileSkills::open(&path).unwrap();
+    assert!(!store.needs_saving_again("file a report"));
+    let task = store.task("file a report").unwrap().clone();
+    let mut desktop = Desktop::new(vec![notepad()]);
+    desktop.approve = false;
+    let outcome = replay_task(&task, &[], &mut desktop, TIMEOUT);
+    assert_eq!(desktop.asked.len(), 1);
+    assert_eq!(desktop.asked[0].impact, Impact::Unknown);
+    assert!(desktop.typed().is_empty());
+    assert!(matches!(
+        outcome,
+        ReplayOutcome::Stopped(stop) if stop.reason == StopReason::Declined(Impact::Unknown)
+    ));
+}
+
+#[test]
+fn a_newer_format_file_is_refused_cleanly_by_the_loader() {
+    let newer = "howlpc-skills 4\ntask\tx\ncontrol\troutine\tbutton\tSave\tinvoke\n";
+    let error = decode_tasks(newer).unwrap_err();
+    assert!(
+        error.to_string().contains("newer version of Howl"),
+        "{error}"
+    );
+    let path = temp_file("newer");
+    std::fs::write(&path, newer).unwrap();
+    let error = FileSkills::open(&path)
+        .err()
+        .expect("the newer file is refused");
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert!(
+        error.to_string().contains("newer version of Howl"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_task_saved_before_write_marks_is_refused_until_saved_again() {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/skills-before-write-marks.txt");
+    let path = temp_file("before-marks");
+    std::fs::copy(&fixture, &path).unwrap();
+    let store = FileSkills::open(&path).unwrap();
+    assert_eq!(store.list().len(), 1, "an old task is still listed");
+    assert!(store.needs_saving_again("my saved task"));
+    let reply = howlpc::skills::session::needs_saving_again_reply(&store, "my saved task")
+        .expect("an old task is refused");
+    assert_eq!(reply.message, howlpc::skills::session::SAVE_IT_AGAIN);
+    assert!(!reply.done);
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        std::fs::read(&fixture).unwrap()
+    );
 }
 
 #[test]

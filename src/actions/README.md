@@ -14,7 +14,7 @@ Two executors carry out actions:
   held keys are let go, and an early end the user did not ask for pauses the
   command. An action with `Route::BackgroundOnly` never falls back to real input:
   when neither a pattern nor a window message carries it, it fails as
-  `NeedsForeground`. That route also turns off UI Automation's own focus move
+  `NoFocusSafeWay`. That route also turns off UI Automation's own focus move
   before a pattern call (`AutoSetFocus`), so the user's focused window stays in
   front.
 - A window message stands in for a missing pattern on a classic control, and only

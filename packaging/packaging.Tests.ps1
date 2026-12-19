@@ -70,8 +70,8 @@ Describe 'install-howl.ps1' {
         Split-Path -Leaf $ran[0] | Should -Be $file
         $waited | Should -Be @($ran[0]) -Because 'it waits for Setup itself, then deletes the download'
         $requested | Should -Be @(
-            "https://github.com/fayequep/zipline/releases/download/v$releaseVersion/$file",
-            "https://github.com/fayequep/zipline/releases/download/v$releaseVersion/$file.sha256")
+            "https://github.com/fayequep/howl/releases/download/v$releaseVersion/$file",
+            "https://github.com/fayequep/howl/releases/download/v$releaseVersion/$file.sha256")
     }
 
     It 'accepts the hash in capitals and the binary-mode marker' {
@@ -83,7 +83,7 @@ Describe 'install-howl.ps1' {
     It 'installs the newest published release, pre-releases included, when no version is given' {
         Publish "$goodHash  $file"
         & $installScript
-        $requested[0] | Should -Be 'https://api.github.com/repos/fayequep/zipline/releases?per_page=20'
+        $requested[0] | Should -Be 'https://api.github.com/repos/fayequep/howl/releases?per_page=20'
         Split-Path -Leaf $ran[0] | Should -Be $file
     }
 

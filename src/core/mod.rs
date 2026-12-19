@@ -17,8 +17,8 @@ use crate::{
     verification::contract::Verification,
 };
 use contract::{
-    Engine, InstructionLoop, NoOperator, Operator, Planned, Proceed, Report, Resolved, Scope,
-    Settings, SkillOutcome, SkillStop, SplitScope, Stage, Step, StepOutcome,
+    AfterWait, Engine, InstructionLoop, NoOperator, Operator, Planned, Proceed, Report, Resolved,
+    Scope, Settings, SkillOutcome, SkillStop, SplitScope, Stage, Step, StepOutcome,
 };
 use std::time::{Duration, Instant};
 
@@ -170,6 +170,7 @@ impl InstructionLoop<'_> {
             suggested: false,
             dialog: None,
             menu_opened: false,
+            changed_while_waiting: false,
         };
         let (proposal, suggested) = match step.resolve(&report.before) {
             Resolved::Proposal(proposal) => (proposal, false),
@@ -200,7 +201,7 @@ impl InstructionLoop<'_> {
                     return report;
                 }
             };
-        let target = proposal.action.target;
+        let mut target = proposal.action.target;
         if self.pastes_into_password(&element, &proposal.action.operation) {
             report.target = Some(element);
             report.outcome = StepOutcome::PasswordField;
@@ -235,7 +236,10 @@ impl InstructionLoop<'_> {
             }
         }
 
-        let bounds = self.scope.bounds(target);
+        // The identity of the target, kept so it can be found again when the outline
+        // waits for the user, in a preview or a pause, while the screen may change.
+        let mut bounds = self.scope.bounds(target);
+        let mut fresh_element: Option<Element> = None;
         let shown =
             self.operator
                 .about_to_act(&planned(&element, &proposal, bounds, report.approved));
@@ -275,14 +279,98 @@ impl InstructionLoop<'_> {
             }
         }
         self.operator.stage(Stage::Outlined);
+        // The outline may have waited for the user, in a preview or a pause, while
+        // the screen changed under it: find the target again and let the operator
+        // judge what it is now before anything runs.
+        if self.operator.waits_for_screen() {
+            // Read from the screen this step was planned on, still the current one.
+            let identity = self.scope.identity(element.reference);
+            let fresh = self.scope.snapshot();
+            let found = match identity {
+                Some(identity) => fresh
+                    .elements
+                    .iter()
+                    .filter(|candidate| candidate.role == element.role)
+                    .find(|candidate| {
+                        self.scope.identity(candidate.reference) == Some(identity.clone())
+                    })
+                    .cloned(),
+                // Without an identity, one control of the same name and role is
+                // taken as the same one; anything else is treated as gone.
+                None => match fresh
+                    .elements
+                    .iter()
+                    .filter(|candidate| {
+                        candidate.name == element.name && candidate.role == element.role
+                    })
+                    .collect::<Vec<_>>()
+                    .as_slice()
+                {
+                    [only] => Some((*only).clone()),
+                    _ => None,
+                },
+            };
+            let after = self.operator.recheck(
+                &planned(&element, &proposal, bounds, report.approved),
+                found.as_ref(),
+                &fresh,
+            );
+            match after {
+                AfterWait::Act | AfterWait::Approved => {
+                    report.approved |= matches!(after, AfterWait::Approved);
+                    if let Some(found) = found {
+                        proposal.action.target = found.reference;
+                        target = found.reference;
+                        bounds = self.scope.bounds(target);
+                        // The report is of the screen the action ran on, so what it
+                        // saved or logged resolves against that screen.
+                        report.before = fresh;
+                        report.target = Some(found.clone());
+                        fresh_element = Some(found);
+                    }
+                    // The user may have paused or stopped while the new question was
+                    // open: an approved action is outlined again, which waits for
+                    // Continue and opens the dispatch window again before it is sent.
+                    if matches!(after, AfterWait::Approved) {
+                        let now: &Element = fresh_element.as_ref().unwrap_or(&element);
+                        if let Some(outcome) = held_back(
+                            self.operator
+                                .about_to_act(&planned(now, &proposal, bounds, true)),
+                        ) {
+                            report.bounds = bounds;
+                            report.outcome = outcome;
+                            return report;
+                        }
+                    }
+                }
+                AfterWait::Confirm(impact) => {
+                    report.bounds = bounds;
+                    report.changed_while_waiting = true;
+                    report.outcome = StepOutcome::NeedsConfirmation(impact);
+                    if let Some(found) = found {
+                        // The question and the log are about the control as it is now.
+                        report.before = fresh;
+                        report.target = Some(found);
+                    }
+                    return report;
+                }
+                AfterWait::Stop => {
+                    report.bounds = bounds;
+                    report.changed_while_waiting = true;
+                    report.outcome = StepOutcome::Stopped;
+                    return report;
+                }
+            }
+        }
+        let element: &Element = fresh_element.as_ref().unwrap_or(&element);
         // The focus may have moved to a password field while the action was outlined.
-        if self.pastes_into_password(&element, &proposal.action.operation) {
+        if self.pastes_into_password(element, &proposal.action.operation) {
             report.bounds = bounds;
             report.outcome = StepOutcome::PasswordField;
             return report;
         }
 
-        self.scope.before_action(&proposal.action, &element);
+        self.scope.before_action(&proposal.action, element);
         self.scope.discard_pending();
         let mut verification = match self.scope.execute(&proposal.action, self.settings.route) {
             Ok(receipt) => {
@@ -300,7 +388,7 @@ impl InstructionLoop<'_> {
                 report.bounds = self.scope.bounds(target);
                 // An action that needs the screen was never sent, so a dialog that
                 // opens meanwhile is not its doing and it stays failed.
-                if error == ActionError::NeedsForeground {
+                if error == ActionError::NoFocusSafeWay {
                     report.outcome = StepOutcome::ActionFailed(error);
                     return report;
                 }
@@ -439,6 +527,84 @@ impl GestureOperator for GestureSide<'_, '_> {
     fn paused(&self) -> bool {
         self.operator.paused()
     }
+
+    /// The drag's ends were outlined and may have waited for the user: read the ends
+    /// and the screen again, and let the operator judge each end as it is now. The
+    /// drag then runs on the current controls, because the old references belong to
+    /// the snapshot the fresh read replaced.
+    fn recheck_ends(
+        &mut self,
+        executor: &mut dyn gesture::GestureExecutor,
+        ends: &[ElementRef],
+    ) -> Result<Option<Vec<ElementRef>>, GestureStop> {
+        if !self.operator.waits_for_screen() {
+            return Ok(None);
+        }
+        // Read what each end is before reading the screen again: a fresh read
+        // replaces the snapshot the ends are from.
+        let identities: Vec<_> = ends.iter().map(|end| executor.identity(*end)).collect();
+        let Some(screen) = executor.screen() else {
+            return Ok(None);
+        };
+        let mut fresh = Vec::new();
+        for (end, identity) in ends.iter().zip(identities) {
+            let Some(old) = self
+                .report
+                .before
+                .elements
+                .iter()
+                .find(|element| element.reference == *end)
+                .cloned()
+            else {
+                return Err(GestureStop::Failed(GestureError::StaleTarget));
+            };
+            let found = match &identity {
+                Some(identity) => screen
+                    .elements
+                    .iter()
+                    .find(|candidate| {
+                        candidate.role == old.role
+                            && executor.identity(candidate.reference).as_ref() == Some(identity)
+                    })
+                    .cloned(),
+                // Without an identity, one control of the same name and role is
+                // taken as the same one; anything else is treated as gone.
+                None => match screen
+                    .elements
+                    .iter()
+                    .filter(|candidate| candidate.name == old.name && candidate.role == old.role)
+                    .collect::<Vec<_>>()
+                    .as_slice()
+                {
+                    [only] => Some((*only).clone()),
+                    _ => None,
+                },
+            };
+            let after = self.operator.recheck(
+                &Planned {
+                    target: &old,
+                    operation: &CLICK,
+                    gesture: Some(self.gesture),
+                    words: Some(&self.words),
+                    impact: Impact::Routine,
+                    bounds: None,
+                    approved: false,
+                },
+                found.as_ref(),
+                &screen,
+            );
+            match after {
+                AfterWait::Act | AfterWait::Approved => {}
+                AfterWait::Confirm(impact) => return Err(GestureStop::Declined(impact)),
+                AfterWait::Stop => return Err(GestureStop::Failed(GestureError::Stopped)),
+            }
+            let Some(found) = found else {
+                return Err(GestureStop::Failed(GestureError::Stopped));
+            };
+            fresh.push(found.reference);
+        }
+        Ok(Some(fresh))
+    }
 }
 
 impl InstructionLoop<'_> {
@@ -495,6 +661,14 @@ impl InstructionLoop<'_> {
             return report;
         };
         executor.allow_foreground(foreground);
+        // A gesture that may take the foreground keeps UI Automation's focus
+        // following on, as main had it, and gives it back when it ends.
+        #[cfg(windows)]
+        let _foreground_focus = if foreground {
+            executor.foreground_focus()
+        } else {
+            None
+        };
         let (result, skipped) = {
             let mut side = GestureSide {
                 operator: &mut **operator,

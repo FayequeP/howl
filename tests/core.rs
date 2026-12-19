@@ -611,7 +611,7 @@ mod dialog_window {
             self.call(format!("execute {name}"));
             self.opening = !self.in_dialog && name == "Clean up";
             if self.needs_foreground {
-                return Err(ActionError::NeedsForeground);
+                return Err(ActionError::NoFocusSafeWay);
             }
             if self.invoke_times_out {
                 return Err(ActionError::Unavailable);
@@ -846,7 +846,7 @@ fn an_action_that_needs_the_screen_fails_even_when_a_dialog_opens() {
     .run(Step::command("click Clean up", &resolver));
     assert_eq!(
         report.outcome,
-        StepOutcome::ActionFailed(ActionError::NeedsForeground)
+        StepOutcome::ActionFailed(ActionError::NoFocusSafeWay)
     );
     assert_eq!(report.dialog, None);
     assert!(!window.in_dialog, "the dialog was not followed");

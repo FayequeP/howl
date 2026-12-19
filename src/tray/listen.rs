@@ -45,6 +45,9 @@ pub enum Heard {
         text: String,
         began: Instant,
     },
+    /// Words heard while a command runs that were not a stop phrase, and when their
+    /// sound began: a hands-free session may hand them to the task as a correction.
+    Spoken { text: String, began: Instant },
     /// The open microphone heard nothing for its idle limit.
     Idle,
     /// The microphone or the voice engine could not be used.
@@ -56,6 +59,7 @@ pub struct HandsFree {
     mode: Arc<AtomicU8>,
     session: Arc<AtomicU64>,
     quit: Arc<AtomicBool>,
+    reset: Arc<AtomicBool>,
     heard: Receiver<Heard>,
     thread: Option<JoinHandle<()>>,
 }
@@ -67,9 +71,11 @@ impl HandsFree {
         let mode = Arc::new(AtomicU8::new(Mode::Off as u8));
         let session = Arc::new(AtomicU64::new(0));
         let quit = Arc::new(AtomicBool::new(false));
+        let reset = Arc::new(AtomicBool::new(false));
         let (sender, heard) = mpsc::channel();
         let (thread_mode, thread_quit) = (Arc::clone(&mode), Arc::clone(&quit));
         let thread_session = Arc::clone(&session);
+        let thread_reset = Arc::clone(&reset);
         let window = window.0 as isize;
         let thread = thread::Builder::new()
             .name("howl-hands-free".into())
@@ -78,6 +84,7 @@ impl HandsFree {
                     thread_mode,
                     thread_session,
                     thread_quit,
+                    thread_reset,
                     sender,
                     HWND(window as *mut _),
                     stop_message,
@@ -87,9 +94,16 @@ impl HandsFree {
             mode,
             session,
             quit,
+            reset,
             heard,
             thread: Some(thread),
         })
+    }
+
+    /// Forget how long the microphone has been quiet: the automatic close starts
+    /// over, so a session that keeps listening does not lose it for good.
+    pub fn reset_idle(&self) {
+        self.reset.store(true, Ordering::Relaxed);
     }
 
     /// What to listen for from now on, and the open-mic session that stamps what it
@@ -117,14 +131,17 @@ fn shared_mode(shared: &AtomicU8) -> Mode {
     match shared.load(Ordering::Relaxed) {
         value if value == Mode::Open as u8 => Mode::Open,
         value if value == Mode::Stop as u8 => Mode::Stop,
+        value if value == Mode::Live as u8 => Mode::Live,
         _ => Mode::Off,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn listen(
     shared: Arc<AtomicU8>,
     session: Arc<AtomicU64>,
     quit: Arc<AtomicBool>,
+    reset: Arc<AtomicBool>,
     heard: Sender<Heard>,
     window: HWND,
     stop_message: u32,
@@ -165,13 +182,10 @@ fn listen(
                         }
                     }
                 }
-                let result = engine.as_mut().expect("the engine was just loaded").run(
-                    wanted,
-                    &shared,
-                    session.load(Ordering::Relaxed),
-                    &quit,
-                    &heard,
-                );
+                let result = engine
+                    .as_mut()
+                    .expect("the engine was just loaded")
+                    .run(wanted, &shared, &session, &quit, &reset, &heard);
                 if let Err(detail) = result {
                     failed = Some(wanted);
                     report(&heard, wanted, detail);
@@ -239,8 +253,9 @@ impl Engine {
         &mut self,
         mode: Mode,
         shared: &AtomicU8,
-        session: u64,
+        session: &AtomicU64,
         quit: &AtomicBool,
+        reset: &AtomicBool,
         heard: &Sender<Heard>,
     ) -> Result<(), String> {
         self.listen.set_mode(mode);
@@ -249,10 +264,23 @@ impl Engine {
             .map_err(|_| "Could not start listening on your microphone.".to_string())?;
         // The stream starts now: an utterance's position in it maps back to a time.
         let stream_started = Instant::now();
+        // The session the words are stamped with. A quick close and reopen changes
+        // it while the mode looks the same both times, so it is followed here too:
+        // what was heard before the change belongs to the closed microphone.
+        let mut session_id = session.load(Ordering::Relaxed);
+        self.listen.set_session(session_id);
         loop {
             if quit.load(Ordering::Relaxed) {
                 self.release();
                 return Ok(());
+            }
+            if reset.swap(false, Ordering::Relaxed) {
+                self.listen.reset_idle();
+            }
+            let latest = session.load(Ordering::Relaxed);
+            if latest != session_id {
+                session_id = latest;
+                self.listen.set_session(session_id);
             }
             if self.listen.mode() != mode || shared_mode(shared) != mode {
                 self.release();
@@ -267,7 +295,7 @@ impl Engine {
                 match self.listen.poll() {
                     Ok(Some(ListenEvent::Utterance { text, began })) => {
                         let _ = heard.send(Heard::Utterance {
-                            session,
+                            session: session_id,
                             text,
                             began: stream_started + began,
                         });
@@ -280,6 +308,12 @@ impl Engine {
                             windows::Win32::Foundation::LPARAM(0),
                         );
                     },
+                    Ok(Some(ListenEvent::Spoken { text, began })) => {
+                        let _ = heard.send(Heard::Spoken {
+                            text,
+                            began: stream_started + began,
+                        });
+                    }
                     Ok(Some(ListenEvent::Idle)) => {
                         let _ = heard.send(Heard::Idle);
                     }

@@ -410,7 +410,7 @@ impl NativeUi {
     /// UI Automation's runtime id of an element of the latest snapshot. It names the
     /// same control in every snapshot while the control exists.
     pub fn runtime_id(&self, reference: ElementRef) -> Option<Vec<i32>> {
-        cached_runtime_id(&self.shared.element(reference)?).ok()
+        self.shared.identity(reference)
     }
 
     /// `IsPassword` of an element of the latest snapshot; `None` when unreadable.
@@ -484,6 +484,11 @@ impl NativeUi {
         unsafe {
             automation2.SetConnectionTimeout(500)?;
             automation2.SetTransactionTimeout(500)?;
+            // UI Automation pattern methods, Invoke and ValuePattern.SetValue among
+            // them, set the focus by default. Only Howl's foreground calls may take
+            // it, so the session starts with it off and those calls turn it on for
+            // their length (see `ForegroundFocus`).
+            automation2.SetAutoSetFocus(false)?;
         }
         let root = unsafe { automation.ElementFromHandle(window)? };
         let index = EventIndex::default();
@@ -529,6 +534,29 @@ impl NativeUi {
             },
             NativeExecutor::new(shared),
         ))
+    }
+}
+
+/// UI Automation's automatic focus for pattern methods: on for one foreground
+/// call and off again when it ends, error or not.
+pub(crate) struct ForegroundFocus {
+    automation: IUIAutomation2,
+}
+
+impl Session {
+    /// Turns focus-following on for a foreground call and returns the guard that
+    /// turns it back off; `None` when UI Automation cannot be told, which leaves
+    /// the call as a background one, with no panic.
+    pub(crate) fn foreground_focus(&self) -> Option<ForegroundFocus> {
+        let automation = self.automation.cast::<IUIAutomation2>().ok()?;
+        unsafe { automation.SetAutoSetFocus(true) }.ok()?;
+        Some(ForegroundFocus { automation })
+    }
+}
+
+impl Drop for ForegroundFocus {
+    fn drop(&mut self) {
+        let _ = unsafe { self.automation.SetAutoSetFocus(false) };
     }
 }
 
@@ -1230,16 +1258,29 @@ fn process_windows(pid: u32) -> Vec<isize> {
     windows
 }
 
-impl UiReader for NativeUi {
-    fn snapshot(&mut self) -> Snapshot {
+impl Session {
+    /// The window's controls, read now: a new version, with the session's element
+    /// list replaced by it, as every reader of this window shares it.
+    pub(crate) fn snapshot(&self) -> Snapshot {
         let version = GENERATION.fetch_add(1, Ordering::Relaxed);
-        *self.shared.elements.borrow_mut() = (version, Vec::new());
-        self.shared.index.lock().unwrap().clear();
-        self.shared.read(version).unwrap_or(Snapshot {
+        *self.elements.borrow_mut() = (version, Vec::new());
+        self.index.lock().unwrap().clear();
+        self.read(version).unwrap_or(Snapshot {
             version,
             quality: TreeQuality::Unavailable,
             elements: Vec::new(),
         })
+    }
+
+    /// The identity of a control of the latest snapshot, as UI Automation gives it.
+    pub(crate) fn identity(&self, element: ElementRef) -> Option<Vec<i32>> {
+        cached_runtime_id(&self.element(element)?).ok()
+    }
+}
+
+impl UiReader for NativeUi {
+    fn snapshot(&mut self) -> Snapshot {
+        self.shared.snapshot()
     }
 
     fn bounds(&mut self, element: ElementRef) -> Option<Bounds> {

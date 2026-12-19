@@ -193,6 +193,8 @@ struct Screen {
     still: bool,
     /// Controls a click on a control shows, such as a menu's items or a dialog.
     reveals: Vec<(ControlId, Vec<Control>)>,
+    /// The program the window belongs to, if the observer says.
+    program: Option<String>,
     /// Once this act has played, the window becomes this one with these controls, as
     /// when a dialog pops up or the page moves on by itself.
     pops_up: Option<(ActId, String, Vec<Control>)>,
@@ -224,6 +226,7 @@ impl FakeScreen {
                 canvas: None,
                 still: false,
                 reveals: Vec::new(),
+                program: None,
                 pops_up: None,
             })),
             trace: trace.clone(),
@@ -257,6 +260,12 @@ impl FakeScreen {
             .borrow_mut()
             .reveals
             .push((control, rows(controls)));
+        self
+    }
+
+    /// The window belongs to `program`, such as `outlook.exe`.
+    pub fn program(self, program: &str) -> Self {
+        self.screen.borrow_mut().program = Some(program.into());
         self
     }
 
@@ -470,6 +479,10 @@ impl Observer for FakeScreen {
             height,
             zoomed: false,
         })
+    }
+
+    fn program(&mut self) -> Option<String> {
+        self.screen.borrow().program.clone()
     }
 
     fn evidence(&mut self, action: &Action, _before: &Snapshot) -> Evidence {

@@ -352,6 +352,22 @@ pub struct SkillReply {
     pub done: bool,
 }
 
+/// What replay says when a saved task's text write says nothing about who gave the
+/// text: it may hold a write the model chose, so it must be run once and saved again.
+pub const SAVE_IT_AGAIN: &str =
+    "This saved task was made by an older version of Howl. Run it once yourself and save it again.";
+
+/// The reply that refuses a saved task until it is saved again, when it must be.
+/// Nothing has run when it is returned, and the task's file is not touched.
+pub fn needs_saving_again_reply(store: &dyn TaskStore, name: &str) -> Option<SkillReply> {
+    let task = store.task(name)?;
+    store.needs_saving_again(&task.name).then(|| SkillReply {
+        message: SAVE_IT_AGAIN.to_owned(),
+        wolf: WolfState::Error,
+        done: false,
+    })
+}
+
 impl SkillReply {
     fn done(message: impl Into<String>) -> Self {
         Self {
@@ -551,7 +567,7 @@ pub fn fixed_reason(reason: &str) -> bool {
         || [
             ActionError::StaleTarget,
             ActionError::Unavailable,
-            ActionError::NeedsForeground,
+            ActionError::NoFocusSafeWay,
             ActionError::Interrupted,
         ]
         .into_iter()
@@ -599,6 +615,8 @@ pub struct ReplayReply {
 /// The part of a saved task the planner is asked to finish.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rest {
+    /// The saved task's name.
+    pub name: String,
     /// The task's steps and how many are done, in Howl's words.
     pub instruction: String,
     /// The class every action of the planner asks at least as: the recorded class of the
@@ -732,6 +750,7 @@ fn rest_for_planner(task: &Task, outcome: &ReplayOutcome) -> Result<Option<Rest>
     let fits = |text: &String| text.chars().count() <= INSTRUCTION_CHARS;
     match [whole, left].into_iter().find(fits) {
         Some(instruction) => Ok(Some(Rest {
+            name: task.name.clone(),
             instruction,
             floor,
             windows: task

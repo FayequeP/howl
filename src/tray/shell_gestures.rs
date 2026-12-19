@@ -89,6 +89,9 @@ struct Shown {
 }
 
 impl Presenter for Shown {
+    fn waits(&self) -> u64 {
+        0
+    }
     fn paused(&self) -> bool {
         false
     }
@@ -464,6 +467,9 @@ fn the_log_names_every_control_a_gesture_touches() {
     #[derive(Default)]
     struct Logged(Vec<(String, String)>);
     impl Presenter for Logged {
+        fn waits(&self) -> u64 {
+            0
+        }
         fn stopped(&self) -> bool {
             false
         }
@@ -509,6 +515,9 @@ fn the_log_names_every_control_a_gesture_touches() {
 fn a_pause_cancels_a_drag_in_progress() {
     struct Paused;
     impl Presenter for Paused {
+        fn waits(&self) -> u64 {
+            0
+        }
         fn stopped(&self) -> bool {
             false
         }

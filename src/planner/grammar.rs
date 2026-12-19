@@ -89,7 +89,8 @@ pub struct Turn {
 /// A step that holds every step behind it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Blocked {
-    /// It failed, was not confirmed or was declined: retrying it needs its step line.
+    /// It failed, was not confirmed or was declined: retrying it takes an action for
+    /// it, with or without its step line, or a cancel.
     Held(StepId),
     /// It has no action yet, such as after its action line was rejected: an action
     /// line for it may come with or without its step line again.
@@ -100,7 +101,9 @@ pub enum Blocked {
 /// than [`GRAMMAR`], which stays the format every reply must fit:
 ///
 /// - Step and act ids are the next ones, in order, so none is reused or skipped.
-/// - Each step has one action, right after its step line.
+/// - Each action names its step, so a normal turn writes action lines only. A step
+///   line comes only when retrying a step that holds the plan, and even there it is
+///   optional.
 /// - Every action names its control by id from this turn's table.
 /// - Only typing may be followed by another step. A click, toggle, select, key press,
 ///   scroll or app opening can change the screen, so it ends the reply and the next
@@ -141,12 +144,12 @@ pub fn for_turn(snapshot: &Snapshot, turn: Turn) -> String {
             } else {
                 "move"
             };
-            let mut retry = pair(step, next_act, Some("q0"), typing, moves);
-            if matches!(blocked, Some(Blocked::Empty(_))) {
-                retry = retry.replacen(" nl ", " nl)? ", 1);
-                retry.insert(0, '(');
-            }
-            let _ = writeln!(grammar, "retry ::= {retry}");
+            let _ = writeln!(
+                grammar,
+                "retry ::= ({} nl)? {}",
+                step_line(step),
+                act_line(step, next_act, Some("q0"), typing, moves)
+            );
             chain(
                 &mut grammar,
                 "p",
@@ -288,7 +291,7 @@ impl Ops {
     }
 }
 
-/// Rules `{prefix}0` to `{prefix}{count - 1}`: step `step + k` with act `act + k`, each
+/// Rules `{prefix}0` to `{prefix}{count - 1}`: act `act + k` on step `step + k`, each
 /// followed by the next only after typing.
 fn chain(grammar: &mut String, prefix: &str, step: StepId, act: ActId, count: u32, typing: bool) {
     for k in 0..count {
@@ -296,14 +299,19 @@ fn chain(grammar: &mut String, prefix: &str, step: StepId, act: ActId, count: u3
         let _ = writeln!(
             grammar,
             "{prefix}{k} ::= {}",
-            pair(step + k, act + k, next.as_deref(), typing, "move")
+            act_line(step + k, act + k, next.as_deref(), typing, "move")
         );
     }
 }
 
-/// A step line and its one action. Typing may go on to `next` or end the reply with
-/// `end`; any other action, one of the rule `moves`, ends the reply.
-fn pair(step: StepId, act: ActId, next: Option<&str>, typing: bool, moves: &str) -> String {
+/// The step line: step `step` and what the screen shows when it is done.
+fn step_line(step: StepId) -> String {
+    format!(r#""{{\"step\":{step},\"goal\":" text "}}""#)
+}
+
+/// One action and the step it belongs to. Typing may go on to `next` or end the reply
+/// with `end`; any other action, one of the rule `moves`, ends the reply.
+fn act_line(step: StepId, act: ActId, next: Option<&str>, typing: bool, moves: &str) -> String {
     let after_typing = match next {
         Some(next) => format!("(nl {next} | nl end)?"),
         None => "(nl end)?".to_owned(),
@@ -313,9 +321,7 @@ fn pair(step: StepId, act: ActId, next: Option<&str>, typing: bool, moves: &str)
     } else {
         String::new()
     };
-    format!(
-        r#""{{\"step\":{step},\"goal\":" text "}}" nl "{{\"act\":{act},\"step\":{step},\"do\":" ({typed}{moves} confirm? "}}")"#
-    )
+    format!(r#""{{\"act\":{act},\"step\":{step},\"do\":" ({typed}{moves} confirm? "}}")"#)
 }
 
 #[cfg(test)]
@@ -595,11 +601,15 @@ mod tests {
         );
         assert!(grammar.starts_with("root ::= (cancel nl){0,3} (p0 | end) nl?\n"));
         assert!(grammar.contains(
-            r#"p0 ::= "{\"step\":4,\"goal\":" text "}" nl "{\"act\":9,\"step\":4,\"do\":" (type confirm? "}" (nl p1 | nl end)? | move confirm? "}")"#
+            r#"p0 ::= "{\"act\":9,\"step\":4,\"do\":" (type confirm? "}" (nl p1 | nl end)? | move confirm? "}")"#
         ));
         assert!(grammar.contains(
-            r#"p7 ::= "{\"step\":11,\"goal\":" text "}" nl "{\"act\":16,\"step\":11,\"do\":" (type confirm? "}" (nl end)? | move confirm? "}")"#
+            r#"p7 ::= "{\"act\":16,\"step\":11,\"do\":" (type confirm? "}" (nl end)? | move confirm? "}")"#
         ));
+        assert!(
+            !grammar.contains(r#"\"goal\":"#),
+            "a normal turn writes no step line: its act names the step"
+        );
         assert!(!grammar.contains("p8 ::="));
         assert!(grammar.contains(r#"control ::= "3" | "4" | "5""#));
         assert!(!grammar.contains("body"));
@@ -623,9 +633,9 @@ mod tests {
             "root ::= \"{\\\"cancel\\\":2}\" (nl (p0 | end))? nl? | retry nl? | ask nl?\n"
         ));
         assert!(grammar.contains(
-            r#"retry ::= "{\"step\":2,\"goal\":" text "}" nl "{\"act\":9,\"step\":2,\"do\":" (type confirm? "}" (nl q0 | nl end)? | move confirm? "}")"#
+            r#"retry ::= ("{\"step\":2,\"goal\":" text "}" nl)? "{\"act\":9,\"step\":2,\"do\":" (type confirm? "}" (nl q0 | nl end)? | move confirm? "}")"#
         ));
-        assert!(grammar.contains(r#"q0 ::= "{\"step\":4,\"goal\":" text "}" nl "{\"act\":10,"#));
+        assert!(grammar.contains(r#"q0 ::= "{\"act\":10,"#));
         assert!(!grammar.contains("unkeyed"));
 
         let grammar = for_turn(

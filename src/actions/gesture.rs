@@ -318,7 +318,9 @@ impl From<ActionError> for GestureError {
     fn from(error: ActionError) -> Self {
         match error {
             ActionError::StaleTarget => Self::StaleTarget,
-            ActionError::Unavailable | ActionError::NeedsForeground => Self::Unavailable,
+            ActionError::Unavailable => Self::Unavailable,
+            // Nothing was sent, and a gesture never types.
+            ActionError::NoFocusSafeWay => Self::Unavailable,
             ActionError::Interrupted => Self::Interrupted,
         }
     }
@@ -397,9 +399,30 @@ pub trait GestureExecutor {
     /// (a drag, a click with no pattern) fails as `Unavailable`.
     fn allow_foreground(&mut self, _allowed: bool) {}
 
+    /// Focus-following on for a gesture that may take the foreground, off again when
+    /// the guard drops; `None` when the executor has no UI Automation to tell.
+    // The guard is crate-internal: the trait is only implemented inside this crate.
+    #[cfg(windows)]
+    #[allow(private_interfaces)]
+    fn foreground_focus(&mut self) -> Option<crate::uia::native::ForegroundFocus> {
+        None
+    }
+
     /// The element UI Automation finds at a screen point (physical pixels) of this
     /// window, read now; `None` when there is none or it cannot be read.
     fn found_at(&mut self, _point: (i32, i32)) -> Option<Found> {
+        None
+    }
+
+    /// The identity of a control of the latest snapshot, as UI Automation gives it,
+    /// when the executor can read it.
+    fn identity(&mut self, _element: ElementRef) -> Option<Vec<i32>> {
+        None
+    }
+
+    /// This window's controls, read again now, when the executor can read them: a
+    /// gesture that waited for the user can then judge its controls as they are.
+    fn screen(&mut self) -> Option<Snapshot> {
         None
     }
 
@@ -499,6 +522,18 @@ pub trait GestureOperator {
     fn paused(&self) -> bool {
         false
     }
+
+    /// The ends of a drag were outlined and the user may have waited there: judge them
+    /// again on the screen as it is now, read through `executor`. `Ok(None)` keeps the
+    /// planned controls, `Ok(Some(ends))` runs the drag on the current ones, and `Err`
+    /// stops it.
+    fn recheck_ends(
+        &mut self,
+        _executor: &mut dyn GestureExecutor,
+        _ends: &[ElementRef],
+    ) -> Result<Option<Vec<ElementRef>>, GestureStop> {
+        Ok(None)
+    }
 }
 
 /// What trusted code supplies to run a gesture.
@@ -573,9 +608,15 @@ pub fn run(
             refuse_password(executor.is_password(Field::Control(*to)))?;
             outline(executor, source, "drag", &mut guard)?;
             outline(executor, destination, "drop onto", &mut guard)?;
-            refuse_password(executor.is_password(Field::Control(*to)))?;
+            // The outlines may have waited for the user, in a preview or a pause,
+            // while the screen changed: judge the ends as they are now.
+            let (from, to) = match guard.operator.recheck_ends(executor, &[*from, *to])? {
+                Some(ends) => (ends[0], ends[1]),
+                None => (*from, *to),
+            };
+            refuse_password(executor.is_password(Field::Control(to)))?;
             let stop = || guard.operator.stopped() || guard.operator.paused();
-            let report = executor.drag(*from, *to, &stop)?;
+            let report = executor.drag(from, to, &stop)?;
             if !report.observed {
                 return Err(GestureStop::Failed(GestureError::NothingMoved));
             }

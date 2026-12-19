@@ -106,7 +106,7 @@ impl Scope for Form {
         );
         let name = self.name(action.target).ok_or(ActionError::StaleTarget)?;
         if name == NO_PATTERN && route == Route::BackgroundOnly {
-            return Err(ActionError::NeedsForeground);
+            return Err(ActionError::NoFocusSafeWay);
         }
         let (verb, kind) = match &action.operation {
             Operation::Invoke => ("click", ChangeKind::Invoked),

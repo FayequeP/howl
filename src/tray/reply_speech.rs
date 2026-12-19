@@ -86,6 +86,12 @@ impl ReplyVoice {
         window.silenced();
     }
 
+    /// Whether replies are offered from now on, without cutting the one being
+    /// spoken: a setting put back under a notice that is still playing.
+    pub fn set_offered(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Relaxed);
+    }
+
     /// Whether the reply may still be playing, from the engine, not a guess.
     pub fn speaking(&self) -> bool {
         self.speaker
@@ -163,6 +169,10 @@ impl Presenter for Speaking<'_> {
 
     fn paused(&self) -> bool {
         self.inner.paused()
+    }
+
+    fn waits(&self) -> u64 {
+        self.inner.waits()
     }
 
     fn drive(&self) -> bool {
@@ -556,6 +566,9 @@ mod tests {
     }
 
     impl Presenter for Inner {
+        fn waits(&self) -> u64 {
+            0
+        }
         fn about_to_act(&mut self, preview: &Preview) -> Proceed {
             self.calls.note(&format!("act {}", preview.text));
             Proceed::Act
@@ -614,6 +627,7 @@ mod tests {
             suggested: false,
             dialog: None,
             menu_opened: false,
+            changed_while_waiting: false,
         }
     }
 

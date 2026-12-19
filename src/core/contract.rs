@@ -198,6 +198,21 @@ pub enum Proceed {
     Stop,
 }
 
+/// What the operator decided about an action whose target was read again right
+/// before it runs, after it was outlined.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterWait {
+    /// Run it as shown.
+    Act,
+    /// Run it: the user approved a question asked after the outline.
+    Approved,
+    /// End the step as needing the user's confirmation of this impact: the control
+    /// changed into one that asks, and the host's own approval flow asks about it.
+    Confirm(Impact),
+    /// End the step.
+    Stop,
+}
+
 impl From<bool> for Proceed {
     /// `true` acts, `false` stops.
     fn from(act: bool) -> Self {
@@ -223,6 +238,25 @@ pub trait Operator {
     /// The user asked to stop. A gesture checks this while it holds a key or button.
     fn stopped(&self) -> bool {
         false
+    }
+
+    /// Whether the screen is read again after the action was outlined and before it
+    /// runs, because the outline may have waited for the user (a preview, or a pause)
+    /// while the screen changed. Off by default.
+    fn waits_for_screen(&self) -> bool {
+        false
+    }
+
+    /// `now` is the control the outlined action reaches, found again by identity on
+    /// `screen`, the fresh read, or `None` when it is gone. Returns whether the action
+    /// may still run.
+    fn recheck(
+        &mut self,
+        _planned: &Planned<'_>,
+        _now: Option<&Element>,
+        _screen: &Snapshot,
+    ) -> AfterWait {
+        AfterWait::Act
     }
 
     /// The command is paused because the user touched the mouse or keyboard. A drag in
@@ -282,6 +316,9 @@ pub struct Report {
     /// The user skipped a menu's item in preview after Go opened the menu: it opened and
     /// closed again, and the item was not chosen.
     pub menu_opened: bool,
+    /// The step stopped after its control was read again, changed, once the outline
+    /// waited for the user: nothing ran on the control it was planned for.
+    pub changed_while_waiting: bool,
 }
 
 /// The one instruction loop: resolve, check safety, outline, act, verify, follow a dialog
