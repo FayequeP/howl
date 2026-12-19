@@ -1644,7 +1644,7 @@ mod ui {
             }
             if self.form.provider == Provider::OpenCode {
                 for listed in &self.form.opencode {
-                    let text = wide(&listed.display());
+                    let text = wide(&listed.id);
                     unsafe {
                         SendMessageW(
                             self.model,
