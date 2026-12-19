@@ -2417,8 +2417,8 @@ impl App {
             }
         }
         if reason == LiveEnd::Quiet {
-            // Said first: putting replies back can switch the voice off, and a
-            // default install had them off before Live turned them on.
+            // Said first: putting replies back can switch the voice off, when the
+            // user had them off before Live turned them on.
             // About no request, so a Stop of an earlier one does not keep it quiet.
             self.speak(live_session::ENDED);
             self.show_live_notice(live_session::ENDED);
@@ -4749,13 +4749,17 @@ $form.Controls.Add($edit)
 
     /// A tray app for one test, with the default launch options.
     fn test_app() -> App {
-        unsafe {
+        let app = unsafe {
             App::new(LaunchOptions {
                 open_setup: false,
                 setup_step: None,
             })
         }
-        .expect("start the tray")
+        .expect("start the tray");
+        // Spoken replies are on by default; the desktop tests start quiet, as they did
+        // before, whatever this PC saved. Nothing is written to the saved setting.
+        app.speech.set_enabled(false);
+        app
     }
 
     #[test]

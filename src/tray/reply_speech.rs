@@ -6,7 +6,7 @@
 //! window caption or a mail draft can never reach the speaker. The activity log's rule,
 //! that none of those are written down, is met here by never having them to mask.
 //!
-//! A reply is spoken only when the user turned spoken replies on (off by default). A
+//! A reply is spoken only while spoken replies are on (on by default). A
 //! new reply replaces the one being spoken, and Stop silences it. Speaking is output
 //! only: the speaker has no way to ask or answer, so every approval is still taken by
 //! the existing box, click or typed answer.
@@ -202,7 +202,8 @@ impl Presenter for Speaking<'_> {
 }
 
 /// Where the spoken-replies switch is saved: %LOCALAPPDATA%\HowlPC\speak-replies,
-/// a marker file that is there only while the switch is on. Missing means off.
+/// holding "on" or "off". Missing means on, the default. A file Howl cannot read, or
+/// one holding anything else, means off: when unsure, Howl stays quiet.
 #[derive(Clone, Debug)]
 pub struct SpeakSetting {
     path: Option<PathBuf>,
@@ -224,25 +225,25 @@ impl SpeakSetting {
     }
 
     pub fn load(&self) -> bool {
-        self.path.as_ref().is_some_and(|path| path.is_file())
+        let Some(path) = &self.path else {
+            return true;
+        };
+        match fs::read_to_string(path) {
+            Ok(saved) => saved.trim() == "on",
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        }
     }
 
-    /// Save the switch. Off removes the marker, so a missing file always means off.
+    /// Save the switch as "on" or "off", so turning replies off is remembered even
+    /// though a missing file means on.
     pub fn save(&self, on: bool) -> io::Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        if on {
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(path, b"on\n")
-        } else {
-            match fs::remove_file(path) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-                _ => Ok(()),
-            }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
         }
+        fs::write(path, if on { "on\n" } else { "off\n" })
     }
 }
 
@@ -1275,18 +1276,52 @@ mod tests {
     }
 
     #[test]
-    fn spoken_replies_are_off_on_a_fresh_install() {
+    fn spoken_replies_are_on_on_a_fresh_install_and_off_stays_off() {
         let dir = std::env::temp_dir().join(format!("howl-speak-{}", std::process::id()));
         let setting = SpeakSetting::at(dir.join("speak-replies"));
         let _ = fs::remove_dir_all(&dir);
-        assert!(!setting.load(), "missing is off");
-        setting.save(true).expect("saved");
-        assert!(setting.load());
-        setting.save(true).expect("saved twice");
-        assert!(setting.load());
-        setting.save(false).expect("cleared");
+        assert!(setting.load(), "missing is on");
+        setting.save(false).expect("turned off");
+        assert!(!setting.load(), "off is remembered");
+        setting.save(false).expect("turned off twice");
         assert!(!setting.load());
-        setting.save(false).expect("clearing twice is fine");
+        setting.save(true).expect("turned on");
+        assert!(setting.load());
+        setting.save(true).expect("turned on twice");
+        assert!(setting.load());
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            SpeakSetting { path: None }.load(),
+            "no app data folder: the default"
+        );
+    }
+
+    #[test]
+    fn a_saved_switch_reads_as_on_only_when_it_says_on() {
+        let dir = std::env::temp_dir().join(format!("howl-speak-read-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("speak-replies");
+        let setting = SpeakSetting::at(&path);
+        // An older Howl wrote "on\n" while on and removed the file while off.
+        for (saved, on) in [
+            ("on\n", true),
+            ("on", true),
+            ("  on\r\n", true),
+            ("off\n", false),
+            ("off", false),
+            ("", false),
+            ("ON\n", false),
+            ("yes\n", false),
+            ("on off\n", false),
+        ] {
+            fs::write(&path, saved).expect("written");
+            assert_eq!(setting.load(), on, "{saved:?}");
+        }
+        // Something Howl cannot read as the switch fails closed: quiet.
+        fs::remove_file(&path).expect("removed");
+        fs::create_dir(&path).expect("a folder in its place");
+        assert!(!setting.load(), "unreadable is off");
         let _ = fs::remove_dir_all(&dir);
     }
 
