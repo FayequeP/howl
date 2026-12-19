@@ -23,6 +23,7 @@ use howlpc::{
     verification::contract::Verification,
 };
 use std::{
+    collections::HashMap,
     fs::{self, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
@@ -883,11 +884,33 @@ pub fn hide_noted(text: &str, noted: &[String]) -> String {
     if overlaps {
         return NOTE_TEXT.to_string();
     }
-    let note_words: Vec<Vec<Glyph>> = noted
-        .iter()
-        .flat_map(|note| note_words(note))
-        .map(|word| self::known(&word))
-        .collect();
+    let mut note_words: Vec<Vec<Glyph>> = Vec::new();
+    // A name can be shown with the spaces run together, as "PriyaRaman" for "Priya
+    // Raman", so glued words are hidden too. Every word counts, a lowercase particle
+    // included, since "MariadoCarmo" glues "Maria do Carmo"; the run is measured in
+    // characters, as the label's own are counted. Only each adjacent pair is needed:
+    // a longer run is those pairs one after another, and hide_as merges spans that
+    // touch, so hiding the pairs hides exactly the run's text. A pair longer than the
+    // label can never match it.
+    let mut glued: Vec<Vec<Glyph>> = Vec::new();
+    let limit = text.chars().count();
+    for note in noted {
+        let every = self::note_words(note, false);
+        let mut run = String::new();
+        for pair in every.windows(2) {
+            run.clear();
+            run.push_str(&pair[0]);
+            run.push_str(&pair[1]);
+            if run.chars().count() <= limit {
+                glued.push(self::known(&run));
+            }
+        }
+        note_words.extend(
+            self::note_words(note, true)
+                .into_iter()
+                .map(|word| self::known(&word)),
+        );
+    }
     // Chinese, Japanese and Korean text has no spaces between words, so every
     // character of it counts as a word wherever it stands.
     let note_chars: Vec<Vec<Glyph>> = noted
@@ -895,7 +918,8 @@ pub fn hide_noted(text: &str, noted: &[String]) -> String {
         .flat_map(|note| note.chars().filter(|c| is_cjk(*c)))
         .map(|c| vec![Glyph::Known(c)])
         .collect();
-    hide_as(text, &note_chars, &note_words, NOTE_TEXT).0
+    let parts: Vec<Vec<Glyph>> = note_chars.into_iter().chain(glued).collect();
+    hide_as(text, &parts, &note_words, NOTE_TEXT).0
 }
 
 /// The paths and names `note` writes, as [`operands`] finds them. A [`COMMON_WORDS`]
@@ -913,9 +937,9 @@ fn note_names(note: &str) -> Vec<String> {
 }
 
 /// The words of `note`, split at every character that is not a letter or digit, but
-/// for a drive letter, as in C:\ or C:/, and a [`COMMON_WORDS`] word the note writes in
-/// lowercase outside a path.
-fn note_words(note: &str) -> Vec<String> {
+/// for a drive letter, as in C:\ or C:/. With `skip_common`, a [`COMMON_WORDS`] word
+/// the note writes in lowercase outside a path is left out.
+fn note_words(note: &str, skip_common: bool) -> Vec<String> {
     let mut words = Vec::new();
     let mut rest = note;
     while let Some(start) = rest.find(char::is_alphanumeric) {
@@ -928,7 +952,7 @@ fn note_words(note: &str) -> Vec<String> {
             && word.as_bytes()[0].is_ascii_alphabetic()
             && (after.starts_with(":\\") || after.starts_with(":/"));
         let at = note.len() - word_and_after.len();
-        let common = COMMON_WORDS.contains(&word) && !in_a_path(note, at, at + end);
+        let common = skip_common && COMMON_WORDS.contains(&word) && !in_a_path(note, at, at + end);
         if !drive && !common {
             words.push(word.to_owned());
         }
@@ -1052,6 +1076,65 @@ fn hide(clause: &str, parts: &[Vec<Glyph>], words: &[Vec<Glyph>]) -> (String, bo
     hide_as(clause, parts, words, HIDDEN_TEXT)
 }
 
+/// The patterns to find, grouped by the first character each can match, so a position
+/// of the text is only tried against the patterns that can start there.
+struct Starts<'a> {
+    by_first: HashMap<char, Vec<&'a [Glyph]>>,
+    any: Vec<&'a [Glyph]>,
+}
+
+impl<'a> Starts<'a> {
+    fn new(patterns: &'a [Vec<Glyph>]) -> Self {
+        let mut by_first: HashMap<char, Vec<&'a [Glyph]>> = HashMap::new();
+        let mut any = Vec::new();
+        for pattern in patterns {
+            match pattern.first() {
+                Some(Glyph::Known(c)) => {
+                    by_first
+                        .entry(first_folded(*c))
+                        .or_default()
+                        .push(pattern.as_slice());
+                }
+                Some(Glyph::Unknown) => any.push(pattern.as_slice()),
+                None => {}
+            }
+        }
+        Self { by_first, any }
+    }
+
+    /// The patterns that can match at a position of the text holding `c`: those that
+    /// start with the character [`prefix_match`] compares first, and those that match
+    /// any character.
+    fn at(&self, c: char) -> impl Iterator<Item = &'a [Glyph]> + '_ {
+        self.by_first
+            .get(&first_folded(c))
+            .into_iter()
+            .flatten()
+            .copied()
+            .chain(self.any.iter().copied())
+    }
+}
+
+/// The first character [`prefix_match`] compares for `c`: the first of its folded form,
+/// taken the same way for a pattern and for the text, so no real match is ever skipped.
+fn first_folded(c: char) -> char {
+    folded(c).next().unwrap_or(c)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The part matches a test has tried, counted for the long-label cost test.
+    static MATCH_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`prefix_match`] at `at` of `clause`, counting the attempt in test builds so the
+/// long-label cost test can bound the work without a clock.
+fn attempt_match(clause: &str, at: usize, pattern: &[Glyph]) -> Option<usize> {
+    #[cfg(test)]
+    MATCH_ATTEMPTS.with(|attempts| attempts.set(attempts.get() + 1));
+    prefix_match(&clause[at..], pattern)
+}
+
 /// [`hide`], with `marker` in place of each value.
 fn hide_as(
     clause: &str,
@@ -1061,15 +1144,17 @@ fn hide_as(
 ) -> (String, bool) {
     let private = open::private_part(clause);
     let cut = private.map_or(clause.len(), |(at, _)| at);
+    let part_starts = Starts::new(parts);
+    let word_starts = Starts::new(words);
     let mut spans: Vec<(usize, usize)> = clause
         .char_indices()
-        .flat_map(|(at, _)| {
-            parts
-                .iter()
-                .filter_map(move |part| prefix_match(&clause[at..], part))
+        .flat_map(|(at, c)| {
+            part_starts
+                .at(c)
+                .filter_map(move |part| attempt_match(clause, at, part))
                 .chain(
-                    words
-                        .iter()
+                    word_starts
+                        .at(c)
                         .filter_map(move |word| whole_match(clause, at, word, "")),
                 )
                 .filter(|length| *length > 0)
@@ -1128,13 +1213,14 @@ fn leaks(logged: &str, values: &[Vec<Glyph>]) -> bool {
     })
 }
 
-/// The byte length of the start of `haystack` that equals `needle`, ignoring case.
-/// A [`Glyph::Unknown`] in `needle` matches any one character.
+/// The byte length of the start of `haystack` that equals `needle`, ignoring case and
+/// compatibility width (see [`folded`]). A [`Glyph::Unknown`] in `needle` matches any
+/// one character.
 fn prefix_match(haystack: &str, needle: &[Glyph]) -> Option<usize> {
     let mut wanted = needle
         .iter()
         .flat_map(|glyph| match glyph {
-            Glyph::Known(c) => c.to_lowercase().map(Glyph::Known).collect::<Vec<_>>(),
+            Glyph::Known(c) => folded(*c).map(Glyph::Known).collect::<Vec<_>>(),
             Glyph::Unknown => vec![Glyph::Unknown],
         })
         .peekable();
@@ -1147,13 +1233,26 @@ fn prefix_match(haystack: &str, needle: &[Glyph]) -> Option<usize> {
         if wanted.next_if_eq(&Glyph::Unknown).is_some() {
             continue;
         }
-        for lower in character.to_lowercase() {
+        for lower in folded(character) {
             if wanted.next() != Some(Glyph::Known(lower)) {
                 return None;
             }
         }
     }
     wanted.peek().is_none().then_some(length)
+}
+
+/// One character as [`prefix_match`] compares it: the compatibility form NFKC gives
+/// the width variants, a fullwidth ASCII form as its ASCII character and the
+/// ideographic space as a space, then lowercased. It stays one character per
+/// character, so a match's byte span in the text is unchanged.
+fn folded(c: char) -> impl Iterator<Item = char> {
+    let c = match c {
+        '\u{3000}' => ' ',
+        '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+        _ => c,
+    };
+    c.to_lowercase()
 }
 
 /// What the action was, never with the text it typed.
@@ -1505,6 +1604,7 @@ mod tests {
             suggested: false,
             dialog: None,
             menu_opened: false,
+            changed_while_waiting: false,
         }
     }
 
@@ -1933,6 +2033,16 @@ mod tests {
             unknown.note_key(keys);
         }
         assert_eq!(unknown.hide("Save draft"), "Save draft");
+    }
+
+    /// A run that starts with a shifted key's unknown character is matched too: a
+    /// pattern whose first character is unknown is tried at every position.
+    #[test]
+    fn a_typed_run_starting_with_a_shifted_key_matches_whatever_it_typed() {
+        let mut typed = Typed::default();
+        typed.note_key("Shift+1");
+        typed.note_key("7");
+        assert_eq!(typed.hide("Submit !7"), "Submit [typed text hidden]");
     }
 
     /// A typed U+FFFD is a character like any other, never a key of unknown character.
@@ -3233,6 +3343,120 @@ mod tests {
             hide_noted("Downloads", &["Keep Downloads tidy".to_owned()]),
             NOTE_TEXT
         );
+    }
+
+    /// An app may show a note's name with the spaces run together, as "PriyaRaman"
+    /// for a note "Priya Raman", so a glued name is hidden too.
+    #[test]
+    fn a_glued_note_name_is_hidden() {
+        let noted = ["My manager is Priya Raman".to_owned()];
+        assert_eq!(
+            hide_noted("PriyaRaman stamp", &noted),
+            format!("{NOTE_TEXT} stamp")
+        );
+        assert_eq!(hide_noted("priyaraman", &noted), NOTE_TEXT);
+    }
+
+    /// The note's own letters may be fullwidth while the app shows ASCII: the glued
+    /// run is compared by characters, not by bytes, so it is still hidden.
+    #[test]
+    fn a_glued_name_from_a_fullwidth_note_is_hidden() {
+        assert_eq!(
+            hide_noted(
+                "PriyaRaman stamp",
+                &["My manager is Ｐｒｉｙａ Ｒａｍａｎ".to_owned()]
+            ),
+            format!("{NOTE_TEXT} stamp")
+        );
+    }
+
+    /// A name glued across a lowercase particle is hidden too, though the particle
+    /// alone is a common word the log keeps.
+    #[test]
+    fn a_glued_note_name_with_a_lowercase_particle_is_hidden() {
+        assert_eq!(
+            hide_noted("MariadoCarmo stamp", &["Maria do Carmo".to_owned()]),
+            format!("{NOTE_TEXT} stamp")
+        );
+    }
+
+    #[test]
+    fn a_glued_name_across_a_common_word_is_hidden() {
+        assert_eq!(
+            hide_noted("BankofAmerica", &["Bank of America".to_owned()]),
+            NOTE_TEXT
+        );
+    }
+
+    /// A name can be shown in another character width, as "Ｐｒｉｙａ" for a note
+    /// "Priya", so both sides are compared under a compatibility fold.
+    #[test]
+    fn a_fullwidth_note_name_is_hidden() {
+        assert_eq!(
+            hide_noted("Ｐｒｉｙａ stamp", &["Priya".to_owned()]),
+            NOTE_TEXT
+        );
+        assert_eq!(
+            hide_noted("ＰｒｉｙａＲａｍａｎ", &["Priya Raman".to_owned()]),
+            NOTE_TEXT
+        );
+    }
+
+    /// A run of three or more words is still hidden though only adjacent pairs are
+    /// matched: the pair spans touch, and hide_as merges them into the run's span.
+    #[test]
+    fn a_glued_run_of_three_words_is_hidden() {
+        let noted = ["My manager is Priya Devi Raman".to_owned()];
+        assert_eq!(hide_noted("PriyaDeviRaman", &noted), NOTE_TEXT);
+        assert_eq!(
+            hide_noted("xPriyaDeviRamany", &noted),
+            format!("x{NOTE_TEXT}y")
+        );
+    }
+
+    /// Only runs of two or more words are glued, as before: a lone word is hidden only
+    /// where it stands whole (see [`note_words`]), so the common "of" stays.
+    #[test]
+    fn a_single_word_is_not_hidden_as_a_glued_run() {
+        let noted = ["Bank of America".to_owned()];
+        assert_eq!(hide_noted("of", &noted), "of");
+        assert_eq!(hide_noted("the of", &noted), "the of");
+    }
+
+    /// Notes like a full store's: about 1000 characters each, of words the labels below
+    /// share none of.
+    fn many_notes(count: usize) -> Vec<String> {
+        let words = [
+            "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india",
+            "juliet", "kilo", "lima", "mike", "november", "oscar", "papa",
+        ];
+        (0..count)
+            .map(|n| {
+                let mut note = String::new();
+                let mut i = n;
+                while note.len() < 990 {
+                    note.push_str(words[i % words.len()]);
+                    note.push_str(&format!("{} ", i % 97));
+                    i += 7;
+                }
+                note
+            })
+            .collect()
+    }
+
+    /// Masking a long label stays fast, counted rather than timed so the bound is the
+    /// same on every machine and CI cannot flake it: the label positions are tried
+    /// against only the patterns that can start there: 104,416 matches tried here,
+    /// where #152's every-run masking tried 79,085,784.
+    #[test]
+    fn hiding_notes_in_a_long_label_stays_fast() {
+        let notes = many_notes(100);
+        let label = "Quarterly planning document for the regional team - draft ".repeat(4);
+        MATCH_ATTEMPTS.with(|attempts| attempts.set(0));
+        let hidden = hide_noted(&label, &notes);
+        let attempts = MATCH_ATTEMPTS.with(std::cell::Cell::get);
+        assert_eq!(hidden, label, "these notes share no word with the label");
+        assert!(attempts < 1_000_000, "{attempts} match attempts");
     }
 
     #[test]

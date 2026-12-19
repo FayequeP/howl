@@ -901,6 +901,9 @@ mod tests {
         }
         struct Shown(Vec<Preview>);
         impl Presenter for Shown {
+            fn waits(&self) -> u64 {
+                0
+            }
             fn about_to_act(&mut self, preview: &Preview) -> Proceed {
                 self.0.push(preview.clone());
                 Proceed::Act
@@ -1159,6 +1162,10 @@ mod tests {
             ModelSettings::ChatGpt {
                 account: "account".into(),
                 model: "gpt-5".into(),
+            },
+            ModelSettings::OpenCode {
+                model: "a-long-opencode/model-name-v2".into(),
+                go: true,
             },
         ] {
             state.models = Some(settings.clone());

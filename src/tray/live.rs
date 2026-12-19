@@ -436,6 +436,10 @@ $form.Add_Shown($report)
     }
 
     impl Presenter for Watcher<'_> {
+        fn waits(&self) -> u64 {
+            0
+        }
+
         fn stopped(&self) -> bool {
             false
         }

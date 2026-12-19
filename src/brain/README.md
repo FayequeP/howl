@@ -5,9 +5,11 @@
 `models::open(settings, credentials)` returns a `PlannerModel` that
 implements `planner::Model` for the saved `ModelSettings`, or `None` when
 the choice is `Off` (the default). Providers: ChatGPT sign-in (Responses API
-with the plan token from `siwc`), an OpenAI-compatible service with the
-user's key (streamed chat completions), Anthropic with the user's key
-(streamed Messages API), and an OpenAI-compatible server on loopback.
+with the plan token from `siwc`), OpenCode sign-in (a Console API key checked
+against OpenCode's model list, then streamed chat completions at its
+inference gateway), an OpenAI-compatible service with the user's key
+(streamed chat completions), Anthropic with the user's key (streamed Messages
+API), and an OpenAI-compatible server on loopback.
 
 - Settings live in `%LOCALAPPDATA%\HowlPC\models.json` (`SettingsFile`);
   `switch_on` validates, saves a key if given, and refuses to switch on
