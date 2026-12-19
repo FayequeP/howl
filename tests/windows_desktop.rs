@@ -1249,18 +1249,17 @@ fn typing_then_invoking_save_commits_a_lost_focus_binding() {
     let pid = process.0.id();
     let (mut reader, _events, mut executor) =
         until("the WPF fixture window", || NativeUi::for_process(pid).ok());
-    let find = |reader: &mut NativeUi, name: &str, role: Role| {
-        until("the WPF fixture's control", || {
-            reader
-                .snapshot()
-                .elements
-                .into_iter()
+    // Both references come from one snapshot: a new snapshot invalidates the old ones.
+    let (name, save) = until("the WPF fixture's controls", || {
+        let elements = reader.snapshot().elements;
+        let find = |name: &str, role: Role| {
+            elements
+                .iter()
                 .find(|element| element.name == name && element.role == role)
                 .map(|element| element.reference)
-        })
-    };
-    let name = find(&mut reader, "Name box", Role::Edit);
-    let save = find(&mut reader, "Save", Role::Button);
+        };
+        Some((find("Name box", Role::Edit)?, find("Save", Role::Button)?))
+    });
 
     executor
         .execute(
