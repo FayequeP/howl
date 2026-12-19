@@ -1102,6 +1102,89 @@ fn an_action_written_behind_a_failed_one_in_the_same_reply_does_not_play() {
 }
 
 #[test]
+fn a_retry_that_fails_again_holds_the_rest_of_its_reply() {
+    // Step 1 was held when reply 2 began, so act 2 may retry it. Act 2 also shows no
+    // change, so act 3 was written before that was seen and must not play.
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"Last name is Sharma"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":15,"text":"Sharma"}"#,
+            ])
+            .lines(&[
+                r#"{"act":2,"step":1,"do":"type","control":15,"text":"Sharma"}"#,
+                r#"{"act":3,"step":1,"do":"click","control":20}"#,
+            ])
+            .lines(&[r#"{"done":"The last name is Sharma."}"#])
+            .lines(&[r#"{"done":"The last name is Sharma."}"#])
+            .lines(&[r#"{"ask":"The last name will not take. What now?"}"#])
+    });
+    rig.screen = rig.screen.clone().ignore(15);
+    let mut task = task("Fill in the last name Sharma");
+
+    assert_eq!(
+        rig.run(&mut task),
+        Outcome::Asked("The last name will not take. What now?".into())
+    );
+    assert!(
+        !rig.executed()
+            .iter()
+            .any(|line| line.starts_with("exec act 3")),
+        "{:?}",
+        rig.executed()
+    );
+    assert!(
+        !rig.approver
+            .requests
+            .iter()
+            .any(|request| request.impact == Impact::Send),
+        "the Send question must never be asked"
+    );
+}
+
+#[test]
+fn an_old_format_retry_that_fails_again_holds_the_rest_of_its_reply() {
+    // The same, with a step line before the retry: the step-line reset must also end
+    // the one retry this reply gets.
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"Last name is Sharma"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":15,"text":"Sharma"}"#,
+            ])
+            .lines(&[
+                r#"{"step":1,"goal":"Last name is Sharma"}"#,
+                r#"{"act":2,"step":1,"do":"type","control":15,"text":"Sharma"}"#,
+                r#"{"act":3,"step":1,"do":"click","control":20}"#,
+            ])
+            .lines(&[r#"{"done":"The last name is Sharma."}"#])
+            .lines(&[r#"{"done":"The last name is Sharma."}"#])
+            .lines(&[r#"{"ask":"The last name will not take. What now?"}"#])
+    });
+    rig.screen = rig.screen.clone().ignore(15);
+    let mut task = task("Fill in the last name Sharma");
+
+    assert_eq!(
+        rig.run(&mut task),
+        Outcome::Asked("The last name will not take. What now?".into())
+    );
+    assert!(
+        !rig.executed()
+            .iter()
+            .any(|line| line.starts_with("exec act 3")),
+        "{:?}",
+        rig.executed()
+    );
+    assert!(
+        !rig.approver
+            .requests
+            .iter()
+            .any(|request| request.impact == Impact::Send),
+        "the Send question must never be asked"
+    );
+}
+
+#[test]
 fn the_step_limit_counts_a_step_whose_first_action_was_rejected() {
     let mut rig = Rig::new(|model| {
         model

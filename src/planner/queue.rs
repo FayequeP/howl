@@ -169,6 +169,7 @@ impl StepQueue {
                         return Err(format!("step {id} is done and cannot change"));
                     }
                     Some(_) => {
+                        self.held_at_start.retain(|&held| held != *id);
                         self.drop_queued(*id);
                         let step = self.step_mut(*id).expect("step exists");
                         step.goal.clone_from(goal);
@@ -223,6 +224,7 @@ impl StepQueue {
                         ));
                     }
                     Some(state) if state.holds() => {
+                        self.held_at_start.retain(|&held| held != step);
                         self.drop_queued(step);
                         let held = self.step_mut(step).expect("step exists");
                         held.state = StepState::Queued;
