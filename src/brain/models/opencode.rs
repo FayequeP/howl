@@ -18,26 +18,15 @@ pub const OPENCODE_KEYS_URL: &str = "https://opencode.ai/console";
 const MODELS_URL: &str = "https://opencode.ai/console/api/v1/models";
 const MAX_LIST_BYTES: u64 = 4 * 1024 * 1024;
 /// Long enough for a slow connection, short enough that the box never looks hung.
-const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One model the signed-in workspace can use from another app.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenCodeModel {
+    /// The id sent as the request's model, and what the model list shows.
     pub id: String,
-    pub name: String,
     /// A model of the OpenCode Go subscription rather than pay-as-you-go credit.
     pub go: bool,
-}
-
-impl OpenCodeModel {
-    /// The name as the model list shows it, with the plan when it is Go.
-    pub fn display(&self) -> String {
-        if self.go {
-            format!("{} (Go)", self.name)
-        } else {
-            self.name.clone()
-        }
-    }
 }
 
 /// Why signing in to OpenCode failed, with the words the Models window shows.
@@ -126,15 +115,22 @@ fn list(agent: &Agent, url: &str, key: &str) -> Result<Vec<OpenCodeModel>, SignI
         .into_with_config()
         .limit(MAX_LIST_BYTES)
         .read_to_vec()
-        .map_err(|_| SignInFailure::BadReply)?;
+        .map_err(|error| match error {
+            // A timeout or a reset after the headers is still not an answer.
+            ureq::Error::Timeout(_) | ureq::Error::Io(_) => SignInFailure::Unreachable,
+            _ => SignInFailure::BadReply,
+        })?;
     let list: Value = serde_json::from_slice(&bytes).map_err(|_| SignInFailure::BadReply)?;
     Ok(chat_models(&list))
 }
 
-/// Every chat model of the Go and pay-as-you-go providers, Go first. Connected
-/// providers (`console-*`) are left out: each has its own base URL and key, so it
-/// cannot be used through the OpenCode inference address. Entries OpenCode marks as
-/// something other than chat, and ids that cannot be a model name, are left out too.
+/// Every usable chat model of the Go and pay-as-you-go providers, Go first.
+/// Connected providers (`console-*`) are left out: each has its own base URL and
+/// key, so it cannot be used through the OpenCode inference address. Free-tier
+/// models are left out of the pay-as-you-go provider because OpenCode serves them
+/// only to its own app and refuses other clients (its docs, research.md). Entries
+/// OpenCode marks as something other than chat, and ids that cannot be a model
+/// name, are left out too.
 fn chat_models(list: &Value) -> Vec<OpenCodeModel> {
     [("opencode-go", true), ("opencode", false)]
         .into_iter()
@@ -144,13 +140,10 @@ fn chat_models(list: &Value) -> Vec<OpenCodeModel> {
                 .into_iter()
                 .flatten()
                 .filter_map(move |(id, model)| {
-                    (model["type"] == "chat" && validate_model(id).is_ok()).then_some(
-                        OpenCodeModel {
-                            id: id.clone(),
-                            name: model["name"].as_str().unwrap_or(id).to_owned(),
-                            go,
-                        },
-                    )
+                    let price = |side: &str| model["cost"]["text"][side]["price"].as_f64();
+                    let free = !go && price("input") == Some(0.0) && price("output") == Some(0.0);
+                    (model["type"] == "chat" && !free && validate_model(id).is_ok())
+                        .then_some(OpenCodeModel { id: id.clone(), go })
                 })
         })
         .collect()
