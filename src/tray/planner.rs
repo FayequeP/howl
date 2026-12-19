@@ -956,32 +956,6 @@ impl State<'_, '_> {
         (self.people.stopped)()
     }
 
-    /// The control with `id` in the latest read.
-    fn element_of(&self, id: u32) -> Option<&Element> {
-        let read = self.last.as_ref()?;
-        let reference = read.refs.get(&id)?;
-        read.snapshot
-            .elements
-            .iter()
-            .find(|element| element.reference == *reference)
-    }
-
-    /// The control `op` acts on in the latest read.
-    fn element(&self, op: &Op) -> Option<&Element> {
-        self.element_of(op.control()?)
-    }
-
-    /// Whether `app` repeats, or starts, a window title the task listed or read.
-    fn quotes_a_window(&self, app: &str) -> bool {
-        self.naming().quotes_a_window(app)
-    }
-
-    /// Whether `text` repeats or holds a window title the task listed or read, as
-    /// [`activity_log::names_a_window`] judges it.
-    fn names_a_window(&self, text: &str) -> bool {
-        self.naming().names_a_window(text)
-    }
-
     /// A control's name as [`log_control`] names it in this task.
     fn log_control(&self, name: &str, role: Role, operation: Option<&Operation>) -> String {
         self.naming().log_control(name, role, operation)
@@ -1012,12 +986,6 @@ impl State<'_, '_> {
     /// documents it.
     fn log_words(&self, op: &Op) -> (String, String, String) {
         self.naming().log_words(op)
-    }
-
-    /// The controls `op` acts on in the latest read, named for the activity log as
-    /// [`activity_log::control_text`] names them against the user's own words.
-    fn control_name(&self, op: &Op) -> Option<String> {
-        self.naming().control_name(op)
     }
 
     /// `controls`, by name and role, named for the activity log.
@@ -2099,7 +2067,14 @@ impl Operator for TaskOperator<'_, '_> {
         if now.name == planned.target.name && now.role == planned.target.role {
             return AfterWait::Act;
         }
-        let Some(control) = self.action.op.control() else {
+        // The control the outline was about: for a drag end, the one the fresh
+        // element belongs to, not the drag's first control.
+        let Some(control) = self.last.as_ref().and_then(|read| {
+            read.refs
+                .iter()
+                .find(|(_, reference)| **reference == planned.target.reference)
+                .map(|(id, _)| *id)
+        }) else {
             return AfterWait::Act;
         };
         let mut table = self.table.clone();
@@ -4278,6 +4253,14 @@ mod tests {
     /// A drag moves its source out of the window, unless the window is silent: then
     /// nothing moves. Other gestures are not used here.
     impl GestureExecutor for Window {
+        fn identity(&mut self, element: ElementRef) -> Option<Vec<i32>> {
+            self.at(element).map(|(id, ..)| vec![*id])
+        }
+
+        fn screen(&mut self) -> Option<Snapshot> {
+            Some(self.snapshot())
+        }
+
         fn click(
             &mut self,
             _: ElementRef,
@@ -10220,6 +10203,23 @@ mod tests {
         )
     }
 
+    /// The user presses Go on each preview that waits, after `change` at the `at`th.
+    fn go_on_every(at: usize, change: impl FnOnce()) -> impl Fn(&TaskControls, usize) {
+        let change = Cell::new(Some(change));
+        let gos = Cell::new(0);
+        move |controls, _shown| {
+            if controls.step.is_waiting() {
+                gos.set(gos.get() + 1);
+                if gos.get() == at
+                    && let Some(change) = change.take()
+                {
+                    change();
+                }
+                assert!(controls.step.answer(true), "a step was waiting for Go");
+            }
+        }
+    }
+
     /// The user presses Go on each preview that waits, after `change` at the first.
     fn go_after(change: impl FnOnce()) -> impl Fn(&TaskControls, usize) {
         let change = Cell::new(Some(change));
@@ -15756,6 +15756,62 @@ mod tests {
             );
             assert!(fields.contains(&"action: drag"), "{line}");
         }
+    }
+
+    /// The drop target was renamed to a bin while the preview waited: Howl asks as a
+    /// delete, with the current name, before Go runs the drag.
+    #[test]
+    fn a_drop_target_renamed_to_a_bin_during_preview_asks_as_a_delete_before_go() {
+        let mut rig = explorer_rig();
+        let live = changes_while_waiting(&mut rig, 1);
+        let controls = std::sync::Arc::new(TaskControls::new(ActivityLog::new(None)));
+        let (ended, questions, _) = preview_run(
+            &mut rig,
+            &mut task("move Report.txt into Archive"),
+            &mut drag_onto(2),
+            Answer::Approved,
+            &controls,
+            go_on_every(1, || {
+                *live.borrow_mut() = Some(Live::Renamed("Recycle Bin".into()))
+            }),
+        );
+        let asked = questions
+            .iter()
+            .find(|question| question.reason == Impact::Delete.reason())
+            .unwrap_or_else(|| panic!("no delete question: {questions:?}"));
+        assert!(
+            asked.description.contains("\"Recycle Bin\""),
+            "the question shows the current name: {}",
+            asked.description
+        );
+        assert_eq!(rig.actions(), ["drag Report.txt onto Recycle Bin"]);
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified),
+            "{}",
+            ended.result.message
+        );
+    }
+
+    /// The drop target disappeared while the preview waited: nothing is dragged.
+    #[test]
+    fn a_drag_whose_target_disappeared_while_waiting_is_not_run() {
+        let mut rig = explorer_rig();
+        let live = changes_while_waiting(&mut rig, 1);
+        let controls = std::sync::Arc::new(TaskControls::new(ActivityLog::new(None)));
+        let (ended, _, _) = preview_run(
+            &mut rig,
+            &mut task("move Report.txt into Archive"),
+            &mut drag_onto(2),
+            Answer::Approved,
+            &controls,
+            go_on_every(1, || *live.borrow_mut() = Some(Live::Gone)),
+        );
+        assert!(rig.actions().is_empty(), "{:?}", rig.actions());
+        assert_eq!(
+            ended.result.message,
+            "The screen changed while Howl was waiting. Nothing was run for this step."
+        );
     }
 
     #[test]

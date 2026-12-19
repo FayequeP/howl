@@ -521,6 +521,84 @@ impl GestureOperator for GestureSide<'_, '_> {
     fn paused(&self) -> bool {
         self.operator.paused()
     }
+
+    /// The drag's ends were outlined and may have waited for the user: read the ends
+    /// and the screen again, and let the operator judge each end as it is now. The
+    /// drag then runs on the current controls, because the old references belong to
+    /// the snapshot the fresh read replaced.
+    fn recheck_ends(
+        &mut self,
+        executor: &mut dyn gesture::GestureExecutor,
+        ends: &[ElementRef],
+    ) -> Result<Option<Vec<ElementRef>>, GestureStop> {
+        if !self.operator.waits_for_screen() {
+            return Ok(None);
+        }
+        // Read what each end is before reading the screen again: a fresh read
+        // replaces the snapshot the ends are from.
+        let identities: Vec<_> = ends.iter().map(|end| executor.identity(*end)).collect();
+        let Some(screen) = executor.screen() else {
+            return Ok(None);
+        };
+        let mut fresh = Vec::new();
+        for (end, identity) in ends.iter().zip(identities) {
+            let Some(old) = self
+                .report
+                .before
+                .elements
+                .iter()
+                .find(|element| element.reference == *end)
+                .cloned()
+            else {
+                return Err(GestureStop::Failed(GestureError::StaleTarget));
+            };
+            let found = match &identity {
+                Some(identity) => screen
+                    .elements
+                    .iter()
+                    .find(|candidate| {
+                        candidate.role == old.role
+                            && executor.identity(candidate.reference).as_ref() == Some(identity)
+                    })
+                    .cloned(),
+                // Without an identity, one control of the same name and role is
+                // taken as the same one; anything else is treated as gone.
+                None => match screen
+                    .elements
+                    .iter()
+                    .filter(|candidate| candidate.name == old.name && candidate.role == old.role)
+                    .collect::<Vec<_>>()
+                    .as_slice()
+                {
+                    [only] => Some((*only).clone()),
+                    _ => None,
+                },
+            };
+            let after = self.operator.recheck(
+                &Planned {
+                    target: &old,
+                    operation: &CLICK,
+                    gesture: Some(self.gesture),
+                    words: Some(&self.words),
+                    impact: Impact::Routine,
+                    bounds: None,
+                    approved: false,
+                },
+                found.as_ref(),
+                &screen,
+            );
+            match after {
+                AfterWait::Act | AfterWait::Approved => {}
+                AfterWait::Confirm(impact) => return Err(GestureStop::Declined(impact)),
+                AfterWait::Stop => return Err(GestureStop::Failed(GestureError::Stopped)),
+            }
+            let Some(found) = found else {
+                return Err(GestureStop::Failed(GestureError::Stopped));
+            };
+            fresh.push(found.reference);
+        }
+        Ok(Some(fresh))
+    }
 }
 
 impl InstructionLoop<'_> {

@@ -18,7 +18,7 @@ use crate::{
     commands::same_name,
     safety::windows::is_password_field,
     uia::{
-        contract::{Bounds, ElementRef, Role},
+        contract::{Bounds, ElementRef, Role, Snapshot},
         native::{Observation, current_runtime_id},
     },
 };
@@ -526,6 +526,14 @@ fn found_role(element: &IUIAutomationElement) -> Role {
 }
 
 impl GestureExecutor for NativeExecutor {
+    fn identity(&mut self, element: ElementRef) -> Option<Vec<i32>> {
+        self.session.identity(element)
+    }
+
+    fn screen(&mut self) -> Option<Snapshot> {
+        Some(self.session.snapshot())
+    }
+
     fn found_at(&mut self, point: (i32, i32)) -> Option<Found> {
         if !in_window(self.session.window, point) {
             return None;
