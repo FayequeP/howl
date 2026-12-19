@@ -85,6 +85,9 @@ pub struct StepQueue {
     guessed_away: bool,
     /// Every action handed to the executor, in the order it was sent.
     sent: Vec<ActId>,
+    /// The steps that held the plan when the reply being read began: only these has
+    /// the model seen fail, so only these may be retried by an action alone.
+    held_at_start: Vec<StepId>,
 }
 
 impl StepQueue {
@@ -143,6 +146,16 @@ impl StepQueue {
         result
     }
 
+    /// A reply begins: remember the steps it has been told did not finish.
+    pub fn begin_reply(&mut self) {
+        self.held_at_start = self
+            .steps
+            .iter()
+            .filter(|step| step.state.holds())
+            .map(|step| step.id)
+            .collect();
+    }
+
     /// The reply has ended: no step is still being written.
     pub fn close(&mut self) {
         self.open = None;
@@ -180,6 +193,15 @@ impl StepQueue {
                     ));
                 }
                 let step = action.step;
+                if action.name.is_none()
+                    && let Some(control) = action
+                        .op
+                        .controls()
+                        .into_iter()
+                        .find(|&control| table.control(control).is_none())
+                {
+                    return Err(format!("control {control} is not in the controls table"));
+                }
                 match self.step(step).map(|step| step.state.clone()) {
                     None => self.steps.push(Step {
                         id: step,
@@ -195,6 +217,11 @@ impl StepQueue {
                             "step {step} is cancelled; write its step line again to reuse it"
                         ));
                     }
+                    Some(state) if state.holds() && !self.held_at_start.contains(&step) => {
+                        return Err(format!(
+                            "step {step} did not finish; write its step line again to retry it"
+                        ));
+                    }
                     Some(state) if state.holds() => {
                         self.drop_queued(step);
                         let held = self.step_mut(step).expect("step exists");
@@ -202,15 +229,6 @@ impl StepQueue {
                         held.acts.clear();
                     }
                     Some(_) => {}
-                }
-                if action.name.is_none()
-                    && let Some(control) = action
-                        .op
-                        .controls()
-                        .into_iter()
-                        .find(|&control| table.control(control).is_none())
-                {
-                    return Err(format!("control {control} is not in the controls table"));
                 }
                 self.last_act = action.id;
                 self.step_mut(step)
@@ -769,7 +787,9 @@ mod tests {
         assert_eq!(queue.next(), Next::Run(1));
         queue.record(1, ActState::Unverified);
         assert_eq!(queue.next(), Next::Held(1));
-        // A retry without the step line resets the held step and takes the next act.
+        // A retry without the step line, in the next reply, resets the held step and
+        // takes the next act.
+        queue.begin_reply();
         apply(&mut queue, r#"{"act":3,"step":1,"do":"click","control":1}"#).unwrap();
         assert_eq!(queue.next(), Next::Run(3));
         queue.record(3, ActState::Verified("clicked".into()));

@@ -315,6 +315,7 @@ Problems, in the words Howl uses (`<...>` is filled in):
 | `step <n> is not in the plan` | cancel for an undeclared step |
 | `step <n> is done and cannot change` | Replace, cancel or add to a done step |
 | `step <n> is cancelled; write its step line again to reuse it` | act for a cancelled step |
+| `step <n> did not finish; write its step line again to retry it` | act alone on a step that was not already held when the reply began |
 | `act <n> is used already; the next act id is <m>` | Act id not new |
 | `control <n> is not in the controls table` | Unknown control |
 | `"<do>" needs "control" or "name"` | click, type or toggle with neither |

@@ -417,6 +417,7 @@ impl Task {
             self.reply_moved = None;
             self.replan = false;
 
+            self.queue.begin_reply();
             let mut parser = ReplyParser::new();
             let mut stream = model.reply(&prompt);
             self.writing = true;

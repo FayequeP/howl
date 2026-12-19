@@ -1024,6 +1024,132 @@ fn a_held_step_is_retried_without_a_step_line() {
 }
 
 #[test]
+fn a_failed_step_is_not_retried_by_an_action_written_before_its_failure_was_seen() {
+    // Act 2 was written in the same reply as act 1, before the model saw act 1's
+    // typing show no change. It must not count as a retry of step 1.
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"Last name is Sharma"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":15,"text":"Sharma"}"#,
+                r#"{"act":2,"step":1,"do":"click","control":21}"#,
+            ])
+            .lines(&[r#"{"done":"The last name is Sharma."}"#])
+            .lines(&[r#"{"done":"The last name is Sharma."}"#])
+            .lines(&[r#"{"ask":"The last name will not take. What now?"}"#])
+    });
+    rig.screen = rig.screen.clone().ignore(15);
+    let mut task = task("Fill in the last name Sharma");
+
+    let outcome = rig.run(&mut task);
+
+    assert_ne!(outcome, Outcome::Done("The last name is Sharma.".into()));
+    assert_eq!(rig.executed(), [r#"exec act 1: type 15 "Sharma""#]);
+    assert!(rig.prompt(2).contains("Step 1 did not finish."));
+}
+
+#[test]
+fn a_failed_step_is_not_retried_blind_after_an_act_on_another_step() {
+    // The blind retry comes after an act on another step, so the held step is no
+    // longer the one being written.
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"Last name is Sharma"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":15,"text":"Sharma"}"#,
+                r#"{"act":2,"step":2,"do":"type","control":16,"text":"p@x.com"}"#,
+                r#"{"act":3,"step":1,"do":"click","control":21}"#,
+            ])
+            .lines(&[r#"{"done":"The last name is Sharma."}"#])
+            .lines(&[r#"{"done":"The last name is Sharma."}"#])
+            .lines(&[r#"{"ask":"The last name will not take. What now?"}"#])
+    });
+    rig.screen = rig.screen.clone().ignore(15);
+    let mut task = task("Fill in the last name Sharma and the email");
+
+    assert_eq!(
+        rig.run(&mut task),
+        Outcome::Asked("The last name will not take. What now?".into()),
+        "as on main: the blind retry is refused, not played"
+    );
+}
+
+#[test]
+fn an_action_written_behind_a_failed_one_in_the_same_reply_does_not_play() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"The message is sent"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":15,"text":"Sharma"}"#,
+                r#"{"act":2,"step":1,"do":"click","control":20}"#,
+            ])
+            .lines(&[r#"{"done":"Sent it."}"#])
+            .lines(&[r#"{"ask":"What now?"}"#])
+    });
+    rig.screen = rig.screen.clone().ignore(15);
+    let mut task = task("Send the message to Sharma");
+
+    rig.run(&mut task);
+
+    assert_eq!(rig.executed(), [r#"exec act 1: type 15 "Sharma""#]);
+    assert!(
+        !rig.approver
+            .requests
+            .iter()
+            .any(|request| request.impact == Impact::Send),
+        "the Send question must never be asked"
+    );
+}
+
+#[test]
+fn the_step_limit_counts_a_step_whose_first_action_was_rejected() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[r#"{"act":1,"step":1,"do":"type","control":99,"text":"Priya"}"#])
+            .lines(&[r#"{"act":2,"step":1,"do":"type","control":14,"text":"Priya"}"#])
+            .lines(&[r#"{"act":3,"step":2,"do":"type","control":15,"text":"Sharma"}"#])
+            .lines(&[r#"{"done":"Filled in the name."}"#])
+    });
+    let limits = Limits {
+        max_steps: 1,
+        ..Limits::default()
+    };
+    let mut task = Task::new("Fill in Priya Sharma", limits);
+
+    assert_eq!(rig.run(&mut task), Outcome::Stuck(Stuck::StepLimit(1)));
+    assert_eq!(
+        rig.screen.value(15),
+        "",
+        "no second step ran past the limit"
+    );
+}
+
+#[test]
+fn a_rejected_act_leaves_a_held_step_held() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"The last name is filled"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":15,"text":"Sharma"}"#,
+            ])
+            .lines(&[r#"{"act":2,"step":1,"do":"type","control":99,"text":"Sharma"}"#])
+            .lines(&[r#"{"cancel":1}"#])
+            .lines(&[r#"{"done":"Gave up."}"#])
+    });
+    rig.screen = rig.screen.clone().ignore(15);
+    let mut task = task("Fill in the last name");
+
+    rig.run(&mut task);
+
+    let third = rig.prompt(3);
+    assert!(third.contains("Step 1 did not finish."), "{third}");
+    assert!(
+        third.contains("step 1 unverified (act 1 showed no change)"),
+        "{third}"
+    );
+}
+
+#[test]
 fn the_step_limit_counts_a_step_an_act_declares() {
     let mut rig = Rig::new(|model| {
         model.lines(&[

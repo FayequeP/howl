@@ -492,6 +492,36 @@ mod tests {
     }
 
     #[test]
+    fn a_held_key_press_is_retried_without_another_key_press() {
+        let snapshot = Snapshot {
+            version: 1,
+            window: "Untitled - Notepad".into(),
+            window_id: None,
+            controls: Vec::new(),
+            focus: None,
+        };
+        let prompt = build(&TurnInput {
+            instructions: &["save".to_owned()],
+            snapshot: &snapshot,
+            new_controls: &[],
+            plan: "Plan: empty",
+            feedback: None,
+            next_step: 2,
+            next_act: 5,
+            blocked: Some(Blocked::Held(1)),
+            retry_without_keys: true,
+            lookahead: false,
+            windows: &[],
+            notes: None,
+            vision: false,
+            image: None,
+        });
+        assert!(prompt.user.contains(
+            "Step 1 did not finish. Start your reply with step 1 again and a different action, or cancel it. A key press shows no change here, so click or type instead."
+        ));
+    }
+
+    #[test]
     fn the_rules_say_a_key_press_that_selects_text_can_be_seen() {
         assert!(SYSTEM.contains("ctrl+a to select all text in the focused field"));
         assert!(SYSTEM.contains("or the focused text or selection, changes"));

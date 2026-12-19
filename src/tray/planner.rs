@@ -3126,6 +3126,7 @@ fn reply_problem(problem: &str) -> &str {
         "step N is not in the plan",
         "step N is done and cannot change",
         "step N is cancelled; write its step line again to reuse it",
+        "step N did not finish; write its step line again to retry it",
         "act N is used already; the next act id is N",
         "it is longer than N bytes",
         "the reply is empty; write at least one line",
