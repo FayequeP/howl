@@ -131,7 +131,7 @@ there, and `howl-tray` only prints that it requires Windows.
 
 | Job | Runs on | What a green result means |
 | --- | --- | --- |
-| `check` | Windows | Formatting, Clippy and the workspace tests pass; one of them has the system voice that speaks replies turn "Done." into audio in memory, not the speakers. Tests marked `#[ignore]` do not run: real keyboard input, live OCR, the real speech engine and the 20 browser workflows. |
+| `check` | Windows | Formatting, Clippy and the workspace tests pass; one of them has the system voice that speaks replies turn "Done." into audio in memory, not the speakers. Tests marked `#[ignore]` do not run: real keyboard input, live OCR, the real speech recogniser (Vosk) and the 20 browser workflows. |
 | `check-linux` | Linux | The same three commands pass for the portable code. |
 | `windows-tasks` | Windows | The live suite below passed, a guide's annotations let the mouse through and left the foreground window in front, and each annotated guide state of the overlay example changed the screen. Its `overlay-guide-screenshots` artifact holds the captures; nothing checks them by eye. |
 | `voice-capture-probe` | Windows | Only that the probe ran. It reports whether a tone played on the runner reaches Howl's microphone. It is not a voice test. |
