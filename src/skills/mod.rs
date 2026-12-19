@@ -299,6 +299,8 @@ impl SkillStore for FileSkills {
         self.write_error = match self.commit(|tasks, needs_saving_again| {
             if format::needs_saving_again(&task) {
                 needs_saving_again.insert(task.name.clone());
+            } else {
+                needs_saving_again.remove(&task.name);
             }
             tasks.insert(task.name.clone(), task);
             Ok(())

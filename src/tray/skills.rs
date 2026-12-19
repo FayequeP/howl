@@ -901,19 +901,17 @@ mod tests {
         path
     }
 
-    fn replay_saved(store: &dyn TaskStore) -> (Ran, Journal) {
-        let mut journal = Journal::default();
-        let ran = replay(
+    fn replay_saved(store: &dyn TaskStore, journal: &mut Journal) -> Ran {
+        replay(
             store,
             "my saved task",
             false,
-            &mut journal,
+            journal,
             &mut NoPresenter,
             &ActivityLog::new(None),
             &|_| {},
             &|| false,
-        );
-        (ran, journal)
+        )
     }
 
     #[test]
@@ -921,7 +919,8 @@ mod tests {
         let path = old_format_file("no-replay");
         let store = FileSkills::open(&path).unwrap();
         assert_eq!(store.list().len(), 1, "the saved-task list still shows it");
-        let (ran, journal) = replay_saved(&store);
+        let mut journal = Journal::default();
+        let ran = replay_saved(&store, &mut journal);
         assert_eq!(ran.finished.outcome, Some(StepOutcome::Stopped));
         assert_eq!(ran.finished.detail, session::SAVE_IT_AGAIN);
         assert!(journal.entries().is_empty(), "no step ran");
@@ -933,7 +932,7 @@ mod tests {
     fn an_old_format_saved_task_says_save_it_again() {
         let path = old_format_file("says");
         let store = FileSkills::open(&path).unwrap();
-        let (ran, _) = replay_saved(&store);
+        let ran = replay_saved(&store, &mut Journal::default());
         assert_eq!(
             ran.finished.detail,
             "This saved task was made by an older version of Howl. Run it once yourself and save it again."
@@ -942,11 +941,33 @@ mod tests {
     }
 
     #[test]
+    fn an_old_format_saved_task_keeps_the_steps_just_run() {
+        let path = old_format_file("keeps-journal");
+        let store = FileSkills::open(&path).unwrap();
+        let mut journal = Journal::default();
+        journal.note_step(
+            Some(WindowView {
+                title: "Untitled - Notepad".into(),
+                class: "Notepad".into(),
+                process: "notepad.exe".into(),
+            }),
+            Executed::Press("Ctrl+S".into()),
+            &StepOutcome::Completed(Verification::Verified),
+            Impact::Routine,
+            Instant::now(),
+        );
+        assert_eq!(journal.entries().len(), 1);
+        let _ = replay_saved(&store, &mut journal);
+        assert_eq!(journal.entries().len(), 1, "the steps just run are kept");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
     fn an_old_format_saved_task_file_is_left_unchanged() {
         let path = old_format_file("unchanged");
         let before = fs::read(&path).unwrap();
         let store = FileSkills::open(&path).unwrap();
-        let _ = replay_saved(&store);
+        let _ = replay_saved(&store, &mut Journal::default());
         assert_eq!(fs::read(&path).unwrap(), before);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
