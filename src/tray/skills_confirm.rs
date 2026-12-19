@@ -84,6 +84,25 @@ impl SavedStepQuestion {
     }
 }
 
+/// The saved-task delete prompt, asked from the command thread in a spoken
+/// "forget morning", but shown by the tray window: it watches Stop while it is
+/// open, as the tray menu's delete prompt does.
+pub struct DeleteQuestion {
+    pub question: String,
+    pub reply: mpsc::Sender<Answer>,
+}
+
+/// Ask the person to confirm deleting a saved task through the tray window, and
+/// wait for its answer. A stop while the box is open is never a yes.
+pub fn ask_delete_through(question: &str, post: &dyn Fn(Box<DeleteQuestion>)) -> bool {
+    let (reply, answer) = mpsc::channel();
+    post(Box::new(DeleteQuestion {
+        question: question.to_owned(),
+        reply,
+    }));
+    answer.recv() == Ok(Answer::Approved)
+}
+
 /// A step's description as the log writes it, built one part at a time: Howl's own
 /// words as they are, each part the person or an app gave without the text in `typed`
 /// or `value`, which the step types, and a control named as a step line names it. A
@@ -158,6 +177,19 @@ mod tests {
     use super::*;
     use crate::safety_controls::CONFIRM_TIMEOUT;
     use howlpc::skills::task::{Description, TaskOperation, TaskStep, Template};
+
+    #[test]
+    fn spoken_forget_uses_the_stop_aware_prompt() {
+        // The command thread asks the tray window, whose prompt watches Stop, and a
+        // stop while it is open is never a yes.
+        let asked = std::cell::RefCell::new(Vec::new());
+        let approved = ask_delete_through("Delete the saved task \"morning\"?", &|question| {
+            asked.borrow_mut().push(question.question.clone());
+            question.reply.send(Answer::Stopped).unwrap();
+        });
+        assert_eq!(*asked.borrow(), ["Delete the saved task \"morning\"?"]);
+        assert!(!approved, "a stop while the box is open is never a yes");
+    }
 
     fn request(value: Option<&str>) -> Confirmation {
         Confirmation {

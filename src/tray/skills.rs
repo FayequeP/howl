@@ -11,7 +11,7 @@ use crate::{
     reply_speech,
     safety_controls::{CONFIRM_TIMEOUT, StopCheck, native::confirm_yes_no},
     shell::{NAME_LIMIT, Presenter, Preview, brief, intent},
-    skills_confirm::ask_through,
+    skills_confirm::{ask_delete_through, ask_through},
     voice::{Finished, UpdateKind},
 };
 use howlpc::{
@@ -55,8 +55,7 @@ use windows::{
             UIA_DocumentControlTypeId, UIA_EditControlTypeId,
         },
         UI::WindowsAndMessaging::{
-            AppendMenuW, CreatePopupMenu, HMENU, IDYES, MB_DEFBUTTON2, MB_ICONWARNING,
-            MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MF_GRAYED, MF_POPUP, MF_STRING, MessageBoxW,
+            AppendMenuW, CreatePopupMenu, HMENU, MF_GRAYED, MF_POPUP, MF_STRING,
         },
     },
     core::{PCWSTR, w},
@@ -136,11 +135,13 @@ pub(super) fn menu_choice(id: usize, names: &[String]) -> Option<MenuChoice> {
 pub(super) fn delete_asking(
     owner: Option<HWND>,
     name: &str,
+    hint: Option<&str>,
     say: &dyn Fn(&'static str),
     stop: &StopCheck,
 ) -> SkillReply {
     delete_asking_with(name, say, &|question| unsafe {
-        confirm_yes_no(owner.unwrap_or_default(), question, CONFIRM_TIMEOUT, stop)
+        let question = crate::live_session::prompt(question, hint);
+        confirm_yes_no(owner.unwrap_or_default(), &question, CONFIRM_TIMEOUT, stop)
     })
 }
 
@@ -165,18 +166,6 @@ fn delete_asking_with(
             wolf: WolfState::Error,
             done: false,
         },
-    }
-}
-
-fn ask_yes_no(owner: Option<HWND>, question: &str, title: PCWSTR) -> bool {
-    let text = wide(question);
-    unsafe {
-        MessageBoxW(
-            owner,
-            PCWSTR(text.as_ptr()),
-            title,
-            MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
-        ) == IDYES
     }
 }
 
@@ -264,7 +253,9 @@ pub(super) fn handle(
             Some(task) => delete_asking_with(
                 &task.name.clone(),
                 &|text| post(UpdateKind::Speech(text)),
-                &|question| ask_yes_no(None, question, w!("Howl · Delete saved task")),
+                &|question| {
+                    ask_delete_through(question, &|question| post(UpdateKind::Delete(question)))
+                },
             ),
             None => SkillReply {
                 message: format!("No saved task is called \"{name}\"."),

@@ -187,7 +187,7 @@ impl Vosk {
                 1 => {
                     let json = (api.segment)(recognizer);
                     let text = text_field(json, "text")?;
-                    Ok(Some((text, last_word_ms(json))))
+                    Ok(Some((text, first_word_ms(json))))
                 }
                 _ => Err(VoiceUnavailable),
             }
@@ -244,8 +244,10 @@ impl Drop for Vosk {
     }
 }
 
-/// When the first word of a Vosk result began, in ms.
-fn last_word_ms(json: *const c_char) -> Option<u64> {
+/// When the first word of a Vosk result began, in ms: where the segment's sound
+/// started, so a segment holding Howl's reply and words after it still overlaps the
+/// reply. The last word's start would let the echo through.
+fn first_word_ms(json: *const c_char) -> Option<u64> {
     if json.is_null() {
         return None;
     }
@@ -253,7 +255,7 @@ fn last_word_ms(json: *const c_char) -> Option<u64> {
     let json = unsafe { CStr::from_ptr(json) };
     let value: Value = serde_json::from_slice(json.to_bytes()).ok()?;
     let words = value["result"].as_array()?;
-    let start = words.last()?["start"].as_f64()?;
+    let start = words.first()?["start"].as_f64()?;
     Some((start * 1000.0).round() as u64)
 }
 
@@ -268,4 +270,24 @@ unsafe fn text_field(json: *const c_char, key: &str) -> Result<String, VoiceUnav
         .as_str()
         .map(str::to_owned)
         .ok_or(VoiceUnavailable)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+
+    /// A segment is stamped where its sound began, not where its last word did: a
+    /// segment that holds Howl's reply and the user's words after it must still be
+    /// seen as overlapping the reply.
+    #[test]
+    fn a_segment_is_stamped_by_its_first_word() {
+        let json = CString::new(
+            r#"{"result":[{"start":1.17,"word":"this"},{"start":2.6,"word":"then"},{"start":4.2,"word":"save"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(first_word_ms(json.as_ptr()), Some(1170));
+        let empty = CString::new(r#"{"result":[]}"#).unwrap();
+        assert_eq!(first_word_ms(empty.as_ptr()), None);
+    }
 }
