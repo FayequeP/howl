@@ -182,9 +182,10 @@ fn listen(
                         }
                     }
                 }
-                let result = engine.as_mut().expect("the engine was just loaded").run(
-                    wanted, &shared, &session, &quit, &reset, &heard,
-                );
+                let result = engine
+                    .as_mut()
+                    .expect("the engine was just loaded")
+                    .run(wanted, &shared, &session, &quit, &reset, &heard);
                 if let Err(detail) = result {
                     failed = Some(wanted);
                     report(&heard, wanted, detail);

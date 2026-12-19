@@ -1893,6 +1893,8 @@ impl App {
             self.say(reply_speech::NOT_STARTED);
             self.schedule_hide(6);
         }
+        // The task never ran: a microphone waiting for it is restored now.
+        self.restore_mic();
     }
 
     fn render_voice_status(&mut self) {
@@ -2224,7 +2226,11 @@ impl App {
                 self.reopen_mic = !self.mic.is_open();
                 self.restore_mic();
             }
-            _ => self.close_mic(),
+            _ => {
+                // A microphone that failed is not reopened behind the user's back.
+                self.reopen_mic = false;
+                self.close_mic();
+            }
         }
         if reason == LiveEnd::Quiet {
             // Said first: putting replies back can switch the voice off, and a
@@ -4388,6 +4394,140 @@ mod tests {
             Some("Live ended."),
             "it stays for its few seconds"
         );
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn an_expired_or_dismissed_clarification_no_longer_blocks_live_speech() {
+        let _stop = stop_test();
+        let mut app = test_app();
+        let route = |app: &App| {
+            live_session::State {
+                question: app.question_open_at(Instant::now()),
+                ..live_session::State::default()
+            }
+            .instruction()
+        };
+        let target = TargetWindow {
+            hwnd: 100,
+            title: "Untitled - Notepad".into(),
+        };
+        let question = PendingClarification {
+            earlier: Default::default(),
+            original_command: "click Delete".into(),
+            spoken: false,
+            remaining: String::new(),
+            guide: None,
+            typed: crate::activity_log::Typed::default(),
+        };
+        // A clarification waits for the typed answer...
+        remember_finished(
+            &mut app.target,
+            &mut app.pending_clarification,
+            Some(&target),
+            Some(question.clone()),
+        );
+        assert_eq!(route(&app), live_session::Route::AnswerOnScreen);
+        // ...but the planner takes no answer after its window:
+        if let Some((_, asked, _)) = &mut app.pending_clarification {
+            *asked = Instant::now() - planner::ANSWER_WINDOW - Duration::from_secs(1);
+        }
+        assert_eq!(
+            route(&app),
+            live_session::Route::StartTask,
+            "at 301 s idle speech starts a task"
+        );
+        // ...and a dismissed one blocks nothing at once.
+        remember_finished(
+            &mut app.target,
+            &mut app.pending_clarification,
+            Some(&target),
+            Some(question),
+        );
+        app.close_typing();
+        assert_eq!(
+            route(&app),
+            live_session::Route::StartTask,
+            "right after dismissal"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn unticking_live_then_esc_restores_the_mic() {
+        let _stop = stop_test();
+        let mut app = test_app();
+        app.mic.set_enabled(true);
+        app.mic.toggle();
+        app.live.start(
+            Instant::now(),
+            Session {
+                mic: true,
+                mic_open: true,
+                speak: false,
+            },
+        );
+        app.open_typing(None);
+        app.end_live(LiveEnd::Off);
+        assert!(!app.mic.is_open(), "the box still has the microphone");
+        // Esc is the ordinary way to dismiss the box.
+        unsafe { app.escape(app.command) };
+        assert!(
+            app.mic.is_open(),
+            "the mic that was open before Live is back"
+        );
+        app.mic.stopped();
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn unticking_live_then_run_restores_the_mic() {
+        let _stop = stop_test();
+        let mut app = test_app();
+        app.mic.set_enabled(true);
+        app.mic.toggle();
+        app.live.start(
+            Instant::now(),
+            Session {
+                mic: true,
+                mic_open: true,
+                speak: false,
+            },
+        );
+        app.open_typing(None);
+        app.end_live(LiveEnd::Off);
+        // Run submits the typed command instead of closing the box.
+        unsafe { set_text(app.command_edit, "open notepad") };
+        app.submit_typed();
+        // The task holds the listener: the restore waits for it, then opens.
+        settle(&mut app, "the typed task ends", |app| {
+            !app.voice_status.is_active()
+        });
+        assert!(
+            app.mic.is_open(),
+            "the mic that was open before Live is back"
+        );
+        app.mic.stopped();
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn live_utterances_after_the_tray_talk_item_are_accepted() {
+        let _stop = stop_test();
+        let mut app = test_app();
+        app.mic.set_enabled(true);
+        app.mic.toggle();
+        let before = app.mic.session();
+        app.live.start(Instant::now(), Session::default());
+        unsafe { app.control_event(TALK, 0) };
+        assert_ne!(
+            app.mic.session(),
+            before,
+            "the mic reopened as a new session"
+        );
+        assert!(app.mic.accepts(app.mic.session()), "its words are accepted");
+        assert!(!app.mic.accepts(before), "the closed session's are not");
+        app.end_live(LiveEnd::Off);
     }
 
     #[test]
