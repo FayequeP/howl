@@ -1,6 +1,6 @@
 # Planner reply format
 
-Status: version 1, implemented by `src/planner/` in fayequep/zipline. The
+Status: version 1, implemented by `src/planner/` in fayequep/howl. The
 model trial scores candidate models against this file, so any change to the
 parser changes this file in the same pull request.
 

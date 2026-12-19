@@ -115,7 +115,7 @@ PowerShell) matches the `.sha256` file on the release.
 for you. In PowerShell:
 
 ```powershell
-irm https://raw.githubusercontent.com/fayequep/zipline/main/packaging/install-howl.ps1 | iex
+irm https://raw.githubusercontent.com/fayequep/howl/main/packaging/install-howl.ps1 | iex
 ```
 
 It finds the newest release (pre-releases included), downloads

@@ -89,7 +89,7 @@ Or, in PowerShell, let a script download the installer, check its SHA-256
 against the release's `.sha256` file and run it only on a match:
 
 ```powershell
-irm https://raw.githubusercontent.com/fayequep/zipline/main/packaging/install-howl.ps1 | iex
+irm https://raw.githubusercontent.com/fayequep/howl/main/packaging/install-howl.ps1 | iex
 ```
 
 The installer is unsigned, so SmartScreen warns before it runs: choose **More
