@@ -942,6 +942,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(windows))]
     fn go_kimi() -> ModelSettings {
         ModelSettings::OpenCode {
             model: "kimi-k3".into(),
