@@ -885,24 +885,31 @@ pub fn hide_noted(text: &str, noted: &[String]) -> String {
     }
     let mut note_words: Vec<Vec<Glyph>> = Vec::new();
     // A name can be shown with the spaces run together, as "PriyaRaman" for "Priya
-    // Raman", so every glued run of two or more note words is hidden too.
+    // Raman", so every glued run of two or more note words is hidden too. Every word
+    // counts, a lowercase particle included, since "MariadoCarmo" glues "Maria do
+    // Carmo"; the run is measured in characters, as the label's own are counted.
     let mut glued: Vec<Vec<Glyph>> = Vec::new();
+    let limit = text.chars().count();
     for note in noted {
-        let words = self::note_words(note);
-        for start in 0..words.len() {
+        let every = self::note_words(note, false);
+        for start in 0..every.len() {
             let mut run = String::new();
-            for (count, word) in words[start..].iter().enumerate() {
+            for (count, word) in every[start..].iter().enumerate() {
                 run.push_str(word);
                 if count == 0 {
                     continue;
                 }
-                if run.len() > text.len() {
+                if run.chars().count() > limit {
                     break;
                 }
                 glued.push(self::known(&run));
             }
         }
-        note_words.extend(words.into_iter().map(|word| self::known(&word)));
+        note_words.extend(
+            self::note_words(note, true)
+                .into_iter()
+                .map(|word| self::known(&word)),
+        );
     }
     // Chinese, Japanese and Korean text has no spaces between words, so every
     // character of it counts as a word wherever it stands.
@@ -930,9 +937,9 @@ fn note_names(note: &str) -> Vec<String> {
 }
 
 /// The words of `note`, split at every character that is not a letter or digit, but
-/// for a drive letter, as in C:\ or C:/, and a [`COMMON_WORDS`] word the note writes in
-/// lowercase outside a path.
-fn note_words(note: &str) -> Vec<String> {
+/// for a drive letter, as in C:\ or C:/. With `skip_common`, a [`COMMON_WORDS`] word
+/// the note writes in lowercase outside a path is left out.
+fn note_words(note: &str, skip_common: bool) -> Vec<String> {
     let mut words = Vec::new();
     let mut rest = note;
     while let Some(start) = rest.find(char::is_alphanumeric) {
@@ -945,7 +952,7 @@ fn note_words(note: &str) -> Vec<String> {
             && word.as_bytes()[0].is_ascii_alphabetic()
             && (after.starts_with(":\\") || after.starts_with(":/"));
         let at = note.len() - word_and_after.len();
-        let common = COMMON_WORDS.contains(&word) && !in_a_path(note, at, at + end);
+        let common = skip_common && COMMON_WORDS.contains(&word) && !in_a_path(note, at, at + end);
         if !drive && !common {
             words.push(word.to_owned());
         }
@@ -3276,6 +3283,37 @@ mod tests {
             format!("{NOTE_TEXT} stamp")
         );
         assert_eq!(hide_noted("priyaraman", &noted), NOTE_TEXT);
+    }
+
+    /// The note's own letters may be fullwidth while the app shows ASCII: the glued
+    /// run is compared by characters, not by bytes, so it is still hidden.
+    #[test]
+    fn a_glued_name_from_a_fullwidth_note_is_hidden() {
+        assert_eq!(
+            hide_noted(
+                "PriyaRaman stamp",
+                &["My manager is Ｐｒｉｙａ Ｒａｍａｎ".to_owned()]
+            ),
+            format!("{NOTE_TEXT} stamp")
+        );
+    }
+
+    /// A name glued across a lowercase particle is hidden too, though the particle
+    /// alone is a common word the log keeps.
+    #[test]
+    fn a_glued_note_name_with_a_lowercase_particle_is_hidden() {
+        assert_eq!(
+            hide_noted("MariadoCarmo stamp", &["Maria do Carmo".to_owned()]),
+            format!("{NOTE_TEXT} stamp")
+        );
+    }
+
+    #[test]
+    fn a_glued_name_across_a_common_word_is_hidden() {
+        assert_eq!(
+            hide_noted("BankofAmerica", &["Bank of America".to_owned()]),
+            NOTE_TEXT
+        );
     }
 
     /// A name can be shown in another character width, as "Ｐｒｉｙａ" for a note
