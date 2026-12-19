@@ -37,7 +37,7 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::{BSTR, Error, HRESULT, Interface},
+    core::{BOOL, BSTR, Error, HRESULT, Interface},
 };
 
 mod desktop;
@@ -124,6 +124,9 @@ impl NativeExecutor {
         route: Route,
         dispatch: impl FnOnce(&IUIAutomationElement, &Operation) -> Result<bool, ActionError>,
     ) -> Result<Receipt, ActionError> {
+        // Patterns may set the focus; a background-only call must not, and every
+        // other route keeps main's behaviour.
+        let _background_focus = BackgroundFocus::for_route(&self.session, route);
         let element = self
             .session
             .element(action.target)
@@ -226,6 +229,37 @@ impl NativeExecutor {
             return Err(ActionError::Unavailable);
         }
         Ok(receipt)
+    }
+}
+
+/// UI Automation's automatic focus for pattern methods, off for one background-only
+/// call and put back when that call ends, error or not.
+struct BackgroundFocus {
+    automation: IUIAutomation2,
+    previous: BOOL,
+}
+
+impl BackgroundFocus {
+    /// `None` for every other route, so the tray keeps main's behaviour, and `None`
+    /// when UI Automation cannot be told: that call then behaves as it did before the
+    /// setting existed, with no panic.
+    fn for_route(session: &Session, route: Route) -> Option<Self> {
+        if route != Route::BackgroundOnly {
+            return None;
+        }
+        let automation = session.automation.cast::<IUIAutomation2>().ok()?;
+        let previous = unsafe { automation.AutoSetFocus() }.ok()?;
+        unsafe { automation.SetAutoSetFocus(false) }.ok()?;
+        Some(Self {
+            automation,
+            previous,
+        })
+    }
+}
+
+impl Drop for BackgroundFocus {
+    fn drop(&mut self) {
+        let _ = unsafe { self.automation.SetAutoSetFocus(self.previous.as_bool()) };
     }
 }
 

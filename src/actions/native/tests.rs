@@ -1580,4 +1580,129 @@ $form.Add_Shown({ $button.Focus() })
         );
         assert_eq!(control_text(desktop.editor), "driven in");
     }
+
+    /// A WPF form whose TextBox.Text binding commits on LostFocus, with a Save
+    /// button that writes the bound value: the tray's focus behaviour is visible in
+    /// the file it saves.
+    const WPF_BINDING: &str = r#"
+Add-Type -AssemblyName PresentationFramework
+[xml]$xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Howl WPF leak fixture" Width="420" Height="240"
+        WindowStartupLocation="CenterScreen">
+  <StackPanel>
+    <TextBox Name="Name" AutomationProperties.Name="Name box" Margin="10" Height="30"
+             Text="{Binding Text, ElementName=Mirror, UpdateSourceTrigger=LostFocus}"/>
+    <TextBox Name="Mirror" Text="old" Margin="10" Height="30"/>
+    <Button Name="Save" Content="Save" Margin="10" Height="30"/>
+  </StackPanel>
+</Window>
+'@
+$window = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $xaml))
+$mirror = $window.FindName('Mirror')
+$window.FindName('Save').Add_Click({
+    [System.IO.File]::WriteAllText($env:HOWL_SAVED, 'saved:' + $mirror.Text)
+})
+$window.Add_ContentRendered({ [void]$window.Activate(); [void]$mirror.Focus() })
+[void]$window.ShowDialog()
+"#;
+
+    /// The background focus setting belongs to one call: after a background-only
+    /// type, the next tray call must still focus what it types into, so the WPF
+    /// binding commits before Save.
+    #[test]
+    #[ignore = "checks desktop focus; run by windows-tasks"]
+    fn background_only_focus_setting_does_not_leak_into_the_next_tray_call() {
+        let _session = one_session();
+        let saved = std::env::temp_dir().join(format!("howl-wpf-leak-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&saved);
+        let process = SecondProcess(
+            Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-STA",
+                    "-Command",
+                    WPF_BINDING,
+                ])
+                .env("HOWL_SAVED", &saved)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("launch the WPF binding fixture"),
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let (mut reader, _events, mut executor) = loop {
+            match NativeUi::for_process(process.0.id()) {
+                Ok(adapters) => break adapters,
+                Err(error) if Instant::now() >= deadline => {
+                    panic!("the WPF fixture window is unavailable: {error}")
+                }
+                Err(_) => thread::sleep(Duration::from_millis(100)),
+            }
+        };
+        // Both references come from one snapshot: a new snapshot invalidates them.
+        let (name, save) = loop {
+            let elements = reader.snapshot().elements;
+            let find = |name: &str, role: Role| {
+                elements
+                    .iter()
+                    .find(|element| element.name == name && element.role == role)
+                    .map(|element| element.reference)
+            };
+            if let (Some(name), Some(save)) =
+                (find("Name box", Role::Edit), find("Save", Role::Button))
+            {
+                break (name, save);
+            }
+            if Instant::now() >= deadline {
+                panic!("the WPF fixture's controls are in the tree");
+            }
+            thread::sleep(Duration::from_millis(100));
+        };
+
+        executor
+            .execute(
+                &Action {
+                    target: name,
+                    operation: Operation::SetValue("first".into()),
+                },
+                Route::BackgroundOnly,
+            )
+            .expect("the WPF box takes background text");
+        executor
+            .execute(
+                &Action {
+                    target: name,
+                    operation: Operation::SetValue("Ada".into()),
+                },
+                Route::ForegroundAllowed,
+            )
+            .expect("the tray types into the WPF box");
+        executor
+            .execute(
+                &Action {
+                    target: save,
+                    operation: Operation::Invoke,
+                },
+                Route::ForegroundAllowed,
+            )
+            .expect("the tray clicks Save");
+
+        let written = loop {
+            if let Ok(text) = std::fs::read_to_string(&saved) {
+                break text;
+            }
+            if Instant::now() >= deadline {
+                panic!("Save writes the bound value");
+            }
+            thread::sleep(Duration::from_millis(100));
+        };
+        let _ = std::fs::remove_file(&saved);
+        assert_eq!(
+            written, "saved:Ada",
+            "the tray call after a background one still commits the binding"
+        );
+    }
 }
