@@ -15,13 +15,13 @@ use contract::{
     Anchor, RecordingUnavailable, ReplayResolution, Skill, SkillRecorder, SkillReplayer, SkillStep,
     SkillStore,
 };
-use format::{decode_tasks, encode_tasks};
+use format::{decode_saved_tasks, decode_tasks, encode_saved_tasks, encode_tasks};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fmt, fs, io,
     path::{Path, PathBuf},
 };
-use task::{Task, parameter_key};
+use task::{Task, TaskStep, parameter_key};
 
 #[derive(Default)]
 pub struct MemorySkills(HashMap<String, Skill>);
@@ -84,6 +84,11 @@ pub trait TaskStore {
     fn save_task(&mut self, task: Task) -> Result<(), StoreError>;
     fn rename(&mut self, from: &str, to: &str) -> Result<(), StoreError>;
     fn delete(&mut self, name: &str) -> Result<(), StoreError>;
+    /// Whether this saved task holds a text write saved as routine with no record
+    /// that the person gave the text, so replay must refuse it until it is saved again.
+    fn needs_saving_again(&self, _name: &str) -> bool {
+        false
+    }
 }
 
 /// Saved tasks persisted as one plain-text file, rewritten atomically on every change. It
@@ -91,6 +96,8 @@ pub trait TaskStore {
 pub struct FileSkills {
     path: PathBuf,
     tasks: BTreeMap<String, Task>,
+    /// Tasks with a routine text write that says nothing about who gave the text.
+    needs_saving_again: BTreeSet<String>,
     /// The tasks the older skill form can hold, for code that replays skills.
     skills: BTreeMap<String, Skill>,
     write_error: Option<io::Error>,
@@ -100,8 +107,10 @@ impl FileSkills {
     /// Load the file at `path`; a missing file is an empty store.
     pub fn open(path: impl Into<PathBuf>) -> io::Result<Self> {
         let path = path.into();
+        let (tasks, needs_saving_again) = read_tasks(&path)?;
         let mut store = Self {
-            tasks: read_tasks(&path)?,
+            tasks,
+            needs_saving_again,
             skills: BTreeMap::new(),
             path,
             write_error: None,
@@ -124,25 +133,42 @@ impl FileSkills {
         self.write_error.take()
     }
 
-    /// Write version 1 while every task fits it, so older builds can still read the file,
-    /// and version 2 once any task needs more.
+    /// Write the oldest version that holds the tasks, so older builds can still read
+    /// the file: version 1 while every task fits it and none records a write's text,
+    /// version 2 while none does, and version 3 once a task records who gave its text.
     /// The text is read back before the file is replaced, so a change that would make the
     /// file unreadable is refused and the file keeps its earlier contents.
-    fn write(&self, tasks: &BTreeMap<String, Task>) -> Result<(), StoreError> {
-        let legacy: Option<Vec<Skill>> = tasks
-            .values()
-            .map(|task| {
-                task.to_skill()
-                    .filter(|skill| Task::from_skill(skill) == *task)
-            })
-            .collect();
+    fn write(
+        &self,
+        tasks: &BTreeMap<String, Task>,
+        needs_saving_again: &BTreeSet<String>,
+    ) -> Result<(), StoreError> {
+        let marked = tasks.values().any(|task| {
+            !needs_saving_again.contains(&task.name)
+                && task.steps.iter().any(|step| {
+                    matches!(step, TaskStep::Control { operation, .. } if format::writes_text(operation))
+                })
+        });
+        let legacy: Option<Vec<Skill>> = if marked {
+            None
+        } else {
+            tasks
+                .values()
+                .map(|task| {
+                    task.to_skill()
+                        .filter(|skill| Task::from_skill(skill) == *task)
+                })
+                .collect()
+        };
         let text = match legacy {
             Some(skills) => encode_skills(&skills),
-            None => encode_tasks(tasks.values()),
+            None => encode_saved_tasks(tasks.values(), needs_saving_again),
         };
         let expected: Vec<&Task> = tasks.values().collect();
-        let reads_back =
-            decode_tasks(&text).is_ok_and(|decoded| decoded.iter().eq(expected.iter().copied()));
+        let reads_back = decode_saved_tasks(&text).is_ok_and(|decoded| {
+            decoded.tasks.iter().eq(expected.iter().copied())
+                && decoded.needs_saving_again == *needs_saving_again
+        });
         if !reads_back {
             let unreadable = tasks
                 .values()
@@ -164,12 +190,16 @@ impl FileSkills {
     /// the same path are kept, then write. An unreadable file is left untouched.
     fn commit(
         &mut self,
-        change: impl FnOnce(&mut BTreeMap<String, Task>) -> Result<(), StoreError>,
+        change: impl FnOnce(
+            &mut BTreeMap<String, Task>,
+            &mut BTreeSet<String>,
+        ) -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
-        let mut tasks = read_tasks(&self.path).map_err(StoreError::Io)?;
-        change(&mut tasks)?;
-        self.write(&tasks)?;
+        let (mut tasks, mut needs_saving_again) = read_tasks(&self.path).map_err(StoreError::Io)?;
+        change(&mut tasks, &mut needs_saving_again)?;
+        self.write(&tasks, &needs_saving_again)?;
         self.tasks = tasks;
+        self.needs_saving_again = needs_saving_again;
         self.refresh_skills();
         Ok(())
     }
@@ -206,15 +236,22 @@ impl TaskStore for FileSkills {
         stored_name(&self.tasks, name).and_then(|stored| self.tasks.get(stored))
     }
 
+    fn needs_saving_again(&self, name: &str) -> bool {
+        stored_name(&self.tasks, name)
+            .is_some_and(|stored| self.needs_saving_again.contains(stored))
+    }
+
     fn save_task(&mut self, mut task: Task) -> Result<(), StoreError> {
         task.name = task.name.trim().to_owned();
         if parameter_key(&task.name).is_empty() {
             return Err(StoreError::EmptyName);
         }
-        self.commit(|tasks| {
+        self.commit(|tasks, needs_saving_again| {
             if let Some(stored) = stored_name(tasks, &task.name).cloned() {
                 tasks.remove(&stored);
+                needs_saving_again.remove(&stored);
             }
+            needs_saving_again.remove(&task.name);
             tasks.insert(task.name.clone(), task);
             Ok(())
         })
@@ -225,7 +262,7 @@ impl TaskStore for FileSkills {
         if parameter_key(&to).is_empty() {
             return Err(StoreError::EmptyName);
         }
-        self.commit(|tasks| {
+        self.commit(|tasks, needs_saving_again| {
             let stored = stored_name(tasks, from)
                 .cloned()
                 .ok_or_else(|| StoreError::NotFound(from.to_owned()))?;
@@ -234,17 +271,21 @@ impl TaskStore for FileSkills {
             }
             let mut task = tasks.remove(&stored).expect("stored name exists");
             task.name = to.clone();
-            tasks.insert(to, task);
+            tasks.insert(to.clone(), task);
+            if needs_saving_again.remove(&stored) {
+                needs_saving_again.insert(to.clone());
+            }
             Ok(())
         })
     }
 
     fn delete(&mut self, name: &str) -> Result<(), StoreError> {
-        self.commit(|tasks| {
+        self.commit(|tasks, needs_saving_again| {
             let stored = stored_name(tasks, name)
                 .cloned()
                 .ok_or_else(|| StoreError::NotFound(name.to_owned()))?;
             tasks.remove(&stored);
+            needs_saving_again.remove(&stored);
             Ok(())
         })
     }
@@ -255,7 +296,10 @@ impl SkillStore for FileSkills {
     /// the same path are kept. An unreadable file is left untouched.
     fn save(&mut self, skill: Skill) {
         let task = Task::from_skill(&skill);
-        self.write_error = match self.commit(|tasks| {
+        self.write_error = match self.commit(|tasks, needs_saving_again| {
+            if format::needs_saving_again(&task) {
+                needs_saving_again.insert(task.name.clone());
+            }
             tasks.insert(task.name.clone(), task);
             Ok(())
         }) {
@@ -270,17 +314,21 @@ impl SkillStore for FileSkills {
     }
 }
 
-fn read_tasks(path: &Path) -> io::Result<BTreeMap<String, Task>> {
-    let tasks = match fs::read_to_string(path) {
-        Ok(text) => decode_tasks(&text)
+fn read_tasks(path: &Path) -> io::Result<(BTreeMap<String, Task>, BTreeSet<String>)> {
+    let saved = match fs::read_to_string(path) {
+        Ok(text) => decode_saved_tasks(&text)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
         Err(error) => return Err(error),
     };
-    Ok(tasks
-        .into_iter()
-        .map(|task| (task.name.clone(), task))
-        .collect())
+    Ok((
+        saved
+            .tasks
+            .into_iter()
+            .map(|task| (task.name.clone(), task))
+            .collect(),
+        saved.needs_saving_again,
+    ))
 }
 
 use format::{LEGACY_HEADER as FORMAT_HEADER, ZIPLINE_LEGACY_HEADER};
