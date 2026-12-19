@@ -1,6 +1,6 @@
 use super::{
     action::{ActId, ControlId, StepId},
-    boundary::{Image, Prompt, Snapshot},
+    boundary::{Control, Image, Prompt, Snapshot},
     grammar::{self, Blocked},
 };
 
@@ -36,6 +36,26 @@ pub struct TurnInput<'a> {
     pub windows: &'a [String],
     /// The user's notes and recent tasks, fenced, from [`super::notes::Context::block`].
     pub notes: Option<&'a str>,
+    /// The turn before, when this one may extend it instead of repeating it.
+    pub previous: Option<&'a PreviousTurn>,
+    /// The model keeps its prompt cache, so a turn that only adds to the last
+    /// one reads just the new part. Only the local model does.
+    pub incremental: bool,
+    /// The latest action and what came of it, for an incremental turn.
+    pub last_action: Option<&'a str>,
+}
+
+/// The last turn's prompt and the screen it was built from, kept so the next
+/// turn can extend it. Extending an unchanged prefix is what lets llama-server
+/// reuse its cached prompt up to its last checkpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreviousTurn {
+    pub user: String,
+    pub window: String,
+    pub windows: Vec<String>,
+    pub controls: Vec<Control>,
+    pub instructions: Vec<String>,
+    pub notes: Option<String>,
 }
 
 /// The most open windows a prompt lists.
@@ -161,6 +181,89 @@ pub const INSTRUCTION_CHARS: usize = 500;
 /// Build one turn's prompt from the instruction, the controls table and the
 /// plan so far.
 pub fn build(input: &TurnInput<'_>) -> Prompt {
+    let full = full(input);
+    let user = match (input.incremental, input.previous) {
+        (true, Some(previous)) if appendable(input, previous) => {
+            let update = extend(previous, input);
+            let added = update.len() - previous.user.len();
+            if added < full.len() && update.len() <= 2 * full.len() {
+                update
+            } else {
+                full
+            }
+        }
+        _ => full,
+    };
+    Prompt {
+        system: if input.vision {
+            format!("{}\n\n{SEEING}", system(input.lookahead))
+        } else {
+            system(input.lookahead)
+        },
+        user,
+        image: input.image.cloned(),
+        grammar: grammar::for_turn(
+            input.snapshot,
+            grammar::Turn {
+                next_step: input.next_step,
+                next_act: input.next_act,
+                blocked: input.blocked,
+                retry_without_keys: input.retry_without_keys,
+            },
+        ),
+    }
+}
+
+/// One control as a table row: `id|role|name`, then its value and `no` when
+/// it is disabled.
+fn row(control: &Control) -> String {
+    let mut row = format!(
+        "{}|{}|{}",
+        control.id,
+        cell(&control.role, 20),
+        cell(&control.name, NAME_CHARS)
+    );
+    let value = cell(&control.value, VALUE_CHARS);
+    if !control.enabled {
+        row = format!("{row}|{value}|no");
+    } else if !value.is_empty() {
+        row = format!("{row}|{value}");
+    }
+    row
+}
+
+/// The lines after the screen: the plan, the last reply's problem, the held
+/// step and the ids to use next.
+fn tail(input: &TurnInput<'_>) -> Vec<String> {
+    let mut lines = vec![input.plan.to_owned()];
+    if let Some(feedback) = input.feedback {
+        lines.push(format!("Last reply: {feedback}"));
+    }
+    match input.blocked {
+        Some(Blocked::Held(step)) => {
+            let keys = if input.retry_without_keys {
+                " A key press shows no change here, so click or type instead."
+            } else {
+                ""
+            };
+            lines.push(format!(
+                "Step {step} did not finish. Start your reply with step {step} again and a different action, or cancel it.{keys}"
+            ));
+        }
+        Some(Blocked::Empty(step)) => lines.push(format!(
+            "Step {step} has no action yet. Start your reply with an action for step {step}, or cancel it."
+        )),
+        None => {}
+    }
+    lines.push(format!(
+        "Next ids: step {}, act {}",
+        input.next_step, input.next_act
+    ));
+    lines
+}
+
+/// The whole user message, as every model read it before incremental turns.
+fn full(input: &TurnInput<'_>) -> String {
     let mut user: Vec<String> = input
         .notes
         .iter()
@@ -186,19 +289,7 @@ pub fn build(input: &TurnInput<'_>) -> Prompt {
     }
     user.push("Controls (id|role|name|value|enabled):".into());
     for control in &input.snapshot.controls {
-        let mut row = format!(
-            "{}|{}|{}",
-            control.id,
-            cell(&control.role, 20),
-            cell(&control.name, NAME_CHARS)
-        );
-        let value = cell(&control.value, VALUE_CHARS);
-        if !control.enabled {
-            row = format!("{row}|{value}|no");
-        } else if !value.is_empty() {
-            row = format!("{row}|{value}");
-        }
-        user.push(row);
+        user.push(row(control));
     }
     if !input.new_controls.is_empty() {
         let ids: Vec<String> = input.new_controls.iter().map(ToString::to_string).collect();
@@ -220,49 +311,68 @@ pub fn build(input: &TurnInput<'_>) -> Prompt {
             None => "Screenshot: none this turn. Write inspect to see the window.".into(),
         });
     }
-    user.push(input.plan.to_owned());
-    if let Some(feedback) = input.feedback {
-        user.push(format!("Last reply: {feedback}"));
-    }
-    match input.blocked {
-        Some(Blocked::Held(step)) => {
-            let keys = if input.retry_without_keys {
-                " A key press shows no change here, so click or type instead."
-            } else {
-                ""
-            };
-            user.push(format!(
-                "Step {step} did not finish. Start your reply with step {step} again and a different action, or cancel it.{keys}"
-            ));
-        }
-        Some(Blocked::Empty(step)) => user.push(format!(
-            "Step {step} has no action yet. Start your reply with an action for step {step}, or cancel it."
-        )),
-        None => {}
-    }
-    user.push(format!(
-        "Next ids: step {}, act {}",
-        input.next_step, input.next_act
-    ));
+    user.extend(tail(input));
+    user.join("\n")
+}
 
-    Prompt {
-        system: if input.vision {
-            format!("{}\n\n{SEEING}", system(input.lookahead))
-        } else {
-            system(input.lookahead)
-        },
-        user: user.join("\n"),
-        image: input.image.cloned(),
-        grammar: grammar::for_turn(
-            input.snapshot,
-            grammar::Turn {
-                next_step: input.next_step,
-                next_act: input.next_act,
-                blocked: input.blocked,
-                retry_without_keys: input.retry_without_keys,
-            },
-        ),
+/// Whether this turn can be written as an addition to the last one: the same
+/// window, instruction, notes and open windows; no control id gone or given
+/// another role; and no screenshot. [`build`] then keeps it only if the
+/// addition is shorter than a full prompt and the whole stays under twice one.
+fn appendable(input: &TurnInput<'_>, previous: &PreviousTurn) -> bool {
+    if previous.window != input.snapshot.window
+        || previous.windows.as_slice() != input.windows
+        || previous.instructions != input.instructions
+        || previous.notes.as_deref() != input.notes
+        || input.vision
+        || input.image.is_some()
+    {
+        return false;
     }
+    input.snapshot.controls.iter().all(|control| {
+        previous
+            .controls
+            .iter()
+            .find(|old| old.id == control.id)
+            .is_none_or(|old| old.role == control.role)
+    })
+}
+
+/// The last turn's message, unchanged, then only what changed.
+fn extend(previous: &PreviousTurn, input: &TurnInput<'_>) -> String {
+    let mut text = previous.user.clone();
+    text.push_str(
+        "\nUpdate: the table above still holds except (~ changed, + new, - gone); the Plan and Next ids below replace the ones above.",
+    );
+    for control in &input.snapshot.controls {
+        match previous.controls.iter().find(|old| old.id == control.id) {
+            Some(old) if old == control => {}
+            Some(_) => {
+                text.push_str("\n~ ");
+                text.push_str(&row(control));
+            }
+            None => {
+                text.push_str("\n+ ");
+                text.push_str(&row(control));
+            }
+        }
+    }
+    for old in &previous.controls {
+        if !input
+            .snapshot
+            .controls
+            .iter()
+            .any(|control| control.id == old.id)
+        {
+            text.push_str(&format!("\n- {}", old.id));
+        }
+    }
+    if let Some(last) = input.last_action {
+        text.push_str(&format!("\nLast action: {last}"));
+    }
+    text.push('\n');
+    text.push_str(&tail(input).join("\n"));
+    text
 }
 
 #[cfg(test)]
@@ -332,6 +442,9 @@ mod tests {
                 notes: None,
                 vision: true,
                 image,
+                previous: None,
+                incremental: false,
+                last_action: None,
             })
         };
         let seen = turn(Some(&image));
@@ -426,6 +539,9 @@ mod tests {
             vision: false,
             image: None,
             lookahead: false,
+            previous: None,
+            incremental: false,
+            last_action: None,
         });
         let line = prompt
             .user
@@ -507,6 +623,9 @@ mod tests {
             notes: None,
             vision: false,
             image: None,
+            previous: None,
+            incremental: false,
+            last_action: None,
         });
         assert_eq!(
             prompt.system, SYSTEM,
@@ -528,6 +647,180 @@ mod tests {
                  Next ids: step 1, act 1",
                 "x".repeat(40)
             )
+        );
+    }
+
+    fn rows(n: u32) -> Vec<Control> {
+        (1..=n)
+            .map(|id| Control {
+                id,
+                role: if id == 1 {
+                    "document".into()
+                } else {
+                    "button".into()
+                },
+                name: format!("Control {id}"),
+                value: String::new(),
+                enabled: true,
+            })
+            .collect()
+    }
+
+    fn screen(version: u64, controls: Vec<Control>) -> Snapshot {
+        Snapshot {
+            version,
+            window: "Untitled - Notepad".into(),
+            window_id: None,
+            controls,
+            focus: None,
+        }
+    }
+
+    fn turn<'a>(
+        snapshot: &'a Snapshot,
+        instructions: &'a [String],
+        plan: &'a str,
+        next_act: u32,
+        previous: Option<&'a PreviousTurn>,
+        incremental: bool,
+    ) -> TurnInput<'a> {
+        TurnInput {
+            instructions,
+            snapshot,
+            new_controls: &[],
+            plan,
+            feedback: None,
+            next_step: 1,
+            next_act,
+            blocked: None,
+            retry_without_keys: false,
+            vision: false,
+            image: None,
+            lookahead: false,
+            windows: &[],
+            notes: None,
+            previous,
+            incremental,
+            last_action: None,
+        }
+    }
+
+    fn kept(one: &Prompt, first: &Snapshot, instructions: &[String]) -> PreviousTurn {
+        PreviousTurn {
+            user: one.user.clone(),
+            window: first.window.clone(),
+            windows: Vec::new(),
+            controls: first.controls.clone(),
+            instructions: instructions.to_vec(),
+            notes: None,
+        }
+    }
+
+    #[test]
+    fn a_second_turn_extends_the_first_prompt() {
+        let instructions = vec!["type hello into the text editor".to_owned()];
+        let first = screen(1, rows(12));
+        let one = build(&turn(&first, &instructions, "Plan: empty", 1, None, true));
+        let before = kept(&one, &first, &instructions);
+        let mut second = first.clone();
+        second.version = 2;
+        second.controls[0].value = "hello".into();
+        second.controls.push(Control {
+            id: 13,
+            role: "button".into(),
+            name: "Save".into(),
+            value: String::new(),
+            enabled: true,
+        });
+        let plan = "Plan:\nstep 1 (done): the text is typed";
+        let two = build(&turn(&second, &instructions, plan, 2, Some(&before), true));
+        assert!(
+            two.user.starts_with(&one.user),
+            "the second turn must extend the first:\n{}",
+            two.user
+        );
+        assert!(
+            two.user.contains("1|document|Control 1|hello"),
+            "{}",
+            two.user
+        );
+        assert!(two.user.contains("+ 13|button|Save"), "{}", two.user);
+        assert!(two.user.contains(plan), "{}", two.user);
+        assert!(two.user.contains("Next ids: step 1, act 2"), "{}", two.user);
+    }
+
+    #[test]
+    fn a_big_screen_change_sends_the_whole_table_again() {
+        let instructions = vec!["fill the form".to_owned()];
+        let first = screen(1, rows(12));
+        let one = build(&turn(&first, &instructions, "Plan: empty", 1, None, true));
+        let before = kept(&one, &first, &instructions);
+        let mut second = screen(2, rows(12));
+        for control in &mut second.controls {
+            control.name.push_str(" renamed");
+        }
+        let two = build(&turn(
+            &second,
+            &instructions,
+            "Plan: empty",
+            2,
+            Some(&before),
+            true,
+        ));
+        assert!(
+            !two.user.starts_with(&one.user),
+            "a big change must not extend the old prompt:\n{}",
+            two.user
+        );
+        assert!(
+            two.user.contains("Controls (id|role|name|value|enabled):"),
+            "{}",
+            two.user
+        );
+    }
+
+    #[test]
+    fn a_changed_window_starts_a_new_prompt() {
+        let instructions = vec!["type hello".to_owned()];
+        let first = screen(1, rows(12));
+        let one = build(&turn(&first, &instructions, "Plan: empty", 1, None, true));
+        let before = kept(&one, &first, &instructions);
+        let mut second = first.clone();
+        second.window = "Save As".into();
+        let two = build(&turn(
+            &second,
+            &instructions,
+            "Plan: empty",
+            2,
+            Some(&before),
+            true,
+        ));
+        assert!(!two.user.starts_with(&one.user), "{}", two.user);
+        assert!(two.user.contains("Window: Save As"), "{}", two.user);
+    }
+
+    #[test]
+    fn a_cloud_model_prompt_is_never_incremental() {
+        let instructions = vec!["type hello".to_owned()];
+        let first = screen(1, rows(12));
+        let one = build(&turn(&first, &instructions, "Plan: empty", 1, None, false));
+        let before = kept(&one, &first, &instructions);
+        let mut second = first.clone();
+        second.controls[0].value = "hello".into();
+        let two = build(&turn(
+            &second,
+            &instructions,
+            "Plan: empty",
+            2,
+            Some(&before),
+            false,
+        ));
+        let plain = build(&turn(&second, &instructions, "Plan: empty", 2, None, false));
+        assert_eq!(two.user, plain.user);
+        assert!(
+            !two.user.starts_with(&one.user),
+            "a cloud model's prompt must not extend the last one:\n{}",
+            two.user
         );
     }
 }

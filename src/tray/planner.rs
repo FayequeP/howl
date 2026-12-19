@@ -15770,6 +15770,60 @@ mod tests {
         );
         assert!(rig.actions().is_empty());
     }
+    /// A model with the scripted replies that says it follows the grammar, as the
+    /// local model does, so the planner takes the incremental prompt path.
+    struct GrammarFollowing<'m>(&'m mut ScriptedModel);
+
+    impl Model for GrammarFollowing<'_> {
+        fn follows_grammar(&self) -> bool {
+            true
+        }
+
+        fn reply<'a>(
+            &'a mut self,
+            prompt: &Prompt,
+        ) -> Box<dyn Iterator<Item = Result<String, ModelError>> + 'a> {
+            self.0.reply(prompt)
+        }
+    }
+
+    #[test]
+    fn a_secret_typed_in_an_incremental_turn_never_reaches_the_activity_log() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Contact us - Example Shop",
+            &[
+                (Role::Edit, "Name"),
+                (Role::Button, "OK"),
+                (Role::Other, "Status"),
+                (Role::Button, "Cancel"),
+            ],
+            &rig.log,
+        );
+        let mut planned = task("type the code into Name");
+        let mut scripted = model(&[
+            &[
+                r#"{"step":1,"goal":"The code is in Name"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":1,"text":"SECRET-7731"}"#,
+            ],
+            &[r#"{"done":"Typed the code."}"#],
+        ]);
+        let mut grammar = GrammarFollowing(&mut scripted);
+        rig.run(&mut planned, &mut grammar, true, usize::MAX);
+        assert!(
+            scripted.prompts.len() >= 2,
+            "the task needed a second turn to go incremental"
+        );
+        assert!(
+            scripted.prompts[1]
+                .user
+                .starts_with(&scripted.prompts[0].user),
+            "the second turn must extend the first:\n{}",
+            scripted.prompts[1].user
+        );
+        let lines = rig.log_lines().join("\n");
+        assert!(!lines.contains("SECRET-7731"), "{lines}");
+    }
 }
 
 #[cfg(windows)]

@@ -105,6 +105,11 @@ impl StepQueue {
         self.acts.iter().find(|act| act.action.id == id)
     }
 
+    /// The latest action, whatever its state.
+    pub fn latest_act(&self) -> Option<&Act> {
+        self.acts.last()
+    }
+
     pub fn next_step_id(&self) -> StepId {
         self.steps.iter().map(|step| step.id).max().unwrap_or(0) + 1
     }

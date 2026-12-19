@@ -6,7 +6,7 @@ use super::{
     },
     grammar::{ACTS_PER_REPLY, Blocked},
     notes::Context,
-    prompt::{self, TurnInput},
+    prompt::{self, PreviousTurn, TurnInput},
     queue::{Act, ActState, Next, StepQueue, StepState},
     reply::{LineError, Record, ReplyParser},
     safety::{self, ApprovalRequest, Impact},
@@ -121,6 +121,19 @@ struct Hands<'h> {
     clock: &'h dyn Clock,
 }
 
+/// The latest action and what came of it, for the next turn's update.
+fn last_action(queue: &StepQueue) -> Option<String> {
+    let act = queue.latest_act()?;
+    let state = match &act.state {
+        ActState::Verified(seen) => format!("done ({})", seen.replace('\n', " ")),
+        ActState::Failed(problem) => format!("failed ({problem})"),
+        ActState::Unverified => "not confirmed: the screen did not change".to_owned(),
+        ActState::Declined => "declined by the user".to_owned(),
+        ActState::Queued | ActState::Dropped => return None,
+    };
+    Some(format!("act {} {state}", act.action.id))
+}
+
 /// One task: its instructions, its plan and its budget. `run` drives it until
 /// it is done or needs the user; after `instruct` it can run again and keeps
 /// the steps already done.
@@ -181,6 +194,8 @@ pub struct Task {
     /// The screen changed by itself while this reply played, so the rest of it is
     /// planned for a screen that is gone.
     replan: bool,
+    /// The last turn's prompt and screen, so the next turn can extend it.
+    last: Option<PreviousTurn>,
 }
 
 impl Task {
@@ -212,6 +227,7 @@ impl Task {
             reply_moved: None,
             unseen_point: None,
             replan: false,
+            last: None,
         }
     }
 
@@ -277,6 +293,7 @@ impl Task {
         self.invalid_in_row = 0;
         self.attempts.clear();
         self.started = None;
+        self.last = None;
     }
 
     pub fn run(&mut self, boundaries: &mut Boundaries<'_>) -> Outcome {
@@ -388,6 +405,7 @@ impl Task {
             .is_some_and(|act| {
                 act.state == ActState::Unverified && matches!(act.action.op, Op::Press { .. })
             });
+            let last_action = last_action(&self.queue);
             let prompt = prompt::build(&TurnInput {
                 instructions: &self.instructions,
                 snapshot: &table,
@@ -403,6 +421,17 @@ impl Task {
                 notes: notes.as_deref(),
                 vision,
                 image: image.as_ref(),
+                previous: self.last.as_ref(),
+                incremental: model.follows_grammar(),
+                last_action: last_action.as_deref(),
+            });
+            self.last = Some(PreviousTurn {
+                user: prompt.user.clone(),
+                window: table.window.clone(),
+                windows: windows.clone(),
+                controls: table.controls.clone(),
+                instructions: self.instructions.clone(),
+                notes: notes.clone(),
             });
             // Reading the screen can take a while: a stop during the read sends nothing.
             if hands.inbox.stopped() {
