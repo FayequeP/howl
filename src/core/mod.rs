@@ -170,6 +170,7 @@ impl InstructionLoop<'_> {
             suggested: false,
             dialog: None,
             menu_opened: false,
+            changed_while_waiting: false,
         };
         let (proposal, suggested) = match step.resolve(&report.before) {
             Resolved::Proposal(proposal) => (proposal, false),
@@ -237,11 +238,6 @@ impl InstructionLoop<'_> {
 
         // The identity of the target, kept so it can be found again when the outline
         // waits for the user, in a preview or a pause, while the screen may change.
-        let identity = self
-            .operator
-            .waits_for_screen()
-            .then(|| self.scope.identity(element.reference))
-            .flatten();
         let mut bounds = self.scope.bounds(target);
         let mut fresh_element: Option<Element> = None;
         let shown =
@@ -287,6 +283,8 @@ impl InstructionLoop<'_> {
         // the screen changed under it: find the target again and let the operator
         // judge what it is now before anything runs.
         if self.operator.waits_for_screen() {
+            // Read from the screen this step was planned on, still the current one.
+            let identity = self.scope.identity(element.reference);
             let fresh = self.scope.snapshot();
             let found = match identity {
                 Some(identity) => fresh
@@ -315,6 +313,7 @@ impl InstructionLoop<'_> {
             let after = self.operator.recheck(
                 &planned(&element, &proposal, bounds, report.approved),
                 found.as_ref(),
+                &fresh,
             );
             match after {
                 AfterWait::Act | AfterWait::Approved => {
@@ -329,9 +328,35 @@ impl InstructionLoop<'_> {
                         report.target = Some(found.clone());
                         fresh_element = Some(found);
                     }
+                    // The user may have paused or stopped while the new question was
+                    // open: an approved action is outlined again, which waits for
+                    // Continue and opens the dispatch window again before it is sent.
+                    if matches!(after, AfterWait::Approved) {
+                        let now: &Element = fresh_element.as_ref().unwrap_or(&element);
+                        if let Some(outcome) = held_back(
+                            self.operator
+                                .about_to_act(&planned(now, &proposal, bounds, true)),
+                        ) {
+                            report.bounds = bounds;
+                            report.outcome = outcome;
+                            return report;
+                        }
+                    }
+                }
+                AfterWait::Confirm(impact) => {
+                    report.bounds = bounds;
+                    report.changed_while_waiting = true;
+                    report.outcome = StepOutcome::NeedsConfirmation(impact);
+                    if let Some(found) = found {
+                        // The question and the log are about the control as it is now.
+                        report.before = fresh;
+                        report.target = Some(found);
+                    }
+                    return report;
                 }
                 AfterWait::Stop => {
                     report.bounds = bounds;
+                    report.changed_while_waiting = true;
                     report.outcome = StepOutcome::Stopped;
                     return report;
                 }

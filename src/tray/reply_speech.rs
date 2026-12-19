@@ -171,6 +171,10 @@ impl Presenter for Speaking<'_> {
         self.inner.paused()
     }
 
+    fn waits(&self) -> u64 {
+        self.inner.waits()
+    }
+
     fn drive(&self) -> bool {
         self.inner.drive()
     }
@@ -620,6 +624,7 @@ mod tests {
             suggested: false,
             dialog: None,
             menu_opened: false,
+            changed_while_waiting: false,
         }
     }
 

@@ -329,6 +329,14 @@ impl StepQueue {
             .filter(|act| !matches!(act.state, ActState::Verified(_)))
     }
 
+    /// Whether any action of step `step` was handed to the executor.
+    pub fn sent_in_step(&self, step: StepId) -> bool {
+        self.sent
+            .iter()
+            .filter_map(|id| self.act(*id))
+            .any(|act| act.action.step == step)
+    }
+
     /// Note that action `id` is being handed to the executor.
     pub fn send(&mut self, id: ActId) {
         self.sent.retain(|&sent| sent != id);
