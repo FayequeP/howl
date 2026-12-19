@@ -124,19 +124,37 @@ Example 3. Instruction: Open File, Save As and name it report. Controls: 2|other
 {"act":3,"step":3,"do":"type","name":"File name","text":"report"}
 {"done":"The Save As dialog names the file report."}"#;
 
-/// The system message. A model that follows the grammar gets [`SYSTEM`], with one
+/// The system message. A model that follows the grammar gets [`terse`], with one
 /// screen change per reply, as the grammar allows. With `lookahead`, the rules let the
 /// reply go on past a screen change, naming the controls of the screens its actions
 /// open: a small local model guesses those screens badly, while one that does not
 /// follow the grammar may plan the whole way.
 pub fn system(lookahead: bool) -> String {
     if !lookahead {
-        return SYSTEM.to_owned();
+        return terse();
     }
     SYSTEM
         .replace(ONE_SCREEN, PLAN_AHEAD)
         .replace(MENU_NEXT_TURN, MENU_BY_NAME)
         .replace(ZOOM_NEXT_TURN, ZOOM_BY_NAME)
+}
+
+/// The rule line that has a step line come before each action.
+const STEP_LINE_RULE: &str = "- Write a step line, then its one action, then the next step. Keep each step small: one field or one click.";
+/// The same rule for a model that follows the grammar, where each act names its step.
+const ACTION_LINE_RULE: &str = "- Write one action line per step and name its step in it. Keep each step small: one field or one click.";
+const EXAMPLE_1_STEPS: &str = "{\"step\":1,\"goal\":\"Name is Ravi\"}\n{\"act\":1,\"step\":1,\"do\":\"type\",\"control\":3,\"text\":\"Ravi\"}\n{\"step\":2,\"goal\":\"City is Pune\"}\n{\"act\":2,\"step\":2,\"do\":\"type\",\"control\":4,\"text\":\"Pune\"}";
+const EXAMPLE_1_ACTS: &str = "{\"act\":1,\"step\":1,\"do\":\"type\",\"control\":3,\"text\":\"Ravi\"}\n{\"act\":2,\"step\":2,\"do\":\"type\",\"control\":4,\"text\":\"Pune\"}";
+const EXAMPLE_2_STEP: &str = "{\"step\":1,\"goal\":\"The View menu is open\"}\n{\"act\":1,\"step\":1,\"do\":\"click\",\"control\":6}";
+const EXAMPLE_2_ACT: &str = "{\"act\":1,\"step\":1,\"do\":\"click\",\"control\":6}";
+
+/// [`SYSTEM`] with step lines left out, for a model that follows the grammar: an act
+/// names its step, so a step line is written only to retry a step that did not finish.
+fn terse() -> String {
+    SYSTEM
+        .replace(STEP_LINE_RULE, ACTION_LINE_RULE)
+        .replace(EXAMPLE_1_STEPS, EXAMPLE_1_ACTS)
+        .replace(EXAMPLE_2_STEP, EXAMPLE_2_ACT)
 }
 
 const NAME_CHARS: usize = 60;
@@ -335,7 +353,7 @@ mod tests {
             })
         };
         let seen = turn(Some(&image));
-        assert_eq!(seen.system, format!("{SYSTEM}\n\n{SEEING}"));
+        assert_eq!(seen.system, format!("{}\n\n{SEEING}", terse()));
         assert_eq!(seen.image.as_ref(), Some(&image));
         assert!(seen.user.contains(
             "Screenshot: attached, 1280x720 pixels of the window. Points are pixels of it."
@@ -374,8 +392,31 @@ mod tests {
     }
 
     #[test]
+    fn the_local_system_message_names_the_step_in_the_action_line() {
+        let local = terse();
+        assert!(local.contains(ACTION_LINE_RULE));
+        assert!(!local.contains(STEP_LINE_RULE));
+        assert!(
+            local.contains("write its step line again with a different action"),
+            "a held step is still retried with its step line"
+        );
+        let examples: Vec<&str> = local.lines().filter(|line| line.starts_with('{')).collect();
+        assert_eq!(examples.len(), 4, "three step lines are gone");
+        assert!(examples.iter().all(|line| !line.starts_with(r#"{"step""#)));
+        assert!(parse_reply(&examples[..3].join("\n")).is_ok());
+        assert!(matches!(
+            parse_reply(examples[3]).unwrap()[0].record,
+            Record::Act(_)
+        ));
+        assert!(
+            system(true).contains(r#"{"step":1,"goal":"Name is Ravi"}"#),
+            "the cloud text keeps step lines"
+        );
+    }
+
+    #[test]
     fn only_a_model_that_does_not_follow_the_grammar_is_told_to_plan_past_a_screen_change() {
-        assert_eq!(system(false), SYSTEM);
+        assert_eq!(system(false), terse());
         for part in [ONE_SCREEN, MENU_NEXT_TURN, ZOOM_NEXT_TURN] {
             assert!(SYSTEM.contains(part), "{part}");
         }
@@ -509,7 +550,8 @@ mod tests {
             image: None,
         });
         assert_eq!(
-            prompt.system, SYSTEM,
+            prompt.system,
+            terse(),
             "no screenshot rules for a model that cannot see"
         );
         assert_eq!(prompt.image, None);

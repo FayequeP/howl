@@ -312,11 +312,9 @@ Problems, in the words Howl uses (`<...>` is filled in):
 | `"<keys>" is not a key or chord like "enter" or "ctrl+s"` | Bad `keys` |
 | `"<text>" is a key, not text to type; use press for keys` | `type` whose whole text reads as a key or chord, such as `ctrl+a`, `Ctrl - A`, `control a`, `^a`, `{ENTER}`, `Escape`, `Page Up` or `Win+R`, unless the user's instruction holds that text; when it does, Howl asks before typing it (one character, a modifier alone, and `+` before only digits are text) |
 | `nothing may follow "<ask or done>"` | A line after `ask` or `done` |
-| `step <n> is not in the plan; write its step line first` | act for an undeclared step |
 | `step <n> is not in the plan` | cancel for an undeclared step |
 | `step <n> is done and cannot change` | Replace, cancel or add to a done step |
 | `step <n> is cancelled; write its step line again to reuse it` | act for a cancelled step |
-| `step <n> did not finish; write its step line again to retry it` | act for a failed, unverified or declined step |
 | `act <n> is used already; the next act id is <m>` | Act id not new |
 | `control <n> is not in the controls table` | Unknown control |
 | `"<do>" needs "control" or "name"` | click, type or toggle with neither |
@@ -498,8 +496,8 @@ limit with nothing done):
   that item's own name as `option`. `press` takes no control. `drag` needs a
   table of two controls or more. An empty table allows no action on a
   control: only `press`, `open`, `switch`, `wait`, `cancel`, `ask` and `done`.
-- Step and act ids are the next ones, in order, and each step has exactly one
-  action, right after its step line.
+- Step and act ids are the next ones, in order, and each action names its step,
+  so a step line is written only to retry a step or to replace its plan.
 - Every action names its control by id from the table; the grammar never
   allows `name`. Only typing may be followed by another step. A click,
   double, toggle, select, key press, scroll, app opening, switch, drag or wait
@@ -508,11 +506,11 @@ limit with nothing done):
   that do not follow the grammar: given room to plan past a screen change,
   Qwen3.5-4B repeated named clicks until the reply was full, guessed field
   names wrongly, and queued Delete behind an unconfirmed Ctrl+A.
-- When a step holds the plan, the reply starts by retrying it (its step line
-  and one action), cancelling it, or asking. A step left with no action, such
-  as after its action line was rejected, may get that action line directly.
-  When the held step's last action was a key press that showed no change, the
-  retry cannot be another key press.
+- When a step holds the plan, the reply starts by retrying it (one action, with
+  or without its step line), cancelling it, or asking. A step left with no
+  action, such as after its action line was rejected, may get that action line
+  directly. When the held step's last action was a key press that showed no
+  change, the retry cannot be another key press.
 
 ```gbnf
 root    ::= (body nl)* (body | end | step nl end) nl?

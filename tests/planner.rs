@@ -962,6 +962,85 @@ fn a_retry_holds_later_steps_until_the_replacement_step_is_written() {
 }
 
 #[test]
+fn a_step_line_is_optional_before_an_action() {
+    let mut rig = Rig::new(|model| {
+        model.lines(&[
+            r#"{"step":1,"goal":"First name is Priya"}"#,
+            r#"{"act":1,"step":1,"do":"type","control":14,"text":"Priya"}"#,
+            r#"{"act":2,"step":2,"do":"type","control":15,"text":"Sharma"}"#,
+            r#"{"done":"Filled in the name."}"#,
+        ])
+    });
+    let mut task = task("Fill in Priya Sharma");
+
+    assert_eq!(
+        rig.run(&mut task),
+        Outcome::Done("Filled in the name.".into())
+    );
+    assert_eq!(rig.screen.value(14), "Priya");
+    assert_eq!(rig.screen.value(15), "Sharma");
+    assert_eq!(
+        rig.executed(),
+        [
+            r#"exec act 1: type 14 "Priya""#,
+            r#"exec act 2: type 15 "Sharma""#
+        ]
+    );
+}
+
+#[test]
+fn a_held_step_is_retried_without_a_step_line() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"Last name is Sharma"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":15,"text":"Sharma"}"#,
+                r#"{"step":2,"goal":"The list is refreshed"}"#,
+                r#"{"act":2,"step":2,"do":"click","control":21}"#,
+            ])
+            .lines(&[
+                r#"{"act":3,"step":1,"do":"type","control":14,"text":"Sharma"}"#,
+                r#"{"act":4,"step":1,"do":"press","control":14,"keys":"tab"}"#,
+                r#"{"done":"Filled in the name and refreshed."}"#,
+            ])
+            .lines(&[r#"{"done":"Filled in the name and refreshed."}"#])
+    });
+    rig.screen = rig.screen.clone().ignore(15);
+    let mut task = task("Fill in the last name, then refresh");
+
+    assert_eq!(
+        rig.run(&mut task),
+        Outcome::Done("Filled in the name and refreshed.".into())
+    );
+    let order: Vec<String> = rig
+        .executed()
+        .iter()
+        .map(|line| line[..10].to_owned())
+        .collect();
+    assert_eq!(
+        order,
+        ["exec act 1", "exec act 3", "exec act 4", "exec act 2"]
+    );
+}
+
+#[test]
+fn the_step_limit_counts_a_step_an_act_declares() {
+    let mut rig = Rig::new(|model| {
+        model.lines(&[
+            r#"{"act":1,"step":1,"do":"type","control":14,"text":"Priya"}"#,
+            r#"{"act":2,"step":2,"do":"type","control":15,"text":"Sharma"}"#,
+        ])
+    });
+    let limits = Limits {
+        max_steps: 1,
+        ..Limits::default()
+    };
+    let mut task = Task::new("Fill in Priya Sharma", limits);
+
+    assert_eq!(rig.run(&mut task), Outcome::Stuck(Stuck::StepLimit(1)));
+}
+
+#[test]
 fn an_empty_reply_after_a_correction_keeps_the_held_action_held() {
     let mut rig = Rig::new(|model| {
         model
@@ -1075,7 +1154,8 @@ fn each_prompt_carries_the_grammar_for_its_table() {
     );
     assert!(grammar.starts_with("root ::= (cancel nl){0,3} (p0 | end) nl?\n"));
     assert!(
-        grammar.contains(r#"p0 ::= "{\"step\":1,\"goal\":" text "}" nl "{\"act\":1,\"step\":1,"#)
+        grammar.contains(r#"p0 ::= "{\"act\":1,\"step\":1,"#),
+        "the act declares its step, with no step line before it"
     );
 }
 
@@ -2510,10 +2590,10 @@ fn notes_leave_the_local_models_system_message_byte_for_byte_as_it_was_before_no
         "I am Fay.",
         &["\"rename report-1.txt\" (done)"],
     )));
-    // The local model's system message on main at a3030ba, without notes: 4,281 bytes.
+    // The local model's terse system message, without notes: 4,169 bytes.
     assert_eq!(
         (plain.system.len(), fingerprint(&plain.system)),
-        (4281, 0xb53e_fb25_8d94_387a)
+        (4169, 0x7056_541f_2cee_de26)
     );
     assert_eq!(with_notes.system, plain.system);
     assert!(plain.user.starts_with("Instruction 1: Reply to Ravi\n"));
