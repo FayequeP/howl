@@ -1206,7 +1206,7 @@ fn send_input_requires_a_live_lease_and_produces_native_evidence() {
     events.discard_pending();
     assert_eq!(
         executor.execute_with(&action, Route::BackgroundOnly, |_, _| Ok(false)),
-        Err(ActionError::Unavailable)
+        Err(ActionError::NoFocusSafeWay)
     );
     expect_foreground(desktop.previous);
     assert_eq!(
