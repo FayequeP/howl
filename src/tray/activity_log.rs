@@ -883,11 +883,27 @@ pub fn hide_noted(text: &str, noted: &[String]) -> String {
     if overlaps {
         return NOTE_TEXT.to_string();
     }
-    let note_words: Vec<Vec<Glyph>> = noted
-        .iter()
-        .flat_map(|note| note_words(note))
-        .map(|word| self::known(&word))
-        .collect();
+    let mut note_words: Vec<Vec<Glyph>> = Vec::new();
+    // A name can be shown with the spaces run together, as "PriyaRaman" for "Priya
+    // Raman", so every glued run of two or more note words is hidden too.
+    let mut glued: Vec<Vec<Glyph>> = Vec::new();
+    for note in noted {
+        let words = self::note_words(note);
+        for start in 0..words.len() {
+            let mut run = String::new();
+            for (count, word) in words[start..].iter().enumerate() {
+                run.push_str(word);
+                if count == 0 {
+                    continue;
+                }
+                if run.len() > text.len() {
+                    break;
+                }
+                glued.push(self::known(&run));
+            }
+        }
+        note_words.extend(words.into_iter().map(|word| self::known(&word)));
+    }
     // Chinese, Japanese and Korean text has no spaces between words, so every
     // character of it counts as a word wherever it stands.
     let note_chars: Vec<Vec<Glyph>> = noted
@@ -895,7 +911,8 @@ pub fn hide_noted(text: &str, noted: &[String]) -> String {
         .flat_map(|note| note.chars().filter(|c| is_cjk(*c)))
         .map(|c| vec![Glyph::Known(c)])
         .collect();
-    hide_as(text, &note_chars, &note_words, NOTE_TEXT).0
+    let parts: Vec<Vec<Glyph>> = note_chars.into_iter().chain(glued).collect();
+    hide_as(text, &parts, &note_words, NOTE_TEXT).0
 }
 
 /// The paths and names `note` writes, as [`operands`] finds them. A [`COMMON_WORDS`]
@@ -1128,13 +1145,14 @@ fn leaks(logged: &str, values: &[Vec<Glyph>]) -> bool {
     })
 }
 
-/// The byte length of the start of `haystack` that equals `needle`, ignoring case.
-/// A [`Glyph::Unknown`] in `needle` matches any one character.
+/// The byte length of the start of `haystack` that equals `needle`, ignoring case and
+/// compatibility width (see [`folded`]). A [`Glyph::Unknown`] in `needle` matches any
+/// one character.
 fn prefix_match(haystack: &str, needle: &[Glyph]) -> Option<usize> {
     let mut wanted = needle
         .iter()
         .flat_map(|glyph| match glyph {
-            Glyph::Known(c) => c.to_lowercase().map(Glyph::Known).collect::<Vec<_>>(),
+            Glyph::Known(c) => folded(*c).map(Glyph::Known).collect::<Vec<_>>(),
             Glyph::Unknown => vec![Glyph::Unknown],
         })
         .peekable();
@@ -1147,13 +1165,26 @@ fn prefix_match(haystack: &str, needle: &[Glyph]) -> Option<usize> {
         if wanted.next_if_eq(&Glyph::Unknown).is_some() {
             continue;
         }
-        for lower in character.to_lowercase() {
+        for lower in folded(character) {
             if wanted.next() != Some(Glyph::Known(lower)) {
                 return None;
             }
         }
     }
     wanted.peek().is_none().then_some(length)
+}
+
+/// One character as [`prefix_match`] compares it: the compatibility form NFKC gives
+/// the width variants, a fullwidth ASCII form as its ASCII character and the
+/// ideographic space as a space, then lowercased. It stays one character per
+/// character, so a match's byte span in the text is unchanged.
+fn folded(c: char) -> impl Iterator<Item = char> {
+    let c = match c {
+        '\u{3000}' => ' ',
+        '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+        _ => c,
+    };
+    c.to_lowercase()
 }
 
 /// What the action was, never with the text it typed.
@@ -3231,6 +3262,32 @@ mod tests {
         }
         assert_eq!(
             hide_noted("Downloads", &["Keep Downloads tidy".to_owned()]),
+            NOTE_TEXT
+        );
+    }
+
+    /// An app may show a note's name with the spaces run together, as "PriyaRaman"
+    /// for a note "Priya Raman", so a glued name is hidden too.
+    #[test]
+    fn a_glued_note_name_is_hidden() {
+        let noted = ["My manager is Priya Raman".to_owned()];
+        assert_eq!(
+            hide_noted("PriyaRaman stamp", &noted),
+            format!("{NOTE_TEXT} stamp")
+        );
+        assert_eq!(hide_noted("priyaraman", &noted), NOTE_TEXT);
+    }
+
+    /// A name can be shown in another character width, as "Ｐｒｉｙａ" for a note
+    /// "Priya", so both sides are compared under a compatibility fold.
+    #[test]
+    fn a_fullwidth_note_name_is_hidden() {
+        assert_eq!(
+            hide_noted("Ｐｒｉｙａ stamp", &["Priya".to_owned()]),
+            NOTE_TEXT
+        );
+        assert_eq!(
+            hide_noted("ＰｒｉｙａＲａｍａｎ", &["Priya Raman".to_owned()]),
             NOTE_TEXT
         );
     }
