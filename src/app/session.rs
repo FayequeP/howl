@@ -1128,13 +1128,18 @@ impl AppSession {
                     )
                 });
             }
-            StepReport::ActionFailed(ActionError::NoFocusSafeWay) => {
-                io.eprintln(NO_FOCUS_SAFE_WAY);
-            }
             StepReport::ActionFailed(error) => {
-                io.eprintln(&format!("Action failed: {error:?}"));
+                io.eprintln(&failure_words(*error));
             }
         }
+    }
+}
+
+/// What the CLI says about a step that failed.
+fn failure_words(error: ActionError) -> String {
+    match error {
+        ActionError::NoFocusSafeWay => NO_FOCUS_SAFE_WAY.to_string(),
+        error => format!("Action failed: {error:?}"),
     }
 }
 
@@ -1731,5 +1736,16 @@ mod tests {
             "the folder change is the double click's effect"
         );
         std::fs::remove_dir_all(root).ok();
+    }
+    #[test]
+    fn cli_says_it_cannot_type_without_taking_the_screen() {
+        assert_eq!(
+            failure_words(ActionError::NoFocusSafeWay),
+            "Howl can't type here without taking over your screen."
+        );
+        assert_eq!(
+            failure_words(ActionError::Unavailable),
+            "Action failed: Unavailable"
+        );
     }
 }

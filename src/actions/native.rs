@@ -90,11 +90,7 @@ struct Dispatch<'a>(&'a NativeExecutor);
 
 impl ActionExecutor for Dispatch<'_> {
     fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError> {
-        let window = self.0.session.window;
-        let process = self.0.session.process_id();
-        self.0.execute_with(action, route, |element, operation| {
-            background(element, operation, window, process)
-        })
+        self.0.execute_with(action, route, background)
     }
 }
 
@@ -312,9 +308,7 @@ fn bypasses_pattern(
     let own = match operation {
         Operation::Invoke => UIA_InvokePatternId,
         Operation::Toggle => UIA_TogglePatternId,
-        Operation::SetValue(_) | Operation::Append(_) | Operation::AppendSpoken(_) => {
-            UIA_ValuePatternId
-        }
+        Operation::SetValue(_) => UIA_ValuePatternId,
         _ => return Ok(false),
     };
     for id in [UIA_InvokePatternId, UIA_TogglePatternId, UIA_ValuePatternId] {
@@ -330,44 +324,10 @@ fn bypasses_pattern(
     Ok(false)
 }
 
-/// Whether `element` is a classic text control of `window`, one that a window message
-/// types into without taking the focus. The native window class decides, as in
-/// [`NativeExecutor::message`], and the control must be the target window's own, so a
-/// control in another process keeps its pattern.
-fn messaged_text_control(
-    element: &IUIAutomationElement,
-    window: HWND,
-    process: Option<u32>,
-) -> bool {
-    let Ok(handle) = (unsafe { element.CurrentNativeWindowHandle() }) else {
-        return false;
-    };
-    let element_process = unsafe { element.CurrentProcessId() }
-        .ok()
-        .and_then(|process| u32::try_from(process).ok());
-    is_target_control(window, process, element_process, handle)
-        && classic_control(&class_name(handle), control_style(handle))
-            == Some(MessagedControl::Edit)
-}
-
 /// Act on `element` through its UI Automation pattern; `Ok(false)` when it has none. A
 /// failed check before the pattern's call sent nothing, as [`action_error`] says; a
 /// failed call is [`dispatch_failed`].
-fn background(
-    element: &IUIAutomationElement,
-    operation: &Operation,
-    window: HWND,
-    process: Option<u32>,
-) -> Result<bool, ActionError> {
-    // A classic text control is typed into by window message instead: UI Automation's
-    // ValuePattern.SetValue sets the focus by default.
-    if matches!(
-        operation,
-        Operation::SetValue(_) | Operation::Append(_) | Operation::AppendSpoken(_)
-    ) && messaged_text_control(element, window, process)
-    {
-        return Ok(false);
-    }
+fn background(element: &IUIAutomationElement, operation: &Operation) -> Result<bool, ActionError> {
     match operation {
         Operation::Explorer(_) => return Ok(false),
         // Focus needs the keyboard focus, which only the foreground path may take.
@@ -636,46 +596,12 @@ fn set_control_text(handle: HWND, text: &str) -> Result<bool, ActionError> {
     Ok(result != 0)
 }
 
-/// Appends `text` to a text control without taking its focus. The current text is read
-/// with `WM_GETTEXT` and the whole value is set with `WM_SETTEXT`, both of which the
-/// system marshals to another process; `EM_REPLACESEL`'s string pointer is not
-/// marshalled, so it is never sent across a process boundary. A password or read-only
-/// edit is never written. `spoken` adds the separator `AppendSpoken` needs.
-fn append_control_text(handle: HWND, text: &str, spoken: bool) -> Result<bool, ActionError> {
-    if control_style(handle) & (ES_PASSWORD | ES_READONLY) as u32 != 0 {
-        return Ok(false);
-    }
-    // GetWindowTextLength reads the caption of another process's window, and an
-    // edit's content is not its caption; WM_GETTEXTLENGTH reaches the control itself.
-    let length = send_bounded(handle, WM_GETTEXTLENGTH, WPARAM(0), LPARAM(0))?;
-    if length > MAX_APPEND_DOCUMENT as usize {
-        return Ok(false);
-    }
-    let mut current = vec![0u16; length + 1];
-    let read = send_bounded(
-        handle,
-        WM_GETTEXT,
-        WPARAM(current.len()),
-        LPARAM(current.as_mut_ptr() as isize),
-    )?;
-    current.truncate(read.min(length));
-    let current = String::from_utf16_lossy(&current);
-    let mut value = String::with_capacity(current.len() + text.len() + 1);
-    value.push_str(&current);
-    if spoken && current.ends_with(can_space_after) && spoken_append_needs_separator(text) {
-        value.push(' ');
-    }
-    value.push_str(text);
-    set_control_text(handle, &value)
-}
-
 impl NativeExecutor {
     /// Sends a window message to a classic control of the target window when UI
-    /// Automation offers no pattern for the operation, and appends to a text control
-    /// with messages even when it has one, since its SetValue takes the focus. The
-    /// native window class and style decide, never the element's reported control
-    /// type. The pointer never moves and focus is never taken. `Ok(false)` when a
-    /// pattern exists, no message applies, or the control is not the target's.
+    /// Automation offers no pattern for the operation. The native window class and
+    /// style decide, never the element's reported control type. The pointer never
+    /// moves and focus is never taken. `Ok(false)` when a pattern exists, no message
+    /// applies, or the control is not the target's.
     fn message(
         &self,
         element: &IUIAutomationElement,
@@ -699,15 +625,6 @@ impl NativeExecutor {
         let Some(control) = classic_control(&class_name(handle), control_style(handle)) else {
             return Ok(false);
         };
-        if let Operation::Append(text) | Operation::AppendSpoken(text) = operation
-            && control == MessagedControl::Edit
-        {
-            return append_control_text(
-                handle,
-                text,
-                matches!(operation, Operation::AppendSpoken(_)),
-            );
-        }
         let Some(message) = window_message(control, operation) else {
             return Ok(false);
         };

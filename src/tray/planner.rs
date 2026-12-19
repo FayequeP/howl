@@ -13,7 +13,7 @@ use crate::{
 };
 use howlpc::{
     actions::{
-        contract::{Action as UiAction, ActionError, NO_FOCUS_SAFE_WAY, Operation, Receipt, Route},
+        contract::{Action as UiAction, ActionError, Operation, Receipt, Route},
         desktop::{Chord, DesktopError, WindowInfo},
         gesture::{Found, Gesture},
         open::{self, Opening},
@@ -1862,9 +1862,6 @@ impl State<'_, '_> {
                 Execution::Failed("the window could not be read yet".into())
             }
             StepOutcome::Skipped => Execution::Failed(SKIPPED_BY_USER.into()),
-            StepOutcome::ActionFailed(ActionError::NoFocusSafeWay) => {
-                Execution::Failed(NO_FOCUS_SAFE_WAY.into())
-            }
             StepOutcome::ActionFailed(ActionError::Interrupted) => Execution::Unfinished(format!(
                 "the action on \"{name}\" failed ({:?})",
                 ActionError::Interrupted

@@ -21,7 +21,7 @@ use super::{
 use crate::planner::prompt::INSTRUCTION_CHARS;
 use crate::{
     actions::{
-        contract::{Action, ActionError, ExplorerCommand, NO_FOCUS_SAFE_WAY, Route},
+        contract::{Action, ActionError, ExplorerCommand, Route},
         desktop::{
             AppSpec, Chord, DesktopAction, DesktopError, DesktopReport, MAX_WAIT, WaitCondition,
             WindowInfo, WindowQuery, WindowRef, WindowSelector,
@@ -551,7 +551,6 @@ pub fn fixed_reason(reason: &str) -> bool {
         || [
             ActionError::StaleTarget,
             ActionError::Unavailable,
-            ActionError::NoFocusSafeWay,
             ActionError::Interrupted,
         ]
         .into_iter()
@@ -578,10 +577,7 @@ pub fn fixed_reason(reason: &str) -> bool {
 }
 
 fn action_failed(error: ActionError) -> String {
-    match error {
-        ActionError::NoFocusSafeWay => NO_FOCUS_SAFE_WAY.into(),
-        error => format!("the action failed ({error:?})"),
-    }
+    format!("the action failed ({error:?})")
 }
 
 /// How long replay waits for each step's effect: the same as a live instruction, so a
