@@ -121,6 +121,24 @@ impl ReplyVoice {
         self.hushed.store(false, Ordering::SeqCst);
     }
 
+    /// Live ended by itself: its notice is about no request, so a Stop of an earlier
+    /// one does not keep it quiet, and the hush clears as it does for the next request.
+    pub fn live_ended(&self) {
+        self.next_request();
+    }
+
+    /// Settle how a request's ending is said: after the user's Stop, hush the voice so
+    /// nothing more answers for it; any other end, including a preview step that timed
+    /// out, may say the sentence. The tray says it only for [`Ending::Say`].
+    pub fn ending(&self, stopped_by_user: bool) -> Ending {
+        if stopped_by_user {
+            self.stopped_by_user();
+            Ending::Quiet
+        } else {
+            Ending::Say
+        }
+    }
+
     /// Silence the reply being spoken, and any waiting behind it. Works even when
     /// replies are off, in case the setting changed while one was playing.
     pub fn stop(&self) {
@@ -129,6 +147,15 @@ impl ReplyVoice {
             .unwrap_or_else(PoisonError::into_inner)
             .stop();
     }
+}
+
+/// What saying a request's ending comes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ending {
+    /// The ending is said.
+    Say,
+    /// The user stopped the request: the voice is hushed and nothing is said.
+    Quiet,
 }
 
 /// A presenter that says the fixed approval question when a step needs the user's OK.
@@ -1014,6 +1041,36 @@ mod tests {
             ["stop", "say Done."],
             "the next request speaks"
         );
+    }
+
+    #[test]
+    fn live_ended_is_spoken_after_an_earlier_request_was_stopped() {
+        let heard = Recorded::default();
+        let voice = ReplyVoice::new(true, heard.clone());
+        voice.stopped_by_user();
+        assert_eq!(heard.take(), ["stop"], "the Stop cuts the reply off");
+        // Live ends by itself: its notice is about no request, so the hush clears.
+        voice.live_ended();
+        voice.reply(crate::live_session::ENDED);
+        assert_eq!(heard.take(), ["stop", "say Live ended."]);
+    }
+
+    #[test]
+    fn stop_command_keeps_the_stopped_request_quiet() {
+        use crate::{activity_log::ActivityLog, safety_controls::TaskControls};
+        let heard = Recorded::default();
+        let voice = ReplyVoice::new(true, heard.clone());
+        let controls = TaskControls::new(ActivityLog::new(None));
+        controls.active.store(4, Ordering::SeqCst);
+        controls.request_stop();
+        assert!(
+            controls.stop_check(4).stopped(),
+            "the Stop stops the request"
+        );
+        voice.stopped_by_user();
+        assert_eq!(heard.take(), ["stop"], "the Stop cuts the reply off");
+        voice.reply(STOPPED);
+        assert!(heard.take().is_empty(), "a stopped request answers nothing");
     }
 
     #[test]

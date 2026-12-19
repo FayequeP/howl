@@ -75,6 +75,10 @@ pub struct TaskControls {
     pub log: ActivityLog,
     /// Every request with an id up to this one is stopped before its next action.
     pub stopped_through: Arc<AtomicU64>,
+    /// Every request with an id up to this one was stopped by the user, whose Stop
+    /// also keeps the request's ending quiet. A preview step that timed out stops
+    /// the request without being the user's Stop.
+    user_stopped_through: Arc<AtomicU64>,
     /// The id of the request the window thread last started.
     pub active: AtomicU64,
     /// While Howl's own action is being dispatched.
@@ -93,6 +97,7 @@ impl TaskControls {
             pause: PauseLatch::default(),
             log,
             stopped_through: Arc::new(AtomicU64::new(0)),
+            user_stopped_through: Arc::new(AtomicU64::new(0)),
             active: AtomicU64::new(0),
             dispatch: DispatchWindow::default(),
             step: StepGate::default(),
@@ -112,6 +117,7 @@ impl TaskControls {
     pub fn any_stop_check(&self) -> StopCheck {
         StopCheck {
             through: self.stopped_through.clone(),
+            user_through: self.user_stopped_through.clone(),
             id: 0,
             asking: Some(self.asking_stop.clone()),
         }
@@ -131,11 +137,26 @@ impl TaskControls {
     }
 
     /// Stop the request the window thread last started, and the background job, from
-    /// wherever the stop arrives, even from inside a menu or message box.
+    /// wherever the stop arrives, even from inside a menu or message box. This is the
+    /// user's Stop, so the request's ending is kept quiet too.
     pub fn request_stop(&self) {
-        self.stopped_through
-            .fetch_max(self.active.load(Ordering::SeqCst), Ordering::SeqCst);
+        let active = self.active.load(Ordering::SeqCst);
+        self.user_stopped_through
+            .fetch_max(active, Ordering::SeqCst);
+        self.stop_active(active);
         self.jobs.stop_all();
+    }
+
+    /// A preview step got no Go or Skip in time: stop the request and the background
+    /// job as a Stop does, but record no user Stop, so how the request ended is still
+    /// said.
+    pub fn request_stop_from_preview_timeout(&self) {
+        self.stop_active(self.active.load(Ordering::SeqCst));
+        self.jobs.stop_all();
+    }
+
+    fn stop_active(&self, active: u64) {
+        self.stopped_through.fetch_max(active, Ordering::SeqCst);
     }
 
     #[cfg(test)]
@@ -160,6 +181,7 @@ impl TaskControls {
     pub fn stop_check(&self, id: u64) -> StopCheck {
         StopCheck {
             through: self.stopped_through.clone(),
+            user_through: self.user_stopped_through.clone(),
             id,
             asking: None,
         }
@@ -172,6 +194,8 @@ impl TaskControls {
 #[derive(Clone, Debug)]
 pub struct StopCheck {
     through: Arc<AtomicU64>,
+    /// The request ids the user's own Stop ended, which keeps their endings quiet.
+    user_through: Arc<AtomicU64>,
     id: u64,
     /// A box with no request of its own, or a background job's question: set once a
     /// Stop that counts for it is taken.
@@ -183,6 +207,7 @@ impl StopCheck {
     pub fn job(stop: Arc<AtomicBool>) -> Self {
         Self {
             through: Arc::new(AtomicU64::new(0)),
+            user_through: Arc::new(AtomicU64::new(0)),
             id: 0,
             asking: Some(stop),
         }
@@ -193,6 +218,13 @@ impl StopCheck {
             return asking.load(Ordering::SeqCst);
         }
         self.through.load(Ordering::SeqCst) >= self.id
+    }
+
+    /// Whether the user's own Stop ended this request, which keeps its ending quiet.
+    /// A preview step that timed out stops the request too, but is not the user's
+    /// Stop, so how the request ended is still said.
+    pub fn stopped_by_user(&self) -> bool {
+        self.id != 0 && self.user_through.load(Ordering::SeqCst) >= self.id
     }
 }
 
@@ -528,7 +560,7 @@ impl Presenter for GuardedPresenter<'_> {
                             "no Go or Skip in {} s, stopped",
                             limit.as_secs()
                         )));
-                        self.controls.request_stop();
+                        self.controls.request_stop_from_preview_timeout();
                     }
                     return Proceed::Stop;
                 }
@@ -1351,6 +1383,79 @@ mod tests {
         controls.request_stop();
         assert!(controls.is_stopped(3) && controls.is_stopped(4));
         assert!(!controls.is_stopped(5), "a later request is not stopped");
+    }
+
+    /// Records what the reply voice was told, for a test with no speaker.
+    #[derive(Clone, Default)]
+    struct Heard(Arc<Mutex<Vec<String>>>);
+
+    impl Heard {
+        fn take(&self) -> Vec<String> {
+            std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+        }
+    }
+
+    impl crate::reply_speech::Speaker for Heard {
+        fn say(&mut self, text: &str) {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(format!("say {text}"));
+        }
+        fn stop(&mut self) {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push("stop".into());
+        }
+        fn speaking(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_preview_timeout_still_says_how_the_request_ended() {
+        use crate::reply_speech::{Ending, ReplyVoice, STOPPED};
+
+        let (controls, path) = controls("preview-timeout");
+        controls.active.store(9, Ordering::SeqCst);
+        let stopped = || controls.stop_check(9).stopped();
+        let mut presenter = GuardedPresenter {
+            show: &|_| {},
+            stopped: &stopped,
+            controls: &controls,
+            dwell: DWELL,
+            poll: POLL,
+            preview: Some(Duration::from_millis(20)),
+        };
+        let preview = Preview {
+            text: "Opening Notepad".into(),
+            bounds: None,
+            approved: false,
+        };
+        assert_eq!(presenter.about_to_act(&preview), Proceed::Stop);
+        let stop = controls.stop_check(9);
+        assert!(stop.stopped(), "the request is stopped");
+        assert!(!stop.stopped_by_user(), "but not by the user");
+
+        let heard = Heard::default();
+        let voice = ReplyVoice::new(true, heard.clone());
+        assert_eq!(voice.ending(stop.stopped_by_user()), Ending::Say);
+        voice.reply(STOPPED);
+        assert_eq!(
+            heard.take(),
+            ["stop", "say Stopped."],
+            "the ending is still said"
+        );
+
+        // The user's own Stop is different: it keeps the ending quiet.
+        controls.request_stop();
+        assert!(controls.stop_check(9).stopped_by_user());
+        assert_eq!(voice.ending(true), Ending::Quiet);
+        assert_eq!(heard.take(), ["stop"], "the Stop cuts the reply off");
+        voice.reply(STOPPED);
+        assert!(heard.take().is_empty(), "a user Stop answers nothing");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! The tray's saved settings, kept per user in `%LOCALAPPDATA%\HowlPC\settings.json`.
 
 use crate::jobs::JobLimits;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
@@ -15,7 +16,33 @@ pub struct Settings {
     /// The hands-free microphone is available to a tap of the shortcut.
     pub hands_free: bool,
     /// How many steps and minutes a Howl Jr job may take before it stops on its own.
+    #[serde(deserialize_with = "job_limits_from_file")]
     pub job_limits: JobLimits,
+}
+
+/// Read the job limits one limit at a time: a value of the wrong type leaves only
+/// that limit at its default, so one typo in the file never throws the rest away.
+fn job_limits_from_file<'de, D>(deserializer: D) -> Result<JobLimits, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let file = Value::deserialize(deserializer)?;
+    let defaults = JobLimits::default();
+    Ok(JobLimits {
+        steps: limit_from_file(file.get("steps"), defaults.steps),
+        minutes: limit_from_file(file.get("minutes"), defaults.minutes),
+    })
+}
+
+/// One job limit from the file: a whole number is kept, a negative one reads as the
+/// floor the existing clamp brings to 1 (never "no limit"), and anything else, such as
+/// a string, a fraction, null or an object, is `default`.
+fn limit_from_file(value: Option<&Value>, default: u32) -> u32 {
+    match value.and_then(Value::as_i64) {
+        Some(number) if number < 0 => 1,
+        Some(number) => u32::try_from(number).unwrap_or(u32::MAX),
+        None => default,
+    }
 }
 
 impl Settings {
@@ -155,6 +182,61 @@ mod tests {
             }
         );
         fs::remove_file(&partial).unwrap();
+    }
+
+    #[test]
+    fn a_mistyped_job_limit_keeps_the_other_settings_and_uses_the_default_limits() {
+        let defaults = JobLimits::default();
+        // A bad value for one limit, with a good value for the other: hands-free and
+        // the good limit stay. A whole number below the range reads as the floor the
+        // clamp brings to 1, never as "no limit"; any other type is its default.
+        let cases: &[(&str, u32, u32)] = &[
+            (r#"{"steps":-5,"minutes":7}"#, 1, 7),
+            (r#"{"steps":"50","minutes":7}"#, defaults.steps, 7),
+            (r#"{"steps":50.0,"minutes":7}"#, defaults.steps, 7),
+            (r#"{"steps":null,"minutes":7}"#, defaults.steps, 7),
+            (r#"{"steps":{"n":1},"minutes":7}"#, defaults.steps, 7),
+            (r#"{"steps":12,"minutes":0.5}"#, 12, defaults.minutes),
+        ];
+        for (bad, steps, minutes) in cases {
+            let path = scratch();
+            fs::write(
+                &path,
+                format!(r#"{{"hands_free":true,"job_limits":{bad}}}"#),
+            )
+            .unwrap();
+            let loaded = Settings::load_at(&path);
+            assert!(loaded.hands_free, "{bad}: hands-free is kept");
+            assert_eq!(loaded.job_limits.steps, *steps, "{bad}: steps");
+            assert_eq!(loaded.job_limits.minutes, *minutes, "{bad}: minutes");
+            fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_mistyped_job_limit_is_not_saved_over_the_users_other_settings() {
+        let path = scratch();
+        fs::write(
+            &path,
+            r#"{"hands_free":true,"job_limits":{"steps":"30","minutes":4}}"#,
+        )
+        .unwrap();
+        // The tray loads, toggles hands-free, and saves what it holds.
+        let mut settings = Settings::load_at(&path);
+        settings.hands_free = !settings.hands_free;
+        settings.save_at(&path).unwrap();
+        let reloaded = Settings::load_at(&path);
+        assert!(!reloaded.hands_free, "the toggle is saved");
+        assert_eq!(
+            reloaded.job_limits.minutes, 4,
+            "the good limit survives the save"
+        );
+        assert_eq!(
+            reloaded.job_limits.steps,
+            JobLimits::default().steps,
+            "the bad one reads as its default"
+        );
+        fs::remove_file(&path).unwrap();
     }
 
     #[test]
