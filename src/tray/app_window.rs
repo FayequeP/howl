@@ -62,24 +62,13 @@ impl Section {
             Section::Home => {
                 "Ask Howl to do something in the app in front, or ask about what it shows. It works in the background."
             }
-            Section::ActivityLog => "Each run as it was written down on this PC.",
+            Section::ActivityLog => {
+                "Each run as it was written down on this PC. Typed text and note words are replaced, and Howl's answers are not kept."
+            }
             Section::Models => {
                 "Pick what plans tasks with several steps. Single commands always use Howl's own rules."
             }
             Section::Settings => "These change how Howl works. Safety questions stay on.",
-        }
-    }
-
-    /// A section whose contents come in a later unit says so here.
-    pub fn placeholder(self) -> Option<&'static str> {
-        match self {
-            Section::ActivityLog => Some(
-                "The activity log list comes in the next update. For now the tray menu opens the log as a text file: one line per step, with typed text hidden.",
-            ),
-            Section::Settings => Some(
-                "Settings come in the next update. For now the tray menu has Preview first, Drive mode, Hands-free mic and Speak replies.",
-            ),
-            Section::Home | Section::Models => None,
         }
     }
 }
@@ -507,6 +496,12 @@ pub use ui::{AppWindow, Event, Events};
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod ui {
+    // The sections' window code lives in its own file, included as a child of
+    // this module so it sees the window's own state and helpers.
+    mod sections {
+        include!("app_sections.rs");
+    }
+
     use super::*;
     use crate::{models_picker, models_window, wolf};
     use std::{cell::RefCell, mem::size_of, rc::Rc};
@@ -518,31 +513,36 @@ mod ui {
                 CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
                 CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DeleteDC, DeleteObject,
                 DrawTextW, Ellipse, EndPaint, FW_NORMAL, FW_SEMIBOLD, FillRect, GetMonitorInfoW,
-                GetStockObject, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, LineTo,
-                MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, MoveToEx, NULL_BRUSH,
-                NULL_PEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY,
-                SelectObject, SetBkMode, SetTextColor, TRANSPARENT, WHITE_BRUSH,
+                GetStockObject, HBRUSH, HDC, HFONT, HGDIOBJ, IntersectClipRect, InvalidateRect,
+                LineTo, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, MoveToEx,
+                NULL_BRUSH, NULL_PEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RestoreDC,
+                RoundRect, SRCCOPY, SaveDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+                WHITE_BRUSH,
             },
             System::LibraryLoader::GetModuleHandleW,
             UI::{
-                Controls::{DRAWITEMSTRUCT, EM_LIMITTEXT, ODS_FOCUS, ODS_SELECTED, WM_MOUSELEAVE},
+                Controls::{
+                    DRAWITEMSTRUCT, EM_LIMITTEXT, EM_SETCUEBANNER, ODS_FOCUS, ODS_SELECTED,
+                    WM_MOUSELEAVE,
+                },
                 Input::KeyboardAndMouse::{
                     GetFocus, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
                 },
                 WindowsAndMessaging::{
                     BN_CLICKED, BS_OWNERDRAW, CREATESTRUCTW, CreateWindowExW, DC_HASDEFID,
-                    DM_GETDEFID, DefWindowProcW, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL,
-                    GA_ROOT, GWLP_USERDATA, GetAncestor, GetClientRect, GetSystemMetrics,
-                    GetWindowLongPtrW, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IDCANCEL,
-                    IDI_APPLICATION, IDOK, IsIconic, IsWindowVisible, LoadCursorW, LoadIconW,
-                    MINMAXINFO, MSG, MoveWindow, RegisterClassExW, SM_CXICON, SM_CXSMICON, SW_HIDE,
-                    SW_RESTORE, SW_SHOW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
-                    ShowWindow, WA_ACTIVE, WA_CLICKACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE,
-                    WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DRAWITEM,
-                    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
-                    WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_PRINT, WM_PRINTCLIENT,
-                    WM_SETCURSOR, WM_SETFOCUS, WM_SETICON, WM_SIZE, WNDCLASSEXW, WS_CAPTION,
-                    WS_CHILD, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP,
+                    DM_GETDEFID, DefWindowProcW, EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS,
+                    ES_AUTOHSCROLL, GA_ROOT, GWLP_USERDATA, GetAncestor, GetClientRect,
+                    GetSystemMetrics, GetWindowLongPtrW, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND,
+                    IDCANCEL, IDI_APPLICATION, IDOK, IsIconic, IsWindowVisible, KillTimer,
+                    LoadCursorW, LoadIconW, MINMAXINFO, MSG, MoveWindow, RegisterClassExW,
+                    SM_CXICON, SM_CXSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageW,
+                    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
+                    WA_ACTIVE, WA_CLICKACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE,
+                    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DRAWITEM, WM_ERASEBKGND,
+                    WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MOUSEMOVE,
+                    WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_PRINT, WM_PRINTCLIENT,
+                    WM_SETCURSOR, WM_SETFOCUS, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSEXW,
+                    WS_CAPTION, WS_CHILD, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP,
                     WS_THICKFRAME, WS_VISIBLE,
                 },
             },
@@ -554,6 +554,8 @@ mod ui {
     pub const COMMAND_ID: usize = 181;
     pub const RUN_ID: usize = 182;
     pub const TALK_ID: usize = 183;
+    /// The Activity page's search box.
+    pub const SEARCH_ID: usize = 190;
 
     const CLASS: PCWSTR = w!("HowlAppWindow");
 
@@ -598,6 +600,8 @@ mod ui {
         /// The user came back to this window: the window that was in front
         /// before it (0 when none is known) is the target now.
         Recapture(isize),
+        /// Run the tray menu's own command for this, as its menu item would.
+        Command(crate::log_view::Command),
     }
 
     /// The queue between the app window and the tray, on the one UI thread.
@@ -625,7 +629,8 @@ mod ui {
 
     impl AppWindow {
         /// Make the window, hidden. It is shown only when the user opens it.
-        pub fn create(events: Events, dpi: i32) -> Option<Self> {
+        /// `log` is the activity log file the sections read, if there is one.
+        pub fn create(events: Events, dpi: i32, log: Option<std::path::PathBuf>) -> Option<Self> {
             unsafe {
                 let instance: HINSTANCE = GetModuleHandleW(None).ok()?.into();
                 // The wolf, as the tray icon has it, in both caption sizes.
@@ -648,9 +653,11 @@ mod ui {
                     ..Default::default()
                 };
                 let _ = RegisterClassExW(&class);
+                let mut app = App::new(dpi)?;
+                app.sections.log = crate::log_view::LogState::new(log);
                 let state = Box::new(State {
                     events,
-                    app: RefCell::new(App::new(dpi)?),
+                    app: RefCell::new(app),
                 });
                 let pointer = Box::into_raw(state);
                 let style = WINDOW_STYLE(
@@ -742,8 +749,9 @@ mod ui {
                 let _ = ShowWindow(self.window, show);
                 let _ = SetForegroundWindow(self.window);
                 if let Some(app) = app_of(self.window)
-                    && let Ok(app) = app.try_borrow()
+                    && let Ok(mut app) = app.try_borrow_mut()
                 {
+                    app.opened();
                     let _ = SetFocus(Some(app.command));
                 }
             }
@@ -796,6 +804,34 @@ mod ui {
                 .unwrap_or_default()
         }
 
+        /// What the Settings switches show, pushed from the tray.
+        pub fn set_options(self, options: crate::log_view::Options) {
+            if let Some(app) = app_of(self.window)
+                && let Ok(mut app) = app.try_borrow_mut()
+                && app.sections.options != options
+            {
+                app.sections.options = options;
+                unsafe {
+                    let _ = InvalidateRect(Some(self.window), None, false);
+                }
+            }
+        }
+
+        /// The switches as the section shows them, for tests.
+        #[cfg(test)]
+        pub fn options(self) -> Option<crate::log_view::Options> {
+            app_of(self.window)
+                .and_then(|app| app.try_borrow().ok().map(|app| app.sections.options))
+        }
+
+        /// The Activity page's search box, for tests.
+        #[cfg(test)]
+        pub fn search(self) -> HWND {
+            app_of(self.window)
+                .and_then(|app| app.try_borrow().ok().map(|app| app.search))
+                .unwrap_or_default()
+        }
+
         /// The command box's edit, for tests.
         #[cfg(test)]
         pub fn command(self) -> HWND {
@@ -806,9 +842,16 @@ mod ui {
 
         /// Tab, Enter and the picker's keys, before the window's own handling.
         pub fn dialog_message(self, msg: &MSG) -> bool {
-            let picker = app_of(self.window)
-                .and_then(|app| app.try_borrow().ok().map(|app| app.picker))
+            let (search, picker) = app_of(self.window)
+                .and_then(|app| {
+                    app.try_borrow()
+                        .ok()
+                        .map(|app| (app.search_key(msg), app.picker))
+                })
                 .unwrap_or_default();
+            if search {
+                return true;
+            }
             !picker.is_invalid() && models_picker::dialog_message(picker, msg)
         }
     }
@@ -872,6 +915,10 @@ mod ui {
         run: HWND,
         talk: HWND,
         picker: HWND,
+        /// The Activity page's search box, hidden in the other sections.
+        search: HWND,
+        /// What the Activity log and Settings sections remember between paints.
+        sections: crate::log_view::Sections,
         hover: Option<Section>,
         leaving: bool,
     }
@@ -896,6 +943,8 @@ mod ui {
                 run: HWND::default(),
                 talk: HWND::default(),
                 picker: HWND::default(),
+                search: HWND::default(),
+                sections: crate::log_view::Sections::default(),
                 hover: None,
                 leaving: false,
             })
@@ -913,6 +962,7 @@ mod ui {
             }
             self.section = section;
             self.layout_children();
+            self.section_changed();
             unsafe {
                 let _ = InvalidateRect(Some(self.window), None, true);
             }
@@ -949,6 +999,7 @@ mod ui {
                     true,
                 )
                 .ok();
+                self.layout_sections();
                 if !self.picker.is_invalid() {
                     let shown = self.section == Section::Models;
                     let _ = ShowWindow(self.picker, if shown { SW_SHOW } else { SW_HIDE });
@@ -1020,6 +1071,7 @@ mod ui {
                     bottom: rect.top + s(26),
                 };
                 self.paint_icon(hdc, *section, icon, color);
+                let counted = *section == Section::ActivityLog;
                 draw(
                     hdc,
                     if selected {
@@ -1030,12 +1082,26 @@ mod ui {
                     color,
                     Rect {
                         left: rect.left + s(36),
-                        right: rect.right - s(8),
+                        right: rect.right - if counted { s(36) } else { s(8) },
                         ..*rect
                     },
                     section.title(),
                     SINGLE | V_CENTER | END_ELLIPSIS,
                 );
+                if counted && !self.sections.log.requests.is_empty() {
+                    draw(
+                        hdc,
+                        self.fonts.small,
+                        INK_3,
+                        Rect {
+                            left: rect.right - s(36),
+                            right: rect.right - s(10),
+                            ..*rect
+                        },
+                        &self.sections.log.count().to_string(),
+                        SINGLE | V_CENTER | RIGHT,
+                    );
+                }
             }
             self.paint_footer(hdc, layout.footer);
         }
@@ -1247,6 +1313,8 @@ mod ui {
                 SINGLE | END_ELLIPSIS,
             );
             match self.section {
+                Section::ActivityLog => self.paint_activity(hdc),
+                Section::Settings => self.paint_settings(hdc),
                 Section::Home => {
                     let focused = unsafe { GetFocus() } == self.command;
                     let edge = if focused { ACCENT } else { INK_3 };
@@ -1278,18 +1346,6 @@ mod ui {
                     }
                 }
                 Section::Models => {}
-                other => {
-                    if let Some(text) = other.placeholder() {
-                        draw(
-                            hdc,
-                            self.fonts.body,
-                            INK_2,
-                            layout.content,
-                            text,
-                            WORD_BREAK,
-                        );
-                    }
-                }
             }
         }
 
@@ -1493,6 +1549,7 @@ mod ui {
                         SendMessageW(app.command, EM_LIMITTEXT, Some(WPARAM(512)), None);
                         app.run = create_button(hwnd, instance, RUN_ID, app.fonts.button);
                         app.talk = create_button(hwnd, instance, TALK_ID, app.fonts.button);
+                        app.create_sections(hwnd, instance);
                         let layout = app.layout();
                         app.picker =
                             models_window::embed(hwnd, layout.content, app.dpi).unwrap_or_default();
@@ -1592,6 +1649,10 @@ mod ui {
                     if let Some(state) = state_of(hwnd) {
                         if id == COMMAND_ID && (code == EN_SETFOCUS || code == EN_KILLFOCUS) {
                             let _ = InvalidateRect(Some(hwnd), None, true);
+                        } else if id == SEARCH_ID && code == EN_CHANGE {
+                            if let Ok(mut app) = state.app.try_borrow_mut() {
+                                app.search_changed();
+                            }
                         } else if (id == RUN_ID || id == IDOK.0 as usize) && code == BN_CLICKED {
                             let text = text_of(state).trim().to_owned();
                             if !text.is_empty() {
@@ -1690,7 +1751,26 @@ mod ui {
                             .map(|(section, _)| *section);
                         if let Some(section) = section {
                             app.set_section(section);
+                        } else if let Some(command) = app.click_sections(x, y) {
+                            state.events.push(Event::Command(command));
                         }
+                    }
+                }
+                WM_MOUSEWHEEL => {
+                    // The high word of wparam is the wheel's distance.
+                    let delta = ((wparam.0 >> 16) & 0xffff) as u16 as i16 as i32;
+                    if let Some(state) = state_of(hwnd)
+                        && let Ok(mut app) = state.app.try_borrow_mut()
+                    {
+                        app.wheel_sections(delta);
+                    }
+                }
+                WM_TIMER => {
+                    if wparam.0 == sections::TIMER
+                        && let Some(state) = state_of(hwnd)
+                        && let Ok(mut app) = state.app.try_borrow_mut()
+                    {
+                        app.tick();
                     }
                 }
                 WM_SETCURSOR => {
@@ -1921,7 +2001,11 @@ mod ui_tests {
     }
 
     fn open(dpi: i32) -> AppWindow {
-        let window = AppWindow::create(Events::default(), dpi).expect("the app window");
+        open_with_log(dpi, None)
+    }
+
+    fn open_with_log(dpi: i32, log: Option<PathBuf>) -> AppWindow {
+        let window = AppWindow::create(Events::default(), dpi, log).expect("the app window");
         window.open();
         window
     }
@@ -2018,7 +2102,7 @@ mod ui_tests {
             WindowsAndMessaging::{IsDialogMessageW, MSG, SetWindowTextW},
         };
         let events = Events::default();
-        let window = AppWindow::create(events.clone(), 96).expect("the app window");
+        let window = AppWindow::create(events.clone(), 96, None).expect("the app window");
         window.open();
         let edit = window.command();
         let msg = MSG {
@@ -2222,32 +2306,101 @@ mod ui_tests {
         assert_eq!(back, edit, "coming back puts the caret in the command box");
     }
 
-    /// The states the render harness draws: name, DPI, and whether Models is shown.
+    /// The log the renders show: four requests, the newest first.
+    fn render_log() -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("howl-app-renders-{}.log", std::process::id()));
+        let lines = [
+            "2026-12-19T19:09:12Z | instruction: click Save in the invoice window | control: Save (button) | action: click | result: done | approval: not needed",
+            "2026-12-19T19:09:14Z | instruction: click Save in the invoice window | control: Save (button) | action: click | result: done | approval: not needed",
+            "2026-12-19T19:20:02Z | instruction: reply to Ravi: [typed text hidden] | control: Message (edit) | action: type 31 characters (text not logged) | result: done | approval: not needed",
+            "2026-12-19T19:20:05Z | instruction: click Send | control: Send (button) | action: click | result: waiting for your approval | approval: asked first (Send)",
+            "2026-12-19T19:20:08Z | instruction: click Send | control: Send (button) | action: click | result: canceled, nothing was run | approval: declined by you",
+            "2026-12-19T19:20:09Z | instruction: - | control: - | action: - | result: stopped by you | approval: -",
+            "2026-12-19T19:24:31Z | instruction: save this as [typed text hidden] in Documents | control: Save as (edit) | action: type 14 characters (text not logged) | result: done | approval: not needed",
+        ];
+        let _ = std::fs::write(
+            &path,
+            format!("{}\n{}\n", crate::activity_log::HEADER, lines.join("\n")),
+        );
+        path
+    }
+
+    /// The states the render harness draws: a name and its DPI.
     fn render_states(dir: &std::path::Path) -> std::io::Result<Vec<PathBuf>> {
         std::fs::create_dir_all(dir)?;
         let mut files = Vec::new();
+        let log = render_log();
         let mut states = Vec::new();
         for (name, dpi) in [
             ("home-idle", 96),
             ("models", 96),
+            ("activity", 96),
+            ("settings", 96),
             ("home-idle-125", 120),
             ("models-125", 120),
+            ("activity-125", 120),
+            ("settings-125", 120),
             ("home-idle-150", 144),
             ("models-150", 144),
+            ("activity-150", 144),
+            ("settings-150", 144),
         ] {
-            states.push((name, dpi, name.starts_with("models")));
+            states.push((name, dpi));
         }
-        for (name, dpi, models) in states {
-            let window = open(dpi);
+        for (name, dpi) in states {
+            let window = open_with_log(dpi, Some(log.clone()));
             window.set_status(Status {
                 word: "Ready",
                 line: String::new(),
                 running: false,
                 target: Some("notes - Notepad".to_owned()),
             });
-            if models {
+            let section = if name.starts_with("models") {
+                Some(Section::Models)
+            } else if name.starts_with("activity") {
+                Some(Section::ActivityLog)
+            } else if name.starts_with("settings") {
+                Some(Section::Settings)
+            } else {
+                None
+            };
+            if let Some(section) = section {
                 let (width, height) = client(window);
-                click(window, layout(width, height, dpi, Section::Home).nav[2].1);
+                let nav = layout(width, height, dpi, Section::Home)
+                    .nav
+                    .into_iter()
+                    .find(|(item, _)| *item == section)
+                    .expect("a nav row")
+                    .1;
+                click(window, nav);
+            }
+            if name.starts_with("activity") {
+                // The newest request open, with its inspector.
+                let (width, height) = client(window);
+                let page = layout(width, height, dpi, Section::ActivityLog).content;
+                let text = std::fs::read_to_string(&log).unwrap_or_default();
+                let requests = crate::log_view::requests(&text);
+                let log_layout = crate::log_view::log_layout(
+                    page,
+                    dpi,
+                    &requests,
+                    &crate::log_view::Filter::default(),
+                    None,
+                    crate::log_view::Scroll::default(),
+                );
+                if let Some(row) = log_layout.rows.first() {
+                    click(window, row.head);
+                }
+            }
+            if name.starts_with("settings") {
+                window.set_options(crate::log_view::Options {
+                    preview_first: true,
+                    drive_mode: false,
+                    hands_free: true,
+                    speak_replies: true,
+                    live: false,
+                });
             }
             unsafe {
                 // Paint the window and its children now: the test runs no message loop.
@@ -2273,7 +2426,7 @@ mod ui_tests {
     fn app_window_renders_each_state_to_png() {
         let dir = PathBuf::from("target/app-window-renders");
         let files = render_states(&dir).expect("render");
-        assert_eq!(files.len(), 6, "{files:?}");
+        assert_eq!(files.len(), 12, "{files:?}");
         for file in &files {
             let size = std::fs::metadata(file).expect("a written PNG").len();
             assert!(size > 1000, "{} is {size} bytes", file.display());

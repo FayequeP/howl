@@ -1492,6 +1492,11 @@ impl ActivityLog {
     }
 
     /// `%LOCALAPPDATA%\HowlPC\activity.log`.
+    /// The file this log writes, when there is one.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
     pub fn default_path() -> Option<PathBuf> {
         std::env::var_os("LOCALAPPDATA")
             .map(|root| PathBuf::from(root).join("HowlPC").join("activity.log"))
