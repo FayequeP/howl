@@ -31,6 +31,7 @@ pub enum Provider {
     OpenCode,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub const PROVIDERS: [Provider; 6] = [
     Provider::Off,
     Provider::ChatGpt,
@@ -41,6 +42,7 @@ pub const PROVIDERS: [Provider; 6] = [
 ];
 
 impl Provider {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn label(self) -> &'static str {
         match self {
             Provider::Off => "Off (nothing is sent anywhere)",
@@ -69,13 +71,6 @@ impl Provider {
 
     pub fn uses_address(self) -> bool {
         matches!(self, Provider::OpenAiKey | Provider::LocalServer)
-    }
-
-    pub fn uses_key(self) -> bool {
-        matches!(
-            self,
-            Provider::OpenAiKey | Provider::AnthropicKey | Provider::OpenCode
-        )
     }
 
     pub fn default_address(self) -> &'static str {
@@ -244,6 +239,8 @@ impl Form {
 
     /// What the OpenCode button says for the saved state. Signing out is the
     /// Forget button's job, so this button never repeats it.
+    // Used by the sign-out test, which runs off Windows only.
+    #[allow(dead_code)]
     pub fn opencode_button(&self, credentials: &CredentialStore, opened: bool) -> &'static str {
         if !opened || self.has_opencode_key(credentials) {
             "Sign in with OpenCode"
@@ -415,14 +412,17 @@ fn gigabytes(bytes: u64) -> String {
 
 /// Editable model combo: CBS_DROPDOWN (2) with CBS_AUTOHSCROLL (0x40). On a combo,
 /// 0x80 is CBS_OEMCONVERT, not ES_AUTOHSCROLL, and would stop long typed names.
+#[cfg_attr(not(test), allow(dead_code))]
 pub const MODEL_COMBO_STYLE: u32 = 0x0002 | 0x0040;
 /// Widths in 96-dpi units of the controls whose text the brief fixes.
+#[cfg_attr(not(test), allow(dead_code))]
 pub const KEY_LABEL_WIDTH: i32 = 216;
+#[cfg_attr(not(test), allow(dead_code))]
 pub const FORGET_WIDTH: i32 = 152;
 
 /// The window's client size in 96-dpi units. It fits a 1366x768 screen at 125%, whose
 /// work area is 708 px tall.
-pub const WIDTH: i32 = 620;
+pub const WIDTH: i32 = 760;
 pub const HEIGHT: i32 = 520;
 /// The top of the Download and Close row, the lowest controls.
 pub const BOTTOM_ROW: i32 = 476;
@@ -441,6 +441,7 @@ pub fn place(work: [i32; 4], width: i32, height: i32) -> (i32, i32) {
 }
 
 /// One local model as the list shows it.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn model_line(spec: &ModelSpec) -> String {
     format!(
         "{} · {} download · needs {} free",
@@ -456,6 +457,7 @@ pub fn download_bytes(spec: &ModelSpec, on_disk: OnDisk) -> u64 {
 }
 
 /// The local model's state in plain words.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn local_status(settings: &LocalSettings, on_disk: OnDisk) -> String {
     let Some(spec) = settings.spec() else {
         return "Choose a local model.".into();
@@ -620,6 +622,81 @@ mod tests {
             Err(ModelFailure::WrongKey.message().into())
         );
         assert_eq!(file.load(), Ok(ModelSettings::Off));
+    }
+
+    #[test]
+    fn switching_to_local_and_back_restores_the_server_settings() {
+        let mut form = Form::default();
+        form.choose(Provider::LocalServer);
+        form.model = "qwen3.5:4b".into();
+        form.address = "http://127.0.0.1:8080/v1".into();
+        let mut remembered = Remembered::default();
+        // Picking a local model switches the provider off so the local model is the one in use.
+        switch(&mut form, &mut remembered, Provider::Off);
+        assert_eq!(form.provider, Provider::Off);
+        // A provider picked later starts empty.
+        switch(&mut form, &mut remembered, Provider::AnthropicKey);
+        assert_eq!(form.model, "");
+        form.model = "claude-custom-9".into();
+        // Picking the server again brings back what it held.
+        switch(&mut form, &mut remembered, Provider::LocalServer);
+        assert_eq!(form.provider, Provider::LocalServer);
+        assert_eq!(form.address, "http://127.0.0.1:8080/v1");
+        assert_eq!(form.model, "qwen3.5:4b");
+        switch(&mut form, &mut remembered, Provider::AnthropicKey);
+        assert_eq!(form.model, "claude-custom-9");
+        // The key box never carries a key between providers.
+        form.key = "sk-secret".into();
+        switch(&mut form, &mut remembered, Provider::OpenAiKey);
+        assert!(form.key.is_empty());
+    }
+
+    #[test]
+    fn todays_models_json_round_trips_unchanged() {
+        let dir =
+            std::env::temp_dir().join(format!("howlpc-models-round-trip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = SettingsFile::at(dir.join("models.json"));
+        let saved = [
+            ModelSettings::Off,
+            ModelSettings::ChatGpt {
+                account: "account".into(),
+                model: "gpt-5-mini".into(),
+            },
+            ModelSettings::OpenAiCompatible {
+                base_url: "https://api.openai.com/v1".into(),
+                model: "gpt-5-mini".into(),
+            },
+            ModelSettings::Anthropic {
+                model: "claude-haiku-4-5".into(),
+            },
+            ModelSettings::OpenCode {
+                model: "kimi-k3".into(),
+                go: true,
+            },
+            ModelSettings::Local {
+                url: "http://127.0.0.1:11434/v1".into(),
+                model: "qwen3.5:4b".into(),
+            },
+        ];
+        for settings in saved {
+            file.save(&settings).unwrap();
+            let today = std::fs::read_to_string(file.path()).unwrap();
+            let loaded = file.load().unwrap();
+            assert_eq!(loaded, settings);
+            file.save(&loaded).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(file.path()).unwrap(),
+                today,
+                "{settings:?}"
+            );
+        }
+        // The owner's file, as today's app writes it, is saved back byte for byte.
+        let today = "{\n  \"provider\": \"local\",\n  \"url\": \"http://127.0.0.1:11434/v1\",\n  \"model\": \"qwen3.5:4b\"\n}";
+        std::fs::write(file.path(), today).unwrap();
+        file.save(&file.load().unwrap()).unwrap();
+        assert_eq!(std::fs::read_to_string(file.path()).unwrap(), today);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1096,6 +1173,57 @@ mod tests {
     }
 }
 
+/// What a provider's fields held, kept while the window is open, so picking
+/// another entry and coming back restores them.
+#[derive(Clone, Debug, Default)]
+pub struct Remembered(Vec<(Provider, Kept)>);
+
+/// The fields of one provider, as the user left them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Kept {
+    pub model: String,
+    pub address: String,
+}
+
+impl Remembered {
+    fn keep(&mut self, provider: Provider, form: &Form) {
+        let kept = Kept {
+            model: form.model.clone(),
+            address: form.address.clone(),
+        };
+        match self.0.iter_mut().find(|(saved, _)| *saved == provider) {
+            Some((_, saved)) => *saved = kept,
+            None => self.0.push((provider, kept)),
+        }
+    }
+
+    fn get(&self, provider: Provider) -> Option<&Kept> {
+        self.0
+            .iter()
+            .find(|(saved, _)| *saved == provider)
+            .map(|(_, kept)| kept)
+    }
+}
+
+/// Move the form to `provider`, keeping what the last one held so it comes
+/// back when that provider is picked again. The key box is always cleared:
+/// a saved key is read from Credential Manager, never carried in memory.
+pub fn switch(form: &mut Form, remembered: &mut Remembered, provider: Provider) {
+    if form.provider == provider {
+        return;
+    }
+    remembered.keep(form.provider, form);
+    form.choose(provider);
+    match remembered.get(provider) {
+        Some(kept) => {
+            form.model = kept.model.clone();
+            form.address = kept.address.clone();
+        }
+        // A provider not seen yet starts empty; the address keeps the default.
+        None => form.model.clear(),
+    }
+}
+
 #[cfg(windows)]
 pub(super) use ui::{dialog_message, open};
 
@@ -1105,6 +1233,9 @@ pub(super) use ui::{dialog_message, open};
 #[allow(unsafe_code)]
 mod ui {
     use super::*;
+    use crate::models_picker::{
+        self, Download, Event as PickerEvent, Field, Host, Item, Press, Rect, Secondary, View,
+    };
     use howlpc::{
         brain::ChatGptSignIn,
         llm::{LocalInstall, LocalSettingsFile, catalog::CATALOG, memory::system_memory},
@@ -1112,8 +1243,8 @@ mod ui {
     use std::{
         cell::RefCell,
         sync::{
-            Mutex, PoisonError,
-            atomic::{AtomicIsize, Ordering},
+            Arc, Mutex, PoisonError,
+            atomic::{AtomicBool, AtomicIsize, Ordering},
         },
         thread,
     };
@@ -1121,16 +1252,14 @@ mod ui {
         Win32::{
             Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM},
             Graphics::Gdi::{
-                CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_WINDOW, COLOR_WINDOWTEXT,
-                CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH, FW_NORMAL, FW_SEMIBOLD, GetSysColor,
-                GetSysColorBrush, HDC, HFONT, OUT_DEFAULT_PRECIS, SetBkColor, SetTextColor,
+                BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush,
+                DEFAULT_CHARSET, DEFAULT_PITCH, DeleteObject, EndPaint, FW_NORMAL, FW_SEMIBOLD,
+                FillRect, GetStockObject, HBRUSH, HFONT, HGDIOBJ, NULL_BRUSH, OUT_DEFAULT_PRECIS,
+                PAINTSTRUCT,
             },
             System::LibraryLoader::GetModuleHandleW,
             UI::{
-                Controls::EM_LIMITTEXT,
-                HiDpi::GetDpiForSystem,
-                Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_ESCAPE},
-                Shell::ShellExecuteW,
+                HiDpi::GetDpiForSystem, Input::KeyboardAndMouse::VK_ESCAPE, Shell::ShellExecuteW,
                 WindowsAndMessaging::*,
             },
         },
@@ -1139,27 +1268,20 @@ mod ui {
 
     const CLASS: PCWSTR = w!("HowlPCModelsWindow");
     const EVENT: u32 = WM_APP + 41;
-    const COMMAND: u32 = WM_APP + 42;
-    const PROVIDER: usize = 1001;
-    const MODEL: usize = 1002;
-    const ADDRESS: usize = 1003;
-    const KEY: usize = 1004;
-    const SIGN_IN: usize = 1005;
-    const FORGET: usize = 1006;
-    const APPLY: usize = 1007;
-    const LOCAL_ON: usize = 1008;
-    const LOCAL_MODEL: usize = 1009;
-    const DOWNLOAD: usize = 1010;
-    const CLOSE: usize = 1011;
-    const OPENCODE: usize = 1012;
-    /// One line of body text (15 px Segoe UI) in 96-dpi units; scaled with the rest.
-    const LINE: i32 = 21;
+    const REFRESH: u32 = WM_APP + 42;
+    const MARGIN: i32 = 24;
+    const HEADER: i32 = 80;
+
+    // The page's colours (assets/brand/README.md and the preview).
+    const INK: COLORREF = COLORREF(0x0022_1E1F);
+    const INK_2: COLORREF = COLORREF(0x005B_5255);
+    const BG: COLORREF = COLORREF(0x00F2_F5F7);
 
     /// Results from the sign-in and download threads.
     enum Event {
         SignedIn(Result<(String, String, Option<String>), String>),
         OpenCodeSignedIn(Result<Vec<OpenCodeModel>, SignInFailure>),
-        Progress(String),
+        Progress { percent: u8, done: u64, total: u64 },
         Downloaded(Result<(), String>),
     }
 
@@ -1168,29 +1290,31 @@ mod ui {
         Notice(Next),
         /// The question, the model, and what was on disk when it was asked.
         Download(String, &'static ModelSpec, OnDisk),
+        Explain(String),
     }
 
     impl Modal {
         fn ask(&self, window: HWND) -> bool {
-            let (text, title) = match self {
+            let (text, title, style) = match self {
                 Modal::Notice(Next::Notice(notice)) => (
                     format!("{notice}\r\n\r\nSwitch this model on?"),
                     w!("Howl · What is sent"),
+                    MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONINFORMATION,
                 ),
                 Modal::Notice(Next::SwitchOff) => return true,
-                Modal::Download(question, ..) => {
-                    (question.clone(), w!("Howl · Download the local model"))
-                }
+                Modal::Download(question, ..) => (
+                    question.clone(),
+                    w!("Howl · Download the local model"),
+                    MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONINFORMATION,
+                ),
+                Modal::Explain(text) => (
+                    text.clone(),
+                    w!("Howl · What is sent"),
+                    MB_OK | MB_ICONINFORMATION,
+                ),
             };
             let text = wide(&text);
-            unsafe {
-                MessageBoxW(
-                    Some(window),
-                    PCWSTR(text.as_ptr()),
-                    title,
-                    MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONINFORMATION,
-                ) == IDOK
-            }
+            unsafe { MessageBoxW(Some(window), PCWSTR(text.as_ptr()), title, style) == IDOK }
         }
     }
 
@@ -1210,28 +1334,29 @@ mod ui {
         }
     }
 
+    /// A running local-model download.
+    struct Downloading {
+        spec: &'static ModelSpec,
+        percent: u8,
+        done: u64,
+        total: u64,
+        stop: Arc<AtomicBool>,
+        canceled: bool,
+    }
+
     struct Ui {
         window: HWND,
-        provider: HWND,
-        model: HWND,
-        address: HWND,
-        key: HWND,
-        key_label: HWND,
-        sign_in: HWND,
-        opencode: HWND,
-        forget: HWND,
-        account: HWND,
-        apply: HWND,
-        status: HWND,
-        local_on: HWND,
-        local_model: HWND,
-        local_status: HWND,
-        download: HWND,
+        picker: HWND,
         form: Form,
+        /// models.json as saved: the one source of truth for what is in use.
+        saved: ModelSettings,
         local: LocalSettings,
+        remembered: Remembered,
+        picked: Item,
         busy: bool,
-        /// The OpenCode button opened the Console and waits for a pasted key.
         opencode_opened: bool,
+        message: String,
+        download: Option<Downloading>,
         _fonts: [HFONT; 2],
     }
 
@@ -1261,12 +1386,47 @@ mod ui {
         }
     }
 
+    fn provider_of(item: Item) -> Option<Provider> {
+        match item {
+            Item::Local(_) => None,
+            Item::LocalServer => Some(Provider::LocalServer),
+            Item::ChatGpt => Some(Provider::ChatGpt),
+            Item::OpenAi => Some(Provider::OpenAiKey),
+            Item::Anthropic => Some(Provider::AnthropicKey),
+            Item::OpenCode => Some(Provider::OpenCode),
+            Item::Off => Some(Provider::Off),
+        }
+    }
+
+    /// The picker's host: every action goes back to the window's state.
+    struct Events {
+        window: HWND,
+    }
+
+    impl Host for Events {
+        fn event(&mut self, event: PickerEvent) {
+            let mut modal = with_ui(|ui| ui.picker_event(event)).flatten();
+            if let Some(question) = modal.take() {
+                let yes = question.ask(self.window);
+                with_ui(|ui| ui.answered(question, yes));
+            }
+            with_ui(|ui| ui.refresh());
+        }
+    }
+
     /// Show the window, reading the saved choices again.
     pub fn open() {
         let created = UI.with(|cell| {
             let Ok(mut slot) = cell.try_borrow_mut() else {
                 return false;
             };
+            // A window destroyed behind the saved handle is made again.
+            if slot
+                .as_ref()
+                .is_some_and(|ui| !unsafe { IsWindow(Some(ui.window)) }.as_bool())
+            {
+                *slot = None;
+            }
             if slot.is_none() {
                 match unsafe { create() } {
                     Ok(ui) => *slot = Some(ui),
@@ -1278,8 +1438,8 @@ mod ui {
                 unsafe {
                     let _ = ShowWindow(ui.window, SW_SHOW);
                     let _ = SetForegroundWindow(ui.window);
-                    let _ = SetFocus(Some(ui.provider));
                 }
+                models_picker::focus_list(ui.picker);
             }
             true
         });
@@ -1295,6 +1455,65 @@ mod ui {
         }
     }
 
+    /// Open the window, paint it and save its pixels, for the render harness.
+    #[cfg(test)]
+    pub fn render_to_png(dir: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+        open();
+        let window = HWND(WINDOW.load(Ordering::Relaxed) as *mut _);
+        if window.is_invalid() {
+            return Err(std::io::Error::other("the Models window did not open"));
+        }
+        unsafe {
+            // Paint the window, the picker and its fields now: the test runs no message loop.
+            let _ = windows::Win32::Graphics::Gdi::RedrawWindow(
+                Some(window),
+                None,
+                None,
+                windows::Win32::Graphics::Gdi::RDW_INVALIDATE
+                    | windows::Win32::Graphics::Gdi::RDW_UPDATENOW
+                    | windows::Win32::Graphics::Gdi::RDW_ALLCHILDREN,
+            );
+        }
+        let file = models_picker::save_window_png(window, dir, "models-window")?;
+        unsafe {
+            let _ = ShowWindow(window, SW_HIDE);
+        }
+        Ok(file)
+    }
+
+    /// Drive the real window: three Up presses pick OpenAI-compatible, then its
+    /// one button is pressed with no key saved. Returns the window's message.
+    #[cfg(test)]
+    pub fn exercise_pick() -> String {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_UP;
+        open();
+        let picker = with_ui(|ui| ui.picker).expect("the picker");
+        models_picker::focus_list(picker);
+        for _ in 0..3 {
+            unsafe {
+                SendMessageW(
+                    picker,
+                    WM_KEYDOWN,
+                    Some(WPARAM(VK_UP.0 as usize)),
+                    Some(LPARAM(0)),
+                );
+            }
+        }
+        let picked = with_ui(|ui| ui.picked).expect("the window");
+        assert_eq!(picked, Item::OpenAi, "three Up presses from Off");
+        let primary = models_picker::primary_button(picker);
+        assert!(!primary.is_invalid(), "the one button is shown");
+        unsafe {
+            SendMessageW(primary, BM_CLICK, None, None);
+        }
+        let message = with_ui(|ui| ui.message.clone()).expect("the window");
+        unsafe {
+            let window = HWND(WINDOW.load(Ordering::Relaxed) as *mut _);
+            let _ = ShowWindow(window, SW_HIDE);
+        }
+        message
+    }
+
     /// Tab, Enter and Esc for the window while it is in front.
     pub fn dialog_message(msg: &MSG) -> bool {
         let window = HWND(WINDOW.load(Ordering::Relaxed) as *mut _);
@@ -1306,15 +1525,18 @@ mod ui {
                 return false;
             }
             if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_ESCAPE.0 as usize {
-                let combo_open = [PROVIDER, MODEL, LOCAL_MODEL].into_iter().any(|id| {
-                    GetDlgItem(Some(window), id as i32).is_ok_and(|combo| {
-                        SendMessageW(combo, CB_GETDROPPEDSTATE, None, None).0 != 0
-                    })
-                });
-                if !combo_open {
-                    let _ = ShowWindow(window, SW_HIDE);
-                    return true;
-                }
+                let _ = ShowWindow(window, SW_HIDE);
+                return true;
+            }
+            let picker = UI
+                .with(|cell| {
+                    cell.try_borrow()
+                        .ok()
+                        .and_then(|slot| slot.as_ref().map(|ui| ui.picker))
+                })
+                .unwrap_or_default();
+            if !picker.is_invalid() && models_picker::dialog_message(picker, msg) {
+                return true;
             }
             IsDialogMessageW(window, msg).as_bool()
         }
@@ -1331,7 +1553,7 @@ mod ui {
                 lpfnWndProc: Some(window_proc),
                 hInstance: instance,
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
-                hbrBackground: GetSysColorBrush(COLOR_WINDOW),
+                hbrBackground: HBRUSH(GetStockObject(NULL_BRUSH).0),
                 lpszClassName: CLASS,
                 ..Default::default()
             };
@@ -1395,414 +1617,253 @@ mod ui {
                     w!("Segoe UI"),
                 )
             };
-            let body = font(15, FW_NORMAL.0 as i32);
-            let heading = font(16, FW_SEMIBOLD.0 as i32);
-            let control = |class: PCWSTR,
-                           text: &str,
-                           style: u32,
-                           rect: [i32; 4],
-                           id: usize,
-                           font: HFONT|
-             -> windows::core::Result<HWND> {
-                let [x, y, width, height] = rect.map(|value| scale(dpi, value));
-                let text = wide(text);
-                let hwnd = CreateWindowExW(
-                    WINDOW_EX_STYLE(0),
-                    class,
-                    PCWSTR(text.as_ptr()),
-                    WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style),
-                    x,
-                    y,
-                    width,
-                    height,
-                    Some(window),
-                    Some(HMENU(id as *mut _)),
-                    Some(instance),
-                    None,
-                )?;
-                SendMessageW(
-                    hwnd,
-                    WM_SETFONT,
-                    Some(WPARAM(font.0 as usize)),
-                    Some(LPARAM(1)),
-                );
-                Ok(hwnd)
-            };
-            let label = |text: &str, rect: [i32; 4], font: HFONT| {
-                control(w!("STATIC"), text, 0, rect, 0, font)
-            };
-            let tab = WS_TABSTOP.0;
-            let edit = tab | WS_BORDER.0 | ES_AUTOHSCROLL as u32;
-            let combo = tab | WS_VSCROLL.0 | CBS_DROPDOWNLIST as u32;
-            let model_combo = tab | WS_VSCROLL.0 | MODEL_COMBO_STYLE;
-            let push = tab | BS_PUSHBUTTON as u32;
-
-            label("Model for multi-step tasks", [24, 16, 572, 22], heading)?;
-            label(
-                "Single commands always use Howl's own rules. A model plans tasks with several steps.",
-                [24, 40, 572, 2 * LINE],
-                body,
-            )?;
-            label("&Use:", [24, 92, 120, 20], body)?;
-            let provider = control(
-                w!("COMBOBOX"),
-                "",
-                combo,
-                [150, 88, 446, 200],
-                PROVIDER,
-                body,
-            )?;
-            label("Model &name:", [24, 122, 120, 20], body)?;
-            let model = control(
-                w!("COMBOBOX"),
-                "",
-                model_combo,
-                [150, 118, 446, 200],
-                MODEL,
-                body,
-            )?;
-            label("Server &address:", [24, 152, 120, 20], body)?;
-            let address = control(w!("EDIT"), "", edit, [150, 148, 446, 26], ADDRESS, body)?;
-            let key_label = label("API &key:", [24, 182, KEY_LABEL_WIDTH, 20], body)?;
-            let key = control(
-                w!("EDIT"),
-                "",
-                edit | ES_PASSWORD as u32,
-                [24 + KEY_LABEL_WIDTH + 4, 178, 572 - KEY_LABEL_WIDTH - 4, 26],
-                KEY,
-                body,
-            )?;
-            let account = label("", [150, 208, 446, 2 * LINE], body)?;
-            let sign_in = control(
-                w!("BUTTON"),
-                "&Sign in with ChatGPT...",
-                push,
-                [24, 256, 176, BUTTON_HEIGHT],
-                SIGN_IN,
-                body,
-            )?;
-            let opencode = control(
-                w!("BUTTON"),
-                "Sign in with OpenCode",
-                push,
-                [204, 256, 160, BUTTON_HEIGHT],
-                OPENCODE,
-                body,
-            )?;
-            let forget = control(
-                w!("BUTTON"),
-                "&Forget saved key",
-                push,
-                [368, 256, FORGET_WIDTH, BUTTON_HEIGHT],
-                FORGET,
-                body,
-            )?;
-            let apply = control(
-                w!("BUTTON"),
-                "S&witch on",
-                tab | BS_DEFPUSHBUTTON as u32,
-                [524, 256, 72, BUTTON_HEIGHT],
-                APPLY,
-                body,
-            )?;
-            let status = label("", [24, 292, 572, 3 * LINE], body)?;
-
-            let local_on = control(
-                w!("BUTTON"),
-                "Use the &local model (it runs on this PC; nothing leaves the PC)",
-                tab | BS_AUTOCHECKBOX as u32,
-                [24, 364, 572, 24],
-                LOCAL_ON,
-                heading,
-            )?;
-            label("&Model:", [24, 398, 56, 20], body)?;
-            let local_model = control(
-                w!("COMBOBOX"),
-                "",
-                combo,
-                [84, 394, 512, 200],
-                LOCAL_MODEL,
-                body,
-            )?;
-            let local_status = label("", [24, 426, 572, 2 * LINE], body)?;
-            let download = control(
-                w!("BUTTON"),
-                "&Download...",
-                push,
-                [24, BOTTOM_ROW, 150, BUTTON_HEIGHT],
-                DOWNLOAD,
-                body,
-            )?;
-            control(
-                w!("BUTTON"),
-                "Close",
-                push,
-                [446, BOTTOM_ROW, 150, BUTTON_HEIGHT],
-                CLOSE,
-                body,
-            )?;
-
-            for choice in PROVIDERS {
-                let text = wide(choice.label());
-                SendMessageW(
-                    provider,
-                    CB_ADDSTRING,
-                    None,
-                    Some(LPARAM(text.as_ptr() as isize)),
-                );
-            }
-            for spec in CATALOG {
-                let text = wide(&model_line(spec));
-                SendMessageW(
-                    local_model,
-                    CB_ADDSTRING,
-                    None,
-                    Some(LPARAM(text.as_ptr() as isize)),
-                );
-            }
-            SendMessageW(key, EM_LIMITTEXT, Some(WPARAM(2048)), None);
-
+            let body = font(14, FW_NORMAL.0 as i32);
+            let heading = font(20, FW_SEMIBOLD.0 as i32);
+            let picker = models_picker::create(
+                window,
+                Rect {
+                    left: scale(dpi, MARGIN),
+                    top: scale(dpi, HEADER),
+                    right: scale(dpi, WIDTH - MARGIN),
+                    bottom: scale(dpi, HEIGHT - 20),
+                },
+                dpi,
+                Box::new(Events { window }),
+            )
+            .unwrap_or_default();
             Ok(Ui {
                 window,
-                provider,
-                model,
-                address,
-                key,
-                key_label,
-                sign_in,
-                opencode,
-                forget,
-                account,
-                apply,
-                status,
-                local_on,
-                local_model,
-                local_status,
-                download,
+                picker,
                 form: Form::default(),
+                saved: ModelSettings::Off,
                 local: LocalSettings::default_for(None),
+                remembered: Remembered::default(),
+                picked: Item::Off,
                 busy: false,
                 opencode_opened: false,
+                message: String::new(),
+                download: None,
                 _fonts: [body, heading],
             })
         }
     }
 
+    fn with_ui<R>(action: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+        UI.with(|cell| match cell.try_borrow_mut() {
+            Ok(mut slot) => slot.as_mut().map(action),
+            Err(_) => None,
+        })
+    }
+
     impl Ui {
+        /// Read the saved choices again and start from what is in use.
         fn reload(&mut self) {
-            let (form, status) = match settings_file().map(|file| file.load()) {
-                Some(Ok(settings)) => (Form::from_settings(&settings), String::new()),
-                Some(Err(failure)) => (Form::default(), failure.message().to_owned()),
+            let (saved, form, message) = match settings_file().map(|file| file.load()) {
+                Some(Ok(settings)) => {
+                    let form = Form::from_settings(&settings);
+                    (settings, form, String::new())
+                }
+                Some(Err(failure)) => (
+                    ModelSettings::Off,
+                    Form::default(),
+                    failure.message().to_owned(),
+                ),
                 None => (
+                    ModelSettings::Off,
                     Form::default(),
                     "The settings folder is not available, so nothing can be saved.".to_owned(),
                 ),
             };
+            self.saved = saved;
             self.form = form;
+            self.message = message;
             self.opencode_opened = false;
+            self.download = None;
+            self.busy = false;
             let total = system_memory().map(|memory| memory.total);
             self.local = match local_file() {
                 Some(file) => file.load_or_default(total),
                 None => LocalSettings::default_for(total),
             };
-            self.show_form();
-            self.set(self.status, &status);
-            self.show_local();
+            self.picked = self.in_use_item();
+            self.remembered = Remembered::default();
+            self.refresh();
         }
 
-        fn set(&self, window: HWND, text: &str) {
-            let text = wide(text);
-            unsafe {
-                let _ = SetWindowTextW(window, PCWSTR(text.as_ptr()));
-            }
+        fn in_use_item(&self) -> Item {
+            self.view().in_use().item.unwrap_or(Item::Off)
         }
 
-        fn text(&self, window: HWND) -> String {
-            unsafe {
-                let mut buffer = vec![0u16; GetWindowTextLengthW(window).max(0) as usize + 1];
-                let len = GetWindowTextW(window, &mut buffer).max(0) as usize;
-                String::from_utf16_lossy(&buffer[..len])
-            }
-        }
-
-        fn show_form(&self) {
-            let provider = self.form.provider;
-            let index = PROVIDERS.iter().position(|p| *p == provider).unwrap_or(0);
-            unsafe {
-                SendMessageW(self.provider, CB_SETCURSEL, Some(WPARAM(index)), None);
-            }
-            self.fill_model();
-            self.set(self.address, &self.form.address);
-            self.set(self.key, "");
-            self.enable();
-        }
-
-        /// Fill the model list with this provider's models, then the chosen name.
-        /// It is an editable combo, so a typed name still works for every provider.
-        fn fill_model(&self) {
-            unsafe {
-                SendMessageW(self.model, CB_RESETCONTENT, None, None);
-            }
-            if self.form.provider == Provider::OpenCode {
-                for listed in &self.form.opencode {
-                    let text = wide(&listed.id);
-                    unsafe {
-                        SendMessageW(
-                            self.model,
-                            CB_ADDSTRING,
-                            None,
-                            Some(LPARAM(text.as_ptr() as isize)),
-                        );
-                    }
-                }
-            }
-            self.set(self.model, &self.form.model);
-        }
-
-        fn enable(&self) {
-            let provider = self.form.provider;
+        /// What the picker shows, from the saved choices and the form.
+        fn view(&self) -> View {
             let credentials = CredentialStore::default();
-            let signed_in = self.form.has_opencode_key(&credentials);
-            unsafe {
-                let _ = EnableWindow(self.provider, !self.busy);
-                let _ = EnableWindow(self.model, provider.uses_model() && !self.busy);
-                let _ = EnableWindow(self.address, provider.uses_address() && !self.busy);
-                let _ = EnableWindow(self.key, provider.uses_key() && !self.busy);
-                let _ = EnableWindow(
-                    self.forget,
-                    provider.uses_key()
-                        && !self.busy
-                        && (provider != Provider::OpenCode || signed_in),
-                );
-                let _ = EnableWindow(self.sign_in, provider == Provider::ChatGpt && !self.busy);
-                let _ = EnableWindow(
-                    self.opencode,
-                    provider == Provider::OpenCode && !signed_in && !self.busy,
-                );
-                let _ = EnableWindow(self.apply, !self.busy);
-                let _ = EnableWindow(self.download, !self.busy);
-            }
-            self.set(self.key_label, key_label(provider));
-            self.set(
-                self.forget,
-                if provider == Provider::OpenCode {
-                    "Sign out of OpenCode"
-                } else {
-                    "&Forget saved key"
-                },
-            );
-            self.set(
-                self.opencode,
-                self.form
-                    .opencode_button(&credentials, self.opencode_opened),
-            );
-            let account = match provider {
-                Provider::ChatGpt => match &self.form.account {
-                    Some(_) => "Signed in with ChatGPT.".to_owned(),
-                    None => "Not signed in yet.".to_owned(),
-                },
-                Provider::OpenCode if signed_in => "Signed in to OpenCode".to_owned(),
-                _ => self.form.key_status(&credentials),
+            let saved_key = match self.picked {
+                Item::OpenAi => models::has_api_key(
+                    &credentials,
+                    KeyProvider::OpenAiCompatible,
+                    &self.form.address,
+                )
+                .unwrap_or(false),
+                Item::Anthropic => models::has_api_key(
+                    &credentials,
+                    KeyProvider::Anthropic,
+                    models::ANTHROPIC_BASE_URL,
+                )
+                .unwrap_or(false),
+                Item::OpenCode => self.form.has_opencode_key(&credentials),
+                _ => false,
             };
-            self.set(self.account, &account);
-            self.set(
-                self.apply,
-                if provider == Provider::Off {
-                    "&Save"
-                } else {
-                    "S&witch on"
-                },
-            );
-        }
-
-        fn show_local(&self) {
-            let index = self
-                .local
-                .spec()
-                .and_then(|spec| CATALOG.iter().position(|item| *item == spec))
-                .unwrap_or(0);
-            unsafe {
-                SendMessageW(self.local_model, CB_SETCURSEL, Some(WPARAM(index)), None);
-                SendMessageW(
-                    self.local_on,
-                    BM_SETCHECK,
-                    Some(WPARAM(if self.local.enabled { 1 } else { 0 })),
-                    None,
-                );
+            View {
+                settings: self.saved.clone(),
+                local: self.local.clone(),
+                on_disk: CATALOG.iter().map(|spec| on_disk(spec)).collect(),
+                chatgpt: self.form.account.clone(),
+                opencode_signed_in: self.form.has_opencode_key(&credentials),
+                saved_key,
+                address: self.form.address.clone(),
+                model: self.form.model.clone(),
+                key: self.form.key.clone(),
+                key_label: key_label(self.form.provider),
+                key_note: self.form.key_status(&credentials),
+                download: self.download.as_ref().map(|download| Download {
+                    model: download.spec.name,
+                    percent: download.percent,
+                    done: download.done,
+                    total: download.total,
+                }),
+                busy: self.busy,
+                message: self.message.clone(),
+                picked: self.picked,
             }
-            let status = match self.local.spec() {
-                Some(spec) => local_status(&self.local, on_disk(spec)),
-                None => "Choose a local model.".into(),
-            };
-            self.set(self.local_status, &status);
         }
 
-        /// Read the fields the user may have edited.
-        fn read_form(&mut self) {
-            self.form.model = self.text(self.model);
-            if self.form.provider.uses_address() {
-                self.form.address = self.text(self.address);
-            }
-            self.form.key = self.text(self.key);
+        fn refresh(&mut self) {
+            models_picker::set_view(self.picker, self.view());
         }
 
-        /// Handle a control. A question box is returned rather than shown, so it is
-        /// shown after the window's state is released.
-        fn command(&mut self, id: usize) -> Option<Modal> {
-            match id {
-                PROVIDER => {
-                    self.read_form();
-                    let index = unsafe { SendMessageW(self.provider, CB_GETCURSEL, None, None) }.0;
-                    if let Some(provider) = PROVIDERS.get(index as usize) {
-                        if *provider != Provider::OpenCode {
-                            self.opencode_opened = false;
-                        }
-                        self.form.choose(*provider);
-                        self.set(self.address, &self.form.address);
-                        self.set(self.key, "");
-                        self.set(self.status, "");
-                        self.fill_model();
-                        self.enable();
-                    }
-                }
-                MODEL => self.form.model = self.text(self.model),
-                ADDRESS => {
-                    self.form.address = self.text(self.address);
-                    self.enable();
-                }
-                APPLY => return self.apply(),
-                FORGET => {
-                    self.read_form();
-                    let credentials = CredentialStore::default();
-                    let status = if self.form.provider == Provider::OpenCode {
-                        self.opencode_opened = false;
-                        self.form.sign_out_opencode(&credentials)
-                    } else {
-                        forget_key(&self.form, &credentials)
-                    };
-                    self.set(self.status, &status);
-                    self.fill_model();
-                    self.enable();
-                }
-                SIGN_IN => self.sign_in(),
-                OPENCODE => self.opencode(),
-                LOCAL_ON | LOCAL_MODEL => self.save_local(),
-                DOWNLOAD => return self.download(),
-                CLOSE => unsafe {
-                    let _ = ShowWindow(self.window, SW_HIDE);
+        /// Handle a pick, a typed field, a press or a link.
+        fn picker_event(&mut self, event: PickerEvent) -> Option<Modal> {
+            match event {
+                PickerEvent::Picked(item) => self.pick(item),
+                PickerEvent::Text(field, text) => match field {
+                    Field::Address => self.form.address = text,
+                    Field::Model => self.form.model = text,
+                    Field::Key => self.form.key = text,
                 },
-                _ => {}
+                PickerEvent::Press(press) => return self.press(press),
+                PickerEvent::Secondary(secondary) => return self.secondary(secondary),
             }
             None
         }
 
+        fn pick(&mut self, item: Item) {
+            self.picked = item;
+            if let Some(provider) = provider_of(item) {
+                switch(&mut self.form, &mut self.remembered, provider);
+            }
+            self.message.clear();
+        }
+
+        fn press(&mut self, press: Press) -> Option<Modal> {
+            match press {
+                Press::UseModel => match self.picked {
+                    Item::Local(spec) => {
+                        self.use_local(spec);
+                        None
+                    }
+                    _ => self.apply(),
+                },
+                Press::SignInChatGpt => {
+                    self.sign_in();
+                    None
+                }
+                Press::SignInOpenCode => {
+                    self.opencode();
+                    None
+                }
+                Press::Download => self.download(),
+                Press::CancelDownload => {
+                    if let Some(download) = &mut self.download {
+                        download.canceled = true;
+                        download.stop.store(true, Ordering::Relaxed);
+                        self.message = "Stopping the download…".to_owned();
+                    }
+                    None
+                }
+                Press::TurnOff => {
+                    switch(&mut self.form, &mut self.remembered, Provider::Off);
+                    // Nothing is on after this: the local model goes off too.
+                    let off = LocalSettings {
+                        enabled: false,
+                        model: self.local.model.clone(),
+                    };
+                    if let Some(file) = local_file()
+                        && file.save(&off).is_ok()
+                    {
+                        self.local = off;
+                    }
+                    self.apply()
+                }
+            }
+        }
+
+        fn secondary(&mut self, secondary: Secondary) -> Option<Modal> {
+            let credentials = CredentialStore::default();
+            match secondary {
+                Secondary::ForgetKey => self.message = forget_key(&self.form, &credentials),
+                Secondary::SignOut => {
+                    self.opencode_opened = false;
+                    self.message = self.form.sign_out_opencode(&credentials);
+                }
+                Secondary::WhatIsSent => {
+                    let settings = match self.form.settings() {
+                        Ok(settings) => settings,
+                        Err(_) => self.saved.clone(),
+                    };
+                    return Some(Modal::Explain(models::privacy_notice(&settings)));
+                }
+            }
+            None
+        }
+
+        /// A local model picked: it becomes the one in use, so any provider is
+        /// switched off (its details are kept for this window's session).
+        fn use_local(&mut self, spec: &'static ModelSpec) {
+            let chosen = LocalSettings {
+                enabled: true,
+                model: spec.name.to_owned(),
+            };
+            let saved = match local_file() {
+                Some(file) => file.save(&chosen).map_err(|error| local_error(&error)),
+                None => Err("The settings folder is not available, so nothing was saved.".into()),
+            };
+            match saved {
+                Ok(()) => {
+                    self.local = chosen;
+                    if self.saved != ModelSettings::Off
+                        && let Some(file) = settings_file()
+                    {
+                        switch(&mut self.form, &mut self.remembered, Provider::Off);
+                        match models::switch_off(&file) {
+                            Ok(()) => {
+                                self.saved = ModelSettings::Off;
+                                self.message =
+                                    format!("{} is on. It runs only on this PC.", spec.name);
+                            }
+                            Err(failure) => self.message = failure.message().to_owned(),
+                        }
+                    } else {
+                        self.message = format!("{} is on. It runs only on this PC.", spec.name);
+                    }
+                }
+                Err(problem) => self.message = problem,
+            }
+        }
+
         fn apply(&mut self) -> Option<Modal> {
-            self.read_form();
             if settings_file().is_none() {
-                self.set(
-                    self.status,
-                    "The settings folder is not available, so nothing was saved.",
-                );
+                self.message =
+                    "The settings folder is not available, so nothing was saved.".to_owned();
                 return None;
             }
             match check(&self.form, &CredentialStore::default()) {
@@ -1812,7 +1873,7 @@ mod ui {
                 }
                 Ok(next @ Next::Notice(_)) => Some(Modal::Notice(next)),
                 Err(problem) => {
-                    self.set(self.status, &problem);
+                    self.message = problem;
                     None
                 }
             }
@@ -1830,72 +1891,26 @@ mod ui {
                 None => Err("The settings folder is not available, so nothing was saved.".into()),
             };
             self.form.key.clear();
-            self.set(self.key, "");
-            let status = result.unwrap_or_else(|problem| problem);
-            self.set(self.status, &status);
-            self.enable();
-        }
-
-        /// Sign in with OpenCode: first open the Console, then check the pasted
-        /// key on a thread. What it does is decided by [`Form::opencode_press`].
-        fn opencode(&mut self) {
-            self.read_form();
-            match self.form.opencode_press(self.opencode_opened) {
-                OpenCodePress::Refuse => {}
-                OpenCodePress::Empty => self.set(self.status, "Paste your OpenCode API key first."),
-                OpenCodePress::Open => {
-                    self.form.choose(Provider::OpenCode);
-                    let index = PROVIDERS
-                        .iter()
-                        .position(|p| *p == Provider::OpenCode)
-                        .unwrap_or(0);
-                    unsafe {
-                        SendMessageW(self.provider, CB_SETCURSEL, Some(WPARAM(index)), None);
-                        self.set(self.address, &self.form.address);
-                        let url = wide(OPENCODE_KEYS_URL);
-                        let opened = ShellExecuteW(
-                            None,
-                            w!("open"),
-                            PCWSTR(url.as_ptr()),
-                            None,
-                            None,
-                            SW_SHOWNORMAL,
-                        );
-                        self.opencode_opened = true;
-                        self.set(
-                            self.status,
-                            if opened.0 as isize > 32 {
-                                "Create an API key in your OpenCode Console, then paste it above and press Sign in."
-                            } else {
-                                "Howl could not open your browser. Go to https://opencode.ai/console, create an API key, then paste it above and press Sign in."
-                            },
-                        );
-                        self.fill_model();
-                        self.enable();
-                        let _ = SetFocus(Some(self.key));
+            match result {
+                Ok(message) => {
+                    self.message = message;
+                    if let Some(file) = settings_file()
+                        && let Ok(saved) = file.load()
+                    {
+                        self.saved = saved;
+                    }
+                    if let Some(download) = &self.download {
+                        let _ = download;
                     }
                 }
-                OpenCodePress::Check => {
-                    let key = self.text(self.key);
-                    self.busy = true;
-                    self.enable();
-                    self.set(self.status, "Checking your OpenCode key...");
-                    thread::spawn(move || {
-                        let result = models::sign_in_opencode(&CredentialStore::default(), &key);
-                        post(Event::OpenCodeSignedIn(result));
-                    });
-                }
+                Err(problem) => self.message = problem,
             }
         }
 
         fn sign_in(&mut self) {
-            self.read_form();
             self.busy = true;
-            self.enable();
-            self.set(
-                self.status,
-                "Finish signing in in your browser. Howl waits up to three minutes.",
-            );
+            self.message =
+                "Finish signing in in your browser. Howl waits up to three minutes.".to_owned();
             thread::spawn(|| {
                 let sign_in = ChatGptSignIn::new(CredentialStore::default());
                 let open_browser = |url: &str| -> std::io::Result<()> {
@@ -1937,60 +1952,83 @@ mod ui {
             });
         }
 
-        fn save_local(&mut self) {
-            let enabled = unsafe { SendMessageW(self.local_on, BM_GETCHECK, None, None) }.0 == 1;
-            let index = unsafe { SendMessageW(self.local_model, CB_GETCURSEL, None, None) }.0;
-            let Some(spec) = CATALOG.get(index as usize) else {
-                return;
-            };
-            let chosen = LocalSettings {
-                enabled,
-                model: spec.name.to_owned(),
-            };
-            let saved = match local_file() {
-                Some(file) => file.save(&chosen).map_err(|error| local_error(&error)),
-                None => Err("The settings folder is not available, so nothing was saved.".into()),
-            };
-            match saved {
-                Ok(()) => self.local = chosen,
-                Err(problem) => self.set(self.status, &problem),
+        /// Sign in with OpenCode: first open the Console, then check the pasted
+        /// key on a thread. What it does is decided by [`Form::opencode_press`].
+        fn opencode(&mut self) {
+            match self.form.opencode_press(self.opencode_opened) {
+                OpenCodePress::Refuse => {}
+                OpenCodePress::Empty => {
+                    self.message = "Paste your OpenCode API key first.".to_owned();
+                }
+                OpenCodePress::Open => {
+                    switch(&mut self.form, &mut self.remembered, Provider::OpenCode);
+                    let url = wide(OPENCODE_KEYS_URL);
+                    let opened = unsafe {
+                        ShellExecuteW(
+                            None,
+                            w!("open"),
+                            PCWSTR(url.as_ptr()),
+                            None,
+                            None,
+                            SW_SHOWNORMAL,
+                        )
+                    };
+                    self.opencode_opened = true;
+                    self.message = if opened.0 as isize > 32 {
+                        "Create an API key in your OpenCode Console, then paste it above and press Sign in."
+                    } else {
+                        "Howl could not open your browser. Go to https://opencode.ai/console, create an API key, then paste it above and press Sign in."
+                    }
+                    .to_owned();
+                }
+                OpenCodePress::Check => {
+                    let key = self.form.key.clone();
+                    self.busy = true;
+                    self.message = "Checking your OpenCode key…".to_owned();
+                    thread::spawn(move || {
+                        let result = models::sign_in_opencode(&CredentialStore::default(), &key);
+                        post(Event::OpenCodeSignedIn(result));
+                    });
+                }
             }
-            self.show_local();
         }
 
         fn download(&mut self) -> Option<Modal> {
-            let spec = self.local.spec()?;
+            let Item::Local(spec) = self.picked else {
+                return None;
+            };
             if install().is_none() {
-                self.set(
-                    self.local_status,
-                    "The settings folder is not available, so nothing can be downloaded.",
-                );
+                self.message =
+                    "The settings folder is not available, so nothing can be downloaded."
+                        .to_owned();
                 return None;
             }
             let seen = on_disk(spec);
-            match download_question(spec, seen) {
-                Some(question) => Some(Modal::Download(question, spec, seen)),
-                None => {
-                    self.show_local();
-                    None
-                }
-            }
+            download_question(spec, seen).map(|question| Modal::Download(question, spec, seen))
         }
 
         fn start_download(&mut self, spec: &'static ModelSpec, approved: OnDisk) {
             let Some(install) = install() else {
                 return;
             };
-            self.busy = true;
-            self.enable();
-            self.set(self.local_status, "Starting the download...");
+            let stop = Arc::new(AtomicBool::new(false));
+            self.download = Some(Downloading {
+                spec,
+                percent: 0,
+                done: 0,
+                total: download_bytes(spec, approved),
+                stop: Arc::clone(&stop),
+                canceled: false,
+            });
+            self.message = "Starting the download…".to_owned();
             thread::spawn(move || {
                 let result = install
-                    .download(spec, approved, |progress| {
-                        post(Event::Progress(format!(
-                            "{}% · {}",
-                            progress.percent, progress.detail
-                        )))
+                    .download_until(spec, approved, &stop, |progress| {
+                        post(Event::Progress {
+                            percent: progress.percent,
+                            done: progress.done,
+                            total: progress.total,
+                        });
                     })
                     .map(drop)
                     .map_err(|error| local_error(&error));
@@ -2003,67 +2041,62 @@ mod ui {
             match modal {
                 Modal::Notice(next) => self.finish_apply(&next, yes),
                 Modal::Download(_, spec, approved) if yes => self.start_download(spec, approved),
-                Modal::Download(..) => {}
+                Modal::Download(..) | Modal::Explain(_) => {}
             }
         }
 
-        fn event(&mut self, event: Event) {
+        fn worker(&mut self, event: Event) {
             match event {
                 Event::SignedIn(result) => {
                     self.busy = false;
                     match result {
                         Ok((account, email, model)) => {
                             self.form.account = Some(account);
-                            if self.text(self.model).trim().is_empty()
+                            if self.form.model.trim().is_empty()
                                 && let Some(model) = model
                             {
                                 self.form.model = model;
-                                self.set(self.model, &self.form.model);
                             }
-                            self.set(
-                                self.status,
-                                &format!("Signed in as {email}. Press Switch on to use it."),
+                            self.message = format!(
+                                "Signed in as {email}. Press Use this model to switch it on."
                             );
                         }
-                        Err(problem) => self.set(self.status, &problem),
+                        Err(problem) => self.message = problem,
                     }
-                    self.enable();
                 }
                 Event::OpenCodeSignedIn(result) => {
                     self.busy = false;
                     if result.is_ok() {
                         self.opencode_opened = false;
-                        // The saved key must not sit in the box: Switch on reads it back.
-                        self.set(self.key, "");
                     }
-                    let status = self.form.opencode_signed_in(result);
-                    self.set(self.status, &status);
-                    self.fill_model();
-                    self.enable();
+                    self.message = self.form.opencode_signed_in(result);
                 }
-                Event::Progress(text) => self.set(self.local_status, &text),
+                Event::Progress {
+                    percent,
+                    done,
+                    total,
+                } => {
+                    if let Some(download) = &mut self.download {
+                        download.percent = percent;
+                        download.done = done;
+                        download.total = total;
+                    }
+                }
                 Event::Downloaded(result) => {
-                    self.busy = false;
-                    self.enable();
-                    match result {
-                        Ok(()) => self.show_local(),
-                        Err(problem) => self.set(self.local_status, &problem),
-                    }
+                    let canceled = self
+                        .download
+                        .as_ref()
+                        .is_some_and(|download| download.canceled);
+                    self.download = None;
+                    self.message = match result {
+                        Ok(()) => "The download finished and its checksum matches.".to_owned(),
+                        Err(_) if canceled => "Download canceled. Nothing was kept.".to_owned(),
+                        Err(problem) => problem,
+                    };
                 }
             }
+            self.refresh();
         }
-    }
-
-    fn with_ui(action: impl FnOnce(&mut Ui)) -> bool {
-        UI.with(|cell| match cell.try_borrow_mut() {
-            Ok(mut slot) => {
-                if let Some(ui) = slot.as_mut() {
-                    action(ui);
-                }
-                true
-            }
-            Err(_) => false,
-        })
     }
 
     fn drain() {
@@ -2080,11 +2113,13 @@ mod ui {
                 return;
             };
             let mut event = Some(event);
-            if !with_ui(|ui| {
+            if with_ui(|ui| {
                 if let Some(event) = event.take() {
-                    ui.event(event);
+                    ui.worker(event);
                 }
-            }) {
+            })
+            .is_none()
+            {
                 if let Some(event) = event {
                     EVENTS
                         .lock()
@@ -2107,46 +2142,87 @@ mod ui {
                 WM_CLOSE => {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 }
-                WM_CTLCOLORSTATIC => {
-                    let dc = HDC(wparam.0 as *mut _);
-                    SetTextColor(dc, COLORREF(GetSysColor(COLOR_WINDOWTEXT)));
-                    SetBkColor(dc, COLORREF(GetSysColor(COLOR_WINDOW)));
-                    return LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize);
-                }
-                DM_GETDEFID => return LRESULT(((DC_HASDEFID as isize) << 16) | APPLY as isize),
-                WM_COMMAND => {
-                    let id = wparam.0 & 0xffff;
-                    let code = (wparam.0 >> 16) as u32;
-                    let wanted = match id {
-                        PROVIDER | MODEL | LOCAL_MODEL => code == CBN_SELCHANGE,
-                        ADDRESS => code == EN_KILLFOCUS,
-                        KEY => false,
-                        _ => code == BN_CLICKED,
-                    };
-                    if wanted {
-                        let _ = PostMessageW(Some(hwnd), COMMAND, WPARAM(id), LPARAM(0));
+                WM_ERASEBKGND => return LRESULT(1),
+                WM_PAINT => {
+                    let mut paint = PAINTSTRUCT::default();
+                    let hdc = BeginPaint(hwnd, &mut paint);
+                    let mut client = RECT::default();
+                    let _ = GetClientRect(hwnd, &mut client);
+                    let brush = CreateSolidBrush(BG);
+                    FillRect(hdc, &client, brush);
+                    let _ = DeleteObject(HGDIOBJ(brush.0));
+                    let dpi = GetDpiForSystem() as i32;
+                    let fonts = UI.with(|cell| {
+                        cell.try_borrow()
+                            .ok()
+                            .and_then(|slot| slot.as_ref().map(|ui| ui._fonts))
+                    });
+                    if let Some([body, heading]) = fonts {
+                        let margin = scale(dpi, MARGIN);
+                        text_line(hdc, heading, INK, margin, scale(dpi, 16), "Models");
+                        text_line(
+                            hdc,
+                            body,
+                            INK_2,
+                            margin,
+                            scale(dpi, 48),
+                            "Pick what plans tasks with several steps. Single commands always use Howl's own rules.",
+                        );
                     }
+                    let _ = EndPaint(hwnd, &paint);
                 }
-                COMMAND => {
-                    // A command that arrives while a question box is open finds the
-                    // state in use and is dropped: the box is modal, and the fields
-                    // are read again when the user acts.
-                    let mut modal = None;
-                    with_ui(|ui| modal = ui.command(wparam.0));
-                    if let Some(modal) = modal {
-                        let yes = modal.ask(hwnd);
-                        with_ui(|ui| ui.answered(modal, yes));
-                    }
-                    drain();
-                }
+                WM_COMMAND => {}
                 EVENT => drain(),
+                REFRESH => {
+                    with_ui(|ui| ui.refresh());
+                }
                 _ => return DefWindowProcW(hwnd, message, wparam, lparam),
             }
             LRESULT(0)
         }
     }
 
+    fn text_line(
+        hdc: windows::Win32::Graphics::Gdi::HDC,
+        font: HFONT,
+        color: COLORREF,
+        x: i32,
+        y: i32,
+        text: &str,
+    ) {
+        use windows::Win32::Graphics::Gdi::{
+            GetTextExtentPoint32W, SelectObject, SetBkMode, SetTextColor, TRANSPARENT, TextOutW,
+        };
+        unsafe {
+            let old = SelectObject(hdc, windows::Win32::Graphics::Gdi::HGDIOBJ(font.0));
+            SetTextColor(hdc, color);
+            SetBkMode(hdc, TRANSPARENT);
+            let text: Vec<u16> = text.encode_utf16().collect();
+            let mut size = windows::Win32::Foundation::SIZE::default();
+            let _ = GetTextExtentPoint32W(hdc, &text, &mut size);
+            let _ = TextOutW(hdc, x, y, &text);
+            SelectObject(hdc, old);
+        }
+    }
+
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain([0]).collect()
+    }
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "renders the Models window to a PNG; needs a Windows desktop"]
+    fn models_window_renders_to_png() {
+        let dir = std::path::PathBuf::from("target/models-picker-renders");
+        let file = ui::render_to_png(&dir).unwrap();
+        let size = std::fs::metadata(&file).unwrap().len();
+        assert!(size > 1000, "{} is {size} bytes", file.display());
+    }
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "drives the real Models window; needs a Windows desktop"]
+    fn models_window_picks_a_provider_and_presses_its_one_button() {
+        // No key is saved on the runner, so the press explains what is missing
+        // instead of switching anything on or sending anything.
+        assert_eq!(ui::exercise_pick(), "Enter the name of the model to use.");
     }
 }
