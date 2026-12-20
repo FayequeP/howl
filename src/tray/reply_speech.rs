@@ -189,6 +189,15 @@ impl Presenter for Speaking<'_> {
         self.inner.about_to_act(preview)
     }
 
+    fn needs_screen(
+        &mut self,
+        planned: &howlpc::core::contract::Planned<'_>,
+        window: Option<&str>,
+        typed: &crate::activity_log::Typed,
+    ) -> Proceed {
+        self.inner.needs_screen(planned, window, typed)
+    }
+
     fn step_done(&mut self, clause: &str, report: &Report, typed: &crate::activity_log::Typed) {
         self.ask_aloud(report);
         self.inner.step_done(clause, report, typed);

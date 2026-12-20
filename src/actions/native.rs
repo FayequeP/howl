@@ -14,7 +14,7 @@ use crate::{
         windows::is_password_field,
     },
     uia::{
-        contract::UiEvent,
+        contract::{ElementRef, UiEvent},
         native::{Session, is_filename_edit},
     },
 };
@@ -114,6 +114,10 @@ impl ActionExecutor for NativeExecutor {
         let refused = guarded.take_refusal();
         self.refused = refused;
         result
+    }
+
+    fn must_take_screen(&mut self, target: ElementRef) -> bool {
+        binding_needs_focus(&self.session, target)
     }
 }
 
@@ -289,6 +293,36 @@ fn action_error(error: Error) -> ActionError {
     } else {
         ActionError::Unavailable
     }
+}
+
+/// Whether the app at `target` commits what it is given only when the focus moves:
+/// its framework, the control's or its window's, is WPF or WinForm, whose data
+/// bindings update on losing focus or on validation by default, or the framework
+/// cannot be read, in which case the screen is taken rather than risk the text.
+fn binding_needs_focus(session: &Session, target: ElementRef) -> bool {
+    let Some(element) = session.element(target) else {
+        return true;
+    };
+    let Ok(framework) = (unsafe { element.CurrentFrameworkId() }) else {
+        return true;
+    };
+    if binding_commits_on_focus_loss(&framework.to_string()) {
+        return true;
+    }
+    let Ok(window) = (unsafe { session.automation.ElementFromHandle(session.window) }) else {
+        return true;
+    };
+    match unsafe { window.CurrentFrameworkId() } {
+        Ok(framework) => binding_commits_on_focus_loss(&framework.to_string()),
+        Err(_) => true,
+    }
+}
+
+/// WPF's FrameworkId is "WPF" and WinForms' is "WinForm"; an empty one is unknown.
+fn binding_commits_on_focus_loss(framework: &str) -> bool {
+    framework.is_empty()
+        || framework.eq_ignore_ascii_case("WPF")
+        || framework.eq_ignore_ascii_case("WinForm")
 }
 
 fn pattern<T: Interface>(

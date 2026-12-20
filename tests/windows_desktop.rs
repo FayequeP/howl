@@ -16,26 +16,40 @@ use howlpc::{
         },
         open::{self, Opening},
     },
-    safety::{FixedPolicy, contract::Impact},
+    app::driver::window::WindowScope,
+    core::contract::{
+        InstructionLoop, Operator, Planned, Proceed, Resolved, Settings, Step, StepOutcome,
+    },
+    safety::{
+        FixedPolicy,
+        contract::{Impact, Proposal},
+    },
     uia::{
         NativeUi,
-        contract::{Role, Snapshot, UiReader},
+        contract::{ElementRef, Role, Snapshot, UiReader},
     },
-    verification::contract::Verification,
+    verification::{EventVerifier, contract::Verification},
 };
 use std::{
     env, fs, io,
     path::PathBuf,
     process::{Child, Command},
+    sync::mpsc,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use windows::Win32::{
-    Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM},
-    System::Threading::{
-        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess,
+use windows::{
+    Win32::{
+        Foundation::{CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
+        System::{
+            LibraryLoader::GetModuleHandleW,
+            Threading::{
+                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess,
+            },
+        },
+        UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
-    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    core::w,
 };
 
 const STARTUP: Duration = Duration::from_secs(20);
@@ -1488,4 +1502,252 @@ fn only_a_system_program_no_user_can_change_counts_as_protected() {
     assert!(!protected, "a program the user can write is not protected");
     assert!(!desktop.protected(r"C:\Windows\no-such-program.exe"));
     assert!(!desktop.protected(r"Z:\Windows\notepad.exe"));
+}
+
+/// A plain Win32 window with a classic EDIT child, made on a thread of its own with a
+/// message loop, so the action layer meets the window classes a desktop app has.
+struct ClassicEdit {
+    window: HWND,
+    editor: HWND,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+/// The fixture window's procedure: the default one, in the "system" ABI the class wants.
+unsafe extern "system" fn window_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe { DefWindowProcW(window, message, wparam, lparam) }
+}
+
+impl ClassicEdit {
+    fn open() -> Self {
+        let (ready, started) = mpsc::channel();
+        let thread = thread::spawn(move || {
+            let instance = HINSTANCE(unsafe { GetModuleHandleW(None) }.expect("module").0);
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(window_proc),
+                hInstance: instance,
+                lpszClassName: w!("HowlClassicEditFixture"),
+                ..Default::default()
+            };
+            unsafe { RegisterClassW(&class) };
+            let window = unsafe {
+                CreateWindowExW(
+                    WS_EX_TOPMOST,
+                    w!("HowlClassicEditFixture"),
+                    w!("Howl classic edit fixture"),
+                    WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                    100,
+                    100,
+                    320,
+                    220,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("create the fixture window");
+            let editor = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("EDIT"),
+                    w!(""),
+                    WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP,
+                    20,
+                    20,
+                    240,
+                    25,
+                    Some(window),
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("create the fixture edit");
+            ready.send((window.0 as usize, editor.0 as usize)).unwrap();
+            let mut message = MSG::default();
+            while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
+                unsafe {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            }
+        });
+        let (window, editor) = started
+            .recv_timeout(Duration::from_secs(5))
+            .expect("start the fixture");
+        Self {
+            window: HWND(window as *mut _),
+            editor: HWND(editor as *mut _),
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for ClassicEdit {
+    fn drop(&mut self) {
+        unsafe { PostMessageW(Some(self.window), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
+        self.thread.take().unwrap().join().unwrap();
+    }
+}
+
+/// Records each screen notice, and never stops.
+#[derive(Default)]
+struct Recorded {
+    screen_notices: Vec<Option<String>>,
+}
+
+impl Operator for Recorded {
+    fn confirm(&mut self, _planned: &Planned<'_>) -> bool {
+        true
+    }
+
+    fn needs_screen(&mut self, _planned: &Planned<'_>, window: Option<&str>) -> Proceed {
+        self.screen_notices.push(window.map(str::to_owned));
+        Proceed::Act
+    }
+}
+
+/// Runs one action through the instruction loop on the tray's no-focus-first route.
+fn run_one(
+    scope: &mut WindowScope,
+    operator: &mut Recorded,
+    target: ElementRef,
+    operation: Operation,
+) -> StepOutcome {
+    InstructionLoop {
+        scope,
+        safety: &FixedPolicy,
+        verifier: &mut EventVerifier,
+        operator,
+        settings: Settings {
+            route: Route::BackgroundFirst,
+            confirm_live: false,
+            timeout: Duration::from_secs(1),
+        },
+    }
+    .run(Step::new(move |_: &Snapshot| {
+        Resolved::Proposal(Proposal {
+            action: Action {
+                target,
+                operation: operation.clone(),
+            },
+            impact: Impact::Routine,
+        })
+    }))
+    .outcome
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn tray_typing_into_a_classic_edit_never_takes_focus() {
+    let fixture = ClassicEdit::open();
+    // Let the new window settle, then note which window is in front: typing must not
+    // change it.
+    thread::sleep(Duration::from_millis(300));
+    let front = unsafe { GetForegroundWindow() };
+    let mut scope =
+        WindowScope::attach(fixture.window, "Howl classic edit fixture".into()).expect("attach");
+    let target = until("the classic edit is in the tree", || {
+        scope
+            .snapshot()
+            .elements
+            .into_iter()
+            .find(|element| element.role == Role::Edit)
+            .map(|element| element.reference)
+    });
+    let mut operator = Recorded::default();
+    let outcome = run_one(
+        &mut scope,
+        &mut operator,
+        target,
+        Operation::SetValue("Hello".into()),
+    );
+    assert!(matches!(outcome, StepOutcome::Completed(_)), "{outcome:?}");
+    assert!(
+        operator.screen_notices.is_empty(),
+        "a classic edit took the background route: {:?}",
+        operator.screen_notices
+    );
+    assert_eq!(
+        unsafe { GetForegroundWindow() },
+        front,
+        "typing into a classic edit never took the foreground"
+    );
+    let mut text = [0u16; 256];
+    let length = unsafe { GetWindowTextW(fixture.editor, &mut text) };
+    assert_eq!(
+        String::from_utf16_lossy(&text[..length as usize]),
+        "Hello",
+        "the text arrived"
+    );
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn tray_typing_into_a_wpf_box_takes_the_screen_so_the_binding_commits() {
+    let workspace = Workspace::new();
+    let saved = workspace.0.join("saved.txt");
+    let process = Launched(
+        Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-STA",
+                "-Command",
+                WPF_BINDING_FIXTURE,
+            ])
+            .env("HOWL_SAVED", &saved)
+            .spawn()
+            .expect("launch the WPF binding fixture"),
+    );
+    let _pid = process.0.id();
+    let wpf = until("the WPF fixture window", || {
+        windows_with_title("Howl WPF binding fixture")
+            .first()
+            .copied()
+    });
+    let mut scope = WindowScope::attach(wpf, "Howl WPF binding fixture".into()).expect("attach");
+    let mut operator = Recorded::default();
+    let name = until("the WPF fixture's Name box", || {
+        scope
+            .snapshot()
+            .elements
+            .into_iter()
+            .find(|element| element.name == "Name box" && element.role == Role::Edit)
+            .map(|element| element.reference)
+    });
+    let typed = run_one(
+        &mut scope,
+        &mut operator,
+        name,
+        Operation::SetValue("Ada".into()),
+    );
+    assert!(matches!(typed, StepOutcome::Completed(_)), "{typed:?}");
+    let save = until("the WPF fixture's Save button", || {
+        scope
+            .snapshot()
+            .elements
+            .into_iter()
+            .find(|element| element.name == "Save" && element.role == Role::Button)
+            .map(|element| element.reference)
+    });
+    let invoked = run_one(&mut scope, &mut operator, save, Operation::Invoke);
+    assert!(matches!(invoked, StepOutcome::Completed(_)), "{invoked:?}");
+    let written = until("Save writes the bound value", || {
+        fs::read_to_string(&saved).ok()
+    });
+    assert_eq!(
+        written, "saved:Ada",
+        "a WPF target takes the screen, so the lost-focus binding commits"
+    );
+    assert_eq!(
+        operator.screen_notices.len(),
+        2,
+        "each WPF action said it needed the screen first"
+    );
 }

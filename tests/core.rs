@@ -1117,3 +1117,155 @@ fn a_click_on_paste_is_refused_while_the_focus_is_or_may_be_a_password_field() {
     );
     assert_eq!(window.executed, ["Invoke"]);
 }
+
+/// No-focus-first routing: the background route runs the action when it can, the
+/// screen is taken only for what it cannot carry (or must not, for a target whose
+/// bindings commit on focus loss), and any other outcome is kept as it is.
+mod no_focus_first {
+    use super::*;
+    use howlpc::core::contract::{
+        InstructionLoop, Operator, Planned, Proceed, Resolved, Scope, Settings, Step,
+    };
+    use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+
+    /// A scope that answers each call from a queue, records the route it was given,
+    /// and says whether acting must take the screen.
+    struct Screen {
+        routes: Rc<RefCell<Vec<Route>>>,
+        answers: VecDeque<Result<(), ActionError>>,
+        must_take: bool,
+    }
+
+    impl UiReader for Screen {
+        fn snapshot(&mut self) -> Snapshot {
+            save_snapshot()
+        }
+
+        fn value(&mut self, _element: ElementRef) -> Option<String> {
+            Some(String::new())
+        }
+    }
+
+    impl UiEvents for Screen {
+        fn discard_pending(&mut self) {}
+
+        fn next_event(&mut self, _timeout: Duration) -> Option<UiEvent> {
+            None
+        }
+    }
+
+    impl Scope for Screen {
+        fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError> {
+            self.routes.borrow_mut().push(route);
+            self.answers.pop_front().expect("one answer per call")?;
+            Ok(Receipt {
+                expected: UiEvent {
+                    source: action.target,
+                    kind: ChangeKind::Invoked,
+                },
+            })
+        }
+
+        fn must_take_screen(&mut self, _element: &Element) -> bool {
+            self.must_take
+        }
+    }
+
+    /// Records each pill, and stops at it when `stop` is set.
+    struct Watcher {
+        needs: usize,
+        stop: bool,
+    }
+
+    impl Operator for Watcher {
+        fn confirm(&mut self, _planned: &Planned<'_>) -> bool {
+            true
+        }
+
+        fn needs_screen(&mut self, _planned: &Planned<'_>, _window: Option<&str>) -> Proceed {
+            self.needs += 1;
+            if self.stop {
+                Proceed::Stop
+            } else {
+                Proceed::Act
+            }
+        }
+    }
+
+    fn run(
+        answers: Vec<Result<(), ActionError>>,
+        must_take: bool,
+        stop: bool,
+    ) -> (StepOutcome, Vec<Route>, usize) {
+        let routes = Rc::new(RefCell::new(Vec::new()));
+        let mut scope = Screen {
+            routes: routes.clone(),
+            answers: answers.into(),
+            must_take,
+        };
+        let mut operator = Watcher { needs: 0, stop };
+        let report = InstructionLoop {
+            scope: &mut scope,
+            safety: &FixedPolicy,
+            verifier: &mut EventVerifier,
+            operator: &mut operator,
+            settings: Settings {
+                route: Route::BackgroundFirst,
+                confirm_live: false,
+                timeout: TIMEOUT,
+            },
+        }
+        .run(Step::new(|_: &Snapshot| {
+            Resolved::Proposal(Proposal {
+                action: Action {
+                    target: SAVE,
+                    operation: Operation::Invoke,
+                },
+                impact: Impact::Routine,
+            })
+        }));
+        (report.outcome, routes.take(), operator.needs)
+    }
+
+    const DONE: StepOutcome = StepOutcome::Completed(Verification::Unknown);
+
+    #[test]
+    fn tray_falls_back_to_the_screen_only_when_no_focus_safe_way_exists() {
+        // The background route carries it: no pill, no second route.
+        assert_eq!(
+            run(vec![Ok(())], false, false),
+            (DONE, vec![Route::BackgroundOnly], 0)
+        );
+        // Nothing focus-safe carries it: the screen is taken, after the pill.
+        assert_eq!(
+            run(vec![Err(ActionError::NoFocusSafeWay), Ok(())], false, false),
+            (
+                DONE,
+                vec![Route::BackgroundOnly, Route::ForegroundAllowed],
+                1
+            )
+        );
+        // A failed attempt that may have acted is never tried twice.
+        assert_eq!(
+            run(vec![Err(ActionError::Unavailable)], false, false),
+            (
+                StepOutcome::ActionFailed(ActionError::Unavailable),
+                vec![Route::BackgroundOnly],
+                0
+            )
+        );
+        // The user stopped at the pill: the screen is not taken.
+        assert_eq!(
+            run(vec![Err(ActionError::NoFocusSafeWay)], false, true),
+            (StepOutcome::Stopped, vec![Route::BackgroundOnly], 1)
+        );
+    }
+
+    #[test]
+    fn a_focus_loss_binding_takes_the_screen_without_trying_the_background() {
+        assert_eq!(
+            run(vec![Ok(())], true, false),
+            (DONE, vec![Route::ForegroundAllowed], 1)
+        );
+    }
+}

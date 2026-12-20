@@ -170,6 +170,20 @@ pub trait Presenter {
     /// `Skip` goes on with the next step, `Stop` ends the instruction.
     fn about_to_act(&mut self, preview: &Preview) -> Proceed;
 
+    /// Howl is about to take the user's screen for `planned`, which the background route
+    /// could not carry: show that before the focus moves, and let the user stop it
+    /// first. `window` is the acting window's program, for the log, and `typed` the text
+    /// the instruction typed so far, so the log can leave it out. Anything but `Act`
+    /// keeps the action from running.
+    fn needs_screen(
+        &mut self,
+        _planned: &Planned<'_>,
+        _window: Option<&str>,
+        _typed: &Typed,
+    ) -> Proceed {
+        Proceed::Act
+    }
+
     /// A step of the instruction ended, run or not. `clause` is the words it came from,
     /// and `typed` the text the instruction typed before it.
     fn step_done(&mut self, _clause: &str, _report: &Report, _typed: &Typed) {}
@@ -939,6 +953,8 @@ struct TrayOperator<'a> {
     /// outline started: only a wait after that means the screen may have changed under
     /// it. Taken once, because a drag outlines twice.
     waited_at: Option<u64>,
+    /// The text the instruction typed before this step, so the log can leave it out.
+    typed: &'a Typed,
 }
 
 impl Operator for TrayOperator<'_> {
@@ -972,6 +988,10 @@ impl Operator for TrayOperator<'_> {
             bounds: planned.bounds,
             approved: planned.approved,
         })
+    }
+
+    fn needs_screen(&mut self, planned: &Planned<'_>, window: Option<&str>) -> Proceed {
+        self.presenter.needs_screen(planned, window, self.typed)
     }
 
     /// The screen is read again only when the outline waited for the user, in a preview
@@ -1051,6 +1071,7 @@ fn run_step(
                 .and_then(|confirmed| confirmed.gesture.as_ref())
                 .map(|approval| approval.approved.clone())
                 .unwrap_or_default(),
+            typed: &*typed,
         },
         settings: tray_settings(timeout, drive),
     }
@@ -1067,14 +1088,15 @@ fn typed_before(approved: Option<&ConfirmationDetail>) -> Typed {
     approved.map_or_else(Typed::default, |confirmed| confirmed.typed.clone())
 }
 
-/// The tray acts in the foreground, typing key by key when the user turned on Drive,
+/// The tray tries the background route first, taking the screen only when there is
+/// no other way (and saying so first), types key by key when the user turned on Drive,
 /// and runs routine actions on a live window without asking, after showing them.
 pub(crate) fn tray_settings(timeout: Duration, drive: bool) -> Settings {
     Settings {
         route: if drive {
             Route::Drive
         } else {
-            Route::ForegroundAllowed
+            Route::BackgroundFirst
         },
         confirm_live: false,
         timeout,
@@ -1541,8 +1563,8 @@ mod tests {
         let typed = StepOutcome::Completed(Verification::Verified);
         assert_eq!(
             run("type Hello into Subject", &mut NoPresenter),
-            (typed, vec![Route::ForegroundAllowed]),
-            "Drive is off unless the user turns it on"
+            (typed, vec![Route::BackgroundOnly]),
+            "Drive is off unless the user turns it on, so the background route goes first"
         );
         assert_eq!(
             run("type Hello into Subject", &mut Driving(true)),
@@ -2654,5 +2676,193 @@ mod tests {
             result.message,
             "Howl can't do this here without taking over your screen."
         );
+    }
+
+    /// What the person saw, in order: each pill's text and each route the action was
+    /// given, in one log so their order is asserted, not assumed.
+    type SeenInOrder = Rc<RefCell<Vec<String>>>;
+
+    /// Refuses the background route as needing the screen, carries the foreground one.
+    struct RefusesBackground {
+        seen: SeenInOrder,
+        inner: FixtureExecutor,
+    }
+
+    impl ActionExecutor for RefusesBackground {
+        fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError> {
+            self.seen.borrow_mut().push(format!("route {route:?}"));
+            if route == Route::BackgroundOnly {
+                return Err(ActionError::NoFocusSafeWay);
+            }
+            self.inner.execute(action, route)
+        }
+    }
+
+    #[test]
+    fn the_pill_says_howl_needs_your_screen_before_taking_focus() {
+        let snapshot = form();
+        let mut reader = PlacedUi(FixtureUi::new(snapshot.clone(), []));
+        let mut events = FixtureUi::new(snapshot.clone(), []);
+        let seen = SeenInOrder::default();
+        let mut actions = RefusesBackground {
+            seen: seen.clone(),
+            inner: FixtureExecutor::new(snapshot, events.event_sink()),
+        };
+        let controls =
+            crate::safety_controls::TaskControls::new(crate::activity_log::ActivityLog::new(None));
+        let show = |preview: Preview| seen.borrow_mut().push(format!("pill {}", preview.text));
+        let never = || false;
+        let mut presenter = crate::safety_controls::GuardedPresenter {
+            show: &show,
+            stopped: &never,
+            controls: &controls,
+            dwell: Duration::from_millis(10),
+            poll: Duration::from_millis(5),
+            preview: None,
+        };
+        let result = execute_command_in_window(
+            &mut SplitScope {
+                reader: &mut reader,
+                events: &mut events,
+                actions: &mut actions,
+            },
+            &mut presenter,
+            "click Save",
+            false,
+            None,
+            None,
+            None,
+            Duration::from_millis(200),
+        );
+        assert_eq!(
+            result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+        let seen = seen.take();
+        let at = |event: &str| {
+            seen.iter()
+                .position(|seen| seen == event)
+                .unwrap_or_else(|| panic!("{event:?} was not seen: {seen:?}"))
+        };
+        assert_eq!(
+            at("route BackgroundOnly") + 1,
+            at("pill Howl needs your screen for this")
+        );
+        assert!(at("pill Howl needs your screen for this") < at("route ForegroundAllowed"));
+    }
+
+    #[test]
+    fn a_stop_during_the_screen_notice_does_not_take_the_screen() {
+        use std::cell::Cell;
+
+        let snapshot = form();
+        let mut reader = PlacedUi(FixtureUi::new(snapshot.clone(), []));
+        let mut events = FixtureUi::new(snapshot.clone(), []);
+        let seen = SeenInOrder::default();
+        let mut actions = RefusesBackground {
+            seen: seen.clone(),
+            inner: FixtureExecutor::new(snapshot, events.event_sink()),
+        };
+        let controls =
+            crate::safety_controls::TaskControls::new(crate::activity_log::ActivityLog::new(None));
+        // Esc twice during the pill: the stop latch is set while it is shown, after the
+        // preview was shown once.
+        let stopped = Rc::new(Cell::new(false));
+        let pills = Cell::new(0);
+        let show = |preview: Preview| {
+            seen.borrow_mut().push(format!("pill {}", preview.text));
+            pills.set(pills.get() + 1);
+            if pills.get() > 1 {
+                stopped.set(true);
+            }
+        };
+        let polling = || stopped.get();
+        let mut presenter = crate::safety_controls::GuardedPresenter {
+            show: &show,
+            stopped: &polling,
+            controls: &controls,
+            dwell: Duration::from_millis(200),
+            poll: Duration::from_millis(5),
+            preview: None,
+        };
+        let result = execute_command_in_window(
+            &mut SplitScope {
+                reader: &mut reader,
+                events: &mut events,
+                actions: &mut actions,
+            },
+            &mut presenter,
+            "click Save",
+            false,
+            None,
+            None,
+            None,
+            Duration::from_millis(200),
+        );
+        assert_eq!(result.outcome, StepOutcome::Stopped);
+        assert_eq!(
+            seen.take(),
+            [
+                "pill Clicking \"Save\"",
+                "route BackgroundOnly",
+                "pill Howl needs your screen for this"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_screen_notice_logs_no_typed_text() {
+        let path = std::env::temp_dir().join(format!(
+            "howl-screen-notice-{}-{}.log",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let snapshot = form();
+        let mut reader = PlacedUi(FixtureUi::new(snapshot.clone(), []));
+        let mut events = FixtureUi::new(snapshot.clone(), []);
+        let seen = SeenInOrder::default();
+        let mut actions = RefusesBackground {
+            seen: seen.clone(),
+            inner: FixtureExecutor::new(snapshot, events.event_sink()),
+        };
+        let controls = crate::safety_controls::TaskControls::new(
+            crate::activity_log::ActivityLog::new(Some(path.clone())),
+        );
+        let show = |_: Preview| {};
+        let never = || false;
+        let mut presenter = crate::safety_controls::GuardedPresenter {
+            show: &show,
+            stopped: &never,
+            controls: &controls,
+            dwell: Duration::from_millis(10),
+            poll: Duration::from_millis(5),
+            preview: None,
+        };
+        let result = execute_command_in_window(
+            &mut SplitScope {
+                reader: &mut reader,
+                events: &mut events,
+                actions: &mut actions,
+            },
+            &mut presenter,
+            "type SECRET-7731 into Subject",
+            false,
+            None,
+            None,
+            None,
+            Duration::from_millis(200),
+        );
+        assert!(
+            matches!(result.outcome, StepOutcome::Completed(_)),
+            "{:?}",
+            result.outcome
+        );
+        let log = std::fs::read_to_string(&path).unwrap_or_default();
+        let _ = std::fs::remove_file(&path);
+        assert!(log.contains("Needed the screen for"), "{log}");
+        assert!(!log.contains("SECRET-7731"), "{log}");
     }
 }

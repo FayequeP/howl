@@ -26,8 +26,8 @@ use howlpc::{
         speech::SpeechResolver,
     },
     core::contract::{
-        AfterWait, InstructionLoop, Operator, Planned, Proceed, Report, Resolved, Scope, Step,
-        StepOutcome,
+        AfterWait, InstructionLoop, Operator, Planned, Proceed, Report, Resolved, Scope, Settings,
+        Step, StepOutcome,
     },
     llm::{
         LocalModel, LocalModelError, LocalSettings, LocalSettingsFile, ModelSpec,
@@ -1865,6 +1865,16 @@ impl State<'_, '_> {
         };
         let approved_by_you = approved.is_some();
         let settings = shell::tray_settings(*timeout, *drive);
+        // A job's desk may take no screen: it keeps the plain background route, whose
+        // refusal pauses the job, instead of the no-focus-first fallback.
+        let settings = if desk.takes_screen() {
+            settings
+        } else {
+            Settings {
+                route: Route::BackgroundOnly,
+                ..settings
+            }
+        };
         let mut report = InstructionLoop {
             scope: desk.scope(),
             safety: &FixedPolicy,
@@ -2082,6 +2092,15 @@ impl Operator for TaskOperator<'_, '_> {
             return Proceed::Stop;
         }
         shown
+    }
+
+    fn needs_screen(&mut self, planned: &Planned<'_>, window: Option<&str>) -> Proceed {
+        if (self.people.stopped)() {
+            return Proceed::Stop;
+        }
+        self.people
+            .presenter
+            .needs_screen(planned, window, self.typed)
     }
 
     /// The screen is read again only when the outline waited for the user, in a preview
@@ -12880,11 +12899,11 @@ mod tests {
         assert_eq!(routes(true, &mut task("press Go")), [Route::Drive]);
         assert_eq!(
             routes(false, &mut task("press Go")),
-            [Route::ForegroundAllowed]
+            [Route::BackgroundOnly]
         );
         assert_eq!(
             routes(true, &mut handed(HANDED, ProductImpact::Routine)),
-            [Route::ForegroundAllowed],
+            [Route::BackgroundOnly],
             "finishing a saved task's replay never drives"
         );
     }
