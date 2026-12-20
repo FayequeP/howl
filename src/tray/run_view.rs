@@ -342,7 +342,13 @@ impl RunLog {
             entry.result.as_str(),
             "will run" | "canceled, nothing was run"
         ) || state_of(entry) == StepState::Note;
-        match run.steps.last_mut() {
+        // Notes after the step do not hide it: the step it belongs to is the
+        // last row that is not a note.
+        let step = run
+            .steps
+            .iter()
+            .rposition(|step| step.state != StepState::Note);
+        match step.map(|index| &mut run.steps[index]) {
             Some(last) if last.state == StepState::Running && !own_row => last.completed(entry),
             _ => run.steps.push(Step::of(entry)),
         }
@@ -2066,9 +2072,15 @@ mod tests {
         assert_eq!(shown.steps[0].control, "-");
         // A step that failed has its own row.
         log.preview("Step 2 of 2: click Save (button)");
+        // A note about the run is its own row, and the step stays running.
+        log.entry(&Entry::note("the Save dialog opened"));
+        let shown = log.shown().expect("a shown run");
+        assert_eq!(shown.steps.len(), 3, "{:?}", shown.steps);
+        assert_eq!(shown.steps[1].state, StepState::Running);
+        assert_eq!(shown.steps[2].state, StepState::Note);
         log.entry(&step_entry(StepOutcome::Unmatched));
         let shown = log.shown().expect("a shown run");
-        assert_eq!(shown.steps.len(), 2, "{:?}", shown.steps);
+        assert_eq!(shown.steps.len(), 3, "{:?}", shown.steps);
         assert_eq!(shown.steps[1].state, StepState::Failed);
         // The end leaves nothing running.
         log.end(
