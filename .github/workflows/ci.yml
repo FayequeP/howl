@@ -70,6 +70,14 @@ jobs:
           name: windows-tasks-log
           path: windows-tasks.log
           if-no-files-found: error
+      # The Models window's own pixels, for a reviewer: one PNG per state,
+      # at 100, 125 and 150%, plus the whole window.
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: models-picker-renders
+          path: target/models-picker-renders/*.png
+          if-no-files-found: warn
       - name: Check guide annotations stay click-through and leave focus put
         run: cargo test --locked --lib "overlay::windows::" -- --ignored --test-threads=1 --nocapture
       - name: Check window messages on an unlocked desktop

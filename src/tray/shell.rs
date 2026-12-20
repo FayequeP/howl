@@ -116,6 +116,15 @@ impl StepResult {
 /// Ends a skipped step's result when nothing of the instruction ran.
 const NOTHING_RUN: &str = " Nothing was run.";
 
+/// Ends a result that stopped the instruction before its last clause, so no part of it
+/// is dropped in silence.
+const REST_NOT_RUN: &str = " The rest of the command was not run.";
+
+/// `message` with [`REST_NOT_RUN`] said plainly after it.
+pub fn with_rest_not_run(message: String) -> String {
+    format!("{}{REST_NOT_RUN}", message.trim_end())
+}
+
 /// What the earlier clauses of an instruction did: how many ran, and whether any was
 /// skipped. A question to the user carries it, so the answered run goes on from it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -706,6 +715,19 @@ fn execute_spoken(
         );
         dialog = last.dialog.take().or(dialog);
         if !goes_on(last.outcome) {
+            // A part after this one never runs from here: say so rather than dropping
+            // it, unless a question holds it for the user's answer.
+            let held = last
+                .confirmation
+                .as_ref()
+                .is_some_and(|confirmed| !confirmed.remaining.trim().is_empty())
+                || last
+                    .clarification
+                    .as_ref()
+                    .is_some_and(|asked| !asked.remaining.trim().is_empty());
+            if !tail.trim().is_empty() && !held {
+                last.message = with_rest_not_run(last.message);
+            }
             break;
         }
         remaining = tail;
@@ -1307,6 +1329,8 @@ mod tests {
         actions::{
             FixtureExecutor,
             contract::{Action, ActionError, ActionExecutor, Receipt},
+            desktop::{DesktopError, WindowInfo},
+            open::{self, InstalledApp, KnownFolder, Places},
         },
         core::contract::SplitScope,
         uia::{
@@ -1314,7 +1338,7 @@ mod tests {
             contract::{Element, ElementRef, Role, TreeQuality, UiEvents, UiReader},
         },
     };
-    use std::{cell::RefCell, rc::Rc};
+    use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
     const SAVE_BOUNDS: Bounds = Bounds {
         left: 40,
@@ -2070,6 +2094,263 @@ mod tests {
             "Sent to \"Save\", but no change was confirmed."
         );
         assert!(result.executed_any);
+    }
+
+    #[test]
+    fn no_command_part_is_dropped_without_saying_so() {
+        let snapshot = form();
+        let log = Log::default();
+        let mut reader = PlacedUi(FixtureUi::new(snapshot.clone(), []));
+        let mut actions = LiveLike {
+            inner: FixtureExecutor::new(
+                snapshot.clone(),
+                FixtureUi::new(snapshot, []).event_sink(),
+            ),
+            log: log.clone(),
+        };
+        // The first click is sent but shows no change, so the loop cannot go on to the
+        // second clause: the result must say the rest was not run.
+        let result = execute_command_in_window(
+            &mut SplitScope {
+                reader: &mut reader,
+                events: &mut Silent,
+                actions: &mut actions,
+            },
+            &mut NoPresenter,
+            "click Save and click Cancel",
+            false,
+            None,
+            None,
+            None,
+            Duration::from_millis(50),
+        );
+        assert_eq!(
+            result.outcome,
+            StepOutcome::Completed(Verification::Unknown)
+        );
+        assert!(
+            result.message.ends_with(REST_NOT_RUN),
+            "the rest is said, not dropped: {}",
+            result.message
+        );
+        assert_eq!(
+            log.borrow()
+                .iter()
+                .filter(|seen| matches!(seen, Seen::Acted(Operation::Invoke)))
+                .count(),
+            1,
+            "Cancel never ran"
+        );
+    }
+
+    #[test]
+    fn a_held_rest_is_not_called_not_run() {
+        let asked = fixture_snapshot(&[
+            (1, Role::Button, "Delete draft"),
+            (2, Role::Button, "Cancel"),
+        ]);
+        let confirm = run_fixture(asked, "click Delete draft and click Cancel", None, None);
+        assert_eq!(
+            confirm.outcome,
+            StepOutcome::NeedsConfirmation(Impact::Delete)
+        );
+        assert_eq!(
+            confirm
+                .confirmation
+                .as_ref()
+                .map(|detail| &detail.remaining),
+            Some(&"click Cancel".to_string()),
+            "the approval holds the rest"
+        );
+        assert!(
+            !confirm.message.ends_with(REST_NOT_RUN),
+            "the rest runs after the approval, so it is not called not run: {}",
+            confirm.message
+        );
+
+        let ambiguous = fixture_snapshot(&[
+            (1, Role::Button, "Save"),
+            (2, Role::Button, "Save"),
+            (3, Role::Button, "Cancel"),
+        ]);
+        let ask = run_fixture(ambiguous, "click Save and click Cancel", None, None);
+        assert_eq!(ask.outcome, StepOutcome::Ambiguous);
+        assert_eq!(
+            ask.clarification.as_ref().map(|pending| &pending.remaining),
+            Some(&"click Cancel".to_string()),
+            "the question holds the rest"
+        );
+        assert!(
+            !ask.message.ends_with(REST_NOT_RUN),
+            "the rest runs after the answer, so it is not called not run: {}",
+            ask.message
+        );
+
+        // Nothing holds the rest here, so it is truly not run and must be said.
+        let missing = fixture_snapshot(&[(1, Role::Button, "Cancel")]);
+        let lost = run_fixture(missing, "click Missing and click Cancel", None, None);
+        assert_eq!(lost.outcome, StepOutcome::Unmatched);
+        assert!(
+            lost.message.ends_with(REST_NOT_RUN),
+            "a rest nobody holds is said, not dropped: {}",
+            lost.message
+        );
+    }
+
+    /// A PC that knows only the apps, programs and folders a test names.
+    #[derive(Default)]
+    struct FakePlaces {
+        installed: Vec<InstalledApp>,
+        programs: Vec<&'static str>,
+        folders: bool,
+    }
+
+    impl Places for FakePlaces {
+        fn windows(&self) -> Result<Vec<WindowInfo>, DesktopError> {
+            Ok(Vec::new())
+        }
+
+        fn installed(&self) -> Vec<InstalledApp> {
+            self.installed.clone()
+        }
+
+        fn known_folder(&self, folder: KnownFolder) -> Option<PathBuf> {
+            self.folders
+                .then(|| PathBuf::from(format!(r"C:\Users\me\{folder:?}")))
+        }
+
+        fn exists(&self, _path: &str) -> bool {
+            false
+        }
+
+        fn program(&self, name: &str) -> Result<PathBuf, DesktopError> {
+            self.programs
+                .iter()
+                .find(|program| program.eq_ignore_ascii_case(name))
+                .map(|program| PathBuf::from(format!(r"C:\Windows\System32\{program}.exe")))
+                .ok_or(DesktopError::AppNotFound)
+        }
+
+        fn app_id(&self, _window: &WindowInfo) -> Option<String> {
+            None
+        }
+    }
+
+    /// Run `command` as spoken in a window with `items`: its result, and how many
+    /// controls it clicked.
+    fn run_counting_clicks(items: &[(u64, Role, &str)], command: &str) -> (StepResult, usize) {
+        let snapshot = fixture_snapshot(items);
+        let log = Log::default();
+        let mut reader = FixtureUi::new(snapshot.clone(), []);
+        let mut events = FixtureUi::new(snapshot.clone(), []);
+        let mut actions = LiveLike {
+            inner: FixtureExecutor::new(snapshot, events.event_sink()),
+            log: log.clone(),
+        };
+        let result = execute_command(
+            &mut SplitScope {
+                reader: &mut reader,
+                events: &mut events,
+                actions: &mut actions,
+            },
+            command,
+            true,
+            None,
+            None,
+            Duration::from_millis(200),
+        );
+        let clicks = log
+            .borrow()
+            .iter()
+            .filter(|seen| matches!(seen, Seen::Acted(Operation::Invoke)))
+            .count();
+        (result, clicks)
+    }
+
+    /// A window with a Find button: "open Find" clicks it, since find.exe on PATH is
+    /// no known app that would win over the control.
+    #[test]
+    fn open_find_clicks_a_find_button_when_find_is_only_a_path_program() {
+        let places = FakePlaces {
+            programs: vec!["find"],
+            ..FakePlaces::default()
+        };
+        assert!(
+            !open::opens_app_first("Find", &["Find".to_owned()], &places),
+            "a PATH program does not outrank a Find button"
+        );
+        let (result, clicks) = run_counting_clicks(&[(1, Role::Button, "Find")], "open Find");
+        assert_eq!(
+            result.outcome,
+            StepOutcome::Completed(Verification::Verified),
+            "{}",
+            result.message
+        );
+        assert_eq!(clicks, 1, "the Find button was clicked: {}", result.message);
+    }
+
+    /// A window with a Downloads button: "open Downloads" clicks it, since a known
+    /// folder is no app that would win over the control.
+    #[test]
+    fn open_downloads_clicks_a_downloads_button_in_the_current_window() {
+        let places = FakePlaces {
+            folders: true,
+            ..FakePlaces::default()
+        };
+        assert!(
+            !open::opens_app_first("Downloads", &["Downloads".to_owned()], &places),
+            "a known folder does not outrank a Downloads button"
+        );
+        let (result, clicks) =
+            run_counting_clicks(&[(1, Role::Button, "Downloads")], "open Downloads");
+        assert_eq!(
+            result.outcome,
+            StepOutcome::Completed(Verification::Verified),
+            "{}",
+            result.message
+        );
+        assert_eq!(
+            clicks, 1,
+            "the Downloads button was clicked: {}",
+            result.message
+        );
+    }
+
+    /// "open X" clicks a control named X when X is no app; an installed app of the
+    /// same name wins over the control.
+    #[test]
+    fn open_x_clicks_a_control_named_x_when_x_is_not_an_app() {
+        let controls = ["Settings".to_owned()];
+        assert!(!open::opens_app_first(
+            "Settings",
+            &controls,
+            &FakePlaces::default()
+        ));
+        let installed = FakePlaces {
+            installed: vec![InstalledApp {
+                name: "Settings".into(),
+                id: "settings".into(),
+                target: None,
+            }],
+            ..FakePlaces::default()
+        };
+        assert!(
+            open::opens_app_first("Settings", &controls, &installed),
+            "the installed app wins over the control"
+        );
+        let (result, clicks) =
+            run_counting_clicks(&[(1, Role::Button, "Settings")], "open Settings");
+        assert_eq!(
+            result.outcome,
+            StepOutcome::Completed(Verification::Verified),
+            "{}",
+            result.message
+        );
+        assert_eq!(
+            clicks, 1,
+            "the Settings button was clicked: {}",
+            result.message
+        );
     }
 
     #[test]
