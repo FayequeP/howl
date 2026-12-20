@@ -341,7 +341,7 @@ pub fn check(form: &Form, credentials: &CredentialStore) -> Result<Next, String>
     {
         match models::has_api_key(credentials, provider, &form.base_url()) {
             Ok(true) => {}
-            Ok(false) => return Err("Paste your API key, then press Switch on.".into()),
+            Ok(false) => return Err("Paste your API key, then press Use this model.".into()),
             Err(failure) => return Err(failure.message().into()),
         }
     }
@@ -586,7 +586,7 @@ mod tests {
         let form = key_form();
         assert_eq!(
             apply(&form, &file, &credentials, never),
-            Err("Paste your API key, then press Switch on.".into())
+            Err("Paste your API key, then press Use this model.".into())
         );
         let mut form = key_form();
         form.address = "http://example.com/v1".into();
@@ -696,6 +696,66 @@ mod tests {
         std::fs::write(file.path(), today).unwrap();
         file.save(&file.load().unwrap()).unwrap();
         assert_eq!(std::fs::read_to_string(file.path()).unwrap(), today);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_remembered_provider_survives_a_restart() {
+        let dir =
+            std::env::temp_dir().join(format!("howlpc-models-remember-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = SettingsFile::at(dir.join("models.json"));
+        let server = ModelSettings::Local {
+            url: "http://127.0.0.1:11434/v1".into(),
+            model: "qwen3.5:4b".into(),
+        };
+        file.save_with_last(&ModelSettings::Off, Some(&server))
+            .unwrap();
+        let remembered = std::fs::read_to_string(file.path()).unwrap();
+
+        // A new window, as after a restart, reads the same file.
+        let (saved, last) = file.load_with_last().unwrap();
+        assert_eq!(saved, ModelSettings::Off);
+        assert_eq!(last, Some(server));
+        // Reading changes nothing, and saving the same choice keeps the file.
+        assert_eq!(std::fs::read_to_string(file.path()).unwrap(), remembered);
+        file.save_with_last(&saved, last.as_ref()).unwrap();
+        assert_eq!(std::fs::read_to_string(file.path()).unwrap(), remembered);
+        // A caller that only wants the choice still gets it.
+        assert_eq!(file.load().unwrap(), ModelSettings::Off);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_older_build_reads_a_remembered_file_as_off() {
+        // An older Howl has today's choice format: it ignores the extra field,
+        // so it starts from Off instead of failing.
+        let text = "{\n  \"provider\": \"off\",\n  \"last\": {\n    \"provider\": \"local\",\n    \"url\": \"http://127.0.0.1:11434/v1\",\n    \"model\": \"qwen3.5:4b\"\n  }\n}";
+        let older: Result<ModelSettings, _> = serde_json::from_str(text);
+        assert_eq!(older.unwrap(), ModelSettings::Off);
+
+        let dir = std::env::temp_dir().join(format!("howlpc-models-older-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = SettingsFile::at(dir.join("models.json"));
+        std::fs::write(file.path(), text).unwrap();
+        // The local model's own file, which a read of models.json must not touch.
+        let local = howlpc::llm::LocalSettingsFile::at(dir.join("local-model.json"));
+        local
+            .save(&LocalSettings {
+                enabled: true,
+                model: QWEN3_5_4B.name.to_owned(),
+            })
+            .unwrap();
+        let local_text = std::fs::read_to_string(dir.join("local-model.json")).unwrap();
+
+        // This build reads the choice as off and never rewrites the file.
+        assert_eq!(file.load().unwrap(), ModelSettings::Off);
+        assert_eq!(std::fs::read_to_string(file.path()).unwrap(), text);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("local-model.json")).unwrap(),
+            local_text
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1658,24 +1718,19 @@ mod ui {
     impl Ui {
         /// Read the saved choices again and start from what is in use.
         fn reload(&mut self) {
-            let (saved, form, message) = match settings_file().map(|file| file.load()) {
-                Some(Ok(settings)) => {
-                    let form = Form::from_settings(&settings);
-                    (settings, form, String::new())
-                }
-                Some(Err(failure)) => (
-                    ModelSettings::Off,
-                    Form::default(),
-                    failure.message().to_owned(),
-                ),
+            let (saved, last, message) = match settings_file() {
+                Some(file) => match file.load_with_last() {
+                    Ok((settings, last)) => (settings, last, String::new()),
+                    Err(failure) => (ModelSettings::Off, None, failure.message().to_owned()),
+                },
                 None => (
                     ModelSettings::Off,
-                    Form::default(),
+                    None,
                     "The settings folder is not available, so nothing can be saved.".to_owned(),
                 ),
             };
-            self.saved = saved;
-            self.form = form;
+            self.saved = saved.clone();
+            self.form = Form::from_settings(&saved);
             self.message = message;
             self.opencode_opened = false;
             self.download = None;
@@ -1686,7 +1741,13 @@ mod ui {
                 None => LocalSettings::default_for(total),
             };
             self.picked = self.in_use_item();
+            // A provider switched off last comes back when it is picked again,
+            // even after a restart.
             self.remembered = Remembered::default();
+            if let Some(last) = last {
+                let last = Form::from_settings(&last);
+                self.remembered.keep(last.provider, &last);
+            }
             self.refresh();
         }
 
@@ -1802,6 +1863,10 @@ mod ui {
                     {
                         self.local = off;
                     }
+                    if let Err(problem) = self.switch_off_keeping_last() {
+                        self.message = problem;
+                        return None;
+                    }
                     self.apply()
                 }
             }
@@ -1840,24 +1905,31 @@ mod ui {
             match saved {
                 Ok(()) => {
                     self.local = chosen;
-                    if self.saved != ModelSettings::Off
-                        && let Some(file) = settings_file()
-                    {
+                    if self.saved != ModelSettings::Off {
                         switch(&mut self.form, &mut self.remembered, Provider::Off);
-                        match models::switch_off(&file) {
-                            Ok(()) => {
-                                self.saved = ModelSettings::Off;
-                                self.message =
-                                    format!("{} is on. It runs only on this PC.", spec.name);
-                            }
-                            Err(failure) => self.message = failure.message().to_owned(),
-                        }
-                    } else {
-                        self.message = format!("{} is on. It runs only on this PC.", spec.name);
                     }
+                    self.message = match self.switch_off_keeping_last() {
+                        Ok(()) => format!("{} is on. It runs only on this PC.", spec.name),
+                        Err(problem) => problem,
+                    };
                 }
                 Err(problem) => self.message = problem,
             }
+        }
+
+        /// Save Off, remembering the provider that was on so its fields come
+        /// back when it is picked again. Nothing is written when it is off.
+        fn switch_off_keeping_last(&mut self) -> Result<(), String> {
+            if self.saved == ModelSettings::Off {
+                return Ok(());
+            }
+            let file = settings_file()
+                .ok_or("The settings folder is not available, so nothing was saved.".to_owned())?;
+            let last = self.saved.clone();
+            file.save_with_last(&ModelSettings::Off, Some(&last))
+                .map_err(|failure| failure.message().to_owned())?;
+            self.saved = ModelSettings::Off;
+            Ok(())
         }
 
         fn apply(&mut self) -> Option<Modal> {
