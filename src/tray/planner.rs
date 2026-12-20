@@ -19111,7 +19111,7 @@ mod tray {
             let mut tasks = Tasks::default();
             let (window, result, asked) = tasks.run(
                 None,
-                "open Notepad and type Hello",
+                "open Notepad and type Hello into Text editor",
                 false,
                 None,
                 false,
@@ -19168,7 +19168,7 @@ mod tray {
             let mut tasks = Tasks::default();
             let (window, result, asked) = tasks.run(
                 None,
-                "open Notepad and type Hello",
+                "open Notepad and type Hello into Text editor",
                 false,
                 None,
                 false,
@@ -19213,9 +19213,14 @@ mod tray {
                 lines
                     .iter()
                     .any(|line| line.contains("Completed(Verified)")),
-                "the typing step ran and was verified: {lines:#?}"
+                "the typing step ran and was verified: {lines:#?}; {}",
+                result.message
             );
-            assert!(value.contains("Hello"), "the editor holds it: {value:?}");
+            assert!(
+                value.contains("Hello"),
+                "the editor holds it: {value:?}; {}",
+                result.message
+            );
             assert!(!asked);
             assert!(
                 matches!(result.outcome, StepOutcome::Completed(_)),
