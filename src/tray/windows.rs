@@ -4933,6 +4933,7 @@ $form.Controls.Add($edit)
         let shown = Shown::default();
         let seen = shown.0.clone();
         app.overlay = Some(Box::new(shown));
+        app.voice_status = Status::Working;
         app.last_request = 7;
         let long = format!(
             "Done: {}",
