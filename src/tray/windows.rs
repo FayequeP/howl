@@ -3,6 +3,7 @@ use crate::{
     app_window::{self, AppWindow, Event as AppEvent, Events as AppEvents, Status as AppStatus},
     correction::{self, CorrectionEnd, CorrectionLine, Hints, QUICK_COMMAND},
     demo_note::DemoNote,
+    details,
     guide::Tour,
     instance::Instance,
     jobs::JobEnd,
@@ -12,7 +13,7 @@ use crate::{
     models_window, notes_window,
     open_mic::{self, OpenMic, ReplyMute},
     planner,
-    push_to_talk::{DoubleTap, Event, Status},
+    push_to_talk::{DoubleTap, Event, Press, Status},
     reply_speech::{self, ReplyVoice, SpeakSetting, SpeakingWindow},
     safety_controls::{
         CONFIRM_TIMEOUT, PAUSED_HINT, PauseHold, StopCheck, TaskControls,
@@ -110,6 +111,8 @@ const RESTORE_TRAY: u32 = WM_APP + 4;
 const JOB_EVENT: u32 = WM_APP + 5;
 const WORKER_EVENT: u32 = WM_APP + 6;
 const STOP_EVENT: u32 = WM_APP + 7;
+/// The first Esc of a double tap, so the pill can say the second one stops.
+const ESC_WAITING: u32 = WM_APP + 8;
 const HOTKEY: i32 = 1;
 const STOP_WHILE_HELD_HOTKEY: i32 = 3;
 /// A press of the shortcut released within this time opens the typed box instead of
@@ -125,7 +128,7 @@ const NOTICE_LIMIT: Duration = Duration::from_secs(5);
 
 /// The desktop overlay, made on first use.
 fn new_overlay() -> Option<Box<dyn Overlay>> {
-    WindowsOverlay::new()
+    WindowsOverlay::with_details(details::open_run_details)
         .ok()
         .map(|overlay| Box::new(overlay) as Box<dyn Overlay>)
 }
@@ -168,6 +171,8 @@ const HINT_TIMER: usize = 3;
 const MUTE_TIMER: usize = 4;
 /// The Live session's quiet limit: it ends Live when it fires.
 const LIVE_TIMER: usize = 5;
+/// Ends the "Press Esc again to stop" hint when the double-tap window does.
+const ESC_TIMER: usize = 6;
 const SETTINGS: usize = 102;
 const OPEN: usize = 104;
 /// "Open Howl" at the top of the tray menu: the app window.
@@ -419,6 +424,8 @@ struct App {
     stop_keys: Option<StopKeys>,
     /// A finished command's step question is open, so Stop still applies to it.
     asking: bool,
+    /// The first Esc of a double tap is waiting for its second, shown on the pill.
+    esc_pending: bool,
     /// Pause and log state shared with the command thread.
     controls: Arc<TaskControls>,
     /// The local model, warmed up at start and kept for the command thread.
@@ -764,6 +771,7 @@ impl App {
                 stop_keys: None,
                 menu_job: None,
                 asking: false,
+                esc_pending: false,
                 safety: SafetyControls::new(command, STOP_EVENT, controls.clone()),
                 controls,
                 local,
@@ -845,6 +853,11 @@ impl App {
                     WM_TIMER if msg.hwnd == self.command && msg.wParam.0 == LIVE_TIMER => {
                         self.live_timer();
                     }
+                    WM_TIMER if msg.hwnd == self.command && msg.wParam.0 == ESC_TIMER => {
+                        self.clear_esc_hint();
+                        self.render_voice_status();
+                    }
+                    ESC_WAITING if msg.hwnd == self.command => self.show_esc_hint(),
                     TRAY_EVENT if msg.hwnd == self.command => {
                         let xy = msg.wParam.0 as u32;
                         self.tray_event(
@@ -936,6 +949,7 @@ impl App {
     fn send(&mut self, target: Option<TargetWindow>, job: Job) -> bool {
         // A hint left over from the last command no longer hides on its old deadline.
         self.hide_hint_at = None;
+        self.clear_esc_hint();
         if self.voice.is_none() {
             self.voice =
                 Worker::new(self.controls.clone(), self.local.clone(), self.job_notify()).ok();
@@ -990,6 +1004,7 @@ impl App {
     }
 
     fn clear_hint(&mut self) {
+        self.clear_esc_hint();
         self.hush();
         self.wolf = None;
         self.hide_hint_at = None;
@@ -1426,6 +1441,7 @@ impl App {
     /// The result hint's deadline passed: hide it, and keep polling only while
     /// something still needs the poll.
     fn hide_hint(&mut self) {
+        self.clear_esc_hint();
         let _ = unsafe { KillTimer(Some(self.command), HINT_TIMER) };
         if self.hide_hint_at.take().is_none() {
             return;
@@ -1562,6 +1578,7 @@ impl App {
     }
 
     fn finish(&mut self, finished: Finished) {
+        self.clear_esc_hint();
         self.corrections.end();
         if self.correcting {
             self.correcting = false;
@@ -1671,7 +1688,7 @@ impl App {
             ));
             return;
         }
-        self.voice_hint_detail = Some(finished.detail);
+        self.voice_hint_detail = Some(finished.pill.unwrap_or(finished.detail));
         self.say(reply_speech::sentence(
             finished.outcome,
             finished.speech,
@@ -1845,6 +1862,7 @@ impl App {
     /// The stop key: cancel what is listening or running. A command that is already
     /// working reports back what it had done, so the result shown stays true.
     fn stop_command(&mut self) {
+        self.clear_esc_hint();
         // A stop is the end of the hands-free session too: Live never lingers deaf.
         self.end_live(LiveEnd::Off);
         // And a microphone that was open before Live is not reopened later: an
@@ -1902,6 +1920,32 @@ impl App {
                 self.render_voice_status();
             }
             _ => {}
+        }
+    }
+
+    /// The first Esc of a double tap is waiting: say on the pill that the second
+    /// one stops, until it comes or the window runs out.
+    fn show_esc_hint(&mut self) {
+        if !self.voice_status.is_active() {
+            return;
+        }
+        let now = unsafe { GetTickCount() };
+        let left = STOP_TAP
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .window_left(now);
+        let Some(left) = left else {
+            return;
+        };
+        self.esc_pending = true;
+        self.render_voice_status();
+        let _ = unsafe { SetTimer(Some(self.command), ESC_TIMER, left.max(1), None) };
+    }
+
+    /// The second Esc came, or the window ran out: the pill's waiting hint goes.
+    fn clear_esc_hint(&mut self) {
+        if std::mem::take(&mut self.esc_pending) {
+            let _ = unsafe { KillTimer(Some(self.command), ESC_TIMER) };
         }
     }
 
@@ -2147,7 +2191,10 @@ impl App {
         );
         let notice = self.held_notice();
         if let Some(overlay) = &mut self.overlay {
-            if let Some(hint) = self.voice_status.hint(self.voice_hint_detail.as_deref()) {
+            let hint = self
+                .voice_status
+                .hint_waiting(self.voice_hint_detail.as_deref(), self.esc_pending);
+            if let Some(hint) = hint {
                 let target = self.hint_target;
                 let shown = self.wolf.unwrap_or_else(|| {
                     wolf::shown(self.voice_status, target.is_some(), self.ended_wolf)
@@ -2164,7 +2211,14 @@ impl App {
                             .collect();
                         overlay.show_guide(shown, hint, &steps, tour.current);
                     }
-                    None => overlay.show_wolf(shown, hint, target),
+                    None => match details::for_ending(
+                        self.voice_status,
+                        self.asking,
+                        (self.last_request != 0).then_some(self.last_request),
+                    ) {
+                        Some(details) => overlay.show_ending(shown, hint, target, Some(details)),
+                        None => overlay.show_wolf(shown, hint, target),
+                    },
                 }
             } else if let Some(notice) = notice {
                 overlay.show_wolf(
@@ -3726,15 +3780,24 @@ unsafe extern "system" fn stop_key_hook(code: i32, wparam: WPARAM, lparam: LPARA
             if key.vkCode == u32::from(VK_ESCAPE.0) {
                 let mut tap = STOP_TAP.lock().unwrap_or_else(PoisonError::into_inner);
                 match wparam.0 as u32 {
-                    WM_KEYDOWN | WM_SYSKEYDOWN if tap.key_down(key.time) => {
-                        let window = STOP_WINDOW.load(Ordering::Relaxed);
-                        if window != 0 {
-                            let _ = PostMessageW(
-                                Some(HWND(window as *mut _)),
-                                STOP_EVENT,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
+                    WM_KEYDOWN | WM_SYSKEYDOWN => {
+                        // The first Esc only says the second one stops; the second
+                        // stops, exactly as before.
+                        let shown = match tap.press(key.time) {
+                            Press::Second => Some(STOP_EVENT),
+                            Press::First => Some(ESC_WAITING),
+                            Press::Repeat => None,
+                        };
+                        if let Some(message) = shown {
+                            let window = STOP_WINDOW.load(Ordering::Relaxed);
+                            if window != 0 {
+                                let _ = PostMessageW(
+                                    Some(HWND(window as *mut _)),
+                                    message,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
                         }
                     }
                     WM_KEYUP | WM_SYSKEYUP => tap.key_up(),
@@ -4232,6 +4295,7 @@ fn with_step_limit<T>(limit: Duration, run: impl FnOnce() -> T) -> T {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use howlpc::overlay::contract::Details;
     use howlpc::planner as planner_model;
     use howlpc::voice::{
         DecodeUpdate, PcmCapture, SAMPLE_RATE, SpeechDecoder,
@@ -4894,27 +4958,29 @@ $form.Controls.Add($edit)
         assert_eq!(live_listening_mode(ListenMode::Off, true), ListenMode::Off);
     }
 
-    /// Two Esc taps, as the low-level keyboard hook sees them.
-    unsafe fn double_escape() {
-        let key = |time: u32| KBDLLHOOKSTRUCT {
+    /// One Esc event, as the low-level keyboard hook sees it.
+    unsafe fn escape_event(message: u32, time: u32) {
+        let key = KBDLLHOOKSTRUCT {
             vkCode: u32::from(VK_ESCAPE.0),
             time,
             ..Default::default()
         };
+        unsafe {
+            stop_key_hook(
+                0,
+                WPARAM(message as usize),
+                LPARAM(&key as *const _ as isize),
+            );
+        }
+    }
+
+    /// Two Esc taps, as the low-level keyboard hook sees them.
+    unsafe fn double_escape() {
         let now = unsafe { GetTickCount() };
-        for (message, time) in [
-            (WM_KEYDOWN, now),
-            (WM_KEYUP, now),
-            (WM_KEYDOWN, now + 100),
-            (WM_KEYUP, now + 100),
-        ] {
-            let key = key(time);
+        for time in [now, now + 100] {
             unsafe {
-                stop_key_hook(
-                    0,
-                    WPARAM(message as usize),
-                    LPARAM(&key as *const _ as isize),
-                );
+                escape_event(WM_KEYDOWN, time);
+                escape_event(WM_KEYUP, time);
             }
         }
     }
@@ -4974,6 +5040,144 @@ $form.Controls.Add($edit)
             let _ = DestroyWindow(window);
             let _ = UnregisterClassW(class, Some(HINSTANCE(instance.0)));
         }
+    }
+
+    /// The first Esc of a double tap posts the waiting message the pill shows, and the
+    /// second still posts the one stop message.
+    #[test]
+    #[ignore = "requires a Windows message queue: the Windows CI job runs it with --ignored"]
+    fn the_waiting_esc_message_shows_the_hint_and_the_second_esc_still_stops() {
+        let _stop = stop_test();
+        unsafe {
+            let instance = GetModuleHandleW(None).expect("the test module");
+            let class = w!("Howl esc waiting test");
+            let registered = WNDCLASSW {
+                lpfnWndProc: Some(plain_window),
+                hInstance: HINSTANCE(instance.0),
+                lpszClassName: class,
+                ..Default::default()
+            };
+            RegisterClassW(&registered);
+            let window = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                class,
+                w!("Howl esc waiting test"),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(HINSTANCE(instance.0)),
+                None,
+            )
+            .expect("a test window");
+
+            *STOP_TAP.lock().unwrap_or_else(PoisonError::into_inner) = DoubleTap::new();
+            STOP_WINDOW.store(window.0 as isize, Ordering::Relaxed);
+            let now = GetTickCount();
+            escape_event(WM_KEYDOWN, now);
+            escape_event(WM_KEYUP, now);
+            let mut msg = MSG::default();
+            assert!(
+                PeekMessageW(&mut msg, Some(window), ESC_WAITING, ESC_WAITING, PM_REMOVE).as_bool(),
+                "the first Esc waits for its second"
+            );
+            assert!(
+                !PeekMessageW(&mut msg, Some(window), STOP_EVENT, STOP_EVENT, PM_REMOVE).as_bool(),
+                "nothing stops on the first Esc"
+            );
+            escape_event(WM_KEYDOWN, now + 100);
+            escape_event(WM_KEYUP, now + 100);
+            STOP_WINDOW.store(0, Ordering::Relaxed);
+            assert!(
+                PeekMessageW(&mut msg, Some(window), STOP_EVENT, STOP_EVENT, PM_REMOVE).as_bool(),
+                "the second Esc stops, as before"
+            );
+            assert!(
+                !PeekMessageW(&mut msg, Some(window), ESC_WAITING, ESC_WAITING, PM_REMOVE)
+                    .as_bool(),
+                "and posts nothing else"
+            );
+            let _ = DestroyWindow(window);
+            let _ = UnregisterClassW(class, Some(HINSTANCE(instance.0)));
+        }
+    }
+
+    /// The first Esc's hint shows on the pill until the second Esc stops the command.
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn the_first_esc_hint_shows_until_the_second_esc_stops() {
+        let _stop = stop_test();
+        let mut app = test_app();
+        app.apply_speak_replies(false, false, false);
+        let shown = Shown::default();
+        let seen = shown.0.clone();
+        app.overlay = Some(Box::new(shown));
+        app.voice_status = Status::Working;
+        app.voice_hint_detail = Some("Step 1 of 2: Click 'Save'".into());
+        *STOP_TAP.lock().unwrap_or_else(PoisonError::into_inner) = DoubleTap::new();
+        assert_eq!(
+            STOP_TAP
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .press(unsafe { GetTickCount() }),
+            Press::First
+        );
+        app.show_esc_hint();
+        assert!(app.esc_pending);
+        assert_eq!(
+            seen.borrow().last().map(String::as_str),
+            Some("Press Esc again to stop")
+        );
+        app.stop_command();
+        assert!(!app.esc_pending, "the second Esc takes the hint with it");
+        app.voice_status = Status::Hidden;
+        app.clear_hint();
+    }
+
+    /// The ending pill keeps the model's whole reply and gets Details for its run.
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn the_ending_pill_keeps_the_full_line_and_gets_details() {
+        let _stop = stop_test();
+        let mut app = test_app();
+        app.apply_speak_replies(false, false, false);
+        let shown = Shown::default();
+        let seen = shown.0.clone();
+        app.overlay = Some(Box::new(shown));
+        app.voice_status = Status::Working;
+        app.last_request = 7;
+        let long = format!(
+            "Done: {}",
+            "Saved the note as notes-december.txt. ".repeat(8)
+        );
+        app.finish(Finished {
+            outcome: Some(StepOutcome::Completed(Verification::Verified)),
+            detail: "Done: Saved the note as notes-december.txt.…".into(),
+            pill: Some(long.clone()),
+            clarification: None,
+            confirmation: None,
+            bounds: None,
+            target: None,
+            voice_unavailable: false,
+            wolf: None,
+            question: false,
+            executed_any: true,
+            tour: None,
+            preview: false,
+            speech: None,
+        });
+        let expected = format!("{long} [details 7]");
+        assert_eq!(
+            seen.borrow().last().map(String::as_str),
+            Some(expected.as_str()),
+            "{:?}",
+            seen.borrow()
+        );
+        app.hide_hint();
+        app.clear_hint();
     }
 
     #[test]
@@ -5161,6 +5365,17 @@ $form.Controls.Add($edit)
     impl Overlay for Shown {
         fn show(&mut self, hint: Hint<'_>) {
             self.0.borrow_mut().push(hint.text.to_owned());
+        }
+        fn show_ending(
+            &mut self,
+            _wolf: WolfState,
+            hint: Hint<'_>,
+            _target: Option<TargetRect>,
+            details: Option<Details>,
+        ) {
+            let details =
+                details.map_or_else(String::new, |details| format!(" [details {}]", details.run));
+            self.0.borrow_mut().push(format!("{}{details}", hint.text));
         }
         fn hide(&mut self) {
             self.0.borrow_mut().push("hide".into());
@@ -5868,6 +6083,7 @@ $form.Height = 320
             let finished = Finished {
                 outcome,
                 detail: format!("{label} detail"),
+                pill: None,
                 clarification: None,
                 confirmation: None,
                 bounds: None,
@@ -6092,6 +6308,7 @@ $form.Height = 320
         app.finish(Finished {
             outcome: Some(StepOutcome::Stopped),
             detail: "Stopped: no answer in 30 s, so Howl did not type.".into(),
+            pill: None,
             clarification: None,
             confirmation: None,
             bounds: None,

@@ -2415,6 +2415,10 @@ impl Asked {
 #[derive(Debug)]
 pub struct Ended {
     pub result: StepResult,
+    /// The ending line for the pill in full, where the result line is cut short,
+    /// masked as the activity log masks typed text. `None` when the result line is
+    /// already short.
+    pub pill: Option<String>,
     /// The model asked the user something; the answer continues this task.
     pub asked: bool,
     /// Why a task stopped on its own, in full for the activity log, as the pill may cut
@@ -3352,8 +3356,15 @@ pub fn run(
             .map(|element| log_target(element, op, &words, typed, seen, &planned.noted))
     };
     let mut ended = ended(&planned.task, outcome, state.halt, stopped, &target_of);
+    if let Some(pill) = ended.pill.take() {
+        ended.pill = Some(activity_log::mask_noted(&typed.hide(&pill), &planned.noted));
+    }
     if !ended.result.executed_any {
-        ended.result.message = after_replay(planned.replayed.as_deref(), ended.result.message);
+        let replayed = planned.replayed.as_deref();
+        ended.result.message = after_replay(replayed, ended.result.message);
+        if let Some(pill) = ended.pill.take() {
+            ended.pill = Some(after_replay(replayed, pill));
+        }
     }
     ended
 }
@@ -3523,6 +3534,9 @@ fn ended(
     let stop = |message: String, reply: Option<&'static str>| {
         (StepOutcome::Stopped, message, false, reply)
     };
+    // The pill shows an ending in full, where the result line is cut to 120
+    // characters; masking comes later, where the typed text is known.
+    let mut pill: Option<String> = None;
     let needs_screen = !stopped && matches!(halt, Some(Halt::NeedsScreen(_)));
     let (outcome, message, asked, reply) = match (outcome, halt) {
         (_, Some(Halt::Blocked { name, .. })) => (
@@ -3583,35 +3597,48 @@ fn ended(
         (Outcome::Stopped, None) => {
             stop(format!("Stopped. {progress}"), Some(reply_speech::STOPPED))
         }
-        (Outcome::Done(summary), None) if unconfirmed.is_empty() => (
-            StepOutcome::Completed(Verification::Verified),
-            format!("Done: {}", shell::brief(summary.trim(), SUMMARY_LIMIT)),
-            false,
-            None,
-        ),
-        (Outcome::Done(summary), None) => (
-            StepOutcome::Completed(Verification::Unknown),
-            format!(
+        (Outcome::Done(summary), None) if unconfirmed.is_empty() => {
+            pill = Some(format!("Done: {}", summary.trim()));
+            (
+                StepOutcome::Completed(Verification::Verified),
+                format!("Done: {}", shell::brief(summary.trim(), SUMMARY_LIMIT)),
+                false,
+                None,
+            )
+        }
+        (Outcome::Done(summary), None) => {
+            pill = Some(format!(
                 "Not confirmed: {}. The model says: {}",
                 unconfirmed.join(" and "),
-                shell::brief(summary.trim(), SUMMARY_LIMIT)
-            ),
-            false,
-            Some(if unsent {
-                reply_speech::NOT_SENT
-            } else {
-                reply_speech::UNCONFIRMED
-            }),
-        ),
-        (Outcome::Asked(question), None) => (
-            StepOutcome::Ambiguous,
-            format!(
-                "{} {TYPE_ANSWER}",
-                shell::brief(question.trim(), SUMMARY_LIMIT)
-            ),
-            true,
-            Some(reply_speech::ASKED),
-        ),
+                summary.trim()
+            ));
+            (
+                StepOutcome::Completed(Verification::Unknown),
+                format!(
+                    "Not confirmed: {}. The model says: {}",
+                    unconfirmed.join(" and "),
+                    shell::brief(summary.trim(), SUMMARY_LIMIT)
+                ),
+                false,
+                Some(if unsent {
+                    reply_speech::NOT_SENT
+                } else {
+                    reply_speech::UNCONFIRMED
+                }),
+            )
+        }
+        (Outcome::Asked(question), None) => {
+            pill = Some(format!("{} {TYPE_ANSWER}", question.trim()));
+            (
+                StepOutcome::Ambiguous,
+                format!(
+                    "{} {TYPE_ANSWER}",
+                    shell::brief(question.trim(), SUMMARY_LIMIT)
+                ),
+                true,
+                Some(reply_speech::ASKED),
+            )
+        }
         (Outcome::Stuck(Stuck::Model(error)), None) if !executed_any => (
             StepOutcome::Unmatched,
             format!("{} {NOTHING_RUN}", sentence(&error.text)),
@@ -3639,6 +3666,7 @@ fn ended(
             dialog: None,
             tour: None,
         },
+        pill,
         asked,
         note,
         reply,
@@ -5354,6 +5382,164 @@ mod tests {
                 .any(|line| line.contains("SECRET-7731")),
             "the log holds no typed text: {:?}",
             rig.log_lines()
+        );
+    }
+
+    /// The pill's ending line goes through the log's masker: a typed value never shows,
+    /// even when the model's summary repeats it.
+    #[test]
+    fn the_ending_line_uses_todays_masking() {
+        let mut rig = Rig::new();
+        let mut planned = task("type the secret");
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"The name is set"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":1,"text":"SECRET-7731"}"#,
+            ],
+            &[r#"{"done":"Typed SECRET-7731 into the box."}"#],
+        ]);
+        let ended = rig.run(&mut planned, &mut model, true, usize::MAX);
+        let pill = ended.pill.expect("a done task has a pill line");
+        assert!(!pill.contains("SECRET-7731"), "{pill}");
+        assert!(pill.contains(activity_log::HIDDEN_TEXT), "{pill}");
+        assert_eq!(
+            pill,
+            format!("Done: Typed {} into the box.", activity_log::HIDDEN_TEXT)
+        );
+    }
+
+    /// The pill keeps the model's whole summary, while the result line stays at its
+    /// 120-character cut.
+    #[test]
+    fn the_pill_keeps_the_full_reply_the_result_line_cuts() {
+        let summary: String =
+            "Saved the note as notes-december.txt in Documents and closed the editor. "
+                .repeat(4)
+                .chars()
+                .take(250)
+                .collect();
+        let summary = summary.trim_end().to_owned();
+        let reply = format!(r#"{{"done":"{summary}"}}"#);
+        let lines = [reply.as_str()];
+        let mut rig = Rig::new();
+        let mut planned = task("save the note");
+        let mut model = model(&[&lines]);
+        let ended = rig.run(&mut planned, &mut model, true, usize::MAX);
+        assert_eq!(
+            ended.pill,
+            Some(format!("Done: {summary}")),
+            "the whole reply"
+        );
+        let cut = ended.result.message.strip_prefix("Done: ").unwrap();
+        assert!(cut.ends_with('…'), "{cut}");
+        assert_eq!(cut.chars().count(), 120, "{cut}");
+        assert!(summary.starts_with(cut.trim_end_matches('…')), "{cut}");
+    }
+
+    /// The pill's ending line hides the note's own words, and never blankets the
+    /// line: Howl's framing stays readable.
+    #[test]
+    fn the_ending_line_hides_note_text_like_the_log() {
+        let mut rig = Rig::new();
+        let mut notes = Notes::default();
+        notes.set_about("I live at Wisteria Crescent");
+        let mut planned = task("where do I live");
+        planned.set_context(Context {
+            notes,
+            recent: Vec::new(),
+        });
+        let ended = rig.run(
+            &mut planned,
+            &mut model(&[&[r#"{"done":"Your address is Wisteria Crescent."}"#]]),
+            true,
+            usize::MAX,
+        );
+        let pill = ended.pill.expect("a done task has a pill line");
+        assert!(!pill.contains("Wisteria"), "{pill}");
+        assert!(!pill.contains("Crescent"), "{pill}");
+        assert!(pill.contains("Your address is"), "{pill}");
+        assert!(pill.contains(activity_log::NOTE_TEXT), "{pill}");
+        assert_ne!(pill, activity_log::NOTE_TEXT, "the line keeps its framing");
+    }
+
+    /// A question survives an About me whose "My" and "I" are not distinctive note
+    /// words: after a spoken command the pill is the only place it shows.
+    #[test]
+    fn a_question_survives_an_about_me_that_says_i() {
+        let mut rig = Rig::new();
+        let mut notes = Notes::default();
+        notes.set_about("My name is Sam Patel. I work at Contoso.");
+        let mut planned = task("save the file");
+        planned.set_context(Context {
+            notes,
+            recent: Vec::new(),
+        });
+        let ended = rig.run(
+            &mut planned,
+            &mut model(&[&[r#"{"ask":"Which file should I save?"}"#]]),
+            true,
+            usize::MAX,
+        );
+        assert!(ended.asked, "{}", ended.result.message);
+        let pill = ended.pill.expect("an ask has a pill line");
+        assert!(pill.contains("Which file should I save?"), "{pill}");
+        assert!(pill.contains("Type your answer to continue."), "{pill}");
+    }
+
+    /// A note's name in the reply is hidden on the pill, word by word.
+    #[test]
+    fn a_note_name_in_the_reply_is_hidden_on_the_pill() {
+        let mut rig = Rig::new();
+        let mut notes = Notes::default();
+        notes.set_about("My name is Sam Patel");
+        let mut planned = task("send it");
+        planned.set_context(Context {
+            notes,
+            recent: Vec::new(),
+        });
+        let ended = rig.run(
+            &mut planned,
+            &mut model(&[&[r#"{"done":"Sent to Sam Patel."}"#]]),
+            true,
+            usize::MAX,
+        );
+        let pill = ended.pill.expect("a done task has a pill line");
+        assert!(!pill.contains("Sam"), "{pill}");
+        assert!(!pill.contains("Patel"), "{pill}");
+        assert!(pill.contains(activity_log::NOTE_TEXT), "{pill}");
+        assert!(
+            pill.contains("Sent to"),
+            "the rest of the line stays: {pill}"
+        );
+    }
+
+    /// A finished replay that asks, is answered, and runs nothing more still says on
+    /// the pill where the replay stopped.
+    #[test]
+    fn the_pill_keeps_where_the_replay_stopped() {
+        let mut rig = Rig::new();
+        let mut planned = handed(HANDED, ProductImpact::Routine);
+        let asked = rig.run(
+            &mut planned,
+            &mut model(&[&[r#"{"ask":"Which contact should I use?"}"#]]),
+            true,
+            usize::MAX,
+        );
+        assert!(asked.asked, "{}", asked.result.message);
+        planned.instruct("the first one");
+        let ended = rig.run(
+            &mut planned,
+            &mut model(&[&[r#"{"done":"There is nothing else to do."}"#]]),
+            true,
+            usize::MAX,
+        );
+        assert!(!ended.result.executed_any);
+        let pill = ended.pill.expect("a done task has a pill line");
+        assert!(pill.starts_with(REPLAYED), "{pill}");
+        assert_eq!(
+            pill,
+            format!("{REPLAYED} Done: There is nothing else to do."),
+            "{pill}"
         );
     }
 
@@ -18256,6 +18442,8 @@ mod tray {
         note: Option<String>,
         /// See [`Ended::reply`].
         reply: Option<&'static str>,
+        /// See [`Ended::pill`].
+        pill: Option<String>,
         /// The "Which one?" question a no-model open asked, until it is answered.
         choosing: Option<Choosing>,
         /// The tasks that ended lately, for the next tasks' planner. Kept in memory only.
@@ -18298,6 +18486,7 @@ mod tray {
         ) -> (Option<TargetWindow>, StepResult, bool) {
             self.note = None;
             self.reply = None;
+            self.pill = None;
             let waiting = self.asked.take(
                 target.map_or(0, |target| target.hwnd),
                 answer,
@@ -18577,6 +18766,11 @@ mod tray {
             self.reply.take()
         }
 
+        /// The pill's full ending line for the last task (see [`Ended::pill`]).
+        pub fn take_pill(&mut self) -> Option<String> {
+            self.pill.take()
+        }
+
         #[allow(clippy::too_many_arguments)]
         fn plan(
             &mut self,
@@ -18713,6 +18907,7 @@ mod tray {
             let window = desk.window();
             self.note = ended.note;
             self.reply = ended.reply;
+            self.pill = ended.pill;
             if !ended.asked
                 && let Some(task) = remembered(&task, &ended.result)
             {

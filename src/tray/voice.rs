@@ -140,6 +140,9 @@ pub(super) enum UpdateKind {
 pub(super) struct Finished {
     pub outcome: Option<StepOutcome>,
     pub detail: String,
+    /// The ending line for the pill in full, where `detail` is cut short, already
+    /// masked as the activity log masks typed text.
+    pub pill: Option<String>,
     pub clarification: Option<PendingClarification>,
     pub confirmation: Option<ConfirmationDetail>,
     pub bounds: Option<Bounds>,
@@ -166,6 +169,7 @@ impl Finished {
         Self {
             outcome: None,
             detail: detail.into(),
+            pill: None,
             clarification: None,
             confirmation: None,
             bounds: None,
@@ -185,6 +189,7 @@ impl Finished {
             executed_any: result.executed_any,
             outcome: Some(result.outcome),
             detail: result.message,
+            pill: None,
             clarification: result.clarification,
             confirmation: result.confirmation,
             bounds: result.bounds,
@@ -203,6 +208,12 @@ impl Finished {
             question,
             ..Self::from_step(target, result)
         }
+    }
+
+    /// Show `pill` in full on the pill instead of the cut-short detail.
+    fn with_pill(mut self, pill: Option<String>) -> Self {
+        self.pill = pill.or(self.pill);
+        self
     }
 
     /// Say `speech` aloud instead of the outcome's own sentence. A reply that says
@@ -705,7 +716,9 @@ fn work(
             if let Some(note) = tasks.take_note() {
                 controls.log.record(Entry::note(&note));
             }
-            Finished::from_task(target, result, question).with_speech(tasks.take_reply())
+            Finished::from_task(target, result, question)
+                .with_speech(tasks.take_reply())
+                .with_pill(tasks.take_pill())
         };
         let finished = match request.job {
             Job::Background(typed) => {

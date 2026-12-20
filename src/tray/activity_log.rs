@@ -951,6 +951,60 @@ pub fn hide_noted(text: &str, noted: &[String]) -> String {
     hide_as(text, &parts, &note_words, NOTE_TEXT).0
 }
 
+/// Words too common to hide on the pill on their own: a note's "I" or "the" is
+/// not what makes it distinctive, and hiding it would blank ordinary text.
+const MASKED_COMMON: &[&str] = &[
+    "i", "me", "my", "mine", "you", "your", "we", "our", "the", "a", "an", "and", "or", "is", "am",
+    "are", "was", "be", "to", "in", "on", "at", "of", "for", "it", "this", "that", "with",
+];
+
+/// Whether `word` is too common to hide on the pill on its own: shorter than three
+/// characters, or one of [`MASKED_COMMON`], whatever its case. A character of a
+/// script that writes no spaces between words always counts: it carries meaning
+/// alone.
+fn too_common(word: &str) -> bool {
+    if word.chars().any(is_cjk) {
+        return false;
+    }
+    word.chars().count() < 3
+        || MASKED_COMMON
+            .iter()
+            .any(|common| word.to_lowercase() == *common)
+}
+
+/// `text` with each word of `noted` (the user's About me and app notes) hidden as
+/// [`hide_noted`] hides it, but word by word: the whole line is never replaced,
+/// so a line Howl frames keeps that framing. Common words are left alone (see
+/// [`too_common`]).
+pub fn mask_noted(text: &str, noted: &[String]) -> String {
+    if noted.is_empty() {
+        return text.to_owned();
+    }
+    let limit = text.chars().count();
+    let mut parts: Vec<Vec<Glyph>> = Vec::new();
+    let mut words: Vec<Vec<Glyph>> = Vec::new();
+    for note in noted {
+        let kept: Vec<String> = note_words(note, true)
+            .into_iter()
+            .filter(|word| !too_common(word))
+            .collect();
+        for pair in kept.windows(2) {
+            let glued = format!("{}{}", pair[0], pair[1]);
+            if glued.chars().count() <= limit {
+                parts.push(known(&glued));
+            }
+        }
+        words.extend(kept.iter().map(|word| known(word)));
+    }
+    parts.extend(
+        noted
+            .iter()
+            .flat_map(|note| note.chars().filter(|c| is_cjk(*c)))
+            .map(|c| vec![Glyph::Known(c)]),
+    );
+    hide_as(text, &parts, &words, NOTE_TEXT).0
+}
+
 /// The paths and names `note` writes, as [`operands`] finds them. A [`COMMON_WORDS`]
 /// word counts too wherever the note capitalises it, as in "An Nguyen" or "Do".
 fn note_names(note: &str) -> Vec<String> {
@@ -3620,5 +3674,68 @@ mod tests {
             line.contains("result: not run, it needs your screen"),
             "{line}"
         );
+    }
+
+    /// The pill's masking never blanks a whole line: with notes that share common
+    /// words with the endings, the framing and every word that is not a note word
+    /// stay.
+    #[test]
+    fn an_ending_survives_notes_that_share_common_words() {
+        let notes = [
+            "My name is Sam Patel. I work at Contoso. My manager is Priya.".to_owned(),
+            "In Excel, my budget file is C:\\Users\\sam\\Documents\\budget.xlsx. Always save as xlsx."
+                .to_owned(),
+        ];
+        for (line, keeps, hides) in [
+            (
+                "Done: Saved the report in Documents.",
+                &["Done:", "Saved", "report", "in"][..],
+                &["Documents"][..],
+            ),
+            (
+                "Done: Opened Excel and saved the sheet.",
+                &["Done:", "Opened", "and", "saved", "sheet."],
+                &["Excel"],
+            ),
+            (
+                "Not confirmed: Howl saw no change after the click in step 2. The model says: Sent the email to Priya.",
+                &[
+                    "Not confirmed:",
+                    "Howl saw no change",
+                    "The model says:",
+                    "Sent",
+                    "email",
+                ],
+                &["Priya"],
+            ),
+            (
+                "Not confirmed: Howl saw no change after the click in step 2. The model says: Saved the file.",
+                &[
+                    "Not confirmed:",
+                    "Howl saw no change",
+                    "The model says:",
+                    "Saved",
+                ],
+                &["file"],
+            ),
+            ("Done: The window is open.", &[], &[]),
+        ] {
+            let masked = mask_noted(line, &notes);
+            assert_ne!(masked, NOTE_TEXT, "{line:?} was blanked");
+            let words: Vec<&str> = masked.split_whitespace().collect();
+            for keeps in keeps {
+                if keeps.contains(' ') {
+                    assert!(masked.contains(keeps), "{keeps:?} lost from {masked:?}");
+                } else {
+                    assert!(words.contains(keeps), "{keeps:?} lost from {masked:?}");
+                }
+            }
+            for hides in hides {
+                assert!(!masked.contains(hides), "{hides:?} left in {masked:?}");
+            }
+            if hides.is_empty() && keeps.is_empty() {
+                assert_eq!(masked, line, "nothing to hide, nothing changed");
+            }
+        }
     }
 }

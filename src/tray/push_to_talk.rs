@@ -77,6 +77,19 @@ impl Status {
         self.is_active() || asking
     }
 
+    /// [`Status::hint`], saying "Press Esc again to stop" while `esc` waits for its
+    /// second press during a running command.
+    pub fn hint_waiting<'a>(&self, detail: Option<&'a str>, esc: bool) -> Option<Hint<'a>> {
+        let hint = self.hint(detail)?;
+        Some(match esc && self.is_active() {
+            true => Hint {
+                kind: hint.kind,
+                text: ESC_AGAIN,
+            },
+            false => hint,
+        })
+    }
+
     pub fn hint<'a>(self, detail: Option<&'a str>) -> Option<Hint<'a>> {
         let detail = detail.filter(|text| !text.is_empty());
         match self {
@@ -160,6 +173,20 @@ impl<T> IdleVoice<T> {
     }
 }
 
+/// What the pill says while the first Esc waits for its second.
+pub const ESC_AGAIN: &str = "Press Esc again to stop";
+
+/// What a key-down did to the stop key's double tap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Press {
+    /// The key is held: an auto-repeat, not a new press.
+    Repeat,
+    /// The first press of a pair: it waits for its second.
+    First,
+    /// The second press within the window: this is the stop.
+    Second,
+}
+
 /// The stop key is Esc pressed twice within a second. Each press still reaches the app
 /// in front, and the repeats of a held key are not a second press.
 #[derive(Debug, Default)]
@@ -178,28 +205,41 @@ impl DoubleTap {
         }
     }
 
-    /// A key-down at `at` milliseconds; true when it completes a double tap.
-    pub fn key_down(&mut self, at: u32) -> bool {
+    /// A key-down at `at` milliseconds, saying whether it is the pair's first or
+    /// second press, or a repeat of a held key.
+    pub fn press(&mut self, at: u32) -> Press {
         if std::mem::replace(&mut self.held, true) {
-            return false;
+            return Press::Repeat;
         }
         match self.last.take() {
-            Some(last) if at.wrapping_sub(last) <= Self::WINDOW_MS => true,
+            Some(last) if at.wrapping_sub(last) <= Self::WINDOW_MS => Press::Second,
             _ => {
                 self.last = Some(at);
-                false
+                Press::First
             }
         }
+    }
+
+    /// A key-down at `at` milliseconds; true when it completes a double tap.
+    #[cfg(test)]
+    pub fn key_down(&mut self, at: u32) -> bool {
+        self.press(at) == Press::Second
     }
 
     pub fn key_up(&mut self) {
         self.held = false;
     }
 
+    /// How much of the window is left for a first tap at `now`, or none when no
+    /// first tap waits or its window has passed.
+    pub fn window_left(&self, now: u32) -> Option<u32> {
+        let elapsed = now.wrapping_sub(self.last?);
+        (elapsed <= Self::WINDOW_MS).then(|| Self::WINDOW_MS - elapsed)
+    }
+
     /// Whether a first tap at or before `now` could still become a double tap.
     pub fn waiting(&self, now: u32) -> bool {
-        self.last
-            .is_some_and(|last| now.wrapping_sub(last) <= Self::WINDOW_MS)
+        self.window_left(now).is_some()
     }
 }
 
@@ -480,5 +520,70 @@ mod tests {
         assert!(tap.key_down(10_600));
         tap.key_up();
         assert!(!tap.waiting(10_600), "the pair is complete");
+    }
+
+    #[test]
+    fn the_first_esc_shows_press_esc_again_to_stop() {
+        for status in [Status::Starting, Status::Listening, Status::Working] {
+            let detail = Some("Step 2 of 4: Click 'Save'");
+            let waiting = status.hint_waiting(detail, true).unwrap();
+            assert_eq!(waiting.text, "Press Esc again to stop", "{status:?}");
+            assert_eq!(waiting.kind, HintKind::Progress, "{status:?}");
+            assert_eq!(
+                status.hint_waiting(detail, false).unwrap().text,
+                status.hint(detail).unwrap().text,
+                "{status:?}: no waiting press, no change"
+            );
+        }
+        for status in [
+            Status::Done,
+            Status::NeedsInput,
+            Status::Typing,
+            Status::Hidden,
+        ] {
+            let detail = Some("Done: clicked \"Save\".");
+            assert_eq!(
+                status.hint_waiting(detail, true).map(|hint| hint.text),
+                status.hint(detail).map(|hint| hint.text),
+                "{status:?}: only a running command shows the hint"
+            );
+        }
+        let mut tap = DoubleTap::new();
+        assert_eq!(tap.press(1_000), Press::First);
+        assert_eq!(tap.window_left(1_000), Some(DoubleTap::WINDOW_MS));
+        assert_eq!(tap.window_left(1_250), Some(750));
+        assert_eq!(tap.window_left(2_001), None, "the window has passed");
+        tap.key_up();
+        assert_eq!(tap.press(2_500), Press::First, "a late press starts over");
+    }
+
+    #[test]
+    fn the_second_esc_stops_as_before() {
+        fn press(tap: &mut DoubleTap, old: &mut DoubleTap, at: u32, up: bool, expected: Press) {
+            let got = tap.press(at);
+            assert_eq!(got, expected, "{at}");
+            assert_eq!(
+                old.key_down(at),
+                got == Press::Second,
+                "{at}: key_down is unchanged"
+            );
+            if up {
+                tap.key_up();
+                old.key_up();
+            }
+        }
+        let (mut tap, mut old) = (DoubleTap::new(), DoubleTap::new());
+        press(&mut tap, &mut old, 10_000, true, Press::First);
+        press(&mut tap, &mut old, 10_400, true, Press::Second);
+        press(&mut tap, &mut old, 20_000, false, Press::First);
+        press(&mut tap, &mut old, 20_030, false, Press::Repeat);
+        press(&mut tap, &mut old, 20_060, false, Press::Repeat);
+        tap.key_up();
+        old.key_up();
+        press(&mut tap, &mut old, 20_900, true, Press::Second);
+        press(&mut tap, &mut old, 30_000, true, Press::First);
+        press(&mut tap, &mut old, 31_001, true, Press::First);
+        press(&mut tap, &mut old, 31_500, true, Press::Second);
+        press(&mut tap, &mut old, 31_700, false, Press::First);
     }
 }
