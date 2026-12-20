@@ -21,6 +21,12 @@ use std::{
 #[allow(unsafe_code)]
 pub mod native;
 
+pub mod question;
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod question_window;
+
 #[cfg(windows)]
 use native::pointer_moved_off as moved_off;
 
@@ -211,6 +217,11 @@ impl StopCheck {
             id: 0,
             asking: Some(stop),
         }
+    }
+
+    /// A check that is never stopped, for a question no request or job owns.
+    pub fn never() -> Self {
+        Self::job(Arc::new(AtomicBool::new(false)))
     }
 
     pub fn stopped(&self) -> bool {
@@ -770,15 +781,33 @@ pub fn seconds_left(waited: Duration, limit: Duration) -> u64 {
     left.as_secs() + u64::from(left.subsec_nanos() > 0)
 }
 
-pub fn confirm_caption(left: u64) -> String {
-    format!("Howl · Confirm action · {left} s left, then Cancel")
+/// The caption's fixed start, before the countdown.
+pub const CONFIRM_CAPTION: &str = "Howl · Confirm action";
+
+/// The caption's countdown, which names the default answer.
+pub fn caption_right(left: u64) -> String {
+    format!("{left} s left, then Cancel")
 }
 
+pub fn confirm_caption(left: u64) -> String {
+    format!("{CONFIRM_CAPTION} · {}", caption_right(left))
+}
+
+/// What the countdown does, for the dialog's own line: nothing runs if nobody answers.
 pub fn confirm_note(limit: Duration) -> String {
     format!(
-        "If you do not answer within {} seconds, Howl cancels this. It never runs it on its own.",
+        "No answer in {} seconds cancels it. Howl never runs it on its own.",
         limit.as_secs()
     )
+}
+
+/// The line that tells how to answer the dialog: Enter and Esc mean No, and the
+/// countdown, when there is one.
+pub fn question_help(no: &str, limit: Option<Duration>) -> String {
+    match limit {
+        Some(limit) => format!("Enter or Esc answers \"{no}\". {}", confirm_note(limit)),
+        None => format!("Enter or Esc answers \"{no}\"."),
+    }
 }
 
 /// Where the Stop bar goes: the bottom-right corner of the work area, above the tray,

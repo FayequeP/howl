@@ -371,6 +371,79 @@ mod tests {
     }
 
     #[test]
+    fn no_speech_or_barge_in_answers_the_dialog() {
+        use crate::reply_speech::{ReplyVoice, Speaker, SpeakingWindow, barge_in};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct Playing(Arc<Mutex<bool>>);
+
+        impl Speaker for Playing {
+            fn say(&mut self, _: &str) {}
+            fn stop(&mut self) {
+                *self.0.lock().unwrap() = true;
+            }
+            fn speaking(&self) -> bool {
+                true
+            }
+        }
+
+        let asked = Instant::now();
+        let mut questions = Questions::default();
+        questions.opened(asked);
+
+        // Words heard while the approval waits are dropped, never taken as its answer.
+        let heard = asked + Duration::from_secs(1);
+        let waiting = Waiting {
+            prompt: true,
+            during: questions.blocks(heard),
+            ..Waiting::default()
+        };
+        assert!(waiting.open());
+        assert_eq!(
+            State {
+                question: waiting.open(),
+                ..State::default()
+            }
+            .instruction(),
+            Route::AnswerOnScreen
+        );
+        assert_eq!(
+            State {
+                task: true,
+                takes: true,
+                question: waiting.open(),
+                muted: false,
+            }
+            .while_running(),
+            Route::AnswerOnScreen,
+            "even a task that takes corrections cannot answer it"
+        );
+
+        // Push-to-talk during Howl's reply cuts the reply, and only the reply: the
+        // question is still on screen, so the words that follow are still dropped.
+        let stopped = Playing(Arc::new(Mutex::new(false)));
+        let voice = ReplyVoice::new(true, stopped.clone());
+        let mut window = SpeakingWindow::default();
+        voice.reply("Send it?");
+        window.started(asked, true);
+        let pressed = asked + Duration::from_millis(200);
+        assert!(barge_in(&voice, &mut window, pressed), "the press cuts it");
+        assert!(*stopped.0.lock().unwrap(), "the voice was told to stop");
+        assert!(!window.speaking(pressed), "the reply's watch is released");
+        assert!(
+            questions.blocks(pressed + Duration::from_millis(100)),
+            "the bar on the dialog's words is untouched"
+        );
+
+        // Words heard during it but delivered after it closed are dropped too.
+        let answered = asked + Duration::from_secs(3);
+        questions.closed(answered);
+        assert!(questions.blocks(asked + Duration::from_secs(2)));
+        assert!(!questions.blocks(answered + Duration::from_secs(1)));
+    }
+
+    #[test]
     fn the_hint_shows_while_a_prompt_is_open() {
         assert_eq!(
             prompt("Delete the saved task?", Some(ANSWER_ON_SCREEN)),

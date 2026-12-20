@@ -14,6 +14,7 @@ use crate::{
     activity_log::{Answer, Entry, Typed},
     correction::CorrectionLine,
     planner::{self, Desk, People, PointEffect, PressRefused, Question, Spot, Unopened},
+    safety_controls::question::Question as Shown,
     shell::{self, Presenter, Preview},
 };
 use howlpc::{
@@ -293,12 +294,18 @@ impl Desk for Background<'_> {
 }
 
 /// A job's question, naming its goal so the user knows which job asks.
-pub fn job_question(goal: &str, question: &Question) -> String {
-    format!(
-        "Howl Jr job \"{}\" asks:\r\n\r\n{}",
-        shell::brief(goal, GOAL_LIMIT),
-        question.text()
-    )
+pub fn job_question(goal: &str, question: &Question) -> Shown {
+    let mut shown = Shown::titled(
+        question.kind,
+        format!("Howl Jr job \"{}\" asks:", shell::brief(goal, GOAL_LIMIT)),
+    );
+    shown.action = Some(question.description.clone());
+    shown.reason = Some(question.reason.to_owned());
+    shown.note = question
+        .model_note
+        .as_ref()
+        .map(|note| planner::model_note(note));
+    shown
 }
 
 /// Runs a job's actions without an outline: the user is working in another window,
@@ -417,7 +424,7 @@ impl JobEnd {
 pub struct JobPeople<'a> {
     /// Ask a yes/no question, already worded with the job's goal, with its fixed
     /// reason.
-    pub ask: &'a mut dyn FnMut(&str, &'static str) -> Option<Answer>,
+    pub ask: &'a mut dyn FnMut(&Shown) -> Option<Answer>,
     /// Writes an activity-log entry; the job labels each one first.
     pub log: &'a dyn Fn(Entry),
     /// Whether the user stopped the job.
@@ -571,7 +578,7 @@ pub fn run_job(
         }
         progress.set_asking(true);
         changed();
-        let answer = ask(&job_question(goal, question), question.reason);
+        let answer = ask(&job_question(goal, question));
         progress.set_asking(false);
         changed();
         if no_more_steps() {

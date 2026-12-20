@@ -241,8 +241,12 @@ fn run_replies(goal: &str, replies: &[&[&str]], answer: Answer) -> Run {
         model,
         &mut form,
         JobPeople {
-            ask: &mut |question, _reason| {
-                questions.push(question.to_owned());
+            ask: &mut |question| {
+                questions.push(format!(
+                    "{}\r\n\r\n{}",
+                    question.title,
+                    question.action.clone().unwrap_or_default()
+                ));
                 Some(answer)
             },
             log: &|entry| logged.borrow_mut().push(entry.line()),
@@ -788,7 +792,7 @@ fn a_job_stopped_during_its_run_ends_as_stopped_by_you() {
         ]),
         &mut form,
         JobPeople {
-            ask: &mut |_, _| Some(Answer::Approved),
+            ask: &mut |_| Some(Answer::Approved),
             log: &|entry| logged.borrow_mut().push(entry.line()),
             stopped: &|| true,
             model_on: &|| true,
@@ -886,7 +890,7 @@ fn run_limited(goal: &str, replies: &[&[&str]], limits: JobLimits, step_time: Du
         &mut turns(replies),
         &mut form,
         JobPeople {
-            ask: &mut |_, _| {
+            ask: &mut |_| {
                 questions += 1;
                 Some(Answer::Approved)
             },
@@ -1186,7 +1190,7 @@ fn nothing_that_arrives_after_stop_runs_an_action_or_opens_a_question() {
             model,
             &mut form,
             JobPeople {
-                ask: &mut |_, _| {
+                ask: &mut |_| {
                     questions += 1;
                     if *while_asking {
                         stop.set(true);
