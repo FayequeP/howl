@@ -42,9 +42,9 @@ use super::{
     label::{INK, Metrics, SIGNAL_ORANGE, SURFACE, dot_color, ended, fit_lines},
     layout::{Companion, companion, companion_at, marker},
     paint::{
-        Canvas, DETAILS_TEXT, GLASS_SURFACE, PLAIN_SURFACE, badge_text_box, details_box, hit_area,
-        note_text_boxes, outline_opacity, paint_annotations, paint_details, paint_marker,
-        paint_pill, text_boxes_ending,
+        Canvas, DETAILS_TEXT, DetailsBox, GLASS_SURFACE, PLAIN_SURFACE, badge_text_box,
+        details_box, hit_area, note_text_boxes, outline_opacity, paint_annotations, paint_details,
+        paint_marker, paint_pill, paint_underline, text_boxes_ending,
     },
 };
 
@@ -58,8 +58,6 @@ const FADE_TICK_MS: u32 = 30;
 const FADE_TIMER: usize = usize::MAX;
 /// The `WM_MOUSEMOVE` key-state flag for a held left button.
 const MK_LBUTTON: usize = 0x0001;
-/// `DT_UNDERLINE`, which the `windows` crate does not declare (winuser.h 0x400).
-const DT_UNDERLINE: DRAW_TEXT_FORMAT = DRAW_TEXT_FORMAT(0x400);
 const CLASS: PCWSTR = w!("HowlPCActionHint");
 const PASSIVE_CLASS: PCWSTR = w!("HowlPCHintPart");
 const HEAD_CLASS: PCWSTR = w!("HowlPCCompanionHead");
@@ -854,10 +852,7 @@ unsafe fn present_companion(windows: &Windows, scene: &Scene) -> Option<()> {
             .map(|_| details_box(companion, metrics, details_width));
         if let Some(at) = &details {
             paint_details(&mut canvas, at);
-            let word = [DETAILS_TEXT.to_owned()];
-            let coverage =
-                label.coverage_underlined(canvas.width, canvas.height, &word, &[at.text])?;
-            canvas.tint(&coverage, SIGNAL_ORANGE);
+            paint_details_text(&mut canvas, &label, at)?;
         }
         if let Some(backdrop) = windows.backdrop {
             let inset = companion.pill.grown(-1);
@@ -1080,44 +1075,6 @@ impl LabelDc {
         boxes: &[TargetRect],
     ) -> Option<Vec<u8>> {
         unsafe {
-            self.coverage_with(
-                width,
-                height,
-                lines,
-                boxes,
-                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
-            )
-        }
-    }
-
-    /// [`LabelDc::coverage`] with the text underlined, for a link.
-    unsafe fn coverage_underlined(
-        &self,
-        width: i32,
-        height: i32,
-        lines: &[String],
-        boxes: &[TargetRect],
-    ) -> Option<Vec<u8>> {
-        unsafe {
-            self.coverage_with(
-                width,
-                height,
-                lines,
-                boxes,
-                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_UNDERLINE,
-            )
-        }
-    }
-
-    unsafe fn coverage_with(
-        &self,
-        width: i32,
-        height: i32,
-        lines: &[String],
-        boxes: &[TargetRect],
-        flags: DRAW_TEXT_FORMAT,
-    ) -> Option<Vec<u8>> {
-        unsafe {
             let mut dib = self.bitmap(width, height)?;
             dib.pixels().fill(0x00ff_ffff);
             let previous = SelectObject(self.dc, HGDIOBJ(dib.bitmap.0));
@@ -1131,7 +1088,12 @@ impl LabelDc {
                     right: at.right,
                     bottom: at.bottom,
                 };
-                DrawTextW(self.dc, &mut text, &mut rect, flags);
+                DrawTextW(
+                    self.dc,
+                    &mut text,
+                    &mut rect,
+                    DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+                );
             }
             let _ = GdiFlush();
             let coverage = dib
@@ -1306,6 +1268,19 @@ unsafe extern "system" fn head_proc(
             _ => DefWindowProcW(hwnd, message, wparam, lparam),
         }
     }
+}
+
+/// Draws the Details link's word in the link colour, underlined under its ink.
+unsafe fn paint_details_text(canvas: &mut Canvas, label: &LabelDc, at: &DetailsBox) -> Option<()> {
+    let word = [DETAILS_TEXT.to_owned()];
+    let coverage = unsafe { label.coverage(canvas.width, canvas.height, &word, &[at.text]) }?;
+    canvas.tint(&coverage, SIGNAL_ORANGE);
+    let width = canvas.width as usize;
+    let ink = (at.text.top..at.text.bottom).rev().find(|&y| {
+        (at.text.left..at.text.right).any(|x| coverage[y as usize * width + x as usize] > 0)
+    })?;
+    paint_underline(canvas, at.text, (ink + 2).min(at.text.bottom - 1));
+    Some(())
 }
 
 /// The Details link: takes the mouse only over its own small area, and never
@@ -1760,7 +1735,7 @@ mod tests {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/overlay-renders");
         for dpi in [96, 120, 144] {
             for (name, kind, wolf, text, details) in &states {
-                let (canvas, lines) = render_pill(dpi, *kind, *wolf, text, *details);
+                let (canvas, lines, at) = render_pill(dpi, *kind, *wolf, text, *details);
                 assert!(lines <= 2, "{name} at {dpi}: {lines} lines");
                 if *name == "done" {
                     assert_eq!(lines, 2, "the long reply wraps");
@@ -1772,19 +1747,39 @@ mod tests {
                     "{name} at {dpi} drew {} colours",
                     colors.len()
                 );
+                if let Some(at) = at {
+                    let orange = |x: i32, y: i32| {
+                        let pixel = canvas.pixel(x, y);
+                        ((pixel >> 16) & 0xff) > ((pixel >> 8) & 0xff) + 30
+                    };
+                    let word = (at.text.top..at.text.bottom)
+                        .flat_map(|y| (at.text.left..at.text.right).map(move |x| (x, y)))
+                        .filter(|&(x, y)| orange(x, y))
+                        .count();
+                    assert!(
+                        word > 10,
+                        "{name} at {dpi}: the Details word is drawn ({word} pixels)"
+                    );
+                    assert!(
+                        (at.text.top..at.text.bottom)
+                            .any(|y| (at.text.left..at.text.right).all(|x| orange(x, y))),
+                        "{name} at {dpi}: the word is underlined"
+                    );
+                }
                 save_png(&dir, &format!("{name}-{dpi}"), &canvas);
             }
         }
     }
 
-    /// The pill as the overlay draws it at `dpi`, and how many lines its text took.
+    /// The pill as the overlay draws it at `dpi`, how many lines its text took, and
+    /// where its Details link went.
     fn render_pill(
         dpi: u32,
         kind: HintKind,
         wolf: WolfState,
         text: &str,
         details: Option<u64>,
-    ) -> (Canvas, usize) {
+    ) -> (Canvas, usize, Option<DetailsBox>) {
         let metrics = Metrics::at_dpi(dpi);
         let label = unsafe { LabelDc::new(&metrics) }.unwrap();
         let details_width = details.map(|_| label.width(DETAILS_TEXT)).unwrap_or(0);
@@ -1817,17 +1812,12 @@ mod tests {
         let coverage =
             unsafe { label.coverage(canvas.width, canvas.height, &lines, &boxes) }.unwrap();
         canvas.tint(&coverage, INK);
-        if details.is_some() {
-            let at = details_box(&companion, &metrics, details_width);
-            paint_details(&mut canvas, &at);
-            let word = [DETAILS_TEXT.to_owned()];
-            let coverage = unsafe {
-                label.coverage_underlined(canvas.width, canvas.height, &word, &[at.text])
-            }
-            .unwrap();
-            canvas.tint(&coverage, SIGNAL_ORANGE);
+        let at = details.map(|_| details_box(&companion, &metrics, details_width));
+        if let Some(at) = &at {
+            paint_details(&mut canvas, at);
+            unsafe { paint_details_text(&mut canvas, &label, at) }.unwrap();
         }
-        (canvas, lines.len())
+        (canvas, lines.len(), at)
     }
 
     /// Writes the pill over white as `dir/name.png`.

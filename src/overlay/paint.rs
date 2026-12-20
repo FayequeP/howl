@@ -3,7 +3,7 @@ use std::time::Duration;
 use super::{
     annotation::{Annotations, Badge, Stage},
     contract::TargetRect,
-    label::{INK, Metrics, SLATE, SURFACE},
+    label::{INK, Metrics, SIGNAL_ORANGE, SLATE, SURFACE},
     layout::{Companion, Marker},
 };
 
@@ -465,6 +465,13 @@ pub(super) fn details_box(companion: &Companion, metrics: &Metrics, text_width: 
 pub(super) fn paint_details(canvas: &mut Canvas, at: &DetailsBox) {
     for y in at.link.top..at.link.bottom {
         canvas.blend(at.link.left, y, INK, 0.16);
+    }
+}
+
+/// Draws the underline of the Details word at `y`.
+pub(super) fn paint_underline(canvas: &mut Canvas, at: TargetRect, y: i32) {
+    for x in at.left..at.right {
+        canvas.blend(x, y, SIGNAL_ORANGE, 0.9);
     }
 }
 
