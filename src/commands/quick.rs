@@ -1,6 +1,9 @@
 //! Commands that run with no model and no window to read: "open X", "switch to X" and
 //! "again". A caller runs them itself; [`crate::actions::open`] resolves the target.
 
+use super::speech;
+use crate::uia::contract::{Snapshot, TreeQuality};
+
 /// A command the fast path runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Quick<'a> {
@@ -120,6 +123,30 @@ pub fn parse_with<'a>(text: &'a str, names_window: &dyn Fn(&str) -> bool) -> Opt
         .or_else(|| named(OPEN).map(Quick::Open))
 }
 
+/// The quick command `text` starts with, and the rest of the command after it, for a
+/// chain such as "open Word and type hi": [`parse_with`] reads the first clause, and
+/// the rest can run in the window the open or switch ends in. None for one clause, or
+/// when no quick command starts it.
+pub fn parse_chain<'a>(
+    text: &'a str,
+    names_window: &dyn Fn(&str) -> bool,
+) -> Option<(Quick<'a>, &'a str)> {
+    // The instruction loop's own splitter, so a quoted name holding "and" and a menu
+    // gesture stay whole. No window is read here: a name is checked when the open
+    // resolves, and a name nothing opens falls back to the grammar as before.
+    let unread = Snapshot {
+        version: 0,
+        quality: TreeQuality::Usable,
+        elements: Vec::new(),
+    };
+    let (head, rest) = speech::next_clause(text, &unread);
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    Some((parse_with(head, names_window)?, rest))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,6 +263,46 @@ mod tests {
             parse_with("go to Review.", &open),
             Some(Quick::Switch("Review"))
         );
+    }
+
+    #[test]
+    fn open_word_and_type_hello_splits_into_the_open_and_the_rest() {
+        for (text, head, rest) in [
+            (
+                "open Word and type hello",
+                Quick::Open("Word"),
+                "type hello",
+            ),
+            (
+                "Open Word, then type hello",
+                Quick::Open("Word"),
+                "type hello",
+            ),
+            (
+                r#"open "Salt and Pepper" and type hi"#,
+                Quick::Open(r#""Salt and Pepper""#),
+                "type hi",
+            ),
+            (
+                "launch Calculator and press 5",
+                Quick::Open("Calculator"),
+                "press 5",
+            ),
+        ] {
+            assert_eq!(parse_chain(text, &|_| false), Some((head, rest)), "{text}");
+        }
+        // A title holding "and" is one switch target, so the chain starts after it.
+        let titles = ["Research and Development - Excel"];
+        assert_eq!(
+            parse_chain(
+                "switch to Research and Development - Excel and type hi",
+                &|name| titles.contains(&name)
+            ),
+            Some((Quick::Switch("Research and Development - Excel"), "type hi"))
+        );
+        // One clause is parse's, and no quick command starts a chain.
+        assert_eq!(parse_chain("open Word", &|_| false), None);
+        assert_eq!(parse_chain("type hello and open Word", &|_| false), None);
     }
 
     #[test]

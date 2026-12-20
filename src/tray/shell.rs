@@ -116,6 +116,15 @@ impl StepResult {
 /// Ends a skipped step's result when nothing of the instruction ran.
 const NOTHING_RUN: &str = " Nothing was run.";
 
+/// Ends a result that stopped the instruction before its last clause, so no part of it
+/// is dropped in silence.
+const REST_NOT_RUN: &str = " The rest of the command was not run.";
+
+/// `message` with [`REST_NOT_RUN`] said plainly after it.
+pub fn with_rest_not_run(message: String) -> String {
+    format!("{}{REST_NOT_RUN}", message.trim_end())
+}
+
 /// What the earlier clauses of an instruction did: how many ran, and whether any was
 /// skipped. A question to the user carries it, so the answered run goes on from it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -684,6 +693,10 @@ fn execute_spoken(
         );
         dialog = last.dialog.take().or(dialog);
         if !goes_on(last.outcome) {
+            // A part after this one never runs: say so rather than dropping it.
+            if !tail.trim().is_empty() {
+                last.message = with_rest_not_run(last.message);
+            }
             break;
         }
         remaining = tail;
@@ -2000,6 +2013,53 @@ mod tests {
             "Sent to \"Save\", but no change was confirmed."
         );
         assert!(result.executed_any);
+    }
+
+    #[test]
+    fn no_command_part_is_dropped_without_saying_so() {
+        let snapshot = form();
+        let log = Log::default();
+        let mut reader = PlacedUi(FixtureUi::new(snapshot.clone(), []));
+        let mut actions = LiveLike {
+            inner: FixtureExecutor::new(
+                snapshot.clone(),
+                FixtureUi::new(snapshot, []).event_sink(),
+            ),
+            log: log.clone(),
+        };
+        // The first click is sent but shows no change, so the loop cannot go on to the
+        // second clause: the result must say the rest was not run.
+        let result = execute_command_in_window(
+            &mut SplitScope {
+                reader: &mut reader,
+                events: &mut Silent,
+                actions: &mut actions,
+            },
+            &mut NoPresenter,
+            "click Save and click Cancel",
+            false,
+            None,
+            None,
+            None,
+            Duration::from_millis(50),
+        );
+        assert_eq!(
+            result.outcome,
+            StepOutcome::Completed(Verification::Unknown)
+        );
+        assert!(
+            result.message.ends_with(REST_NOT_RUN),
+            "the rest is said, not dropped: {}",
+            result.message
+        );
+        assert_eq!(
+            log.borrow()
+                .iter()
+                .filter(|seen| matches!(seen, Seen::Acted(Operation::Invoke)))
+                .count(),
+            1,
+            "Cancel never ran"
+        );
     }
 
     #[test]

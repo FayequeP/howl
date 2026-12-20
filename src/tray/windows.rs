@@ -1557,9 +1557,10 @@ impl App {
             return;
         }
         self.shortcut_pressed_at = None;
-        if !self.voice_status.update(Event::Finished(finished.outcome)) {
-            return;
-        }
+        // A second ending - a stop's, then the worker's - finds the status already
+        // moved on: the hint still belongs to this request and must expire with it,
+        // so the ending goes on rather than returning with the old hint up.
+        self.voice_status.update(Event::Finished(finished.outcome));
         self.last_preview = finished.preview;
         self.ended_wolf = finished
             .wolf
@@ -1672,6 +1673,10 @@ impl App {
         };
         self.questions.closed(Instant::now());
         self.hush();
+        // The question is over: the hint that waited with it goes, and whatever runs
+        // or ends next renders its own.
+        self.voice_hint_detail = None;
+        self.render_voice_status();
         if answer == Answer::Stopped {
             self.controls.log.record(Entry::stopped_step_question());
         }
@@ -5277,5 +5282,199 @@ $form.Controls.Add($edit)
         assert!(!is_speaking(1), "SPRS_DONE: the reply has finished");
         assert!(is_speaking(2), "SPRS_IS_SPEAKING");
         assert!(is_speaking(3), "speaking while the last words finish");
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn every_ending_closes_the_hint_windows() {
+        let _stop = stop_test();
+        let mut app = test_app();
+        app.apply_speak_replies(false, false, false);
+        // Each row: the ending the worker reports, the hint on screen when it arrives,
+        // and the status if it is not Working.
+        type Ending = (
+            &'static str,
+            Option<StepOutcome>,
+            bool,
+            &'static str,
+            Option<Status>,
+        );
+        let rows: [Ending; 10] = [
+            (
+                "done",
+                Some(StepOutcome::Completed(Verification::Verified)),
+                false,
+                "Done: clicked \"Save\".",
+                None,
+            ),
+            (
+                "done unconfirmed",
+                Some(StepOutcome::Completed(Verification::Unknown)),
+                false,
+                "Sent to \"Save\", but no change was confirmed.",
+                None,
+            ),
+            (
+                "stopped by the user",
+                Some(StepOutcome::Stopped),
+                false,
+                "Stopped.",
+                None,
+            ),
+            (
+                "failed",
+                Some(StepOutcome::ActionFailed(
+                    howlpc::actions::contract::ActionError::Unavailable,
+                )),
+                false,
+                "Could not act on \"Save\".",
+                None,
+            ),
+            (
+                "asked",
+                Some(StepOutcome::Ambiguous),
+                true,
+                "Which one: \"Save\" or \"Save as\"?",
+                None,
+            ),
+            (
+                "timed out",
+                Some(StepOutcome::Stopped),
+                false,
+                "Stopped: the task is not finished after 180 seconds.",
+                None,
+            ),
+            (
+                "question unanswered",
+                Some(StepOutcome::Stopped),
+                false,
+                "Waiting for your answer",
+                None,
+            ),
+            (
+                "blocked",
+                Some(StepOutcome::Blocked),
+                false,
+                "Blocked: Howl never runs administrator actions.",
+                None,
+            ),
+            (
+                "a second ending after the first",
+                Some(StepOutcome::Completed(Verification::Verified)),
+                false,
+                "Waiting for your answer",
+                Some(Status::NeedsInput),
+            ),
+            (
+                "esc twice, then the worker's ending",
+                Some(StepOutcome::Stopped),
+                false,
+                "Stopping...",
+                None,
+            ),
+        ];
+        for (label, outcome, question, hint, status) in rows {
+            let shown = Shown::default();
+            let seen = shown.0.clone();
+            app.overlay = Some(Box::new(shown));
+            app.voice_status = status.unwrap_or(Status::Working);
+            app.voice_hint_detail = Some(hint.into());
+            app.hint_target = Some(TargetRect {
+                left: 10,
+                top: 10,
+                right: 110,
+                bottom: 40,
+            });
+            app.render_voice_status();
+            if label.starts_with("esc twice") {
+                app.stop_command();
+            }
+            let finished = Finished {
+                outcome,
+                detail: format!("{label} detail"),
+                clarification: None,
+                confirmation: None,
+                bounds: None,
+                target: None,
+                voice_unavailable: false,
+                wolf: None,
+                question,
+                executed_any: true,
+                tour: None,
+                preview: false,
+                speech: None,
+            };
+            app.finish(finished);
+            // The deadline passes, as the hint timer does.
+            app.hide_hint();
+            assert_eq!(
+                seen.borrow().last().map(String::as_str),
+                Some("hide"),
+                "{label}: the hint windows are closed: {:?}",
+                seen.borrow()
+            );
+            assert_eq!(app.voice_hint_detail, None, "{label}: no hint is kept");
+            assert_eq!(app.hint_target, None, "{label}: no outline is kept");
+            app.voice_status = Status::Hidden;
+            app.clear_hint();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn a_closed_question_takes_its_waiting_hint_with_it() {
+        let _stop = stop_test();
+        let mut app = test_app();
+        app.apply_speak_replies(false, false, false);
+        let shown = Shown::default();
+        let seen = shown.0.clone();
+        app.overlay = Some(Box::new(shown));
+        // The hint a preview left just before the question.
+        app.voice_status = Status::Working;
+        app.voice_hint_detail = Some("Typing into the box".into());
+        app.hint_target = Some(TargetRect {
+            left: 10,
+            top: 10,
+            right: 110,
+            bottom: 40,
+        });
+        app.render_voice_status();
+        let (ask, answered) = planner::Ask::for_test(
+            "Type \"Hello\" into \"Text editor\"?",
+            "This may delete something.",
+        );
+        // What the listener posts when it hears a stop phrase, which closes the box.
+        let window = app.command.0 as isize;
+        let spoken = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(window as *mut _)),
+                    STOP_EVENT,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+        app.answer_step(ask);
+        spoken.join().unwrap();
+        assert_eq!(
+            answered.recv_timeout(Duration::from_secs(5)),
+            Ok(Answer::Stopped),
+            "the spoken stop closed the question"
+        );
+        assert_eq!(
+            app.voice_hint_detail,
+            None,
+            "the waiting hint goes with the question: {:?}",
+            seen.borrow()
+        );
+        assert_ne!(
+            seen.borrow().last().map(String::as_str),
+            Some("Waiting for your answer"),
+            "the overlay no longer shows it: {:?}",
+            seen.borrow()
+        );
+        super::safety::take_pending();
     }
 }
