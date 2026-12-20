@@ -1657,6 +1657,16 @@ impl App {
         self.run_waiting();
     }
 
+    /// How long a step question waits for its answer: the product limit, or the
+    /// short one a test sets with [`with_step_limit`].
+    fn step_question_limit(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(short) = STEP_LIMIT.with(|limit| limit.get()) {
+            return short;
+        }
+        CONFIRM_TIMEOUT
+    }
+
     /// A multi-step task waits for a yes or no before a step runs.
     fn answer_step(&mut self, ask: planner::Ask) {
         self.voice_hint_detail = Some("Waiting for your answer".into());
@@ -1667,7 +1677,8 @@ impl App {
         let question = live_session::prompt(&ask.question, hint);
         self.questions.opened(Instant::now());
         let answer = unsafe {
-            safety::confirm_timed(self.command, &question, CONFIRM_TIMEOUT, &stop, || {
+            let limit = self.step_question_limit();
+            safety::confirm_timed(self.command, &question, limit, &stop, || {
                 await_second_escape(&stop)
             })
         };
@@ -3990,6 +4001,21 @@ fn pending_for(
 }
 
 #[cfg(test)]
+thread_local! {
+    /// A short step-question timeout for the test that times one out.
+    static STEP_LIMIT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `run` with step questions timing out after `limit`.
+#[cfg(test)]
+fn with_step_limit<T>(limit: Duration, run: impl FnOnce() -> T) -> T {
+    STEP_LIMIT.with(|slot| slot.set(Some(limit)));
+    let done = run();
+    STEP_LIMIT.with(|slot| slot.set(None));
+    done
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use howlpc::planner as planner_model;
@@ -5475,6 +5501,74 @@ $form.Controls.Add($edit)
             "the overlay no longer shows it: {:?}",
             seen.borrow()
         );
+        super::safety::take_pending();
+    }
+
+    /// A step question that runs out its time leaves no hint window up: the hint that
+    /// waited with it goes with it, the ending renders its own, and that one expires.
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn a_step_question_that_runs_out_of_time_takes_every_hint_window_with_it() {
+        let _stop = stop_test();
+        let mut app = test_app();
+        app.apply_speak_replies(false, false, false);
+        let shown = Shown::default();
+        let seen = shown.0.clone();
+        app.overlay = Some(Box::new(shown));
+        // The request a step question belongs to, as a running task has it.
+        app.active_request = 1;
+        app.voice_status = Status::Working;
+        app.voice_hint_detail = Some("Typing into the box".into());
+        app.hint_target = Some(TargetRect {
+            left: 10,
+            top: 10,
+            right: 110,
+            bottom: 40,
+        });
+        app.render_voice_status();
+        let (ask, answered) = planner::Ask::for_test(
+            "Type \"Hello\" into \"Text editor\"?",
+            "This may delete something.",
+        );
+        // The product waits 30 s; the test cuts it short.
+        with_step_limit(Duration::from_millis(300), || app.answer_step(ask));
+        assert_eq!(
+            answered.recv_timeout(Duration::from_secs(5)),
+            Ok(Answer::TimedOut),
+            "nobody answered, so the question timed out"
+        );
+        assert_eq!(
+            app.voice_hint_detail,
+            None,
+            "the waiting hint goes with the question: {:?}",
+            seen.borrow()
+        );
+        // The planner stops for the unanswered question and the worker says so.
+        app.finish(Finished {
+            outcome: Some(StepOutcome::Stopped),
+            detail: "Stopped: no answer in 30 s, so Howl did not type.".into(),
+            clarification: None,
+            confirmation: None,
+            bounds: None,
+            target: None,
+            voice_unavailable: false,
+            wolf: None,
+            question: false,
+            executed_any: true,
+            tour: None,
+            preview: false,
+            speech: None,
+        });
+        // The deadline passes, as the hint timer does.
+        app.hide_hint();
+        assert_eq!(
+            seen.borrow().last().map(String::as_str),
+            Some("hide"),
+            "every hint window is closed: {:?}",
+            seen.borrow()
+        );
+        assert_eq!(app.voice_hint_detail, None, "no hint is kept");
+        assert_eq!(app.hint_target, None, "no outline is kept");
         super::safety::take_pending();
     }
 }

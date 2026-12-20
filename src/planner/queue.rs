@@ -188,10 +188,9 @@ impl StepQueue {
             Record::Act(action) => {
                 if let Op::Type { text, .. } = &action.op
                     && let Some(control) = action.op.control()
-                    && let Some(done) = self.acts.iter().rev().find(|act| {
-                        matches!(act.state, ActState::Verified(_))
-                            && act.action.op.control() == Some(control)
-                    })
+                    && let Some(done) = self.acts.last()
+                    && matches!(done.state, ActState::Verified(_))
+                    && done.action.op.control() == Some(control)
                     && matches!(&done.action.op, Op::Type { text: before, .. } if before == text)
                 {
                     let done_step = done.action.step;

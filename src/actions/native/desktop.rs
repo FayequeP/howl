@@ -93,6 +93,12 @@ impl NativeDesktop {
         open::resolve(text, &ThisPc)
     }
 
+    /// Whether "open `name`" takes the app path before a control named `name` in the
+    /// window: true unless the name is no known app (see [`open::opens_app_first`]).
+    pub fn opens_app_first(&self, name: &str, controls: &[String]) -> bool {
+        open::opens_app_first(name, controls, &ThisPc)
+    }
+
     /// The Start menu's app list (the shell's AppsFolder); empty when it cannot be read.
     pub fn installed_apps(&self) -> Vec<InstalledApp> {
         installed_apps()
