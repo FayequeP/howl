@@ -508,7 +508,7 @@ pub use ui::{AppWindow, Event, Events};
 #[allow(unsafe_code)]
 mod ui {
     use super::*;
-    use crate::{models_picker, models_window, wolf};
+    use crate::{models_picker, models_window, run_view, wolf};
     use std::{cell::RefCell, mem::size_of, rc::Rc};
     use windows::{
         Win32::{
@@ -598,6 +598,8 @@ mod ui {
         /// The user came back to this window: the window that was in front
         /// before it (0 when none is known) is the target now.
         Recapture(isize),
+        /// The run view's Stop: the user's Stop, as Esc twice is.
+        Stop,
     }
 
     /// The queue between the app window and the tray, on the one UI thread.
@@ -615,6 +617,11 @@ mod ui {
         fn push(&self, event: Event) {
             self.queue.borrow_mut().push(event);
         }
+
+        /// The run view's Stop, from its Stop button.
+        pub fn stop(&self) {
+            self.push(Event::Stop);
+        }
     }
 
     /// The app window's handle. The window itself lives in its `GWLP_USERDATA`.
@@ -625,7 +632,11 @@ mod ui {
 
     impl AppWindow {
         /// Make the window, hidden. It is shown only when the user opens it.
-        pub fn create(events: Events, dpi: i32) -> Option<Self> {
+        pub fn create(
+            events: Events,
+            dpi: i32,
+            runs: std::sync::Arc<run_view::Runs>,
+        ) -> Option<Self> {
             unsafe {
                 let instance: HINSTANCE = GetModuleHandleW(None).ok()?.into();
                 // The wolf, as the tray icon has it, in both caption sizes.
@@ -650,7 +661,7 @@ mod ui {
                 let _ = RegisterClassExW(&class);
                 let state = Box::new(State {
                     events,
-                    app: RefCell::new(App::new(dpi)?),
+                    app: RefCell::new(App::new(dpi, runs)?),
                 });
                 let pointer = Box::into_raw(state);
                 let style = WINDOW_STYLE(
@@ -776,6 +787,17 @@ mod ui {
             }
         }
 
+        /// Repaint the run view if a run changed or another second passed. Only
+        /// repaints: it never brings the window forward.
+        pub fn note_runs(self) {
+            let panel = app_of(self.window)
+                .and_then(|app| app.try_borrow().ok())
+                .and_then(|app| app.run_view);
+            if let Some(panel) = panel {
+                panel.refresh();
+            }
+        }
+
         /// Which section is shown.
         #[cfg(test)]
         pub fn section(self) -> Option<Section> {
@@ -786,6 +808,14 @@ mod ui {
         #[cfg_attr(not(test), allow(dead_code))]
         pub fn status(self) -> Option<Status> {
             app_of(self.window).and_then(|app| app.try_borrow().ok().map(|app| app.status.clone()))
+        }
+
+        /// The Home page's run view, for tests.
+        #[cfg(test)]
+        pub fn run_view(self) -> Option<run_view::Panel> {
+            app_of(self.window)
+                .and_then(|app| app.try_borrow().ok())
+                .and_then(|app| app.run_view)
         }
 
         /// The embedded picker, for tests.
@@ -872,12 +902,16 @@ mod ui {
         run: HWND,
         talk: HWND,
         picker: HWND,
+        /// The Home page's run view, its own child window.
+        run_view: Option<run_view::Panel>,
+        /// The runs it shows.
+        runs: std::sync::Arc<run_view::Runs>,
         hover: Option<Section>,
         leaving: bool,
     }
 
     impl App {
-        fn new(dpi: i32) -> Option<Self> {
+        fn new(dpi: i32, runs: std::sync::Arc<run_view::Runs>) -> Option<Self> {
             Some(Self {
                 window: HWND::default(),
                 dpi,
@@ -896,6 +930,8 @@ mod ui {
                 run: HWND::default(),
                 talk: HWND::default(),
                 picker: HWND::default(),
+                run_view: None,
+                runs,
                 hover: None,
                 leaving: false,
             })
@@ -949,6 +985,13 @@ mod ui {
                     true,
                 )
                 .ok();
+                if let Some(panel) = self.run_view {
+                    let shown = self.section == Section::Home;
+                    panel.show(shown);
+                    if shown {
+                        panel.place(layout.content);
+                    }
+                }
                 if !self.picker.is_invalid() {
                     let shown = self.section == Section::Models;
                     let _ = ShowWindow(self.picker, if shown { SW_SHOW } else { SW_HIDE });
@@ -1496,6 +1539,13 @@ mod ui {
                         let layout = app.layout();
                         app.picker =
                             models_window::embed(hwnd, layout.content, app.dpi).unwrap_or_default();
+                        app.run_view = run_view::Panel::create(
+                            hwnd,
+                            layout.content,
+                            app.dpi,
+                            state.events.clone(),
+                            app.runs.clone(),
+                        );
                         app.layout_children();
                     }
                 }
@@ -1921,7 +1971,12 @@ mod ui_tests {
     }
 
     fn open(dpi: i32) -> AppWindow {
-        let window = AppWindow::create(Events::default(), dpi).expect("the app window");
+        let window = AppWindow::create(
+            Events::default(),
+            dpi,
+            std::sync::Arc::new(crate::run_view::Runs::default()),
+        )
+        .expect("the app window");
         window.open();
         window
     }
@@ -2018,7 +2073,12 @@ mod ui_tests {
             WindowsAndMessaging::{IsDialogMessageW, MSG, SetWindowTextW},
         };
         let events = Events::default();
-        let window = AppWindow::create(events.clone(), 96).expect("the app window");
+        let window = AppWindow::create(
+            events.clone(),
+            96,
+            std::sync::Arc::new(crate::run_view::Runs::default()),
+        )
+        .expect("the app window");
         window.open();
         let edit = window.command();
         let msg = MSG {

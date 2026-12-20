@@ -4,7 +4,7 @@
 //! The run store and the layout arithmetic are plain data, so they are tested
 //! on every platform; the panel itself is in [`ui`].
 
-use crate::activity_log::Entry;
+use crate::{activity_log::Entry, models_picker::Rect};
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -140,12 +140,8 @@ impl End {
         }
     }
 
-    /// The ending, from the tray's outcome and whether the user stopped it.
-    pub fn of(
-        outcome: Option<howlpc::core::contract::StepOutcome>,
-        stopped_by_user: bool,
-        question: bool,
-    ) -> Self {
+    /// The ending, from the tray's outcome and whether it asked a question.
+    pub fn of(outcome: Option<howlpc::core::contract::StepOutcome>, question: bool) -> Self {
         use howlpc::core::contract::StepOutcome;
         use howlpc::verification::contract::Verification;
         if question {
@@ -155,7 +151,6 @@ impl End {
             None => End::Problem,
             Some(StepOutcome::Completed(Verification::Verified)) => End::Done,
             Some(StepOutcome::Completed(Verification::Unknown)) => End::NotConfirmed,
-            Some(StepOutcome::Stopped) if stopped_by_user => End::Stopped,
             Some(StepOutcome::Stopped) => End::Stopped,
             Some(StepOutcome::Ambiguous) => End::Asked,
             Some(_) => End::Problem,
@@ -254,16 +249,6 @@ impl<'a> Ending<'a> {
             ..Self::default()
         }
     }
-
-    pub fn request(mut self, request: &'a str) -> Self {
-        self.request = request;
-        self
-    }
-
-    pub fn reply(mut self, reply: Option<&'a str>) -> Self {
-        self.reply = reply;
-        self
-    }
 }
 
 /// The runs of this session, kept newest last.
@@ -291,7 +276,11 @@ impl RunLog {
         // One request starts only after the last finished; a run still open is
         // closed as stopped rather than left running for ever.
         if let Some(current) = self.current {
-            self.end(current, Ending::of(End::Stopped, "Stopped: a new task started."), now);
+            self.end(
+                current,
+                Ending::of(End::Stopped, "Stopped: a new task started."),
+                now,
+            );
         }
         let run = Run {
             id,
@@ -367,7 +356,11 @@ impl RunLog {
         };
         run.waiting = open;
         if open {
-            if !run.steps.iter().any(|step| step.state == StepState::Waiting) {
+            if !run
+                .steps
+                .iter()
+                .any(|step| step.state == StepState::Waiting)
+            {
                 let mut row = Step::new("Waiting for your answer", StepState::Waiting);
                 row.control = "-".into();
                 row.detail = "Answer in the dialog.".into();
@@ -421,17 +414,6 @@ impl RunLog {
         self.runs.iter().find(|run| run.id == id)
     }
 
-    /// The request running now, if one is.
-    pub fn current(&self) -> Option<&Run> {
-        let id = self.current?;
-        self.runs.iter().find(|run| run.id == id)
-    }
-
-    /// Whether a request is running.
-    pub fn running(&self) -> bool {
-        self.current.is_some()
-    }
-
     fn current_run(&mut self) -> Option<&mut Run> {
         let id = self.current?;
         self.runs.iter_mut().find(|run| run.id == id)
@@ -442,16 +424,9 @@ impl RunLog {
         self.runs.iter().rev()
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.runs.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.runs.is_empty()
-    }
-
-    pub fn version(&self) -> u64 {
-        self.version
     }
 
     /// The version and the shown run's elapsed seconds: what a repaint waits on.
@@ -486,6 +461,128 @@ impl Runs {
     }
 }
 
+/// Where the run view's parts go, in physical pixels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PanelLayout {
+    pub header: Rect,
+    pub request: Rect,
+    pub meta: Rect,
+    /// The Stop button, while the shown run is running.
+    pub stop: Rect,
+    pub steps: Rect,
+    /// One row per step that fits, from the top of `steps`.
+    pub rows: Vec<Rect>,
+    pub ending: Rect,
+    pub reply_label: Rect,
+    /// The read-only reply.
+    pub reply: Rect,
+    pub recent_title: Rect,
+    /// The recent runs' rows, newest first.
+    pub recent: Vec<Rect>,
+}
+
+const GAP: i32 = 16;
+/// The recent runs' column at 96 dpi.
+const RECENT_W: i32 = 232;
+const HEADER_H: i32 = 64;
+const STOP_W: i32 = 64;
+const STOP_H: i32 = 28;
+const STEP_ROW: i32 = 44;
+const ENDING_H: i32 = 22;
+const REPLY_LABEL_H: i32 = 18;
+const REPLY_MIN: i32 = 72;
+const REPLY_MAX: i32 = 200;
+const RECENT_ROW: i32 = 32;
+const RECENT_TITLE_H: i32 = 24;
+
+fn boxed(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+    Rect {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
+
+/// Lay the run view out for a `width` by `height` panel at `dpi`, with `recent`
+/// runs listed.
+pub fn layout(width: i32, height: i32, dpi: i32, recent: usize) -> PanelLayout {
+    let s = |value: i32| crate::models_picker::scale(dpi, value);
+    let recent_left = (width - s(RECENT_W)).max(0);
+    let run_right = (recent_left - s(GAP)).max(0);
+    let header = boxed(0, 0, run_right, s(HEADER_H).min(height));
+    let stop = boxed(
+        (header.right - s(STOP_W)).max(0),
+        header.top + s(4),
+        header.right,
+        (header.top + s(4) + s(STOP_H)).min(header.bottom),
+    );
+    let request = boxed(
+        header.left,
+        header.top,
+        stop.left - s(8),
+        header.top + s(22),
+    );
+    let meta = boxed(
+        header.left,
+        header.top + s(24),
+        header.right,
+        header.top + s(44),
+    );
+    let steps_top = header.bottom + s(8);
+    let rest = (height - steps_top).max(0);
+    let reply_h = (rest * 55 / 100)
+        .clamp(s(REPLY_MIN), s(REPLY_MAX))
+        .min(rest);
+    let reply = boxed(0, height - reply_h, run_right, height);
+    let reply_label = boxed(
+        0,
+        (reply.top - s(REPLY_LABEL_H)).max(0),
+        run_right,
+        reply.top,
+    );
+    let ending = boxed(
+        0,
+        (reply_label.top - s(ENDING_H)).max(steps_top),
+        run_right,
+        reply_label.top,
+    );
+    let steps = boxed(0, steps_top, run_right, (ending.top - s(4)).max(steps_top));
+    let rows: Vec<Rect> = (0..)
+        .map(|index| {
+            let top = steps.top + index * s(STEP_ROW);
+            boxed(steps.left, top, steps.right, top + s(STEP_ROW))
+        })
+        .take_while(|row| row.bottom <= steps.bottom)
+        .collect();
+    let recent_title = boxed(
+        recent_left + s(GAP),
+        0,
+        width,
+        s(RECENT_TITLE_H).min(height),
+    );
+    let recent: Vec<Rect> = (0..recent)
+        .map(|index| {
+            let top = recent_title.bottom + index as i32 * s(RECENT_ROW);
+            boxed(recent_title.left, top, width, top + s(RECENT_ROW))
+        })
+        .take_while(|row| row.bottom <= height)
+        .collect();
+    PanelLayout {
+        header,
+        request,
+        meta,
+        stop,
+        steps,
+        rows,
+        ending,
+        reply_label,
+        reply,
+        recent_title,
+        recent,
+    }
+}
+
 /// Elapsed time as the header shows it: `0:07`, or `1:02:03`.
 pub fn clock(elapsed: Duration) -> String {
     let seconds = elapsed.as_secs();
@@ -494,6 +591,1377 @@ pub fn clock(elapsed: Duration) -> String {
         format!("{hours}:{minutes:02}:{seconds:02}")
     } else {
         format!("{minutes}:{seconds:02}")
+    }
+}
+
+#[cfg(windows)]
+pub use ui::Panel;
+
+/// The panel itself: a child window of the app window's Home page, with the
+/// read-only reply edit and the Stop button. It runs on the tray's own UI thread.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod ui {
+    use super::*;
+    use crate::app_window::Events;
+    use std::{cell::RefCell, mem::size_of, sync::Arc};
+    use windows::{
+        Win32::{
+            Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
+            Graphics::Gdi::{
+                BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap,
+                CreateCompatibleDC, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH,
+                DeleteDC, DeleteObject, DrawTextW, EndPaint, FW_NORMAL, FW_SEMIBOLD, FillRect,
+                GetStockObject, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, OUT_DEFAULT_PRECIS,
+                PAINTSTRUCT, SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+                WHITE_BRUSH,
+            },
+            System::LibraryLoader::GetModuleHandleW,
+            UI::{
+                Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED, WM_MOUSELEAVE},
+                Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
+                WindowsAndMessaging::{
+                    BN_CLICKED, BS_OWNERDRAW, CREATESTRUCTW, CreateWindowExW, DefWindowProcW,
+                    ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, GetClientRect,
+                    GetWindowLongPtrW, IDC_ARROW, LoadCursorW, MoveWindow, RegisterClassExW,
+                    SW_HIDE, SW_SHOW, SendMessageW, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
+                    WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_ERASEBKGND,
+                    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT,
+                    WM_SETFONT, WM_SIZE, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_TABSTOP,
+                    WS_VISIBLE, WS_VSCROLL,
+                },
+            },
+        },
+        core::{PCWSTR, w},
+    };
+
+    /// The reply edit and the Stop button.
+    pub const REPLY_ID: usize = 185;
+    pub const STOP_ID: usize = 186;
+
+    const CLASS: PCWSTR = w!("HowlRunView");
+
+    const fn rgb(r: u32, g: u32, b: u32) -> COLORREF {
+        COLORREF(r | (g << 8) | (b << 16))
+    }
+    // The same brand palette as the app window's page (assets/brand/README.md).
+    const INK: COLORREF = rgb(0x1F, 0x1E, 0x22);
+    const INK_2: COLORREF = rgb(0x55, 0x52, 0x5B);
+    const INK_3: COLORREF = rgb(0x6E, 0x6A, 0x75);
+    const SURFACE: COLORREF = rgb(0xFF, 0xFF, 0xFF);
+    const SUNK: COLORREF = rgb(0xF1, 0xEE, 0xEA);
+    const HOVER: COLORREF = rgb(0xED, 0xEA, 0xE6);
+    const ACCENT: COLORREF = rgb(0xB4, 0x46, 0x1B);
+    const ACCENT_DOWN: COLORREF = rgb(0x96, 0x37, 0x11);
+    const SIGNAL: COLORREF = rgb(0xCC, 0x51, 0x20);
+    const AMBER_INK: COLORREF = rgb(0x7A, 0x52, 0x00);
+    const GREEN_INK: COLORREF = rgb(0x1E, 0x6A, 0x41);
+    const SLATE: COLORREF = rgb(0x77, 0x73, 0x7F);
+    const LINE_2: COLORREF = rgb(0xED, 0xEB, 0xE8);
+    const WHITE: COLORREF = rgb(0xFF, 0xFF, 0xFF);
+
+    const CENTER: u32 = 0x01;
+    const RIGHT: u32 = 0x02;
+    const V_CENTER: u32 = 0x04;
+    const SINGLE: u32 = 0x20;
+    const NO_PREFIX: u32 = 0x800;
+    const END_ELLIPSIS: u32 = 0x4000;
+
+    struct Fonts {
+        strong: HFONT,
+        body: HFONT,
+        small: HFONT,
+        tiny: HFONT,
+        mono: HFONT,
+        button: HFONT,
+    }
+
+    impl Fonts {
+        fn new(dpi: i32) -> Self {
+            let font = |size: i32, weight: i32, face: PCWSTR| unsafe {
+                CreateFontW(
+                    -crate::models_picker::scale(dpi, size),
+                    0,
+                    0,
+                    0,
+                    weight,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET,
+                    OUT_DEFAULT_PRECIS,
+                    CLIP_DEFAULT_PRECIS,
+                    CLEARTYPE_QUALITY,
+                    DEFAULT_PITCH.0.into(),
+                    face,
+                )
+            };
+            Self {
+                strong: font(14, FW_SEMIBOLD.0 as i32, w!("Segoe UI")),
+                body: font(14, FW_NORMAL.0 as i32, w!("Segoe UI")),
+                small: font(13, FW_NORMAL.0 as i32, w!("Segoe UI")),
+                tiny: font(12, FW_NORMAL.0 as i32, w!("Segoe UI")),
+                mono: font(12, FW_NORMAL.0 as i32, w!("Consolas")),
+                button: font(14, FW_SEMIBOLD.0 as i32, w!("Segoe UI")),
+            }
+        }
+    }
+
+    impl Drop for Fonts {
+        fn drop(&mut self) {
+            unsafe {
+                for font in [
+                    self.strong,
+                    self.body,
+                    self.small,
+                    self.tiny,
+                    self.mono,
+                    self.button,
+                ] {
+                    let _ = DeleteObject(HGDIOBJ(font.0));
+                }
+            }
+        }
+    }
+
+    struct State {
+        window: HWND,
+        dpi: i32,
+        events: Events,
+        runs: Arc<Runs>,
+        fonts: Fonts,
+        reply: HWND,
+        stop: HWND,
+        /// The brush the reply edit is painted with.
+        background: HBRUSH,
+        /// What was last drawn, so a repaint happens only when something moved.
+        stamp: (u64, u64),
+        shown_reply: String,
+        /// The first step row shown.
+        scroll: usize,
+        /// A recent row under the mouse.
+        hover: Option<u64>,
+        leaving: bool,
+    }
+
+    impl State {
+        fn layout(&self, client: RECT) -> PanelLayout {
+            let recent = self.runs.lock().recent().count().min(RECENT_LIMIT);
+            layout(client.right, client.bottom, self.dpi, recent)
+        }
+
+        fn layout_children(&self) {
+            let mut client = RECT::default();
+            let _ = unsafe { GetClientRect(self.window, &mut client) };
+            let layout = self.layout(client);
+            unsafe {
+                MoveWindow(
+                    self.reply,
+                    layout.reply.left,
+                    layout.reply.top,
+                    layout.reply.width(),
+                    layout.reply.height(),
+                    true,
+                )
+                .ok();
+                MoveWindow(
+                    self.stop,
+                    layout.stop.left,
+                    layout.stop.top,
+                    layout.stop.width(),
+                    layout.stop.height(),
+                    true,
+                )
+                .ok();
+            }
+        }
+
+        fn paint(&self, hdc: HDC, client: RECT) {
+            let all = Rect {
+                left: 0,
+                top: 0,
+                right: client.right,
+                bottom: client.bottom,
+            };
+            fill(hdc, all, SURFACE);
+            let layout = self.layout(client);
+            let log = self.runs.lock();
+            match log.shown() {
+                Some(run) => self.paint_run(hdc, &layout, run),
+                None => draw(
+                    hdc,
+                    self.fonts.body,
+                    INK_2,
+                    layout.steps,
+                    "No runs yet. Type what to do above.",
+                    SINGLE,
+                ),
+            }
+            self.paint_recent(hdc, &layout, &log);
+        }
+
+        fn paint_run(&self, hdc: HDC, layout: &PanelLayout, run: &Run) {
+            let s = |value: i32| crate::models_picker::scale(self.dpi, value);
+            // The header: the request, the state, the app and the time.
+            draw(
+                hdc,
+                self.fonts.strong,
+                INK,
+                layout.request,
+                &run.request,
+                SINGLE | END_ELLIPSIS,
+            );
+            let (glyph, color) = state_look(run);
+            let word = if run.waiting {
+                "Waiting for you"
+            } else {
+                run.end.word()
+            };
+            let meta = format!(
+                "{glyph} {word}  ·  {}  ·  {}  ·  {}",
+                run.target.as_deref().unwrap_or("no app window"),
+                clock_of(run.started),
+                if run.is_running() {
+                    format!("{} elapsed", clock(run.elapsed(Instant::now())))
+                } else {
+                    format!("{} of {} steps done", run.done_steps(), run.step_count())
+                }
+            );
+            draw(
+                hdc,
+                self.fonts.small,
+                color,
+                layout.meta,
+                &meta,
+                SINGLE | END_ELLIPSIS,
+            );
+            // The steps, as many as fit from the scroll position.
+            let shown = layout.rows.len();
+            let scroll = self.scroll.min(run.steps.len().saturating_sub(shown));
+            for (index, (row, step)) in layout
+                .rows
+                .iter()
+                .zip(run.steps.iter().skip(scroll))
+                .enumerate()
+            {
+                self.paint_step(hdc, *row, step, scroll + index + 1);
+            }
+            if run.steps.len() > shown {
+                draw(
+                    hdc,
+                    self.fonts.tiny,
+                    INK_3,
+                    row_bottom(layout.steps),
+                    &format!(
+                        "{} of {} steps shown: scroll for the rest",
+                        shown,
+                        run.steps.len()
+                    ),
+                    SINGLE | RIGHT,
+                );
+            }
+            // The ending line, in the outcome's colour.
+            draw(
+                hdc,
+                self.fonts.small,
+                color,
+                layout.ending,
+                &run.ending,
+                SINGLE | END_ELLIPSIS,
+            );
+            draw(
+                hdc,
+                self.fonts.tiny,
+                INK_3,
+                layout.reply_label,
+                if run.answered() {
+                    "Howl's answer, in full"
+                } else if run.reply.is_some() {
+                    "The model's summary, in full"
+                } else {
+                    ""
+                },
+                SINGLE,
+            );
+            // A line around the reply edit, which paints its own text.
+            frame(hdc, layout.reply, LINE_2);
+            let _ = s;
+        }
+
+        fn paint_step(&self, hdc: HDC, row: Rect, step: &Step, number: usize) {
+            let s = |value: i32| crate::models_picker::scale(self.dpi, value);
+            match step.state {
+                StepState::Note => {
+                    draw(
+                        hdc,
+                        self.fonts.small,
+                        INK_3,
+                        row,
+                        &format!("· {}", step.detail),
+                        SINGLE | V_CENTER | END_ELLIPSIS,
+                    );
+                    return;
+                }
+                StepState::Running => fill(hdc, row, SUNK),
+                _ => {}
+            }
+            let number_rect = Rect {
+                left: row.left,
+                top: row.top + s(4),
+                right: row.left + s(24),
+                bottom: row.top + s(24),
+            };
+            draw(
+                hdc,
+                self.fonts.mono,
+                INK_3,
+                number_rect,
+                &number.to_string(),
+                SINGLE | CENTER,
+            );
+            let state_rect = Rect {
+                left: (row.right - s(96)).max(row.left),
+                top: row.top + s(4),
+                right: row.right,
+                bottom: row.top + s(24),
+            };
+            draw(
+                hdc,
+                self.fonts.small,
+                state_color(step.state),
+                state_rect,
+                step.state.word(),
+                SINGLE | RIGHT,
+            );
+            draw(
+                hdc,
+                self.fonts.strong,
+                INK,
+                Rect {
+                    left: number_rect.right + s(8),
+                    right: state_rect.left - s(8),
+                    top: row.top + s(4),
+                    bottom: row.top + s(24),
+                },
+                &step.action,
+                SINGLE | END_ELLIPSIS,
+            );
+            let detail = match (
+                step.control.is_empty() || step.control == "-",
+                step.detail.is_empty(),
+            ) {
+                (true, true) => String::new(),
+                (true, false) => step.detail.clone(),
+                (false, true) => step.control.clone(),
+                (false, false) => format!("{} · {}", step.control, step.detail),
+            };
+            draw(
+                hdc,
+                self.fonts.small,
+                INK_2,
+                Rect {
+                    left: number_rect.right + s(8),
+                    right: row.right,
+                    top: row.top + s(24),
+                    bottom: row.bottom,
+                },
+                &detail,
+                SINGLE | END_ELLIPSIS,
+            );
+        }
+
+        fn paint_recent(&self, hdc: HDC, layout: &PanelLayout, log: &RunLog) {
+            let s = |value: i32| crate::models_picker::scale(self.dpi, value);
+            draw(
+                hdc,
+                self.fonts.strong,
+                INK,
+                layout.recent_title,
+                "Recent runs",
+                SINGLE | V_CENTER,
+            );
+            let shown = log.shown().map(|run| run.id);
+            for (row, run) in layout.recent.iter().zip(log.recent()) {
+                if Some(run.id) == shown {
+                    fill(hdc, *row, SUNK);
+                } else if self.hover == Some(run.id) {
+                    fill(hdc, *row, HOVER);
+                }
+                draw(
+                    hdc,
+                    self.fonts.mono,
+                    INK_3,
+                    Rect {
+                        left: row.left + s(4),
+                        top: row.top + s(2),
+                        right: row.left + s(44),
+                        bottom: row.top + s(18),
+                    },
+                    &clock_of(run.started),
+                    SINGLE,
+                );
+                draw(
+                    hdc,
+                    self.fonts.small,
+                    INK,
+                    Rect {
+                        left: row.left + s(48),
+                        right: row.right - s(4),
+                        top: row.top + s(2),
+                        bottom: row.top + s(18),
+                    },
+                    &run.request,
+                    SINGLE | END_ELLIPSIS,
+                );
+                draw(
+                    hdc,
+                    self.fonts.tiny,
+                    state_color_of(run),
+                    Rect {
+                        left: row.left + s(48),
+                        right: row.right - s(4),
+                        top: row.top + s(17),
+                        bottom: row.bottom,
+                    },
+                    if run.ending.is_empty() {
+                        run.end.word()
+                    } else {
+                        &run.ending
+                    },
+                    SINGLE | END_ELLIPSIS,
+                );
+            }
+        }
+
+        fn draw_button(&self, button: &DRAWITEMSTRUCT) {
+            let rect = Rect {
+                left: button.rcItem.left,
+                top: button.rcItem.top,
+                right: button.rcItem.right,
+                bottom: button.rcItem.bottom,
+            };
+            let s = |value: i32| crate::models_picker::scale(self.dpi, value);
+            let hdc = button.hDC;
+            let pressed = button.itemState.0 & ODS_SELECTED.0 != 0;
+            let focus = button.itemState.0 & ODS_FOCUS.0 != 0;
+            round_fill(hdc, rect, if pressed { ACCENT_DOWN } else { ACCENT }, s(4));
+            draw(
+                hdc,
+                self.fonts.button,
+                WHITE,
+                inset(rect, s(8), 0),
+                "Stop",
+                SINGLE | V_CENTER | CENTER,
+            );
+            if focus {
+                focus_ring(hdc, rect, self.dpi);
+            }
+        }
+
+        fn scroll_by(&mut self, lines: i32) {
+            let next = (self.scroll as i32 + lines).max(0) as usize;
+            if next != self.scroll {
+                self.scroll = next;
+                unsafe {
+                    let _ = InvalidateRect(Some(self.window), None, false);
+                }
+            }
+        }
+    }
+
+    /// The glyph and colour of a run's state, as the header shows it.
+    fn state_look(run: &Run) -> (&'static str, COLORREF) {
+        if run.waiting {
+            return ("?", AMBER_INK);
+        }
+        match run.end {
+            End::Running => ("▶", SIGNAL),
+            End::Done => ("✓", GREEN_INK),
+            End::NotConfirmed => ("?", AMBER_INK),
+            End::Stopped => ("■", INK),
+            End::Asked => ("?", AMBER_INK),
+            End::Problem => ("!", INK),
+        }
+    }
+
+    fn state_color_of(run: &Run) -> COLORREF {
+        state_look(run).1
+    }
+
+    fn state_color(state: StepState) -> COLORREF {
+        match state {
+            StepState::Running => SIGNAL,
+            StepState::Done => GREEN_INK,
+            StepState::Failed => AMBER_INK,
+            StepState::Skipped => SLATE,
+            StepState::Waiting => AMBER_INK,
+            StepState::Note => INK_3,
+        }
+    }
+
+    /// A run's start time as `19:30`, local time.
+    fn clock_of(at: SystemTime) -> String {
+        use windows::Win32::{
+            Foundation::{FILETIME, SYSTEMTIME},
+            System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
+        };
+        let since = match at.duration_since(std::time::UNIX_EPOCH) {
+            Ok(since) => since,
+            Err(_) => return String::new(),
+        };
+        // 100-ns intervals from 1601 to 1970.
+        const EPOCH: u64 = 116_444_736_000_000_000;
+        let ticks = EPOCH + since.as_nanos() as u64 / 100;
+        let file = FILETIME {
+            dwLowDateTime: ticks as u32,
+            dwHighDateTime: (ticks >> 32) as u32,
+        };
+        let mut utc = SYSTEMTIME::default();
+        let mut local = SYSTEMTIME::default();
+        unsafe {
+            if FileTimeToSystemTime(&file, &mut utc).is_err()
+                || SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_err()
+            {
+                return String::new();
+            }
+        }
+        format!("{:02}:{:02}", local.wHour, local.wMinute)
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    fn fill(hdc: HDC, rect: Rect, color: COLORREF) {
+        unsafe {
+            let brush = CreateSolidBrush(color);
+            let rect = RECT {
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom,
+            };
+            FillRect(hdc, &rect, brush);
+            let _ = DeleteObject(HGDIOBJ(brush.0));
+        }
+    }
+
+    fn round_fill(hdc: HDC, rect: Rect, color: COLORREF, radius: i32) {
+        use windows::Win32::Graphics::Gdi::RoundRect;
+        unsafe {
+            let brush = CreateSolidBrush(color);
+            let old = SelectObject(hdc, HGDIOBJ(brush.0));
+            let pen = SelectObject(hdc, GetStockObject(windows::Win32::Graphics::Gdi::NULL_PEN));
+            let _ = RoundRect(
+                hdc,
+                rect.left,
+                rect.top,
+                rect.right,
+                rect.bottom,
+                radius,
+                radius,
+            );
+            SelectObject(hdc, pen);
+            SelectObject(hdc, old);
+            let _ = DeleteObject(HGDIOBJ(brush.0));
+        }
+    }
+
+    fn frame(hdc: HDC, rect: Rect, color: COLORREF) {
+        use windows::Win32::Graphics::Gdi::{CreatePen, NULL_BRUSH, PS_SOLID, RoundRect};
+        unsafe {
+            let pen = CreatePen(PS_SOLID, 1, color);
+            let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+            let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            let _ = RoundRect(hdc, rect.left, rect.top, rect.right, rect.bottom, 4, 4);
+            SelectObject(hdc, old_brush);
+            SelectObject(hdc, old_pen);
+            let _ = DeleteObject(HGDIOBJ(pen.0));
+        }
+    }
+
+    fn draw(hdc: HDC, font: HFONT, color: COLORREF, rect: Rect, text: &str, flags: u32) {
+        if text.is_empty() {
+            return;
+        }
+        unsafe {
+            let old = SelectObject(hdc, HGDIOBJ(font.0));
+            SetTextColor(hdc, color);
+            SetBkMode(hdc, TRANSPARENT);
+            let mut text = wide(text);
+            let mut rect = RECT {
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom,
+            };
+            DrawTextW(
+                hdc,
+                &mut text,
+                &mut rect,
+                windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT(flags | NO_PREFIX),
+            );
+            SelectObject(hdc, old);
+        }
+    }
+
+    fn focus_ring(hdc: HDC, rect: Rect, dpi: i32) {
+        use windows::Win32::Graphics::Gdi::{CreatePen, NULL_BRUSH, PS_SOLID, RoundRect};
+        unsafe {
+            let pen = CreatePen(PS_SOLID, 2, ACCENT);
+            let old = SelectObject(hdc, HGDIOBJ(pen.0));
+            let empty = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            let inset = crate::models_picker::scale(dpi, 3);
+            let _ = RoundRect(
+                hdc,
+                rect.left + inset,
+                rect.top + inset,
+                rect.right - inset,
+                rect.bottom - inset,
+                crate::models_picker::scale(dpi, 8),
+                crate::models_picker::scale(dpi, 8),
+            );
+            SelectObject(hdc, empty);
+            SelectObject(hdc, old);
+            let _ = DeleteObject(HGDIOBJ(pen.0));
+        }
+    }
+
+    fn inset(rect: Rect, x: i32, y: i32) -> Rect {
+        Rect {
+            left: rect.left + x,
+            top: rect.top + y,
+            right: rect.right - x,
+            bottom: rect.bottom - y,
+        }
+    }
+
+    /// The bottom strip of `rect`, for a line at its foot.
+    fn row_bottom(rect: Rect) -> Rect {
+        Rect {
+            left: rect.left,
+            top: (rect.bottom - 16).max(rect.top),
+            right: rect.right,
+            bottom: rect.bottom,
+        }
+    }
+
+    fn point(lparam: LPARAM) -> (i32, i32) {
+        let x = (lparam.0 & 0xffff) as u16 as i16 as i32;
+        let y = ((lparam.0 >> 16) & 0xffff) as u16 as i16 as i32;
+        (x, y)
+    }
+
+    /// The panel's handle.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Panel {
+        window: HWND,
+    }
+
+    impl Panel {
+        /// Make the panel inside `parent` at `rect`, at `dpi`.
+        pub fn create(
+            parent: HWND,
+            rect: Rect,
+            dpi: i32,
+            events: Events,
+            runs: Arc<Runs>,
+        ) -> Option<Self> {
+            unsafe {
+                let instance: HINSTANCE = GetModuleHandleW(None).ok()?.into();
+                let class = WNDCLASSEXW {
+                    cbSize: size_of::<WNDCLASSEXW>() as u32,
+                    lpfnWndProc: Some(window_proc),
+                    hInstance: instance,
+                    hCursor: LoadCursorW(None, IDC_ARROW).ok()?,
+                    hbrBackground: HBRUSH(GetStockObject(WHITE_BRUSH).0),
+                    lpszClassName: CLASS,
+                    ..Default::default()
+                };
+                let _ = RegisterClassExW(&class);
+                let state = Box::new(State {
+                    window: HWND::default(),
+                    dpi,
+                    events,
+                    runs,
+                    fonts: Fonts::new(dpi),
+                    reply: HWND::default(),
+                    stop: HWND::default(),
+                    background: CreateSolidBrush(SUNK),
+                    stamp: (0, 0),
+                    shown_reply: String::new(),
+                    scroll: 0,
+                    hover: None,
+                    leaving: false,
+                });
+                let pointer = Box::into_raw(state);
+                match CreateWindowExW(
+                    Default::default(),
+                    CLASS,
+                    PCWSTR::null(),
+                    WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
+                    rect.left,
+                    rect.top,
+                    rect.width(),
+                    rect.height(),
+                    Some(parent),
+                    None,
+                    Some(instance),
+                    Some(pointer as *mut _),
+                ) {
+                    Ok(window) => Some(Panel { window }),
+                    Err(_) => {
+                        drop(Box::from_raw(pointer));
+                        None
+                    }
+                }
+            }
+        }
+
+        #[cfg(test)]
+        pub fn hwnd(self) -> HWND {
+            self.window
+        }
+
+        /// Move it to `rect`, usually the Home page's content area.
+        pub fn place(self, rect: Rect) {
+            unsafe {
+                MoveWindow(
+                    self.window,
+                    rect.left,
+                    rect.top,
+                    rect.width(),
+                    rect.height(),
+                    true,
+                )
+                .ok();
+            }
+        }
+
+        pub fn show(self, shown: bool) {
+            unsafe {
+                let _ = ShowWindow(self.window, if shown { SW_SHOW } else { SW_HIDE });
+            }
+        }
+
+        /// Repaint only if something changed: a new run line, or another second.
+        /// Never brings the window forward.
+        pub fn refresh(self) {
+            unsafe {
+                let Some(holder) = state_of(self.window) else {
+                    return;
+                };
+                let Ok(mut state) = holder.try_borrow_mut() else {
+                    return;
+                };
+                let (stamp, reply, running) = {
+                    let log = state.runs.lock();
+                    let shown = log.shown();
+                    (
+                        log.stamp(Instant::now()),
+                        shown
+                            .map(|run| run.shown_reply().to_owned())
+                            .unwrap_or_default(),
+                        shown.is_some_and(Run::is_running),
+                    )
+                };
+                let reply_changed = state.shown_reply != reply;
+                if state.stamp == stamp && !reply_changed {
+                    return;
+                }
+                state.stamp = stamp;
+                if reply_changed {
+                    state.shown_reply = reply;
+                    let text = wide(&state.shown_reply);
+                    let _ = SetWindowTextW(state.reply, PCWSTR(text.as_ptr()));
+                }
+                let _ = ShowWindow(state.stop, if running { SW_SHOW } else { SW_HIDE });
+                let _ = InvalidateRect(Some(self.window), None, false);
+            }
+        }
+
+        /// The reply edit, for tests.
+        #[cfg(test)]
+        pub fn reply(self) -> HWND {
+            state_of(self.window)
+                .and_then(|holder| holder.try_borrow().ok().map(|state| state.reply))
+                .unwrap_or_default()
+        }
+
+        /// The Stop button, for tests.
+        #[cfg(test)]
+        pub fn stop_button(self) -> HWND {
+            state_of(self.window)
+                .and_then(|holder| holder.try_borrow().ok().map(|state| state.stop))
+                .unwrap_or_default()
+        }
+    }
+
+    fn state_of<'a>(window: HWND) -> Option<&'a RefCell<State>> {
+        let pointer = unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) } as *const RefCell<State>;
+        unsafe { pointer.as_ref() }
+    }
+
+    unsafe extern "system" fn window_proc(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe {
+            match message {
+                WM_CREATE => {
+                    let create = &*(lparam.0 as *const CREATESTRUCTW);
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+                    if let Some(holder) = state_of(hwnd)
+                        && let Ok(mut state) = holder.try_borrow_mut()
+                    {
+                        state.window = hwnd;
+                        let instance = GetModuleHandleW(None).unwrap_or_default().into();
+                        state.reply = CreateWindowExW(
+                            Default::default(),
+                            w!("EDIT"),
+                            PCWSTR::null(),
+                            WS_CHILD
+                                | WS_VISIBLE
+                                | WS_TABSTOP
+                                | WS_VSCROLL
+                                | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
+                                    (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32,
+                                ),
+                            0,
+                            0,
+                            0,
+                            0,
+                            Some(hwnd),
+                            Some(windows::Win32::UI::WindowsAndMessaging::HMENU(
+                                REPLY_ID as *mut _,
+                            )),
+                            Some(instance),
+                            None,
+                        )
+                        .unwrap_or_default();
+                        SendMessageW(
+                            state.reply,
+                            WM_SETFONT,
+                            Some(WPARAM(state.fonts.body.0 as usize)),
+                            Some(LPARAM(1)),
+                        );
+                        state.stop = CreateWindowExW(
+                            Default::default(),
+                            w!("BUTTON"),
+                            PCWSTR::null(),
+                            WS_CHILD
+                                | WS_TABSTOP
+                                | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
+                                    BS_OWNERDRAW as u32,
+                                ),
+                            0,
+                            0,
+                            0,
+                            0,
+                            Some(hwnd),
+                            Some(windows::Win32::UI::WindowsAndMessaging::HMENU(
+                                STOP_ID as *mut _,
+                            )),
+                            Some(instance),
+                            None,
+                        )
+                        .unwrap_or_default();
+                        SendMessageW(
+                            state.stop,
+                            WM_SETFONT,
+                            Some(WPARAM(state.fonts.button.0 as usize)),
+                            Some(LPARAM(1)),
+                        );
+                        state.layout_children();
+                    }
+                }
+                WM_SIZE => {
+                    if let Some(holder) = state_of(hwnd)
+                        && let Ok(state) = holder.try_borrow()
+                    {
+                        state.layout_children();
+                        let _ = InvalidateRect(Some(hwnd), None, true);
+                    }
+                }
+                WM_ERASEBKGND => return LRESULT(1),
+                WM_PAINT => {
+                    let mut paint = PAINTSTRUCT::default();
+                    let hdc = BeginPaint(hwnd, &mut paint);
+                    let mut client = RECT::default();
+                    let _ = GetClientRect(hwnd, &mut client);
+                    let memory = CreateCompatibleDC(Some(hdc));
+                    let bitmap = CreateCompatibleBitmap(hdc, client.right, client.bottom);
+                    let old = SelectObject(memory, HGDIOBJ(bitmap.0));
+                    if let Some(holder) = state_of(hwnd)
+                        && let Ok(state) = holder.try_borrow()
+                    {
+                        state.paint(memory, client);
+                    }
+                    let _ = BitBlt(
+                        hdc,
+                        0,
+                        0,
+                        client.right,
+                        client.bottom,
+                        Some(memory),
+                        0,
+                        0,
+                        SRCCOPY,
+                    );
+                    SelectObject(memory, old);
+                    let _ = DeleteObject(HGDIOBJ(bitmap.0));
+                    let _ = DeleteDC(memory);
+                    let _ = EndPaint(hwnd, &paint);
+                }
+                WM_CTLCOLORSTATIC => {
+                    if let Some(holder) = state_of(hwnd)
+                        && let Ok(state) = holder.try_borrow()
+                    {
+                        let dc = HDC(wparam.0 as *mut _);
+                        SetTextColor(dc, INK);
+                        SetBkMode(dc, TRANSPARENT);
+                        return LRESULT(state.background.0 as isize);
+                    }
+                }
+                WM_DRAWITEM => {
+                    let item = &*(lparam.0 as *const DRAWITEMSTRUCT);
+                    if item.CtlID as usize == STOP_ID
+                        && let Some(holder) = state_of(hwnd)
+                        && let Ok(state) = holder.try_borrow()
+                    {
+                        state.draw_button(item);
+                    }
+                    return LRESULT(1);
+                }
+                WM_COMMAND => {
+                    let id = wparam.0 & 0xffff;
+                    let code = (wparam.0 >> 16) as u32;
+                    if id == STOP_ID
+                        && code == BN_CLICKED
+                        && let Some(holder) = state_of(hwnd)
+                        && let Ok(state) = holder.try_borrow()
+                    {
+                        // The tray runs it: the Stop is the user's, as Esc twice is.
+                        state.events.stop();
+                    }
+                }
+                WM_LBUTTONDOWN => {
+                    let (x, y) = point(lparam);
+                    if let Some(holder) = state_of(hwnd)
+                        && let Ok(state) = holder.try_borrow_mut()
+                    {
+                        let mut client = RECT::default();
+                        let _ = GetClientRect(hwnd, &mut client);
+                        let layout = state.layout(client);
+                        let id = layout
+                            .recent
+                            .iter()
+                            .zip(
+                                state
+                                    .runs
+                                    .lock()
+                                    .recent()
+                                    .map(|run| run.id)
+                                    .collect::<Vec<_>>(),
+                            )
+                            .find(|(row, _)| row.contains(x, y))
+                            .map(|(_, id)| id);
+                        if let Some(id) = id {
+                            state.runs.lock().show(id);
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                    }
+                }
+                WM_MOUSEMOVE => {
+                    let (x, y) = point(lparam);
+                    if let Some(holder) = state_of(hwnd)
+                        && let Ok(mut state) = holder.try_borrow_mut()
+                    {
+                        let mut client = RECT::default();
+                        let _ = GetClientRect(hwnd, &mut client);
+                        let layout = state.layout(client);
+                        let ids: Vec<u64> = state.runs.lock().recent().map(|run| run.id).collect();
+                        let hover = layout
+                            .recent
+                            .iter()
+                            .zip(ids)
+                            .find(|(row, _)| row.contains(x, y))
+                            .map(|(_, id)| id);
+                        if state.hover != hover {
+                            state.hover = hover;
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                        if hover.is_some() && !state.leaving {
+                            state.leaving = true;
+                            let mut track = TRACKMOUSEEVENT {
+                                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                                dwFlags: TME_LEAVE,
+                                hwndTrack: hwnd,
+                                dwHoverTime: 0,
+                            };
+                            let _ = TrackMouseEvent(&mut track);
+                        }
+                    }
+                }
+                WM_MOUSELEAVE => {
+                    if let Some(holder) = state_of(hwnd)
+                        && let Ok(mut state) = holder.try_borrow_mut()
+                    {
+                        state.leaving = false;
+                        state.hover = None;
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+                WM_MOUSEWHEEL => {
+                    let delta = ((wparam.0 >> 16) & 0xffff) as u16 as i16 as i32;
+                    if let Some(holder) = state_of(hwnd)
+                        && let Ok(mut state) = holder.try_borrow_mut()
+                    {
+                        state.scroll_by(-delta / crate::models_picker::WHEEL_NOTCH * 2);
+                    }
+                    return LRESULT(0);
+                }
+                WM_NCDESTROY => {
+                    let pointer = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    if pointer != 0 {
+                        let state = Box::from_raw(pointer as *mut State);
+                        let _ = DeleteObject(HGDIOBJ(state.background.0));
+                        drop(state);
+                    }
+                }
+                _ => return DefWindowProcW(hwnd, message, wparam, lparam),
+            }
+            LRESULT(0)
+        }
+    }
+}
+
+#[cfg(all(windows, test))]
+#[allow(unsafe_code)]
+mod ui_tests {
+    use super::ui::{Panel, REPLY_ID, STOP_ID};
+    use super::*;
+    use crate::app_window::{AppWindow, Events};
+    use std::{path::PathBuf, sync::Arc};
+    use windows::Win32::{
+        Foundation::{HWND, LPARAM, RECT, WPARAM},
+        Graphics::Gdi::{RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow},
+        UI::WindowsAndMessaging::{
+            BM_CLICK, EnumChildWindows, GetClientRect, GetDlgItem, GetWindowTextLengthW,
+            GetWindowTextW, SendMessageW, WM_CLOSE, WM_LBUTTONDOWN,
+        },
+    };
+
+    fn now() -> Instant {
+        Instant::now()
+    }
+
+    fn at() -> SystemTime {
+        SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000)
+    }
+
+    fn open(dpi: i32, runs: &Arc<Runs>) -> (AppWindow, Panel) {
+        let window =
+            AppWindow::create(Events::default(), dpi, Arc::clone(runs)).expect("the app window");
+        window.open();
+        let panel = window.run_view().expect("the Home page's run view");
+        (window, panel)
+    }
+
+    fn close(window: AppWindow) {
+        unsafe { SendMessageW(window.hwnd(), WM_CLOSE, None, None) };
+    }
+
+    fn client(window: HWND) -> (i32, i32) {
+        let mut rect = RECT::default();
+        let _ = unsafe { GetClientRect(window, &mut rect) };
+        (rect.right, rect.bottom)
+    }
+
+    fn text(control: HWND) -> String {
+        unsafe {
+            let mut buffer = vec![0u16; GetWindowTextLengthW(control).max(0) as usize + 1];
+            let len = GetWindowTextW(control, &mut buffer).max(0) as usize;
+            String::from_utf16_lossy(&buffer[..len])
+        }
+    }
+
+    /// Every descendant's class and id, for "is there an approval control?".
+    fn children(window: HWND) -> Vec<(String, usize)> {
+        let mut found = Vec::new();
+        unsafe extern "system" fn each(child: HWND, param: LPARAM) -> windows::core::BOOL {
+            unsafe {
+                let found = &mut *(param.0 as *mut Vec<(String, usize)>);
+                let mut class = [0u16; 64];
+                let len = windows::Win32::UI::WindowsAndMessaging::GetClassNameW(child, &mut class);
+                found.push((
+                    String::from_utf16_lossy(&class[..len.max(0) as usize]),
+                    windows::Win32::UI::WindowsAndMessaging::GetDlgCtrlID(child).max(0) as usize,
+                ));
+            }
+            windows::core::BOOL(1)
+        }
+        unsafe {
+            let _ = EnumChildWindows(
+                Some(window),
+                Some(each),
+                LPARAM(&mut found as *mut _ as isize),
+            );
+        }
+        found
+    }
+
+    fn click(window: HWND, rect: Rect) {
+        let x = (rect.left + rect.right) / 2;
+        let y = (rect.top + rect.bottom) / 2;
+        let packed = ((y as isize) << 16) | (x as isize & 0xffff);
+        unsafe {
+            SendMessageW(
+                window,
+                WM_LBUTTONDOWN,
+                Some(WPARAM(0)),
+                Some(LPARAM(packed)),
+            );
+        }
+    }
+
+    /// A run with three steps, the last one still going.
+    fn running(runs: &Runs) {
+        let mut log = runs.lock();
+        log.begin(
+            7,
+            "save this as notes-december in Documents",
+            Some("notes - Notepad"),
+            at(),
+            now(),
+        );
+        log.preview("Step 1 of 3: click File (menu)");
+        log.entry(&Entry::note("step one"));
+        log.preview("Step 2 of 3: click Save as (menu item)");
+        log.entry(&Entry::note("step two"));
+        log.preview("Step 3 of 3: click Save (button)");
+    }
+
+    #[test]
+    fn the_run_view_shows_each_step_live_without_taking_focus() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        let runs = Arc::new(Runs::default());
+        let (window, panel) = open(96, &runs);
+        running(&runs);
+        let before = unsafe { GetActiveWindow() };
+        panel.refresh();
+        let shown = runs.lock().shown().cloned().expect("a shown run");
+        let front = unsafe { GetForegroundWindow() };
+        let active = unsafe { GetActiveWindow() };
+        close(window);
+        assert_eq!(shown.steps.len(), 3, "{:?}", shown.steps);
+        assert_eq!(shown.steps[2].state, StepState::Running);
+        assert!(
+            shown.steps[..2]
+                .iter()
+                .all(|step| step.state != StepState::Running)
+        );
+        assert_ne!(active, window.hwnd(), "the run view took no focus");
+        assert_eq!(active, before, "focus stayed where it was");
+        let _ = front;
+    }
+
+    #[test]
+    fn an_approval_shows_as_waiting_not_as_a_control() {
+        let runs = Arc::new(Runs::default());
+        let (window, panel) = open(96, &runs);
+        let mut log = runs.lock();
+        log.begin(3, "send the draft", None, at(), now());
+        log.waiting(true);
+        let shown = log.shown().cloned().expect("a shown run");
+        drop(log);
+        panel.refresh();
+        // The only control the panel offers is the Stop button.
+        let controls = children(panel.hwnd());
+        let buttons: Vec<_> = controls
+            .iter()
+            .filter(|(class, _)| class == "Button")
+            .map(|(_, id)| *id)
+            .collect();
+        let stop = unsafe { GetDlgItem(Some(panel.hwnd()), STOP_ID as i32) };
+        let reply = unsafe { GetDlgItem(Some(panel.hwnd()), REPLY_ID as i32) };
+        close(window);
+        let row = shown.steps.last().expect("the waiting row");
+        assert_eq!(row.state, StepState::Waiting);
+        assert_eq!(row.action, "Waiting for your answer");
+        assert!(
+            shown.steps.iter().all(|step| {
+                let words = step.action.to_lowercase();
+                !words.starts_with("yes")
+                    && !words.starts_with("send")
+                    && !words.contains("approve")
+            }),
+            "no row is an approval control: {:?}",
+            shown.steps
+        );
+        assert_eq!(buttons, [STOP_ID], "Stop is the only button");
+        assert!(stop.is_ok(), "the Stop button exists");
+        assert!(reply.is_ok(), "the reply edit exists");
+    }
+
+    #[test]
+    fn the_run_view_keeps_the_full_reply_masked() {
+        use crate::activity_log::{HIDDEN_TEXT, Typed, mask_noted};
+        let runs = Arc::new(Runs::default());
+        let (window, panel) = open(96, &runs);
+        let mut typed = Typed::default();
+        typed.note(Some(&howlpc::actions::contract::Operation::SetValue(
+            "SECRET-7731".into(),
+        )));
+        let noted = ["Wisteria Crescent".to_owned()];
+        let summary: String = format!(
+            "Saved SECRET-7731 at Wisteria Crescent. {}",
+            "The note is in Documents. ".repeat(8)
+        );
+        let reply = mask_noted(&typed.hide(&summary), &noted);
+        {
+            let mut log = runs.lock();
+            log.begin(4, "save the note", None, at(), now());
+            log.end(
+                4,
+                Ending {
+                    request: "",
+                    reply: Some(&reply),
+                    ..Ending::of(End::Done, &mask_noted(&typed.hide("Done: saved."), &noted))
+                },
+                now(),
+            );
+        }
+        panel.refresh();
+        let edit = panel.reply();
+        let shown = text(edit);
+        close(window);
+        assert!(shown.chars().count() > 120, "the whole reply: {shown}");
+        assert!(shown.contains("The note is in Documents."), "{shown}");
+        assert!(!shown.contains("SECRET-7731"), "{shown}");
+        assert!(!shown.contains("Wisteria"), "{shown}");
+        assert!(shown.contains(HIDDEN_TEXT), "{shown}");
+    }
+
+    #[test]
+    fn recent_runs_list_the_last_ten_and_open_one() {
+        let runs = Arc::new(Runs::default());
+        let (window, panel) = open(96, &runs);
+        {
+            let mut log = runs.lock();
+            for n in 1..=12 {
+                log.begin(n, &format!("task {n}"), None, at(), now());
+                log.end(n, Ending::of(End::Done, &format!("Done: task {n}.")), now());
+            }
+        }
+        panel.refresh();
+        let (width, height) = client(panel.hwnd());
+        let layout = layout(width, height, 96, RECENT_LIMIT);
+        // The second row is run 11, the second newest of the ten kept.
+        click(panel.hwnd(), layout.recent[1]);
+        let shown = runs.lock().shown().map(|run| run.id);
+        close(window);
+        assert_eq!(runs_len(&runs), RECENT_LIMIT);
+        assert_eq!(shown, Some(11));
+    }
+
+    fn runs_len(runs: &Runs) -> usize {
+        runs.lock().len()
+    }
+
+    #[test]
+    fn stop_in_the_run_view_presses_the_stop_button() {
+        let runs = Arc::new(Runs::default());
+        let events = Events::default();
+        let window =
+            AppWindow::create(events.clone(), 96, Arc::clone(&runs)).expect("the app window");
+        window.open();
+        let panel = window.run_view().expect("the run view");
+        {
+            let mut log = runs.lock();
+            log.begin(5, "open the report", None, at(), now());
+        }
+        panel.refresh();
+        let stop = unsafe { GetDlgItem(Some(panel.hwnd()), STOP_ID as i32) }.expect("Stop");
+        unsafe { SendMessageW(stop, BM_CLICK, None, None) };
+        let asked: Vec<_> = events
+            .take()
+            .into_iter()
+            .filter(|event| matches!(event, crate::app_window::Event::Stop))
+            .collect();
+        close(window);
+        assert_eq!(asked, [crate::app_window::Event::Stop]);
+    }
+
+    #[test]
+    #[ignore = "renders the run view to PNGs; needs a Windows desktop"]
+    fn run_view_renders_each_state_to_png() {
+        let dir = PathBuf::from("target/app-window-renders");
+        let runs = Arc::new(Runs::default());
+        let mut files = Vec::new();
+        for (name, dpi) in [
+            ("run-running", 96),
+            ("run-done", 96),
+            ("run-waiting", 96),
+            ("run-running-125", 120),
+            ("run-running-150", 144),
+        ] {
+            let (window, panel) = open(dpi, &runs);
+            {
+                let mut log = runs.lock();
+                log.begin(
+                    20,
+                    "save this as notes-december in Documents",
+                    Some("notes - Notepad"),
+                    at(),
+                    now(),
+                );
+                log.preview("Step 1 of 4: click File (menu)");
+                log.entry(&Entry::note("the File menu opened"));
+                log.preview("Step 2 of 4: click Save as (menu item)");
+                log.entry(&Entry::note("a Save As window appeared"));
+                log.preview("Step 3 of 4: type into File name (edit)");
+                if name.contains("waiting") {
+                    log.waiting(true);
+                } else if name.contains("done") {
+                    log.end(
+                        20,
+                        Ending {
+                            end: End::Done,
+                            request: "",
+                            ending: "Done: Saved the note as notes-december.txt in Documents.",
+                            reply: Some(
+                                "Saved the note as notes-december.txt in Documents, and closed the editor. The file is 2 pages long, with the December figures in the second table on page 2.",
+                            ),
+                        },
+                        now(),
+                    );
+                }
+            }
+            panel.refresh();
+            unsafe {
+                let _ = RedrawWindow(
+                    Some(window.hwnd()),
+                    None,
+                    None,
+                    RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN,
+                );
+            }
+            files.push(
+                crate::models_picker::save_window_png(window.hwnd(), &dir, name)
+                    .expect("the render"),
+            );
+            close(window);
+        }
+        assert_eq!(files.len(), 5, "{files:?}");
+        for file in &files {
+            let size = std::fs::metadata(file).expect("a written PNG").len();
+            assert!(size > 1000, "{} is {size} bytes", file.display());
+        }
     }
 }
 
@@ -540,16 +2008,16 @@ mod tests {
         let mut log = RunLog::default();
         for n in 1..=12 {
             log.begin(n, &format!("task {n}"), Some("notes - Notepad"), at(), now);
-            log.end(
-                n,
-                Ending::of(End::Done, &format!("Done: task {n}.")),
-                now,
-            );
+            log.end(n, Ending::of(End::Done, &format!("Done: task {n}.")), now);
         }
         assert_eq!(log.len(), RECENT_LIMIT, "only ten runs are kept");
         let ids: Vec<u64> = log.recent().map(|run| run.id).collect();
         assert_eq!(ids, [12, 11, 10, 9, 8, 7, 6, 5, 4, 3], "newest first");
-        assert_eq!(log.shown().map(|run| run.id), Some(12), "the newest is shown");
+        assert_eq!(
+            log.shown().map(|run| run.id),
+            Some(12),
+            "the newest is shown"
+        );
         // Clicking an older one shows it, with its header, steps and reply.
         log.show(5);
         let shown = log.shown().expect("a shown run");
@@ -562,7 +2030,13 @@ mod tests {
     fn the_run_view_shows_each_step_live() {
         let now = Instant::now();
         let mut log = RunLog::default();
-        log.begin(7, "save this as notes in Documents", Some("notes - Notepad"), at(), now);
+        log.begin(
+            7,
+            "save this as notes in Documents",
+            Some("notes - Notepad"),
+            at(),
+            now,
+        );
         // The step in progress, as the pill shows it.
         log.preview("Step 1 of 2: click File (menu)");
         let shown = log.shown().expect("a shown run");
@@ -581,9 +2055,21 @@ mod tests {
         assert_eq!(shown.steps.len(), 2, "{:?}", shown.steps);
         assert_eq!(shown.steps[1].state, StepState::Failed);
         // The end leaves nothing running.
-        log.end(7, Ending::of(End::Done, "Done: saved.").reply(Some("Saved.")), now);
+        log.end(
+            7,
+            Ending {
+                reply: Some("Saved."),
+                ..Ending::of(End::Done, "Done: saved.")
+            },
+            now,
+        );
         let shown = log.shown().expect("a shown run");
-        assert!(shown.steps.iter().all(|step| step.state != StepState::Running));
+        assert!(
+            shown
+                .steps
+                .iter()
+                .all(|step| step.state != StepState::Running)
+        );
     }
 
     #[test]
@@ -602,7 +2088,10 @@ mod tests {
         let shown = log.shown().expect("a shown run");
         assert!(!shown.waiting);
         assert!(
-            shown.steps.iter().all(|step| step.state != StepState::Waiting),
+            shown
+                .steps
+                .iter()
+                .all(|step| step.state != StepState::Waiting),
             "the waiting row goes with the box"
         );
     }
@@ -618,16 +2107,21 @@ mod tests {
             "Saved SECRET-7731 under Wisteria Crescent and closed the editor. {}",
             "The note is in Documents. ".repeat(6)
         );
-        assert!(summary.chars().count() > 120, "the reply is longer than the cut");
+        assert!(
+            summary.chars().count() > 120,
+            "the reply is longer than the cut"
+        );
         let mut log = RunLog::default();
         log.begin(4, "save the note", None, at(), now);
         log.end(
             4,
             Ending {
-                end: End::Done,
                 request: &remembered_instruction("type SECRET-7731 into the box", &typed),
-                ending: &mask_noted(&typed.hide(&format!("Done: {summary}")), &noted),
                 reply: Some(&mask_noted(&typed.hide(&summary), &noted)),
+                ..Ending::of(
+                    End::Done,
+                    &mask_noted(&typed.hide(&format!("Done: {summary}")), &noted),
+                )
             },
             now,
         );
@@ -656,13 +2150,81 @@ mod tests {
         let now = Instant::now();
         let mut log = RunLog::default();
         log.begin(9, "open the report", None, at(), now);
-        log.end(9, Ending::of(End::Done, "Done: opened.").reply(Some("Opened.")), now);
+        log.end(
+            9,
+            Ending {
+                reply: Some("Opened."),
+                ..Ending::of(End::Done, "Done: opened.")
+            },
+            now,
+        );
         // A Stop drains after the ending: the finished run keeps its ending.
         log.end(9, Ending::of(End::Stopped, "Stopped."), now);
         let shown = log.shown().expect("a shown run");
         assert_eq!(shown.end, End::Done);
         assert_eq!(shown.ending, "Done: opened.");
         assert_eq!(shown.reply.as_deref(), Some("Opened."));
+    }
+
+    #[test]
+    fn the_panels_parts_scale_and_never_overlap() {
+        use crate::models_picker::scale;
+        for dpi in [96, 120, 144] {
+            for (width, height) in [(720, 300), (720, 480), (960, 600)] {
+                let (width, height) = (scale(dpi, width), scale(dpi, height));
+                let layout = layout(width, height, dpi, RECENT_LIMIT);
+                let inside = |rect: Rect| {
+                    rect.left >= 0
+                        && rect.top >= 0
+                        && rect.right <= width
+                        && rect.bottom <= height
+                        && rect.left <= rect.right
+                        && rect.top <= rect.bottom
+                };
+                for (name, rect) in [
+                    ("header", layout.header),
+                    ("request", layout.request),
+                    ("meta", layout.meta),
+                    ("stop", layout.stop),
+                    ("steps", layout.steps),
+                    ("ending", layout.ending),
+                    ("reply_label", layout.reply_label),
+                    ("reply", layout.reply),
+                    ("recent_title", layout.recent_title),
+                ] {
+                    assert!(inside(rect), "{name} {rect:?} at {dpi} dpi");
+                }
+                assert!(
+                    layout
+                        .rows
+                        .iter()
+                        .all(|row| inside(*row) && row.bottom <= layout.steps.bottom)
+                );
+                assert!(layout.recent.iter().all(|row| inside(*row)));
+                // The header's parts never overlap.
+                assert!(layout.request.right <= layout.stop.left);
+                assert!(layout.request.bottom <= layout.meta.top);
+                // Down the run column in order.
+                assert!(layout.header.bottom <= layout.steps.top);
+                assert!(layout.steps.bottom <= layout.ending.top);
+                assert!(layout.ending.bottom <= layout.reply_label.top);
+                assert!(layout.reply_label.bottom <= layout.reply.top);
+                // The reply is real, and the recent column is beside it.
+                if height >= scale(dpi, 480) {
+                    assert!(
+                        layout.reply.height() >= scale(dpi, REPLY_MIN),
+                        "the reply is {} high at {dpi} dpi",
+                        layout.reply.height()
+                    );
+                    assert!(!layout.rows.is_empty(), "at least one step row fits");
+                    assert!(!layout.recent.is_empty(), "recent rows fit");
+                }
+                assert!(layout.reply.right <= layout.recent_title.left);
+                for pair in layout.recent.windows(2) {
+                    assert!(pair[0].bottom <= pair[1].top);
+                }
+            }
+        }
     }
 
     #[test]

@@ -8,7 +8,6 @@ use crate::{
     activity_log::{self, Answer, Entry, Typed},
     correction::CorrectionLine,
     reply_speech,
-    run_view::RunFacts,
     safety_controls::CONFIRM_TIMEOUT,
     shell::{self, Presenter, Preview, StepResult},
 };
@@ -5502,11 +5501,7 @@ mod tests {
             ended.request,
             activity_log::remembered_instruction("type the secret", &planned.typed)
         );
-        assert!(
-            !ended.request.contains("SECRET-7731"),
-            "{}",
-            ended.request
-        );
+        assert!(!ended.request.contains("SECRET-7731"), "{}", ended.request);
     }
 
     /// The pill's ending line hides the note's own words, and never blankets the
@@ -17787,6 +17782,7 @@ mod tray {
     use crate::{
         correction::CorrectionLine,
         live::{self, TargetWindow},
+        run_view::RunFacts,
         shell::PendingClarification,
     };
     use howlpc::{

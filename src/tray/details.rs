@@ -1,14 +1,17 @@
-//! The pill's Details link: when it shows, and what it opens. Until the app
-//! window's run view exists (D3-2), Details opens the activity log.
+//! The pill's Details link: when it shows, and what it opens: the app window's
+//! run view, on that run.
 
-use super::{activity_log::ActivityLog, push_to_talk::Status};
+use super::push_to_talk::Status;
 use howlpc::overlay::contract::Details;
-use std::path::Path;
 
-/// Opens what Details shows for `run_id`.
+/// Opens what Details shows for `run_id`: the app window on that run.
 pub(super) fn open_run_details(run_id: u64) {
-    let log = ActivityLog::new(ActivityLog::default_path());
-    open_details_with(&log, run_id, open);
+    open_details_with(run_id, |run| {
+        #[cfg(windows)]
+        super::windows::details_clicked(run);
+        #[cfg(not(windows))]
+        let _ = run;
+    });
 }
 
 /// The Details link for an ending's hint: none while the command runs, and none
@@ -26,22 +29,11 @@ pub(super) fn for_ending(status: Status, asking: bool, run: Option<u64>) -> Opti
     ended.then_some(run).flatten().map(|run| Details { run })
 }
 
-/// Opens `run_id`'s details from `log` with `open`. D3-2 gives the run to the app
-/// window instead; today the run only names the activity log.
-fn open_details_with(log: &ActivityLog, run_id: u64, open: impl FnOnce(&Path)) {
-    let _ = run_id;
-    if let Ok(path) = log.ensure() {
-        open(path);
-    }
+/// Opens `run_id`'s details with `open`. Split out so a test can watch what is opened
+/// without a window.
+fn open_details_with(run_id: u64, open: impl FnOnce(u64)) {
+    open(run_id);
 }
-
-#[cfg(windows)]
-fn open(path: &Path) {
-    let _ = super::safety_controls::native::open_log(path);
-}
-
-#[cfg(not(windows))]
-fn open(_path: &Path) {}
 
 #[cfg(test)]
 mod tests {
@@ -78,15 +70,12 @@ mod tests {
         );
     }
 
+    /// The brief changed what Details opens on purpose: the app window's run view
+    /// on that run, not the activity log as before.
     #[test]
-    fn details_opens_the_activity_log_for_now() {
-        let path = std::env::temp_dir().join(format!("howl-details-{}.log", std::process::id()));
-        let log = ActivityLog::new(Some(path.clone()));
+    fn details_opens_the_app_window_on_that_run() {
         let opened = std::cell::Cell::new(None);
-        open_details_with(&log, 7, |file| opened.set(Some(file.to_path_buf())));
-        assert_eq!(opened.take(), Some(path.clone()), "the run opens the log");
-        open_details_with(&log, 8, |file| opened.set(Some(file.to_path_buf())));
-        assert_eq!(opened.take(), Some(path.clone()), "whatever the run");
-        let _ = std::fs::remove_file(path);
+        open_details_with(7, |run| opened.set(Some(run)));
+        assert_eq!(opened.take(), Some(7), "the run id is carried, not a file");
     }
 }
