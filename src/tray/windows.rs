@@ -1,5 +1,6 @@
 use crate::{
     activity_log::{ActivityLog, Answer, Entry},
+    app_window::{self, AppWindow, Event as AppEvent, Events as AppEvents, Status as AppStatus},
     correction::{self, CorrectionEnd, CorrectionLine, Hints, QUICK_COMMAND},
     demo_note::DemoNote,
     guide::Tour,
@@ -169,6 +170,8 @@ const MUTE_TIMER: usize = 4;
 const LIVE_TIMER: usize = 5;
 const SETTINGS: usize = 102;
 const OPEN: usize = 104;
+/// "Open Howl" at the top of the tray menu: the app window.
+const OPEN_HOWL: usize = 180;
 const EXIT: usize = 105;
 const TALK: usize = 106;
 const SETUP: usize = 107;
@@ -352,6 +355,10 @@ enum LiveEnd {
 
 struct App {
     command: HWND,
+    /// The app window the tray wolf opens, made on first open and hidden after.
+    app_window: Option<AppWindow>,
+    /// What the app window asks for, drained on the tray's own loop.
+    app_events: AppEvents,
     wizard_ui: WizardUi,
     target_label: HWND,
     command_edit: HWND,
@@ -723,6 +730,8 @@ impl App {
 
             let mut app = Self {
                 command,
+                app_window: None,
+                app_events: AppEvents::default(),
                 wizard_ui,
                 target_label,
                 command_edit,
@@ -837,17 +846,14 @@ impl App {
                         self.live_timer();
                     }
                     TRAY_EVENT if msg.hwnd == self.command => {
-                        match (msg.lParam.0 as u32) & 0xffff {
-                            NIN_SELECT | NIN_KEYSELECT => self.open_command(),
-                            WM_CONTEXTMENU => {
-                                let xy = msg.wParam.0;
-                                self.menu(POINT {
-                                    x: xy as i16 as i32,
-                                    y: (xy >> 16) as i16 as i32,
-                                })?;
-                            }
-                            _ => {}
-                        }
+                        let xy = msg.wParam.0 as u32;
+                        self.tray_event(
+                            (msg.lParam.0 as u32) & 0xffff,
+                            POINT {
+                                x: xy as i16 as i32,
+                                y: (xy >> 16) as i16 as i32,
+                            },
+                        )?;
                     }
                     RESTORE_TRAY if msg.hwnd == self.command => {
                         self.add_tray();
@@ -863,6 +869,7 @@ impl App {
                     }
                 }
                 self.show_safety_changes();
+                self.drain_app_events();
                 self.drain_job_events();
                 self.sync_preview_question();
             }
@@ -912,6 +919,7 @@ impl App {
             None => "Target: none. Howl can open an app for you.".into(),
         };
         unsafe { set_text(self.target_label, &text) };
+        self.app_refresh();
     }
 
     fn pending_for(&self, hwnd: isize) -> Option<PendingClarification> {
@@ -1340,8 +1348,16 @@ impl App {
         if text.is_empty() {
             return;
         }
-        if self.correcting {
-            let sent = self.corrections.push(text);
+        self.submit_text(text.to_owned(), background, true);
+    }
+
+    /// Run `text` as a typed command. The small box and the app window both come
+    /// here, so they can never differ in safety, preview, targeting, stop or log.
+    /// `from_box` is true for the small box, whose open correction box owns text
+    /// meant for the running task.
+    fn submit_text(&mut self, text: String, background: bool, from_box: bool) {
+        if from_box && self.correcting {
+            let sent = self.corrections.push(&text);
             self.correcting = false;
             let target = self.target.clone().filter(TargetWindow::is_alive);
             unsafe {
@@ -1385,9 +1401,9 @@ impl App {
         // the task the box started.
         self.restore_mic();
         let job = if background {
-            Job::Background(text.to_owned())
+            Job::Background(text)
         } else {
-            Job::Typed(text.to_owned())
+            Job::Typed(text)
         };
         if !self.send(target, job) {
             self.finish_unstarted();
@@ -2143,6 +2159,7 @@ impl App {
                 overlay.hide();
             }
         }
+        self.app_refresh();
     }
 
     /// What the listener should hear from now on.
@@ -2637,8 +2654,31 @@ impl App {
         }
         unsafe {
             let foreground = GetForegroundWindow();
-            if foreground != self.command && foreground != self.wizard_ui.window {
+            let app = self
+                .app_window
+                .map(|window| window.hwnd())
+                .unwrap_or_default();
+            if foreground != self.command
+                && foreground != self.wizard_ui.window
+                && foreground != app
+            {
                 return false;
+            }
+            if foreground == app && !app.is_invalid() {
+                if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_ESCAPE.0 as usize {
+                    // While a request runs, both Esc presses belong to the stop
+                    // hook, so the window stays. Otherwise Esc closes it.
+                    if !self.voice_status.is_active() {
+                        self.hide_app_window();
+                    }
+                    return true;
+                }
+                if let Some(window) = self.app_window
+                    && window.dialog_message(msg)
+                {
+                    return true;
+                }
+                return IsDialogMessageW(app, msg).as_bool();
             }
             if msg.message == WM_KEYDOWN {
                 if msg.wParam.0 == VK_ESCAPE.0 as usize {
@@ -2704,8 +2744,42 @@ impl App {
     unsafe fn menu(&mut self, at: POINT) -> Result<()> {
         unsafe {
             self.capture_target();
+            let menu = self.build_menu()?;
+            let _ = SetForegroundWindow(self.command);
+            // While the Stop bar shows, the menu opens above or beside it, never over
+            // Continue and Stop.
+            let bar = self.safety.bar_rect().map(|rect| TPMPARAMS {
+                cbSize: size_of::<TPMPARAMS>() as u32,
+                rcExclude: rect,
+            });
+            let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON;
+            let selection = TrackPopupMenuEx(
+                menu,
+                if bar.is_some() {
+                    flags | TPM_VERTICAL
+                } else {
+                    flags
+                }
+                .0,
+                at.x,
+                at.y,
+                self.command,
+                bar.as_ref().map(|params| params as *const TPMPARAMS),
+            );
+            let _ = PostMessageW(Some(self.command), WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = DestroyMenu(menu);
+            self.control_event(selection.0 as usize, 0);
+            Ok(())
+        }
+    }
+
+    /// The tray menu's items, in order, without showing it: a test reads the real
+    /// menu this way, with no desktop.
+    unsafe fn build_menu(&mut self) -> Result<HMENU> {
+        unsafe {
             let menu = CreatePopupMenu()?;
-            let selection: Result<usize> = (|| {
+            let built = (|| -> Result<()> {
+                AppendMenuW(menu, MF_STRING, OPEN_HOWL, w!("Open Howl"))?;
                 AppendMenuW(menu, MF_STRING, OPEN, w!("Type a command..."))?;
                 self.menu_tasks = saved::append_menu(menu)?;
                 AppendMenuW(menu, MF_STRING, TALK, w!("Push to talk"))?;
@@ -2783,33 +2857,15 @@ impl App {
                 AppendMenuW(menu, MF_STRING, CLEAR_LOG, w!("Clear activity log..."))?;
                 AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
                 AppendMenuW(menu, MF_STRING, EXIT, w!("Quit Howl"))?;
-                let _ = SetForegroundWindow(self.command);
-                // While the Stop bar shows, the menu opens above or beside it, never over
-                // Continue and Stop.
-                let bar = self.safety.bar_rect().map(|rect| TPMPARAMS {
-                    cbSize: size_of::<TPMPARAMS>() as u32,
-                    rcExclude: rect,
-                });
-                let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON;
-                let selection = TrackPopupMenuEx(
-                    menu,
-                    if bar.is_some() {
-                        flags | TPM_VERTICAL
-                    } else {
-                        flags
-                    }
-                    .0,
-                    at.x,
-                    at.y,
-                    self.command,
-                    bar.as_ref().map(|params| params as *const TPMPARAMS),
-                );
-                let _ = PostMessageW(Some(self.command), WM_NULL, WPARAM(0), LPARAM(0));
-                Ok(selection.0 as usize)
+                Ok(())
             })();
-            let _ = DestroyMenu(menu);
-            self.control_event(selection?, 0);
-            Ok(())
+            match built {
+                Ok(()) => Ok(menu),
+                Err(error) => {
+                    let _ = DestroyMenu(menu);
+                    Err(error)
+                }
+            }
         }
     }
 
@@ -2834,6 +2890,7 @@ impl App {
                 LIVE => self.toggle_live(),
                 CLEAR_LOG => self.clear_activity_log(),
                 OPEN => self.open_command(),
+                OPEN_HOWL => self.open_app_window(),
                 SETTINGS => self.open_settings(),
                 NOTES => notes_window::open(self.user_window().map(|target| target.hwnd)),
                 SETUP => self.open_wizard(decode_setup_step(param)),
@@ -2863,6 +2920,102 @@ impl App {
                 id if id >= saved::MENU_FIRST => self.saved_task(id),
                 _ => {}
             }
+        }
+    }
+
+    /// A click on the tray icon: the left button opens the app window, the right
+    /// one the menu.
+    fn tray_event(&mut self, event: u32, at: POINT) -> Result<()> {
+        match tray_action(event) {
+            TrayAction::OpenApp => self.open_app_window(),
+            TrayAction::Menu => unsafe { self.menu(at)? },
+            TrayAction::None => {}
+        }
+        Ok(())
+    }
+
+    /// Open the app window, or bring it forward. Only a click on the tray icon calls
+    /// this, so it may take the front; what happens inside it never does.
+    fn open_app_window(&mut self) {
+        // The window the user was in, captured before the app window takes the front.
+        self.capture_target();
+        if self
+            .app_window
+            .is_some_and(|window| unsafe { !IsWindow(Some(window.hwnd())) }.as_bool())
+        {
+            self.app_window = None;
+        }
+        let window = match self.app_window {
+            Some(window) => window,
+            None => {
+                let dpi = unsafe { GetDpiForSystem() } as i32;
+                let made = AppWindow::create(self.app_events.clone(), dpi);
+                self.app_window = made;
+                match made {
+                    Some(window) => window,
+                    None => return,
+                }
+            }
+        };
+        window.open();
+        self.app_refresh();
+    }
+
+    /// Hide the app window. It keeps everything it holds for the next open.
+    fn hide_app_window(&mut self) {
+        if let Some(window) = self.app_window {
+            window.hide();
+        }
+    }
+
+    /// Act on what the app window asked for. It runs on the tray's loop, never
+    /// inside the window's own procedure.
+    fn drain_app_events(&mut self) {
+        for event in self.app_events.take() {
+            match event {
+                AppEvent::Run(text) => self.run_from_app(&text),
+                AppEvent::Talk => self.start_voice(HoldMode::Button),
+            }
+        }
+    }
+
+    /// Run a command typed in the app window, through the same entry as the small
+    /// box: same safety, preview, stop, log and target.
+    fn run_from_app(&mut self, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        self.submit_text(text.to_owned(), false, false);
+    }
+
+    /// Show what the tray knows in the app window, if it is open. Only repaints: it
+    /// never brings the window forward.
+    fn app_refresh(&self) {
+        if let Some(window) = self.app_window {
+            window.set_status(self.app_status());
+        }
+    }
+
+    /// The status the app window shows, from the same state as the overlay.
+    fn app_status(&self) -> AppStatus {
+        let line = self
+            .voice_status
+            .hint(self.voice_hint_detail.as_deref())
+            .map(|hint| hint.text.to_owned())
+            .unwrap_or_default();
+        let wolf = self.wolf.unwrap_or_else(|| {
+            wolf::shown(
+                self.voice_status,
+                self.hint_target.is_some(),
+                self.ended_wolf,
+            )
+        });
+        AppStatus {
+            word: app_window::word(wolf),
+            line,
+            running: self.voice_status.is_active(),
+            target: self.target.as_ref().map(|target| target.title.clone()),
         }
     }
 
@@ -3904,6 +4057,24 @@ fn tip_units(tip: &str, room: usize) -> Vec<u16> {
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
+}
+
+/// What a tray icon notification does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrayAction {
+    /// Left click: open or raise the app window.
+    OpenApp,
+    /// Right click: the tray menu.
+    Menu,
+    None,
+}
+
+fn tray_action(event: u32) -> TrayAction {
+    match event {
+        NIN_SELECT | NIN_KEYSELECT => TrayAction::OpenApp,
+        WM_CONTEXTMENU => TrayAction::Menu,
+        _ => TrayAction::None,
+    }
 }
 
 fn control_notification(wparam: WPARAM) -> Option<usize> {
@@ -5277,5 +5448,244 @@ $form.Controls.Add($edit)
         assert!(!is_speaking(1), "SPRS_DONE: the reply has finished");
         assert!(is_speaking(2), "SPRS_IS_SPEAKING");
         assert!(is_speaking(3), "speaking while the last words finish");
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn left_click_on_the_tray_opens_the_app_window() {
+        let mut app = test_app();
+        assert!(app.app_window.is_none(), "nothing is made before a click");
+        // The mouse's left click on the icon.
+        app.tray_event(NIN_SELECT, POINT::default())
+            .expect("the click");
+        let window = app.app_window.expect("the app window was made");
+        assert!(window.is_visible());
+        let first = window.hwnd();
+        // A second click brings the same window forward; it makes no second one.
+        app.tray_event(NIN_SELECT, POINT::default())
+            .expect("the click");
+        assert_eq!(app.app_window.expect("still there").hwnd(), first);
+        assert!(window.is_visible());
+        // The left click no longer opens the small command box.
+        assert!(!unsafe { IsWindowVisible(app.command) }.as_bool());
+        // The keyboard's activation key does the same.
+        app.tray_event(NIN_KEYSELECT, POINT::default())
+            .expect("the click");
+        assert_eq!(app.app_window.expect("still there").hwnd(), first);
+        unsafe {
+            let _ = SendMessageW(first, WM_CLOSE, None, None);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn right_click_keeps_the_tray_menu_with_open_howl_first() {
+        // The routing: a left click opens the window, a right click the menu.
+        assert_eq!(tray_action(NIN_SELECT), TrayAction::OpenApp);
+        assert_eq!(tray_action(NIN_KEYSELECT), TrayAction::OpenApp);
+        assert_eq!(tray_action(WM_CONTEXTMENU), TrayAction::Menu);
+        assert_eq!(tray_action(WM_LBUTTONDOWN), TrayAction::None);
+
+        let mut app = test_app();
+        let menu = unsafe { app.build_menu() }.expect("the tray menu");
+        unsafe {
+            assert!(GetMenuItemCount(Some(menu)) > 4);
+            assert_eq!(GetMenuItemID(menu, 0), OPEN_HOWL as u32);
+            let mut text = [0u16; 64];
+            let len = GetMenuStringW(menu, 0, Some(&mut text), MF_BYPOSITION);
+            assert!(len > 0, "the first item has its words");
+            assert_eq!(String::from_utf16_lossy(&text[..len as usize]), "Open Howl");
+            // The command box's item is still there, right after it.
+            assert_eq!(GetMenuItemID(menu, 1), OPEN as u32);
+            let _ = DestroyMenu(menu);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn progress_updates_never_bring_the_app_window_forward() -> Result<()> {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetFocus};
+        let mut app = test_app();
+        app.open_app_window();
+        let app_window = app.app_window.expect("the app window");
+        let window = app_window.hwnd();
+        unsafe {
+            let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(plain_window),
+                hInstance: instance,
+                lpszClassName: w!("HowlPCAppFocusTest"),
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&class), 0);
+            let other = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class.lpszClassName,
+                w!("The window the user works in"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                500,
+                100,
+                400,
+                300,
+                None,
+                None,
+                Some(instance),
+                None,
+            )?;
+            bring_to_front(other);
+            thread::sleep(Duration::from_millis(300));
+            assert_eq!(
+                GetForegroundWindow(),
+                other,
+                "the user's window is in front"
+            );
+
+            let before = app_window.status();
+            // A running request's progress, through the tray's own status path.
+            app.voice_status = Status::Working;
+            app.voice_hint_detail = Some("Step 3 of 4: Choose 'Save as'".into());
+            app.render_voice_status();
+            let after = app_window.status();
+            let front = GetForegroundWindow();
+            let active = GetActiveWindow();
+            let command = app_window.command();
+
+            let _ = DestroyWindow(other);
+            let _ = UnregisterClassW(class.lpszClassName, Some(instance));
+
+            assert_eq!(
+                front, other,
+                "a progress update never brings the app window forward"
+            );
+            assert_ne!(active, window, "the app window is not active");
+            assert_ne!(GetFocus(), command, "its command box took no focus");
+            assert_ne!(before, after, "the update was applied");
+            assert!(IsWindowVisible(window).as_bool(), "it is still open");
+            Ok(())
+        }
+    }
+
+    /// A window another process owns, titled `title`, until it is killed.
+    struct TargetFixture(std::process::Child);
+
+    impl Drop for TargetFixture {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn target_window(title: &str) -> TargetFixture {
+        use std::process::{Command, Stdio};
+        const FORM: &str = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$form = New-Object Windows.Forms.Form
+$form.Text = $env:HOWL_FIXTURE_TITLE
+$form.Width = 420
+$form.Height = 320
+[Windows.Forms.Application]::Run($form)
+"#;
+        let child = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", FORM])
+            .env("HOWL_FIXTURE_TITLE", title)
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("launch the window fixture");
+        let fixture = TargetFixture(child);
+        let wanted = wide(title);
+        let started = Instant::now();
+        loop {
+            let found = unsafe { FindWindowW(None, PCWSTR(wanted.as_ptr())) };
+            if let Ok(found) = found
+                && !found.is_invalid()
+                && unsafe { IsWindowVisible(found) }.as_bool()
+            {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "the fixture window opens"
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+        // Showing the form activates it: let that settle.
+        thread::sleep(Duration::from_millis(300));
+        fixture
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn a_command_typed_in_the_app_window_targets_the_window_that_was_in_front() -> Result<()> {
+        let _a = target_window("Howl D3 target A");
+        let _b = target_window("Howl D3 target B");
+        let (titles_a, titles_b) = (wide("Howl D3 target A"), wide("Howl D3 target B"));
+        let window_a = unsafe { FindWindowW(None, PCWSTR(titles_a.as_ptr())) }?;
+        let window_b = unsafe { FindWindowW(None, PCWSTR(titles_b.as_ptr())) }?;
+        assert!(!window_a.is_invalid() && !window_b.is_invalid());
+
+        // The user is in A when they click the tray wolf.
+        bring_to_front(window_a);
+        let mut app = test_app();
+        app.open_app_window();
+        assert_eq!(
+            app.target.as_ref().map(|target| target.hwnd),
+            Some(window_a.0 as isize),
+            "the window in front was captured"
+        );
+
+        // They go back to B. A command typed in the app window still acts in A.
+        bring_to_front(window_b);
+        assert_eq!(unsafe { GetForegroundWindow() }, window_b);
+        assert_eq!(
+            app.user_window().map(|target| target.hwnd),
+            Some(window_a.0 as isize),
+            "the command targets the window that was in front before the app window"
+        );
+        app.run_from_app("hello");
+        settle(&mut app, "the command ends", |app| {
+            !app.voice_status.is_active()
+        });
+        assert_eq!(
+            app.target.as_ref().map(|target| target.hwnd),
+            Some(window_a.0 as isize),
+            "the request ended in A"
+        );
+        unsafe {
+            let window = app.app_window.expect("the app window").hwnd();
+            let _ = SendMessageW(window, WM_CLOSE, None, None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn esc_twice_stops_while_the_app_window_is_open() {
+        let _stop = stop_test();
+        let mut app = test_app();
+        app.open_app_window();
+        let window = app.app_window.expect("the app window").hwnd();
+        bring_to_front(window);
+        // A request is running: its id is active and the stop watch is armed.
+        app.controls.active.store(7, Ordering::SeqCst);
+        let check = app.controls.stop_check(7);
+        app.set_stop_keys(true);
+        unsafe { double_escape() };
+        // The hook posted STOP_EVENT to the tray window: handle it as the loop does.
+        let mut msg = MSG::default();
+        unsafe {
+            while PeekMessageW(&mut msg, Some(app.command), 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                app.show_safety_changes();
+            }
+        }
+        app.set_stop_keys(false);
+        assert!(
+            check.stopped_by_user(),
+            "Esc twice stopped request 7 while the app window was in front"
+        );
+        unsafe {
+            let _ = SendMessageW(window, WM_CLOSE, None, None);
+        }
     }
 }

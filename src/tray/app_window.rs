@@ -1,0 +1,1936 @@
+//! The Howl app window: what the tray wolf opens on a left click. A sidebar of
+//! sections, Home's command box and status, and the Models picker, which is the
+//! same component the Models window hosts. The run view follows in D3-2.
+//!
+//! The model and layout here are plain data and arithmetic, so they are tested
+//! on every platform; the window itself is in [`ui`].
+
+use crate::models_picker::{Rect, View, scale};
+use howlpc::overlay::contract::WolfState;
+
+/// The window's size at 96 dpi when it first opens.
+pub const WINDOW_WIDTH: i32 = 960;
+pub const WINDOW_HEIGHT: i32 = 600;
+/// It is never made smaller than this, so the command row stays usable.
+pub const MIN_WIDTH: i32 = 720;
+pub const MIN_HEIGHT: i32 = 480;
+/// The sidebar is this wide at 96 dpi.
+pub const SIDEBAR: i32 = 208;
+const PAGE_PAD: i32 = 24;
+const NAV_PAD: i32 = 8;
+const NAV_ROW: i32 = 36;
+const NAV_GAP: i32 = 2;
+const FOOTER: i32 = 96;
+const HEADING: i32 = 28;
+const LEAD: i32 = 20;
+const COMMAND_ROW: i32 = 36;
+const RUN_WIDTH: i32 = 84;
+const TALK_WIDTH: i32 = 132;
+const GAP: i32 = 8;
+const HINT: i32 = 20;
+const STATUS: i32 = 64;
+
+/// The sidebar's sections, in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
+    Home,
+    ActivityLog,
+    Models,
+    Settings,
+}
+
+impl Section {
+    pub const ALL: [Section; 4] = [
+        Section::Home,
+        Section::ActivityLog,
+        Section::Models,
+        Section::Settings,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Section::Home => "Home",
+            Section::ActivityLog => "Activity log",
+            Section::Models => "Models",
+            Section::Settings => "Settings",
+        }
+    }
+
+    /// The line under the heading: what the section is for.
+    pub fn lead(self) -> &'static str {
+        match self {
+            Section::Home => {
+                "Ask Howl to do something in the app in front, or ask about what it shows. It works in the background."
+            }
+            Section::ActivityLog => "Each run as it was written down on this PC.",
+            Section::Models => {
+                "Pick what plans tasks with several steps. Single commands always use Howl's own rules."
+            }
+            Section::Settings => "These change how Howl works. Safety questions stay on.",
+        }
+    }
+
+    /// A section whose contents come in a later unit says so here.
+    pub fn placeholder(self) -> Option<&'static str> {
+        match self {
+            Section::ActivityLog => Some(
+                "The activity log list comes in the next update. For now the tray menu opens the log as a text file: one line per step, with typed text hidden.",
+            ),
+            Section::Settings => Some(
+                "Settings come in the next update. For now the tray menu has Preview first, Drive mode, Hands-free mic and Speak replies.",
+            ),
+            Section::Home | Section::Models => None,
+        }
+    }
+}
+
+/// The wolf's state as one word, so the status reads without colour.
+pub fn word(wolf: WolfState) -> &'static str {
+    match wolf {
+        WolfState::Idle => "Ready",
+        WolfState::Listening => "Listening",
+        WolfState::Working | WolfState::Targeting => "Working",
+        WolfState::Asking => "Waiting for you",
+        WolfState::Done => "Done",
+        WolfState::NotConfirmed => "Not confirmed",
+        WolfState::Stopped => "Stopped",
+        WolfState::Error => "Problem",
+    }
+}
+
+/// What the tray last showed, as the window shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Status {
+    /// One word for the state, from [`word`].
+    pub word: &'static str,
+    /// The hint in full, as the overlay shows it.
+    pub line: String,
+    /// A request is running: Esc twice stops it.
+    pub running: bool,
+    /// The title of the window a typed command acts in.
+    pub target: Option<String>,
+}
+
+impl Default for Status {
+    fn default() -> Self {
+        Self {
+            word: "Ready",
+            line: String::new(),
+            running: false,
+            target: None,
+        }
+    }
+}
+
+impl Status {
+    /// The line under the word: never blank.
+    pub fn line(&self) -> &str {
+        if self.line.is_empty() {
+            "Nothing is running."
+        } else {
+            &self.line
+        }
+    }
+
+    /// The window a typed command acts in, in the user's words.
+    pub fn target_line(&self) -> String {
+        match &self.target {
+            Some(title) => format!("Acting in {title}"),
+            None => "Acting in no app window. Howl can open one.".to_owned(),
+        }
+    }
+
+    /// What the stop hint says while a request runs.
+    pub fn stop_hint(&self) -> Option<&'static str> {
+        self.running.then_some("Esc twice stops it")
+    }
+}
+
+/// The one model a task will use, as the sidebar footer shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelLine {
+    pub name: String,
+    /// "Nothing leaves this PC" or "Goes online".
+    pub badge: &'static str,
+    /// Whether nothing leaves this PC with the model.
+    pub private: bool,
+}
+
+/// The badge for a model: its own words, wherever it is shown.
+pub fn badge(private: bool) -> &'static str {
+    if private {
+        crate::models_picker::PRIVATE
+    } else {
+        crate::models_picker::GOES_ONLINE
+    }
+}
+
+impl ModelLine {
+    /// From the picker's in-use line.
+    pub fn of(in_use: &crate::models_picker::InUse) -> Self {
+        Self {
+            name: in_use.name.clone(),
+            badge: badge(in_use.private),
+            private: in_use.private,
+        }
+    }
+}
+
+/// The sidebar's model line, from the picker's own in-use line: one source of
+/// truth, so the window and the picker can never disagree.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn model_line(picker: &View) -> ModelLine {
+    ModelLine::of(&picker.in_use())
+}
+
+fn row(left: i32, top: i32, right: i32, height: i32) -> Rect {
+    Rect {
+        left,
+        top,
+        right,
+        bottom: top + height,
+    }
+}
+
+/// Where everything in the window goes, in physical pixels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Layout {
+    pub sidebar: Rect,
+    /// Each section's row, in order.
+    pub nav: Vec<(Section, Rect)>,
+    pub footer: Rect,
+    pub main: Rect,
+    /// The main area inset by its padding.
+    pub page: Rect,
+    pub heading: Rect,
+    pub lead: Rect,
+    /// The command box's edit, and the two buttons beside it.
+    pub command: Rect,
+    pub run: Rect,
+    pub talk: Rect,
+    pub hints: Rect,
+    /// Home's status card.
+    pub status: Option<Rect>,
+    /// The rest of the page: the picker, a placeholder or the run view.
+    pub content: Rect,
+}
+
+/// Lay the window out for a client of `width` by `height` at `dpi`.
+pub fn layout(width: i32, height: i32, dpi: i32, section: Section) -> Layout {
+    let s = |value: i32| scale(dpi, value);
+    let sidebar = Rect {
+        left: 0,
+        top: 0,
+        right: s(SIDEBAR).min(width),
+        bottom: height,
+    };
+    let mut nav = Vec::new();
+    let mut top = s(NAV_PAD);
+    for section in Section::ALL {
+        nav.push((
+            section,
+            row(s(NAV_PAD), top, sidebar.right - s(NAV_PAD), s(NAV_ROW)),
+        ));
+        top += s(NAV_ROW) + s(NAV_GAP);
+    }
+    let footer_top = (height - s(FOOTER)).max(top + s(NAV_PAD));
+    let footer = Rect {
+        left: 0,
+        top: footer_top,
+        right: sidebar.right,
+        bottom: height,
+    };
+    let main = Rect {
+        left: sidebar.right,
+        top: 0,
+        right: width,
+        bottom: height,
+    };
+    let page = Rect {
+        left: main.left + s(PAGE_PAD),
+        top: s(PAGE_PAD),
+        right: (main.right - s(PAGE_PAD)).max(main.left + s(PAGE_PAD)),
+        bottom: (main.bottom - s(PAGE_PAD)).max(main.top + s(PAGE_PAD)),
+    };
+    let heading = row(page.left, page.top, page.right, s(HEADING));
+    let lead = row(page.left, heading.bottom, page.right, s(LEAD));
+    let command_top = lead.bottom + s(12);
+    let talk = row(
+        (page.right - s(TALK_WIDTH)).max(page.left),
+        command_top,
+        page.right,
+        s(COMMAND_ROW),
+    );
+    let run = row(
+        (talk.left - s(GAP) - s(RUN_WIDTH)).max(page.left),
+        command_top,
+        (talk.left - s(GAP)).max(page.left),
+        s(COMMAND_ROW),
+    );
+    let command = row(
+        page.left,
+        command_top,
+        (run.left - s(GAP)).max(page.left),
+        s(COMMAND_ROW),
+    );
+    let hints = row(page.left, command.bottom + s(GAP), page.right, s(HINT));
+    let (status, content_top) = if section == Section::Home {
+        let status = row(page.left, hints.bottom + s(16), page.right, s(STATUS));
+        (Some(status), status.bottom + s(16))
+    } else {
+        (None, lead.bottom + s(12))
+    };
+    let content = Rect {
+        left: page.left,
+        top: content_top.min(page.bottom),
+        right: page.right,
+        bottom: page.bottom,
+    };
+    Layout {
+        sidebar,
+        nav,
+        footer,
+        main,
+        page,
+        heading,
+        lead,
+        command,
+        run,
+        talk,
+        hints,
+        status,
+        content,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use howlpc::llm::{LocalSettings, catalog::CATALOG, install::OnDisk};
+
+    fn downloaded() -> OnDisk {
+        OnDisk {
+            runtime: true,
+            model: true,
+        }
+    }
+
+    #[test]
+    fn the_sidebar_model_line_matches_the_picker() {
+        let local_on = View {
+            local: LocalSettings {
+                enabled: true,
+                model: CATALOG[0].name.to_owned(),
+            },
+            on_disk: vec![downloaded(); CATALOG.len()],
+            ..View::default()
+        };
+        // A model on this PC: its name, and nothing leaves the PC.
+        let line = model_line(&local_on);
+        assert_eq!(line.name, CATALOG[0].name);
+        assert_eq!(line.badge, "Nothing leaves this PC");
+        assert!(line.private);
+        assert_eq!(line.badge, local_on.privacy(), "the picker's own words");
+
+        // A cloud provider: its model, and it goes online.
+        let cloud = View {
+            settings: howlpc::brain::models::ModelSettings::OpenAiCompatible {
+                base_url: "https://api.openai.com/v1".to_owned(),
+                model: "gpt-5-mini".to_owned(),
+            },
+            ..local_on.clone()
+        };
+        let line = model_line(&cloud);
+        assert_eq!(line.name, "gpt-5-mini");
+        assert_eq!(line.badge, "Goes online");
+        assert!(!line.private);
+        assert_eq!(line.badge, cloud.privacy());
+
+        // Nothing on: the picker says Off, and so does the sidebar.
+        let off = View::default();
+        assert_eq!(model_line(&off).name, "Off");
+        assert_eq!(model_line(&off).badge, "Nothing leaves this PC");
+
+        // An unreadable models.json runs nothing, and the sidebar says the same.
+        let broken = View {
+            settings_error: true,
+            ..local_on
+        };
+        assert_eq!(model_line(&broken).name, broken.in_use().name);
+    }
+
+    #[test]
+    fn the_app_layout_scales_with_dpi_and_stays_inside_the_window() {
+        for dpi in [96, 120, 144] {
+            let (width, height) = (scale(dpi, WINDOW_WIDTH), scale(dpi, WINDOW_HEIGHT));
+            for section in Section::ALL {
+                let layout = layout(width, height, dpi, section);
+                let inside = |rect: Rect| {
+                    rect.left >= 0
+                        && rect.top >= 0
+                        && rect.right <= width
+                        && rect.bottom <= height
+                        && rect.left <= rect.right
+                        && rect.top <= rect.bottom
+                };
+                for (name, rect) in [
+                    ("sidebar", layout.sidebar),
+                    ("footer", layout.footer),
+                    ("main", layout.main),
+                    ("page", layout.page),
+                    ("heading", layout.heading),
+                    ("lead", layout.lead),
+                    ("command", layout.command),
+                    ("run", layout.run),
+                    ("talk", layout.talk),
+                    ("hints", layout.hints),
+                    ("content", layout.content),
+                ] {
+                    assert!(inside(rect), "{name} {rect:?} at {dpi} dpi");
+                }
+                assert!(layout.nav.iter().all(|(_, rect)| inside(*rect)));
+                if let Some(status) = layout.status {
+                    assert!(inside(status));
+                    assert!(status.top >= layout.hints.bottom);
+                }
+                // The three controls never overlap and the field keeps room.
+                assert!(layout.command.right <= layout.run.left);
+                assert!(layout.run.right <= layout.talk.left);
+                assert!(layout.command.width() > scale(dpi, 100), "at {dpi} dpi");
+                // Rows go down the sidebar in order, above the footer.
+                for pair in layout.nav.windows(2) {
+                    assert!(pair[0].1.bottom <= pair[1].1.top);
+                }
+                assert!(layout.nav.last().unwrap().1.bottom <= layout.footer.top);
+                assert!(layout.content.top >= layout.lead.bottom);
+            }
+            // Scaling: the sidebar is its 96-dpi width in this DPI.
+            assert_eq!(
+                layout(width, height, dpi, Section::Home).sidebar.right,
+                scale(dpi, SIDEBAR)
+            );
+        }
+    }
+
+    #[test]
+    fn a_short_window_keeps_the_footer_below_the_rows() {
+        // A window shorter than the sidebar wants: rows and footer may not overlap.
+        let layout = layout(720, 300, 96, Section::Home);
+        assert!(layout.nav.last().unwrap().1.bottom <= layout.footer.top);
+        assert_eq!(layout.footer.bottom, 300);
+        assert!(layout.content.bottom <= layout.page.bottom);
+    }
+
+    #[test]
+    fn the_status_reads_without_colour_and_the_target_is_in_words() {
+        let ready = Status::default();
+        assert_eq!(ready.word, "Ready");
+        assert_eq!(ready.line(), "Nothing is running.");
+        assert_eq!(ready.stop_hint(), None);
+        assert_eq!(
+            ready.target_line(),
+            "Acting in no app window. Howl can open one."
+        );
+        let running = Status {
+            word: word(WolfState::Working),
+            line: "Step 2 of 4: Choose 'Save as'".to_owned(),
+            running: true,
+            target: Some("notes - Notepad".to_owned()),
+        };
+        assert_eq!(running.word, "Working");
+        assert_eq!(running.line(), "Step 2 of 4: Choose 'Save as'");
+        assert_eq!(running.stop_hint(), Some("Esc twice stops it"));
+        assert_eq!(running.target_line(), "Acting in notes - Notepad");
+        // Every wolf state has its own word, and all of them are distinct.
+        let words = [
+            WolfState::Idle,
+            WolfState::Listening,
+            WolfState::Working,
+            WolfState::Targeting,
+            WolfState::Asking,
+            WolfState::Done,
+            WolfState::NotConfirmed,
+            WolfState::Stopped,
+            WolfState::Error,
+        ]
+        .map(word);
+        assert_eq!(words[2], words[3], "working and targeting are both working");
+        let distinct: std::collections::HashSet<_> = words.iter().collect();
+        assert_eq!(distinct.len(), 8, "{words:?}");
+    }
+}
+
+#[cfg(windows)]
+pub use ui::{AppWindow, Event, Events};
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod ui {
+    use super::*;
+    use crate::{models_picker, models_window};
+    use std::{cell::RefCell, mem::size_of, rc::Rc};
+    use windows::{
+        Win32::{
+            Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
+            Graphics::Gdi::{
+                Arc, BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+                CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
+                CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DeleteDC, DeleteObject,
+                DrawTextW, Ellipse, EndPaint, FW_NORMAL, FW_SEMIBOLD, FillRect, GetStockObject,
+                HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, LineTo, MoveToEx, NULL_BRUSH,
+                NULL_PEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY,
+                SelectObject, SetBkMode, SetTextColor, TRANSPARENT, WHITE_BRUSH,
+            },
+            System::LibraryLoader::GetModuleHandleW,
+            UI::{
+                Controls::{DRAWITEMSTRUCT, EM_LIMITTEXT, ODS_FOCUS, ODS_SELECTED, WM_MOUSELEAVE},
+                Input::KeyboardAndMouse::{
+                    GetFocus, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+                },
+                WindowsAndMessaging::{
+                    BN_CLICKED, BS_OWNERDRAW, CREATESTRUCTW, CreateWindowExW, DefWindowProcW,
+                    EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, GWLP_USERDATA, GetClientRect,
+                    GetWindowLongPtrW, IDC_ARROW, IDC_HAND, IDCANCEL, IsWindowVisible, LoadCursorW,
+                    MINMAXINFO, MSG, MoveWindow, RegisterClassW, SW_HIDE, SW_SHOW, SendMessageW,
+                    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, WINDOW_STYLE, WM_ACTIVATE,
+                    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DRAWITEM, WM_ERASEBKGND,
+                    WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MOUSEMOVE,
+                    WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_PRINT, WM_PRINTCLIENT, WM_SETCURSOR,
+                    WM_SETFOCUS, WM_SIZE, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW,
+                    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME,
+                    WS_VISIBLE,
+                },
+            },
+        },
+        core::{PCWSTR, w},
+    };
+
+    /// The command box's edit and the two buttons beside it.
+    pub const COMMAND_ID: usize = 181;
+    pub const RUN_ID: usize = 182;
+    pub const TALK_ID: usize = 183;
+
+    const CLASS: PCWSTR = w!("HowlAppWindow");
+
+    const fn rgb(r: u32, g: u32, b: u32) -> COLORREF {
+        COLORREF(r | (g << 8) | (b << 16))
+    }
+    // The brand palette (assets/brand/README.md) with the preview's warm neutrals.
+    const INK: COLORREF = rgb(0x1F, 0x1E, 0x22);
+    const INK_2: COLORREF = rgb(0x55, 0x52, 0x5B);
+    const INK_3: COLORREF = rgb(0x6E, 0x6A, 0x75);
+    const SURFACE: COLORREF = rgb(0xFF, 0xFF, 0xFF);
+    const BG: COLORREF = rgb(0xF7, 0xF5, 0xF2);
+    const SUNK: COLORREF = rgb(0xF1, 0xEE, 0xEA);
+    const HOVER: COLORREF = rgb(0xED, 0xEA, 0xE6);
+    const ACCENT: COLORREF = rgb(0xB4, 0x46, 0x1B);
+    const ACCENT_DOWN: COLORREF = rgb(0x96, 0x37, 0x11);
+    const SIGNAL: COLORREF = rgb(0xCC, 0x51, 0x20);
+    const AMBER: COLORREF = rgb(0xF2, 0xB3, 0x3D);
+    const GREEN: COLORREF = rgb(0x2F, 0x8A, 0x57);
+    const GREEN_INK: COLORREF = rgb(0x1E, 0x6A, 0x41);
+    const AMBER_INK: COLORREF = rgb(0x7A, 0x52, 0x00);
+    const SLATE: COLORREF = rgb(0x77, 0x73, 0x7F);
+    const LINE: COLORREF = rgb(0xE4, 0xE2, 0xDF);
+    const LINE_2: COLORREF = rgb(0xED, 0xEB, 0xE8);
+    const WHITE: COLORREF = rgb(0xFF, 0xFF, 0xFF);
+
+    const CENTER: u32 = 0x01;
+    const RIGHT: u32 = 0x02;
+    const V_CENTER: u32 = 0x04;
+    const WORD_BREAK: u32 = 0x10;
+    const SINGLE: u32 = 0x20;
+    const NO_PREFIX: u32 = 0x800;
+    const END_ELLIPSIS: u32 = 0x4000;
+
+    /// What the app window tells the tray.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum Event {
+        /// Run this text as the small command box runs it.
+        Run(String),
+        /// Start or release push-to-talk.
+        Talk,
+    }
+
+    /// The queue between the app window and the tray, on the one UI thread.
+    #[derive(Clone, Default)]
+    pub struct Events {
+        queue: Rc<RefCell<Vec<Event>>>,
+    }
+
+    impl Events {
+        /// Everything the window has asked for since the last call, in order.
+        pub fn take(&self) -> Vec<Event> {
+            std::mem::take(&mut self.queue.borrow_mut())
+        }
+
+        fn push(&self, event: Event) {
+            self.queue.borrow_mut().push(event);
+        }
+    }
+
+    /// The app window's handle. The window itself lives in its `GWLP_USERDATA`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct AppWindow {
+        window: HWND,
+    }
+
+    impl AppWindow {
+        /// Make the window, hidden. It is shown only when the user opens it.
+        pub fn create(events: Events, dpi: i32) -> Option<Self> {
+            unsafe {
+                let instance: HINSTANCE = GetModuleHandleW(None).ok()?.into();
+                let class = WNDCLASSW {
+                    lpfnWndProc: Some(window_proc),
+                    hInstance: instance,
+                    hCursor: LoadCursorW(None, IDC_ARROW).ok()?,
+                    hbrBackground: HBRUSH(GetStockObject(NULL_BRUSH).0),
+                    lpszClassName: CLASS,
+                    ..Default::default()
+                };
+                let _ = RegisterClassW(&class);
+                let state = Box::new(State {
+                    events,
+                    app: RefCell::new(App::new(dpi)?),
+                });
+                let pointer = Box::into_raw(state);
+                let style = WINDOW_STYLE(
+                    WS_CAPTION.0
+                        | WS_SYSMENU.0
+                        | WS_MINIMIZEBOX.0
+                        | WS_MAXIMIZEBOX.0
+                        | WS_THICKFRAME.0,
+                );
+                let mut frame = RECT {
+                    right: scale(dpi, WINDOW_WIDTH),
+                    bottom: scale(dpi, WINDOW_HEIGHT),
+                    ..Default::default()
+                };
+                let ex = WS_EX_TOOLWINDOW;
+                let _ = windows::Win32::UI::WindowsAndMessaging::AdjustWindowRectEx(
+                    &mut frame, style, false, ex,
+                );
+                let (width, height) = (frame.right - frame.left, frame.bottom - frame.top);
+                let mut work = RECT::default();
+                let placed = windows::Win32::UI::WindowsAndMessaging::SystemParametersInfoW(
+                    windows::Win32::UI::WindowsAndMessaging::SPI_GETWORKAREA,
+                    0,
+                    Some((&mut work as *mut RECT).cast()),
+                    windows::Win32::UI::WindowsAndMessaging::SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+                )
+                .is_ok();
+                let (x, y) = if placed {
+                    models_window::place(
+                        [work.left, work.top, work.right, work.bottom],
+                        width,
+                        height,
+                    )
+                } else {
+                    (0, 0)
+                };
+                match CreateWindowExW(
+                    ex,
+                    CLASS,
+                    w!("Howl"),
+                    style,
+                    x,
+                    y,
+                    width,
+                    height,
+                    None,
+                    None,
+                    Some(instance),
+                    Some(pointer as *mut _),
+                ) {
+                    Ok(window) => Some(AppWindow { window }),
+                    Err(_) => {
+                        drop(Box::from_raw(pointer));
+                        None
+                    }
+                }
+            }
+        }
+
+        pub fn hwnd(self) -> HWND {
+            self.window
+        }
+
+        /// Show and bring to the front. Only the user's own click calls this.
+        pub fn open(self) {
+            unsafe {
+                let _ = ShowWindow(self.window, SW_SHOW);
+                let _ = SetForegroundWindow(self.window);
+                if let Some(app) = app_of(self.window)
+                    && let Ok(app) = app.try_borrow()
+                {
+                    let _ = SetFocus(Some(app.command));
+                }
+            }
+        }
+
+        /// Hide it. Everything it holds is kept for the next open.
+        pub fn hide(self) {
+            unsafe {
+                let _ = ShowWindow(self.window, SW_HIDE);
+            }
+        }
+
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub fn is_visible(self) -> bool {
+            unsafe { IsWindowVisible(self.window).as_bool() }
+        }
+
+        /// What the tray last showed. Only repaints: never brings the window forward.
+        pub fn set_status(self, status: Status) {
+            if let Some(app) = app_of(self.window)
+                && let Ok(mut app) = app.try_borrow_mut()
+            {
+                if app.status == status {
+                    return;
+                }
+                app.status = status;
+                unsafe {
+                    let _ = InvalidateRect(Some(self.window), None, false);
+                }
+            }
+        }
+
+        /// Which section is shown.
+        #[cfg(test)]
+        pub fn section(self) -> Option<Section> {
+            app_of(self.window).and_then(|app| app.try_borrow().ok().map(|app| app.section))
+        }
+
+        /// What the window shows, for a test or the render harness.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub fn status(self) -> Option<Status> {
+            app_of(self.window).and_then(|app| app.try_borrow().ok().map(|app| app.status.clone()))
+        }
+
+        /// The embedded picker, for tests.
+        #[cfg(test)]
+        pub fn picker(self) -> HWND {
+            app_of(self.window)
+                .and_then(|app| app.try_borrow().ok().map(|app| app.picker))
+                .unwrap_or_default()
+        }
+
+        /// The command box's edit, for tests.
+        #[cfg(test)]
+        pub fn command(self) -> HWND {
+            app_of(self.window)
+                .and_then(|app| app.try_borrow().ok().map(|app| app.command))
+                .unwrap_or_default()
+        }
+
+        /// Tab, Enter and the picker's keys, before the window's own handling.
+        pub fn dialog_message(self, msg: &MSG) -> bool {
+            let picker = app_of(self.window)
+                .and_then(|app| app.try_borrow().ok().map(|app| app.picker))
+                .unwrap_or_default();
+            !picker.is_invalid() && models_picker::dialog_message(picker, msg)
+        }
+    }
+
+    struct Fonts {
+        heading: HFONT,
+        strong: HFONT,
+        body: HFONT,
+        small: HFONT,
+        tiny: HFONT,
+        button: HFONT,
+        mono: HFONT,
+    }
+
+    impl Drop for Fonts {
+        fn drop(&mut self) {
+            unsafe {
+                for font in [
+                    self.heading,
+                    self.strong,
+                    self.body,
+                    self.small,
+                    self.tiny,
+                    self.button,
+                    self.mono,
+                ] {
+                    let _ = DeleteObject(HGDIOBJ(font.0));
+                }
+            }
+        }
+    }
+
+    fn font(dpi: i32, size: i32, weight: i32, face: PCWSTR) -> HFONT {
+        unsafe {
+            CreateFontW(
+                -scale(dpi, size),
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                DEFAULT_PITCH.0.into(),
+                face,
+            )
+        }
+    }
+
+    struct App {
+        window: HWND,
+        dpi: i32,
+        fonts: Fonts,
+        section: Section,
+        status: Status,
+        command: HWND,
+        run: HWND,
+        talk: HWND,
+        picker: HWND,
+        hover: Option<Section>,
+        leaving: bool,
+    }
+
+    impl App {
+        fn new(dpi: i32) -> Option<Self> {
+            Some(Self {
+                window: HWND::default(),
+                dpi,
+                fonts: Fonts {
+                    heading: font(dpi, 20, FW_SEMIBOLD.0 as i32, w!("Segoe UI")),
+                    strong: font(dpi, 14, FW_SEMIBOLD.0 as i32, w!("Segoe UI")),
+                    body: font(dpi, 14, FW_NORMAL.0 as i32, w!("Segoe UI")),
+                    small: font(dpi, 13, FW_NORMAL.0 as i32, w!("Segoe UI")),
+                    tiny: font(dpi, 12, FW_NORMAL.0 as i32, w!("Segoe UI")),
+                    button: font(dpi, 14, FW_SEMIBOLD.0 as i32, w!("Segoe UI")),
+                    mono: font(dpi, 12, FW_NORMAL.0 as i32, w!("Consolas")),
+                },
+                section: Section::Home,
+                status: Status::default(),
+                command: HWND::default(),
+                run: HWND::default(),
+                talk: HWND::default(),
+                picker: HWND::default(),
+                hover: None,
+                leaving: false,
+            })
+        }
+
+        fn layout(&self) -> Layout {
+            let mut client = RECT::default();
+            let _ = unsafe { GetClientRect(self.window, &mut client) };
+            layout(client.right, client.bottom, self.dpi, self.section)
+        }
+
+        fn set_section(&mut self, section: Section) {
+            if self.section == section {
+                return;
+            }
+            self.section = section;
+            self.layout_children();
+            unsafe {
+                let _ = InvalidateRect(Some(self.window), None, true);
+            }
+        }
+
+        fn layout_children(&self) {
+            let layout = self.layout();
+            let s = |value: i32| scale(self.dpi, value);
+            unsafe {
+                MoveWindow(
+                    self.command,
+                    layout.command.left + s(8),
+                    layout.command.top + s(7),
+                    (layout.command.width() - s(16)).max(0),
+                    s(22),
+                    true,
+                )
+                .ok();
+                MoveWindow(
+                    self.run,
+                    layout.run.left,
+                    layout.run.top,
+                    layout.run.width(),
+                    layout.run.height(),
+                    true,
+                )
+                .ok();
+                MoveWindow(
+                    self.talk,
+                    layout.talk.left,
+                    layout.talk.top,
+                    layout.talk.width(),
+                    layout.talk.height(),
+                    true,
+                )
+                .ok();
+                if !self.picker.is_invalid() {
+                    let shown = self.section == Section::Models;
+                    let _ = ShowWindow(self.picker, if shown { SW_SHOW } else { SW_HIDE });
+                    if shown {
+                        MoveWindow(
+                            self.picker,
+                            layout.content.left,
+                            layout.content.top,
+                            layout.content.width(),
+                            layout.content.height(),
+                            true,
+                        )
+                        .ok();
+                    }
+                }
+            }
+        }
+
+        fn paint(&self, hdc: HDC, client: RECT) {
+            let all = Rect {
+                left: 0,
+                top: 0,
+                right: client.right,
+                bottom: client.bottom,
+            };
+            fill(hdc, all, SURFACE);
+            self.paint_sidebar(hdc);
+            self.paint_page(hdc);
+        }
+
+        fn paint_sidebar(&self, hdc: HDC) {
+            let layout = self.layout();
+            let s = |value: i32| scale(self.dpi, value);
+            fill(hdc, layout.sidebar, BG);
+            fill(
+                hdc,
+                Rect {
+                    left: layout.sidebar.right - 1,
+                    top: 0,
+                    right: layout.sidebar.right,
+                    bottom: layout.sidebar.bottom,
+                },
+                LINE_2,
+            );
+            for (section, rect) in &layout.nav {
+                let selected = *section == self.section;
+                if selected {
+                    round_fill(hdc, *rect, SURFACE, s(4));
+                    frame(hdc, *rect, LINE_2, s(4));
+                    round_fill(
+                        hdc,
+                        Rect {
+                            left: rect.left,
+                            top: rect.top + s(10),
+                            right: rect.left + s(3),
+                            bottom: rect.bottom - s(10),
+                        },
+                        ACCENT,
+                        s(2),
+                    );
+                } else if self.hover == Some(*section) {
+                    round_fill(hdc, *rect, HOVER, s(4));
+                }
+                let color = if selected { INK } else { INK_2 };
+                let icon = Rect {
+                    left: rect.left + s(12),
+                    top: rect.top + s(10),
+                    right: rect.left + s(28),
+                    bottom: rect.top + s(26),
+                };
+                self.paint_icon(hdc, *section, icon, color);
+                draw(
+                    hdc,
+                    if selected {
+                        self.fonts.strong
+                    } else {
+                        self.fonts.body
+                    },
+                    color,
+                    Rect {
+                        left: rect.left + s(36),
+                        right: rect.right - s(8),
+                        ..*rect
+                    },
+                    section.title(),
+                    SINGLE | V_CENTER | END_ELLIPSIS,
+                );
+            }
+            self.paint_footer(hdc, layout.footer);
+        }
+
+        fn paint_footer(&self, hdc: HDC, footer: Rect) {
+            let s = |value: i32| scale(self.dpi, value);
+            fill(
+                hdc,
+                Rect {
+                    left: footer.left,
+                    top: footer.top,
+                    right: footer.right,
+                    bottom: footer.top + 1,
+                },
+                LINE_2,
+            );
+            let line = ModelLine::of(&models_window::in_use_now());
+            let left = footer.left + s(16);
+            let right = footer.right - s(12);
+            let mut top = footer.top + s(10);
+            draw(
+                hdc,
+                self.fonts.small,
+                INK_2,
+                row(left, top, right, s(16)),
+                "Model in use",
+                SINGLE,
+            );
+            top += s(17);
+            draw(
+                hdc,
+                self.fonts.strong,
+                INK,
+                row(left, top, right, s(18)),
+                &line.name,
+                SINGLE | END_ELLIPSIS,
+            );
+            top += s(20);
+            self.paint_badge(hdc, row(left, top, right, s(16)), &line);
+        }
+
+        /// The lock or cloud and its words, as the picker's in-use line has them.
+        fn paint_badge(&self, hdc: HDC, rect: Rect, line: &ModelLine) {
+            let s = |value: i32| scale(self.dpi, value);
+            let private = line.private;
+            let color = if private { GREEN_INK } else { AMBER_INK };
+            let icon = Rect {
+                left: rect.left,
+                top: rect.top + s(2),
+                right: rect.left + s(13),
+                bottom: rect.top + s(15),
+            };
+            unsafe {
+                let pen = CreatePen(PS_SOLID, s(1).max(1), color);
+                let old = SelectObject(hdc, HGDIOBJ(pen.0));
+                let empty = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                if private {
+                    let _ = RoundRect(
+                        hdc,
+                        icon.left + s(3),
+                        icon.top + s(6),
+                        icon.right - s(3),
+                        icon.bottom,
+                        s(2),
+                        s(2),
+                    );
+                    let _ = Arc(
+                        hdc,
+                        icon.left + s(4),
+                        icon.top + s(1),
+                        icon.right - s(4),
+                        icon.top + s(9),
+                        icon.right - s(4),
+                        icon.top + s(5),
+                        icon.left + s(4),
+                        icon.top + s(5),
+                    );
+                } else {
+                    let _ = RoundRect(
+                        hdc,
+                        icon.left,
+                        icon.top + s(7),
+                        icon.right,
+                        icon.bottom,
+                        s(4),
+                        s(4),
+                    );
+                    let _ = Ellipse(
+                        hdc,
+                        icon.left + s(3),
+                        icon.top + s(1),
+                        icon.left + s(11),
+                        icon.top + s(9),
+                    );
+                }
+                SelectObject(hdc, empty);
+                SelectObject(hdc, old);
+                let _ = DeleteObject(HGDIOBJ(pen.0));
+            }
+            draw(
+                hdc,
+                self.fonts.small,
+                color,
+                Rect {
+                    left: rect.left + s(17),
+                    ..rect
+                },
+                line.badge,
+                SINGLE | V_CENTER,
+            );
+        }
+
+        /// The section's icon in outline: a house, log lines, a chip, sliders.
+        fn paint_icon(&self, hdc: HDC, section: Section, rect: Rect, color: COLORREF) {
+            let s = |value: i32| scale(self.dpi, value);
+            let (left, top) = (rect.left, rect.top);
+            let at = |x: i32, y: i32| (left + s(x), top + s(y));
+            unsafe {
+                let pen = CreatePen(PS_SOLID, s(1).max(1), color);
+                let old = SelectObject(hdc, HGDIOBJ(pen.0));
+                let empty = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                match section {
+                    Section::Home => {
+                        let (x, y) = at(2, 7);
+                        let (x2, y2) = at(14, 7);
+                        let _ = MoveToEx(hdc, x, y, None);
+                        let (mx, my) = at(8, 2);
+                        let _ = LineTo(hdc, mx, my);
+                        let _ = LineTo(hdc, x2, y2);
+                        let (wl, wt) = at(4, 7);
+                        let (wr, wb) = at(12, 14);
+                        let _ = MoveToEx(hdc, wl, wt, None);
+                        let _ = LineTo(hdc, wl, wb);
+                        let _ = LineTo(hdc, wr, wb);
+                        let _ = LineTo(hdc, wr, wt);
+                        let (dl, dt) = at(7, 10);
+                        let (dr, db) = at(9, 14);
+                        let _ = MoveToEx(hdc, dl, dt, None);
+                        let _ = LineTo(hdc, dr, dt);
+                        let _ = LineTo(hdc, dr, db);
+                    }
+                    Section::ActivityLog => {
+                        for row in [4, 8, 12] {
+                            let (x, y) = at(5, row);
+                            let (x2, _) = at(14, row);
+                            let _ = MoveToEx(hdc, x, y, None);
+                            let _ = LineTo(hdc, x2, y);
+                            let (dx, dy) = at(2, row);
+                            let _ = Ellipse(hdc, dx, dy - s(1), dx + s(1), dy);
+                        }
+                    }
+                    Section::Models => {
+                        let (x, y) = at(3, 3);
+                        let (x2, y2) = at(13, 13);
+                        let _ = RoundRect(hdc, x, y, x2, y2, s(2), s(2));
+                        let (ix, iy) = at(6, 6);
+                        let (ix2, iy2) = at(10, 10);
+                        let _ = RoundRect(hdc, ix, iy, ix2, iy2, s(1), s(1));
+                        for (a, b, c, d) in [
+                            (7, 0, 7, 3),
+                            (9, 0, 9, 3),
+                            (7, 13, 7, 16),
+                            (9, 13, 9, 16),
+                            (0, 7, 3, 7),
+                            (0, 9, 3, 9),
+                            (13, 7, 16, 7),
+                            (13, 9, 16, 9),
+                        ] {
+                            let (p, q) = at(a, b);
+                            let (p2, q2) = at(c, d);
+                            let _ = MoveToEx(hdc, p, q, None);
+                            let _ = LineTo(hdc, p2, q2);
+                        }
+                    }
+                    Section::Settings => {
+                        for (row, knob) in [(5, 10), (9, 5), (13, 12)] {
+                            let (x, y) = at(2, row);
+                            let (x2, _) = at(14, row);
+                            let _ = MoveToEx(hdc, x, y, None);
+                            let _ = LineTo(hdc, x2, y);
+                            let (kx, ky) = at(knob, row - 2);
+                            let _ = Ellipse(hdc, kx, ky, kx + s(4), ky + s(4));
+                        }
+                    }
+                }
+                SelectObject(hdc, empty);
+                SelectObject(hdc, old);
+                let _ = DeleteObject(HGDIOBJ(pen.0));
+            }
+        }
+
+        fn paint_page(&self, hdc: HDC) {
+            let layout = self.layout();
+            let s = |value: i32| scale(self.dpi, value);
+            draw(
+                hdc,
+                self.fonts.heading,
+                INK,
+                layout.heading,
+                self.section.title(),
+                SINGLE | V_CENTER,
+            );
+            draw(
+                hdc,
+                self.fonts.body,
+                INK_2,
+                layout.lead,
+                self.section.lead(),
+                SINGLE | END_ELLIPSIS,
+            );
+            match self.section {
+                Section::Home => {
+                    let focused = unsafe { GetFocus() } == self.command;
+                    let edge = if focused { ACCENT } else { INK_3 };
+                    frame(hdc, layout.command, edge, s(4));
+                    fill(
+                        hdc,
+                        Rect {
+                            left: layout.command.left,
+                            top: layout.command.bottom - s(2),
+                            right: layout.command.right,
+                            bottom: layout.command.bottom,
+                        },
+                        edge,
+                    );
+                    let hints = format!(
+                        "{} · Ctrl+Alt+Space: tap to type, hold to talk",
+                        self.status.target_line()
+                    );
+                    draw(
+                        hdc,
+                        self.fonts.small,
+                        INK_2,
+                        layout.hints,
+                        &hints,
+                        SINGLE | END_ELLIPSIS,
+                    );
+                    if let Some(status) = layout.status {
+                        self.paint_status(hdc, status);
+                    }
+                }
+                Section::Models => {}
+                other => {
+                    if let Some(text) = other.placeholder() {
+                        draw(
+                            hdc,
+                            self.fonts.body,
+                            INK_2,
+                            layout.content,
+                            text,
+                            WORD_BREAK,
+                        );
+                    }
+                }
+            }
+        }
+
+        fn paint_status(&self, hdc: HDC, rect: Rect) {
+            let s = |value: i32| scale(self.dpi, value);
+            round_fill(hdc, rect, SUNK, s(8));
+            let circle = Rect {
+                left: rect.left + s(12),
+                top: rect.top + s(12),
+                right: rect.left + s(36),
+                bottom: rect.top + s(36),
+            };
+            let color = match self.status.word {
+                "Done" => GREEN,
+                "Working" | "Listening" => SIGNAL,
+                "Waiting for you" | "Not confirmed" => AMBER,
+                "Stopped" | "Problem" => INK,
+                _ => SLATE,
+            };
+            unsafe {
+                let brush = CreateSolidBrush(color);
+                let old = SelectObject(hdc, HGDIOBJ(brush.0));
+                let pen = SelectObject(hdc, GetStockObject(NULL_PEN));
+                let _ = Ellipse(hdc, circle.left, circle.top, circle.right, circle.bottom);
+                SelectObject(hdc, pen);
+                SelectObject(hdc, old);
+                let _ = DeleteObject(HGDIOBJ(brush.0));
+            }
+            let glyph = match self.status.word {
+                "Done" => "✓",
+                "Working" => "▶",
+                "Listening" => "●",
+                "Waiting for you" => "?",
+                "Not confirmed" => "!",
+                "Stopped" => "■",
+                "Problem" => "!",
+                _ => "○",
+            };
+            draw(
+                hdc,
+                self.fonts.tiny,
+                if matches!(self.status.word, "Waiting for you" | "Not confirmed") {
+                    INK
+                } else {
+                    WHITE
+                },
+                circle,
+                glyph,
+                SINGLE | V_CENTER | CENTER,
+            );
+            let left = circle.right + s(12);
+            draw(
+                hdc,
+                self.fonts.strong,
+                INK,
+                row(left, rect.top + s(10), rect.right - s(12), s(20)),
+                self.status.word,
+                SINGLE | V_CENTER,
+            );
+            draw(
+                hdc,
+                self.fonts.small,
+                INK_2,
+                row(left, rect.top + s(32), rect.right - s(12), s(20)),
+                self.status.line(),
+                SINGLE | END_ELLIPSIS,
+            );
+            if let Some(hint) = self.status.stop_hint() {
+                draw(
+                    hdc,
+                    self.fonts.small,
+                    ACCENT,
+                    row(left, rect.top + s(32), rect.right - s(12), s(20)),
+                    hint,
+                    SINGLE | V_CENTER | RIGHT,
+                );
+            }
+        }
+
+        fn draw_button(&self, button: &DRAWITEMSTRUCT) {
+            let rect = Rect {
+                left: button.rcItem.left,
+                top: button.rcItem.top,
+                right: button.rcItem.right,
+                bottom: button.rcItem.bottom,
+            };
+            let s = |value: i32| scale(self.dpi, value);
+            let hdc = button.hDC;
+            let pressed = button.itemState.0 & ODS_SELECTED.0 != 0;
+            let focus = button.itemState.0 & ODS_FOCUS.0 != 0;
+            match button.CtlID as usize {
+                RUN_ID => {
+                    round_fill(hdc, rect, if pressed { ACCENT_DOWN } else { ACCENT }, s(4));
+                    draw(
+                        hdc,
+                        self.fonts.button,
+                        WHITE,
+                        inset(rect, s(8), 0),
+                        "Run",
+                        SINGLE | V_CENTER | CENTER,
+                    );
+                }
+                TALK_ID => {
+                    round_fill(hdc, rect, SURFACE, s(4));
+                    frame(hdc, rect, LINE, s(4));
+                    draw(
+                        hdc,
+                        self.fonts.button,
+                        INK,
+                        inset(rect, s(8), 0),
+                        "Push to talk",
+                        SINGLE | V_CENTER | CENTER,
+                    );
+                }
+                _ => {}
+            }
+            if focus {
+                focus_ring(hdc, rect, self.dpi);
+            }
+        }
+    }
+
+    struct State {
+        events: Events,
+        app: RefCell<App>,
+    }
+
+    fn app_of<'a>(window: HWND) -> Option<&'a RefCell<App>> {
+        let pointer = unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) } as *const State;
+        unsafe { pointer.as_ref().map(|state| &state.app) }
+    }
+
+    fn state_of<'a>(window: HWND) -> Option<&'a State> {
+        let pointer = unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) } as *const State;
+        unsafe { pointer.as_ref() }
+    }
+
+    fn text(window: HWND) -> String {
+        unsafe {
+            let mut buffer = vec![
+                0u16;
+                windows::Win32::UI::WindowsAndMessaging::GetWindowTextLengthW(window).max(0)
+                    as usize
+                    + 1
+            ];
+            let len = windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(window, &mut buffer)
+                .max(0) as usize;
+            String::from_utf16_lossy(&buffer[..len])
+        }
+    }
+
+    unsafe extern "system" fn window_proc(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe {
+            match message {
+                WM_NCCREATE => {
+                    let create = &*(lparam.0 as *const CREATESTRUCTW);
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+                    if let Some(state) = state_of(hwnd)
+                        && let Ok(mut app) = state.app.try_borrow_mut()
+                    {
+                        app.window = hwnd;
+                    }
+                    return DefWindowProcW(hwnd, message, wparam, lparam);
+                }
+                WM_CREATE => {
+                    if let Some(state) = state_of(hwnd)
+                        && let Ok(mut app) = state.app.try_borrow_mut()
+                    {
+                        let instance = GetModuleHandleW(None).unwrap_or_default().into();
+                        app.command = CreateWindowExW(
+                            Default::default(),
+                            w!("EDIT"),
+                            PCWSTR::null(),
+                            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                            0,
+                            0,
+                            0,
+                            0,
+                            Some(hwnd),
+                            Some(windows::Win32::UI::WindowsAndMessaging::HMENU(
+                                COMMAND_ID as *mut _,
+                            )),
+                            Some(instance),
+                            None,
+                        )
+                        .unwrap_or_default();
+                        SendMessageW(
+                            app.command,
+                            windows::Win32::UI::WindowsAndMessaging::WM_SETFONT,
+                            Some(WPARAM(app.fonts.body.0 as usize)),
+                            Some(LPARAM(1)),
+                        );
+                        SendMessageW(app.command, EM_LIMITTEXT, Some(WPARAM(512)), None);
+                        app.run = create_button(hwnd, instance, RUN_ID, app.fonts.button);
+                        app.talk = create_button(hwnd, instance, TALK_ID, app.fonts.button);
+                        let layout = app.layout();
+                        app.picker =
+                            models_window::embed(hwnd, layout.content, app.dpi).unwrap_or_default();
+                        app.layout_children();
+                    }
+                }
+                WM_SIZE => {
+                    if let Some(state) = state_of(hwnd)
+                        && let Ok(app) = state.app.try_borrow()
+                    {
+                        app.layout_children();
+                        let _ = InvalidateRect(Some(hwnd), None, true);
+                    }
+                }
+                WM_GETMINMAXINFO => {
+                    if let Some(state) = state_of(hwnd)
+                        && let Ok(app) = state.app.try_borrow()
+                    {
+                        let info = &mut *(lparam.0 as *mut MINMAXINFO);
+                        info.ptMinTrackSize.x = scale(app.dpi, MIN_WIDTH);
+                        info.ptMinTrackSize.y = scale(app.dpi, MIN_HEIGHT);
+                        return LRESULT(0);
+                    }
+                }
+                WM_ERASEBKGND => return LRESULT(1),
+                WM_PAINT => {
+                    let mut paint = PAINTSTRUCT::default();
+                    let hdc = BeginPaint(hwnd, &mut paint);
+                    let mut client = RECT::default();
+                    let _ = GetClientRect(hwnd, &mut client);
+                    let memory = CreateCompatibleDC(Some(hdc));
+                    let bitmap = CreateCompatibleBitmap(hdc, client.right, client.bottom);
+                    let old = SelectObject(memory, HGDIOBJ(bitmap.0));
+                    if let Some(app) = app_of(hwnd)
+                        && let Ok(app) = app.try_borrow()
+                    {
+                        app.paint(memory, client);
+                    }
+                    let _ = BitBlt(
+                        hdc,
+                        0,
+                        0,
+                        client.right,
+                        client.bottom,
+                        Some(memory),
+                        0,
+                        0,
+                        SRCCOPY,
+                    );
+                    SelectObject(memory, old);
+                    let _ = DeleteObject(HGDIOBJ(bitmap.0));
+                    let _ = DeleteDC(memory);
+                    let _ = EndPaint(hwnd, &paint);
+                }
+                WM_PRINTCLIENT => {
+                    let mut client = RECT::default();
+                    let _ = GetClientRect(hwnd, &mut client);
+                    if let Some(app) = app_of(hwnd)
+                        && let Ok(app) = app.try_borrow()
+                    {
+                        app.paint(HDC(wparam.0 as *mut _), client);
+                    }
+                }
+                WM_PRINT => return DefWindowProcW(hwnd, message, wparam, lparam),
+                WM_DRAWITEM => {
+                    let draw = &*(lparam.0 as *const DRAWITEMSTRUCT);
+                    if let Some(app) = app_of(hwnd)
+                        && let Ok(app) = app.try_borrow()
+                    {
+                        app.draw_button(draw);
+                    }
+                    return LRESULT(1);
+                }
+                WM_COMMAND => {
+                    let id = wparam.0 & 0xffff;
+                    let code = (wparam.0 >> 16) as u32;
+                    if let Some(state) = state_of(hwnd) {
+                        if id == COMMAND_ID && (code == EN_SETFOCUS || code == EN_KILLFOCUS) {
+                            let _ = InvalidateRect(Some(hwnd), None, true);
+                        } else if id == RUN_ID && code == BN_CLICKED {
+                            let text = text_of(state).trim().to_owned();
+                            if !text.is_empty() {
+                                state.events.push(Event::Run(text));
+                            }
+                        } else if id == TALK_ID && code == BN_CLICKED {
+                            state.events.push(Event::Talk);
+                        } else if id == IDCANCEL.0 as usize
+                            && let Ok(app) = state.app.try_borrow()
+                            && !app.status.running
+                        {
+                            let _ = ShowWindow(hwnd, SW_HIDE);
+                        }
+                    }
+                }
+                WM_KEYDOWN => {
+                    if wparam.0 == windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE.0 as usize
+                        && let Some(state) = state_of(hwnd)
+                        && let Ok(app) = state.app.try_borrow()
+                        && !app.status.running
+                    {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                }
+                WM_CLOSE => {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+                WM_ACTIVATE | WM_SETFOCUS | WM_KILLFOCUS => {
+                    let _ = InvalidateRect(Some(hwnd), None, true);
+                }
+                WM_MOUSEMOVE => {
+                    let (x, y) = point(lparam);
+                    if let Some(state) = state_of(hwnd)
+                        && let Ok(mut app) = state.app.try_borrow_mut()
+                    {
+                        let layout = app.layout();
+                        let hover = layout
+                            .nav
+                            .iter()
+                            .find(|(_, rect)| rect.contains(x, y))
+                            .map(|(section, _)| *section);
+                        if app.hover != hover {
+                            app.hover = hover;
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                        if hover.is_some() && !app.leaving {
+                            app.leaving = true;
+                            let mut track = TRACKMOUSEEVENT {
+                                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                                dwFlags: TME_LEAVE,
+                                hwndTrack: hwnd,
+                                dwHoverTime: 0,
+                            };
+                            let _ = TrackMouseEvent(&mut track);
+                        }
+                    }
+                }
+                WM_MOUSELEAVE => {
+                    if let Some(state) = state_of(hwnd)
+                        && let Ok(mut app) = state.app.try_borrow_mut()
+                    {
+                        app.leaving = false;
+                        app.hover = None;
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+                WM_LBUTTONDOWN => {
+                    let (x, y) = point(lparam);
+                    if let Some(state) = state_of(hwnd)
+                        && let Ok(mut app) = state.app.try_borrow_mut()
+                    {
+                        let layout = app.layout();
+                        let section = layout
+                            .nav
+                            .iter()
+                            .find(|(_, rect)| rect.contains(x, y))
+                            .map(|(section, _)| *section);
+                        if let Some(section) = section {
+                            app.set_section(section);
+                        }
+                    }
+                }
+                WM_SETCURSOR => {
+                    let hand = state_of(hwnd)
+                        .and_then(|state| {
+                            state.app.try_borrow().ok().map(|app| app.hover.is_some())
+                        })
+                        .unwrap_or(false);
+                    let cursor = LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW })
+                        .unwrap_or_default();
+                    windows::Win32::UI::WindowsAndMessaging::SetCursor(Some(cursor));
+                    return LRESULT(1);
+                }
+                WM_CTLCOLOREDIT => {
+                    let hdc = HDC(wparam.0 as *mut _);
+                    SetTextColor(hdc, INK);
+                    SetBkMode(hdc, TRANSPARENT);
+                    return LRESULT(GetStockObject(WHITE_BRUSH).0 as isize);
+                }
+                WM_NCDESTROY => {
+                    let pointer = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    if pointer != 0 {
+                        drop(Box::from_raw(pointer as *mut State));
+                    }
+                }
+                _ => return DefWindowProcW(hwnd, message, wparam, lparam),
+            }
+            LRESULT(0)
+        }
+    }
+
+    fn text_of(state: &State) -> String {
+        state
+            .app
+            .try_borrow()
+            .ok()
+            .map(|app| text(app.command))
+            .unwrap_or_default()
+    }
+
+    fn create_button(parent: HWND, instance: HINSTANCE, id: usize, font: HFONT) -> HWND {
+        unsafe {
+            let button = CreateWindowExW(
+                Default::default(),
+                w!("BUTTON"),
+                PCWSTR::null(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
+                0,
+                0,
+                0,
+                0,
+                Some(parent),
+                Some(windows::Win32::UI::WindowsAndMessaging::HMENU(id as *mut _)),
+                Some(instance),
+                None,
+            )
+            .unwrap_or_default();
+            SendMessageW(
+                button,
+                windows::Win32::UI::WindowsAndMessaging::WM_SETFONT,
+                Some(WPARAM(font.0 as usize)),
+                Some(LPARAM(1)),
+            );
+            button
+        }
+    }
+
+    fn point(lparam: LPARAM) -> (i32, i32) {
+        let x = (lparam.0 & 0xffff) as u16 as i16 as i32;
+        let y = ((lparam.0 >> 16) & 0xffff) as u16 as i16 as i32;
+        (x, y)
+    }
+
+    fn row(left: i32, top: i32, right: i32, height: i32) -> Rect {
+        Rect {
+            left,
+            top,
+            right,
+            bottom: top + height,
+        }
+    }
+
+    fn inset(rect: Rect, x: i32, y: i32) -> Rect {
+        Rect {
+            left: rect.left + x,
+            top: rect.top + y,
+            right: rect.right - x,
+            bottom: rect.bottom - y,
+        }
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    fn fill(hdc: HDC, rect: Rect, color: COLORREF) {
+        unsafe {
+            let brush = CreateSolidBrush(color);
+            let rect = RECT {
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom,
+            };
+            FillRect(hdc, &rect, brush);
+            let _ = DeleteObject(HGDIOBJ(brush.0));
+        }
+    }
+
+    fn round_fill(hdc: HDC, rect: Rect, color: COLORREF, radius: i32) {
+        unsafe {
+            let brush = CreateSolidBrush(color);
+            let old = SelectObject(hdc, HGDIOBJ(brush.0));
+            let pen = SelectObject(hdc, GetStockObject(NULL_PEN));
+            let _ = RoundRect(
+                hdc,
+                rect.left,
+                rect.top,
+                rect.right,
+                rect.bottom,
+                radius,
+                radius,
+            );
+            SelectObject(hdc, pen);
+            SelectObject(hdc, old);
+            let _ = DeleteObject(HGDIOBJ(brush.0));
+        }
+    }
+
+    fn frame(hdc: HDC, rect: Rect, color: COLORREF, radius: i32) {
+        unsafe {
+            let pen = CreatePen(PS_SOLID, 1, color);
+            let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+            let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            let _ = RoundRect(
+                hdc,
+                rect.left,
+                rect.top,
+                rect.right,
+                rect.bottom,
+                radius,
+                radius,
+            );
+            SelectObject(hdc, old_brush);
+            SelectObject(hdc, old_pen);
+            let _ = DeleteObject(HGDIOBJ(pen.0));
+        }
+    }
+
+    fn draw(hdc: HDC, font: HFONT, color: COLORREF, rect: Rect, text: &str, flags: u32) {
+        if text.is_empty() {
+            return;
+        }
+        unsafe {
+            let old = SelectObject(hdc, HGDIOBJ(font.0));
+            SetTextColor(hdc, color);
+            SetBkMode(hdc, TRANSPARENT);
+            let mut text = wide(text);
+            let mut rect = RECT {
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom,
+            };
+            DrawTextW(
+                hdc,
+                &mut text,
+                &mut rect,
+                windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT(flags | NO_PREFIX),
+            );
+            SelectObject(hdc, old);
+        }
+    }
+
+    fn focus_ring(hdc: HDC, rect: Rect, dpi: i32) {
+        unsafe {
+            let pen = CreatePen(PS_SOLID, 2, ACCENT);
+            let old = SelectObject(hdc, HGDIOBJ(pen.0));
+            let empty = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            let inset = scale(dpi, 3);
+            let _ = RoundRect(
+                hdc,
+                rect.left + inset,
+                rect.top + inset,
+                rect.right - inset,
+                rect.bottom - inset,
+                scale(dpi, 8),
+                scale(dpi, 8),
+            );
+            SelectObject(hdc, empty);
+            SelectObject(hdc, old);
+            let _ = DeleteObject(HGDIOBJ(pen.0));
+        }
+    }
+}
+
+#[cfg(all(windows, test))]
+#[allow(unsafe_code)]
+mod ui_tests {
+    use super::ui::{AppWindow, Events};
+    use super::*;
+    use crate::models_window;
+    use std::path::PathBuf;
+    use windows::Win32::{
+        Foundation::{LPARAM, RECT, WPARAM},
+        Graphics::Gdi::{RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow},
+        UI::{
+            Input::KeyboardAndMouse::VK_UP,
+            WindowsAndMessaging::{
+                GetClientRect, SendMessageW, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDOWN,
+            },
+        },
+    };
+
+    fn open(dpi: i32) -> AppWindow {
+        let window = AppWindow::create(Events::default(), dpi).expect("the app window");
+        window.open();
+        window
+    }
+
+    fn client(window: AppWindow) -> (i32, i32) {
+        let mut rect = RECT::default();
+        let _ = unsafe { GetClientRect(window.hwnd(), &mut rect) };
+        (rect.right, rect.bottom)
+    }
+
+    /// A click in the middle of `rect`, as the mouse sends it.
+    fn click(window: AppWindow, rect: Rect) {
+        let x = (rect.left + rect.right) / 2;
+        let y = (rect.top + rect.bottom) / 2;
+        let packed = ((y as isize) << 16) | (x as isize & 0xffff);
+        unsafe {
+            SendMessageW(
+                window.hwnd(),
+                WM_LBUTTONDOWN,
+                Some(WPARAM(0)),
+                Some(LPARAM(packed)),
+            );
+        }
+    }
+
+    fn models_row(window: AppWindow) -> Rect {
+        let (width, height) = client(window);
+        layout(width, height, 96, Section::Home).nav[2].1
+    }
+
+    #[test]
+    fn closing_and_reopening_keeps_the_window_state() {
+        let window = open(96);
+        let status = Status {
+            word: "Working",
+            line: "Step 2 of 4: Choose 'Save as'".to_owned(),
+            running: true,
+            target: Some("notes - Notepad".to_owned()),
+        };
+        window.set_status(status.clone());
+        click(window, models_row(window));
+        assert_eq!(window.section(), Some(Section::Models));
+        let picker = window.picker();
+        assert!(!picker.is_invalid(), "the Models page hosts the picker");
+
+        // The close button hides it, and everything stays.
+        unsafe { SendMessageW(window.hwnd(), WM_CLOSE, None, None) };
+        assert!(!window.is_visible(), "closed");
+        window.open();
+        assert!(window.is_visible(), "opened again");
+        assert_eq!(
+            window.section(),
+            Some(Section::Models),
+            "the section stayed"
+        );
+        assert_eq!(window.status(), Some(status), "the status stayed");
+        assert_eq!(
+            window.picker(),
+            picker,
+            "the picker is the same window, not remade"
+        );
+    }
+
+    #[test]
+    fn the_embedded_picker_is_the_models_windows_own() {
+        let window = open(96);
+        let picker = window.picker();
+        assert!(!picker.is_invalid(), "the Models page hosts the picker");
+        let before = models_window::picked_now().expect("the shared models state");
+        // The list's own key handling, as a user presses Up in the embedded list.
+        unsafe {
+            SendMessageW(
+                picker,
+                WM_KEYDOWN,
+                Some(WPARAM(VK_UP.0 as usize)),
+                Some(LPARAM(0)),
+            );
+        }
+        let after = models_window::picked_now().expect("the shared models state");
+        assert_ne!(
+            before, after,
+            "the embedded picker changed the one shared state"
+        );
+        unsafe { SendMessageW(window.hwnd(), WM_CLOSE, None, None) };
+    }
+
+    /// The states the render harness draws: name, DPI, and whether Models is shown.
+    fn render_states(dir: &std::path::Path) -> std::io::Result<Vec<PathBuf>> {
+        std::fs::create_dir_all(dir)?;
+        let mut files = Vec::new();
+        let mut states = Vec::new();
+        for (name, dpi) in [
+            ("home-idle", 96),
+            ("models", 96),
+            ("home-idle-125", 120),
+            ("models-125", 120),
+            ("home-idle-150", 144),
+            ("models-150", 144),
+        ] {
+            states.push((name, dpi, name.starts_with("models")));
+        }
+        for (name, dpi, models) in states {
+            let window = open(dpi);
+            window.set_status(Status {
+                word: "Ready",
+                line: String::new(),
+                running: false,
+                target: Some("notes - Notepad".to_owned()),
+            });
+            if models {
+                let (width, height) = client(window);
+                click(window, layout(width, height, dpi, Section::Home).nav[2].1);
+            }
+            unsafe {
+                // Paint the window and its children now: the test runs no message loop.
+                let _ = RedrawWindow(
+                    Some(window.hwnd()),
+                    None,
+                    None,
+                    RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN,
+                );
+            }
+            files.push(crate::models_picker::save_window_png(
+                window.hwnd(),
+                dir,
+                name,
+            )?);
+            unsafe { SendMessageW(window.hwnd(), WM_CLOSE, None, None) };
+        }
+        Ok(files)
+    }
+
+    #[test]
+    #[ignore = "renders the app window to PNGs; needs a Windows desktop"]
+    fn app_window_renders_each_state_to_png() {
+        let dir = PathBuf::from("target/app-window-renders");
+        let files = render_states(&dir).expect("render");
+        assert_eq!(files.len(), 6, "{files:?}");
+        for file in &files {
+            let size = std::fs::metadata(file).expect("a written PNG").len();
+            assert!(size > 1000, "{} is {size} bytes", file.display());
+        }
+        // The same state at two DPIs is not the same picture: the layout scales.
+        assert_ne!(
+            std::fs::read(dir.join("home-idle.png")).unwrap(),
+            std::fs::read(dir.join("home-idle-150.png")).unwrap()
+        );
+    }
+}

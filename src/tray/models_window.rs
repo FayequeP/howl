@@ -1336,8 +1336,10 @@ pub fn switch(form: &mut Form, remembered: &mut Remembered, provider: Provider) 
     }
 }
 
+#[cfg(all(windows, test))]
+pub(super) use ui::picked_now;
 #[cfg(windows)]
-pub(super) use ui::{dialog_message, open};
+pub(super) use ui::{dialog_message, embed, in_use_now, open};
 
 /// The window itself. It runs on the tray's UI thread; sign-in and downloads run on
 /// their own threads and report back through `EVENTS`.
@@ -1459,6 +1461,9 @@ mod ui {
     struct Ui {
         window: HWND,
         picker: HWND,
+        /// Pickers embedded in other windows, kept in step with this one: one Ui
+        /// decides what is in use, so no two pickers can disagree.
+        embedded: Vec<HWND>,
         form: Form,
         /// models.json as saved: the one source of truth for what is in use.
         saved: ModelSettings,
@@ -1512,16 +1517,17 @@ mod ui {
         }
     }
 
-    /// The picker's host: every action goes back to the window's state.
+    /// The picker's host: every action goes back to the window's state. `owner` is
+    /// the window a question's box belongs to.
     struct Events {
-        window: HWND,
+        owner: HWND,
     }
 
     impl Host for Events {
         fn event(&mut self, event: PickerEvent) {
             let mut modal = with_ui(|ui| ui.picker_event(event)).flatten();
             if let Some(question) = modal.take() {
-                let yes = question.ask(self.window);
+                let yes = question.ask(self.owner);
                 with_ui(|ui| ui.answered(question, yes));
             }
             with_ui(|ui| ui.refresh());
@@ -1567,6 +1573,65 @@ mod ui {
                 );
             }
         }
+    }
+
+    /// Host the model picker in another window, sharing this window's state: one Ui
+    /// decides what is in use, so the two can never disagree. The Models window itself
+    /// stays hidden; it only holds the state and the message queue. Returns the
+    /// embedded picker's handle.
+    pub fn embed(parent: HWND, rect: Rect, dpi: i32) -> Option<HWND> {
+        UI.with(|cell| {
+            let Ok(mut slot) = cell.try_borrow_mut() else {
+                return None;
+            };
+            if slot.is_none() {
+                match unsafe { create() } {
+                    Ok(ui) => *slot = Some(ui),
+                    Err(_) => return None,
+                }
+                if let Some(ui) = slot.as_mut() {
+                    // The saved choices, read once: later opens keep what the user
+                    // was doing, as the Models window does.
+                    ui.reload();
+                }
+            }
+            let ui = slot.as_mut()?;
+            let picker =
+                models_picker::create(parent, rect, dpi, Box::new(Events { owner: parent }))?;
+            ui.embedded.push(picker);
+            models_picker::set_view(picker, ui.view());
+            Some(picker)
+        })
+    }
+
+    /// The list entry the window has picked, for a test of another host.
+    #[cfg(test)]
+    pub fn picked_now() -> Option<Item> {
+        with_ui(|ui| ui.picked)
+    }
+
+    /// The one model a task will use, with whether anything leaves this PC with it:
+    /// the same [`View`] the picker draws its "In use now" line from.
+    pub fn in_use_now() -> models_picker::InUse {
+        if let Some(line) = with_ui(|ui| ui.view().in_use()) {
+            return line;
+        }
+        // No window yet: read what the in-use line needs, from the same files.
+        let settings = settings_file()
+            .and_then(|file| file.load().ok())
+            .unwrap_or(ModelSettings::Off);
+        let total = system_memory().map(|memory| memory.total);
+        let local = match local_file() {
+            Some(file) => file.load_or_default(total),
+            None => LocalSettings::default_for(total),
+        };
+        View {
+            settings,
+            local,
+            on_disk: CATALOG.iter().map(|spec| on_disk(spec)).collect(),
+            ..View::default()
+        }
+        .in_use()
     }
 
     /// Open the window, paint it and save its pixels, for the render harness.
@@ -1850,12 +1915,13 @@ mod ui {
                     bottom: scale(dpi, HEIGHT - 20),
                 },
                 dpi,
-                Box::new(Events { window }),
+                Box::new(Events { owner: window }),
             )
             .unwrap_or_default();
             Ok(Ui {
                 window,
                 picker,
+                embedded: Vec::new(),
                 form: Form::default(),
                 saved: ModelSettings::Off,
                 settings_error: false,
@@ -1961,7 +2027,11 @@ mod ui {
         }
 
         fn refresh(&mut self) {
-            models_picker::set_view(self.picker, self.view());
+            let view = self.view();
+            models_picker::set_view(self.picker, view.clone());
+            for picker in &self.embedded {
+                models_picker::set_view(*picker, view.clone());
+            }
         }
 
         /// Handle a pick, a typed field, a press or a link.
