@@ -227,9 +227,11 @@ fn unreachable_window(target: &TargetWindow) -> StepResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shell::Preview;
+    use crate::{activity_log::Typed, shell::Preview};
     use howlpc::{
-        core::contract::Proceed, safety::contract::Impact, uia::contract::Bounds,
+        core::contract::{Planned, Proceed},
+        safety::contract::Impact,
+        uia::contract::Bounds,
         verification::contract::Verification,
     };
     use std::{
@@ -439,6 +441,14 @@ $form.Add_Shown($report)
         fn waits(&self) -> u64 {
             0
         }
+        fn needs_screen(
+            &mut self,
+            _planned: &Planned<'_>,
+            _window: Option<&str>,
+            _typed: &Typed,
+        ) -> Proceed {
+            Proceed::Act
+        }
 
         fn stopped(&self) -> bool {
             false
@@ -485,6 +495,66 @@ $form.Add_Shown($report)
         assert_eq!(route(&form.target, "click Archive", None), Handler::Grammar);
         assert_eq!(form.field("name"), "", "deciding ran nothing");
         assert_eq!(form.field("saved"), "0");
+    }
+
+    /// The tray's real chain for a command: `HoldMisses` (inside `run_in_grammar`),
+    /// `Recorder`, `GuardedPresenter`, and the loop's `TrayOperator` and
+    /// `tray_settings`. The WinForms target commits on focus loss, so the screen is
+    /// taken - and the pill must show before it is.
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn tray_command_through_the_live_presenter_shows_the_pill_before_the_foreground_route() {
+        use crate::{
+            activity_log::ActivityLog,
+            safety_controls::{GuardedPresenter, NEEDS_SCREEN, TaskControls},
+            skills::Recorder,
+        };
+        use howlpc::{skills::session::Journal, verification::contract::Verification};
+        use std::cell::Cell;
+
+        let form = Form::open();
+        let controls = TaskControls::new(ActivityLog::new(None));
+        let pills = Cell::new(0);
+        // The form's own title reports the edit's text, so what it held when the pill
+        // showed says whether the action had run yet.
+        let text_at_pill = Cell::new(None::<String>);
+        let show = |preview: Preview| {
+            if preview.text == NEEDS_SCREEN {
+                pills.set(pills.get() + 1);
+                text_at_pill.set(Some(form.field("name")));
+            }
+        };
+        let never = || false;
+        let mut guarded = GuardedPresenter {
+            show: &show,
+            stopped: &never,
+            controls: &controls,
+            dwell: Duration::from_millis(10),
+            poll: Duration::from_millis(5),
+            preview: None,
+        };
+        let mut journal = Journal::default();
+        let mut recorder = Recorder::new(&mut guarded, &mut journal);
+        let (_, result) = run_on_window(
+            &form.target,
+            "type quarterly report into File name",
+            false,
+            None,
+            &mut recorder,
+        );
+        assert_eq!(
+            result.outcome,
+            StepOutcome::Completed(Verification::Verified),
+            "{}",
+            result.message
+        );
+        form.wait_for("name", "quarterly report");
+        assert_eq!(pills.get(), 1, "the screen notice was shown once");
+        assert_eq!(
+            text_at_pill.take().as_deref(),
+            Some(""),
+            "the pill showed before the screen route typed anything"
+        );
     }
 
     #[test]

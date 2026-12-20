@@ -623,6 +623,7 @@ mod tests {
     use crate::activity_log::Typed;
     use howlpc::{
         actions::contract::Operation,
+        core::contract::Planned,
         uia::contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
     };
 
@@ -638,6 +639,14 @@ mod tests {
     impl Presenter for Inner {
         fn waits(&self) -> u64 {
             0
+        }
+        fn needs_screen(
+            &mut self,
+            _planned: &Planned<'_>,
+            _window: Option<&str>,
+            _typed: &Typed,
+        ) -> Proceed {
+            Proceed::Act
         }
         fn about_to_act(&mut self, preview: &Preview) -> Proceed {
             self.calls.note(&format!("act {}", preview.text));

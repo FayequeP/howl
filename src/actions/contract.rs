@@ -62,8 +62,11 @@ pub struct Receipt {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActionError {
     StaleTarget,
-    /// Nothing was sent.
+    /// Nothing was sent: the route could not carry the action, so another route might.
     Unavailable,
+    /// Nothing was sent, and no route would change that: the control is disabled, the
+    /// operation does not fit it, or a read it needs failed.
+    Refused,
     /// Nothing was sent: no UI Automation pattern or window message carries the
     /// action, and the route does not allow the pointer, keyboard, focus or clipboard.
     NoFocusSafeWay,

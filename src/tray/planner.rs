@@ -3172,6 +3172,15 @@ impl Presenter for HoldMisses<'_> {
         self.inner.about_to_act(preview)
     }
 
+    fn needs_screen(
+        &mut self,
+        planned: &Planned<'_>,
+        window: Option<&str>,
+        typed: &Typed,
+    ) -> Proceed {
+        self.inner.needs_screen(planned, window, typed)
+    }
+
     fn drive(&self) -> bool {
         self.inner.drive()
     }
@@ -3738,6 +3747,14 @@ mod quick_tests {
         fn waits(&self) -> u64 {
             0
         }
+        fn needs_screen(
+            &mut self,
+            _planned: &Planned<'_>,
+            _window: Option<&str>,
+            _typed: &Typed,
+        ) -> Proceed {
+            Proceed::Act
+        }
         fn about_to_act(&mut self, preview: &Preview) -> Proceed {
             self.previews.push(preview.text.clone());
             self.proceed
@@ -4138,6 +4155,9 @@ mod tests {
         /// Acting on the control with this name fails before anything is sent, as on a
         /// disabled button.
         refuses: Option<&'static str>,
+        /// The background route is refused as needing the screen, as for a control only
+        /// the foreground can drive.
+        refuses_background: bool,
         /// A drag fails this way instead of running.
         drag_fails: Option<GestureError>,
         /// The route each action ran on.
@@ -4184,6 +4204,7 @@ mod tests {
                 focus: None,
                 typing_fails_after_delivery: false,
                 refuses: None,
+                refuses_background: false,
                 drag_fails: None,
                 routes: Vec::new(),
                 handle: None,
@@ -4299,6 +4320,9 @@ mod tests {
             if let Some(at_action) = &self.at_action {
                 at_action();
             }
+            if self.refuses_background && route == Route::BackgroundOnly {
+                return Err(ActionError::NoFocusSafeWay);
+            }
             let (_, _, name) = self
                 .at(action.target)
                 .ok_or(ActionError::StaleTarget)?
@@ -4313,7 +4337,7 @@ mod tests {
                 other => (format!("{other:?}"), ChangeKind::StateChanged),
             };
             if self.refuses == Some(name.as_str()) {
-                return Err(ActionError::Unavailable);
+                return Err(ActionError::Refused);
             }
             self.log.borrow_mut().push(format!("{verb} {name}"));
             if self.typing_fails_after_delivery
@@ -4983,6 +5007,14 @@ mod tests {
     impl Presenter for Recorder<'_> {
         fn waits(&self) -> u64 {
             0
+        }
+        fn needs_screen(
+            &mut self,
+            _planned: &Planned<'_>,
+            _window: Option<&str>,
+            _typed: &Typed,
+        ) -> Proceed {
+            Proceed::Act
         }
         fn stopped(&self) -> bool {
             false
@@ -9876,6 +9908,94 @@ mod tests {
     }
 
     #[test]
+    fn a_grammar_command_shows_the_screen_pill_before_the_foreground_route() {
+        let log = Log::default();
+        let mut window = Window::new("Contact us - Example Shop", &[(Role::Button, "Save")], &log);
+        window.refuses_background = true;
+        let controls = TaskControls::new(ActivityLog::new(None));
+        let show = |preview: Preview| log.borrow_mut().push(format!("pill {}", preview.text));
+        let never = || false;
+        let mut presenter = GuardedPresenter {
+            show: &show,
+            stopped: &never,
+            controls: &controls,
+            dwell: Duration::from_millis(10),
+            poll: Duration::from_millis(5),
+            preview: None,
+        };
+        let result = run_in_grammar(
+            &mut window,
+            &mut presenter,
+            "click Save",
+            false,
+            None,
+            Duration::from_millis(200),
+            &mut || panic!("a first-pass match"),
+        );
+        assert_eq!(
+            result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+        assert_eq!(
+            window.routes,
+            [Route::BackgroundOnly, Route::ForegroundAllowed]
+        );
+        let log = log.borrow().clone();
+        let pill = log
+            .iter()
+            .position(|line| line == &format!("pill {}", crate::safety_controls::NEEDS_SCREEN))
+            .unwrap_or_else(|| panic!("the pill was not shown: {log:?}"));
+        let acted = log
+            .iter()
+            .position(|line| line == "click Save")
+            .expect("the screen route acted");
+        assert!(
+            pill < acted,
+            "the pill came before the screen route: {log:?}"
+        );
+    }
+
+    #[test]
+    fn esc_twice_during_the_screen_pill_takes_nothing_through_run_in_grammar() {
+        let log = Log::default();
+        let mut window = Window::new("Contact us - Example Shop", &[(Role::Button, "Save")], &log);
+        window.refuses_background = true;
+        let controls = TaskControls::new(ActivityLog::new(None));
+        // Esc twice during the pill: the stop latch is set while it is shown.
+        let stopped = Cell::new(false);
+        let show = |preview: Preview| {
+            if preview.text == crate::safety_controls::NEEDS_SCREEN {
+                stopped.set(true);
+            }
+            log.borrow_mut().push(format!("pill {}", preview.text));
+        };
+        let polling = || stopped.get();
+        let mut presenter = GuardedPresenter {
+            show: &show,
+            stopped: &polling,
+            controls: &controls,
+            dwell: Duration::from_millis(200),
+            poll: Duration::from_millis(5),
+            preview: None,
+        };
+        let result = run_in_grammar(
+            &mut window,
+            &mut presenter,
+            "click Save",
+            false,
+            None,
+            Duration::from_millis(200),
+            &mut || panic!("a first-pass match"),
+        );
+        assert_eq!(result.outcome, StepOutcome::Stopped);
+        assert_eq!(
+            window.routes,
+            [Route::BackgroundOnly],
+            "a stop during the pill takes nothing"
+        );
+    }
+
+    #[test]
     fn the_lazy_retry_routes_again_before_it_runs_anything() {
         let retry = |text: &str, unread: usize| {
             let mut rig = notepad_rig();
@@ -10487,6 +10607,14 @@ mod tests {
             fn waits(&self) -> u64 {
                 0
             }
+            fn needs_screen(
+                &mut self,
+                _planned: &Planned<'_>,
+                _window: Option<&str>,
+                _typed: &Typed,
+            ) -> Proceed {
+                Proceed::Act
+            }
             fn stopped(&self) -> bool {
                 false
             }
@@ -10968,6 +11096,14 @@ mod tests {
     impl Presenter for SkipNth<'_> {
         fn waits(&self) -> u64 {
             0
+        }
+        fn needs_screen(
+            &mut self,
+            _planned: &Planned<'_>,
+            _window: Option<&str>,
+            _typed: &Typed,
+        ) -> Proceed {
+            Proceed::Act
         }
         fn stopped(&self) -> bool {
             false
@@ -12347,6 +12483,14 @@ mod tests {
         fn waits(&self) -> u64 {
             0
         }
+        fn needs_screen(
+            &mut self,
+            _planned: &Planned<'_>,
+            _window: Option<&str>,
+            _typed: &Typed,
+        ) -> Proceed {
+            Proceed::Act
+        }
         fn stopped(&self) -> bool {
             false
         }
@@ -12519,6 +12663,14 @@ mod tests {
         impl Presenter for ChangingInPreview {
             fn waits(&self) -> u64 {
                 0
+            }
+            fn needs_screen(
+                &mut self,
+                _planned: &Planned<'_>,
+                _window: Option<&str>,
+                _typed: &Typed,
+            ) -> Proceed {
+                Proceed::Act
             }
             fn stopped(&self) -> bool {
                 false
@@ -16461,6 +16613,14 @@ mod tests {
     impl Presenter for ShownPress {
         fn waits(&self) -> u64 {
             0
+        }
+        fn needs_screen(
+            &mut self,
+            _planned: &Planned<'_>,
+            _window: Option<&str>,
+            _typed: &Typed,
+        ) -> Proceed {
+            Proceed::Act
         }
         fn about_to_act(&mut self, preview: &Preview) -> Proceed {
             self.previews.push(preview.text.clone());

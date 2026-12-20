@@ -98,7 +98,7 @@ impl ActionExecutor for NativeExecutor {
     fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError> {
         self.refused = None;
         if matches!(action.operation, Operation::Explorer(_)) {
-            return Err(ActionError::Unavailable);
+            return Err(ActionError::Refused);
         }
         if self.session.element(action.target).is_none() {
             return Err(ActionError::StaleTarget);
@@ -143,18 +143,18 @@ impl NativeExecutor {
             .map_err(action_error)?
             .as_bool()
         {
-            return Err(ActionError::Unavailable);
+            return Err(ActionError::Refused);
         }
         if let Operation::SetValue(text) | Operation::Append(text) | Operation::AppendSpoken(text) =
             &action.operation
             && text.contains('\0')
         {
-            return Err(ActionError::Unavailable);
+            return Err(ActionError::Refused);
         }
         if let Operation::Scroll { lines } = action.operation
             && !(1..=MAX_SCROLL_LINES).contains(&lines.unsigned_abs())
         {
-            return Err(ActionError::Unavailable);
+            return Err(ActionError::Refused);
         }
         let receipt = receipt_for(action);
         let save_button = self.session.save_dialog_button();
@@ -291,12 +291,13 @@ fn action_error(error: Error) -> ActionError {
     if error.code() == HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32) {
         ActionError::StaleTarget
     } else {
-        ActionError::Unavailable
+        // A read or a setup call failed: no route would change that.
+        ActionError::Refused
     }
 }
 
 /// Whether the app at `target` commits what it is given only when the focus moves:
-/// its framework, the control's or its window's, is WPF or WinForm, whose data
+/// its framework, the control's or its window's, is WPF, WinForm or XAML, whose data
 /// bindings update on losing focus or on validation by default, or the framework
 /// cannot be read, in which case the screen is taken rather than risk the text.
 fn binding_needs_focus(session: &Session, target: ElementRef) -> bool {
@@ -318,11 +319,16 @@ fn binding_needs_focus(session: &Session, target: ElementRef) -> bool {
     }
 }
 
-/// WPF's FrameworkId is "WPF" and WinForms' is "WinForm"; an empty one is unknown.
+/// WPF's FrameworkId is "WPF", WinForms' is "WinForm" and UWP/WinUI XAML's is "XAML";
+/// an empty one is unknown. XAML's `TextBox.Text` bindings update the source on losing
+/// focus by default too, for both `{Binding}` and `{x:Bind}` (Microsoft Learn, "Windows
+/// data binding in depth": "Changes to TextBox.Text are sent to a two-way bound source
+/// when the TextBox loses focus, and not after every user keystroke").
 fn binding_commits_on_focus_loss(framework: &str) -> bool {
     framework.is_empty()
-        || framework.eq_ignore_ascii_case("WPF")
-        || framework.eq_ignore_ascii_case("WinForm")
+        || ["WPF", "WinForm", "XAML"]
+            .iter()
+            .any(|known| framework.eq_ignore_ascii_case(known))
 }
 
 fn pattern<T: Interface>(

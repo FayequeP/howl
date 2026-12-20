@@ -1254,8 +1254,22 @@ mod no_focus_first {
 
     /// Every result the background route can give a tray step, and what follows it.
     /// `main` ran the foreground route for every step, so anything it could still run
-    /// must run: the screen is taken for every refusal that sent nothing, and never
-    /// for one that may have acted.
+    /// must run: the screen is taken for a refusal the route caused, and never for one
+    /// that may have acted or that no route would change.
+    /// A refusal the screen route would repeat is not worth taking the screen for: no
+    /// pill, no second attempt.
+    #[test]
+    fn a_refusal_the_screen_would_repeat_shows_no_screen_notice() {
+        assert_eq!(
+            run(vec![Err(ActionError::Refused), Ok(())], false, false),
+            (
+                StepOutcome::ActionFailed(ActionError::Refused),
+                vec![Route::BackgroundOnly],
+                0
+            )
+        );
+    }
+
     #[test]
     fn every_step_main_ran_in_the_foreground_still_runs_from_the_tray() {
         for (refused, outcome, routes, pill) in [
@@ -1286,6 +1300,14 @@ mod no_focus_first {
             (
                 Err(ActionError::StaleTarget),
                 StepOutcome::ActionFailed(ActionError::StaleTarget),
+                vec![Route::BackgroundOnly],
+                0,
+            ),
+            // No route would change it, such as a disabled control: the screen route
+            // would be refused the same way, so the screen is not taken.
+            (
+                Err(ActionError::Refused),
+                StepOutcome::ActionFailed(ActionError::Refused),
                 vec![Route::BackgroundOnly],
                 0,
             ),

@@ -174,15 +174,14 @@ pub trait Presenter {
     /// could not carry: show that before the focus moves, and let the user stop it
     /// first. `window` is the acting window's program, for the log, and `typed` the text
     /// the instruction typed so far, so the log can leave it out. Anything but `Act`
-    /// keeps the action from running.
+    /// keeps the action from running. Required, so a presenter that wraps another one
+    /// cannot silently drop it and take the screen without a word.
     fn needs_screen(
         &mut self,
-        _planned: &Planned<'_>,
-        _window: Option<&str>,
-        _typed: &Typed,
-    ) -> Proceed {
-        Proceed::Act
-    }
+        planned: &Planned<'_>,
+        window: Option<&str>,
+        typed: &Typed,
+    ) -> Proceed;
 
     /// A step of the instruction ended, run or not. `clause` is the words it came from,
     /// and `typed` the text the instruction typed before it.
@@ -244,6 +243,15 @@ impl Presenter for NoPresenter {
     }
 
     fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
+        Proceed::Act
+    }
+
+    fn needs_screen(
+        &mut self,
+        _planned: &Planned<'_>,
+        _window: Option<&str>,
+        _typed: &Typed,
+    ) -> Proceed {
         Proceed::Act
     }
 }
@@ -1370,6 +1378,14 @@ mod tests {
         fn waits(&self) -> u64 {
             0
         }
+        fn needs_screen(
+            &mut self,
+            _planned: &Planned<'_>,
+            _window: Option<&str>,
+            _typed: &Typed,
+        ) -> Proceed {
+            Proceed::Act
+        }
         fn stopped(&self) -> bool {
             false
         }
@@ -1523,6 +1539,14 @@ mod tests {
             fn waits(&self) -> u64 {
                 0
             }
+            fn needs_screen(
+                &mut self,
+                _planned: &Planned<'_>,
+                _window: Option<&str>,
+                _typed: &Typed,
+            ) -> Proceed {
+                Proceed::Act
+            }
             fn stopped(&self) -> bool {
                 false
             }
@@ -1632,6 +1656,14 @@ mod tests {
             fn waits(&self) -> u64 {
                 0
             }
+            fn needs_screen(
+                &mut self,
+                _planned: &Planned<'_>,
+                _window: Option<&str>,
+                _typed: &Typed,
+            ) -> Proceed {
+                Proceed::Act
+            }
             fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
                 *self.0.borrow_mut() = "Draft the app restored".into();
                 Proceed::Act
@@ -1684,6 +1716,14 @@ mod tests {
         impl Presenter for SkipsFirst {
             fn waits(&self) -> u64 {
                 0
+            }
+            fn needs_screen(
+                &mut self,
+                _planned: &Planned<'_>,
+                _window: Option<&str>,
+                _typed: &Typed,
+            ) -> Proceed {
+                Proceed::Act
             }
             fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
                 self.shown += 1;
@@ -1823,6 +1863,14 @@ mod tests {
     impl Presenter for Reports {
         fn waits(&self) -> u64 {
             0
+        }
+        fn needs_screen(
+            &mut self,
+            _planned: &Planned<'_>,
+            _window: Option<&str>,
+            _typed: &Typed,
+        ) -> Proceed {
+            Proceed::Act
         }
         fn stopped(&self) -> bool {
             false

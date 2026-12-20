@@ -1650,14 +1650,27 @@ fn run_one(
     .outcome
 }
 
+/// The control with the keyboard focus on `window`'s thread, which the calling thread
+/// cannot ask for with `GetFocus`.
+fn focused_control(window: HWND) -> HWND {
+    let thread = unsafe { GetWindowThreadProcessId(window, None) };
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetGUIThreadInfo(thread, &mut info) }.expect("read the thread's focus");
+    info.hwndFocus
+}
+
 #[test]
 #[ignore = "requires an interactive Windows desktop"]
 fn tray_typing_into_a_classic_edit_never_takes_focus() {
     let fixture = ClassicEdit::open();
-    // Let the new window settle, then note which window is in front: typing must not
-    // change it.
+    // Let the new window settle, then note which window is in front and which control
+    // holds the focus: typing must change neither.
     thread::sleep(Duration::from_millis(300));
     let front = unsafe { GetForegroundWindow() };
+    let focused = focused_control(fixture.window);
     let mut scope =
         WindowScope::attach(fixture.window, "Howl classic edit fixture".into()).expect("attach");
     until("the classic edit is in the tree", || {
@@ -1691,6 +1704,11 @@ fn tray_typing_into_a_classic_edit_never_takes_focus() {
         unsafe { GetForegroundWindow() },
         front,
         "typing into a classic edit never took the foreground"
+    );
+    assert_eq!(
+        focused_control(fixture.window),
+        focused,
+        "typing into a classic edit never moved the focus"
     );
     let mut text = [0u16; 256];
     let length = unsafe { GetWindowTextW(fixture.editor, &mut text) };

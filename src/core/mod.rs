@@ -380,13 +380,14 @@ impl InstructionLoop<'_> {
             Route::BackgroundFirst if !self.scope.must_take_screen(element) => {
                 let refused = self.scope.execute(&proposal.action, Route::BackgroundOnly);
                 match refused {
-                    // It ran, it may have acted (never send twice), or its target is
-                    // gone (the foreground would fail on the same reference).
-                    Ok(_) | Err(ActionError::Interrupted | ActionError::StaleTarget) => {
-                        Some(refused)
-                    }
-                    // Nothing was sent, and main's foreground route might have carried
-                    // it: take the screen, after saying so.
+                    // It ran, it may have acted (never send twice), its target is gone,
+                    // or no route would change the refusal: the screen is not taken.
+                    Ok(_)
+                    | Err(
+                        ActionError::Interrupted | ActionError::StaleTarget | ActionError::Refused,
+                    ) => Some(refused),
+                    // Nothing was sent because of the route, and main's foreground route
+                    // might have carried it: take the screen, after saying so.
                     Err(_) => None,
                 }
             }

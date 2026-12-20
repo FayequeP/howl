@@ -1791,3 +1791,22 @@ $window.Add_ContentRendered({ [void]$window.Activate(); [void]$mirror.Focus() })
         let _ = std::fs::remove_file(&saved);
     }
 }
+
+/// The frameworks whose data bindings commit on losing focus, and the ones that do not.
+/// UWP and WinUI report "XAML", and their `TextBox.Text` bindings update on LostFocus by
+/// default, so the screen is taken for them as for WPF and WinForms.
+#[test]
+fn a_xaml_target_commits_on_focus_loss() {
+    for framework in ["XAML", "xaml", "WPF", "wpf", "WinForm", ""] {
+        assert!(
+            binding_commits_on_focus_loss(framework),
+            "{framework:?} commits on focus loss"
+        );
+    }
+    for framework in ["Win32", "DirectUI", "Chromium", "Qt"] {
+        assert!(
+            !binding_commits_on_focus_loss(framework),
+            "{framework:?} is not a focus-loss framework"
+        );
+    }
+}
