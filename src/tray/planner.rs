@@ -3329,10 +3329,14 @@ pub fn run(
     };
     let mut ended = ended(&planned.task, outcome, state.halt, stopped, &target_of);
     if let Some(pill) = ended.pill.take() {
-        ended.pill = Some(typed.hide(&pill));
+        ended.pill = Some(activity_log::hide_noted(&typed.hide(&pill), &planned.noted));
     }
     if !ended.result.executed_any {
-        ended.result.message = after_replay(planned.replayed.as_deref(), ended.result.message);
+        let replayed = planned.replayed.as_deref();
+        ended.result.message = after_replay(replayed, ended.result.message);
+        if let Some(pill) = ended.pill.take() {
+            ended.pill = Some(after_replay(replayed, pill));
+        }
     }
     ended
 }
@@ -5379,6 +5383,58 @@ mod tests {
         assert!(cut.ends_with('…'), "{cut}");
         assert_eq!(cut.chars().count(), 120, "{cut}");
         assert!(summary.starts_with(cut.trim_end_matches('…')), "{cut}");
+    }
+
+    /// The pill's ending line hides note text the way the activity log does.
+    #[test]
+    fn the_ending_line_hides_note_text_like_the_log() {
+        let mut rig = Rig::new();
+        let mut notes = Notes::default();
+        notes.set_about("I live at Wisteria Crescent");
+        let mut planned = task("where do I live");
+        planned.set_context(Context {
+            notes,
+            recent: Vec::new(),
+        });
+        let ended = rig.run(
+            &mut planned,
+            &mut model(&[&[r#"{"done":"Your address is Wisteria Crescent."}"#]]),
+            true,
+            usize::MAX,
+        );
+        let pill = ended.pill.expect("a done task has a pill line");
+        assert!(!pill.contains("Wisteria"), "{pill}");
+        assert_eq!(pill, activity_log::NOTE_TEXT, "{pill}");
+    }
+
+    /// A finished replay that asks, is answered, and runs nothing more still says on
+    /// the pill where the replay stopped.
+    #[test]
+    fn the_pill_keeps_where_the_replay_stopped() {
+        let mut rig = Rig::new();
+        let mut planned = handed(HANDED, ProductImpact::Routine);
+        let asked = rig.run(
+            &mut planned,
+            &mut model(&[&[r#"{"ask":"Which contact should I use?"}"#]]),
+            true,
+            usize::MAX,
+        );
+        assert!(asked.asked, "{}", asked.result.message);
+        planned.instruct("the first one");
+        let ended = rig.run(
+            &mut planned,
+            &mut model(&[&[r#"{"done":"There is nothing else to do."}"#]]),
+            true,
+            usize::MAX,
+        );
+        assert!(!ended.result.executed_any);
+        let pill = ended.pill.expect("a done task has a pill line");
+        assert!(pill.starts_with(REPLAYED), "{pill}");
+        assert_eq!(
+            pill,
+            format!("{REPLAYED} Done: There is nothing else to do."),
+            "{pill}"
+        );
     }
 
     /// The refusal is only for the same text into the same control: another text is a
