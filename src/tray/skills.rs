@@ -844,7 +844,11 @@ mod tests {
             scope.routes
         };
         assert_eq!(routes(true), [Route::Drive]);
-        assert_eq!(routes(false), [Route::ForegroundAllowed]);
+        assert_eq!(
+            routes(false),
+            [Route::BackgroundOnly],
+            "Drive is off, so the background route goes first"
+        );
     }
 
     #[test]
