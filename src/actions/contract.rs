@@ -34,6 +34,11 @@ pub struct Action {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
     BackgroundOnly,
+    /// Try [`Route::BackgroundOnly`] first, and fall back to
+    /// [`Route::ForegroundAllowed`] only when the background route cannot carry the
+    /// action, or must not because the target commits its text on focus loss, after
+    /// telling the user. The instruction loop resolves it: an executor never sees it.
+    BackgroundFirst,
     /// The executor must acquire a bounded foreground lease before using it.
     ForegroundAllowed,
     /// As [`Route::ForegroundAllowed`], and text is typed in front one character at a
@@ -57,8 +62,11 @@ pub struct Receipt {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActionError {
     StaleTarget,
-    /// Nothing was sent.
+    /// Nothing was sent: the route could not carry the action, so another route might.
     Unavailable,
+    /// Nothing was sent, and no route would change that: the control is disabled, the
+    /// operation does not fit it, or a read it needs failed.
+    Refused,
     /// Nothing was sent: no UI Automation pattern or window message carries the
     /// action, and the route does not allow the pointer, keyboard, focus or clipboard.
     NoFocusSafeWay,
@@ -88,6 +96,14 @@ pub trait ActionExecutor {
 
     /// Reject stale references. A receipt describes evidence to wait for, not a success claim.
     fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError>;
+
+    /// Whether acting on `target` must take the user's screen even when a background
+    /// pattern could carry it: the app commits what it was given only when the focus
+    /// moves (a WPF or WinForms binding), or that cannot be shown not to be the case.
+    /// Asked only by the no-focus-first route, never by a plain background or Drive one.
+    fn must_take_screen(&mut self, _target: ElementRef) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

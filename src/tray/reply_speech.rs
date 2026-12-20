@@ -189,6 +189,15 @@ impl Presenter for Speaking<'_> {
         self.inner.about_to_act(preview)
     }
 
+    fn needs_screen(
+        &mut self,
+        planned: &howlpc::core::contract::Planned<'_>,
+        window: Option<&str>,
+        typed: &crate::activity_log::Typed,
+    ) -> Proceed {
+        self.inner.needs_screen(planned, window, typed)
+    }
+
     fn step_done(&mut self, clause: &str, report: &Report, typed: &crate::activity_log::Typed) {
         self.ask_aloud(report);
         self.inner.step_done(clause, report, typed);
@@ -614,6 +623,7 @@ mod tests {
     use crate::activity_log::Typed;
     use howlpc::{
         actions::contract::Operation,
+        core::contract::Planned,
         uia::contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
     };
 
@@ -629,6 +639,14 @@ mod tests {
     impl Presenter for Inner {
         fn waits(&self) -> u64 {
             0
+        }
+        fn needs_screen(
+            &mut self,
+            _planned: &Planned<'_>,
+            _window: Option<&str>,
+            _typed: &Typed,
+        ) -> Proceed {
+            Proceed::Act
         }
         fn about_to_act(&mut self, preview: &Preview) -> Proceed {
             self.calls.note(&format!("act {}", preview.text));

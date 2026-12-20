@@ -186,6 +186,29 @@ impl StepQueue {
                 Ok(())
             }
             Record::Act(action) => {
+                if let Op::Type { text, .. } = &action.op
+                    && let Some(control) = action.op.control()
+                    && let Some(done) = self.acts.last()
+                    && matches!(done.state, ActState::Verified(_))
+                    && done.action.op.control() == Some(control)
+                    && matches!(&done.action.op, Op::Type { text: before, .. } if before == text)
+                {
+                    let done_step = done.action.step;
+                    // The step line of this reply made a step for the refused act: it
+                    // is left with nothing to do, so it goes rather than holding the
+                    // plan as an empty step.
+                    if self.open == Some(action.step)
+                        && self
+                            .step(action.step)
+                            .is_some_and(|step| step.acts.is_empty())
+                    {
+                        self.steps.retain(|step| step.id != action.step);
+                        self.open = None;
+                    }
+                    return Err(format!(
+                        "step {done_step} already typed {text:?} into that control and it was confirmed; if the goal is met, say done"
+                    ));
+                }
                 if action.id <= self.last_act {
                     return Err(format!(
                         "act {} is used already; the next act id is {}",

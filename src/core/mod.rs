@@ -372,7 +372,50 @@ impl InstructionLoop<'_> {
 
         self.scope.before_action(&proposal.action, element);
         self.scope.discard_pending();
-        let mut verification = match self.scope.execute(&proposal.action, self.settings.route) {
+        let planned = planned(element, &proposal, bounds, report.approved);
+        let outcome = match self.settings.route {
+            // No-focus first: the background route runs it when it can, and the screen
+            // is taken only for what it cannot carry - or must not, for an app whose
+            // bindings commit on focus loss - after saying so.
+            Route::BackgroundFirst if !self.scope.must_take_screen(element) => {
+                let refused = self.scope.execute(&proposal.action, Route::BackgroundOnly);
+                match refused {
+                    // It ran, it may have acted (never send twice), its target is gone,
+                    // or no route would change the refusal: the screen is not taken.
+                    Ok(_)
+                    | Err(
+                        ActionError::Interrupted | ActionError::StaleTarget | ActionError::Refused,
+                    ) => Some(refused),
+                    // Nothing was sent because of the route, and main's foreground route
+                    // might have carried it: take the screen, after saying so.
+                    Err(_) => None,
+                }
+            }
+            Route::BackgroundFirst => None,
+            route => Some(self.scope.execute(&proposal.action, route)),
+        };
+        let outcome = match outcome {
+            Some(result) => result,
+            None => {
+                let window = self.scope.window_process();
+                match self.operator.needs_screen(&planned, window.as_deref()) {
+                    Proceed::Act => self
+                        .scope
+                        .execute(&proposal.action, Route::ForegroundAllowed),
+                    Proceed::Skip => {
+                        report.bounds = bounds;
+                        report.outcome = StepOutcome::Skipped;
+                        return report;
+                    }
+                    Proceed::Stop => {
+                        report.bounds = bounds;
+                        report.outcome = StepOutcome::Stopped;
+                        return report;
+                    }
+                }
+            }
+        };
+        let mut verification = match outcome {
             Ok(receipt) => {
                 self.operator.stage(Stage::Acted);
                 let verification =
@@ -784,6 +827,10 @@ impl UiEvents for SplitScope<'_> {
 impl Scope for SplitScope<'_> {
     fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError> {
         self.actions.execute(action, route)
+    }
+
+    fn must_take_screen(&mut self, element: &Element) -> bool {
+        self.actions.must_take_screen(element.reference)
     }
 
     fn is_simulated(&self) -> bool {

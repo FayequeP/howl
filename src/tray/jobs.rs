@@ -23,7 +23,7 @@ use howlpc::{
         gesture::GestureExecutor,
         open::Opening,
     },
-    core::contract::{Proceed, Report, Scope, StepOutcome},
+    core::contract::{Planned, Proceed, Report, Scope, StepOutcome},
     planner::{Clock, Limits, Model, Point, Pointer},
     skills::task::WindowView,
     uia::contract::{Bounds, Element, ElementRef, Snapshot, UiEvent, UiEvents, UiReader},
@@ -335,6 +335,17 @@ impl Presenter for JobPresenter<'_> {
         } else {
             Proceed::Act
         }
+    }
+
+    // A job takes no screen: its route is the plain background one, so a step that
+    // needs the screen is refused and the job pauses before anything is shown.
+    fn needs_screen(
+        &mut self,
+        _planned: &Planned<'_>,
+        _window: Option<&str>,
+        _typed: &Typed,
+    ) -> Proceed {
+        Proceed::Act
     }
 
     // The same shared masking as the tray's own presenter: a step never names text an

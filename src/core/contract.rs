@@ -68,6 +68,19 @@ pub enum SkillOutcome {
 pub trait Scope: UiReader + UiEvents {
     fn execute(&mut self, action: &Action, route: Route) -> Result<Receipt, ActionError>;
 
+    /// Whether acting on `element` must take the user's screen even when a background
+    /// pattern could carry it, as [`ActionExecutor::must_take_screen`] says. Asked only
+    /// by the no-focus-first route.
+    fn must_take_screen(&mut self, _element: &Element) -> bool {
+        false
+    }
+
+    /// The image name of the process that owns the scope's window, for the activity
+    /// log's window label, which names a window by its program and never by its title.
+    fn window_process(&mut self) -> Option<String> {
+        None
+    }
+
     /// True only for a scope with no effects outside an in-memory fixture.
     fn is_simulated(&self) -> bool {
         false
@@ -229,6 +242,14 @@ pub trait Operator {
     /// Outline the target before acting. Anything but `Act` ends the step before the
     /// action runs.
     fn about_to_act(&mut self, _planned: &Planned<'_>) -> Proceed {
+        Proceed::Act
+    }
+
+    /// Howl is about to take the user's screen for `planned`, which the background
+    /// route could not carry: say so, and give the user the chance to stop first.
+    /// `window` is the program of the window it acts in, for the log, never its title.
+    /// Anything but `Act` keeps the action from running.
+    fn needs_screen(&mut self, _planned: &Planned<'_>, _window: Option<&str>) -> Proceed {
         Proceed::Act
     }
 

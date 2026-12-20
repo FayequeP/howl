@@ -1267,7 +1267,8 @@ fn every_synthesized_event_carries_the_howl_tag() {
 fn a_failed_pattern_call_may_have_acted_and_a_failed_check_sent_nothing() {
     let timed_out = || Error::from_hresult(windows::Win32::Foundation::E_FAIL);
     assert_eq!(dispatch_failed(timed_out()), ActionError::Interrupted);
-    assert_eq!(action_error(timed_out()), ActionError::Unavailable);
+    // A failed check is not a route limit: no route would change it.
+    assert_eq!(action_error(timed_out()), ActionError::Refused);
 }
 
 /// The typing variants of ZIPL-223, run against the fixture's classic controls: a
@@ -1789,5 +1790,24 @@ $window.Add_ContentRendered({ [void]$window.Activate(); [void]$mirror.Focus() })
         }
         saved_text(&saved, "saved:Ada2");
         let _ = std::fs::remove_file(&saved);
+    }
+}
+
+/// The frameworks whose data bindings commit on losing focus, and the ones that do not.
+/// UWP and WinUI report "XAML", and their `TextBox.Text` bindings update on LostFocus by
+/// default, so the screen is taken for them as for WPF and WinForms.
+#[test]
+fn a_xaml_target_commits_on_focus_loss() {
+    for framework in ["XAML", "xaml", "WPF", "wpf", "WinForm", ""] {
+        assert!(
+            binding_commits_on_focus_loss(framework),
+            "{framework:?} commits on focus loss"
+        );
+    }
+    for framework in ["Win32", "DirectUI", "Chromium", "Qt"] {
+        assert!(
+            !binding_commits_on_focus_loss(framework),
+            "{framework:?} is not a focus-loss framework"
+        );
     }
 }

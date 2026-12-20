@@ -62,7 +62,7 @@ impl ActionExecutor for FixtureExecutor {
 
     fn execute(&mut self, action: &Action, _route: Route) -> Result<Receipt, ActionError> {
         if matches!(action.operation, Operation::Explorer(_)) {
-            return Err(ActionError::Unavailable);
+            return Err(ActionError::Refused);
         }
         if action.target.snapshot != self.snapshot.version
             || !self
