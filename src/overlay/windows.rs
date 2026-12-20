@@ -1828,7 +1828,7 @@ mod tests {
                 .copied()
                 .unwrap_or(0);
             assert!(
-                pixels.contains(&LINK_ACCENT),
+                pixels.iter().any(|&pixel| pixel & 0xffffff == LINK_ACCENT),
                 "{dpi} DPI: no pixel is the link accent {LINK_ACCENT:06x}, nearest {nearest:06x}"
             );
         }
