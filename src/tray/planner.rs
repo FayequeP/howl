@@ -17625,10 +17625,11 @@ mod tray {
             reason: &'static str,
         ) -> (Self, std::sync::mpsc::Receiver<Answer>) {
             let (answer, answered) = std::sync::mpsc::sync_channel(1);
+            let mut shown = Shown::titled(Kind::Unknown, question);
+            shown.reason = Some(reason.to_owned());
             (
                 Self {
-                    question: question.to_owned(),
-                    reason,
+                    question: shown,
                     answer,
                 },
                 answered,
