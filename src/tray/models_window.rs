@@ -1336,10 +1336,10 @@ pub fn switch(form: &mut Form, remembered: &mut Remembered, provider: Provider) 
     }
 }
 
-#[cfg(all(windows, test))]
-pub(super) use ui::picked_now;
 #[cfg(windows)]
 pub(super) use ui::{dialog_message, embed, in_use_now, open};
+#[cfg(all(windows, test))]
+pub(super) use ui::{picked_now, set_picked_now};
 
 /// The window itself. It runs on the tray's UI thread; sign-in and downloads run on
 /// their own threads and report back through `EVENTS`.
@@ -1608,6 +1608,15 @@ mod ui {
     #[cfg(test)]
     pub fn picked_now() -> Option<Item> {
         with_ui(|ui| ui.picked)
+    }
+
+    /// Set the pick for a test of another host, so a key press has a known start.
+    #[cfg(test)]
+    pub fn set_picked_now(item: Item) {
+        with_ui(|ui| {
+            ui.picked = item;
+            ui.refresh();
+        });
     }
 
     /// The one model a task will use, with whether anything leaves this PC with it:

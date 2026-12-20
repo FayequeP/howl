@@ -1853,6 +1853,9 @@ mod ui_tests {
         let window = open(96);
         let picker = window.picker();
         assert!(!picker.is_invalid(), "the Models page hosts the picker");
+        // A known row, as the Models window's own test starts, so Up always moves.
+        models_window::set_picked_now(crate::models_picker::Item::Off);
+        crate::models_picker::focus_list(picker);
         let before = models_window::picked_now().expect("the shared models state");
         // The list's own key handling, as a user presses Up in the embedded list.
         unsafe {
