@@ -1512,13 +1512,18 @@ struct ClassicEdit {
     thread: Option<thread::JoinHandle<()>>,
 }
 
-/// The fixture window's procedure: the default one, in the "system" ABI the class wants.
+/// The fixture window's procedure: the default one, in the "system" ABI the class wants,
+/// quitting the message loop once the window is gone so the fixture thread ends.
 unsafe extern "system" fn window_proc(
     window: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == WM_DESTROY {
+        unsafe { PostQuitMessage(0) };
+        return LRESULT(0);
+    }
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }
 
@@ -1613,10 +1618,12 @@ impl Operator for Recorded {
 }
 
 /// Runs one action through the instruction loop on the tray's no-focus-first route.
+/// `find` picks the target from the snapshot the loop resolves against, the one it
+/// acts on, so the reference is never older than the action.
 fn run_one(
     scope: &mut WindowScope,
     operator: &mut Recorded,
-    target: ElementRef,
+    find: impl Fn(&Snapshot) -> Option<ElementRef>,
     operation: Operation,
 ) -> StepOutcome {
     InstructionLoop {
@@ -1630,14 +1637,15 @@ fn run_one(
             timeout: Duration::from_secs(1),
         },
     }
-    .run(Step::new(move |_: &Snapshot| {
-        Resolved::Proposal(Proposal {
+    .run(Step::new(move |snapshot: &Snapshot| match find(snapshot) {
+        Some(target) => Resolved::Proposal(Proposal {
             action: Action {
                 target,
                 operation: operation.clone(),
             },
             impact: Impact::Routine,
-        })
+        }),
+        None => Resolved::Unmatched,
     }))
     .outcome
 }
@@ -1652,19 +1660,25 @@ fn tray_typing_into_a_classic_edit_never_takes_focus() {
     let front = unsafe { GetForegroundWindow() };
     let mut scope =
         WindowScope::attach(fixture.window, "Howl classic edit fixture".into()).expect("attach");
-    let target = until("the classic edit is in the tree", || {
+    until("the classic edit is in the tree", || {
         scope
             .snapshot()
             .elements
-            .into_iter()
-            .find(|element| element.role == Role::Edit)
-            .map(|element| element.reference)
+            .iter()
+            .any(|element| element.role == Role::Edit)
+            .then_some(())
     });
     let mut operator = Recorded::default();
     let outcome = run_one(
         &mut scope,
         &mut operator,
-        target,
+        |snapshot| {
+            snapshot
+                .elements
+                .iter()
+                .find(|element| element.role == Role::Edit)
+                .map(|element| element.reference)
+        },
         Operation::SetValue("Hello".into()),
     );
     assert!(matches!(outcome, StepOutcome::Completed(_)), "{outcome:?}");
@@ -1713,30 +1727,31 @@ fn tray_typing_into_a_wpf_box_takes_the_screen_so_the_binding_commits() {
     });
     let mut scope = WindowScope::attach(wpf, "Howl WPF binding fixture".into()).expect("attach");
     let mut operator = Recorded::default();
-    let name = until("the WPF fixture's Name box", || {
-        scope
-            .snapshot()
-            .elements
-            .into_iter()
-            .find(|element| element.name == "Name box" && element.role == Role::Edit)
-            .map(|element| element.reference)
-    });
     let typed = run_one(
         &mut scope,
         &mut operator,
-        name,
+        |snapshot| {
+            snapshot
+                .elements
+                .iter()
+                .find(|element| element.name == "Name box" && element.role == Role::Edit)
+                .map(|element| element.reference)
+        },
         Operation::SetValue("Ada".into()),
     );
     assert!(matches!(typed, StepOutcome::Completed(_)), "{typed:?}");
-    let save = until("the WPF fixture's Save button", || {
-        scope
-            .snapshot()
-            .elements
-            .into_iter()
-            .find(|element| element.name == "Save" && element.role == Role::Button)
-            .map(|element| element.reference)
-    });
-    let invoked = run_one(&mut scope, &mut operator, save, Operation::Invoke);
+    let invoked = run_one(
+        &mut scope,
+        &mut operator,
+        |snapshot| {
+            snapshot
+                .elements
+                .iter()
+                .find(|element| element.name == "Save" && element.role == Role::Button)
+                .map(|element| element.reference)
+        },
+        Operation::Invoke,
+    );
     assert!(matches!(invoked, StepOutcome::Completed(_)), "{invoked:?}");
     let written = until("Save writes the bound value", || {
         fs::read_to_string(&saved).ok()
