@@ -3329,7 +3329,7 @@ pub fn run(
     };
     let mut ended = ended(&planned.task, outcome, state.halt, stopped, &target_of);
     if let Some(pill) = ended.pill.take() {
-        ended.pill = Some(activity_log::hide_noted(&typed.hide(&pill), &planned.noted));
+        ended.pill = Some(activity_log::mask_noted(&typed.hide(&pill), &planned.noted));
     }
     if !ended.result.executed_any {
         let replayed = planned.replayed.as_deref();
@@ -5385,7 +5385,8 @@ mod tests {
         assert!(summary.starts_with(cut.trim_end_matches('…')), "{cut}");
     }
 
-    /// The pill's ending line hides note text the way the activity log does.
+    /// The pill's ending line hides the note's own words, and never blankets the
+    /// line: Howl's framing stays readable.
     #[test]
     fn the_ending_line_hides_note_text_like_the_log() {
         let mut rig = Rig::new();
@@ -5404,7 +5405,61 @@ mod tests {
         );
         let pill = ended.pill.expect("a done task has a pill line");
         assert!(!pill.contains("Wisteria"), "{pill}");
-        assert_eq!(pill, activity_log::NOTE_TEXT, "{pill}");
+        assert!(!pill.contains("Crescent"), "{pill}");
+        assert!(pill.contains("Your address is"), "{pill}");
+        assert!(pill.contains(activity_log::NOTE_TEXT), "{pill}");
+        assert_ne!(pill, activity_log::NOTE_TEXT, "the line keeps its framing");
+    }
+
+    /// A question survives an About me whose "My" and "I" are not distinctive note
+    /// words: after a spoken command the pill is the only place it shows.
+    #[test]
+    fn a_question_survives_an_about_me_that_says_i() {
+        let mut rig = Rig::new();
+        let mut notes = Notes::default();
+        notes.set_about("My name is Sam Patel. I work at Contoso.");
+        let mut planned = task("save the file");
+        planned.set_context(Context {
+            notes,
+            recent: Vec::new(),
+        });
+        let ended = rig.run(
+            &mut planned,
+            &mut model(&[&[r#"{"ask":"Which file should I save?"}"#]]),
+            true,
+            usize::MAX,
+        );
+        assert!(ended.asked, "{}", ended.result.message);
+        let pill = ended.pill.expect("an ask has a pill line");
+        assert!(pill.contains("Which file should I save?"), "{pill}");
+        assert!(pill.contains("Type your answer to continue."), "{pill}");
+    }
+
+    /// A note's name in the reply is hidden on the pill, word by word.
+    #[test]
+    fn a_note_name_in_the_reply_is_hidden_on_the_pill() {
+        let mut rig = Rig::new();
+        let mut notes = Notes::default();
+        notes.set_about("My name is Sam Patel");
+        let mut planned = task("send it");
+        planned.set_context(Context {
+            notes,
+            recent: Vec::new(),
+        });
+        let ended = rig.run(
+            &mut planned,
+            &mut model(&[&[r#"{"done":"Sent to Sam Patel."}"#]]),
+            true,
+            usize::MAX,
+        );
+        let pill = ended.pill.expect("a done task has a pill line");
+        assert!(!pill.contains("Sam"), "{pill}");
+        assert!(!pill.contains("Patel"), "{pill}");
+        assert!(pill.contains(activity_log::NOTE_TEXT), "{pill}");
+        assert!(
+            pill.contains("Sent to"),
+            "the rest of the line stays: {pill}"
+        );
     }
 
     /// A finished replay that asks, is answered, and runs nothing more still says on
